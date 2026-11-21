@@ -406,6 +406,61 @@ impl SecretScrubber {
         }
         clean
     }
+
+    /// Where the longest end of `text` that could be the start of a secret begins (a byte
+    /// index; `text.len()` when no end could be). Text streamed in pieces is safe to pass on
+    /// only up to there: the rest may become a secret with the next piece (decision D101).
+    pub fn unsafe_from(&self, text: &str) -> usize {
+        let longest = self.needles.iter().map(|(needle, _)| needle.len()).max().unwrap_or(0);
+        // A whole secret in the text is scrubbed whole: a cut never falls inside one.
+        let whole: Vec<(usize, usize)> = self
+            .needles
+            .iter()
+            .flat_map(|(needle, _)| text.match_indices(needle.as_str()).map(|(at, found)| (at, at + found.len())))
+            .collect();
+        let earliest = text.len().saturating_sub(longest.saturating_sub(1));
+        (earliest..text.len())
+            .filter(|start| text.is_char_boundary(*start))
+            .find(|&start| {
+                let rest = &text.as_bytes()[start..];
+                let grows = self
+                    .needles
+                    .iter()
+                    .any(|(needle, _)| needle.len() > rest.len() && needle.as_bytes().starts_with(rest));
+                grows && !whole.iter().any(|&(from, to)| from < start && start < to)
+            })
+            .unwrap_or(text.len())
+    }
+}
+
+/// Scrubs text that arrives in pieces, such as a model's reply streamed to a viewer (decision
+/// D101): a secret split across two pieces is never passed on in part. Each piece hands back
+/// what has become safe, scrubbed; what may still grow into a secret waits for the next piece,
+/// or for [`StreamScrub::finish`].
+#[derive(Clone, Debug, Default)]
+pub struct StreamScrub {
+    /// What came in and was not passed on yet.
+    held: String,
+}
+
+impl StreamScrub {
+    /// Take in `piece`; returns the scrubbed text that is safe to pass on now.
+    pub fn push(&mut self, scrubber: &SecretScrubber, piece: &str) -> String {
+        self.held.push_str(piece);
+        let safe = scrubber.unsafe_from(&self.held);
+        let ready: String = self.held.drain(..safe).collect();
+        scrubber.scrub(&ready)
+    }
+
+    /// The end of the stream: whatever was held, scrubbed.
+    pub fn finish(&mut self, scrubber: &SecretScrubber) -> String {
+        scrubber.scrub(&std::mem::take(&mut self.held))
+    }
+
+    /// Whether text is held back, waiting to see if it grows into a secret.
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty()
+    }
 }
 
 /// The scrubber of a NyPi home's store, kept as current as the store (decision D87): a process
@@ -594,6 +649,37 @@ mod tests {
         // A value too short to be told from ordinary text is left alone.
         let short = SecretScrubber::new([(handle, Secret::new("abc"))]);
         assert_eq!(short.scrub("abc def"), "abc def");
+    }
+
+    /// A secret split across two pieces of a stream is never passed on in part (decision D101).
+    #[test]
+    fn a_secret_split_across_stream_pieces_is_never_passed_on() {
+        let handle = Handle::parse("cred://api/main").unwrap();
+        let scrubber = SecretScrubber::new([(handle, Secret::new("tok-4f9a-very-secret"))]);
+        let reply = "Use tok-4f9a-very-secret for the call, then tok-4f9a again… done.";
+        for size in 1..=reply.len() {
+            let mut stream = StreamScrub::default();
+            let mut out = String::new();
+            let mut piece = String::new();
+            for c in reply.chars() {
+                piece.push(c);
+                if piece.len() >= size {
+                    let safe = stream.push(&scrubber, &std::mem::take(&mut piece));
+                    assert!(!safe.contains("tok-4f9a-v"), "a part of the secret went out: {safe:?} (size {size})");
+                    out.push_str(&safe);
+                }
+            }
+            out.push_str(&stream.push(&scrubber, &piece));
+            out.push_str(&stream.finish(&scrubber));
+            assert_eq!(out, scrubber.scrub(reply), "pieces of {size} bytes");
+        }
+        // Ordinary text is held back only while it could still become the secret.
+        let mut stream = StreamScrub::default();
+        assert_eq!(stream.push(&scrubber, "Hello t"), "Hello ");
+        assert!(stream.holding());
+        assert_eq!(stream.push(&scrubber, "here"), "there");
+        assert!(!stream.holding());
+        assert_eq!(SecretScrubber::default().unsafe_from("tok-"), 4, "no secrets, nothing held");
     }
 
     #[test]

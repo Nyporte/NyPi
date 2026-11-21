@@ -71,6 +71,9 @@ pub enum ModuleEvent {
         /// whatever else is running.
         stimulus: bool,
     },
+    /// A reply that had begun to show was stopped because the user spoke (decision D101):
+    /// interfaces drop what they showed of it. It is phrased again after the user is answered.
+    ChatCancelled,
     /// The chat model failed; `delegated` says whether the message went to the Principal.
     ChatFailed {
         error: String,
@@ -550,6 +553,32 @@ async fn convey_unseen(
     }
 }
 
+/// How a turn's events reach the user.
+#[derive(Clone)]
+struct Shown {
+    /// Who or what the turn answers, for the board.
+    origin: String,
+    /// None: as they happen, since the user asked. Some: held while the reply could still be
+    /// `SKIP`, then as they happen; the flag says whether they began to go out (decision D101).
+    gate: Option<Arc<AtomicBool>>,
+}
+
+impl Shown {
+    fn open(&self) -> bool {
+        self.gate.as_ref().is_none_or(|gate| gate.load(Ordering::SeqCst))
+    }
+}
+
+/// Whether a reply that begins with `text` may still be `SKIP`: nothing yet but spaces and
+/// punctuation, or a short beginning of the word, in any case.
+fn may_be_skip(text: &str) -> bool {
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let word = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    text.chars().count() <= 6
+        && word.chars().all(|c| c.is_ascii_alphabetic())
+        && "SKIP".starts_with(&word.to_ascii_uppercase())
+}
+
 async fn run_agent(agent: &mut Agent, prompts: Option<Vec<Message>>, tx: &EventSink) -> Vec<Message> {
     match prompts {
         Some(prompts) => agent.prompt(prompts, tx).await,
@@ -643,21 +672,22 @@ pub fn read_turns(paths: &crate::config::Paths) -> Vec<TurnRecord> {
 
 impl Module {
     /// Run a chat turn, retrying a reply that failed with a transient error as worker runs do
-    /// (decision D43). A `live` turn's events and retry notices go out as they happen; a turn
-    /// held back shows no notices. Every event is returned, for the turn log and to show a
-    /// held turn after all.
+    /// (decision D43). Its events and retry notices go out as they happen once `shown` lets
+    /// them (decision D101). Every event is returned, for the turn log and to show a turn the
+    /// gate held whole after all.
     async fn run_turn(
         &self,
         agent: &mut Agent,
         prompts: Vec<Message>,
         cause: &PulseId,
-        live: bool,
+        shown: &Shown,
     ) -> (Vec<Message>, Vec<AgentEvent>) {
         let retry = RetryState::default();
         let mut seen = Vec::new();
-        let mut added = self.run_once(agent, Some(prompts), cause, live, &mut seen).await;
+        let mut added = self.run_once(agent, Some(prompts), cause, shown, &mut seen).await;
         let mut batch = 0;
         loop {
+            let live = shown.open();
             let notify = |notice| {
                 if live {
                     self.retry_notice(notice, cause);
@@ -665,45 +695,66 @@ impl Module {
             };
             let Next::Retry { delay_ms } = retry.after_run(&self.retry, &added[batch..], notify) else { break };
             if !nypi_ai::retry::back_off(delay_ms, &agent.abort_signal()).await {
-                if let Some(notice) = retry.cancelled().filter(|_| live) {
+                if let Some(notice) = retry.cancelled().filter(|_| shown.open()) {
                     self.retry_notice(notice, cause);
                 }
                 break;
             }
             crate::retry::drop_failed_reply(agent);
             batch = added.len();
-            added.extend(self.run_once(agent, None, cause, live, &mut seen).await);
+            added.extend(self.run_once(agent, None, cause, shown, &mut seen).await);
         }
         (added, seen)
     }
 
     /// One agent run: from `prompts`, or continued from the transcript when there are none.
+    /// Its events go out as `shown` says; a gated turn's are held until its reply is clearly
+    /// not `SKIP`, then the held ones go out together and the rest as they come (decision D101).
     async fn run_once(
         &self,
         agent: &mut Agent,
         prompts: Option<Vec<Message>>,
         cause: &PulseId,
-        live: bool,
+        shown: &Shown,
         seen: &mut Vec<AgentEvent>,
     ) -> Vec<Message> {
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-        if !live {
-            let added = run_agent(agent, prompts, &tx).await;
-            drop(tx);
-            seen.extend(std::iter::from_fn(|| rx.try_recv().ok()));
-            return added;
-        }
         let (out, inspector, cause) = (self.out.clone(), self.inspector.clone(), cause.clone());
-        let mut plane = crate::board_link::PlaneReporter::new(self.board.clone(), "chat", cause.0.clone());
+        let (shown, preempted) = (shown.clone(), self.preempted.clone());
+        let mut plane = crate::board_link::PlaneReporter::new(self.board.clone(), "chat", cause.0.clone())
+            .describe(shown.origin.clone(), agent.config.model.id.clone());
         let forwarder = tokio::spawn(async move {
             let mut kept = Vec::new();
-            while let Some(event) = rx.recv().await {
+            let mut held = Vec::new();
+            let mut text = String::new();
+            let mut emit = |event: AgentEvent| {
                 inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
                 plane.observe(&event);
-                kept.push(event.clone());
                 let _ = out.send(ModuleEvent::Chat { event });
+            };
+            while let Some(event) = rx.recv().await {
+                kept.push(event.clone());
+                if let Some(gate) = shown.gate.as_ref().filter(|gate| !gate.load(Ordering::SeqCst)) {
+                    if let AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } = &event {
+                        text.push_str(delta);
+                    }
+                    held.push(event);
+                    if may_be_skip(&text) || preempted.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    gate.store(true, Ordering::SeqCst);
+                    held.drain(..).for_each(&mut emit);
+                    continue;
+                }
+                emit(event);
             }
-            plane.finish();
+            // Nothing of a turn still held went out, so there is nothing to end.
+            if shown.open() {
+                match preempted.load(Ordering::SeqCst) {
+                    true => plane.cancel(),
+                    false => plane.finish(),
+                }
+            }
             kept
         });
         let added = run_agent(agent, prompts, &tx).await;
@@ -802,7 +853,8 @@ impl Module {
         prompts.push(message);
         agent.config.system_prompt = self.system_prompt();
 
-        let (added, seen) = self.run_turn(agent, prompts, &pulse, true).await;
+        let shown = Shown { origin: "the user".into(), gate: None };
+        let (added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
         trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
 
@@ -898,9 +950,9 @@ impl Module {
         );
     }
 
-    /// Tell the user what the Principal asked (decision D84), in chat's own words. The turn
-    /// runs unseen and is shown only when chat has something to say, not `SKIP`. Returns the
-    /// stimulus when an user's message stopped the turn.
+    /// Tell the user what the Principal asked (decision D84), in chat's own words. The reply
+    /// streams as it is written once it is clearly not `SKIP` (decision D101); a `SKIP` shows
+    /// nothing. Returns the stimulus when a message of the user's stopped the turn.
     async fn convey(&mut self, agent: &mut Agent, stimulus: Stimulus) -> Option<Stimulus> {
         let cause = self.bus.publish(
             PulseSource::module(crate::principal::PRINCIPAL_MODULE),
@@ -911,9 +963,14 @@ impl Module {
         agent.config.system_prompt = self.system_prompt();
         let before = agent.messages.clone();
         let note = Message::user_text(stimulus_note(&stimulus));
-        let (added, seen) = self.run_turn(agent, vec![note], &cause, false).await;
+        let shown = Shown { origin: format!("the Principal: {}", stimulus.headline), gate: Some(Arc::default()) };
+        let (added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
         if self.preempted.load(Ordering::SeqCst) {
             agent.messages = before;
+            // What had begun to show is not the reply: interfaces take it away (decision D101).
+            if shown.open() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
             return Some(stimulus);
         }
         trim_history(&mut agent.messages, self.history);
@@ -942,9 +999,12 @@ impl Module {
         if skipped {
             return None;
         }
-        for event in seen {
-            self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
-            let _ = self.out.send(ModuleEvent::Chat { event });
+        // A short reply the gate held to the end (it might have been `SKIP`) goes out now.
+        if !shown.open() {
+            for event in seen {
+                self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
+                let _ = self.out.send(ModuleEvent::Chat { event });
+            }
         }
         let pulse = self.bus.publish(
             PulseSource::module(CHAT_MODULE),
@@ -1210,6 +1270,17 @@ fn trim_history(messages: &mut Vec<Message>, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stimulus's reply is held only while it could still be `SKIP` (decision D101).
+    #[test]
+    fn a_reply_is_held_only_while_it_may_be_skip() {
+        for held in ["", "  ", "\n", "S", "sk", "SKI", "SKIP", "SKIP.", " (skip)"] {
+            assert!(may_be_skip(held), "{held:?}");
+        }
+        for shown in ["T", "The", "Sure", "Skipping the", "SKIP but", "skip it now", "Hi", "SKIPPED"] {
+            assert!(!may_be_skip(shown), "{shown:?}");
+        }
+    }
 
     #[test]
     fn trimming_keeps_tool_calls_with_their_results() {

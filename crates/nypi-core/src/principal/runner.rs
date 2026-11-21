@@ -533,6 +533,11 @@ impl Runner {
         self.publish(Some(&activation));
         let mut suspended_by: Option<String> = None;
         let mut nudged = false;
+        // One reporter for the whole activation, so the board keeps all it wrote (decision D101).
+        let origin = format!("{} · {}", activation.priority.label(), activation.topic);
+        let mut plane =
+            crate::board_link::PlaneReporter::new(self.parts.board.clone(), "principal", activation.id.clone())
+                .describe(origin, agent.config.model.id.clone());
         loop {
             let (tx, events) = mpsc::unbounded_channel::<AgentEvent>();
             let logger = tokio::spawn(log_steps(
@@ -541,7 +546,7 @@ impl Runner {
                 activation.steps.clone(),
                 self.status.clone(),
                 events,
-                crate::board_link::PlaneReporter::new(self.parts.board.clone(), "principal", activation.id.clone()),
+                plane,
             ));
             let handle = agent.handle();
             let added = {
@@ -574,7 +579,10 @@ impl Runner {
                 }
             };
             drop(tx);
-            let _ = logger.await;
+            plane = match logger.await {
+                Ok(plane) => plane,
+                Err(_) => crate::board_link::PlaneReporter::new(None, "principal", activation.id.clone()),
+            };
             for message in &added {
                 if let Message::Assistant(reply) = message {
                     activation.tokens += reply.usage.input + reply.usage.output;
@@ -607,7 +615,11 @@ impl Runner {
         activation.messages = std::mem::take(&mut agent.messages);
         self.agent = Some(agent);
         *self.current.lock().unwrap() = None;
-        crate::board_link::PlaneReporter::new(self.parts.board.clone(), "principal", activation.id.clone()).finish();
+        match suspended_by {
+            // Set aside: what it wrote waits with it, and the user's activation takes the board.
+            Some(_) => plane.cancel(),
+            None => plane.finish(),
+        }
         match suspended_by {
             Some(by) => self.suspend(activation, by),
             None => self.finish(activation),
@@ -831,7 +843,7 @@ pub(super) async fn log_steps(
     status: Arc<Mutex<PrincipalStatus>>,
     mut events: mpsc::UnboundedReceiver<AgentEvent>,
     mut plane: crate::board_link::PlaneReporter,
-) {
+) -> crate::board_link::PlaneReporter {
     let counted = |count: usize| {
         let mut status = status.lock().unwrap();
         if let Some(active) = status.active.as_mut().filter(|active| active.id == id) {
@@ -901,4 +913,5 @@ pub(super) async fn log_steps(
             _ => {}
         }
     }
+    plane
 }

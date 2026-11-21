@@ -119,7 +119,7 @@ impl Board {
             paths,
             token,
             csrf: uuid::Uuid::new_v4().simple().to_string(),
-            hub: Hub::default(),
+            hub: Hub::new(scrubber.clone()),
             day: Mutex::new(Day::new()),
             acknowledged: Mutex::new(acknowledged),
             now: watch::Sender::new(Arc::new(Now::default())),

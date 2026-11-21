@@ -112,6 +112,7 @@ async fn a_chat_turn_in_flight_is_reported_to_the_board() {
     let (chat, _events) = nypi_core::chat::start(runtime, options).unwrap();
     // The link says hello first; then the turn.
     let mut steps: Vec<(String, String)> = Vec::new();
+    let (mut flights, mut written, mut ended) = (Vec::new(), String::new(), None);
     let mut said = false;
     while steps.last().is_none_or(|(step, _)| step != "idle") {
         let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
@@ -122,9 +123,71 @@ async fn a_chat_turn_in_flight_is_reported_to_the_board() {
                 chat.say("good morning");
             }
             LinkUp::Plane { plane, step, tail, .. } if plane == "chat" => steps.push((step, tail)),
+            LinkUp::Flight { flight, whole } if flight.plane == "chat" => flights.push((flight, whole)),
+            LinkUp::FlightDelta { plane, delta, thinking: false, .. } if plane == "chat" => written.push_str(&delta),
+            LinkUp::FlightEnd { plane, cancelled, .. } if plane == "chat" => ended = Some(cancelled),
             _ => {}
         }
     }
     assert!(steps.iter().any(|(step, tail)| step == "Writing" && tail.contains("Good morning")), "{steps:?}");
     assert_eq!(steps.last().unwrap().0, "idle");
+    // And all it wrote, piece by piece, after the flight began (decision D101).
+    assert_eq!(flights.len(), 1, "{flights:?}");
+    let (flight, whole) = &flights[0];
+    assert!(!whole && flight.origin == "the user" && flight.model == "faux-1", "{flight:?}");
+    assert_eq!(format!("{}{written}", flight.text), "Good morning to you.");
+    assert_eq!(ended, Some(false));
+}
+
+/// A viewer who begins to watch a run in the middle of a reply is sent the reply as far as it
+/// was written, whole (decision D101).
+#[tokio::test]
+async fn watching_a_run_mid_reply_is_told_the_reply_so_far() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.board_socket().parent().unwrap()).unwrap();
+    let board = tokio::net::UnixListener::bind(paths.board_socket()).unwrap();
+    let held = std::sync::Arc::new(tokio::sync::Notify::new());
+    let faux = FauxProvider::new(vec![FauxResponse {
+        steps: vec![
+            nypi_ai::providers::faux::FauxStep::Thinking("Look first.".into()),
+            nypi_ai::providers::faux::FauxStep::Text("Half of ".into()),
+            nypi_ai::providers::faux::FauxStep::Hold(held.clone()),
+            nypi_ai::providers::faux::FauxStep::Text("the reply.".into()),
+        ],
+        stop_reason: nypi_ai::StopReason::Stop,
+        error: None,
+    }]);
+    let mut runtime = runtime(home.path(), work.path(), &faux);
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), board.accept()).await.unwrap().unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut next = async || -> Framed<LinkUp> {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let hello = next().await;
+    let (sink, _events) = mpsc::unbounded_channel();
+    let running = tokio::spawn(async move { runtime.prompt("write it", &sink).await.unwrap() });
+    // Unwatched, only the first piece of each kind comes up; once it does, a viewer arrives.
+    loop {
+        if let LinkUp::Event { event } = next().await.message
+            && event["event"]["event"]["type"] == "text_delta"
+        {
+            break;
+        }
+    }
+    let watch = Framed { ch: hello.ch.clone(), message: LinkDown::Watch { deltas: true } };
+    write.write_all(format!("{}\n", serde_json::to_string(&watch).unwrap()).as_bytes()).await.unwrap();
+    let flight = loop {
+        if let LinkUp::Flight { flight, whole: true } = next().await.message {
+            break flight;
+        }
+    };
+    assert_eq!(
+        (flight.plane.as_str(), flight.thinking.as_str(), flight.text.as_str()),
+        ("worker", "Look first.", "Half of ")
+    );
+    held.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), running).await.unwrap().unwrap();
 }

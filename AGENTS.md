@@ -61,7 +61,9 @@ never edit that tree.
   to the board through the process's board link (`PlaneReporter`); a new plane does the same.
 - The board shows the planes from what they keep on disk (decision D86): it reads, and acts only through the
   actions in `nypi-board-proto`. Every answer of its API and event of its stream goes through `Board::scrub`; a new
-  endpoint must too.
+  endpoint must too. Text that streams in pieces (a reply to the board or to Telegram) is scrubbed with a
+  `StreamScrub` as it comes, since scrubbing each piece alone misses a secret split between two (decision D101); what
+  a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
   `Port`. What a channel takes from outside the user (the inbound webhook) is saved as material and given to the

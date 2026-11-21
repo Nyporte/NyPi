@@ -7,7 +7,8 @@
 //!
 //! What differs on the wire: records from a module carry `"module": "chat"` or `"worker"`;
 //! `chat_settled` ends a chat reply (`working` says whether a task is still running, and so
-//! whether an `agent_settled` will follow); `task_started` begins a worker task; `user_said` is
+//! whether an `agent_settled` will follow); `chat_cancelled` takes back a reply that had begun to
+//! show and was set aside for the user's message (decision D101); `task_started` begins a worker task; `user_said` is
 //! a message of the user's as it was taken, for interfaces that show what others said. A prompt
 //! that is not the user's words (`"source"`) skips chat: a fired schedule's prompt and webhook
 //! material wake the Principal (`P1`), an idle pass and a goal review are its idle time (`P2`),
@@ -488,6 +489,10 @@ pub async fn serve(
                             "type": "chat_settled", "reply": text, "pulse": pulse, "working": working,
                             "stimulus": stimulus,
                         }));
+                    }
+                    // A reply that had begun to show was set aside for the user's message (D101).
+                    ModuleEvent::ChatCancelled => {
+                        let _ = out.send(json!({ "type": "chat_cancelled" }));
                     }
                     ModuleEvent::ChatFailed { error, delegated } => {
                         let working = chat.pool().running() > 0;

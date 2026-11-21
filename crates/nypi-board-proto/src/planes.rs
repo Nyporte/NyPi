@@ -37,16 +37,84 @@ pub struct ChatCard {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlaneLive {
-    /// `chat` or `principal`.
+    /// `chat`, `principal`, or `worker` (a task's run).
     pub plane: String,
-    /// The activation (`a-...`), or the pulse of chat's turn.
+    /// The activation (`a-...`), the pulse of chat's turn, or the board's name for the
+    /// process running the task.
     pub id: String,
     /// `Thinking`, `Writing`, `Reading <tool>`, `Calling <tool>`, or `idle`.
     pub step: String,
     /// The end of the text being written.
     pub tail: String,
     pub at: String,
+    /// Everything written so far in the turn, activation, or task's reply (decision D101), so a
+    /// page opened in the middle shows it at once: what it answers, the model, when it began,
+    /// its reasoning (`thinking_now` while that is being written), its reply, and its tool calls.
+    pub origin: String,
+    pub model: String,
+    pub started_at: String,
+    pub thinking: String,
+    pub thinking_now: bool,
+    pub text: String,
+    pub tools: Vec<ToolLive>,
+    /// How many pieces it has taken in. A `planeDelta` or `planeTool` event whose `seq` is not
+    /// above this is already in it.
+    pub seq: u64,
 }
+
+/// One tool call of a plane's or a task's reply under way (decision D101).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolLive {
+    pub call_id: String,
+    pub name: String,
+    pub summary: String,
+    /// `running`, `ok`, or `failed`.
+    pub status: String,
+    pub duration_ms: Option<u64>,
+}
+
+impl PlaneLive {
+    /// Take in a piece of reasoning or reply text that arrived as event `seq`. Returns false
+    /// when the piece is already in it.
+    pub fn take_delta(&mut self, seq: u64, thinking: bool, text: &str) -> bool {
+        if seq <= self.seq {
+            return false;
+        }
+        self.seq = seq;
+        self.thinking_now = thinking;
+        if thinking {
+            self.thinking.push_str(text);
+            self.step = "Thinking".into();
+        } else {
+            self.text.push_str(text);
+            self.step = "Writing".into();
+            self.tail.push_str(text);
+            let chars = self.tail.chars().count();
+            if chars > TAIL_CHARS {
+                self.tail = self.tail.chars().skip(chars - TAIL_CHARS).collect();
+            }
+        }
+        true
+    }
+
+    /// Take in a tool call that began or finished, as event `seq`.
+    pub fn take_tool(&mut self, seq: u64, tool: &ToolLive) -> bool {
+        if seq <= self.seq {
+            return false;
+        }
+        self.seq = seq;
+        self.thinking_now = false;
+        match self.tools.iter_mut().find(|known| known.call_id == tool.call_id) {
+            Some(known) => *known = tool.clone(),
+            None => self.tools.push(tool.clone()),
+        }
+        true
+    }
+}
+
+/// How much of the reply's end `tail` keeps.
+pub const TAIL_CHARS: usize = 600;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

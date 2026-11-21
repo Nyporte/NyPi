@@ -189,6 +189,7 @@ sequenceDiagram
   4. **当前激活轨迹与恢复增量**。
 - **长期目标项目管理（`campaign.rs`）**：多步目标在 `goals.md` 上绑定 `vault: 10-projects/<slug>`，由 `Principal` 维护 `plan.md`（目标、里程碑状态 `[ ] / [~] / [!] / [x]`、关键决策、关联笔记）。所有归属该目标的任务运行时都会在工作区上方置顶看到最新的 `<project_plan>`。空闲期按**双时钟**推进：临近或逾期截止日优先，其次推进最久未动过的活跃目标。
 - **防静默收尾硬约束**：任何非空闲激活结束时，若既没派/改任务、没改存储、没调 `stimulate_chat`，也没调 `conclude_activation` 写明无需动作的理由，宿主会自动追问一次强制收尾。
+- **转述也是流式的（D101）**：`Chat` 转述 `Principal` 的 `stimulate_chat` 时，只在回复仍可能是 `SKIP`（尚无文字，或只是 `S`/`SK`/`SKI`/`SKIP` 的开头）时暂存事件；一旦确定不是 `SKIP` 就立刻放出已暂存的内容并逐字流式输出，`SKIP` 则什么也不显示。用户在转述途中开口时，已开始显示的转述以 `chat_cancelled` 撤回（TUI 移除气泡、Telegram 删除消息、看板丢弃该轮），待回答完用户后重新转述。Telegram 中 `Chat` 的回复先发一条带光标 `▍` 的消息，之后每秒至多编辑一次（`editMessageText`，遵守 `429` 的 `retry_after`），超长时在下一条消息续写，结束时最后编辑一次去掉光标，绝不重复发送。
 
 ### 3. 第三层：`TaskPool`、`Worker`、`Specialist` 与证据核验（`task_pool.rs`、`evidence.rs`）
 - **并发隔离执行**：任务池支持最多 `tasks.maxConcurrent` 个任务并行运行。常驻通道 `Lane::Own` 在切换不同设备或项目目录时自动开启新会话防止跨项目上下文污染；并发超出的任务走独立运行环境的 `Lane::Beside`（MCP 放在后台协程连接，不阻塞派单）。
@@ -260,7 +261,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 
 ### 2. 全透明实时 Web 看板（`nypi board`）
 独立进程运行（由 `supervisor` 守护，默认仅监听本机，支持带一次性 Token 链接局域网/Tailscale 手机访问），前端为编译内嵌的 Leptos WebAssembly 应用：
-- **`Now` 首页**：顶部集中处理待审批请求、受阻任务与告警；下方并排展示 **`Chat`、`Principal`、`Tasks & Campaigns` 三平面实时状态卡**（含正在思考/读取/撰写的流式文字尾巴 `PlaneReporter`）及按目标归组的任务树。
+- **`Now` 首页**：顶部集中处理待审批请求、受阻任务与告警；下方并排展示 **`Chat`、`Principal`、`Tasks & Campaigns` 三平面实时状态卡**（`PlaneReporter` 把正在进行的整轮内容实时推上看板：思考、回复正文与每次工具调用，D101；中途打开页面也能看到已写出的全部内容，之后的增量按 `seq` 编号接续；每段增量经 `StreamScrub` 流式脱敏，跨两段拆开的密钥也不会露出）及按目标归组的任务树。
 - **`Chat` 页（`/chat`）**：逐轮展示对话来源、设备焦点、召回的记忆、思考过程、每次只读工具耗时与超时标记、发出的信号胶囊（点击直达对应激活）、进行中轮次的实时步骤，以及网页直接发消息入口。
 - **`Principal` 与 `Activation` 详情页（`/principal`、`/activation/:id`）**：查看当前激活栈（活跃、挂起、排队），点开任意一次激活可看完整预装资料包 `<briefing_pack>`、每步工具调用、挂起与恢复横幅、收尾处置标签。
 - **`Task` 详情页（`/task/:id`）**：折叠查看所属目标的 `plan.md` 与工作区三件套（`brief.md`、`findings.md`、`report.md`）、宿主证据清单、绿色/琥珀色 `[tN]` 引证徽章、未验证修改警告、`Principal` 历次验收结论及随时叫停/插话按钮。

@@ -38,11 +38,8 @@ pub fn ChatPage() -> impl IntoView {
             to_bottom(follow);
         }
         LiveEvent::Plane { live } if live.plane == "chat" => to_bottom(near_bottom()),
-        LiveEvent::Plane { .. }
-        | LiveEvent::Now { .. }
-        | LiveEvent::Task { .. }
-        | LiveEvent::Delta { .. }
-        | LiveEvent::Activation { .. } => {}
+        LiveEvent::PlaneDelta { plane, .. } if plane == "chat" => to_bottom(near_bottom()),
+        _ => {}
     });
     let turns = Memo::new(move |_| {
         let show = show_skipped.get();

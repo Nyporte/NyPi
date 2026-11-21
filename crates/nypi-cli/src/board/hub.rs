@@ -5,10 +5,15 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use nypi_board_proto::{PlaneLive, Process, Step, TaskRef};
-use nypi_core::board_link::{LinkDown, LinkTask, LinkUp};
+use std::sync::Arc;
+
+use nypi_board_proto::{PlaneLive, Process, Step, TaskRef, ToolLive};
+use nypi_core::board_link::{Flight, FlightTool, LinkDown, LinkTask, LinkUp};
+use nypi_vault::secrets::{LiveScrubber, SecretScrubber, StreamScrub};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
+
+pub use nypi_core::board_link::argument_summary;
 
 /// How much of the reply being written a live card keeps.
 const TAIL: usize = 1200;
@@ -24,8 +29,97 @@ pub enum Change {
     Delta { process: String, text: String },
     /// Something happened in the process's run that its task's story shows.
     Story { process: String },
-    /// What chat or the Principal is doing this moment (decision D88).
+    /// What chat, the Principal, or a task's run is doing this moment, with all it wrote
+    /// (decisions D88 and D101). A task's (`worker`) is named by the process running it.
     Plane(PlaneLive),
+    /// A piece of what one of them is writing, scrubbed (decision D101).
+    Flight(FlightChange),
+}
+
+/// What changed in a reply under way (decision D101).
+#[derive(Clone, Debug)]
+pub enum FlightChange {
+    Delta { plane: String, id: String, seq: u64, thinking: bool, text: String },
+    Tool { plane: String, id: String, seq: u64, tool: ToolLive },
+    End { plane: String, id: String, cancelled: bool },
+}
+
+impl FlightChange {
+    /// The plane, and the activation, turn, or process, it belongs to.
+    pub fn of(&self) -> (&str, &str) {
+        match self {
+            FlightChange::Delta { plane, id, .. }
+            | FlightChange::Tool { plane, id, .. }
+            | FlightChange::End { plane, id, .. } => (plane, id),
+        }
+    }
+}
+
+/// A reply under way as viewers see it: everything it wrote, scrubbed as it streams, so a
+/// secret split between two pieces is never shown in part (decision D101).
+struct Flying {
+    live: PlaneLive,
+    thinking: StreamScrub,
+    text: StreamScrub,
+}
+
+impl Flying {
+    fn new(flight: &Flight, scrubber: &SecretScrubber) -> Flying {
+        let mut flying = Flying {
+            live: PlaneLive {
+                plane: flight.plane.clone(),
+                id: flight.id.clone(),
+                origin: scrubber.scrub(&flight.origin),
+                model: flight.model.clone(),
+                started_at: flight.started_at.clone(),
+                at: now(),
+                step: "Thinking".into(),
+                ..Default::default()
+            },
+            thinking: StreamScrub::default(),
+            text: StreamScrub::default(),
+        };
+        flying.live.thinking = flying.thinking.push(scrubber, &flight.thinking);
+        flying.live.text = flying.text.push(scrubber, &flight.text);
+        flying.live.tools = flight.tools.iter().map(|tool| tool_live(tool, scrubber)).collect();
+        flying.live.tail = tail_of(&flying.live.text);
+        flying
+    }
+
+    /// A piece of reasoning or reply; returns its change for viewers.
+    fn delta(&mut self, scrubber: &SecretScrubber, thinking: bool, piece: &str) -> FlightChange {
+        let stream = if thinking { &mut self.thinking } else { &mut self.text };
+        let text = stream.push(scrubber, piece);
+        let seq = self.live.seq + 1;
+        self.live.take_delta(seq, thinking, &text);
+        self.live.at = now();
+        FlightChange::Delta { plane: self.live.plane.clone(), id: self.live.id.clone(), seq, thinking, text }
+    }
+
+    fn tool(&mut self, tool: ToolLive) -> FlightChange {
+        let seq = self.live.seq + 1;
+        self.live.take_tool(seq, &tool);
+        FlightChange::Tool { plane: self.live.plane.clone(), id: self.live.id.clone(), seq, tool }
+    }
+
+    fn end(&self, cancelled: bool) -> FlightChange {
+        FlightChange::End { plane: self.live.plane.clone(), id: self.live.id.clone(), cancelled }
+    }
+}
+
+fn tool_live(tool: &FlightTool, scrubber: &SecretScrubber) -> ToolLive {
+    ToolLive {
+        call_id: tool.call_id.clone(),
+        name: tool.name.clone(),
+        summary: scrubber.scrub(&tool.summary),
+        status: tool.status.clone(),
+        duration_ms: tool.duration_ms,
+    }
+}
+
+fn tail_of(text: &str) -> String {
+    let chars = text.chars().count();
+    text.chars().skip(chars.saturating_sub(nypi_board_proto::TAIL_CHARS)).collect()
 }
 
 /// A tool call waiting for the owner, as a link reported it.
@@ -48,6 +142,8 @@ struct Link {
     /// The step an approval interrupted, restored when it closes.
     before_approval: Option<Step>,
     watchers: usize,
+    /// The reply its run is writing, while someone watches (decision D101).
+    flight: Option<Flying>,
 }
 
 #[derive(Default)]
@@ -57,7 +153,7 @@ struct State {
     /// Viewers watching every process (the home screen).
     everyone: usize,
     /// What each plane is doing, while a turn or activation is in flight, and from which link.
-    planes: BTreeMap<String, (String, PlaneLive)>,
+    planes: BTreeMap<String, (String, Flying)>,
 }
 
 impl State {
@@ -69,6 +165,8 @@ impl State {
 pub struct Hub {
     state: Mutex<State>,
     changes: broadcast::Sender<Change>,
+    /// The secret store's, as it reads now: what streams in is scrubbed here, piece by piece.
+    scrubber: Arc<LiveScrubber>,
 }
 
 /// How an action reached a process.
@@ -83,7 +181,7 @@ pub enum Reach {
 
 impl Default for Hub {
     fn default() -> Self {
-        Hub { state: Mutex::default(), changes: broadcast::channel(4096).0 }
+        Hub::new(Arc::new(LiveScrubber::fixed(SecretScrubber::default())))
     }
 }
 
@@ -92,6 +190,10 @@ fn now() -> String {
 }
 
 impl Hub {
+    pub fn new(scrubber: Arc<LiveScrubber>) -> Hub {
+        Hub { state: Mutex::default(), changes: broadcast::channel(4096).0, scrubber }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
     }
@@ -127,7 +229,7 @@ impl Hub {
             run_started: None,
             dropped: 0,
         };
-        let link = Link { process, down, approvals: BTreeMap::new(), before_approval: None, watchers: 0 };
+        let link = Link { process, down, approvals: BTreeMap::new(), before_approval: None, watchers: 0, flight: None };
         state.links.insert(id.clone(), link);
         id
     }
@@ -142,9 +244,15 @@ impl Hub {
         self.changed(Change::Stored);
     }
 
-    /// What a plane (`chat`, `principal`) is doing now, while it is in flight.
+    /// What a plane (`chat`, `principal`) is doing now, with all it wrote, while it is in flight.
     pub fn plane(&self, plane: &str) -> Option<PlaneLive> {
-        self.state.lock().unwrap().planes.get(plane).map(|(_, live)| live.clone())
+        self.state.lock().unwrap().planes.get(plane).map(|(_, flying)| flying.live.clone())
+    }
+
+    /// The reply the process's run is writing, as far as a viewer has seen it (decision D101).
+    pub fn flight(&self, process: &str) -> Option<PlaneLive> {
+        let state = self.state.lock().unwrap();
+        state.links.get(process).and_then(|link| link.flight.as_ref()).map(|flying| flying.live.clone())
     }
 
     pub fn processes(&self) -> Vec<Process> {
@@ -168,17 +276,11 @@ impl Hub {
     /// Take in one message from a process's link.
     pub fn apply(&self, id: &str, message: LinkUp) {
         let mut changes = Vec::new();
-        if let LinkUp::Plane { plane, id: activation, step, tail } = message {
-            let live = PlaneLive { plane: plane.clone(), id: activation, step, tail, at: now() };
-            let mut state = self.state.lock().unwrap();
-            if live.step == "idle" {
-                state.planes.remove(&plane);
-            } else {
-                state.planes.insert(plane, (id.to_string(), live.clone()));
-            }
-            drop(state);
-            return self.changed(Change::Plane(live));
-        }
+        let scrubber = self.scrubber.current();
+        let message = match self.apply_plane(id, message, &scrubber) {
+            Ok(change) => return self.changed(change),
+            Err(message) => *message,
+        };
         {
             let mut state = self.state.lock().unwrap();
             let everyone = state.everyone > 0;
@@ -207,11 +309,18 @@ impl Hub {
                 LinkUp::Event { event } if !link.approvals.is_empty() && link.before_approval.is_some() => {
                     let held =
                         std::mem::replace(&mut link.process.step, link.before_approval.take().unwrap_or_default());
-                    changes.extend(step(link, &event, watched));
+                    changes.extend(step(link, &event, watched, &scrubber));
                     let after = std::mem::replace(&mut link.process.step, held);
                     link.before_approval = Some(after);
                 }
-                LinkUp::Event { event } => changes.extend(step(link, &event, watched)),
+                LinkUp::Event { event } => changes.extend(step(link, &event, watched, &scrubber)),
+                // A run's reply, told whole when a viewer began to watch (decision D101).
+                LinkUp::Flight { flight, .. } if flight.plane == "worker" => {
+                    let mut flying = Flying::new(&flight, &scrubber);
+                    flying.live.id = id.to_string();
+                    changes.push(Change::Plane(flying.live.clone()));
+                    link.flight = Some(flying);
+                }
                 LinkUp::Pulse { pulse } => {
                     let kind = pulse["payload"]["kind"].as_str().unwrap_or_default();
                     if matches!(kind, "runSettled" | "alert" | "triggered") {
@@ -269,11 +378,77 @@ impl Hub {
                 }
                 // The link's reader takes the card away (`board::link`).
                 LinkUp::Bye => {}
-                LinkUp::Plane { .. } => {}
+                LinkUp::Plane { .. }
+                | LinkUp::Flight { .. }
+                | LinkUp::FlightDelta { .. }
+                | LinkUp::FlightTool { .. }
+                | LinkUp::FlightEnd { .. } => {}
             }
         }
         for change in changes {
             self.changed(change);
+        }
+    }
+
+    /// Take in what a plane (chat, the Principal) reports of its turn or activation: its step
+    /// (decision D88) and all it writes (decision D101). Hands back any other message.
+    fn apply_plane(&self, from: &str, message: LinkUp, scrubber: &SecretScrubber) -> Result<Change, Box<LinkUp>> {
+        let mut state = self.state.lock().unwrap();
+        match message {
+            LinkUp::Plane { plane, id, step, tail } => {
+                if step == "idle" {
+                    let ended = state.planes.remove(&plane).map(|(_, flying)| flying.live);
+                    let at = now();
+                    return Ok(Change::Plane(PlaneLive { plane, id, step, at, ..ended.unwrap_or_default() }));
+                }
+                let flying = state.planes.entry(plane.clone()).or_insert_with(|| {
+                    (
+                        from.to_string(),
+                        Flying::new(&Flight { plane: plane.clone(), id: id.clone(), ..Default::default() }, scrubber),
+                    )
+                });
+                if flying.1.live.id != id {
+                    flying.1 = Flying::new(&Flight { plane, id, ..Default::default() }, scrubber);
+                }
+                flying.0 = from.to_string();
+                let live = &mut flying.1.live;
+                live.step = step;
+                // The text itself comes piece by piece; an older hub's tail is all there is.
+                if live.text.is_empty() {
+                    live.tail = scrubber.scrub(&tail);
+                }
+                live.at = now();
+                Ok(Change::Plane(live.clone()))
+            }
+            LinkUp::Flight { flight, whole } if flight.plane != "worker" => {
+                let fresh = match state.planes.get(&flight.plane) {
+                    Some((_, known)) => whole || known.live.id != flight.id,
+                    None => true,
+                };
+                if fresh {
+                    state.planes.insert(flight.plane.clone(), (from.to_string(), Flying::new(&flight, scrubber)));
+                }
+                Ok(Change::Plane(state.planes[&flight.plane].1.live.clone()))
+            }
+            LinkUp::FlightDelta { plane, id, thinking, delta } => {
+                match state.planes.get_mut(&plane).filter(|(_, flying)| flying.live.id == id) {
+                    Some((_, flying)) => Ok(Change::Flight(flying.delta(scrubber, thinking, &delta))),
+                    None => Ok(Change::Now),
+                }
+            }
+            LinkUp::FlightTool { plane, id, tool } => {
+                match state.planes.get_mut(&plane).filter(|(_, flying)| flying.live.id == id) {
+                    Some((_, flying)) => Ok(Change::Flight(flying.tool(tool_live(&tool, scrubber)))),
+                    None => Ok(Change::Now),
+                }
+            }
+            LinkUp::FlightEnd { plane, id, cancelled } => {
+                if state.planes.get(&plane).is_some_and(|(_, flying)| flying.live.id == id) {
+                    state.planes.remove(&plane);
+                }
+                Ok(Change::Flight(FlightChange::End { plane, id, cancelled }))
+            }
+            other => Err(Box::new(other)),
         }
     }
 
@@ -331,8 +506,9 @@ fn set_task(link: &mut Link, task: Option<LinkTask>) {
 }
 
 /// Move the process's step along with one runtime event (`RuntimeEvent` JSON).
-fn step(link: &mut Link, event: &Value, watched: bool) -> Vec<Change> {
+fn step(link: &mut Link, event: &Value, watched: bool, scrubber: &SecretScrubber) -> Vec<Change> {
     let id = link.process.id.clone();
+    let flight = &mut link.flight;
     let process = &mut link.process;
     let story = Change::Story { process: id.clone() };
     let since = now();
@@ -349,6 +525,18 @@ fn step(link: &mut Link, event: &Value, watched: bool) -> Vec<Change> {
                 }
                 "message_start" if event["message"]["role"] == "assistant" => {
                     process.step = waiting();
+                    // A new reply: what the last one wrote is in the story now.
+                    if let Some(flying) = flight.as_mut() {
+                        let tools = std::mem::take(&mut flying.live.tools);
+                        let mut fresh = Flying::new(
+                            &Flight { plane: "worker".into(), id: id.clone(), ..Default::default() },
+                            scrubber,
+                        );
+                        fresh.live.tools = tools;
+                        fresh.live.seq = flying.live.seq;
+                        *flying = fresh;
+                        return vec![Change::Now, Change::Plane(flying.live.clone())];
+                    }
                     vec![Change::Now]
                 }
                 "message_update" => {
@@ -356,15 +544,35 @@ fn step(link: &mut Link, event: &Value, watched: bool) -> Vec<Change> {
                     let text = delta["delta"].as_str().unwrap_or_default();
                     match delta["type"].as_str().unwrap_or_default() {
                         "thinking_delta" => {
+                            let mut changes = Vec::new();
+                            if watched {
+                                let flying = worker_flight(flight, &id, scrubber);
+                                changes.push(Change::Flight(flying.delta(scrubber, true, text)));
+                            }
                             if !matches!(process.step, Step::Thinking { .. }) {
                                 process.step = Step::Thinking { since };
-                                return vec![Change::Now];
+                                changes.push(Change::Now);
                             }
-                            vec![]
+                            changes
                         }
                         "text_delta" => {
-                            let text = if watched { text } else { "" };
+                            // Scrubbed as it streams: a secret split between pieces never shows.
+                            let mut flown = None;
+                            let text = match watched {
+                                true => {
+                                    let change = worker_flight(flight, &id, scrubber).delta(scrubber, false, text);
+                                    let safe = match &change {
+                                        FlightChange::Delta { text, .. } => text.clone(),
+                                        _ => String::new(),
+                                    };
+                                    flown = Some(Change::Flight(change));
+                                    safe
+                                }
+                                false => String::new(),
+                            };
+                            let text = text.as_str();
                             let mut changes = vec![Change::Delta { process: id, text: text.to_string() }];
+                            changes.extend(flown);
                             match &mut process.step {
                                 Step::Writing { tail, .. } => push_tail(tail, text),
                                 step => {
@@ -392,19 +600,45 @@ fn step(link: &mut Link, event: &Value, watched: bool) -> Vec<Change> {
                 }
                 "tool_execution_start" => {
                     let name = event["tool_name"].as_str().unwrap_or_default().to_string();
-                    let summary = argument_summary(&event["arguments"]);
+                    let summary = scrubber.scrub(&argument_summary(&event["arguments"]));
+                    let mut changes = vec![Change::Now, story];
+                    if let Some(flying) = flight.as_mut() {
+                        let call_id = event["call_id"].as_str().unwrap_or_default().to_string();
+                        let tool = ToolLive {
+                            call_id,
+                            name: name.clone(),
+                            summary: summary.clone(),
+                            status: "running".into(),
+                            duration_ms: None,
+                        };
+                        changes.push(Change::Flight(flying.tool(tool)));
+                    }
                     process.step = Step::Tool { since, name, summary };
-                    vec![Change::Now, story]
+                    changes
                 }
                 "tool_execution_end" => {
                     process.step = waiting();
-                    vec![Change::Now, story]
+                    let mut changes = vec![Change::Now, story];
+                    let call_id = event["call_id"].as_str().unwrap_or_default();
+                    if let Some(flying) = flight.as_mut()
+                        && let Some(known) = flying.live.tools.iter().find(|tool| tool.call_id == call_id).cloned()
+                    {
+                        let failed = event["output"]["isError"] == true || event["output"]["is_error"] == true;
+                        let status = if failed { "failed" } else { "ok" }.to_string();
+                        let tool = ToolLive { status, duration_ms: event["duration_ms"].as_u64(), ..known };
+                        changes.push(Change::Flight(flying.tool(tool)));
+                    }
+                    changes
                 }
                 "agent_end" => {
                     process.step = Step::Idle;
                     process.run_started = None;
                     link.before_approval = None;
-                    vec![Change::Now, story, Change::Stored]
+                    let mut changes = vec![Change::Now, story, Change::Stored];
+                    if let Some(flying) = flight.take() {
+                        changes.push(Change::Flight(flying.end(false)));
+                    }
+                    changes
                 }
                 _ => vec![],
             }
@@ -445,6 +679,13 @@ fn step(link: &mut Link, event: &Value, watched: bool) -> Vec<Change> {
     }
 }
 
+/// The run's reply as viewers see it, begun when a viewer first sees it write.
+fn worker_flight<'a>(flight: &'a mut Option<Flying>, process: &str, scrubber: &SecretScrubber) -> &'a mut Flying {
+    flight.get_or_insert_with(|| {
+        Flying::new(&Flight { plane: "worker".into(), id: process.to_string(), ..Default::default() }, scrubber)
+    })
+}
+
 fn push_tail(tail: &mut String, text: &str) {
     tail.push_str(text);
     if tail.len() > TAIL {
@@ -454,22 +695,6 @@ fn push_tail(tail: &mut String, text: &str) {
         }
         tail.drain(..cut);
     }
-}
-
-/// A tool call's arguments in one line: the argument that says what it does.
-pub fn argument_summary(arguments: &Value) -> String {
-    const KEYS: [&str; 10] =
-        ["command", "path", "file_path", "pattern", "query", "url", "task", "goal", "text", "name"];
-    let text = KEYS.iter().find_map(|k| arguments[*k].as_str()).map(str::to_string).unwrap_or_else(|| {
-        let compact = arguments.to_string();
-        if compact == "{}" || compact == "null" { String::new() } else { compact }
-    });
-    let line = text.lines().next().unwrap_or_default();
-    let mut short: String = line.chars().take(140).collect();
-    if short.len() < text.len() {
-        short.push('…');
-    }
-    short
 }
 
 #[cfg(test)]
@@ -507,6 +732,112 @@ mod tests {
         hub.apply(&id, plane("Calling start_task", ""));
         hub.disconnect(&id);
         assert!(hub.plane("principal").is_none(), "its process went away");
+    }
+
+    fn secret_hub() -> Hub {
+        use nypi_vault::secrets::{Handle, Secret};
+        let handle = Handle::parse("cred://api/main").unwrap();
+        let scrubber = SecretScrubber::new([(handle, Secret::new("tok-4f9a-very-secret"))]);
+        Hub::new(Arc::new(LiveScrubber::fixed(scrubber)))
+    }
+
+    fn pieces(changes: &mut broadcast::Receiver<Change>) -> Vec<FlightChange> {
+        std::iter::from_fn(|| changes.try_recv().ok())
+            .filter_map(|change| match change {
+                Change::Flight(flight) => Some(flight),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Everything a plane writes is kept while it is in flight, scrubbed as it streams, so a
+    /// page that opens in the middle has it all and a split secret never shows (decision D101).
+    #[test]
+    fn a_planes_flight_is_kept_whole_and_scrubbed_across_pieces() {
+        let hub = secret_hub();
+        let (down, _sent) = mpsc::unbounded_channel();
+        let id = hub.connect(down);
+        let mut changes = hub.subscribe();
+        let flight = Flight {
+            plane: "chat".into(),
+            id: "pulse-1".into(),
+            origin: "the user".into(),
+            model: "fast".into(),
+            ..Default::default()
+        };
+        hub.apply(&id, LinkUp::Flight { flight: flight.clone(), whole: false });
+        let delta = |thinking: bool, delta: &str| LinkUp::FlightDelta {
+            plane: "chat".into(),
+            id: "pulse-1".into(),
+            thinking,
+            delta: delta.into(),
+        };
+        hub.apply(&id, delta(true, "Look it up."));
+        hub.apply(&id, delta(false, "The key is tok-4f9a-ve"));
+        hub.apply(&id, delta(false, "ry-secret, rotate it."));
+        let tool = FlightTool {
+            call_id: "c1".into(),
+            name: "vault_search".into(),
+            summary: "keys".into(),
+            status: "running".into(),
+            duration_ms: None,
+        };
+        hub.apply(&id, LinkUp::FlightTool { plane: "chat".into(), id: "pulse-1".into(), tool });
+        let live = hub.plane("chat").unwrap();
+        assert_eq!(
+            (live.origin.as_str(), live.model.as_str(), live.thinking.as_str()),
+            ("the user", "fast", "Look it up.")
+        );
+        assert_eq!(live.text, "The key is [REDACTED:cred://api/main], rotate it.");
+        assert_eq!((live.seq, live.tools.len(), live.tools[0].status.as_str()), (4, 1, "running"));
+        let streamed = pieces(&mut changes);
+        let text: String = streamed
+            .iter()
+            .filter_map(|piece| match piece {
+                FlightChange::Delta { thinking: false, text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!text.contains("tok-4f9a"), "{text}");
+        assert_eq!(text, live.text, "the pieces add up to the snapshot");
+
+        // The start of another flight of the same plane does not wipe this one; a whole one does.
+        hub.apply(&id, LinkUp::Flight { flight: flight.clone(), whole: false });
+        assert_eq!(hub.plane("chat").unwrap().seq, 4);
+        hub.apply(&id, LinkUp::Flight { flight: Flight { text: "Again".into(), ..flight }, whole: true });
+        assert_eq!(hub.plane("chat").unwrap().text, "Again");
+        hub.apply(&id, LinkUp::FlightEnd { plane: "chat".into(), id: "pulse-1".into(), cancelled: true });
+        assert!(hub.plane("chat").is_none());
+        assert!(matches!(pieces(&mut changes).last(), Some(FlightChange::End { cancelled: true, .. })));
+    }
+
+    /// A task's reply is followed while someone watches, and told whole when watching begins.
+    #[test]
+    fn a_watched_runs_reply_is_kept_for_its_task_view() {
+        let hub = secret_hub();
+        let (down, _sent) = mpsc::unbounded_channel();
+        let id = hub.connect(down);
+        let catch_up = Flight {
+            plane: "worker".into(),
+            text: "Checking the tok-4f9a".into(),
+            thinking: "hm".into(),
+            ..Default::default()
+        };
+        hub.apply(&id, LinkUp::Flight { flight: catch_up, whole: true });
+        hub.watch(Some(&id), true);
+        let delta = |text: &str| {
+            agent(json!({ "type": "message_update", "event": { "type": "text_delta", "index": 0, "delta": text } }))
+        };
+        hub.apply(&id, delta("-very-secret now"));
+        let live = hub.flight(&id).unwrap();
+        assert_eq!((live.plane.as_str(), live.id.as_str(), live.thinking.as_str()), ("worker", id.as_str(), "hm"));
+        assert_eq!(live.text, "Checking the [REDACTED:cred://api/main] now");
+        hub.apply(&id, agent(json!({ "type": "tool_execution_start", "call_id": "c1", "tool_name": "bash", "arguments": { "command": "ls" } })));
+        hub.apply(&id, agent(json!({ "type": "tool_execution_end", "call_id": "c1", "tool_name": "bash", "output": { "content": [], "isError": false }, "duration_ms": 12 })));
+        let tool = &hub.flight(&id).unwrap().tools[0];
+        assert_eq!((tool.status.as_str(), tool.duration_ms), ("ok", Some(12)));
+        hub.apply(&id, agent(json!({ "type": "agent_end" })));
+        assert!(hub.flight(&id).is_none());
     }
 
     #[test]

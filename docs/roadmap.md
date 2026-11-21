@@ -230,6 +230,12 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | 3. Refinements after D98: every service restarted onto the new binary and a pre-loop rollback guard, `--allow-unsigned` for `--check`, failed automatic updates told, SemVer pre-releases, a pasteable release key; the release workflow's tag check, aarch64 cross-build, and unsigned dry run; the installer's no-release message; both systems' service folders protected and a guard that sees `nypi` by path and after flags; standby batches that read only what changed; relay addresses believed only from loopback; the board's files revalidated by `ETag` (D99) | A3, A4, A5, B6 | done; tested over loopback; the workflows have not run on GitHub yet |
 | 4. One name for the always-on process: `hub.enabled`, `hub.cwd`, and `channels.telegram.enabled` (an old `daemon` section still read), `run/hub.sock`, `run/hub.json`, `logs/hub.log` (an earlier hub's `run/daemon.json` still stopped), the System map's Hub, `hub_refused`, and the webhook on 7683 apart from the relay (D100) | B6 | done; tested with the faux provider and over loopback |
 
+## V5: streaming, the workspace, and the macOS app ([v5-app-and-streaming-plan.md](v5-app-and-streaming-plan.md))
+
+| Part | Serves | Status |
+|---|---|---|
+| 1. Streaming end to end: a stimulus held only while it may be `SKIP`, then streamed, and taken back (`chat_cancelled`) when the user's message stops it; every flight (chat, the Principal, a watched task) sent to the board whole and piece by piece, scrubbed as it streams, in every snapshot and at the start of every live stream, its pieces numbered; Telegram editing one message as chat writes, at most once a second (D101) | A5, B6 | done; tested with scripted models, a local board, and a mock Bot API, not a real bot |
+
 ## Open items
 
 1. **A real-model baseline for the benchmark.** `nypi eval` and `nypi eval --three-planes` have only run with

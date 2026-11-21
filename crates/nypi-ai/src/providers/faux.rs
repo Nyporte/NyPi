@@ -93,58 +93,77 @@ impl FauxProvider {
             let chosen = provider.responder.as_ref().and_then(|responder| responder(ctx));
             let next = chosen.or_else(|| provider.script.lock().unwrap().pop_front());
             let (tx, rx) = mpsc::unbounded_channel();
-            // A held response is built into a channel of its own and passed on once its gate opens.
+            // A held response is built into a channel of its own: what comes before the hold goes
+            // out at once, the rest once its gate opens.
             let gate = next.as_ref().and_then(|response| {
                 response.steps.iter().find_map(|step| match step {
                     FauxStep::Hold(gate) => Some(gate.clone()),
                     _ => None,
                 })
             });
-            let (tx, rx) = match gate {
-                None => (tx, rx),
-                Some(gate) => {
-                    let (held_tx, mut held_rx) = mpsc::unbounded_channel();
-                    let (out, cancel, model) = (tx, opts.cancel.clone(), model.clone());
-                    tokio::spawn(async move {
-                        // Aborted while held, it ends as a real request does: aborted.
-                        tokio::select! {
-                            _ = gate.notified() => {}
-                            _ = cancel.cancelled() => {
-                                MessageBuilder::start(&model, out).finish(StopReason::Aborted, Some("Request aborted".into()));
-                                return;
-                            }
-                        }
-                        while let Some(event) = held_rx.recv().await {
-                            if out.send(event).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    (held_tx, rx)
-                }
-            };
-            let mut builder = MessageBuilder::start(model, tx);
             let Some(response) = next else {
-                builder.finish(StopReason::Error, Some("faux script exhausted".into()));
+                MessageBuilder::start(model, tx).finish(StopReason::Error, Some("faux script exhausted".into()));
                 return rx;
             };
-            for step in response.steps {
-                match step {
-                    FauxStep::Thinking(text) => builder.thinking(&text),
-                    FauxStep::Text(text) => builder.text(&text),
-                    FauxStep::ToolCall { id, name, arguments } => {
-                        let index = builder.tool_call_start(&id, &name);
-                        builder.tool_call_delta(index, &arguments.to_string());
-                        builder.tool_call_end(index);
-                    }
-                    FauxStep::Hold(_) => {}
-                }
-            }
+            let Some(gate) = gate else {
+                let mut builder = MessageBuilder::start(model, tx);
+                build(&mut builder, response.steps);
+                builder.usage_mut().input = 10;
+                builder.usage_mut().output = 5;
+                builder.finish(response.stop_reason, response.error);
+                return rx;
+            };
+            let (held_tx, mut held_rx) = mpsc::unbounded_channel();
+            let mut builder = MessageBuilder::start(model, held_tx);
+            let at = response.steps.iter().position(|step| matches!(step, FauxStep::Hold(_))).unwrap_or(0);
+            let mut steps = response.steps;
+            let after = steps.split_off(at);
+            build(&mut builder, steps);
+            // Nothing before the hold: even the start waits, as a request not yet answered.
+            let before = if at == 0 { 0 } else { held_rx.len() };
+            build(&mut builder, after);
             builder.usage_mut().input = 10;
             builder.usage_mut().output = 5;
             builder.finish(response.stop_reason, response.error);
+            let (out, cancel, model) = (tx, opts.cancel.clone(), model.clone());
+            tokio::spawn(async move {
+                for _ in 0..before {
+                    let Some(event) = held_rx.recv().await else { return };
+                    if out.send(event).is_err() {
+                        return;
+                    }
+                }
+                // Aborted while held, it ends as a real request does: aborted.
+                tokio::select! {
+                    _ = gate.notified() => {}
+                    _ = cancel.cancelled() => {
+                        MessageBuilder::start(&model, out).finish(StopReason::Aborted, Some("Request aborted".into()));
+                        return;
+                    }
+                }
+                while let Some(event) = held_rx.recv().await {
+                    if out.send(event).is_err() {
+                        break;
+                    }
+                }
+            });
             rx
         })
+    }
+}
+
+fn build(builder: &mut MessageBuilder, steps: Vec<FauxStep>) {
+    for step in steps {
+        match step {
+            FauxStep::Thinking(text) => builder.thinking(&text),
+            FauxStep::Text(text) => builder.text(&text),
+            FauxStep::ToolCall { id, name, arguments } => {
+                let index = builder.tool_call_start(&id, &name);
+                builder.tool_call_delta(index, &arguments.to_string());
+                builder.tool_call_end(index);
+            }
+            FauxStep::Hold(_) => {}
+        }
     }
 }
 

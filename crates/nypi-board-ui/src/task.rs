@@ -48,8 +48,7 @@ pub fn TaskPage() -> impl IntoView {
                 detail.set(Some(*task));
             }
             LiveEvent::Delta { text, .. } => writing.update(|w| w.push_str(&text)),
-            LiveEvent::Now { .. } | LiveEvent::Chat { .. } | LiveEvent::Activation { .. } | LiveEvent::Plane { .. } => {
-            }
+            _ => {}
         });
     });
     view! {

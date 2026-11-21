@@ -10,6 +10,9 @@
 //! paired chats, whoever started the run, and other NyPi processes' questions arrive here too
 //! (the bridge socket).
 //!
+//! Chat's reply streams into its message as it is written, edited at most once a second, and the
+//! end is one last edit, never a second message (decision D101, `live.rs`).
+//!
 //! A paired chat speaks as the owner, so pairing is guarded: the code is shown only on the
 //! machine (`nypi telegram`), works once, is replaced after five wrong tries with an alert, and
 //! pairing closes after fifteen until the daemon starts again.
@@ -28,8 +31,11 @@ use tokio_util::sync::CancellationToken;
 use crate::bridge::{self, BridgeDecision, RemoteApproval};
 use crate::daemon::{CHANNEL_ID, Port, log};
 use api::{Access, Answer, Incoming, TelegramApi, approval_answer, recv_remote, spawn_poller};
+use live::LiveReply;
+use nypi_vault::secrets::LiveScrubber;
 
 pub mod api;
+mod live;
 
 /// The name the channel has in the daemon's heartbeat and on the board's map.
 pub const NAME: &str = "telegram";
@@ -49,6 +55,8 @@ pub struct Setup {
     pub agent_name: String,
     /// The first pairing code; None makes one.
     pub code: Option<String>,
+    /// The secret store's, as it reads now: a streamed reply is scrubbed piece by piece.
+    pub scrubber: Arc<LiveScrubber>,
 }
 
 fn code_file(paths: &Paths) -> PathBuf {
@@ -80,6 +88,7 @@ pub fn setup(paths: &Paths, settings: &nypi_core::config::Settings) -> Option<Se
         remote: Some(remote),
         agent_name: agent_name.to_string(),
         code: None,
+        scrubber: Arc::new(LiveScrubber::new(&paths.home)),
     })
 }
 
@@ -198,9 +207,26 @@ struct Channel {
     next_ask: u64,
     tool_log: Vec<String>,
     busy: bool,
+    /// Chat's reply as it streams into the followed chat (decision D101).
+    live: Option<LiveReply>,
+    scrubber: Arc<LiveScrubber>,
 }
 
 impl Channel {
+    /// Show the streaming reply when it is time to.
+    async fn show_live(&mut self) {
+        if let Some(live) = self.live.as_mut().filter(|live| live.due(std::time::Instant::now())) {
+            live.show(&self.api).await;
+        }
+    }
+
+    /// The streaming reply is complete: its last edit. Whether it reached the chat.
+    async fn finish_live(&mut self) -> bool {
+        let Some(mut live) = self.live.take() else { return false };
+        let scrubber = self.scrubber.current();
+        live.finish(&self.api, &scrubber).await
+    }
+
     async fn everyone(&self, text: &str) {
         for chat in &self.access.allowed_chat_ids {
             self.api.send_text(*chat, text).await;
@@ -374,8 +400,35 @@ impl Channel {
             "agent_start" if record["module"] != "chat" => self.busy = true,
             // Chat answered and no task runs: this exchange is over.
             "chat_settled" if record["working"] != true => {
+                self.finish_live().await;
                 self.flush_log().await;
                 self.following = None;
+            }
+            "chat_settled" => {
+                self.finish_live().await;
+            }
+            // Set aside for the user's message: what was shown of it goes (decision D101).
+            "chat_cancelled" => {
+                if let Some(mut live) = self.live.take() {
+                    live.cancel(&self.api).await;
+                }
+            }
+            // Chat's reply, as it is written, into the chat that follows the turn.
+            "message_update" if record["module"] == "chat" && record["event"]["type"] == "text_delta" => {
+                if let Some(chat) = self.following {
+                    if self.live.as_ref().is_some_and(|live| live.chat() != chat) {
+                        self.finish_live().await;
+                    }
+                    let scrubber = self.scrubber.current();
+                    let live = self.live.get_or_insert_with(|| LiveReply::new(chat));
+                    live.push(&scrubber, record["event"]["delta"].as_str().unwrap_or_default());
+                    self.show_live().await;
+                }
+            }
+            // A reply that streamed ends with its last edit, not a second message.
+            "message_end" if record["module"] == "chat" && self.live.is_some() => {
+                self.flush_log().await;
+                self.finish_live().await;
             }
             "chat_failed" => {
                 if let Some(chat) = self.following {
@@ -519,7 +572,7 @@ async fn serve_with(
     shutdown: CancellationToken,
     mut requests: mpsc::UnboundedReceiver<Request>,
 ) {
-    let Setup { api, access_path, code_path, mut remote, agent_name, code } = setup;
+    let Setup { api, access_path, code_path, mut remote, agent_name, code, scrubber } = setup;
     match api.call("getMe", json!({})).await {
         Ok(me) => log(&format!("Telegram bot @{} answers", me["username"].as_str().unwrap_or("?"))),
         Err(error) => {
@@ -548,8 +601,12 @@ async fn serve_with(
         next_ask: 0,
         tool_log: Vec::new(),
         busy,
+        live: None,
+        scrubber,
     };
     let mut typing = tokio::time::interval(Duration::from_secs(4));
+    // A streaming reply's next edit is due when the second is over, even if no piece came.
+    let mut edits = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -593,6 +650,7 @@ async fn serve_with(
                     }
                 }
             }
+            _ = edits.tick(), if channel.live.is_some() => channel.show_live().await,
             _ = typing.tick() => {
                 if let Some(chat) = channel.following {
                     channel.api.call_quiet("sendChatAction", json!({ "chat_id": chat, "action": "typing" })).await;
@@ -614,7 +672,7 @@ mod tests {
     use nypi_core::outbox::Outbox;
     use tokio::net::UnixListener;
 
-    use super::api::tests::{mock_bot_api, update};
+    use super::api::tests::{mock_bot_api, mock_bot_api_with, update};
     use super::*;
     use crate::daemon::tests::{Client, runtime};
 
@@ -643,6 +701,7 @@ mod tests {
             remote: None,
             agent_name: "Lucia".into(),
             code: Some(code.into()),
+            scrubber: Arc::new(LiveScrubber::new(home)),
         }
     }
 
@@ -834,7 +893,9 @@ mod tests {
         std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
         let faux = FauxProvider::new(vec![FauxResponse::text("Nothing is running; the last task ended at noon.")]);
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
-        let base = mock_bot_api(vec![("", update(1, 42, "anything running?"))], sent.clone()).await;
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let updates = vec![("", update(1, 42, "anything running?"))];
+        let base = mock_bot_api_with(updates, sent.clone(), calls.clone(), Arc::default()).await;
         let socket = home.path().join("d.sock");
         let shutdown = CancellationToken::new();
         let daemon = tokio::spawn(crate::daemon::serve(
@@ -847,8 +908,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         shutdown.cancel();
         daemon.await.unwrap();
+        // Streamed (decision D101): one message, its last edit the whole reply without the cursor.
+        let reply = "Nothing is running; the last task ended at noon.";
         let sent: Vec<String> = sent.lock().unwrap().iter().map(|(_, text)| text.clone()).collect();
-        assert_eq!(sent, ["Nothing is running; the last task ended at noon."], "her reply, once, and nothing else");
+        assert_eq!(sent.len(), 1, "her reply, once, and nothing else: {sent:?}");
+        assert!(reply.starts_with(sent[0].trim_end_matches(" ▍")), "{sent:?}");
+        let last = calls.lock().unwrap().iter().rev().find(|(method, _)| method == "editMessageText").cloned();
+        let shown = last.map_or(sent[0].clone(), |(_, body)| body["text"].as_str().unwrap_or_default().to_string());
+        assert_eq!(shown, reply);
         let paths = Paths { home: home.path().to_path_buf() };
         assert!(Outbox::new(paths.outbox()).load().is_empty(), "relayed, so not reported twice");
     }

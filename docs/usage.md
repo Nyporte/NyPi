@@ -539,7 +539,9 @@ pairing closes until the hub restarts.
 In the chat, send tasks as normal messages. A message while Lucia is working goes into the task she is on, `/abort`
 stops her, and the other commands work once she is idle. What the chat receives:
 
-- a task the chat started or spoke into: tool activity in compact batches, each reply, and how it ended;
+- a task the chat started or spoke into: tool activity in compact batches, each reply, and how it ended. With chat in
+  front, her reply appears as she writes it: one message, edited at most once a second, with `▍` at its end until it is
+  complete (a long reply goes on in a second message). A reply she set aside to answer you first is deleted;
 - an approval question from any task, wherever it was started: answer `/approve` or `/deny [reason]`, with the
   number when several wait. The first answer counts, from the chat or from a terminal;
 - a task started elsewhere is not shown step by step; its result arrives as a notice when nobody was watching it.
@@ -1394,7 +1396,9 @@ task workspaces that changed last.
   goals with their plans, and every note of the vault. You can talk to Lucia from the Chat screen (the hub must
   run). A task's story shows the goal and activation it belongs to, the plan and workspace it works under, the
   observer's steers, and the Principal's verdicts. While chat answers or the Principal works, you see what it is
-  doing and the text as it is written. A task shows its brief, findings, and report, what the harness found behind
+  doing and everything it has written so far, its reasoning, reply, and tool calls, even when you open the page in
+  the middle; a reply the Principal had chat give you streams too, and one she set aside to answer you first goes away
+  again. A task shows its brief, findings, and report, what the harness found behind
   each `[tN]` it cites, and a warning when it changed a file and said Done without checking; an activation shows
   what was looked up for it before it began and how it was disposed of. Secrets are taken out of everything the
   board shows.

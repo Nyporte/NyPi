@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
 use super::Board;
-use super::hub::{Change, Reach};
+use super::hub::{Change, FlightChange, Reach};
 use super::planes;
 use super::public;
 use super::records::{self, ActivityFilter};
@@ -488,6 +488,8 @@ async fn story(board: &Arc<Board>, id: String) -> Option<nypi_board_proto::TaskD
     })
     .await
     .ok()??;
+    // Its reply under way, as far as it was written (decision D101).
+    detail.flight = live.as_deref().and_then(|process| board.hub.flight(process));
     detail.live = live;
     Some(detail)
 }
@@ -592,6 +594,9 @@ fn event(board: &Board, event: &LiveEvent) -> Bytes {
         LiveEvent::Chat { .. } => "chat",
         LiveEvent::Activation { .. } => "activation",
         LiveEvent::Plane { .. } => "plane",
+        LiveEvent::PlaneDelta { .. } => "planeDelta",
+        LiveEvent::PlaneTool { .. } => "planeTool",
+        LiveEvent::PlaneEnd { .. } => "planeEnd",
     };
     let data = board.scrub(&serde_json::to_string(event).unwrap_or_default());
     Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
@@ -638,6 +643,17 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         if tx.send(event(&board, &current)).await.is_err() {
             return;
         }
+        // What is being written now, whole, so a page opened mid-turn misses nothing; the
+        // pieces that follow carry a `seq` that says whether they are in it (decision D101).
+        let flying = ["chat", "principal"]
+            .into_iter()
+            .filter_map(|plane| board.hub.plane(plane))
+            .chain(process.as_deref().and_then(|process| board.hub.flight(process)));
+        for live in flying {
+            if tx.send(event(&board, &LiveEvent::Plane { live })).await.is_err() {
+                return;
+            }
+        }
         let mut story_due: Option<tokio::time::Instant> = None;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.tick().await;
@@ -655,6 +671,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             files
         };
         let mut seen: Vec<Option<(u64, std::time::SystemTime)>> = vec![None; watched.len()];
+        let follows = |plane: &str, id: &str| plane != "worker" || everyone || process.as_deref() == Some(id);
         let mut session_look = tokio::time::interval(SESSION_LOOK);
         loop {
             let story_wait = async {
@@ -688,8 +705,14 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             None
                         }
                         // What a plane is doing goes to every viewer: the home screen's cards,
-                        // the chat page, and the activation being written (decision D88).
-                        Ok(Change::Plane(live)) => Some(event(&board, &LiveEvent::Plane { live })),
+                        // the chat page, and the activation being written (decision D88); a
+                        // task's run only to a stream that watches its process (decision D101).
+                        Ok(Change::Plane(live)) if follows(&live.plane, &live.id) => {
+                            Some(event(&board, &LiveEvent::Plane { live }))
+                        }
+                        Ok(Change::Flight(change)) if follows(change.of().0, change.of().1) => {
+                            Some(event(&board, &flight_event(change)))
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                         _ => None,
                     }
@@ -734,6 +757,16 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     secure(&mut response);
     response
+}
+
+fn flight_event(change: FlightChange) -> LiveEvent {
+    match change {
+        FlightChange::Delta { plane, id, seq, thinking, text } => {
+            LiveEvent::PlaneDelta { plane, id, seq, thinking, text }
+        }
+        FlightChange::Tool { plane, id, seq, tool } => LiveEvent::PlaneTool { plane, id, seq, tool },
+        FlightChange::End { plane, id, cancelled } => LiveEvent::PlaneEnd { plane, id, cancelled },
+    }
 }
 
 /// What changed in the planes a viewer follows, as stream events.

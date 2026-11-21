@@ -264,6 +264,17 @@ impl App {
                 self.open_chat = None;
                 self.act(format!("replied: {}", one_line(text("reply"), 60)));
             }
+            // A reply that had begun was set aside for the user's message (decision D101): its
+            // half-written bubble goes, and the reply comes again after the user is answered.
+            "chat_cancelled" => {
+                self.replying = false;
+                if let Some(index) = self.open_chat.take()
+                    && index < self.entries.len()
+                {
+                    self.entries.remove(index);
+                    self.reindex_after(index);
+                }
+            }
             "chat_failed" => {
                 self.replying = false;
                 self.open_chat = None;
@@ -492,6 +503,13 @@ impl App {
         index
     }
 
+    /// An entry before the open worker reply was taken away: its place moves up one.
+    fn reindex_after(&mut self, removed: usize) {
+        if let Some(index) = self.open_worker.as_mut().filter(|index| **index > removed) {
+            *index -= 1;
+        }
+    }
+
     fn close_reply(&mut self, speaker: Speaker) {
         if speaker == Speaker::Lucia && self.chat_mode() {
             self.open_chat = None;
@@ -564,6 +582,27 @@ mod tests {
             matches!(app.entries.last(), Some(Entry::Notice { text, level: Level::Success }) if text.starts_with("Done"))
         );
         assert!(app.activity.iter().any(|line| line.ends_with("bash failed")), "{:?}", app.activity);
+    }
+
+    /// A background reply streams once, is not printed again when it settles, and a reply
+    /// set aside for the user's message leaves no half-written bubble (decision D101).
+    #[test]
+    fn a_streamed_background_reply_shows_once_and_a_cancelled_one_goes() {
+        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
+        app.on_record(&delta("The backup ", Some("chat")));
+        app.on_record(&delta("ran.", Some("chat")));
+        app.on_record(&end(Some("chat")));
+        app.on_record(&json!({ "type": "chat_settled", "reply": "The backup ran.", "stimulus": true }));
+        let replies = |app: &App| app.entries.iter().filter(|entry| matches!(entry, Entry::Reply { .. })).count();
+        assert_eq!(replies(&app), 1);
+        assert!(matches!(&app.entries[0], Entry::Reply { text, .. } if text == "The backup ran."));
+
+        app.on_record(&delta("Meanwhile the dep", Some("chat")));
+        assert_eq!(replies(&app), 2);
+        app.on_record(&json!({ "type": "chat_cancelled" }));
+        assert_eq!(replies(&app), 1, "the draft set aside is gone");
+        app.on_record(&delta("Yes?", Some("chat")));
+        assert!(matches!(app.entries.last(), Some(Entry::Reply { text, .. }) if text == "Yes?"));
     }
 
     #[test]

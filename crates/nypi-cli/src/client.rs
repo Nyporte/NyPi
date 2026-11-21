@@ -284,8 +284,8 @@ pub(crate) fn runtime_event(record: &Value) -> Option<RuntimeEvent> {
     let kind = record["type"].as_str()?;
     match kind {
         "response" | "agent_settled" | "approval_request" | "approval_resolved" | "memory_hint" | "user_said"
-        | "task_started" | "chat_settled" | "chat_failed" | "reflection" | "sourced_prompt" | "task_reviewed"
-        | "task_report" => None,
+        | "task_started" | "chat_settled" | "chat_cancelled" | "chat_failed" | "reflection" | "sourced_prompt"
+        | "task_reviewed" | "task_report" => None,
         _ if kind.starts_with("daemon_") || kind == "hub_refused" => None,
         "alert" => serde_json::from_value::<Alert>(record.clone()).ok().map(|alert| RuntimeEvent::Alert { alert }),
         "compaction_start" => {
@@ -506,6 +506,12 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                         if !busy {
                             prompt(&renderer);
                         }
+                    }
+                    // A reply that had begun was set aside to answer the user first (D101).
+                    "chat_cancelled" => {
+                        replying = false;
+                        renderer.end_block();
+                        renderer.note("2", "[set aside to answer you first; it follows after]");
                     }
                     "chat_failed" => {
                         replying = false;

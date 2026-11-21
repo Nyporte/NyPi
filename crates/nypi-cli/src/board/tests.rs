@@ -455,6 +455,58 @@ async fn the_chat_screen_opens_on_a_turn_in_flight() {
     assert_eq!((live.step.as_str(), live.tail.as_str()), ("Writing", "Atlas renews"));
 }
 
+/// A page opened in the middle of a turn has everything written so far, from `/api/chat` and
+/// from the live stream's first events, and then each piece once (decision D101).
+#[tokio::test]
+async fn a_page_opened_mid_turn_catches_up_and_then_streams() {
+    use tokio::io::AsyncWriteExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let client = start_board(home.path()).await;
+    let mut process = tokio::net::UnixStream::connect(paths.board_socket()).await.unwrap();
+    let send = async |process: &mut tokio::net::UnixStream, line: Value| {
+        process.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    };
+    let flight = json!({ "plane": "chat", "id": "p-1", "origin": "the user", "model": "fast" });
+    send(&mut process, json!({ "ch": "1", "op": "flight", "flight": flight, "whole": false })).await;
+    send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": true, "delta": "Check the renewal." })).await;
+    send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": false, "delta": "Atlas renews " })).await;
+    let mut caught = None;
+    for _ in 0..100 {
+        let view: nypi_board_proto::ChatView = client.json("/api/chat").await;
+        if let Some(live) = view.live.filter(|live| live.seq == 2) {
+            caught = Some(live);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let caught = caught.expect("the turn in flight");
+    assert_eq!((caught.thinking.as_str(), caught.text.as_str()), ("Check the renewal.", "Atlas renews "));
+
+    // The stream opens on the whole flight, then brings the next piece with its number.
+    let response = client.get("/api/live?chat=1").send().await.unwrap();
+    let mut body = response.bytes_stream();
+    let mut seen = String::new();
+    let read_until = async |body: &mut _, seen: &mut String, what: &str| {
+        let body: &mut (dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin) = body;
+        while !seen.contains(what) {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.next()).await.unwrap().unwrap().unwrap();
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    };
+    read_until(&mut body, &mut seen, "event: plane\n").await;
+    read_until(&mut body, &mut seen, "\n\n").await;
+    let first_plane = seen.split("event: plane\ndata: ").nth(1).unwrap().split("\n\n").next().unwrap().to_string();
+    let first: nypi_board_proto::LiveEvent = serde_json::from_str(&first_plane).unwrap();
+    let nypi_board_proto::LiveEvent::Plane { live } = first else { panic!("{first_plane}") };
+    assert_eq!((live.text.as_str(), live.seq), ("Atlas renews ", 2));
+    send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": false, "delta": "on 3 June." })).await;
+    read_until(&mut body, &mut seen, "on 3 June.").await;
+    let delta = seen.split("event: planeDelta\ndata: ").nth(1).unwrap().split("\n\n").next().unwrap();
+    let delta: nypi_board_proto::LiveEvent = serde_json::from_str(delta).unwrap();
+    assert!(matches!(delta, nypi_board_proto::LiveEvent::PlaneDelta { seq: 3, thinking: false, .. }), "{delta:?}");
+}
+
 /// A join request is an inbox card on the board (decision D93), answered with its buttons.
 #[tokio::test]
 async fn a_join_request_is_answered_on_the_board() {

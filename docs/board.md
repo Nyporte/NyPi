@@ -241,7 +241,11 @@ stream also carries `plane` events (what chat or the Principal is doing, from th
 it ends), `/api/now` and `/api/principal` put the current one on the planes' cards (`live`), `/api/task/:id` adds
 `report`, `manifest`, `verifiedRefs`, `unknownRefs`, and `uncheckedChange`, and `/api/activation/:id` adds
 `briefing`, `disposition` on its row, and `nudged` steps. Since D89 `/api/chat` and the `chat` event carry `live` too, so the Chat
-screen opened in the middle of a turn shows it at once. A benchmark run (`nypi eval`, also with `--three-planes`, decision D90)
+screen opened in the middle of a turn shows it at once. Since D101 that is everything the turn wrote: `live` (and a
+task's `flight`) holds what it answers, the model, its reasoning, its reply, and its tool calls so far; the stream opens
+with the same and goes on with `planeDelta`, `planeTool`, and `planeEnd` events, each with a `seq`, so a page takes
+every piece once. Pieces are scrubbed as they stream (`StreamScrub`): a secret split between two never shows. A task's
+pieces go only to a stream that watches its process. A benchmark run (`nypi eval`, also with `--three-planes`, decision D90)
 works in temporary homes of its own and never shows on the board.
 
 ## 4. Access

@@ -84,6 +84,32 @@ pub enum LinkUp {
         step: String,
         tail: String,
     },
+    /// A plane's turn or activation, or a task's run, began (`whole: false`), or is told whole
+    /// after the board connected again or began to watch (`whole: true`), so a viewer that
+    /// opens mid-turn sees everything written so far (decision D101).
+    Flight {
+        flight: Flight,
+        whole: bool,
+    },
+    /// Text it just wrote: its reasoning (`thinking`) or its reply.
+    FlightDelta {
+        plane: String,
+        id: String,
+        thinking: bool,
+        delta: String,
+    },
+    /// A tool call it began or finished.
+    FlightTool {
+        plane: String,
+        id: String,
+        tool: FlightTool,
+    },
+    /// It ended; `cancelled` when it was stopped and what it wrote is not its reply.
+    FlightEnd {
+        plane: String,
+        id: String,
+        cancelled: bool,
+    },
     /// Events dropped so far because the board fell behind.
     Dropped {
         count: u64,
@@ -109,6 +135,8 @@ struct Mux {
     out: mpsc::Sender<(String, LinkUp)>,
     connected: AtomicBool,
     next: AtomicU64,
+    /// Counts the connections made, so a plane can tell the board it reconnected to.
+    generation: AtomicU64,
 }
 
 /// The connection for each board socket this process reports to (one, outside tests).
@@ -131,6 +159,7 @@ impl Mux {
             out,
             connected: AtomicBool::new(false),
             next: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         });
         all.insert(socket.clone(), mux.clone());
         runtime.spawn(keep_linked(mux.clone(), queue));
@@ -151,6 +180,36 @@ pub struct LinkTask {
     pub goal: String,
     /// The pulse that started it, which everything it causes names.
     pub pulse: Option<String>,
+}
+
+/// What a plane (`chat`, `principal`) or a task's run (`worker`) has written so far in the
+/// turn under way (decision D101).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Flight {
+    pub plane: String,
+    /// The activation (`a-...`), the pulse of chat's turn, or empty for a task's run.
+    pub id: String,
+    /// What it answers: the user, or the stimulus, trigger, or task.
+    pub origin: String,
+    pub model: String,
+    pub started_at: String,
+    pub thinking: String,
+    pub text: String,
+    pub tools: Vec<FlightTool>,
+}
+
+/// One tool call of a flight.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FlightTool {
+    pub call_id: String,
+    pub name: String,
+    /// The argument that says what it does.
+    pub summary: String,
+    /// `running`, `ok`, or `failed`.
+    pub status: String,
+    pub duration_ms: Option<u64>,
 }
 
 /// What the board asks a process to do.
@@ -191,6 +250,9 @@ pub struct BoardLink {
     watching: AtomicBool,
     dropped: AtomicU64,
     last_delta: AtomicU8,
+    /// What the run's current reply has thought and written so far, for a viewer who starts
+    /// watching in the middle of it (decision D101).
+    current: Mutex<Flight>,
     identity: Mutex<Identity>,
     agent: AgentHandle,
     input: Mutex<InputHandle>,
@@ -221,6 +283,7 @@ impl BoardLink {
             watching: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             last_delta: AtomicU8::new(DELTA_OTHER),
+            current: Mutex::new(Flight { plane: "worker".into(), ..Default::default() }),
             identity: Mutex::new(Identity {
                 front_end: parts.input.channel().to_string(),
                 agent: parts.agent_name,
@@ -247,6 +310,11 @@ impl BoardLink {
     /// Whether a board is connected now.
     pub fn connected(&self) -> bool {
         self.mux.as_ref().is_some_and(|mux| mux.connected.load(Ordering::Relaxed))
+    }
+
+    /// Which connection to the board this is; 0 before the first.
+    fn generation(&self) -> u64 {
+        self.mux.as_ref().map_or(0, |mux| mux.generation.load(Ordering::Relaxed))
     }
 
     fn send(&self, message: LinkUp) {
@@ -284,6 +352,7 @@ impl BoardLink {
         if !self.connected() {
             return;
         }
+        self.keep_current(event);
         let watching = self.watching.load(Ordering::Relaxed);
         match event {
             RuntimeEvent::Agent { event: AgentEvent::MessageUpdate { event: delta } } => {
@@ -312,6 +381,40 @@ impl BoardLink {
         }
         if let Ok(event) = serde_json::to_value(event) {
             self.send(LinkUp::Event { event });
+        }
+    }
+
+    /// Keep what the current reply has thought and written, cheaply, whether or not anyone
+    /// watches: a viewer who begins to watch is sent it whole (decision D101).
+    fn keep_current(&self, event: &RuntimeEvent) {
+        let RuntimeEvent::Agent { event } = event else { return };
+        let mut current = self.current.lock().unwrap();
+        match event {
+            AgentEvent::MessageStart { .. } => {
+                current.thinking.clear();
+                current.text.clear();
+                current.started_at = chrono::Utc::now().to_rfc3339();
+            }
+            AgentEvent::MessageUpdate { event: StreamEvent::ThinkingDelta { delta, .. } } => {
+                current.thinking.push_str(delta)
+            }
+            AgentEvent::MessageUpdate { event: StreamEvent::TextDelta { delta, .. } } => current.text.push_str(delta),
+            AgentEvent::TurnStart => current.tools.clear(),
+            AgentEvent::ToolExecutionStart { call_id, tool_name, arguments } => current.tools.push(FlightTool {
+                call_id: call_id.clone(),
+                name: tool_name.clone(),
+                summary: argument_summary(arguments),
+                status: "running".into(),
+                duration_ms: None,
+            }),
+            AgentEvent::ToolExecutionEnd { call_id, output, duration_ms, .. } => {
+                if let Some(tool) = current.tools.iter_mut().find(|tool| tool.call_id == *call_id) {
+                    tool.status = if output.is_error { "failed" } else { "ok" }.into();
+                    tool.duration_ms = *duration_ms;
+                }
+            }
+            AgentEvent::AgentEnd { .. } => *current = Flight { plane: "worker".into(), ..Default::default() },
+            _ => {}
         }
     }
 
@@ -363,7 +466,13 @@ impl BoardLink {
 
     fn act(&self, command: LinkDown) {
         match command {
-            LinkDown::Watch { deltas } => self.watching.store(deltas, Ordering::Relaxed),
+            LinkDown::Watch { deltas } => {
+                let was = self.watching.swap(deltas, Ordering::Relaxed);
+                if deltas && !was {
+                    let flight = self.current.lock().unwrap().clone();
+                    self.send(LinkUp::Flight { flight, whole: true });
+                }
+            }
             LinkDown::Answer { id, approved, reason } => {
                 self.inspector
                     .record("board", serde_json::json!({ "approval": id, "approved": approved, "reason": &reason }));
@@ -430,6 +539,7 @@ async fn linked(mux: &Arc<Mux>, stream: UnixStream, queue: &mut mpsc::Receiver<(
     let (read, mut write) = stream.into_split();
     // Whatever waited from an earlier connection is stale: each hello carries the current state.
     while queue.try_recv().is_ok() {}
+    mux.generation.fetch_add(1, Ordering::Relaxed);
     mux.connected.store(true, Ordering::Relaxed);
     for (_, link) in mux.live() {
         link.announce();
@@ -493,13 +603,16 @@ const LOOKS: [&str; 11] = [
     "memory",
 ];
 
-/// Follows a plane's agent events and tells the board what it is doing (decision D88): a
-/// change of step at once, the text being written at most four times a second, nothing while
-/// no board is connected.
+/// Follows a plane's agent events and tells the board what it is doing (decision D88) and
+/// everything it writes (decision D101): its step at once, the end of its text at most four
+/// times a second, and each piece of reasoning, reply, and tool call as it comes. A board that
+/// connects again in the middle is told the whole flight first. Nothing while no board is
+/// connected.
 pub struct PlaneReporter {
     link: Option<Arc<BoardLink>>,
-    plane: &'static str,
-    id: String,
+    flight: Flight,
+    /// The connection the flight was last told on; None before it was told.
+    told_on: Option<u64>,
     step: String,
     tail: String,
     sent: Option<std::time::Instant>,
@@ -508,54 +621,135 @@ pub struct PlaneReporter {
 impl PlaneReporter {
     pub fn new(link: Option<Arc<BoardLink>>, plane: &'static str, id: impl Into<String>) -> PlaneReporter {
         let link = link.filter(|link| link.mux.is_some());
-        PlaneReporter { link, plane, id: id.into(), step: String::new(), tail: String::new(), sent: None }
+        let flight = Flight {
+            plane: plane.into(),
+            id: id.into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        PlaneReporter { link, flight, told_on: None, step: String::new(), tail: String::new(), sent: None }
+    }
+
+    /// What the flight answers and the model writing it, for the board's card.
+    pub fn describe(mut self, origin: impl Into<String>, model: impl Into<String>) -> PlaneReporter {
+        self.flight.origin = origin.into();
+        self.flight.model = model.into();
+        self
+    }
+
+    /// Send `message` about the flight, after the flight itself when this connection has not
+    /// heard of it.
+    fn tell(&mut self, link: &BoardLink, message: Option<LinkUp>) {
+        let generation = link.generation();
+        if self.told_on != Some(generation) {
+            // The flight as it is now holds what `message` would add.
+            let whole = self.told_on.is_some();
+            self.told_on = Some(generation);
+            return link.send(LinkUp::Flight { flight: self.flight.clone(), whole });
+        }
+        if let Some(message) = message {
+            link.send(message);
+        }
     }
 
     pub fn observe(&mut self, event: &AgentEvent) {
-        let Some(link) = self.link.clone() else { return };
-        if !link.connected() {
-            return;
-        }
+        let (plane, id) = (self.flight.plane.clone(), self.flight.id.clone());
+        let mut told = None;
         let step = match event {
             AgentEvent::MessageStart { .. } => {
+                if !self.flight.text.is_empty() && !self.flight.text.ends_with("\n\n") {
+                    self.flight.text.push_str("\n\n");
+                    told = Some(LinkUp::FlightDelta { plane, id, thinking: false, delta: "\n\n".into() });
+                }
                 self.tail.clear();
                 "Thinking".to_string()
             }
-            AgentEvent::MessageUpdate { event: StreamEvent::ThinkingDelta { .. } } => "Thinking".into(),
+            AgentEvent::MessageUpdate { event: StreamEvent::ThinkingDelta { delta, .. } } => {
+                self.flight.thinking.push_str(delta);
+                told = Some(LinkUp::FlightDelta { plane, id, thinking: true, delta: delta.clone() });
+                "Thinking".into()
+            }
             AgentEvent::MessageUpdate { event: StreamEvent::TextDelta { delta, .. } } => {
+                self.flight.text.push_str(delta);
                 self.tail.push_str(delta);
                 let chars = self.tail.chars().count();
                 if chars > PLANE_TAIL {
                     self.tail = self.tail.chars().skip(chars - PLANE_TAIL).collect();
                 }
+                told = Some(LinkUp::FlightDelta { plane, id, thinking: false, delta: delta.clone() });
                 "Writing".into()
             }
-            AgentEvent::MessageUpdate { event: StreamEvent::ToolCallStart { name, .. } }
-            | AgentEvent::ToolExecutionStart { tool_name: name, .. } => {
-                if LOOKS.contains(&name.as_str()) {
-                    format!("Reading {name}")
-                } else {
-                    format!("Calling {name}")
-                }
+            AgentEvent::MessageUpdate { event: StreamEvent::ToolCallStart { name, .. } } => looking(name),
+            AgentEvent::ToolExecutionStart { call_id, tool_name, arguments } => {
+                let tool = FlightTool {
+                    call_id: call_id.clone(),
+                    name: tool_name.clone(),
+                    summary: argument_summary(arguments),
+                    status: "running".into(),
+                    duration_ms: None,
+                };
+                self.flight.tools.push(tool.clone());
+                told = Some(LinkUp::FlightTool { plane, id, tool });
+                looking(tool_name)
             }
-            AgentEvent::ToolExecutionEnd { .. } => "Thinking".into(),
+            AgentEvent::ToolExecutionEnd { call_id, output, duration_ms, .. } => {
+                if let Some(tool) = self.flight.tools.iter_mut().find(|tool| tool.call_id == *call_id) {
+                    tool.status = if output.is_error { "failed" } else { "ok" }.into();
+                    tool.duration_ms = *duration_ms;
+                    told = Some(LinkUp::FlightTool { plane, id, tool: tool.clone() });
+                }
+                "Thinking".into()
+            }
             _ => return,
         };
+        let Some(link) = self.link.clone().filter(|link| link.connected()) else { return };
+        self.tell(&link, told);
         let changed = step != self.step;
         let due = self.sent.is_none_or(|sent| sent.elapsed() >= PLANE_EVERY);
         if changed || (step == "Writing" && due) {
             self.step = step;
             self.sent = Some(std::time::Instant::now());
-            link.plane(self.plane, &self.id, &self.step, &self.tail);
+            link.plane(&self.flight.plane, &self.flight.id, &self.step, &self.tail);
         }
     }
 
     /// The turn or activation ended.
     pub fn finish(&mut self) {
+        self.end(false);
+    }
+
+    /// It was stopped, and what it wrote is not its reply (decision D101).
+    pub fn cancel(&mut self) {
+        self.end(true);
+    }
+
+    fn end(&mut self, cancelled: bool) {
         if let Some(link) = &self.link {
-            link.plane(self.plane, &self.id, "idle", "");
+            let (plane, id) = (self.flight.plane.clone(), self.flight.id.clone());
+            link.send(LinkUp::FlightEnd { plane, id, cancelled });
+            link.plane(&self.flight.plane, &self.flight.id, "idle", "");
         }
         self.step.clear();
         self.tail.clear();
     }
+}
+
+fn looking(name: &str) -> String {
+    if LOOKS.contains(&name) { format!("Reading {name}") } else { format!("Calling {name}") }
+}
+
+/// A tool call's arguments in one line: the argument that says what it does.
+pub fn argument_summary(arguments: &Value) -> String {
+    const KEYS: [&str; 10] =
+        ["command", "path", "file_path", "pattern", "query", "url", "task", "goal", "text", "name"];
+    let text = KEYS.iter().find_map(|k| arguments[*k].as_str()).map(str::to_string).unwrap_or_else(|| {
+        let compact = arguments.to_string();
+        if compact == "{}" || compact == "null" { String::new() } else { compact }
+    });
+    let line = text.lines().next().unwrap_or_default();
+    let mut short: String = line.chars().take(140).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
 }

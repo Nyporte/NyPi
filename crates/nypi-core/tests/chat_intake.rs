@@ -547,3 +547,139 @@ async fn starting_a_task_beside_another_does_not_wait_for_its_mcp_servers() {
     assert!(started.elapsed() < Duration::from_secs(5), "waited {:?} for the MCP server", started.elapsed());
     pool.cancel_all();
 }
+
+/// What chat streamed in a turn: its reply's pieces, as interfaces got them.
+fn piece(event: &ModuleEvent) -> Option<String> {
+    match event {
+        ModuleEvent::Chat {
+            event: nypi_agent::AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } },
+        } => Some(delta.clone()),
+        _ => None,
+    }
+}
+
+/// A stimulus phrased for the user streams while it is written, once, and a `SKIP` shows
+/// nothing at all (decision D101).
+#[tokio::test]
+async fn a_stimulus_streams_as_it_is_phrased_and_a_skip_shows_nothing() {
+    for skip in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        settings(home.path(), json!({ "chat": { "review": "always" }, "sandbox": "off" }));
+        let worker_model = FauxProvider::new(vec![FauxResponse::text("Done: the thing is done.")]);
+        let held = Arc::new(tokio::sync::Notify::new());
+        let chat_model = FauxProvider::answering({
+            let held = held.clone();
+            move |ctx| {
+                let said = last_said(ctx);
+                Some(if said.starts_with("[The Principal asks you") && skip {
+                    FauxResponse {
+                        steps: vec![FauxStep::Text("SK".into()), FauxStep::Text("IP".into())],
+                        stop_reason: StopReason::Stop,
+                        error: None,
+                    }
+                } else if said.starts_with("[The Principal asks you") {
+                    FauxResponse {
+                        steps: vec![
+                            FauxStep::Text("The thing ".into()),
+                            FauxStep::Hold(held.clone()),
+                            FauxStep::Text("is done.".into()),
+                        ],
+                        stop_reason: StopReason::Stop,
+                        error: None,
+                    }
+                } else if after_a_tool(ctx) {
+                    FauxResponse::text("Started.")
+                } else {
+                    FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Do the thing" }))
+                })
+            }
+        });
+        let principal_model = principal_that_delegates();
+        let (chat, mut events) =
+            chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
+        chat.say("do the thing");
+        assert_eq!(replied(&mut events).await, "Started.");
+        if skip {
+            // The review's stimulus was `SKIP`: the turn is logged, and nothing of it went out.
+            let paths = Paths { home: home.path().to_path_buf() };
+            let started = Instant::now();
+            while !chat::read_turns(&paths).iter().any(|turn| turn.origin == "principalStimulus") {
+                assert!(started.elapsed() < Duration::from_secs(20), "the stimulus never came");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            while let Ok(event) = events.try_recv() {
+                assert!(piece(&event).is_none(), "nothing of a SKIP is shown: {event:?}");
+                assert!(!matches!(event, ModuleEvent::Replied { stimulus: true, .. }));
+            }
+            continue;
+        }
+        // The first words arrive while the rest is still held: streamed, not replayed at the end.
+        let first = loop {
+            if let Some(text) = piece(&next(&mut events).await) {
+                break text;
+            }
+        };
+        assert_eq!(first, "The thing ");
+        held.notify_one();
+        let mut pieces = vec![first];
+        let reply = loop {
+            match next(&mut events).await {
+                ModuleEvent::Replied { text, stimulus: true, .. } => break text,
+                event => pieces.extend(piece(&event)),
+            }
+        };
+        assert_eq!(reply, "The thing is done.");
+        assert_eq!(pieces.concat(), reply, "each piece once");
+    }
+}
+
+/// A phrasing that had begun to show and is stopped by the user's message is taken back:
+/// interfaces get `ChatCancelled`, and it is phrased again after (decision D101).
+#[tokio::test]
+async fn a_stimulus_that_had_begun_to_show_is_cancelled_when_the_user_speaks() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "chat": { "review": "always" }, "sandbox": "off" }));
+    let worker_model = FauxProvider::new(vec![FauxResponse::text("Done: the thing is done.")]);
+    let (stimuli, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new()));
+    let chat_model = FauxProvider::answering({
+        let (stimuli, held) = (stimuli.clone(), held.clone());
+        move |ctx| {
+            let said = last_said(ctx);
+            Some(if said.starts_with("[The Principal asks you") {
+                match stimuli.fetch_add(1, Ordering::SeqCst) {
+                    0 => FauxResponse {
+                        steps: vec![FauxStep::Text("Meanwhile, ".into()), FauxStep::Hold(held.clone())],
+                        stop_reason: StopReason::Stop,
+                        error: None,
+                    },
+                    _ => FauxResponse::text("The thing is done."),
+                }
+            } else if after_a_tool(ctx) {
+                FauxResponse::text("Started.")
+            } else if said == "do the thing" {
+                FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Do the thing" }))
+            } else {
+                FauxResponse::text("Yes?")
+            })
+        }
+    });
+    let principal_model = principal_that_delegates();
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
+    chat.say("do the thing");
+    assert_eq!(replied(&mut events).await, "Started.");
+    loop {
+        if piece(&next(&mut events).await).as_deref() == Some("Meanwhile, ") {
+            break;
+        }
+    }
+    chat.say("hello?");
+    loop {
+        match next(&mut events).await {
+            ModuleEvent::ChatCancelled => break,
+            ModuleEvent::Replied { text, .. } => panic!("answered before the draft was taken back: {text}"),
+            _ => {}
+        }
+    }
+    assert_eq!(replied(&mut events).await, "Yes?");
+    assert_eq!(replied(&mut events).await, "The thing is done.");
+}

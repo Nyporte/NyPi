@@ -251,6 +251,9 @@ pub struct TaskDetail {
     pub steps: Vec<StoryStep>,
     /// The connected process running it, when it runs now.
     pub live: Option<String>,
+    /// Its reply under way, with what it thought and wrote so far (decision D101).
+    #[serde(default)]
+    pub flight: Option<PlaneLive>,
     /// The goal it serves and the activation that started it (decision D85).
     #[serde(default)]
     pub goal_id: Option<String>,
@@ -522,9 +525,31 @@ pub enum LiveEvent {
         principal: Box<PrincipalCard>,
     },
     /// What chat or the Principal is doing this moment, while a turn or an activation is in
-    /// flight (decision D88); `step` is `idle` when it ended.
+    /// flight (decision D88), with all it wrote so far (decision D101); `step` is `idle` when
+    /// it ended. A task's run (`worker`) comes only to a stream that watches its process.
     Plane {
         live: PlaneLive,
+    },
+    /// A piece of reasoning (`thinking`) or reply it just wrote, scrubbed (decision D101).
+    PlaneDelta {
+        plane: String,
+        id: String,
+        seq: u64,
+        thinking: bool,
+        text: String,
+    },
+    /// A tool call it began or finished.
+    PlaneTool {
+        plane: String,
+        id: String,
+        seq: u64,
+        tool: ToolLive,
+    },
+    /// It ended; `cancelled` when it was stopped and what it wrote is not its reply.
+    PlaneEnd {
+        plane: String,
+        id: String,
+        cancelled: bool,
     },
 }
 

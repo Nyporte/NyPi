@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bridge::RemoteApproval;
 
 /// Telegram's hard limit is 4096 characters per message.
-const MAX_MESSAGE_CHARS: usize = 4000;
+pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
 
 pub(crate) async fn recv_remote(
     remote: &mut Option<mpsc::UnboundedReceiver<RemoteApproval>>,
@@ -159,6 +159,57 @@ impl TelegramApi {
         let _ = self.call(method, body).await;
     }
 
+    /// Call `method` and hand back Telegram's whole answer, `ok` or not, so the caller can read
+    /// `error_code` and `parameters.retry_after`.
+    async fn call_answer(&self, method: &str, body: &Value) -> anyhow::Result<Value> {
+        let response = self.client.post(format!("{}/{method}", self.base)).json(body).send().await?;
+        Ok(response.json().await?)
+    }
+
+    /// Send `text` as one message and return its id, waiting when Telegram asks to (a `429`
+    /// with `retry_after`, at most twice and ten seconds each).
+    pub async fn send_text_returning_id(&self, chat_id: i64, text: &str) -> anyhow::Result<i64> {
+        let body = json!({ "chat_id": chat_id, "text": text });
+        for _ in 0..3 {
+            let answer = self.call_answer("sendMessage", &body).await?;
+            if let Some(wait) = retry_after(&answer) {
+                tokio::time::sleep(wait.min(Duration::from_secs(10))).await;
+                continue;
+            }
+            if answer["ok"].as_bool() != Some(true) {
+                bail!("Telegram sendMessage failed: {}", answer["description"].as_str().unwrap_or("unknown error"));
+            }
+            return answer["result"]["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("no message id"));
+        }
+        bail!("Telegram kept asking to wait")
+    }
+
+    /// Replace the text of a message sent before (decision D101).
+    pub async fn edit_text(&self, chat_id: i64, message_id: i64, text: &str) -> anyhow::Result<EditOutcome> {
+        let body = json!({ "chat_id": chat_id, "message_id": message_id, "text": text });
+        let answer = self.call_answer("editMessageText", &body).await?;
+        if let Some(wait) = retry_after(&answer) {
+            return Ok(EditOutcome::Wait(wait));
+        }
+        if answer["ok"].as_bool() == Some(true) {
+            return Ok(EditOutcome::Edited);
+        }
+        let description = answer["description"].as_str().unwrap_or("unknown error");
+        if description.contains("message is not modified") {
+            return Ok(EditOutcome::Unchanged);
+        }
+        if description.contains("message to edit not found") {
+            return Ok(EditOutcome::Gone);
+        }
+        bail!("Telegram editMessageText failed: {description}")
+    }
+
+    /// Take a message away; false when Telegram would not.
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> bool {
+        let body = json!({ "chat_id": chat_id, "message_id": message_id });
+        self.call_answer("deleteMessage", &body).await.is_ok_and(|answer| answer["ok"] == true)
+    }
+
     /// Send plain text, split into Telegram-sized chunks. Failures are logged, not fatal.
     pub async fn send_text(&self, chat_id: i64, text: &str) {
         if let Err(error) = self.try_send_text(chat_id, text).await {
@@ -173,6 +224,24 @@ impl TelegramApi {
         }
         Ok(())
     }
+}
+
+/// What became of an edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    Edited,
+    /// The message already says this.
+    Unchanged,
+    /// Telegram asked to wait this long first (`429 Too Many Requests`).
+    Wait(Duration),
+    /// The message is not there any more (the user deleted it).
+    Gone,
+}
+
+/// How long Telegram asked to wait, when it answered `429 Too Many Requests`.
+fn retry_after(answer: &Value) -> Option<Duration> {
+    (answer["error_code"] == 429)
+        .then(|| Duration::from_secs(answer["parameters"]["retry_after"].as_u64().unwrap_or(1)))
 }
 
 /// Split at line boundaries where possible.
@@ -233,14 +302,28 @@ pub(crate) mod tests {
         updates: Vec<(&'static str, Value)>,
         sent: Arc<Mutex<Vec<(i64, String)>>>,
     ) -> String {
+        mock_bot_api_with(updates, sent, Arc::default(), Arc::default()).await
+    }
+
+    /// The mock, also recording every call other than `getUpdates` (method and body) in
+    /// `calls`, and answering the next call of a method in `limits` with `429` and its
+    /// `retry_after` seconds.
+    pub(crate) async fn mock_bot_api_with(
+        updates: Vec<(&'static str, Value)>,
+        sent: Arc<Mutex<Vec<(i64, String)>>>,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        limits: Arc<Mutex<Vec<(&'static str, u64)>>>,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let updates = Arc::new(Mutex::new(updates));
+        let next_id = Arc::new(std::sync::atomic::AtomicI64::new(100));
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else { return };
                 let updates = updates.clone();
                 let sent = sent.clone();
+                let (calls, limits, next_id) = (calls.clone(), limits.clone(), next_id.clone());
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -266,6 +349,30 @@ pub(crate) mod tests {
                         }
                     };
                     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let method = head
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|path| path.rsplit('/').next())
+                        .unwrap_or("")
+                        .to_string();
+                    if method != "getUpdates" {
+                        calls.lock().unwrap().push((method.clone(), body.clone()));
+                    }
+                    let limited = {
+                        let mut limits = limits.lock().unwrap();
+                        limits.iter().position(|(limited, _)| *limited == method).map(|at| limits.remove(at).1)
+                    };
+                    if let Some(seconds) = limited {
+                        let payload = json!({ "ok": false, "error_code": 429, "description": "Too Many Requests",
+                                              "parameters": { "retry_after": seconds } })
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     let result = if head.contains("/getMe") {
                         json!({ "username": "test_bot" })
                     } else if head.contains("/getUpdates") {
@@ -289,8 +396,10 @@ pub(crate) mod tests {
                                 body["chat_id"].as_i64().unwrap_or(0),
                                 body["text"].as_str().unwrap_or_default().to_string(),
                             ));
+                            json!({ "message_id": next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+                        } else {
+                            json!(true)
                         }
-                        json!(true)
                     };
                     let payload = json!({ "ok": true, "result": result }).to_string();
                     let response = format!(

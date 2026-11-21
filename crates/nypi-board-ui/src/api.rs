@@ -65,16 +65,57 @@ pub fn show_now(board: Board, now: Now) {
     board.loaded.set(true);
 }
 
-/// One plane's step, `None` (or `idle`) when it does nothing.
+/// One plane's step and all it wrote, `None` (or `idle`) when it does nothing. A snapshot older
+/// than what streamed in since (a lower `seq` of the same flight) is not taken (decision D101).
 pub fn show_plane(board: Board, live: Option<PlaneLive>, plane: &str) {
     let live = live.filter(|live| !live.step.is_empty() && live.step != "idle");
-    let slot = match plane {
-        "chat" => board.chat_live,
-        "principal" => board.principal_live,
-        _ => return,
-    };
-    if slot.with_untracked(|current| *current != live) {
+    let Some(slot) = plane_slot(board, plane) else { return };
+    let older = slot.with_untracked(|current| match (current, &live) {
+        (Some(current), Some(live)) => current.id == live.id && live.seq < current.seq,
+        _ => false,
+    });
+    if !older && slot.with_untracked(|current| *current != live) {
         slot.set(live);
+    }
+}
+
+fn plane_slot(board: Board, plane: &str) -> Option<RwSignal<Option<PlaneLive>>> {
+    match plane {
+        "chat" => Some(board.chat_live),
+        "principal" => Some(board.principal_live),
+        _ => None,
+    }
+}
+
+/// A piece of what a plane writes, a tool call, or its end, into the plane's shared state.
+fn take_flight(board: Board, event: &LiveEvent) {
+    match event {
+        LiveEvent::PlaneDelta { plane, id, seq, thinking, text } => {
+            if let Some(slot) = plane_slot(board, plane) {
+                slot.update(|live| {
+                    if let Some(live) = live.as_mut().filter(|live| live.id == *id) {
+                        live.take_delta(*seq, *thinking, text);
+                    }
+                });
+            }
+        }
+        LiveEvent::PlaneTool { plane, id, seq, tool } => {
+            if let Some(slot) = plane_slot(board, plane) {
+                slot.update(|live| {
+                    if let Some(live) = live.as_mut().filter(|live| live.id == *id) {
+                        live.take_tool(*seq, tool);
+                    }
+                });
+            }
+        }
+        LiveEvent::PlaneEnd { plane, id, .. } => {
+            if let Some(slot) = plane_slot(board, plane)
+                && slot.with_untracked(|live| live.as_ref().is_some_and(|live| live.id == *id))
+            {
+                slot.set(None);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -84,7 +125,7 @@ pub fn live(board: Board, url: &str, on_event: impl Fn(LiveEvent) + 'static) {
     let Ok(source) = EventSource::new(url) else { return };
     let on_event = Rc::new(on_event);
     let mut listeners = Vec::new();
-    for name in ["now", "task", "delta", "chat", "activation", "plane"] {
+    for name in ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd"] {
         let on_event = on_event.clone();
         let listener = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             let Some(data) = event.data().as_string() else { return };
@@ -92,6 +133,9 @@ pub fn live(board: Board, url: &str, on_event: impl Fn(LiveEvent) + 'static) {
             match &live {
                 LiveEvent::Now { now } => show_now(board, now.clone()),
                 LiveEvent::Plane { live } => show_plane(board, Some(live.clone()), &live.plane),
+                LiveEvent::PlaneDelta { .. } | LiveEvent::PlaneTool { .. } | LiveEvent::PlaneEnd { .. } => {
+                    take_flight(board, &live)
+                }
                 LiveEvent::Task { .. }
                 | LiveEvent::Delta { .. }
                 | LiveEvent::Chat { .. }
