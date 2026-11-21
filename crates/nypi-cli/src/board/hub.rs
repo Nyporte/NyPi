@@ -1,6 +1,8 @@
 //! The board's live picture (decision D56): one entry per connected process, kept current from
 //! what its board link sends, and the way back to it for the owner's actions. Only this module
-//! knows the link protocol; the rest of the board sees `nypi_board_proto` types.
+//! knows the link protocol; the rest of the board sees `nypi_board_proto` types. It also counts
+//! the live streams open (`Viewer`), and tells every process whether there is one, so the hub
+//! does not send a notice of what the user is reading on the board (decision D104).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -152,6 +154,8 @@ struct State {
     links: BTreeMap<String, Link>,
     /// Viewers watching every process (the home screen).
     everyone: usize,
+    /// Live streams open, whatever they follow.
+    viewers: usize,
     /// What each plane is doing, while a turn or activation is in flight, and from which link.
     planes: BTreeMap<String, (String, Flying)>,
 }
@@ -284,6 +288,7 @@ impl Hub {
         {
             let mut state = self.state.lock().unwrap();
             let everyone = state.everyone > 0;
+            let viewers = state.viewers > 0;
             let Some(link) = state.links.get_mut(id) else { return };
             // Unwatched, a link sends only the first words of a reply: not worth showing.
             let watched = everyone || link.watchers > 0;
@@ -302,6 +307,7 @@ impl Hub {
                     if link.watchers > 0 || everyone {
                         let _ = link.down.send(LinkDown::Watch { deltas: true });
                     }
+                    let _ = link.down.send(LinkDown::Viewers { present: viewers });
                     changes.push(Change::Now);
                 }
                 // Events come through the runtime's forwarder and can arrive after the approval
@@ -474,6 +480,31 @@ impl Hub {
         }
     }
 
+    /// One more live stream open, until the guard is dropped. Every process hears when the
+    /// count goes from none to some, and back.
+    pub fn viewer(&self) -> Viewer<'_> {
+        self.view(true);
+        Viewer { hub: self }
+    }
+
+    /// Live streams open now.
+    #[cfg(test)]
+    pub fn viewers(&self) -> usize {
+        self.state.lock().unwrap().viewers
+    }
+
+    fn view(&self, opened: bool) {
+        let mut state = self.state.lock().unwrap();
+        let before = state.viewers > 0;
+        state.viewers = if opened { state.viewers + 1 } else { state.viewers.saturating_sub(1) };
+        let present = state.viewers > 0;
+        if present != before {
+            for link in state.links.values() {
+                let _ = link.down.send(LinkDown::Viewers { present });
+            }
+        }
+    }
+
     /// Answer an approval wherever it waits.
     pub fn answer(&self, approval: &str, approved: bool, reason: Option<String>) -> Reach {
         let state = self.state.lock().unwrap();
@@ -498,6 +529,17 @@ impl Hub {
             return Reach::Idle;
         }
         if link.down.send(LinkDown::Message { text }).is_ok() { Reach::Delivered } else { Reach::Gone }
+    }
+}
+
+/// A live stream open on the board: counted while it lives.
+pub struct Viewer<'a> {
+    hub: &'a Hub,
+}
+
+impl Drop for Viewer<'_> {
+    fn drop(&mut self) {
+        self.hub.view(false);
     }
 }
 
@@ -838,6 +880,58 @@ mod tests {
         assert_eq!((tool.status.as_str(), tool.duration_ms), ("ok", Some(12)));
         hub.apply(&id, agent(json!({ "type": "agent_end" })));
         assert!(hub.flight(&id).is_none());
+    }
+
+    /// Decision D104: open live streams are counted while they live, and every process hears
+    /// whether there is one, on its hello and when the count goes from none to some and back.
+    #[test]
+    fn viewers_are_counted_and_every_process_hears_of_them() {
+        let hub = Hub::default();
+        let (down, mut sent) = mpsc::unbounded_channel();
+        let id = hub.connect(down);
+        let hello = || LinkUp::Hello {
+            pid: 1,
+            front_end: "hub".into(),
+            agent: "Lucia".into(),
+            model: "faux".into(),
+            context_window: 0,
+            cwd: "work".into(),
+            session_id: "s".into(),
+            task: None,
+        };
+        let viewers = |sent: &mut mpsc::UnboundedReceiver<LinkDown>| {
+            let mut said = Vec::new();
+            while let Ok(message) = sent.try_recv() {
+                if let LinkDown::Viewers { present } = message {
+                    said.push(present);
+                }
+            }
+            said
+        };
+        hub.apply(&id, hello());
+        assert_eq!(viewers(&mut sent), [false], "the hello is answered with the truth");
+
+        let first = hub.viewer();
+        let second = hub.viewer();
+        assert_eq!(hub.viewers(), 2);
+        assert_eq!(viewers(&mut sent), [true], "once, when the first opens");
+        let (later, mut later_sent) = mpsc::unbounded_channel();
+        let other = hub.connect(later);
+        hub.apply(&other, hello());
+        assert_eq!(viewers(&mut later_sent), [true], "a process that links now hears of them at once");
+
+        drop(first);
+        assert_eq!(hub.viewers(), 1);
+        assert!(viewers(&mut sent).is_empty(), "one still watches");
+        drop(second);
+        assert_eq!(hub.viewers(), 0);
+        assert_eq!(viewers(&mut sent), [false]);
+        assert_eq!(viewers(&mut later_sent), [false]);
+        {
+            let _again = hub.viewer();
+        }
+        assert_eq!(viewers(&mut sent), [true, false]);
+        assert_eq!(hub.viewers(), 0);
     }
 
     #[test]

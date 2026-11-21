@@ -209,6 +209,10 @@ const RETRYABLE: &[&str] = &[
     "unexpected eof",
     "stream error",
     "stream stalled",
+    // Gemini's finish reasons for a tool call or reply it garbled while generating; the same
+    // request usually comes out whole the next time.
+    "malformed_function_call",
+    "malformed_response",
 ];
 
 fn pattern(cell: &'static OnceLock<Regex>, alternatives: &[&str]) -> &'static Regex {
@@ -254,6 +258,18 @@ mod tests {
         ] {
             assert!(is_retryable_assistant_error(&failed(error)), "{error}");
         }
+    }
+
+    #[test]
+    fn a_garbled_gemini_generation_is_retried() {
+        for error in [
+            "Provider stopped with: MALFORMED_FUNCTION_CALL",
+            "Provider stopped with: MALFORMED_RESPONSE",
+            "provider stopped with: malformed_function_call",
+        ] {
+            assert!(is_retryable_assistant_error(&failed(error)), "{error}");
+        }
+        assert!(!is_retryable_assistant_error(&failed("Provider stopped with: SAFETY")));
     }
 
     #[test]

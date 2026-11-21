@@ -631,7 +631,8 @@ fn join_answer(board: &Board, code: &str, answer: nypi_hub::pairing::JoinAnswer)
 /// The live stream: the home screen whenever it changes; with `watch=<process>` (or `*`, every
 /// process) the reply text as it is written; with `task=<id>` that task's story as it grows;
 /// with `chat=1` the conversation's turns when one is added; with `activation=<id>` that
-/// activation's story as it grows, with the Principal's stack (decision D86).
+/// activation's story as it grows, with the Principal's stack (decision D86). While it is open,
+/// it is one of the board's viewers (decision D104).
 fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Body> {
     let watch = param(query, "watch");
     let task = param(query, "task");
@@ -640,6 +641,8 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     let board = board.clone();
     tokio::spawn(async move {
+        // Counted until the page closes, so the hub sends no notice of what is read here (D104).
+        let _viewer = board.hub.viewer();
         let everyone = watch.as_deref() == Some("*");
         let process = watch.filter(|w| w != "*");
         let _watching = (process.is_some() || everyone).then(|| {

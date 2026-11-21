@@ -50,7 +50,7 @@ async fn a_turn_teaches_a_trait_that_the_next_prompt_carries() {
     let outcome = runtime.prompt("thanks", &tx).await.unwrap();
     let requests = faux.requests();
     let system = &requests.last().unwrap().system_prompt;
-    assert!(system.contains("<portrait>") && system.contains("Wants answers as short bullet lists (style, shown 1×)"));
+    assert!(system.contains("<portrait>") && system.contains("Wants answers as short bullet lists (style)"));
     let blocked = outcome
         .new_messages
         .iter()

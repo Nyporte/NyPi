@@ -310,10 +310,11 @@ impl Tool for VaultTool {
             Action::Write => {
                 let Some(path) = text_of(&args, "path") else { return Ok(ToolOutput::error("`path` is required")) };
                 let content = args["content"].as_str().unwrap_or_default();
-                if let Some(what) = crate::secrets::looks_secret(content) {
+                if let Some(hit) = crate::secrets::find_secret_hit(content) {
                     return Ok(ToolOutput::error(format!(
-                        "The note looks like it holds {what}. Notes never hold secrets: the user stores it with \
-                         `nypi secrets set <scope>/<name>`, and the note names it as cred://<scope>/<name>."
+                        "The note looks like it holds {} (line {}: {}). Notes never hold secrets: the user stores \
+                         it with `nypi secrets set <scope>/<name>`, and the note names it as cred://<scope>/<name>.",
+                        hit.what, hit.line, hit.masked
                     )));
                 }
                 let mode = if args["mode"] == "append" { WriteMode::Append } else { WriteMode::Replace };
@@ -399,7 +400,7 @@ impl Tool for AssetTool {
             description: "The registry of what you look after for the user and for yourself: accounts, servers, \
                 domains, subscriptions, identities, deliverables. list, get, upsert (add, or change the record `id` \
                 names), remove, expiring_within_days. A record holds how the thing is named and when it renews, \
-                never a secret: secrets are named by handle in secretRefs (cred://<scope>/<name>), and the owner \
+                never a secret: secrets are named by handle in secretRefs (cred://<scope>/<name>), and the user \
                 stores their values with `nypi secrets set`."
                 .into(),
             parameters: json!({
@@ -409,7 +410,7 @@ impl Tool for AssetTool {
                     "action": { "type": "string", "enum": ["list", "get", "upsert", "remove", "expiring_within_days"] },
                     "id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["account", "server", "domain", "subscription", "identity", "deliverable"] },
-                    "steward": { "type": "string", "enum": ["owner", "agent"], "description": "Whose it is (default owner)" },
+                    "steward": { "type": "string", "enum": ["user", "agent"], "description": "Whose it is: the user's, which you look after, or your own (default user)" },
                     "name": { "type": "string" },
                     "identifier": { "type": "string", "description": "Non-secret handle: a domain, user name, host, URL" },
                     "secretRefs": { "type": "array", "items": { "type": "string" }, "description": "cred:// handles only" },
@@ -449,7 +450,8 @@ impl Tool for AssetTool {
                 };
                 let steward = match args["steward"].as_str() {
                     Some("agent") => Some(AssetSteward::Agent),
-                    Some("owner") => Some(AssetSteward::Owner),
+                    // `owner` is the name records were written with before decision D89.
+                    Some("user" | "owner") => Some(AssetSteward::User),
                     Some(other) => return Ok(ToolOutput::error(format!("Unknown steward: {other}"))),
                     None => None,
                 };

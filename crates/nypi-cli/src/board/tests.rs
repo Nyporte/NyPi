@@ -543,8 +543,9 @@ async fn a_join_request_is_answered_on_the_board() {
 }
 
 /// A browser through the entry (decision D94): the relay passes it to the hub, the hub to the
-/// board's public socket. Without a session it gets only the page that asks to be admitted (the
-/// local token is not taken there); the user is asked where join requests go; admitted, its
+/// board's public socket. Without a session it gets only the gate page, and once its button is
+/// pressed the page that waits to be admitted (the local token is not taken there); the user is
+/// asked where join requests go; admitted, its
 /// cookie opens the board and its live stream; what it sees is scrubbed; and removing it ends
 /// the session at once.
 #[tokio::test]
@@ -602,18 +603,34 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
 
     let browser = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)";
-    let asked = browser
+    // Looking asks nothing (decision D104): the gate page, without a cookie or a request.
+    let gate = browser
         .get(format!("{entry}/"))
         .header("user-agent", phone)
         .header("cf-connecting-ip", "203.0.113.20")
         .send()
         .await
         .unwrap();
-    assert_eq!(asked.status(), 401);
+    assert_eq!(gate.status(), 200);
+    assert!(gate.headers().get("set-cookie").is_none());
+    assert!(gate.text().await.unwrap().contains("action=\"/pair?next=/\""));
+    assert!(pairing::pending(&paths).is_empty(), "no request for a look");
+    // The button asks, and the browser goes on to the page that waits.
+    let asked = browser
+        .post(format!("{entry}/pair?next=/"))
+        .header("user-agent", phone)
+        .header("cf-connecting-ip", "203.0.113.20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asked.status(), 303);
+    assert_eq!(asked.headers().get("location").unwrap(), "/");
     let set = asked.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
     assert!(set.contains("HttpOnly") && set.contains("Secure") && set.contains("SameSite=Strict"), "{set}");
     let cookie = set.split(';').next().unwrap().to_string();
-    let page = asked.text().await.unwrap();
+    let waiting = browser.get(format!("{entry}/")).header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(waiting.status(), 401);
+    let page = waiting.text().await.unwrap();
     let request = pairing::pending(&paths).pop().expect("a request");
     assert_eq!((request.kind, request.from.as_str()), (PeerKind::Browser, "203.0.113.20"));
     assert!(page.contains(&nypi_node::identity::spaced(&request.code)), "the page shows the code: {page}");
@@ -650,8 +667,9 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
 
     // What it sees is scrubbed: another browser whose user agent carries a secret asks, and the
     // admitted one sees the request without the secret.
-    let other = browser.get(format!("{entry}/")).header("user-agent", format!("curl {SECRET}")).send().await.unwrap();
-    assert_eq!(other.status(), 401);
+    let other =
+        browser.post(format!("{entry}/pair")).header("user-agent", format!("curl {SECRET}")).send().await.unwrap();
+    assert_eq!(other.status(), 303);
     let mut shown = String::new();
     for _ in 0..100 {
         shown = get("/api/now").send().await.unwrap().text().await.unwrap();
@@ -714,4 +732,92 @@ fn a_running_board_is_opened_in_the_app_or_the_browser() {
         let app = std::path::Path::new("/Applications/NyPi.app");
         assert_eq!(opener(link, Some(app)), Some(("open", vec!["-a".to_string(), app.display().to_string()])));
     }
+}
+
+/// One request to the board's public socket, as the hub hands it over: the status, the head
+/// (lowercased), and the body.
+async fn public_request(socket: &std::path::Path, head: &str) -> (u16, String, String) {
+    let mut stream = UnixStream::connect(socket).await.unwrap();
+    let request = format!("{head}\r\nHost: nypi.example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut answer).await.unwrap();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let (top, body) = answer.split_once("\r\n\r\n").unwrap_or((answer.as_str(), ""));
+    let status = top.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+    (status, top.to_ascii_lowercase(), body.to_string())
+}
+
+fn header_of(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| line.strip_prefix(&format!("{name}: ")).map(str::to_string))
+}
+
+/// Decision D104: a browser without a session that only looks (`GET`, `HEAD`: a monitor, a link
+/// preview, a crawler) gets the gate page and makes no join request; only its button
+/// (`POST /pair`) asks, once, and the browser then waits and is admitted as before.
+#[tokio::test]
+async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
+    use nypi_hub::pairing::{self, JoinAnswer, Trust};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let board = Board::new(paths.clone(), TOKEN.into());
+    let socket = paths.board_public_socket();
+    let public = crate::bridge::bind_owner_socket(&socket, "board for browsers").unwrap();
+    tokio::spawn(web::serve_public(public, board.clone()));
+
+    for _ in 0..50 {
+        let (status, head, body) = public_request(&socket, "GET / HTTP/1.1").await;
+        assert_eq!(status, 200);
+        assert!(header_of(&head, "set-cookie").is_none(), "{head}");
+        assert_eq!(header_of(&head, "cache-control").as_deref(), Some("no-store"));
+        assert!(body.contains("action=\"/pair?next=/\"") && body.contains("Request access"), "{body}");
+        let (status, head, body) = public_request(&socket, "HEAD / HTTP/1.1").await;
+        assert_eq!(status, 200);
+        assert!(header_of(&head, "set-cookie").is_none() && body.is_empty(), "{head}{body}");
+    }
+    assert!(pairing::pending(&paths).is_empty(), "no request for a look");
+    assert!(!paths.join_requests().exists(), "and the day's count is untouched");
+
+    // Where the browser was going is carried by the button, as a path of the board's own.
+    let (_, _, body) = public_request(&socket, "GET /chat?activation=a-1 HTTP/1.1").await;
+    assert!(body.contains("action=\"/pair?next=/chat%3Factivation%3Da-1\""), "{body}");
+    assert!(body.contains("href=\"/chat?activation=a-1\""), "an admitted browser that came from elsewhere: {body}");
+    for other in ["PUT / HTTP/1.1", "POST / HTTP/1.1", "DELETE /chat HTTP/1.1", "GET /pair HTTP/1.1"] {
+        let (status, ..) = public_request(&socket, other).await;
+        let expected = if other.starts_with("GET") { 200 } else { 405 };
+        assert_eq!(status, expected, "{other}");
+    }
+    assert_eq!(public_request(&socket, "POST /api/action HTTP/1.1").await.0, 401);
+    assert!(pairing::pending(&paths).is_empty());
+
+    // The button asks: one request, the pending session's cookie, and on to where it was going.
+    let (status, head, _) = public_request(&socket, "POST /pair?next=%2F%2Fevil.example.com HTTP/1.1").await;
+    assert_eq!(status, 303);
+    assert_eq!(header_of(&head, "location").as_deref(), Some("/"), "never off the board");
+    let (status, head, _) = public_request(&socket, "POST /pair?next=%2Fchat%3Factivation%3Da-1 HTTP/1.1").await;
+    assert_eq!(status, 303);
+    assert_eq!(header_of(&head, "location").as_deref(), Some("/chat?activation=a-1"));
+    let set = header_of(&head, "set-cookie").expect("the pending session's cookie");
+    assert!(set.contains("httponly") && set.contains("secure") && set.contains("samesite=strict"), "{set}");
+    let cookie = set.split(';').next().unwrap().to_string();
+    assert_eq!(pairing::pending(&paths).len(), 2);
+    let with = |line: &str| format!("{line}\r\nCookie: {cookie}");
+
+    // Pressed again, the button asks nothing more.
+    let (status, head, _) = public_request(&socket, &with("POST /pair?next=%2Fchat HTTP/1.1")).await;
+    assert_eq!((status, header_of(&head, "location").as_deref()), (303, Some("/chat")));
+    assert!(header_of(&head, "set-cookie").is_none());
+    assert_eq!(pairing::pending(&paths).len(), 2);
+
+    // Waiting, then admitted: the same cookie is the session.
+    let (status, _, body) = public_request(&socket, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
+    assert_eq!(status, 401);
+    let request =
+        pairing::pending(&paths).into_iter().find(|request| body.contains(&nypi_node::identity::spaced(&request.code)));
+    let request = request.expect("the waiting page shows this browser's code");
+    assert_eq!(public_request(&socket, &with("GET /api/now HTTP/1.1")).await.0, 401);
+    pairing::answer(&paths, &request.code, JoinAnswer::Admit { trust: Trust::Personal }).unwrap();
+    let (status, head, _) = public_request(&socket, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
+    assert_eq!((status, header_of(&head, "location").as_deref()), (303, Some("/chat?activation=a-1")));
+    assert_eq!(public_request(&socket, &with("GET /api/now HTTP/1.1")).await.0, 200);
 }

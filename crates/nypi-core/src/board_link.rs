@@ -4,7 +4,9 @@
 //! channel of its own: what happens in it goes up, and the owner's actions for it come back.
 //! Watching must never slow a run: events go through a bounded queue only while connected, a
 //! full queue drops and counts them, and reply text is sent only while someone watches.
-//! Without a board the link costs one look for the socket every 30 seconds.
+//! Without a board the link costs one look for the socket every 30 seconds. The board also says
+//! whether anyone has its live stream open (`LinkDown::Viewers`), so the hub does not send a
+//! notice of a reply the user is reading there (decision D104).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -134,6 +136,9 @@ struct Mux {
     links: Mutex<HashMap<String, Weak<BoardLink>>>,
     out: mpsc::Sender<(String, LinkUp)>,
     connected: AtomicBool,
+    /// Someone has the board's live stream open, as the board last said; false while it is not
+    /// connected.
+    viewed: Arc<AtomicBool>,
     next: AtomicU64,
     /// Counts the connections made, so a plane can tell the board it reconnected to.
     generation: AtomicU64,
@@ -158,6 +163,7 @@ impl Mux {
             links: Mutex::default(),
             out,
             connected: AtomicBool::new(false),
+            viewed: Arc::default(),
             next: AtomicU64::new(0),
             generation: AtomicU64::new(0),
         });
@@ -229,6 +235,12 @@ pub enum LinkDown {
     /// Steer the running run with the owner's message.
     Message {
         text: String,
+    },
+    /// Whether anyone has the board's live stream open: sent with the board's answer to a hello,
+    /// and again whenever the number of viewers goes from none to some or back. It is the whole
+    /// process's, whichever channel it comes on.
+    Viewers {
+        present: bool,
     },
 }
 
@@ -315,6 +327,18 @@ impl BoardLink {
     /// Which connection to the board this is; 0 before the first.
     fn generation(&self) -> u64 {
         self.mux.as_ref().map_or(0, |mux| mux.generation.load(Ordering::Relaxed))
+    }
+
+    /// Whether someone watches the board's live stream now (decision D104).
+    pub fn viewed(&self) -> bool {
+        self.connected() && self.mux.as_ref().is_some_and(|mux| mux.viewed.load(Ordering::Relaxed))
+    }
+
+    /// The flag `viewed` reads, shared, for a part of the process that holds no link of its own
+    /// (the hub's pump). It is false while no board is connected, and always without a Tokio
+    /// runtime.
+    pub fn viewers(&self) -> Arc<AtomicBool> {
+        self.mux.as_ref().map(|mux| mux.viewed.clone()).unwrap_or_default()
     }
 
     fn send(&self, message: LinkUp) {
@@ -486,6 +510,8 @@ impl BoardLink {
                 self.inspector.record("board", serde_json::json!({ "steer": &text }));
                 self.input.lock().unwrap().steer(Message::user_text(text));
             }
+            // The connection's, not a runtime's: taken where frames are read (`linked`).
+            LinkDown::Viewers { .. } => {}
         }
     }
 }
@@ -564,6 +590,10 @@ async fn linked(mux: &Arc<Mux>, stream: UnixStream, queue: &mut mpsc::Receiver<(
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
                 let Ok(framed) = serde_json::from_str::<Framed<LinkDown>>(&line) else { continue };
+                if let LinkDown::Viewers { present } = framed.message {
+                    mux.viewed.store(present, Ordering::Relaxed);
+                    continue;
+                }
                 let link = mux.links.lock().unwrap().get(&framed.ch).and_then(Weak::upgrade);
                 if let Some(link) = link {
                     link.act(framed.message);
@@ -572,6 +602,8 @@ async fn linked(mux: &Arc<Mux>, stream: UnixStream, queue: &mut mpsc::Receiver<(
         }
     }
     mux.connected.store(false, Ordering::Relaxed);
+    // A board that is gone shows nobody anything.
+    mux.viewed.store(false, Ordering::Relaxed);
     for (_, link) in mux.live() {
         link.watching.store(false, Ordering::Relaxed);
         link.inspector.set_approval_listener(None);

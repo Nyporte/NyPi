@@ -146,8 +146,11 @@ async fn a_task_with_a_brief_gets_a_workspace_that_stays_in_view() {
     let runtime = runtime(home.path(), work.path(), &worker_model);
     let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
     chat.say("The importer duplicates rows when it runs twice. Fix it.");
+    // The Principal's task runs in a runtime of its own beside the conversation's (D104).
     let outcome = loop {
-        if let ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) = next(&mut events).await {
+        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = next(&mut events).await
+            && let WorkerEvent::Settled { outcome, .. } = *event
+        {
             break outcome.unwrap();
         }
     };
@@ -190,8 +193,8 @@ async fn a_second_task_works_beside_the_first_up_to_the_limit() {
             FauxResponse::text("Done: the quick one is through.")
         })
     });
-    // One activation starts three tasks: the first takes the conversation's own worker, the
-    // second gets a runtime beside it, the third is over the limit.
+    // One activation starts three tasks: the first two get a runtime each beside the
+    // conversation's (the Principal's tasks always do, decision D104), the third is over the limit.
     let principal_model = FauxProvider::answering(|ctx| {
         Some(if after_a_tool(ctx) {
             FauxResponse::text("Started what fits.")
@@ -217,21 +220,19 @@ async fn a_second_task_works_beside_the_first_up_to_the_limit() {
     let mut order = Vec::new();
     while order.len() < 2 {
         match next(&mut events).await {
-            ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) => {
-                assert_eq!(outcome.unwrap().status.text, "the slow one is through.");
-                order.push("own");
+            ModuleEvent::Worker(WorkerEvent::Settled { .. }) => {
+                panic!("a task of the Principal's ran in the conversation's own worker")
             }
             ModuleEvent::Worker(WorkerEvent::Beside { task, event }) => {
                 if let WorkerEvent::Settled { outcome, .. } = *event {
                     assert!(task.starts_with("t-"));
-                    assert_eq!(outcome.unwrap().status.text, "the quick one is through.");
-                    order.push("beside");
+                    order.push(outcome.unwrap().status.text);
                 }
             }
             _ => {}
         }
     }
-    assert_eq!(order, ["beside", "own"], "the quick task did not wait for the slow one");
+    assert_eq!(order, ["the quick one is through.", "the slow one is through."], "the quick did not wait for the slow");
     // The third was refused with the reason, as a result the Principal could read.
     let refused = principal_model.requests().iter().map(seen).find(|text| text.contains("which is the limit"));
     assert!(refused.is_some(), "the limit is said to the Principal");
@@ -368,7 +369,9 @@ async fn the_principal_sends_a_shallow_report_back_before_the_user_hears_of_it()
         match next(&mut events).await {
             ModuleEvent::Replied { text, .. } => replies.push(text),
             ModuleEvent::Reviewed { accepted, said, round, .. } => verdicts.push((accepted, said, round)),
-            ModuleEvent::Worker(WorkerEvent::Settled { .. }) => settled += 1,
+            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) if matches!(*event, WorkerEvent::Settled { .. }) => {
+                settled += 1
+            }
             _ => {}
         }
     }
@@ -386,7 +389,8 @@ async fn the_principal_sends_a_shallow_report_back_before_the_user_hears_of_it()
     assert!(first_review.contains("Done when: the test suite passes"), "{first_review}");
     assert!(first_review.contains("Status the worker reported: Done: the bug is fixed."));
     assert!(first_review.contains("The report cites no tool result."), "{first_review}");
-    // The worker kept its context for the second round, in the same session; two ledger tasks.
+    // The worker kept its context for the second round, in the same runtime beside the
+    // conversation's; two ledger tasks.
     let tasks = nypi_core::ledger::Ledger::new(Paths { home: home.path().to_path_buf() }.ledger()).load();
     assert_eq!(tasks.len(), 2);
     assert!(chat.pool().views().is_empty(), "accepted, the task leaves the pool");
@@ -578,5 +582,82 @@ async fn sibling_tasks_for_one_goal_are_reviewed_in_one_pass() {
     let decisions = nypi_core::principal::DecisionJournal::new(&paths).load();
     let review = decisions.iter().find(|d| d.trigger_kind == "taskSettledBatch").expect("one review of both");
     assert_eq!(review.tasks_touched.len(), 2, "{review:?}");
+    assert!(!decisions.iter().any(|d| d.trigger_kind == "taskSettled"), "{decisions:?}");
+}
+
+/// A batch waits past its hold while a sibling is still getting on (decision D104): with a
+/// one-second hold, a Done whose sibling for the same goal works on for longer is still
+/// reviewed with it, once, rather than alone when the hold runs out.
+#[tokio::test]
+async fn a_batch_waits_longer_while_a_sibling_is_getting_on() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let settings = json!({
+        "chat": { "model": "faux/faux-1", "review": "always" },
+        "tasks": { "batchHoldSeconds": 1 },
+        "sandbox": "off",
+    });
+    std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
+    std::fs::write(home.path().join("goals.md"), "## Short term\n- [ ] Launch the shop <!-- g-5a0b01 -->\n").unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let worker_model = FauxProvider::answering({
+        let release = release.clone();
+        move |ctx| {
+            Some(if seen(ctx).contains("Topic: price the products") {
+                FauxResponse::text("Done: the prices are set.")
+            } else {
+                FauxResponse {
+                    steps: vec![FauxStep::Hold(release.clone()), FauxStep::Text("Done: shipping is set.".into())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            })
+        }
+    });
+    let batch = |topic: &str| json!({ "topic": topic, "goal": "g-5a0b01", "review_policy": "batch_unless_failed" });
+    let principal_model = FauxProvider::answering(move |ctx| {
+        let opened = first_said(ctx);
+        Some(if opened.starts_with("[2 tasks settled that go together") || opened.starts_with("[A task settled") {
+            if after_a_tool(ctx) {
+                FauxResponse::text("Reviewed.")
+            } else {
+                FauxResponse::tool_call(
+                    "p3",
+                    "stimulate_chat",
+                    json!({ "kind": "result", "headline": "Shop", "must_convey": ["The shop is set."] }),
+                )
+            }
+        } else {
+            match tool_results(ctx) {
+                0 => FauxResponse::tool_call("p1", "start_task", batch("set up shipping")),
+                1 => FauxResponse::tool_call("p2", "start_task", batch("price the products")),
+                _ => FauxResponse::text("Started both."),
+            }
+        })
+    });
+    let runtime = runtime(home.path(), work.path(), &worker_model);
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    chat.say("Get the shop ready.");
+    loop {
+        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = next(&mut events).await
+            && matches!(*event, WorkerEvent::Settled { .. })
+        {
+            break;
+        }
+    }
+    // Well past the one-second hold, the sibling that began a moment ago still works.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        !principal_model.requests().iter().any(|ctx| first_said(ctx).contains("settled")),
+        "the Done still waits for its sibling"
+    );
+    release.notify_one();
+    let mut reviewed = 0;
+    while reviewed < 2 {
+        if let ModuleEvent::Reviewed { .. } = next(&mut events).await {
+            reviewed += 1;
+        }
+    }
+    let decisions = nypi_core::principal::DecisionJournal::new(&Paths { home: home.path().to_path_buf() }).load();
+    assert!(decisions.iter().any(|d| d.trigger_kind == "taskSettledBatch"), "{decisions:?}");
     assert!(!decisions.iter().any(|d| d.trigger_kind == "taskSettled"), "{decisions:?}");
 }

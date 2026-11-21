@@ -526,10 +526,118 @@ impl LiveScrubber {
     }
 }
 
+/// Where a raw secret was seen, told without showing it: what it looks like, the 1-based line it
+/// is on, and a hint that keeps the middle of the value out (`sk-…9z (len 48)`), so the one who
+/// wrote the text can find the line without the secret being repeated back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretHit {
+    pub what: &'static str,
+    pub line: usize,
+    pub masked: String,
+}
+
 /// Whether `text` looks like it holds a raw secret rather than a handle: a vendor's key prefix,
-/// a private key's header, a bearer token, or a long run of high-entropy characters. Used to
-/// keep secrets out of the asset registry and the notes that name them.
+/// a private key's header, a bearer token, a password in a URL, or a long run of high-entropy
+/// characters. Used to keep secrets out of the asset registry and the notes that name them.
 pub fn looks_secret(text: &str) -> Option<&'static str> {
+    find_secret_hit(text).map(|hit| hit.what)
+}
+
+/// What `looks_secret` finds, with the line it is on and a masked hint.
+pub fn find_secret_hit(text: &str) -> Option<SecretHit> {
+    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
+        let line = text.lines().position(|line| line.contains("-----BEGIN")).unwrap_or(0) + 1;
+        return Some(SecretHit { what: "a private key", line, masked: "-----BEGIN… (private key)".into() });
+    }
+    for (index, line) in text.lines().enumerate() {
+        let spans = line.split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';' | '|')
+        });
+        for span in spans {
+            if let Some((what, value)) = span_hit(span) {
+                return Some(SecretHit { what, line: index + 1, masked: mask(value) });
+            }
+        }
+    }
+    // ASCII lowering keeps byte offsets, so `at` points into `text` as well.
+    let lower = text.to_ascii_lowercase();
+    if let Some(at) = lower.find("bearer ") {
+        let rest = &text[at + "bearer ".len()..];
+        let token = rest.split_whitespace().next().unwrap_or_default();
+        if token.len() >= 16 {
+            let start = at + "bearer ".len() + rest.find(token).unwrap_or(0);
+            let line = text[..start].matches('\n').count() + 1;
+            return Some(SecretHit { what: "a bearer token", line, masked: mask(token) });
+        }
+    }
+    None
+}
+
+/// The secret in one span of a line, if any, and the value that is it.
+fn span_hit(span: &str) -> Option<(&'static str, &str)> {
+    match url_start(span) {
+        Some(at) => words_hit(&span[..at]).or_else(|| url_hit(&span[at..])),
+        None => words_hit(span),
+    }
+}
+
+/// Where a URL (`scheme://`) begins in `span`.
+fn url_start(span: &str) -> Option<usize> {
+    let marker = span.find("://")?;
+    let start = span[..marker]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .last()
+        .map(|(at, _)| at)?;
+    span[start..].starts_with(|c: char| c.is_ascii_alphabetic()).then_some(start)
+}
+
+/// Text that is not a URL, taken word by word: `KEY=value` and `name: value` both split.
+fn words_hit(text: &str) -> Option<(&'static str, &str)> {
+    text.split(['=', ':']).find_map(|word| value_hit(word).map(|what| (what, word)))
+}
+
+/// A URL is read by its parts. Its scheme, host, and path are names, never a key, however random
+/// they look (a video's id, a commit hash); a password in its user part and the values of its
+/// query and fragment are where a secret rides along.
+fn url_hit(url: &str) -> Option<(&'static str, &str)> {
+    let after = &url[url.find("://")? + 3..];
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    if let Some(at) = authority.rfind('@') {
+        let userinfo = &authority[..at];
+        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        if !password.is_empty() && !placeholder(password) {
+            return Some(("credentials in a URL", password));
+        }
+        if let Some(what) = value_hit(user) {
+            return Some((what, user));
+        }
+    }
+    let rest = &after[authority_end..];
+    let (before_fragment, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let query = before_fragment.split_once('?').map(|(_, query)| query).unwrap_or_default();
+    let query_values = query.split('&').map(|part| part.split_once('=').map(|(_, value)| value).unwrap_or(part));
+    let fragment_values = fragment.split('&').filter_map(|part| part.split_once('=').map(|(_, value)| value));
+    query_values.chain(fragment_values).find_map(|value| match url_start(value) {
+        Some(_) => span_hit(value),
+        None => value_hit(value).map(|what| (what, value)),
+    })
+}
+
+/// A password in a URL that only stands for one (`<password>`, `${PASS}`, `***`).
+fn placeholder(password: &str) -> bool {
+    const WORDS: [&str; 9] =
+        ["password", "passwd", "pass", "pwd", "secret", "token", "changeme", "redacted", "example"];
+    password.starts_with(['<', '{', '[', '$'])
+        || password.ends_with(['>', '}', ']'])
+        || password.chars().all(|c| matches!(c, '*' | 'x' | 'X' | '.'))
+        || WORDS.contains(&password.to_ascii_lowercase().as_str())
+}
+
+/// One word: a vendor's key, or a long high-entropy run that is not a path.
+fn value_hit(word: &str) -> Option<&'static str> {
     const PREFIXES: [(&str, &str); 9] = [
         ("sk-", "an API key (sk-...)"),
         ("ghp_", "a GitHub token"),
@@ -541,29 +649,48 @@ pub fn looks_secret(text: &str) -> Option<&'static str> {
         ("AIza", "a Google API key"),
         ("glpat-", "a GitLab token"),
     ];
-    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
-        return Some("a private key");
+    let token_like = word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='));
+    if !token_like {
+        return None;
     }
-    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '=' | ':')) {
-        let token_like =
-            |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='));
-        for (prefix, what) in PREFIXES {
-            if word.starts_with(prefix) && word.len() >= prefix.len() + 12 && token_like(word) {
-                return Some(what);
-            }
-        }
-        if word.len() >= 32 && token_like(word) && !word.contains("://") && entropy(word) >= 4.0 {
-            return Some("a long random string, as a key or token is");
+    for (prefix, what) in PREFIXES {
+        if word.starts_with(prefix) && word.len() >= prefix.len() + 12 {
+            return Some(what);
         }
     }
-    let lower = text.to_lowercase();
-    if let Some(at) = lower.find("bearer ") {
-        let token = text[at + "bearer ".len()..].split_whitespace().next().unwrap_or_default();
-        if token.len() >= 16 {
-            return Some("a bearer token");
-        }
+    if word.len() >= 32 && !path_like(word) && entropy(word) >= 4.0 {
+        return Some("a long random string, as a key or token is");
     }
     None
+}
+
+/// A file, model, or repository path (`/var/lib/app/data/out.json`, `org/model-v3-turbo`),
+/// which reads as random by its letters alone. Two or more separators with every segment short
+/// is a path; so is one separator between two names that carry a `-`, `_`, or `.`, which the
+/// standard base64 alphabet never does. A `+` or a segment of 32 or more is never a path's.
+fn path_like(word: &str) -> bool {
+    if word.contains('+') || !word.split('/').all(|segment| segment.len() < 32) {
+        return false;
+    }
+    let named = |segment: &str| segment.contains(['-', '_', '.']);
+    match word.matches('/').count() {
+        0 => false,
+        1 => word.split('/').filter(|segment| !segment.is_empty()).all(named),
+        _ => true,
+    }
+}
+
+/// A hint at a secret that shows at most its first three and last two characters, and only when
+/// it is long enough that those few say nothing of the rest.
+fn mask(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let len = chars.len();
+    if len < 12 {
+        return format!("… (len {len})");
+    }
+    let head: String = chars[..3].iter().collect();
+    let tail: String = chars[len - 2..].iter().collect();
+    format!("{head}…{tail} (len {len})")
 }
 
 /// Shannon entropy of `text`, in bits per character.
@@ -697,6 +824,89 @@ mod tests {
         ] {
             assert_eq!(looks_secret(fine), None, "{fine}");
         }
+    }
+
+    #[test]
+    fn urls_and_paths_are_names_not_keys() {
+        for fine in [
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "See [the talk](https://www.bilibili.com/video/BV1xx411c7mD), then the notes.",
+            "https://github.com/rust-lang/rust/commit/3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39",
+            "https://github.com/rust-lang/rust/pull/123456#issuecomment-1234567890",
+            "https://docs.rs/tokio/latest/tokio/sync/struct.Mutex.html#method.lock",
+            "https://api.example.com/v1/search?q=whisper&page=2#results",
+            "https://user:${PASSWORD}@api.example.com/v1",
+            "git clone https://git@api.example.com/team/project-with-a-long-name.git",
+            "mlx-community/whisper-large-v3-turbo",
+            "meta-llama/Llama-3.1-70B-Instruct-Turbo",
+            "/var/lib/app/data/output-2026.json",
+            "/tmp/work_item/output_transcript.txt",
+            "github.com/rust-lang/rust/pull/123456",
+        ] {
+            assert_eq!(find_secret_hit(fine), None, "{fine}");
+        }
+    }
+
+    #[test]
+    fn secrets_riding_in_urls_and_tokens_are_still_caught() {
+        let caught = [
+            ("https://user:supersecretpass123@api.example.com", "credentials in a URL", "supersecretpass123"),
+            ("postgres://app:Pa55w0rdLong@db.example.com/app", "credentials in a URL", "Pa55w0rdLong"),
+            (
+                "https://api.example.com/hook?token=sk-abcdefghijklmnopqrstuvwxyz123456",
+                "an API key (sk-...)",
+                "sk-abcdefghijklmnopqrstuvwxyz123456",
+            ),
+            (
+                "https://api.example.com/v1/items?page=2&sig=Zx9Qm2Lr7Tk4Vb8Np3Hc6Wd1Yf5Gs0Ja2Ke",
+                "a long random string, as a key or token is",
+                "Zx9Qm2Lr7Tk4Vb8Np3Hc6Wd1Yf5Gs0Ja2Ke",
+            ),
+            (
+                "https://app.example.com/callback#access_token=Zx9Qm2Lr7Tk4Vb8Np3Hc6Wd1Yf5Gs0Ja2Ke&state=1",
+                "a long random string, as a key or token is",
+                "Zx9Qm2Lr7Tk4Vb8Np3Hc6Wd1Yf5Gs0Ja2Ke",
+            ),
+            (
+                "secret Zx9Qm2Lr7Tk4Vb8Np3Hc6/Wd1Yf5Gs0Ja2Ke==",
+                "a long random string, as a key or token is",
+                "Zx9Qm2Lr7Tk4Vb8Np3Hc6/Wd1Yf5Gs0Ja2Ke",
+            ),
+            ("API_KEY=ghp_9aF3kLmN0pQrStUvWxYz12", "a GitHub token", "ghp_9aF3kLmN0pQrStUvWxYz12"),
+            ("token: AKIA9AF3KLMN0PQRSTUV", "an AWS access key", "AKIA9AF3KLMN0PQRSTUV"),
+        ];
+        for (text, what, secret) in caught {
+            let hit = find_secret_hit(text).unwrap_or_else(|| panic!("missed: {text}"));
+            assert_eq!(hit.what, what, "{text}");
+            assert_eq!(hit.line, 1);
+            let len = secret.chars().count();
+            assert!(hit.masked.ends_with(&format!("(len {len})")), "{}", hit.masked);
+            // Nothing past the first three and before the last two characters is shown.
+            let middle = &secret[3..len - 2];
+            for window in middle.as_bytes().windows(3) {
+                assert!(!hit.masked.contains(std::str::from_utf8(window).unwrap()), "{} shows {secret}", hit.masked);
+            }
+        }
+        assert_eq!(looks_secret("https://user:supersecretpass123@api.example.com"), Some("credentials in a URL"));
+    }
+
+    #[test]
+    fn a_hit_names_its_line_and_masks_the_value() {
+        let note =
+            "# Report\n\nWatched https://www.bilibili.com/video/BV1xx411c7mD\nkey: sk-proj-9aF3kLmN0pQrStUvWxYz12\n";
+        let hit = find_secret_hit(note).unwrap();
+        assert_eq!(hit, SecretHit { what: "an API key (sk-...)", line: 4, masked: "sk-…12 (len 30)".into() });
+
+        let bearer = find_secret_hit("curl \\\n  -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9abc'").unwrap();
+        assert_eq!((bearer.what, bearer.line), ("a bearer token", 2));
+        assert!(!bearer.masked.contains("hbGciOiJIUzI1NiJ9a"), "{}", bearer.masked);
+
+        let key = find_secret_hit("notes\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn...").unwrap();
+        assert_eq!(key, SecretHit { what: "a private key", line: 2, masked: "-----BEGIN… (private key)".into() });
+
+        // A short value shows none of itself.
+        let short = find_secret_hit("https://bot:hunter2x@api.example.com").unwrap();
+        assert_eq!(short.masked, "… (len 8)");
     }
 
     #[test]

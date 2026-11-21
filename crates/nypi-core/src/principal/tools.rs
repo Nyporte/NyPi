@@ -148,13 +148,18 @@ impl Tool for TaskTool {
             TaskAction::Steer => (
                 "steer_task",
                 "Add an instruction to a working task. when=now: after the worker's current step. when=after: once the \
-                 task would otherwise finish.",
+                 task would otherwise finish. With interrupt_current_tool, the command it is running now is stopped \
+                 and it takes the instruction at once.",
                 json!({
                     "type": "object",
                     "properties": {
                         "task_id": task_id,
                         "message": { "type": "string" },
-                        "when": { "type": "string", "enum": ["now", "after"] }
+                        "when": { "type": "string", "enum": ["now", "after"] },
+                        "interrupt_current_tool": {
+                            "type": "boolean",
+                            "description": "With when=now: stop the tool call the worker is running (a stalled command, or one headed the wrong way) instead of waiting for it to end; the task goes on. Default false."
+                        }
                     }
                 }),
             ),
@@ -264,17 +269,40 @@ impl Tool for TaskTool {
             TaskAction::Steer => match text("message").or_else(|| text("instruction")) {
                 None => ToolOutput::error("`message` must not be empty"),
                 Some(message) => {
-                    let delivery = if args["when"] == "after" { Delivery::FollowUp } else { Delivery::Steer };
-                    match self.pool.instruct(task_id.as_deref(), &message, delivery, source, current.cause.clone()) {
-                        Ok(key) => {
-                            touched(&key);
-                            ToolOutput::text(if delivery == Delivery::FollowUp {
-                                "Queued for when the task ends."
-                            } else {
-                                "Sent; the worker sees it after its current step."
-                            })
+                    let interrupt = args["interrupt_current_tool"].as_bool().unwrap_or(false);
+                    let cause = current.cause.clone();
+                    if args["when"] == "after" {
+                        if interrupt {
+                            return Ok(ToolOutput::error(
+                                "interrupt_current_tool goes with when=now: a follow-up waits for the task to end",
+                            ));
                         }
-                        Err(error) => ToolOutput::error(error),
+                        match self.pool.instruct(task_id.as_deref(), &message, Delivery::FollowUp, source, cause) {
+                            Ok(key) => {
+                                touched(&key);
+                                ToolOutput::text("Queued for when the task ends.")
+                            }
+                            Err(error) => ToolOutput::error(error),
+                        }
+                    } else {
+                        match self.pool.steer(task_id.as_deref(), &message, interrupt, source, cause) {
+                            Ok((key, interrupted)) => {
+                                touched(&key);
+                                ToolOutput::text(match (interrupt, interrupted) {
+                                    (true, true) => {
+                                        "Sent; the tool call it was running was stopped, and the worker \
+                                                     takes the instruction now."
+                                    }
+                                    (true, false) => {
+                                        "Sent; no tool call was running, so the worker sees it after its \
+                                                      current step."
+                                    }
+                                    _ => "Sent; the worker sees it after its current step.",
+                                })
+                                .with_details(json!({ "task": key, "interrupted": interrupted }))
+                            }
+                            Err(error) => ToolOutput::error(error),
+                        }
                     }
                 }
             },
@@ -289,7 +317,9 @@ impl Tool for TaskTool {
             TaskAction::Continue => match (task_id, text("critique")) {
                 (Some(task), Some(critique)) => {
                     match self.pool.continue_task(&task, &critique, self.max_rounds, source, current.cause.clone()) {
-                        Ok(round) => {
+                        Ok((round, pulse)) => {
+                            // Its settlement is this Principal's to review, like a task it started.
+                            self.started.lock().unwrap().insert(pulse);
                             touched(&task);
                             ToolOutput::text(format!("Sent back (round {round}). You review it when it settles again."))
                         }

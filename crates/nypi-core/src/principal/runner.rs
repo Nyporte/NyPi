@@ -1,7 +1,8 @@
 //! The Principal's runner: activations queued by priority, held and merged reviews, the one
 //! that runs, suspension and resumption, the four rings of its context (the system prompt, the
-//! situational radar, the briefing pack, its transcript), the disposition nudge, and how each
-//! ends in the decision journal.
+//! situational radar, the briefing pack, its transcript), retries of a reply that failed with a
+//! transient error, the disposition nudge, and how each ends in the decision journal (a review
+//! that failed is held and run once more, then the user is told what the task reported).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::config::Paths;
 use crate::pulse::PulseId;
+use crate::retry::{Next, RetryNotice, RetryState};
 use crate::schedule::ScheduleStore;
 
 use super::*;
@@ -87,6 +89,31 @@ changing a store, sending stimulate_chat, or calling conclude_activation with a 
 so the user's request never drops silently: do what it needs, or call conclude_activation (already_handled, \
 waiting_on_running_task, noted_only) with why.";
 
+/// Why an activation waits before it may be queued.
+pub(super) enum HoldReason {
+    /// A `batch_unless_failed` settlement waits for the tasks that go with it.
+    Siblings,
+    /// A review whose model call failed waits a moment before it runs again (decision D104).
+    ReviewRetry,
+}
+
+/// An activation held back from the queue, since when and until when.
+pub(super) struct Held {
+    pub(super) since: tokio::time::Instant,
+    pub(super) until: tokio::time::Instant,
+    pub(super) why: HoldReason,
+    pub(super) activation: Activation,
+}
+
+/// A sibling that showed progress this recently is still under way: the batch waits longer.
+const SIBLING_ACTIVITY: std::time::Duration = std::time::Duration::from_secs(120);
+/// While the batch waits past its hold, how often the siblings are looked at again.
+const SIBLING_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+/// A batch's hold, at most this many times over, while its siblings show progress.
+const SIBLING_HOLDS: u32 = 5;
+/// A review that failed runs again after at least this long, however short the retry delay.
+const REVIEW_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Activation {
     pub(super) fn of(wake: Wake) -> Activation {
         // A review is about its task from the start.
@@ -135,8 +162,9 @@ pub(super) struct Runner {
     pub(super) queued: Vec<Activation>,
     /// The top of the stack last.
     pub(super) suspended: Vec<Activation>,
-    /// Settlements of `batch_unless_failed` tasks waiting for their siblings, until when.
-    pub(super) held: Vec<(tokio::time::Instant, Activation)>,
+    /// Activations held back: settlements of `batch_unless_failed` tasks waiting for their
+    /// siblings, and reviews that failed waiting to run again.
+    pub(super) held: Vec<Held>,
 }
 
 impl Runner {
@@ -152,7 +180,7 @@ impl Runner {
                     break;
                 }
                 self.publish(None);
-                let until = self.held.iter().map(|(until, _)| *until).min();
+                let until = self.held.iter().map(|held| held.until).min();
                 tokio::select! {
                     wake = waking.recv(), if open => match wake {
                         Some(wake) => self.enqueue(wake),
@@ -185,7 +213,8 @@ impl Runner {
             && settled.done()
             && self.parts.pool.siblings_working(&settled.task, &settled.brief)
         {
-            self.held.push((tokio::time::Instant::now() + self.parts.batch_hold, activation));
+            let since = tokio::time::Instant::now();
+            self.held.push(Held { since, until: since + self.parts.batch_hold, why: HoldReason::Siblings, activation });
             self.publish(None);
             return;
         }
@@ -198,17 +227,35 @@ impl Runner {
         let now = tokio::time::Instant::now();
         let mut at = 0;
         while at < self.held.len() {
-            let (until, activation) = &self.held[at];
-            let ready = all
-                || *until <= now
-                || activation
-                    .trigger
-                    .settled_tasks()
-                    .iter()
-                    .all(|settled| !self.parts.pool.siblings_working(&settled.task, &settled.brief));
+            let held = &self.held[at];
+            let (ready, extended) = match held.why {
+                _ if all => (true, None),
+                HoldReason::ReviewRetry => (held.until <= now, None),
+                HoldReason::Siblings => {
+                    let tasks = held.activation.trigger.settled_tasks();
+                    let pool = &self.parts.pool;
+                    if tasks.iter().all(|settled| !pool.siblings_working(&settled.task, &settled.brief)) {
+                        (true, None)
+                    } else if held.until > now {
+                        (false, None)
+                    } else {
+                        // The hold ran out while a sibling still works: one that is visibly getting
+                        // on (a tool call started, printed, or ended lately) earns it more time, up
+                        // to a few holds in all, so the user hears the batch once (decision D104).
+                        let cap = held.since + self.parts.batch_hold.saturating_mul(SIBLING_HOLDS);
+                        let active = tasks.iter().any(|settled| {
+                            pool.siblings_active_recently(&settled.task, &settled.brief, SIBLING_ACTIVITY)
+                        });
+                        if active && now < cap { (false, Some((now + SIBLING_RECHECK).min(cap))) } else { (true, None) }
+                    }
+                }
+            };
+            if let Some(until) = extended {
+                self.held[at].until = until;
+            }
             if ready {
-                let (_, activation) = self.held.remove(at);
-                self.insert(activation);
+                let held = self.held.remove(at);
+                self.insert(held.activation);
             } else {
                 at += 1;
             }
@@ -337,7 +384,7 @@ impl Runner {
             queued: self
                 .queued
                 .iter()
-                .chain(self.held.iter().map(|(_, activation)| activation))
+                .chain(self.held.iter().map(|held| &held.activation))
                 .map(Activation::view)
                 .collect(),
         };
@@ -412,7 +459,7 @@ impl Runner {
         };
         let suspended: Vec<String> = self.suspended.iter().rev().map(|a| line(a.view())).collect();
         let queued: Vec<String> =
-            self.queued.iter().chain(self.held.iter().map(|(_, a)| a)).map(|a| line(a.view())).collect();
+            self.queued.iter().chain(self.held.iter().map(|held| &held.activation)).map(|a| line(a.view())).collect();
         if !suspended.is_empty() || !queued.is_empty() {
             let mut lines = Vec::new();
             if !suspended.is_empty() {
@@ -538,6 +585,9 @@ impl Runner {
         let mut plane =
             crate::board_link::PlaneReporter::new(self.parts.board.clone(), "principal", activation.id.clone())
                 .describe(origin, agent.config.model.id.clone());
+        // A reply that failed with a transient error is asked for again, as chat and the worker
+        // do (decision D104), instead of ending the activation.
+        let retry = RetryState::default();
         loop {
             let (tx, events) = mpsc::unbounded_channel::<AgentEvent>();
             let logger = tokio::spawn(log_steps(
@@ -556,23 +606,7 @@ impl Runner {
                     tokio::select! {
                         added = &mut run => break added,
                         wake = waking.recv(), if *open => match wake {
-                            Some(wake) => {
-                                let from_user = wake.trigger.priority() == Priority::P0;
-                                if from_user && suspended_by.is_none()
-                                    && (activation.priority != Priority::P0 || wake.trigger.urgent())
-                                {
-                                    // The user first: stop the request in flight, keep the rest.
-                                    suspended_by = Some(wake.id.clone());
-                                    self.queued_front(wake);
-                                    handle.abort();
-                                } else if from_user && activation.priority == Priority::P0 && suspended_by.is_none() {
-                                    // More from the user while theirs runs: it joins.
-                                    self.join(&activation, wake, &handle);
-                                } else {
-                                    self.enqueue(wake);
-                                    self.publish(Some(&activation));
-                                }
-                            }
+                            Some(wake) => self.on_wake(&activation, wake, &mut suspended_by, &handle),
                             None => *open = false,
                         },
                     }
@@ -587,6 +621,22 @@ impl Runner {
                 if let Message::Assistant(reply) = message {
                     activation.tokens += reply.usage.input + reply.usage.output;
                     activation.cost += reply.usage.cost.total;
+                }
+            }
+            if suspended_by.is_none() {
+                let id = activation.id.clone();
+                let notify = |notice| self.retry_notice(&id, notice);
+                if let Next::Retry { delay_ms } = retry.after_run(&self.parts.retry, &added, notify) {
+                    let waited = self.wait_out(delay_ms, &activation, waking, open, &mut suspended_by, &handle).await;
+                    if waited {
+                        crate::retry::drop_failed_reply(&mut agent);
+                        // What joined meanwhile goes into the same request.
+                        prompts = handle.steering.take_all();
+                        continue;
+                    }
+                    if let Some(notice) = retry.cancelled() {
+                        self.retry_notice(&activation.id, notice);
+                    }
                 }
             }
             // What joined too late for the run goes on in the same activation.
@@ -612,6 +662,13 @@ impl Runner {
             }
             break;
         }
+        // Ended on a reply that failed for good (not stopped for the user, not aborted).
+        let failed = match agent.messages.last() {
+            Some(Message::Assistant(reply)) if suspended_by.is_none() && reply.stop_reason == StopReason::Error => {
+                Some(reply.error_message.clone().unwrap_or_else(|| "the model's reply failed".into()))
+            }
+            _ => None,
+        };
         activation.messages = std::mem::take(&mut agent.messages);
         self.agent = Some(agent);
         *self.current.lock().unwrap() = None;
@@ -622,9 +679,69 @@ impl Runner {
         }
         match suspended_by {
             Some(by) => self.suspend(activation, by),
-            None => self.finish(activation),
+            None => self.finish(activation, failed),
         }
         self.publish(None);
+    }
+
+    /// A wake that came while `activation` runs (or waits to retry): the user's suspends it, or
+    /// joins it when it is theirs; anything else waits its turn.
+    fn on_wake(
+        &mut self,
+        activation: &Activation,
+        wake: Wake,
+        suspended_by: &mut Option<String>,
+        handle: &nypi_agent::AgentHandle,
+    ) {
+        let from_user = wake.trigger.priority() == Priority::P0;
+        if from_user && suspended_by.is_none() && (activation.priority != Priority::P0 || wake.trigger.urgent()) {
+            // The user first: stop the request in flight, keep the rest.
+            *suspended_by = Some(wake.id.clone());
+            self.queued_front(wake);
+            handle.abort();
+        } else if from_user && activation.priority == Priority::P0 && suspended_by.is_none() {
+            // More from the user while theirs runs: it joins.
+            self.join(activation, wake, handle);
+        } else {
+            self.enqueue(wake);
+            self.publish(Some(activation));
+        }
+    }
+
+    /// Wait `delay_ms` before a retry, taking wakes meanwhile. False when the user's signal
+    /// suspended the activation instead.
+    async fn wait_out(
+        &mut self,
+        delay_ms: u64,
+        activation: &Activation,
+        waking: &mut mpsc::UnboundedReceiver<Wake>,
+        open: &mut bool,
+        suspended_by: &mut Option<String>,
+        handle: &nypi_agent::AgentHandle,
+    ) -> bool {
+        let sleep = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => return true,
+                wake = waking.recv(), if *open => match wake {
+                    Some(wake) => {
+                        self.on_wake(activation, wake, suspended_by, handle);
+                        if suspended_by.is_some() {
+                            return false;
+                        }
+                    }
+                    None => *open = false,
+                },
+            }
+        }
+    }
+
+    /// A retry of the activation's model call, in the audit log as chat's are.
+    fn retry_notice(&self, activation: &str, notice: RetryNotice) {
+        let record = json!({ "retry": &notice, "activation": activation }).to_string();
+        let clean = serde_json::from_str(&self.logs.scrubber.scrub(&record)).unwrap_or(Value::Null);
+        self.parts.inspector.record(PRINCIPAL_MODULE, clean);
     }
 
     /// The dossier of every task a review is of: brief, report, and evidence manifest, as they
@@ -730,7 +847,10 @@ impl Runner {
         self.suspended.push(activation);
     }
 
-    pub(super) fn finish(&mut self, activation: Activation) {
+    /// How an activation ended: in the journal and its log, and for a review, each task through,
+    /// sent back, or (when the review's model call `failed`) reviewed again or told as it stands.
+    pub(super) fn finish(&mut self, activation: Activation, failed: Option<String>) {
+        let failed = failed.map(|error| one_line(&self.logs.scrubber.scrub(&error), SUMMARY_CHARS));
         let summary = activation
             .messages
             .iter()
@@ -740,10 +860,12 @@ impl Runner {
                 _ => None,
             })
             .map(|text| one_line(&text, SUMMARY_CHARS))
+            .or_else(|| failed.as_ref().map(|error| format!("(the model's reply failed: {error})")))
             .unwrap_or_else(|| "(no summary)".into());
-        let (tasks, goals, stimulated, disposition) = {
+        let (tasks, goals, stimulated, concluded, disposition) = {
             let work = activation.work.lock().unwrap();
-            (work.tasks.clone(), work.goals.clone(), work.stimulated, work.disposition())
+            let disposition = if failed.is_some() { "error".to_string() } else { work.disposition() };
+            (work.tasks.clone(), work.goals.clone(), work.stimulated, work.concluded.is_some(), disposition)
         };
         let decision = Decision {
             seq: 0,
@@ -772,14 +894,85 @@ impl Runner {
             },
         );
         self.index(&activation, "finished", &summary);
-        // A review ends with each of its tasks through or sent back.
-        for settled in activation.trigger.settled_tasks() {
+        let settled = activation.trigger.settled_tasks();
+        let sent_back = settled.iter().any(|settled| self.parts.pool.is_working(&settled.task));
+        if let Some(error) = failed.as_deref()
+            && !settled.is_empty()
+            && !stimulated
+            && !sent_back
+        {
+            return self.review_failed(&activation, error);
+        }
+        // A review ends with each of its tasks through or sent back. One the Principal concluded
+        // explicitly (holding its result to tell together with others, say) is not passed on to
+        // the user as the worker's raw report either.
+        let said = stimulated || concluded;
+        for settled in settled {
             let sent_back = self.parts.pool.is_working(&settled.task);
             if !sent_back {
                 self.parts.pool.release(&settled.task);
             }
             let round = if sent_back { settled.round + 1 } else { settled.round };
-            (self.parts.reviewed)(settled.task.clone(), !sent_back, stimulated, round);
+            (self.parts.reviewed)(settled.task.clone(), !sent_back, said, round);
+        }
+    }
+
+    /// A review whose model call failed (decision D104): a task reviewed for the first time stays
+    /// in the pool and is reviewed again after a short hold; one whose second review failed too
+    /// is let go, and chat tells the user what it reported and that it went unreviewed, so the
+    /// chain never ends in silence (principle B6).
+    fn review_failed(&mut self, activation: &Activation, error: &str) {
+        let (again, through): (Vec<Settled>, Vec<Settled>) =
+            activation.trigger.settled_tasks().into_iter().cloned().partition(|settled| settled.review_attempts == 0);
+        if !again.is_empty() {
+            let tasks: Vec<Settled> = again
+                .into_iter()
+                .map(|settled| Settled { review_attempts: settled.review_attempts + 1, ..settled })
+                .collect();
+            let trigger = match <[Settled; 1]>::try_from(tasks) {
+                Ok([one]) => Trigger::TaskSettled(Box::new(one)),
+                Err(tasks) => Trigger::TaskSettledBatch { tasks },
+            };
+            let wake = Wake { id: new_activation_id(), trigger, cause: activation.cause.clone() };
+            let again = Activation::of(wake);
+            self.logs.event(
+                &again.id,
+                &ActivationEvent::Created {
+                    at: now(),
+                    priority: again.priority,
+                    topic: again.topic.clone(),
+                    trigger: Box::new(again.trigger.clone()),
+                },
+            );
+            self.index(&again, "created", &format!("again after activation {} failed", activation.id));
+            let wait = std::time::Duration::from_millis(self.parts.retry.delay_ms(1)).max(REVIEW_RETRY_MIN);
+            let since = tokio::time::Instant::now();
+            self.held.push(Held { since, until: since + wait, why: HoldReason::ReviewRetry, activation: again });
+        }
+        if through.is_empty() {
+            return;
+        }
+        let mut must_convey = Vec::new();
+        for settled in &through {
+            must_convey.push(format!("Task {} ({}) finished: {}", settled.task, settled.brief.name(), settled.status));
+            let answer = one_line(&self.logs.scrubber.scrub(&settled.answer), 600);
+            if !answer.is_empty() {
+                must_convey.push(format!("What the worker reported: {answer}"));
+            }
+            must_convey.push(format!("The full report: nypi tasks show {}", settled.ledger_task));
+        }
+        must_convey.push(format!("The Principal could not review it, twice: {error}"));
+        (self.parts.stimulate)(Stimulus {
+            activation: activation.id.clone(),
+            kind: "update".into(),
+            headline: "A task finished, but reviewing it failed with a model or network error".into(),
+            must_convey,
+            ask_user: None,
+            vault_ref: None,
+        });
+        for settled in through {
+            self.parts.pool.release(&settled.task);
+            (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
         }
     }
 }

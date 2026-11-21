@@ -1,5 +1,5 @@
 //! The agent turn loop (port of Pi's agent-loop.ts) and the handle used to steer, queue
-//! follow-ups, and abort while a run is in progress.
+//! follow-ups, interrupt the tool calls under way, and abort while a run is in progress.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +119,9 @@ pub struct AgentHandle {
     pub steering: MessageQueue,
     pub follow_up: MessageQueue,
     cancel: Arc<Mutex<CancellationToken>>,
+    /// The tool calls of the reply being carried out now: a child of the run's token, so an
+    /// abort stops them too, while stopping them alone leaves the run going.
+    tool_batch: Arc<Mutex<Option<CancellationToken>>>,
     running: Arc<AtomicBool>,
 }
 
@@ -136,6 +139,19 @@ impl AgentHandle {
     /// Cancel the in-flight request or tools.
     pub fn abort(&self) {
         self.cancel.lock().unwrap().cancel();
+    }
+
+    /// Stop only the tool calls being carried out now; the run goes on with their (aborted)
+    /// results and takes up what was steered meanwhile on its next turn. False when no tool
+    /// call was running.
+    pub fn interrupt_tool(&self) -> bool {
+        match self.tool_batch.lock().unwrap().as_ref() {
+            Some(batch) if !batch.is_cancelled() => {
+                batch.cancel();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -165,6 +181,7 @@ impl Agent {
             steering: MessageQueue::new(QueueMode::OneAtATime),
             follow_up: MessageQueue::new(QueueMode::OneAtATime),
             cancel: Arc::new(Mutex::new(CancellationToken::new())),
+            tool_batch: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
         };
         Agent { config, messages, handle, abort_next: false }
@@ -267,7 +284,11 @@ impl Agent {
                     let (results, terminate) = if assistant.stop_reason == StopReason::Length {
                         (self.fail_truncated_calls(&calls, sink), false)
                     } else {
-                        self.execute_tool_calls(&calls, cancel, sink).await
+                        let batch = cancel.child_token();
+                        *self.handle.tool_batch.lock().unwrap() = Some(batch.clone());
+                        let executed = self.execute_tool_calls(&calls, &batch, sink).await;
+                        *self.handle.tool_batch.lock().unwrap() = None;
+                        executed
                     };
                     has_more_tool_calls = !terminate;
                     for result in results {

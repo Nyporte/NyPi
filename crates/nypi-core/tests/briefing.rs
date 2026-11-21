@@ -122,6 +122,7 @@ fn a_review_and_idle_time_are_briefed_for_what_they_are() {
         status: "Done: built".into(),
         answer: "Built it.".into(),
         evidence: String::new(),
+        review_attempts: 0,
     };
     let dossier = nypi_core::evidence::Dossier {
         findings: Some("- Verified: the cart totals match [t2]".into()),

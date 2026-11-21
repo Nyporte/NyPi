@@ -397,6 +397,7 @@ impl App {
                         tool: tool_name.clone(),
                         summary: tool_summary(tool_name, arguments),
                         state: ToolState::Running,
+                        ..Default::default()
                     });
                     let extra = task.tools.len().saturating_sub(TOOLS_KEPT);
                     task.tools.drain(..extra);

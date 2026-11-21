@@ -100,7 +100,7 @@ fn workspace_section(workspace: &TaskWorkspace) -> String {
 }
 
 /// How the portrait is meant to be used; shared with chat's prompt.
-pub const PORTRAIT_INTRO: &str = "Who the user is, from their own words (category, times shown). Let it shape how you work \
+pub const PORTRAIT_INTRO: &str = "Who the user is, from their own words (with each trait's category). Let it shape how you work \
 with them; do not recite it or mention that you keep it.";
 
 /// The system prompt as named sections, in order (decision D40): a changed section can go to

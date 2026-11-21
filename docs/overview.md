@@ -271,6 +271,14 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 ### 2a. macOS 原生应用 `NyPi.app`（D103）
 在 Mac 上 NyPi 以单个应用包 `dev.nypi.app` 发布：`apps/macos/` 中零第三方依赖的 Swift/AppKit 外壳（可执行文件 `NyPiApp`，因为大小写不敏感的磁盘无法同时容纳 `NyPi` 与 `nypi`）加上包内的 Rust 二进制 `Contents/MacOS/nypi`。它常驻菜单栏（有待办时图标出现橙色圆点），打开窗口时出现在 Dock 与 ⌘Tab 中，关闭窗口退回菜单栏而不停止任何工作；⌃⌥Space 全局快捷键唤出；窗口即工作台页面（只用一次 Token 登录，之后靠 HttpOnly Cookie）。原生通知可直接在横幅上"批准/拒绝"某一步、"准入（个人）/准入（仅执行）/拒绝"新机器，点击横幅打开对应深链接；窗口在前台时不重复提醒。桌面通知改由应用发出（`run/app-notices/` 交接），不再借用 Script Editor 的 `osascript`。`supervisor` 的 LaunchAgent 直接运行应用包内的 `nypi` 并声明 `AssociatedBundleIdentifiers`，系统设置的"允许在后台"中显示 NyPi 图标而非 `exec`；`~/.nypi/bin/nypi` 与 `~/.local/bin/nypi` 改为指向包内二进制的链接。应用目录列入 `Protected`。发布包、安装脚本与 `nypi update` 在 macOS 上整体替换应用并可回滚（`NyPi.app.prev`），Linux 仍为单一二进制。
 
+### 2b. 实测后的可靠性与缓存修正（D104）
+- **笔记密钥检查**：`vault_write` 拒绝疑似密钥时给出行号与打码片段（最多前 3 后 2 个字符加长度）；URL 的协议、主机与路径、短段组成的路径（如 `org/model-name`）不再被误判，但 URL 中的密码、查询参数与片段值仍会检查。
+- **前缀缓存**：Gemini 的 `systemInstruction` 在一次运行中保持不变，中途的段落更新以 `[System update]` 用户片段放入对话；`<portrait>` 不再带"出现次数"计数；`MALFORMED_FUNCTION_CALL` / `MALFORMED_RESPONSE` 自动重试；`thinking: off` 不再请求思考摘要。
+- **任务隔离与审阅**：`Principal` 派发的任务一律在独立会话中运行，不继承其他任务的上下文；`Principal` 激活内的瞬时错误自动重试；审阅出错时任务不会被当作已接受，先短暂等待后重新审阅一次，再失败则释放任务并通过 `Chat` 告诉用户任务状态与错误；同批任务中仍有进展的兄弟任务会延长批量等待；以 `conclude_activation` 结束的审阅不再原样转发工人报告。
+- **Chat 历史**：失败的回复绝不写入 `chat/<session>.json`，也不会再发给模型。
+- **审计与观测**：审计日志每条记录一次写入、同一目录全进程共用一把锁，不记录工具的中间输出；`task_status` / `tasks_inspect` 显示运行中命令的已用时间与最新几行输出；`steer_task` 可加 `interrupt_current_tool` 只打断当前命令而不取消任务。
+- **入口与通知**：通过入口只是"看一眼"（`GET`/`HEAD`）的浏览器只得到静态门页，不产生加入请求也不占配额，点击"Request access"（`POST /pair`）才发起；看板或 `NyPi.app` 正在观看时，对话回复不再作为"你不在时"的通知推送。资产管理者在线上统一写作 `"user"`（仍可读旧的 `"owner"`）。
+
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。
 - **离线故障沙盒基准评测（`nypi eval`）**：在临时隔离目录与本地 `FaultServer` 上运行 16 道故障与协作考题（12 道执行阻碍题 + 4 道三层配合题：模糊目标预探、未验证修改拦截、并行检查汇总、快速查询留存 `Chat`），支持单层 Worker 与 `--three-planes` 三层全链路模式，不听模型自报状态，只按磁盘与服务端真实结果打分。

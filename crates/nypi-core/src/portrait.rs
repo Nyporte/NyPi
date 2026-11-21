@@ -27,6 +27,8 @@ const PROMPT_CHARS: usize = 2500;
 /// A quote shorter than this proves nothing.
 const MIN_QUOTE_CHARS: usize = 4;
 const MESSAGE_CHARS: usize = 2000;
+/// A trait shown this often takes no more evidence unless its wording changes.
+const SETTLED_SHOWN: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -189,7 +191,9 @@ impl Portrait {
         let mut lines = Vec::new();
         let mut size = 0;
         for t in &traits {
-            let line = format!("- {} ({}, shown {}×)", t.text, t.category.label(), t.shown);
+            // No count of times shown: a pass that only bumps it would change the prompt, and
+            // with it every plane's cached prefix, without changing what the trait says.
+            let line = format!("- {} ({})", t.text, t.category.label());
             size += line.len() + 1;
             if size > PROMPT_CHARS {
                 break;
@@ -346,6 +350,10 @@ pub fn apply(portrait: &Portrait, reply: &str, said: &[Said], session: &str) -> 
                     continue;
                 };
                 if let Some(same) = traits.iter().find(|t| normalize(&t.text) == normalize(&text)) {
+                    if same.shown >= SETTLED_SHOWN {
+                        applied.rejected.push(format!("add {}: already shown {}×, nothing new", same.id, same.shown));
+                        continue;
+                    }
                     portrait.append(&PortraitEvent::Revised {
                         id: same.id.clone(),
                         at: now(),
@@ -372,6 +380,12 @@ pub fn apply(portrait: &Portrait, reply: &str, said: &[Said], session: &str) -> 
             }
             ("revise", Some(t)) => {
                 let text = change.text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && *s != t.text);
+                if text.is_none() && t.shown >= SETTLED_SHOWN {
+                    // The trait is well shown already and the wording stays: one more quote adds
+                    // nothing but a line in the log.
+                    applied.rejected.push(format!("revise {}: already shown {}×, nothing new", t.id, t.shown));
+                    continue;
+                }
                 portrait.append(&PortraitEvent::Revised { id: t.id.clone(), at: now(), text, evidence })?;
                 applied.revised.push(t.id.clone());
             }
@@ -569,6 +583,38 @@ mod tests {
         let traits = portrait.load();
         assert_eq!((traits.len(), traits[0].shown), (1, 2));
         let section = portrait.prompt_section().unwrap();
-        assert_eq!(section, "- Prefers short answers that end with the next step (style, shown 2×)");
+        assert_eq!(section, "- Prefers short answers that end with the next step (style)");
+    }
+
+    #[test]
+    fn a_well_shown_trait_takes_no_more_evidence_without_new_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait = Portrait::new(dir.path().join("portrait.jsonl"));
+        let said = [said("p-1", "short answers please, short answers always, keep answers short")];
+        let reply = r#"{"changes": [{"op": "add", "category": "style", "text": "Prefers short answers",
+            "evidence": ["short answers please", "short answers always", "keep answers short"]}]}"#;
+        apply(&portrait, reply, &said, "s-1").unwrap();
+        let t = portrait.load().remove(0);
+        assert_eq!(t.shown, 3);
+        let lines = || std::fs::read_to_string(portrait.path()).unwrap().lines().count();
+        let before = lines();
+        let section = portrait.prompt_section();
+
+        let again = format!(
+            r#"{{"changes": [{{"op": "revise", "id": "{}", "evidence": ["short answers please"]}},
+            {{"op": "add", "category": "style", "text": "prefers short answers", "evidence": ["short answers always"]}}]}}"#,
+            t.id
+        );
+        let applied = apply(&portrait, &again, &said, "s-2").unwrap();
+        assert!(applied.is_empty() && applied.rejected.len() == 2, "{applied:?}");
+        assert_eq!((lines(), portrait.prompt_section()), (before, section), "no log churn, no prompt change");
+
+        let reworded = format!(
+            r#"{{"changes": [{{"op": "revise", "id": "{}", "text": "Prefers short, direct answers", "evidence": ["keep answers short"]}}]}}"#,
+            t.id
+        );
+        let applied = apply(&portrait, &reworded, &said, "s-3").unwrap();
+        assert_eq!(applied.revised, vec![t.id.clone()]);
+        assert_eq!(portrait.load()[0].text, "Prefers short, direct answers");
     }
 }

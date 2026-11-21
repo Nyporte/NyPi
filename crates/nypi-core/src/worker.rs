@@ -20,6 +20,10 @@ use crate::runtime::{Job, RunOutcome, Runtime, RuntimeEvent};
 
 /// Recent tool calls kept for status reports.
 const RECENT_TOOLS: usize = 8;
+/// What a running tool's latest output is cut to for a status report: its last lines, and
+/// characters.
+const TAIL_LINES: usize = 3;
+const TAIL_CHARS: usize = 400;
 
 #[derive(Debug)]
 pub enum WorkerEvent {
@@ -58,20 +62,28 @@ pub struct RunSetup {
     pub activation: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolState {
+    #[default]
     Running,
     Ok,
     Failed,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ToolActivity {
     pub call_id: String,
     pub tool: String,
     pub summary: String,
     pub state: ToolState,
+    /// When it began, so a status report can say how long it has been running.
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
+    /// How long it took, once it ended.
+    pub duration_ms: Option<u64>,
+    /// The last lines of what it printed so far, while it runs (scrubbed of secrets).
+    pub live_tail: Option<String>,
 }
 
 /// The task the worker is running.
@@ -83,9 +95,16 @@ pub struct TaskInfo {
     pub pulse: PulseId,
     pub started: Instant,
     pub tools: Vec<ToolActivity>,
+    /// The last sign of progress: the run's start, or a tool call starting, printing, or ending.
+    pub last_progress: Instant,
 }
 
 impl TaskInfo {
+    fn new(id: Option<crate::ledger::TaskId>, task: String, pulse: PulseId) -> TaskInfo {
+        let now = Instant::now();
+        TaskInfo { id, task, pulse, started: now, tools: Vec::new(), last_progress: now }
+    }
+
     /// A few lines for the chat module's prompt and the `task_status` tool.
     pub fn describe(&self) -> String {
         let mut text = format!("Running for {} s: {}", self.started.elapsed().as_secs(), self.task);
@@ -94,12 +113,16 @@ impl TaskInfo {
         } else {
             text.push_str("\nRecent tool calls, oldest first:");
             for tool in &self.tools {
-                let state = match tool.state {
-                    ToolState::Running => "running",
-                    ToolState::Ok => "ok",
-                    ToolState::Failed => "failed",
+                let state = match (tool.state, tool.started_at) {
+                    (ToolState::Running, Some(at)) => format!("running for {} s", at.elapsed().as_secs()),
+                    (ToolState::Running, None) => "running".into(),
+                    (ToolState::Ok, _) => "ok".into(),
+                    (ToolState::Failed, _) => "failed".into(),
                 };
                 text.push_str(&format!("\n- {} {} ({state})", tool.tool, tool.summary));
+                if let Some(tail) = tool.live_tail.as_deref().filter(|tail| !tail.is_empty()) {
+                    text.push_str(&format!("\n  latest output: {}", tail.replace('\n', "\n    ")));
+                }
             }
         }
         text
@@ -130,6 +153,9 @@ pub struct WorkerHandle {
     inspector: Arc<crate::inspector::Inspector>,
     /// What a runtime working beside this one is made from (`Runtime::beside`).
     template: Arc<crate::runtime::RuntimeOptions>,
+    /// Where the runtime's runs come from (its channel) when it was moved into the worker: a
+    /// run beside it is recorded as coming from the same place.
+    origin: String,
 }
 
 impl WorkerHandle {
@@ -166,13 +192,7 @@ impl WorkerHandle {
             return Err(format!("The worker is busy: {}", current.describe()));
         }
         let pulse = self.bus.publish(source.clone(), cause, instruction(&source, Delivery::Prompt, task));
-        *state = Some(TaskInfo {
-            id: setup.id.clone(),
-            task: task.to_string(),
-            pulse: pulse.clone(),
-            started: Instant::now(),
-            tools: Vec::new(),
-        });
+        *state = Some(TaskInfo::new(setup.id.clone(), task.to_string(), pulse.clone()));
         drop(state);
         if self.commands.send(Command::Run { task: task.to_string(), pulse: pulse.clone(), setup }).is_err() {
             *self.state.lock().unwrap() = None;
@@ -191,13 +211,7 @@ impl WorkerHandle {
         // The resumed run traces back to the pulse that started the task.
         let pulse = record.pulse.clone().unwrap_or_else(|| PulseId(record.id.0.clone()));
         let task = format!("(resumed) {}", record.goal);
-        *state = Some(TaskInfo {
-            id: Some(record.id.clone()),
-            task: task.clone(),
-            pulse: pulse.clone(),
-            started: Instant::now(),
-            tools: Vec::new(),
-        });
+        *state = Some(TaskInfo::new(Some(record.id.clone()), task.clone(), pulse.clone()));
         drop(state);
         if self.commands.send(Command::Resume { task, pulse, id: record.id.clone() }).is_err() {
             *self.state.lock().unwrap() = None;
@@ -227,6 +241,21 @@ impl WorkerHandle {
         Ok(pulse)
     }
 
+    /// Steer the running task, and with `interrupt_tool` also stop the tool call it is carrying
+    /// out, so the instruction is taken up at once rather than after a long command. Returns
+    /// the pulse and whether a tool call was stopped; fails when idle.
+    pub fn steer_interrupting(
+        &self,
+        text: &str,
+        interrupt_tool: bool,
+        source: PulseSource,
+        cause: Option<PulseId>,
+    ) -> Result<(PulseId, bool), String> {
+        // The steer is queued first, so the turn after the stopped call takes it up.
+        let pulse = self.instruct(text, Delivery::Steer, source, cause)?;
+        Ok((pulse, interrupt_tool && self.agent.interrupt_tool()))
+    }
+
     /// Where the worker's events go, for whoever adds events of runs beside it.
     pub(crate) fn events(&self) -> &mpsc::UnboundedSender<WorkerEvent> {
         &self.events
@@ -234,6 +263,10 @@ impl WorkerHandle {
 
     pub(crate) fn inspector(&self) -> &Arc<crate::inspector::Inspector> {
         &self.inspector
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
     }
 
     /// The options a runtime beside this one is made from, on a bus thread of its own.
@@ -313,6 +346,9 @@ pub fn spawn_then(
     let state = Arc::new(Mutex::new(None));
     let job_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let session = Arc::new(Mutex::new(runtime.session_id()));
+    // What a running tool prints is shown in status reports: scrubbed with the store as it
+    // reads at the time, since a worker runs for days.
+    let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&runtime.paths.home));
     let handle = WorkerHandle {
         commands,
         state: state.clone(),
@@ -323,6 +359,7 @@ pub fn spawn_then(
         events: events.clone(),
         inspector: runtime.inspector(),
         template: Arc::new(runtime.beside("")),
+        origin: runtime.channel().to_string(),
     };
     tokio::spawn(async move {
         let mut runtime = runtime;
@@ -347,13 +384,13 @@ pub fn spawn_then(
                         runtime.preassign_task(id);
                     }
                     let _ = events.send(WorkerEvent::Started { task: task.clone(), pulse: pulse.clone() });
-                    let outcome = run(&mut runtime, Work::Task(&task, pulse.clone()), &state, &events).await;
+                    let outcome = run(&mut runtime, Work::Task(&task, pulse.clone()), &state, &events, &scrubber).await;
                     *state.lock().unwrap() = None;
                     let _ = events.send(WorkerEvent::Settled { task, pulse, outcome });
                 }
                 Command::Resume { task, pulse, id } => {
                     let _ = events.send(WorkerEvent::Started { task: task.clone(), pulse: pulse.clone() });
-                    let outcome = run(&mut runtime, Work::Resume(&id), &state, &events).await;
+                    let outcome = run(&mut runtime, Work::Resume(&id), &state, &events, &scrubber).await;
                     *state.lock().unwrap() = None;
                     let _ = events.send(WorkerEvent::Settled { task, pulse, outcome });
                 }
@@ -379,6 +416,7 @@ async fn run(
     work: Work<'_>,
     state: &Mutex<Option<TaskInfo>>,
     events: &mpsc::UnboundedSender<WorkerEvent>,
+    scrubber: &nypi_vault::secrets::LiveScrubber,
 ) -> Result<RunOutcome, String> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let agent = runtime.handle();
@@ -393,7 +431,7 @@ async fn run(
         tokio::select! {
             result = &mut run => break result,
             Some(event) = rx.recv() => {
-                observe(state, &event);
+                observe(state, &event, scrubber);
                 let _ = events.send(WorkerEvent::Runtime(event));
             }
         }
@@ -411,27 +449,110 @@ async fn run(
     })
 }
 
-fn observe(state: &Mutex<Option<TaskInfo>>, event: &RuntimeEvent) {
+fn observe(state: &Mutex<Option<TaskInfo>>, event: &RuntimeEvent, scrubber: &nypi_vault::secrets::LiveScrubber) {
     let RuntimeEvent::Agent { event } = event else { return };
     let mut state = state.lock().unwrap();
     let Some(task) = state.as_mut() else { return };
     match event {
         AgentEvent::ToolExecutionStart { call_id, tool_name, arguments } => {
+            task.last_progress = Instant::now();
             task.tools.push(ToolActivity {
                 call_id: call_id.clone(),
                 tool: tool_name.clone(),
                 summary: call_summary(tool_name, arguments).chars().take(120).collect(),
                 state: ToolState::Running,
+                started_at: Some(Instant::now()),
+                ..Default::default()
             });
             if task.tools.len() > RECENT_TOOLS {
                 task.tools.remove(0);
             }
         }
-        AgentEvent::ToolExecutionEnd { call_id, output, .. } => {
+        AgentEvent::ToolExecutionUpdate { call_id, partial, .. } => {
+            task.last_progress = Instant::now();
+            if let Some(tool) = task.tools.iter_mut().find(|t| &t.call_id == call_id && t.state == ToolState::Running) {
+                let tail = output_tail(&nypi_ai::text_of(&partial.content));
+                tool.live_tail = (!tail.is_empty()).then(|| scrubber.scrub(&tail));
+            }
+        }
+        AgentEvent::ToolExecutionEnd { call_id, output, duration_ms, .. } => {
+            task.last_progress = Instant::now();
             if let Some(tool) = task.tools.iter_mut().find(|t| &t.call_id == call_id) {
                 tool.state = if output.is_error { ToolState::Failed } else { ToolState::Ok };
+                tool.duration_ms = duration_ms.or_else(|| tool.started_at.map(|at| at.elapsed().as_millis() as u64));
+                tool.live_tail = None;
             }
         }
         _ => {}
+    }
+}
+
+/// The last few lines of what a tool printed so far. A progress bar redraws its line with
+/// `\r`, so of each line only what was drawn last counts.
+fn output_tail(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split('\r').rev().map(str::trim_end).find(|part| !part.trim().is_empty()))
+        .collect();
+    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let chars = tail.chars().count();
+    if chars <= TAIL_CHARS { tail } else { format!("…{}", tail.chars().skip(chars - TAIL_CHARS).collect::<String>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nypi_agent::ToolOutput;
+
+    fn agent(event: AgentEvent) -> RuntimeEvent {
+        RuntimeEvent::Agent { event }
+    }
+
+    #[test]
+    fn a_running_tool_shows_its_time_and_its_latest_lines() {
+        let state = Mutex::new(Some(TaskInfo::new(None, "transcribe the talk".into(), PulseId("p-1".into()))));
+        let scrubber = nypi_vault::secrets::LiveScrubber::fixed(nypi_vault::secrets::SecretScrubber::default());
+        let start = AgentEvent::ToolExecutionStart {
+            call_id: "c1".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({ "command": "whisper talk.mp3" }),
+        };
+        observe(&state, &agent(start), &scrubber);
+        state.lock().unwrap().as_mut().unwrap().tools[0].started_at =
+            Some(Instant::now() - std::time::Duration::from_secs(42));
+        let printed = "loading model\n\ndecoding  10%\rdecoding  55%\rdecoding  80%\r\nchunk 3 of 9 written\n";
+        let update = AgentEvent::ToolExecutionUpdate {
+            call_id: "c1".into(),
+            tool_name: "bash".into(),
+            partial: ToolOutput::text(printed),
+        };
+        observe(&state, &agent(update), &scrubber);
+        let described = state.lock().unwrap().as_ref().unwrap().describe();
+        assert!(described.contains("- bash whisper talk.mp3 (running for 42 s)"), "{described}");
+        assert!(
+            described.contains("latest output: loading model\n    decoding  80%\n    chunk 3 of 9 written"),
+            "{described}"
+        );
+        assert!(!described.contains("10%") && !described.contains("55%"), "only what the bar drew last: {described}");
+
+        let end = AgentEvent::ToolExecutionEnd {
+            call_id: "c1".into(),
+            tool_name: "bash".into(),
+            output: ToolOutput::text("done"),
+            duration_ms: Some(42_000),
+        };
+        observe(&state, &agent(end), &scrubber);
+        let info = state.lock().unwrap().clone().unwrap();
+        assert_eq!((info.tools[0].state, info.tools[0].duration_ms), (ToolState::Ok, Some(42_000)));
+        assert!(info.tools[0].live_tail.is_none() && !info.describe().contains("latest output"));
+    }
+
+    #[test]
+    fn a_long_tail_keeps_its_end() {
+        let long = format!("{}\n", "x".repeat(1000));
+        let tail = output_tail(&long);
+        assert_eq!(tail.chars().count(), TAIL_CHARS + 1);
+        assert!(tail.starts_with('…'));
+        assert_eq!(output_tail("a\nb\nc\nd\n"), "b\nc\nd");
     }
 }

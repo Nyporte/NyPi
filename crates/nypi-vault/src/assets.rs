@@ -1,4 +1,4 @@
-//! The asset registry (decision D77): what Lucia looks after for the owner and for herself, as
+//! The asset registry (decision D77): what Lucia looks after for the user and for herself, as
 //! records she can read: accounts, servers, domains, subscriptions, identities, deliverables,
 //! with who they belong to, how they are named, when they renew, and which secrets go with
 //! them. A secret is only ever named here, by its `cred://` handle; the registry refuses a
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::jsonl::Folded;
-use crate::secrets::{Handle, looks_secret};
+use crate::secrets::{Handle, find_secret_hit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,12 +41,14 @@ impl AssetKind {
     }
 }
 
-/// Whose it is: the owner's, which Lucia was given to look after, or one of her own.
+/// Whose it is: the user's, which Lucia was given to look after, or one of her own. Records
+/// written before decision D89 call the user's `owner`; they still read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetSteward {
     #[default]
-    Owner,
+    #[serde(alias = "owner")]
+    User,
     Agent,
 }
 
@@ -207,11 +209,12 @@ impl AssetRegistry {
             return Err(format!("renewsAt {at} is not a date (YYYY-MM-DD)"));
         }
         for (field, text) in [("name", &record.name), ("identifier", &record.identifier), ("notes", &record.notes)] {
-            if let Some(what) = looks_secret(text) {
+            if let Some(hit) = find_secret_hit(text) {
                 return Err(format!(
-                    "`{field}` looks like it holds {what}. The registry never holds secrets: the user stores it \
-                     with `nypi secrets set <scope>/<name>`, and the record names it in secretRefs as \
-                     cred://<scope>/<name>"
+                    "`{field}` looks like it holds {} (line {}: {}). The registry never holds secrets: the user \
+                     stores it with `nypi secrets set <scope>/<name>`, and the record names it in secretRefs as \
+                     cred://<scope>/<name>",
+                    hit.what, hit.line, hit.masked
                 ));
             }
         }
@@ -332,6 +335,27 @@ mod tests {
         assert!(registry.list().is_empty());
         // Another handle on the same file sees the same records.
         assert!(AssetRegistry::new(dir.path().join("assets.jsonl")).list().is_empty());
+    }
+
+    #[test]
+    fn the_users_steward_is_written_user_and_still_reads_as_owner() {
+        assert_eq!(serde_json::to_value(AssetSteward::User).unwrap(), "user");
+        assert_eq!(serde_json::to_value(AssetSteward::Agent).unwrap(), "agent");
+        for (wire, steward) in
+            [("user", AssetSteward::User), ("owner", AssetSteward::User), ("agent", AssetSteward::Agent)]
+        {
+            assert_eq!(serde_json::from_value::<AssetSteward>(serde_json::json!(wire)).unwrap(), steward, "{wire}");
+        }
+        // A record from before decision D89 reads, and is written back the new way.
+        let old = r#"{"event":"upserted","record":{"id":"a-1","kind":"domain","steward":"owner","name":"example.com","updatedAt":"2026-01-01T00:00:00Z"}}"#;
+        let (dir, _) = registry();
+        std::fs::write(dir.path().join("assets.jsonl"), format!("{old}\n")).unwrap();
+        let registry = AssetRegistry::new(dir.path().join("assets.jsonl"));
+        let record = registry.get("a-1").unwrap();
+        assert_eq!(record.steward, AssetSteward::User);
+        let written = serde_json::to_string(&record).unwrap();
+        assert!(written.contains(r#""steward":"user""#), "{written}");
+        assert_eq!(serde_json::from_str::<AssetRecord>(&written).unwrap(), record);
     }
 
     #[test]

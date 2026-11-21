@@ -48,6 +48,9 @@ pub(super) struct Hub {
     pub(super) local: bool,
     /// The thread's owner reports its results itself (an idle pass says only its note).
     pub(super) quiet: bool,
+    /// Someone has the board's live stream open, as the process's board link last heard
+    /// (decision D104); set for the hub's conversation only.
+    pub(super) board_viewed: std::sync::OnceLock<Arc<AtomicBool>>,
 }
 
 /// An approval request nobody has answered yet.
@@ -84,11 +87,19 @@ impl Hub {
             answering: AtomicUsize::new(0),
             local,
             quiet,
+            board_viewed: std::sync::OnceLock::new(),
         })
     }
 
     pub(super) fn attached(&self) -> usize {
         self.clients.load(Ordering::SeqCst)
+    }
+
+    /// Whether the user can read the conversation's replies as they come: an interface is
+    /// attached, or the board's live stream is open (decision D104). A message said on the board
+    /// leaves at once, and its reply is read on the board's chat screen.
+    pub(super) fn attended(&self) -> bool {
+        self.attached() > 0 || self.board_viewed.get().is_some_and(|viewed| viewed.load(Ordering::Relaxed))
     }
 
     pub(super) fn hello(&self) -> Value {
@@ -345,7 +356,7 @@ pub(super) async fn pump(
             // else runs: with nobody there to read it, it is a notice.
             Some("chat_settled") if record["stimulus"] == true => {
                 let text = record["reply"].as_str().unwrap_or_default().trim().to_string();
-                if !hub.quiet && hub.attached() == 0 && !text.is_empty() {
+                if !hub.quiet && !hub.attended() && !text.is_empty() {
                     teller.tell(AlertLevel::Notice, &text, None).await;
                 }
             }
@@ -363,7 +374,7 @@ pub(super) async fn pump(
                     ),
                     _ => (AlertLevel::Notice, record["reply"].as_str().unwrap_or_default().trim().to_string()),
                 };
-                if hub.attached() == 0 && !relayed && !text.is_empty() {
+                if !hub.attended() && !relayed && !text.is_empty() {
                     teller.tell(level, &text, None).await;
                 }
             }
@@ -478,5 +489,48 @@ pub(super) async fn watch(hub: &Arc<Hub>, teller: &Teller, run: Option<&mut Run>
                 record["summary"].as_str().unwrap_or_default()
             ))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nypi_ai::providers::faux::FauxProvider;
+    use nypi_core::outbox::Outbox;
+
+    use super::*;
+
+    /// Decision D104: with the board's live stream open, a reply is read there and is not a
+    /// notice; once nobody watches and nothing is attached, it is a notice again.
+    #[tokio::test]
+    async fn a_reply_read_on_the_board_is_no_notice() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let runtime = super::super::tests::runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+        let hub = Hub::new(json!({}), runtime.inspector(), false, false);
+        assert!(!hub.attended(), "nobody attached, and no board");
+        let viewed = Arc::new(AtomicBool::new(true));
+        hub.board_viewed.set(viewed.clone()).unwrap();
+        assert!(hub.attended());
+        let (out, records) = mpsc::unbounded_channel();
+        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), None), None));
+        let mut watching = hub.lines.subscribe();
+        let mut feed = async |record: Value| {
+            out.send(record).unwrap();
+            watching.recv().await.unwrap();
+        };
+        feed(json!({ "type": "chat_settled", "reply": "Sent from the board, read there.", "working": false })).await;
+        feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": true, "stimulus": true }))
+            .await;
+        assert!(Outbox::new(paths.outbox()).load().is_empty(), "the user is reading the board");
+
+        viewed.store(false, Ordering::Relaxed);
+        assert!(!hub.attended());
+        feed(json!({ "type": "chat_settled", "reply": "Nobody was there for this one.", "working": false })).await;
+        let told: Vec<String> = Outbox::new(paths.outbox()).load().into_iter().map(|notice| notice.text).collect();
+        assert_eq!(told, ["Nobody was there for this one."]);
+
+        hub.clients.fetch_add(1, Ordering::SeqCst);
+        assert!(hub.attended(), "an attached interface is attended, board or not");
+        pumping.abort();
     }
 }

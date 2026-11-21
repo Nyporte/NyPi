@@ -92,7 +92,10 @@ prepare the request from the transcript:
   updates go in place: as instruction-role messages for Chat Completions and Responses, and for Anthropic as `system`
   messages held until after the next user message (one between a tool call and its result is rejected).
 - Otherwise, and for every model not verified, the transcript is folded into one leading prompt with the same
-  sections (a section new since the head comes last). Gemini and Bedrock always fold.
+  sections (a section new since the head comes last). Bedrock always folds. Gemini keeps its `systemInstruction` the
+  transcript's first system prompt (decision D104): a later section update goes into the conversation as a user part
+  `[System update]`, after any `functionResponse` parts and joined to the user turn there, so user and model turns
+  still alternate and the cached prefix is not broken by a findings note or a task list.
 - Tools always travel as the current set in the top-level field; Pi's in-place tool changes are not ported.
 - Compaction folds the summarized part's system messages into a new head.
 
@@ -220,7 +223,9 @@ The Inspector (`inspector.rs`) observes and enforces, and Lucia cannot change it
 exposes it, and its files are among those no tool may write (principle A1).
 
 **Audit log.** Every `AgentEvent` (user input, model output with thinking, each tool call and result, errors), every
-pulse (§4.1), and every harness decision is appended to `~/.nypi/audit/<date>.jsonl` with session, turn, and time;
+pulse (§4.1), and every harness decision is appended to `~/.nypi/audit/<date>.jsonl` with session, turn, and time
+(each record written in one call, under one lock per audit folder for the whole process, so runtimes beside each
+other never mix lines; a tool's partial output is not recorded, its end is; decision D104);
 each record written during a run carries `cause`, the pulse that started it. No tool receives its path.
 `audit_log.rs` reads it for `nypi trace`, the scorecard, and the board without touching it.
 
@@ -305,8 +310,8 @@ emits `RuntimeEvent`s (agent events, alerts, compaction, retries). Messages are 
 crash loses at most the message in flight.
 
 **Auto-retry** (decisions D42, D43; `nypi_ai::retry`, `retry.rs`). A reply that fails with a transient error
-(overloaded, rate limits, 429/500/502/503/504/520/524, network and stream failures, plus the wording of NyPi's HTTP
-stack) is retried as Pi's `AgentSession` does: wait `retry.baseDelayMs * 2^(n-1)` capped at `retry.maxAgentDelayMs`,
+(overloaded, rate limits, 429/500/502/503/504/520/524, network and stream failures, Gemini's `MALFORMED_FUNCTION_CALL`
+and `MALFORMED_RESPONSE`, plus the wording of NyPi's HTTP stack) is retried as Pi's `AgentSession` does: wait `retry.baseDelayMs * 2^(n-1)` capped at `retry.maxAgentDelayMs`,
 drop the failed reply from the transcript (it stays in the session file), and continue, up to `retry.maxRetries`.
 Quota and billing errors are never retried; a context overflow is left to compaction. An abort cancels the wait; the
 first reply that comes through resets the budget. Each retry is a `RuntimeEvent::Retry` (serialized as Pi's
@@ -564,7 +569,9 @@ everything, and changes nothing.
   user is answered. A stimulus turn is marked on its `chat_settled` record and is told as a notice to a user who is not
   there.
 - **History.** Chat's side of the conversation is kept in `~/.nypi/chat/<worker session>.json`, written whole after
-  every turn (bounded by `chat.historyMessages`, 80) and read when the conversation opens again (decision D75).
+  every turn (bounded by `chat.historyMessages`, 80) and read when the conversation opens again (decision D75). A
+  reply that failed is never kept (decision D104): an answer's is replaced by a plain note that the message went to
+  the Principal, and a stimulus's turn is taken back whole, so no errored reply is sent to the model again.
 - **Prompt** (decision D89). Chat is one person to the user and names no internal part; it answers what one to three
   read-only lookups settle and signals everything else at once, with the possibilities in `topic`, rather than ask
   what a background check can answer; `interrupt` is only for stop, cancel, or a change of direction. Its prompt
@@ -579,7 +586,10 @@ The Principal (`principal/`, prompt `prompts/principal.md`) is one per conversat
 worker's by default) at `principal.thinking` (`high`), with the Inspector's hooks. It never speaks to the user.
 
 - **Its tools.** The stores' (`vault_*`, `goals`, `memory`, `asset_manage`, `schedule`); the pool's (`start_task`,
-  `steer_task { task_id?, message, when: now | after }`, `cancel_task`, `task_status`,
+  `steer_task { task_id?, message, when: now | after, interrupt_current_tool? }` (with `interrupt_current_tool` only
+  the command the worker is in is stopped, and it reads the steer on its next turn; decision D104), `cancel_task`,
+  `task_status` (a running call shows how long it has run and its latest output lines, `\r`-redrawn lines taken at
+  their last state and scrubbed),
   `continue_task { task_id, critique }`); `inspect_task_evidence`; `conclude_activation`; and
   `stimulate_chat { kind: result | question | update | alert, headline, must_convey, ask_user?, vault_ref? }`, its
   one way to the user. No shell, no device tool, no `http_request`, no MCP server.
@@ -631,7 +641,16 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   Done settlement of the latter waits while a task for the same goal, or started by the same activation, still works,
   until those settle or `tasks.batchHoldSeconds` (60) pass; a Blocked or Failed one is never held. Whenever a review
   is taken from the queue, the settlements waiting there that go with it come along as one `taskSettledBatch`
-  activation (theirs end as `joined`), with one review and one word to the user.
+  activation (theirs end as `joined`), with one review and one word to the user. While a sibling still shows progress
+  (a tool call began, wrote, or ended in the last two minutes), the hold is pushed back, ten seconds at a time, up to
+  five times `tasks.batchHoldSeconds` (decision D104). A review the Principal ends with `conclude_activation` passes
+  no raw report to the user; `stimulate_chat` is how the user hears a reviewed result.
+- **Failures in an activation** (decision D104). Each run of an activation is retried as the worker's are (§3.6
+  auto-retry, `settings.retry`), the wait still taking the user's wakes; retries are in the audit log as `principal`.
+  An activation whose last reply failed records `disposition: "error"` and the scrubbed error. A settled task's review
+  that fails is never taken as accepted: the task stays in the pool and the same settlement is reviewed again after a
+  short hold (`review_attempts`); when that fails too, the task is released and chat gets an update with the task's
+  status, the start of its reply, and the error, so the user is told either way.
 - **Working method** (decision D89). Beside its nine rules, `principal.md` has a `<working_method>`: check before
   asking (two or three readings checked with quick read-only tasks in parallel, then one word with a recommendation);
   inspect an unfamiliar system before planning changes; run independent work in parallel; pass known notes,
@@ -648,8 +667,11 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
 
 #### 4.2.4 The task pool and its workers
 
-The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (4) at once. The
-first runs on the conversation's own worker (`worker.rs`: the whole `Runtime` in a Tokio task of its own, with every
+The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (4) at once. A task
+the Principal starts (one with `spawned_by_activation`) always runs in a runtime of its own beside the conversation,
+with a new session (decision D104), so it does not inherit another task's transcript and the conversation's session
+never changes under chat; `continue_task` reuses that runtime until the task is released, and its ledger origin is
+the conversation's channel. Otherwise the first runs on the conversation's own worker (`worker.rs`: the whole `Runtime` in a Tokio task of its own, with every
 tool, the guard, approvals, the session, and compaction), so a follow-up still finds what the last task read. A task
 started while that one is busy gets a runtime beside it (`Runtime::beside`: the same place, model, and settings, an
 ephemeral session, its own ledger task), whose events reach interfaces as `WorkerEvent::Beside`. One over the limit is
@@ -814,7 +836,9 @@ background, tool-free call (`portrait.model`, default the agent's) proposes `add
 the user verbatim; the harness keeps a change only when a quote is found in those messages, which gives the trait its
 provenance down to the pulse. A contradiction removes the old trait and adds the new one. Limits: 40 traits, 8 quotes
 each. It keeps out one-off requests, specific facts, anything sensitive, and secrets. The portrait is a `<portrait>`
-section (most-shown first, at most 2,500 characters) for the worker, chat, and the Principal; delegated specialists
+section (most-shown first, at most 2,500 characters, each trait with its category and no count, so the prompt does
+not change when a trait is seen again; decision D104) for the worker, chat, and the Principal; a trait shown three
+times or more takes no new evidence unless its wording changes; delegated specialists
 neither read nor learn it, and sourced prompts never teach it. `nypi portrait` lists, `show`s, and `forget`s traits;
 `portrait.mode` is `auto` or `off`.
 
@@ -835,8 +859,11 @@ user keeps, in a fixed layout made when it opens:
   through six in-process tools: `vault_search`, `vault_read`, `vault_write`, `vault_list`, `vault_attach`,
   `vault_archive`. `Vault::resolve` checks every path: relative to the vault, one component at a time, no `..`, no
   symlink on the way, never the index's own files. `vault_attach` copies in only what `Protected` lets be read;
-  `vault_write` refuses a note that looks like it holds a raw secret. Notes are capped at 256 KB, attachments at
-  32 MB.
+  `vault_write` refuses a note that looks like it holds a raw secret, naming the line and a masked form of the value
+  (at most its first three and last two characters, and its length; `find_secret_hit`, decision D104). A URL's
+  scheme, host, and path are never taken for a key, but a password in it and its query and fragment values are
+  checked; a path of short segments (`org/model-name`, `/var/lib/app/out.json`) is not a random string. Notes are
+  capped at 256 KB, attachments at 32 MB.
 - **The index** splits each note along its `#`, `##`, and `###` headings into chunks of at most 1,200 characters,
   addressable as `path#heading-slug`; frontmatter gives `title`, `kind`, `tags`, `status`, `aliases`, `updated`; and
   `[[target]]` and `[[target|alias]]` links resolve by path, file name, title, or alias into a forward and a back graph.
@@ -1144,7 +1171,10 @@ ones the settings turn on, and the hub runs them.
   which failed; `seen` records an interface showing it. A notice is open until one channel takes it or one interface
   shows it; open notices are sent again with backoff (a minute, doubling to an hour, eight tries, three days) by the
   supervisor and the watchdog rounds, and the next terminal or TUI shows them as "While you were away". `nypi notices`
-  lists them with how each arrived.
+  lists them with how each arrived. Chat's replies count as watched while an interface is attached or the board has a
+  live stream open (decision D104): the board counts its `/api/live` streams and tells every linked process when that
+  goes from none to some and back (`LinkDown::Viewers`), and the hub's pump treats the conversation as attended then,
+  so a reply to a message sent from the board or NyPi.app is not queued as a notice.
 - **Where they go.** Every notice is offered first to each running channel (`Channel::deliver_notice`, decision D83),
   then to the notifier's services: paired Telegram chats (send-only, when no channel carried it) and
   `notify.channels`: `desktop` (on a Mac, NyPi.app's own notification: handed to the running app as a file in
@@ -1383,9 +1413,12 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   serves this machine only unless `board.local` is false. `nypi board --link` prints the running board's address.
 - **Through the entry** (decision D94, `public.rs`). The hub hands browsers that came through the relay to
   `run/board-public.sock`, where the local token is never taken: every request needs a browser session. A browser
-  without one gets only a page asking to be admitted (and `/api/*` only `401`), with a six-digit code made from its
-  pending session; the board records a join request of kind `browser` (user agent, address) under the limits of
-  §4.9, and the hub tells the user where join requests go. Admitted (always as `personal`), the page goes on by
+  without one that only looks (`GET`, `HEAD`) gets a static gate page (`no-store`) and asks nothing: no join request,
+  no notice, no count against the limits (decision D104), so monitors and link previews cost nothing; `/api/*` gets
+  `401`, and other methods `405`. Its *Request access* button posts `/pair` (with a `next` path that must be one of the
+  board's own), which opens the request, sets the pending `nypi_session` cookie, and returns to `next`, where the page
+  waits with a six-digit code made from that pending session; the board records a join request of kind `browser`
+  (user agent, address) under the limits of §4.9, and the hub tells the user where join requests go. Admitted (always as `personal`), the page goes on by
   itself and keeps the `nypi_session` cookie (`HttpOnly`, `Secure`, `SameSite=Strict`, a year); the register of peers
   holds its SHA-256 as a browser. Every request, and every live stream every two seconds, looks the session up again,
   so `nypi devices remove` ends it at once.
@@ -1552,3 +1585,4 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D101 | Streaming from end to end: a stimulus chat phrases is held only while its reply could still be `SKIP`, then streams; a phrasing the user's message stopped after it began to show is taken back (`chat_cancelled`). Chat's turn, the Principal's activation, and a watched task's reply send the board their flight whole (origin, model, reasoning, reply, tool calls) and then piece by piece (`Flight`, `FlightDelta`, `FlightTool`, `FlightEnd`); the board keeps each flight scrubbed as it streams (`StreamScrub`), puts it in every snapshot, opens each live stream with it, and numbers its pieces (`seq`). Telegram edits one message as chat writes, at most once a second, finishing with one last edit | Principles A5 and B6, and the board's rule "live by default": a report the Principal had chat give appeared all at once when it was done, the board showed only a step and the last 600 characters, a page opened mid-turn lost what came before, and Telegram showed nothing until the reply ended. Scrubbing a whole event does not catch a secret split between two pieces, so the stream holds back what may still grow into one | Streaming the stimulus with a filter that hides `SKIP` afterwards (it would flash); sending every delta through the board only while watched, as before (a page opened mid-turn would still start blank); a draft message per tool call in Telegram (noise, and Telegram limits edits); scrubbing in the hub instead of the board (the board scrubs everything it serves anyway, and the link is the user's own socket) |
 | D102 | The board becomes the user's workspace with Lucia: one page for NyPi.app, a browser, and a phone, with a sidebar (tabs on a phone) for Lucia, Work, Notes, and Activity, and Devices and System below them. Lucia's screen is what needs the user, then the conversation with replies streaming (reasoning a pulse that opens on a click, lookups as quiet lines), the Principal's work one line beneath, and a box that says where the user speaks from (`say` takes `device` and `folder`). Work holds runs, goals, and tasks; a task opens on its report and evidence; Activity holds what happened and how Lucia planned. The page speaks the user's words, links straight to one thing (`/?approval=`, `/?join=`, `/?turn=`, `/task/`), and keeps the old addresses working. A new stylesheet in the brand's colours, light and dark. `nypi board` opens a board that already runs | Principles A2, A4, and A5: the six equal screens of D86 showed the program's parts (chat, the Principal, activations, the vault) to someone who wants to talk to Lucia and see what needs them; the conversation sat under telemetry, and a phone had six screens of diagnostics. Depth stays (the task's story, each plan's steps, the map), one step further. The app and notifications need one page and stable links to open on | Keeping the six screens and restyling them (the order of what matters stays wrong); a separate app page beside the board (two pages to keep in step); hiding the deeper views (checking an answer must stay possible, A4) |
 | D103 | NyPi.app: on a Mac NyPi ships as one bundle (`dev.nypi.app`), a Swift/AppKit shell in `apps/macos/` (no third-party code, no model, session, or tool) around the `nypi` binary inside it. It lives in the menu bar and joins the Dock while its window is open; a global shortcut summons it; its window is the workspace page, opened with the board's token once; its notifications answer approvals and join requests from the banner and open the page on what they are about, and stay quiet while the window is in front. The desktop notices go through it rather than `osascript`. The LaunchAgent runs the app's `nypi` and names the app, so macOS shows NyPi in its background items; the app is a protected folder; releases, the installer, and `nypi update` carry and swap the whole app, with rollback | Decisions D66 and D98, principles A3 and A5: notices came from Script Editor, the background item showed as `exec`, the board lived in a browser tab, and an approval meant opening a page. A bundle gives NyPi one identity on a Mac and a place to answer from. The Swift executable is `NyPiApp` because a case-insensitive disk cannot hold `NyPi` and `nypi` side by side | An Xcode project or SwiftPM packages (downloads and tooling the build does not need); a separate notifier helper (a second identity); an Electron or Tauri shell (a runtime to ship and update); reloading the LaunchAgent during an update (it would stop the process doing the update) |
+| D104 | Refinements from running the planes: the vault's secret check names the line and a masked value and no longer takes URLs or short-segment paths for keys (but checks a URL's password, query, and fragment); Gemini keeps its system instruction fixed, with section updates in the conversation; Gemini's malformed generations are retried; thinking `off` asks for no thoughts; the portrait carries no counts; a Principal task runs in a session of its own; the Principal retries transient failures, never takes a failed review as accepted, counts a continuation's run as its own, holds a batch longer while a sibling makes progress, and passes no raw report after `conclude_activation`; chat keeps no failed reply; audit records are written whole under one lock per folder, without partial tool output; `task_status` shows a running call's time and latest output, and `steer_task` can stop just the current command; a browser that only looks at the entry asks nothing; a reply read on the board is not a notice; the asset steward is "user" | Principles A1, A4, A5, and B6, and decisions D40, D84, D87, D88, and D89, from what live runs showed: a report refused for a bilibili link, a prompt cache broken by every findings note on Gemini, a task inheriting 100k tokens of another's transcript, a failed review dropping a task silently, interleaved audit lines and megabytes of progress bars, guessing a command's ETA, a monitor exhausting the join requests in minutes, and desktop notices for replies the user was watching | Turning the secret check off for URLs (a credential in a query string is common); folding Gemini's updates into the instruction (the cache cost is the point); retrying a failed review until it passes (a rule of the "after N failures" kind; one retry, then the user is told); a separate cookie for pairing (the pending session is already what admission turns into a session) |

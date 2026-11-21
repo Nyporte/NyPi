@@ -468,9 +468,12 @@ async fn a_message_sent_while_chat_answers_joins_the_answer_and_the_signal() {
     let requests = chat_model.requests();
     assert_eq!(requests.len(), 2, "one turn: the signal and the answer");
     assert_eq!(last_said(&requests[1]), "next Wednesday, to Tokyo", "joined after the tool's result");
-    // The Principal, and through it the task, was handed the second half too.
+    // The Principal, and through it the task (in a runtime of its own, decision D104), was
+    // handed the second half too.
     loop {
-        if let ModuleEvent::Worker(WorkerEvent::Settled { .. }) = next(&mut events).await {
+        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = next(&mut events).await
+            && matches!(*event, WorkerEvent::Settled { .. })
+        {
             break;
         }
     }
@@ -682,4 +685,38 @@ async fn a_stimulus_that_had_begun_to_show_is_cancelled_when_the_user_speaks() {
     }
     assert_eq!(replied(&mut events).await, "Yes?");
     assert_eq!(replied(&mut events).await, "The thing is done.");
+}
+
+/// A reply that failed is never kept in chat's history (decision D104): the next request and
+/// the history on disk hold no errored reply, only a plain note that the message went to the
+/// Principal.
+#[tokio::test]
+async fn a_failed_reply_is_never_kept_or_sent_again() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let chat_model = FauxProvider::new(vec![
+        FauxResponse::error("the request was rejected: invalid thought signature"),
+        FauxResponse::text("Hello again."),
+    ]);
+    let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("Noted.")));
+    let worker_model = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
+    chat.say("first try");
+    loop {
+        if let ModuleEvent::ChatFailed { delegated, .. } = next(&mut events).await {
+            assert!(delegated);
+            break;
+        }
+    }
+    chat.say("second try");
+    assert_eq!(replied(&mut events).await, "Hello again.");
+    let failed = |messages: &[Message]| {
+        messages.iter().any(|m| matches!(m, Message::Assistant(reply) if reply.stop_reason == StopReason::Error))
+    };
+    let second = chat_model.requests().pop().unwrap();
+    assert!(!failed(&second.messages), "{:?}", second.messages);
+    assert!(format!("{:?}", second.messages).contains("went to the Principal"));
+    let history = home.path().join("chat").join(format!("{}.json", chat.worker().session_id()));
+    let kept: Vec<Message> = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+    assert!(!failed(&kept) && kept.len() == 4, "{kept:?}");
 }

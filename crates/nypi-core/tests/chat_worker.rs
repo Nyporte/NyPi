@@ -60,7 +60,8 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
         FauxResponse::text("Started a task to count the files."),
     ]);
     let runtime = runtime(home.path(), work.path(), &worker_model);
-    let mut pulses = runtime.pulses().subscribe("test", &[]);
+    // Every thread's pulses: the task works on a thread of its own beside the conversation's.
+    let mut pulses = runtime.pulses().root().subscribe("test", &[]);
     let options = ChatOptions {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
@@ -73,7 +74,11 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
     while reply.is_none() || settled.is_none() {
         match next(&mut events).await {
             ModuleEvent::Replied { text, .. } => reply = Some(text),
-            ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) => settled = Some(outcome.unwrap()),
+            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) => {
+                if let WorkerEvent::Settled { outcome, .. } = *event {
+                    settled = Some(outcome.unwrap());
+                }
+            }
             _ => {}
         }
     }
@@ -154,10 +159,12 @@ async fn a_failing_chat_model_hands_the_message_to_the_principal() {
                 assert!(error.contains("unavailable") && delegated);
                 failed = true;
             }
-            ModuleEvent::Worker(WorkerEvent::Settled { task, outcome, .. }) => {
-                assert!(task.contains("Rename the report"), "{task}");
-                assert_eq!(outcome.unwrap().status.kind, StatusKind::Done);
-                break;
+            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) => {
+                if let WorkerEvent::Settled { task, outcome, .. } = *event {
+                    assert!(task.contains("Rename the report"), "{task}");
+                    assert_eq!(outcome.unwrap().status.kind, StatusKind::Done);
+                    break;
+                }
             }
             _ => {}
         }

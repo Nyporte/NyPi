@@ -79,6 +79,12 @@ impl Thread {
             "local": local,
         });
         let hub = Hub::new(about, runtime.inspector(), local, quiet);
+        // The board's chat screen shows the conversation, not a terminal's own thread or a job.
+        if matches!(role, Role::Conversation)
+            && let Some(link) = runtime.board_link()
+        {
+            let _ = hub.board_viewed.set(link.viewers());
+        }
         let (commands, inbox) = mpsc::unbounded_channel::<String>();
         // A conversation can have specialists working for it in the background (decision D67,
         // part 4). When one finishes, its report is a pulse in this thread; it is handed to the

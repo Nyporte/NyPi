@@ -1,15 +1,20 @@
 //! The Principal's scheduling of its activations (decision D84), with scripted models: the
 //! owner's signal suspends an event's activation with the steps it has done, runs first, and the
 //! suspended one resumes told what was decided meanwhile; waiting activations run by priority,
-//! the owner's first and idle time last.
+//! the owner's first and idle time last. And what keeps the chain whole (decision D104): a reply
+//! that failed for a moment is retried, a review that failed is held and run again and never
+//! ends in silence, each task the Principal starts begins with a clean transcript, and a steer
+//! can stop the command a worker is stuck on.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
 use nypi_ai::{Context, Message, StopReason, text_of};
 use nypi_core::chat::{self, ChatOptions, ModuleEvent};
 use nypi_core::config::Paths;
+use nypi_core::place::Focus;
 use nypi_core::principal::{ActivationEvent, DecisionJournal, Priority, Trigger, activation_lines, read_activation};
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::json;
@@ -34,6 +39,40 @@ fn runtime_as_set(home: &std::path::Path, work: &std::path::Path) -> Runtime {
     .unwrap();
     runtime.set_channel("test");
     runtime
+}
+
+/// A runtime under the settings already in `home`, whose worker answers with `worker`.
+fn runtime_working(home: &std::path::Path, work: &std::path::Path, worker: &FauxProvider) -> Runtime {
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: work.to_path_buf(),
+        paths: Some(Paths { home: home.to_path_buf() }),
+        model: Some("faux/faux-1".into()),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(worker.stream_fn()),
+        session: SessionMode::New,
+        ..Default::default()
+    })
+    .unwrap();
+    runtime.set_channel("test");
+    runtime
+}
+
+async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<ModuleEvent>) -> ModuleEvent {
+    tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event in time").expect("open")
+}
+
+fn after_a_tool(ctx: &Context) -> bool {
+    matches!(ctx.messages.last(), Some(Message::ToolResult(_)))
+}
+
+fn signal(topic: &str, focus: Option<Focus>) -> Trigger {
+    Trigger::UserSignal {
+        topic: topic.into(),
+        urgency: "normal".into(),
+        conversation: format!("User: {topic}"),
+        gathered: String::new(),
+        focus,
+    }
 }
 
 fn said(message: &Message) -> Option<String> {
@@ -370,4 +409,330 @@ async fn inbound_material_left_unhandled_is_nudged() {
     until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
     assert!(read_activation(&paths, &material).iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })));
     assert_eq!(DecisionJournal::new(&paths).load()[0].disposition, "noted_only: a newsletter, nothing to file");
+}
+
+/// A Principal that starts a task named by the signal's topic, and reviews each settlement as
+/// `review` says (by how many reviews it was asked for so far).
+fn principal_reviewing(review: impl Fn(usize) -> FauxResponse + Send + Sync + 'static) -> FauxProvider {
+    let reviews = Arc::new(AtomicUsize::new(0));
+    FauxProvider::answering(move |ctx| {
+        let opened = first_said(ctx);
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Handled.")
+        } else if opened.starts_with("[A task settled") {
+            review(reviews.fetch_add(1, Ordering::SeqCst))
+        } else {
+            let topic = opened.lines().find_map(|line| line.strip_prefix("Topic: ")).unwrap_or("the request");
+            FauxResponse::tool_call("p1", "start_task", json!({ "topic": topic }))
+        })
+    })
+}
+
+fn tell_the_user() -> FauxResponse {
+    FauxResponse::tool_call(
+        "p2",
+        "stimulate_chat",
+        json!({ "kind": "result", "headline": "The files are counted", "must_convey": ["Three files."] }),
+    )
+}
+
+/// Chat that phrases a stimulus as its headline and the first fact, and says "Hi." otherwise.
+fn phrasing_chat() -> FauxProvider {
+    FauxProvider::answering(|ctx| {
+        let said = last_said(ctx);
+        Some(if said.starts_with("[The Principal asks you") {
+            let mut lines = said.lines();
+            let headline = lines.nth(1).unwrap_or_default().to_string();
+            let fact = said.split("What they must hear:\n- ").nth(1).and_then(|rest| rest.lines().next());
+            FauxResponse::text(&format!("{headline} / {}", fact.unwrap_or_default()))
+        } else {
+            FauxResponse::text("Hi.")
+        })
+    })
+}
+
+fn review_settings(home: &std::path::Path) {
+    let settings = json!({ "sandbox": "off", "chat": { "review": "always" }, "retry": { "baseDelayMs": 300 } });
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+}
+
+/// A review whose model call fails is not the end of the task (decision D104): it stays in the
+/// pool, nothing tells the user yet, and the review runs again after a short hold. The second
+/// one tells the user.
+#[tokio::test]
+async fn a_review_that_fails_is_held_and_run_again() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: counted 3 files.")));
+    let principal_model = principal_reviewing(|n| match n {
+        0 => FauxResponse::error("the request was rejected: unknown field in the schema"),
+        _ => tell_the_user(),
+    });
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    chat.principal().wake(signal("Count the files", None));
+    let (mut failed, mut reviewed, mut told) = (None, None, None);
+    while reviewed.is_none() || told.is_none() {
+        match next(&mut events).await {
+            ModuleEvent::ActivationFinished { decision } if decision.disposition == "error" => {
+                assert!(reviewed.is_none(), "no verdict before the review ran again");
+                assert!(decision.summary.contains("unknown field in the schema"), "{}", decision.summary);
+                assert_eq!(chat.pool().views().len(), 1, "the task is still the pool's");
+                failed = Some(decision);
+            }
+            ModuleEvent::Reviewed { accepted, said, round, .. } => reviewed = Some((accepted, said, round)),
+            ModuleEvent::Replied { text, stimulus: true, .. } => told = Some(text),
+            _ => {}
+        }
+    }
+    let failed = failed.expect("the first review failed");
+    assert_eq!(reviewed, Some((true, true, 0)));
+    assert_eq!(told.as_deref(), Some("The files are counted / Three files."));
+    assert!(chat.pool().views().is_empty(), "released once reviewed");
+    let decisions = DecisionJournal::new(&paths).load();
+    let reviews: Vec<_> = decisions.iter().filter(|d| d.trigger_kind == "taskSettled").collect();
+    assert_eq!(reviews.len(), 2, "{decisions:#?}");
+    assert_eq!(reviews[0].activation_id, failed.activation_id);
+    assert!(reviews[1].topic.contains("again") && reviews[1].stimulated_chat, "{:?}", reviews[1]);
+}
+
+/// A review that fails twice lets the task go with the user told what it reported and that it
+/// went unreviewed, so the chain never ends in silence (principle B6).
+#[tokio::test]
+async fn a_review_that_fails_twice_tells_the_user_what_the_task_reported() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: counted 3 files.")));
+    let principal_model = principal_reviewing(|_| FauxResponse::error("the request was rejected: bad schema"));
+    let chat_model = phrasing_chat();
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    chat.principal().wake(signal("Count the files", None));
+    let (mut reviewed, mut told) = (Vec::new(), None);
+    while reviewed.is_empty() || told.is_none() {
+        match next(&mut events).await {
+            ModuleEvent::Reviewed { accepted, said, round, .. } => reviewed.push((accepted, said, round)),
+            ModuleEvent::Replied { text, stimulus: true, .. } => told = Some(text),
+            _ => {}
+        }
+    }
+    assert_eq!(reviewed, [(true, true, 0)], "through, and the user is told rather than shown the raw report");
+    assert!(told.unwrap().starts_with("A task finished, but reviewing it failed"));
+    let note =
+        chat_model.requests().into_iter().map(|ctx| last_said(&ctx)).find(|said| said.contains("reviewing it failed"));
+    let note = note.unwrap();
+    assert!(note.contains("finished: Done: counted 3 files.") && note.contains("bad schema"), "{note}");
+    assert!(note.contains("nypi tasks show t-"), "{note}");
+    assert!(chat.pool().views().is_empty());
+    let errors = DecisionJournal::new(&paths).load().into_iter().filter(|d| d.disposition == "error").count();
+    assert_eq!(errors, 2);
+}
+
+/// A reply that fails with a transient error is retried within the activation (decision D104),
+/// from the same request, and the retry is in the audit log.
+#[tokio::test]
+async fn a_transient_failure_is_retried_within_the_activation() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let settings = json!({ "sandbox": "off", "retry": { "baseDelayMs": 10 } });
+    std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let principal_model = FauxProvider::new(vec![
+        FauxResponse::error("503 Service Unavailable"),
+        FauxResponse::text("Handled after a retry."),
+    ]);
+    let runtime = runtime_as_set(home.path(), work.path());
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    chat.principal().wake(signal("Note the news", None));
+    until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
+    let decision = DecisionJournal::new(&paths).load().remove(0);
+    assert_eq!(decision.summary, "Handled after a retry.");
+    assert_ne!(decision.disposition, "error");
+    let requests = principal_model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].messages.len(), 1, "the failed reply is not sent again");
+    let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+    let audit = std::fs::read_to_string(audit).unwrap();
+    assert!(audit.contains("auto_retry_start") && audit.contains("\"source\":\"principal\""), "{audit}");
+}
+
+/// Each task the Principal starts works in a runtime of its own with a new session (decision
+/// D104): the next one at the same folder does not inherit the last one's transcript, and the
+/// conversation's own session, where chat keeps its history, never moves.
+#[tokio::test]
+async fn each_task_the_principal_starts_begins_with_a_clean_transcript() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (alpha, beta) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({ "sandbox": "off", "chat": { "review": "always" } }).to_string(),
+    )
+    .unwrap();
+    let worker = FauxProvider::answering(|ctx| {
+        let topic = last_said(ctx).lines().next().unwrap_or_default().trim_start_matches("Topic: ").to_string();
+        Some(FauxResponse::text(&format!("Done: did {topic}.")))
+    });
+    let principal_model = principal_reviewing(|_| tell_the_user());
+    let chat_model = phrasing_chat();
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    chat.say("hello there");
+    loop {
+        if let ModuleEvent::Replied { .. } = next(&mut events).await {
+            break;
+        }
+    }
+    let session = chat.worker().session_id();
+    for (topic, folder) in [("task-alpha-one", &alpha), ("task-alpha-two", &alpha), ("task-beta", &beta)] {
+        chat.principal().wake(signal(topic, Some(Focus::here(folder.path()))));
+        loop {
+            if let ModuleEvent::Replied { stimulus: true, .. } = next(&mut events).await {
+                break;
+            }
+        }
+    }
+    let requests = worker.requests();
+    let first_of = |topic: &str| {
+        requests.iter().find(|ctx| last_said(ctx).starts_with(&format!("Topic: {topic}"))).expect(topic).clone()
+    };
+    let two = format!("{:?}", first_of("task-alpha-two").messages);
+    assert!(!two.contains("task-alpha-one"), "the second task at the folder starts clean: {two}");
+    let beta_seen = format!("{:?}", first_of("task-beta").messages);
+    assert!(!beta_seen.contains("task-alpha"), "{beta_seen}");
+    assert_eq!(chat.worker().session_id(), session, "the conversation's session stays");
+    let history = std::fs::read_to_string(home.path().join("chat").join(format!("{session}.json"))).unwrap();
+    assert!(history.contains("hello there"), "chat's history holds its first turn");
+    assert_eq!(history.matches("[The Principal asks you").count(), 3, "and each result it told");
+    let last = chat_model.requests().pop().unwrap();
+    assert!(format!("{:?}", last.messages).contains("hello there"), "chat still sees the first turn");
+}
+
+/// A review the Principal ends with conclude_activation (holding the result, say) is said to
+/// be told (decision D104), so the worker's raw report is not passed on behind its back, and
+/// chat is handed neither round's result as one already shown.
+#[tokio::test]
+async fn a_concluded_review_is_not_passed_on_raw_and_a_sent_back_round_stays_the_principals() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({ "sandbox": "off", "chat": { "review": "always" } }).to_string(),
+    )
+    .unwrap();
+    let worker =
+        FauxProvider::answering(|ctx| Some(FauxResponse::text(&format!("Done: round {}.", tool_results(ctx)))));
+    let principal_model = FauxProvider::answering(|ctx| {
+        let opened = first_said(ctx);
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Handled.")
+        } else if opened.starts_with("[A task settled") {
+            let task = opened.lines().find_map(|line| line.strip_prefix("Task: ")).unwrap_or_default();
+            let task = task.split_whitespace().next().unwrap_or_default().to_string();
+            if opened.contains("Sent back so far: 0 time(s)") {
+                FauxResponse::tool_call(
+                    "p2",
+                    "continue_task",
+                    json!({ "task_id": task, "critique": "Check it once more." }),
+                )
+            } else {
+                FauxResponse::tool_call(
+                    "p3",
+                    "conclude_activation",
+                    json!({ "disposition": "waiting_on_running_task", "reason": "told with the rest later" }),
+                )
+            }
+        } else {
+            FauxResponse::tool_call("p1", "start_task", json!({ "topic": "Check the backup" }))
+        })
+    });
+    let chat_model = phrasing_chat();
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    chat.principal().wake(signal("Check the backup", None));
+    let mut verdicts = Vec::new();
+    while verdicts.len() < 2 {
+        if let ModuleEvent::Reviewed { accepted, said, round, .. } = next(&mut events).await {
+            verdicts.push((accepted, said, round));
+        }
+    }
+    assert_eq!(verdicts, [(false, false, 1), (true, true, 1)]);
+    // The round sent back went on in the task's own runtime, with what it had done before.
+    let second = format!("{:?}", worker.requests().pop().unwrap().messages);
+    assert!(second.contains("Topic: Check the backup") && second.contains("Done: round 0."), "{second}");
+    assert!(second.contains("[Review of your report on this task, round 1"), "{second}");
+    chat.say("anything new?");
+    loop {
+        if let ModuleEvent::Replied { .. } = next(&mut events).await {
+            break;
+        }
+    }
+    let asked = format!("{:?}", chat_model.requests().pop().unwrap().messages);
+    assert!(!asked.contains("[task result"), "neither round is handed to chat as shown: {asked}");
+}
+
+/// A steer can stop the command a worker is stuck on (decision D104): the task status shows the
+/// command running and for how long, steer_task with interrupt_current_tool stops only that
+/// call, and the worker takes the instruction on its next turn and finishes.
+#[tokio::test]
+async fn a_steer_can_stop_the_command_a_worker_is_stuck_on() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({ "sandbox": "off", "chat": { "review": "always" } }).to_string(),
+    )
+    .unwrap();
+    let worker = FauxProvider::answering(|ctx| {
+        Some(if last_said(ctx).starts_with("Stop waiting") {
+            FauxResponse::text("Done: used the cached copy.")
+        } else {
+            FauxResponse::tool_call("w1", "bash", json!({ "command": "sleep 30" }))
+        })
+    });
+    let principal_model = FauxProvider::answering(|ctx| {
+        let opened = first_said(ctx);
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Handled.")
+        } else if opened.starts_with("[A task settled") {
+            tell_the_user()
+        } else if opened.starts_with("[Schedule") {
+            FauxResponse::tool_call(
+                "p2",
+                "steer_task",
+                json!({ "message": "Stop waiting for the download; use the cached copy.", "interrupt_current_tool": true }),
+            )
+        } else {
+            FauxResponse::tool_call("p1", "start_task", json!({ "topic": "Fetch the dataset" }))
+        })
+    });
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    let principal = chat.principal().clone();
+    principal.wake(signal("Fetch the dataset", None));
+    until("the command runs", || chat.pool().describe(None).contains("bash sleep 30 (running for")).await;
+    let started = Instant::now();
+    principal.wake(Trigger::SchedulePrompt {
+        schedule: "s-1".into(),
+        text: "Look in on the fetch.".into(),
+        goal: None,
+        focus: None,
+    });
+    let reviewed = loop {
+        if let ModuleEvent::Reviewed { accepted, .. } = next(&mut events).await {
+            break accepted;
+        }
+    };
+    assert!(reviewed && started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    let steered = principal_model
+        .requests()
+        .into_iter()
+        .find(|ctx| first_said(ctx).starts_with("[Schedule") && after_a_tool(ctx));
+    let steered = format!("{:?}", steered.unwrap().messages.last());
+    assert!(steered.contains("was stopped"), "{steered}");
+    let requests = worker.requests();
+    let resumed =
+        requests.iter().find(|ctx| last_said(ctx).starts_with("Stop waiting")).expect("the steer reached the worker");
+    assert_eq!(tool_results(resumed), 1, "the stopped call has its result");
+    let review =
+        principal_model.requests().into_iter().find(|ctx| first_said(ctx).starts_with("[A task settled")).unwrap();
+    assert!(first_said(&review).contains("Status the worker reported: Done"), "{}", first_said(&review));
 }

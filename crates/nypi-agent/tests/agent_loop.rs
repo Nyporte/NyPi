@@ -194,6 +194,42 @@ async fn abort_cancels_running_tools_after_the_grace_period() {
     assert_eq!(tool_texts(&added), ["Operation aborted"]);
 }
 
+/// Interrupting the tool under way stops only it: the run goes on, with the steered message
+/// on its next turn, and an abort still reaches everything.
+#[tokio::test]
+async fn interrupting_the_running_tool_keeps_the_run_and_takes_up_the_steer() {
+    let faux = FauxProvider::new(vec![
+        calls(vec![("c1", json!({ "text": "x", "delay_ms": 30_000 }))]),
+        FauxResponse::text("switched course"),
+    ]);
+    let mut agent = agent(&faux, vec![]);
+    let handle = agent.handle();
+    assert!(!handle.interrupt_tool(), "nothing to interrupt before a tool runs");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let steering = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, AgentEvent::ToolExecutionStart { .. }) {
+                    handle.steer(Message::user_text("STOP WAITING"));
+                    return handle.interrupt_tool();
+                }
+            }
+            false
+        }
+    });
+    let started = std::time::Instant::now();
+    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    assert!(steering.await.unwrap(), "a running tool was interrupted");
+    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+    assert_eq!(tool_texts(&added), ["Operation aborted"]);
+    let Some(Message::Assistant(last)) = added.last() else { panic!() };
+    assert_eq!((last.stop_reason, last.text()), (StopReason::Stop, "switched course".to_string()));
+    let second = &faux.requests()[1];
+    assert!(matches!(second.messages.last(), Some(Message::User(u)) if text_of(&u.content) == "STOP WAITING"));
+    assert!(!handle.interrupt_tool(), "nothing runs after the batch");
+}
+
 #[tokio::test]
 async fn a_tool_added_mid_session_is_declared_as_a_change() {
     let faux = FauxProvider::new(vec![FauxResponse::text("one"), FauxResponse::text("two")]);

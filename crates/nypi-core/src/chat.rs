@@ -375,6 +375,8 @@ pub fn start(
         valve: valve.clone(),
         dmn: settings.dmn.clone(),
         batch_hold: std::time::Duration::from_secs(settings.tasks.batch_hold_seconds),
+        retry: settings.retry.clone(),
+        inspector: inspector.clone(),
     });
     let mut agent = Agent::new(config, earlier);
     let live = Arc::new(Live {
@@ -393,7 +395,7 @@ pub fn start(
     tools.extend(reads);
     agent.config.tools = tools;
     let handle = ChatHandle {
-        inputs,
+        inputs: inputs.clone(),
         agent: agent.handle(),
         worker: worker.clone(),
         pool: pool.clone(),
@@ -406,18 +408,18 @@ pub fn start(
     // started is the Principal's to review (P1), or, without reviews, the end of that task.
     let forward = out.clone();
     tokio::spawn({
-        let (pool, principal) = (pool.clone(), principal.clone());
+        let (pool, principal, inputs) = (pool.clone(), principal.clone(), inputs.clone());
         async move {
             while let Some(event) = worker_events.recv().await {
-                let review = match &event {
+                let (review, beside) = match &event {
                     WorkerEvent::Settled { outcome, .. } => {
-                        pool.own_task().and_then(|task| pool.settled(&task, outcome))
+                        (pool.own_task().and_then(|task| pool.settled(&task, outcome)), false)
                     }
                     WorkerEvent::Beside { task, event } => match &**event {
-                        WorkerEvent::Settled { outcome, .. } => pool.settled(task, outcome),
-                        _ => None,
+                        WorkerEvent::Settled { outcome, .. } => (pool.settled(task, outcome), true),
+                        _ => (None, false),
                     },
-                    _ => None,
+                    _ => (None, false),
                 };
                 if forward.send(ModuleEvent::Worker(event)).is_err() {
                     break;
@@ -426,7 +428,15 @@ pub fn start(
                     Some(review) if reviews => {
                         principal.wake(Trigger::settled(&review));
                     }
-                    Some(review) => pool.release(&review.task),
+                    Some(review) => {
+                        // A task beside the conversation settles on a bus thread of its own, out
+                        // of chat's hearing: its result reaches chat's context from here.
+                        if beside {
+                            let note = settled_note(&review.settlement.status, &review.settlement.answer);
+                            let _ = inputs.send(ChatInput::Context(Box::new(note)));
+                        }
+                        pool.release(&review.task)
+                    }
                     None => {}
                 }
             }
@@ -855,6 +865,18 @@ impl Module {
 
         let shown = Shown { origin: "the user".into(), gate: None };
         let (added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
+        // A reply that failed is never kept or sent again (decision D104): in its place, a plain
+        // note of where the message went, so the history reads as it happened.
+        if drop_failed_turn(&mut agent.messages) {
+            let model = &agent.config.model;
+            let mut note = nypi_ai::AssistantMessage::empty(model.api.as_str(), &model.provider, &model.id);
+            note.content = vec![ContentBlock::text(
+                "(My reply failed; the message went to the Principal as it was said, which takes it from here.)",
+            )];
+            note.stop_reason = StopReason::Stop;
+            note.timestamp = nypi_ai::now_ms();
+            agent.messages.push(Message::Assistant(note));
+        }
         trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
 
@@ -973,8 +995,35 @@ impl Module {
             }
             return Some(stimulus);
         }
+        // A phrasing that failed leaves nothing behind, its note included (decision D104): a
+        // failed reply is never kept or sent again.
+        let failed = drop_failed_turn(&mut agent.messages);
+        if failed {
+            agent.messages = before;
+        }
         trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
+        if failed {
+            let error = added
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::Assistant(a) => a.error_message.clone(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "unknown error".into());
+            self.log_turn(
+                TurnRecord {
+                    origin: "principalStimulus".into(),
+                    stimulus: Some(stimulus),
+                    reply_text: format!("(the chat model failed: {error})"),
+                    ..Default::default()
+                },
+                &added,
+                &seen,
+            );
+            return None;
+        }
         let reply = added
             .iter()
             .rev()
@@ -1211,16 +1260,21 @@ fn base_prompt(settings: &Settings, self_prompt: &str) -> String {
 
 fn result_note(pulse: crate::pulse::Pulse) -> Option<Message> {
     let PulsePayload::RunSettled { status, answer } = pulse.payload else { return None };
+    Some(settled_note(&status, &answer))
+}
+
+/// A task's result as chat's context holds it: the user has seen the report already.
+fn settled_note(status: &crate::status::RunStatus, answer: &str) -> Message {
     let mut answer: String = answer.trim().to_string();
     if answer.chars().count() > RESULT_CONTEXT_CHARS {
         answer =
             format!("{}… [cut; the user saw all of it]", answer.chars().take(RESULT_CONTEXT_CHARS).collect::<String>());
     }
-    Some(Message::user_text(format!(
+    Message::user_text(format!(
         "[task result, already shown to the user · {}: {}]\n{answer}",
         status.kind.label(),
         status.text
-    )))
+    ))
 }
 
 impl Module {
@@ -1253,6 +1307,16 @@ fn load_history(dir: &std::path::Path, session: &str) -> Vec<Message> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Take a reply that failed (`StopReason::Error`) off the end of the transcript. True when
+/// there was one.
+fn drop_failed_turn(messages: &mut Vec<Message>) -> bool {
+    let failed = matches!(messages.last(), Some(Message::Assistant(reply)) if reply.stop_reason == StopReason::Error);
+    if failed {
+        messages.pop();
+    }
+    failed
 }
 
 /// Keep the last `limit` messages, starting at a user message so tool calls keep their results.

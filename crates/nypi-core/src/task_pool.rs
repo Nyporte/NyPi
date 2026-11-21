@@ -4,12 +4,14 @@
 //! the vault (`10-workspaces/YYMMDD-<slug>/` with `brief.md` and `findings.md`), which the
 //! working agent sees on every turn, so its notes outlive any compaction.
 //!
-//! The first task runs in the conversation's own worker, which keeps the conversation's working
-//! context. A task started while that one is busy gets a runtime of its own beside it (the same
-//! home, folder, model, and tools; a session and a bus thread of its own), up to
-//! `tasks.maxConcurrent` at once. A task that settled stays in the pool until the principal has
-//! reviewed it, so a report that falls short can be sent back to the agent that wrote it, with
-//! its context intact (`continue_task`).
+//! A task the Principal starts always gets a runtime of its own beside the conversation's (the
+//! same home, folder, model, and tools; a new session and a bus thread of its own, decision
+//! D104), so it begins with a clean transcript and the conversation's own session never moves
+//! under chat. Other callers' first task runs in the conversation's own worker, which keeps the
+//! conversation's working context, and one started while that is busy goes beside it; up to
+//! `tasks.maxConcurrent` work at once. A task that settled stays in the pool until the
+//! principal has reviewed it, so a report that falls short can be sent back to the agent that
+//! wrote it, with its context intact (`continue_task`).
 //!
 //! A brief may be a topic (decision D82): a one-line anchor, with what the owner said in the
 //! conversation attached verbatim by the harness instead of retold by the principal. The worker
@@ -344,7 +346,10 @@ impl TaskPool {
             goal: brief.goal.clone(),
             activation: brief.spawned_by_activation.clone(),
         };
-        let (lane, pulse) = if self.0.own.current().is_none() {
+        // The Principal's tasks are unrelated to one another and to the conversation: each starts
+        // afresh beside it (decision D104), never inheriting another task's transcript.
+        let own_free = brief.spawned_by_activation.is_none() && self.0.own.current().is_none();
+        let (lane, pulse) = if own_free {
             // Another place than the last task's: what the worker held is another project's.
             let mut last = self.0.own_place.lock().unwrap();
             setup.fresh_session = last.as_ref().is_some_and(|before| *before != brief.place);
@@ -377,6 +382,8 @@ impl TaskPool {
         let mut runtime = Runtime::new(own.beside(&format!("task:{task}")))
             .map_err(|error| format!("a runtime for the task could not be made: {error:#}"))?;
         runtime.set_task_owner("worker");
+        // Its runs come from where the conversation's do (the ledger's origin).
+        runtime.set_origin(own.origin());
         if let Some(approver) = own.inspector().approver() {
             runtime.inspector().set_approver(approver);
         }
@@ -429,6 +436,24 @@ impl TaskPool {
         }
     }
 
+    /// The working task a call means, and the worker it runs in.
+    fn working(&self, task: Option<&str>) -> Result<(String, WorkerHandle), String> {
+        // Work the pool did not start (a resumed task, a schedule's prompt) is the own worker's.
+        let key = match self.find(task) {
+            Ok(key) => key,
+            Err(_) if task.is_none() && self.0.own.current().is_some() => {
+                return Ok(("the running task".to_string(), self.0.own.clone()));
+            }
+            Err(error) => return Err(error),
+        };
+        let runs = self.0.runs.lock().unwrap();
+        let run = runs.get(&key).ok_or("the task is gone")?;
+        if run.settled.is_some() {
+            return Err(format!("Task {key} has settled; use continue_task to send it back, or start a new one."));
+        }
+        Ok((key, self.lane(run).clone()))
+    }
+
     /// Add an instruction to a working task.
     pub fn instruct(
         &self,
@@ -438,22 +463,25 @@ impl TaskPool {
         source: PulseSource,
         cause: Option<PulseId>,
     ) -> Result<String, String> {
-        // Work the pool did not start (a resumed task, a schedule's prompt) is the own worker's.
-        let key = match self.find(task) {
-            Ok(key) => key,
-            Err(error) if task.is_none() && self.0.own.current().is_some() => {
-                let _ = error;
-                return self.0.own.instruct(text, delivery, source, cause).map(|_| "the running task".to_string());
-            }
-            Err(error) => return Err(error),
-        };
-        let runs = self.0.runs.lock().unwrap();
-        let run = runs.get(&key).ok_or("the task is gone")?;
-        if run.settled.is_some() {
-            return Err(format!("Task {key} has settled; use continue_task to send it back, or start a new one."));
-        }
-        self.lane(run).instruct(text, delivery, source, cause)?;
+        let (key, worker) = self.working(task)?;
+        worker.instruct(text, delivery, source, cause)?;
         Ok(key)
+    }
+
+    /// Steer a working task after its current step, or, with `interrupt_current_tool`, at once:
+    /// the tool call it is carrying out is stopped and the task goes on with the instruction.
+    /// Returns which task, and whether a tool call was stopped.
+    pub fn steer(
+        &self,
+        task: Option<&str>,
+        text: &str,
+        interrupt_current_tool: bool,
+        source: PulseSource,
+        cause: Option<PulseId>,
+    ) -> Result<(String, bool), String> {
+        let (key, worker) = self.working(task)?;
+        let (_, interrupted) = worker.steer_interrupting(text, interrupt_current_tool, source, cause)?;
+        Ok((key, interrupted))
     }
 
     /// Stop a working task. Returns which one.
@@ -546,7 +574,7 @@ impl TaskPool {
 
     /// Send a settled task back to the agent that reported on it, with what its report lacks.
     /// The run continues in the same runtime, so the agent still has what it learned; it is a
-    /// new task in the ledger. Returns the round this makes.
+    /// new task in the ledger. Returns the round this makes, and the pulse that starts it.
     pub fn continue_task(
         &self,
         task: &str,
@@ -554,7 +582,7 @@ impl TaskPool {
         max_rounds: u32,
         source: PulseSource,
         cause: Option<PulseId>,
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, PulseId), String> {
         let mut runs = self.0.runs.lock().unwrap();
         let Some(run) = runs.get_mut(task.trim()) else { return Err(format!("No task {task} here. {}", list(&runs))) };
         if run.settled.is_none() {
@@ -596,7 +624,7 @@ impl TaskPool {
         run.round = round;
         run.current = next;
         run.settled = None;
-        Ok(round)
+        Ok((round, run.pulse.clone()))
     }
 
     /// Whether a task other than `task` that goes with it (serves the same goal, or was started
@@ -608,6 +636,19 @@ impl TaskPool {
                 && run.settled.is_none()
                 && (same(&run.brief.goal, &brief.goal)
                     || same(&run.brief.spawned_by_activation, &brief.spawned_by_activation))
+        })
+    }
+
+    /// Whether a working task that goes with `task` (as for `siblings_working`) showed progress
+    /// (began, or started, printed from, or ended a tool call) within `within`.
+    pub fn siblings_active_recently(&self, task: &str, brief: &TaskBrief, within: std::time::Duration) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+        self.0.runs.lock().unwrap().iter().any(|(id, run)| {
+            id != task
+                && run.settled.is_none()
+                && (same(&run.brief.goal, &brief.goal)
+                    || same(&run.brief.spawned_by_activation, &brief.spawned_by_activation))
+                && self.lane(run).current().is_some_and(|info| info.last_progress.elapsed() <= within)
         })
     }
 

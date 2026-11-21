@@ -168,7 +168,9 @@ pub struct Inspector {
     /// The pulse whose run is in progress; every record written meanwhile names it.
     cause: Mutex<Option<PulseId>>,
     seq: AtomicU64,
-    file_lock: Mutex<()>,
+    /// Shared by every Inspector of the process that writes to the same audit folder (a task's
+    /// runtime beside the conversation's has its own Inspector), so their lines never mix.
+    file_lock: Arc<Mutex<()>>,
     guard: Guard,
     policy: Policy,
     approval_timeout: Duration,
@@ -226,7 +228,7 @@ impl Inspector {
             session_id: Mutex::new(session_id.to_string()),
             cause: Mutex::new(None),
             seq: AtomicU64::new(0),
-            file_lock: Mutex::new(()),
+            file_lock: audit_lock(&paths.audit()),
             guard,
             policy,
             approval_timeout: Duration::from_secs(approval.timeout_seconds.max(1)),
@@ -405,9 +407,11 @@ impl Inspector {
         self.cause.lock().unwrap().clone()
     }
 
-    /// Append one agent event. Streaming deltas are skipped: the final message carries the same content.
+    /// Append one agent event. Streaming deltas and a tool's partial output are skipped: the
+    /// final message and the tool's end carry the same content (a progress bar's partial output
+    /// grows with every redraw, and each would be written whole).
     pub fn record_event(&self, event: &AgentEvent) {
-        if matches!(event, AgentEvent::MessageUpdate { .. }) {
+        if streaming(event) {
             return;
         }
         self.record("agent", serde_json::to_value(event).unwrap_or(Value::Null));
@@ -416,7 +420,7 @@ impl Inspector {
     /// Append an agent event of another module (the chat agent), linked to that module's own cause:
     /// it runs concurrently with the worker, whose cause is the shared one.
     pub fn record_module_event(&self, source: &str, event: &AgentEvent, cause: Option<&PulseId>) {
-        if matches!(event, AgentEvent::MessageUpdate { .. }) {
+        if streaming(event) {
             return;
         }
         self.write(source, serde_json::to_value(event).unwrap_or(Value::Null), cause);
@@ -439,11 +443,15 @@ impl Inspector {
         if let Some(cause) = cause {
             record["cause"] = json!(cause);
         }
+        // One write of the whole line: with the file opened to append, another process's line
+        // lands before or after it, never inside.
+        let mut line = serde_json::to_vec(&record).unwrap_or_default();
+        line.push(b'\n');
         let _guard = self.file_lock.lock().unwrap();
         let file = self.audit_dir.join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d")));
         let written = std::fs::create_dir_all(&self.audit_dir)
             .and_then(|_| OpenOptions::new().create(true).append(true).open(&file))
-            .and_then(|mut f| writeln!(f, "{record}"));
+            .and_then(|mut f| f.write_all(&line));
         if let Err(error) = written {
             // Losing the audit trail is itself an alert-worthy event.
             let _ = self.alerts.send(Alert::new(AlertLevel::Error, format!("Audit log write failed: {error}")));
@@ -455,6 +463,18 @@ impl Inspector {
         self.record("alert", serde_json::to_value(&alert).unwrap_or(Value::Null));
         let _ = self.alerts.send(alert);
     }
+}
+
+/// Events not written to the audit log: what a later event holds whole.
+fn streaming(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. })
+}
+
+/// The lock of the audit folder `dir`, one per folder in the process.
+fn audit_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = std::sync::OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Mutex::default).lock().unwrap();
+    locks.entry(dir.to_path_buf()).or_default().clone()
 }
 
 /// The Inspector sees every pulse, synchronously and in publish order (decision D17).
@@ -1271,6 +1291,98 @@ mod tests {
         assert!(inspector.before_tool_call(&routine, &routine.arguments.clone()).await.is_none());
         let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(audit).unwrap().matches("\"approved\":").count(), 4);
+    }
+
+    /// Two Inspectors of one audit folder (the conversation's, and a task's beside it) write
+    /// whole lines, however large and however many at once (decision D104).
+    #[test]
+    fn inspectors_of_one_audit_folder_never_mix_their_lines() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let make = |session: &str| {
+            let (alerts, _rx) = mpsc::unbounded_channel();
+            Arc::new(Inspector::new(
+                &paths,
+                session,
+                &ApprovalSettings::default(),
+                alerts,
+                guard_in(home.path(), home.path(), false),
+            ))
+        };
+        let (a, b) = (make("a"), make("b"));
+        let writers: Vec<_> = [(a, 'a'), (b, 'b')]
+            .into_iter()
+            .flat_map(|(inspector, mark)| {
+                (0..4).map(move |n| {
+                    let inspector = inspector.clone();
+                    std::thread::spawn(move || {
+                        for i in 0..25 {
+                            let size = 1000 + (n * 25 + i) * 700;
+                            inspector.record("test", json!({ "mark": mark.to_string().repeat(size) }));
+                        }
+                    })
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(audit).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let record: Value = serde_json::from_str(line).expect("a whole JSON line");
+            let mark = record["payload"]["mark"].as_str().unwrap();
+            let first = mark.chars().next().unwrap();
+            assert!(mark.chars().all(|c| c == first) && record["session"] == first.to_string());
+        }
+    }
+
+    #[test]
+    fn a_tools_partial_output_is_not_written_but_its_start_and_end_are() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (alerts, _rx) = mpsc::unbounded_channel();
+        let inspector = Inspector::new(
+            &paths,
+            "s",
+            &ApprovalSettings::default(),
+            alerts,
+            guard_in(home.path(), home.path(), false),
+        );
+        let (call_id, tool_name) = ("c1".to_string(), "bash".to_string());
+        inspector.record_event(&AgentEvent::ToolExecutionStart {
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: json!({ "command": "make" }),
+        });
+        for percent in [10, 50, 90] {
+            let partial = nypi_agent::ToolOutput::text(format!("building {percent}%\r"));
+            inspector.record_event(&AgentEvent::ToolExecutionUpdate {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                partial: partial.clone(),
+            });
+            let event =
+                AgentEvent::ToolExecutionUpdate { call_id: call_id.clone(), tool_name: tool_name.clone(), partial };
+            inspector.record_module_event("chat", &event, None);
+        }
+        inspector.record_event(&AgentEvent::ToolExecutionEnd {
+            call_id,
+            tool_name,
+            output: nypi_agent::ToolOutput::text("built"),
+            duration_ms: Some(5),
+        });
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(audit).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["payload"]["type"].as_str().unwrap_or("").to_string()
+            })
+            .collect();
+        assert_eq!(kinds, ["tool_execution_start", "tool_execution_end"]);
     }
 
     /// At another device the paths are that device's: this computer's disk and home say

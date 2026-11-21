@@ -191,3 +191,49 @@ async fn watching_a_run_mid_reply_is_told_the_reply_so_far() {
     held.notify_one();
     tokio::time::timeout(Duration::from_secs(20), running).await.unwrap().unwrap();
 }
+
+/// Decision D104: the board says whether anyone has its live stream open, on whichever channel,
+/// and the process keeps it where the hub reads it; a board that goes away shows nobody anything.
+#[tokio::test]
+async fn the_process_hears_whether_anyone_watches_the_board() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.board_socket().parent().unwrap()).unwrap();
+    let board = tokio::net::UnixListener::bind(paths.board_socket()).unwrap();
+    let faux = FauxProvider::new(vec![]);
+    let runtime = runtime(home.path(), work.path(), &faux);
+    let link = runtime.board_link().expect("a link inside a Tokio runtime");
+    let flag = link.viewers();
+    assert!(!link.viewed(), "no board yet");
+
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), board.accept()).await.unwrap().unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+    let hello: Framed<LinkUp> = serde_json::from_str(&line).unwrap();
+    assert!(matches!(hello.message, LinkUp::Hello { .. }), "{hello:?}");
+    let until = async |wanted: bool| {
+        for _ in 0..500 {
+            if link.viewed() == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("viewed never became {wanted}");
+    };
+    let say = |ch: &str, present: bool| {
+        let framed = Framed { ch: ch.to_string(), message: LinkDown::Viewers { present } };
+        format!("{}\n", serde_json::to_string(&framed).unwrap())
+    };
+    write.write_all(say(&hello.ch, true).as_bytes()).await.unwrap();
+    until(true).await;
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed), "the shared flag is the same");
+    write.write_all(say("", false).as_bytes()).await.unwrap();
+    until(false).await;
+    write.write_all(say(&hello.ch, true).as_bytes()).await.unwrap();
+    until(true).await;
+
+    drop((write, lines));
+    until(false).await;
+    assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+}

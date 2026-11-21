@@ -1,7 +1,9 @@
 //! Google Gemini adapter (`google-generative-ai`), ported from Pi's google-generative-ai.ts and
 //! google-shared.ts, speaking the REST streaming endpoint directly instead of the SDK. Thought
 //! signatures are kept on the part they arrived with (text, thinking, or function call) and
-//! echoed back only to the same model, as Gemini requires. The key goes in a header, never the
+//! echoed back only to the same model, as Gemini requires. The leading instruction is the
+//! transcript's first system prompt; a later section update goes into the conversation as a
+//! `[System update]` user part, so the cached prefix holds. The key goes in a header, never the
 //! URL. Not ported: Vertex AI, custom thinking budgets, tool choice, strict (VALIDATED) tools.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,8 +150,9 @@ impl StreamState {
 }
 
 pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) -> Value {
-    // Gemini has no system messages inside the conversation: always one leading instruction.
-    let ctx = &crate::transcript::prepare(ctx, false);
+    // The leading instruction stays the transcript's first system prompt, so the cached prefix
+    // holds; later section updates go into the conversation as user parts (`convert_messages`).
+    let ctx = &crate::transcript::prepare(ctx, true);
     let mut body = json!({ "contents": convert_messages(model, ctx) });
     if !ctx.system_prompt.is_empty() {
         body["systemInstruction"] = json!({ "parts": [{ "text": ctx.system_prompt }] });
@@ -194,11 +197,19 @@ fn thinking_config(model: &Model, level: ThinkingLevel) -> Option<Value> {
         let lowest = model.native_effort(ThinkingLevel::Minimal).map(|e| google_level(&e)).unwrap_or("low");
         return Some(json!({ "thinkingLevel": lowest.to_uppercase() }));
     };
-    let level = google_level(&effort);
-    if discrete {
-        return Some(json!({ "includeThoughts": true, "thinkingLevel": level.to_uppercase() }));
+    // A model that cannot stop thinking clamps `Off` up to a level; it still thinks, but the
+    // thoughts the caller turned off are not asked for.
+    let mut config = Map::new();
+    if level != ThinkingLevel::Off {
+        config.insert("includeThoughts".into(), json!(true));
     }
-    Some(json!({ "includeThoughts": true, "thinkingBudget": thinking_budget(&model.id, level) }))
+    let google = google_level(&effort);
+    if discrete {
+        config.insert("thinkingLevel".into(), json!(google.to_uppercase()));
+    } else {
+        config.insert("thinkingBudget".into(), json!(thinking_budget(&model.id, google)));
+    }
+    Some(Value::Object(config))
 }
 
 /// Google has four levels; the higher NyPi levels map to its highest.
@@ -296,9 +307,26 @@ fn valid_signature(signature: &Option<String>) -> Option<&str> {
 fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
     let mut contents: Vec<Value> = Vec::new();
     let multimodal_responses = gemini_major(&model.id).is_none_or(|major| major >= 3);
-    for message in prepare_for_model(&ctx.messages, model) {
+    let messages = prepare_for_model(&ctx.messages, model);
+    // Updates that came between calls and their responses wait until the responses are in:
+    // Gemini wants the responses right after the calls.
+    let mut held: Vec<Value> = Vec::new();
+    for (position, message) in messages.iter().enumerate() {
+        if !held.is_empty() && !matches!(message, Message::System(_) | Message::ToolResult(_)) {
+            push_user_parts(&mut contents, std::mem::take(&mut held));
+        }
         match message {
-            Message::System(_) => {}
+            Message::System(system) => {
+                let text = crate::transcript::render_update(system);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                held.push(json!({ "text": format!("[System update]\n{text}") }));
+                let next = messages[position + 1..].iter().find(|m| !matches!(m, Message::System(_)));
+                if !matches!(next, Some(Message::ToolResult(_))) {
+                    push_user_parts(&mut contents, std::mem::take(&mut held));
+                }
+            }
             Message::User(user) => {
                 let parts: Vec<Value> = user
                     .content
@@ -311,9 +339,7 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                         _ => None,
                     })
                     .collect();
-                if !parts.is_empty() {
-                    contents.push(json!({ "role": "user", "parts": parts }));
-                }
+                push_user_parts(&mut contents, parts);
             }
             Message::Assistant(assistant) => {
                 let same_model = assistant.provider == model.provider && assistant.model == model.id;
@@ -409,7 +435,22 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
             }
         }
     }
+    push_user_parts(&mut contents, held);
     contents
+}
+
+/// Gemini wants user and model turns to alternate, so parts for the user's side join the user
+/// turn already last (after any function responses in it) rather than open a second one.
+fn push_user_parts(contents: &mut Vec<Value>, parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    match contents.last_mut() {
+        Some(last) if last["role"] == "user" && last["parts"].is_array() => {
+            last["parts"].as_array_mut().expect("checked array").extend(parts);
+        }
+        _ => contents.push(json!({ "role": "user", "parts": parts })),
+    }
 }
 
 /// Gemini ignores `const` in `parametersJsonSchema` but honors a one-value `enum`.
@@ -504,6 +545,89 @@ mod tests {
         assert_eq!(thinking_config(&flash, ThinkingLevel::Off).unwrap(), json!({ "thinkingBudget": 0 }));
         let three = model("gemini-3-pro-preview");
         assert_eq!(thinking_config(&three, ThinkingLevel::Xhigh).unwrap()["thinkingLevel"], "HIGH");
+    }
+
+    #[test]
+    fn thinking_off_on_a_model_that_always_thinks_asks_for_no_thoughts() {
+        let mut always = model("gemini-3-pro-preview");
+        always.thinking_level_map =
+            serde_json::from_value(json!({ "off": null, "minimal": null, "low": "low", "high": "high" })).unwrap();
+        assert!(!always.thinking_can_be_disabled());
+        assert_eq!(thinking_config(&always, ThinkingLevel::Off).unwrap(), json!({ "thinkingLevel": "LOW" }));
+        for (level, google) in [(ThinkingLevel::Low, "LOW"), (ThinkingLevel::High, "HIGH")] {
+            assert_eq!(
+                thinking_config(&always, level).unwrap(),
+                json!({ "includeThoughts": true, "thinkingLevel": google }),
+                "{level:?}"
+            );
+        }
+        let mut budget = model("gemini-2.5-pro");
+        budget.thinking_level_map = always.thinking_level_map.clone();
+        assert_eq!(thinking_config(&budget, ThinkingLevel::Off).unwrap(), json!({ "thinkingBudget": 2048 }));
+    }
+
+    #[test]
+    fn a_mid_run_update_joins_the_conversation_and_leaves_the_instruction_alone() {
+        use crate::types::{Sections, SystemMessage};
+        let model = model("gemini-3-pro-preview");
+        let system = |content: &str, section: Option<(&str, &str)>| {
+            Message::System(SystemMessage {
+                content: content.into(),
+                sections: Sections(
+                    section.map(|(name, text)| (name.to_string(), Some(text.to_string()))).into_iter().collect(),
+                ),
+                tools_added: Vec::new(),
+                tools_removed: Vec::new(),
+                timestamp: 1,
+            })
+        };
+        let mut assistant = AssistantMessage::empty("google-generative-ai", "google", "gemini-3-pro-preview");
+        assistant.stop_reason = StopReason::ToolUse;
+        assistant.content = vec![ContentBlock::ToolCall {
+            id: "c1".into(),
+            name: "vault_write".into(),
+            arguments: json!({ "path": "findings.md" }),
+            arguments_error: None,
+            thought_signature: None,
+        }];
+        let result = ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "vault_write".into(),
+            content: vec![ContentBlock::text("Wrote findings.md")],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            duration_ms: None,
+        };
+        let mut answer = AssistantMessage::empty("google-generative-ai", "google", "gemini-3-pro-preview");
+        answer.stop_reason = StopReason::Stop;
+        answer.content = vec![ContentBlock::text("done")];
+        let head = vec![system("You are a worker.", None), Message::user_text("go")];
+        let later = vec![
+            Message::Assistant(assistant),
+            // The update arrives between the call and its response, as a findings write makes it.
+            system("", Some(("task_workspace", "<task_workspace>findings.md written</task_workspace>"))),
+            Message::ToolResult(result),
+            Message::Assistant(answer),
+            system("", Some(("active_tasks", "<active_tasks>none</active_tasks>"))),
+            Message::user_text("and now?"),
+        ];
+        let ctx = |messages: Vec<Message>| Context { system_prompt: String::new(), messages, tools: Vec::new() };
+        let before = build_request(&model, &ctx(head.clone()), &StreamOptions::default());
+        let after = build_request(&model, &ctx([head, later].concat()), &StreamOptions::default());
+        assert_eq!(after["systemInstruction"], before["systemInstruction"]);
+        assert_eq!(after["systemInstruction"]["parts"][0]["text"], "You are a worker.");
+
+        let contents = after["contents"].as_array().unwrap();
+        let roles: Vec<&str> = contents.iter().map(|c| c["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "model", "user", "model", "user"], "turns alternate");
+        let responses = contents[2]["parts"].as_array().unwrap();
+        assert!(responses[0].get("functionResponse").is_some(), "the response comes right after the call");
+        let update = responses[1]["text"].as_str().unwrap();
+        assert!(update.starts_with("[System update]\n") && update.contains("findings.md written"), "{update}");
+        let last = contents[4]["parts"].as_array().unwrap();
+        assert!(last[0]["text"].as_str().unwrap().contains("<active_tasks>none</active_tasks>"));
+        assert_eq!(last[1]["text"], "and now?");
     }
 
     #[test]

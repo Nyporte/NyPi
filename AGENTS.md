@@ -49,6 +49,11 @@ never edit that tree.
   a goal carries it (`goal` on `TaskBrief` and `start_task`, `goal_id` in the ledger, `goal` on a schedule), with
   the activation that started it. Idle time, timed goal reviews, fired schedules, and webhook material reach the
   Principal as activations when chat is in front; nothing posts a note to the user beside chat.
+- What the planes run on stays steady and honest (decision D104): a task the Principal starts runs in a session of
+  its own; a failed review is never taken as accepted (one review again, then the user is told); no failed reply is
+  kept in chat's history; the leading system prompt never changes mid-run on any provider (updates go into the
+  conversation); `<portrait>` and other cache-stable sections carry no counters; audit records are written whole and
+  without partial tool output; and a browser that only looks at the entry asks nothing.
 - The Principal reviews a settled task by its dossier (decision D87): the worker's `report.md` and the evidence
   manifest `evidence.rs` draws from the task's session, which the worker cannot write. Keep the manifest the
   harness's, and keep the Principal's system prompt cache-stable (`principal.md`, `<portrait>`, `<self>`): what

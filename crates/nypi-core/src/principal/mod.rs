@@ -129,6 +129,14 @@ pub struct Settled {
     pub status: String,
     pub answer: String,
     pub evidence: String,
+    /// Reviews of this settlement whose model call failed (decision D104): one more is held and
+    /// run, after which the user is told what the task reported.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub review_attempts: u8,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl Settled {
@@ -172,6 +180,9 @@ impl Trigger {
     pub fn topic(&self) -> String {
         match self {
             Trigger::UserSignal { topic, .. } => topic.clone(),
+            Trigger::TaskSettled(settled) if settled.review_attempts > 0 => {
+                format!("Review task {} again: {}", settled.task, settled.brief.name())
+            }
             Trigger::TaskSettled(settled) => format!("Review task {}: {}", settled.task, settled.brief.name()),
             Trigger::TaskSettledBatch { tasks } => {
                 let names: Vec<&str> = tasks.iter().map(|settled| settled.task.as_str()).collect();
@@ -197,6 +208,7 @@ impl Trigger {
             status: review.settlement.status.to_string(),
             answer: review.settlement.answer.clone(),
             evidence: review.settlement.evidence.clone(),
+            review_attempts: 0,
         }))
     }
 
@@ -477,6 +489,11 @@ pub struct PrincipalParts {
     pub valve: Option<crate::valve::MemoryValve>,
     /// The idle passes' budget, which a pack for idle time states.
     pub dmn: crate::dmn::DmnSettings,
+    /// How a reply that failed with a transient error is retried (`settings.retry`); a review
+    /// that failed for good is held as long as a first retry waits before it runs again.
+    pub retry: nypi_ai::retry::RetryPolicy,
+    /// Where its retries are recorded, beside chat's and the worker's.
+    pub inspector: Arc<crate::inspector::Inspector>,
 }
 
 /// Start the Principal in a task of its own.
@@ -526,7 +543,7 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
 /// as it reads now, the worker's `report.md` (its final reply without one), and the evidence
 /// manifest the harness drew from the task's session (decision D87).
 fn review_note(settled: &Settled, max_rounds: u32, dossier: Option<&crate::evidence::Dossier>) -> String {
-    let Settled { task, ledger_task, round, workspace, brief, status, answer, evidence } = settled;
+    let Settled { task, ledger_task, round, workspace, brief, status, answer, evidence, .. } = settled;
     let set_since = dossier.and_then(|dossier| dossier.brief.as_deref()).and_then(crate::task_pool::done_when_in);
     let done_when = match (&set_since, brief.done_when.trim()) {
         (Some(set), _) => set.as_str(),

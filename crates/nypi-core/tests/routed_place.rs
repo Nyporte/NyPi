@@ -291,7 +291,10 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
     chat.say_from("What do the notes say?", Some(Focus::here(other.path())));
     let outcome = loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
-        if let ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) = event {
+        // The Principal's task runs beside the conversation's own worker (decision D104).
+        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = event
+            && let WorkerEvent::Settled { outcome, .. } = *event
+        {
             break outcome.unwrap();
         }
     };
