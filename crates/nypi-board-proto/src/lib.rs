@@ -475,9 +475,14 @@ pub enum Action {
     Acknowledge {
         key: String,
     },
-    /// Say something to Lucia, as the owner, in the hub's one conversation (decision D86).
+    /// Say something to Lucia, as the owner, in the hub's one conversation (decision D86),
+    /// optionally from a place (decision D102): a folder on the hub, or on a connected device.
     Say {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     /// Answer a join request (decision D93): admit as the user's own, as exec-only, or refuse.
     Admit {
@@ -561,6 +566,12 @@ mod tests {
     fn actions_and_steps_keep_their_wire_shape() {
         let action: Action = serde_json::from_str(r#"{"action":"deny","id":"a1","reason":"not now"}"#).unwrap();
         assert_eq!(action, Action::Deny { id: "a1".into(), reason: Some("not now".into()) });
+        // Said from nowhere in particular, as a board before D102 says it; or from a place.
+        let said: Action = serde_json::from_str(r#"{"action":"say","text":"hi"}"#).unwrap();
+        assert_eq!(said, Action::Say { text: "hi".into(), device: None, folder: None });
+        let placed = Action::Say { text: "hi".into(), device: Some("laptop".into()), folder: Some("~/site".into()) };
+        let wire = serde_json::to_value(&placed).unwrap();
+        assert_eq!(wire, serde_json::json!({ "action": "say", "text": "hi", "device": "laptop", "folder": "~/site" }));
         let step = Step::Retrying { since: "t".into(), attempt: 1, max_attempts: 3, delay_ms: 2000, error: "e".into() };
         assert_eq!(
             serde_json::to_value(&step).unwrap(),

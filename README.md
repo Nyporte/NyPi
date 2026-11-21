@@ -1,3 +1,5 @@
+<img src="docs/brand/nypi-icon-256.png" width="96" alt="NyPi icon">
+
 # NyPi
 
 NyPi is a personal-agent framework written in Rust, built as one `nypi` binary. The agent that runs on it has a

@@ -277,6 +277,53 @@ pub fn running(paths: &Paths) -> Option<Serving> {
     ledger::process_alive(serving.pid).then_some(serving)
 }
 
+/// The port a board serves on unless told otherwise.
+pub const DEFAULT_PORT: u16 = 7878;
+
+/// `nypi board` while a board runs (decision D102): open it where the user is, NyPi.app on a
+/// Mac that has it, else the default browser at the link with the token, and print the link.
+pub fn open_running(paths: &Paths, serving: &Serving) -> anyhow::Result<i32> {
+    let token = web::token(paths, false)?;
+    let link = format!("http://127.0.0.1:{}/?token={token}", serving.port);
+    println!("The board is already running (pid {}): {link}", serving.pid);
+    let opened = match opener(&link, installed_app().as_deref()) {
+        Some((program, arguments)) => {
+            std::process::Command::new(program).args(&arguments).status().is_ok_and(|status| status.success())
+        }
+        None => false,
+    };
+    if !opened {
+        println!("Open that link in a browser.");
+    }
+    Ok(0)
+}
+
+/// Where NyPi.app is installed, on a Mac.
+fn installed_app() -> Option<std::path::PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    [Some(std::path::PathBuf::from("/Applications/NyPi.app")), home.map(|home| home.join("Applications/NyPi.app"))]
+        .into_iter()
+        .flatten()
+        .find(|app| app.join("Contents/MacOS/NyPi").exists())
+}
+
+/// The program that opens the board: NyPi.app, the Mac's `open`, or `xdg-open` where Linux has a
+/// display. None where nothing can be shown.
+fn opener(link: &str, app: Option<&std::path::Path>) -> Option<(&'static str, Vec<String>)> {
+    if cfg!(target_os = "macos") {
+        return Some(match app {
+            Some(app) => ("open", vec!["-a".into(), app.display().to_string()]),
+            None => ("open", vec![link.to_string()]),
+        });
+    }
+    let display =
+        ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    display.then(|| ("xdg-open", vec![link.to_string()]))
+}
+
 /// `nypi board --link`: the addresses of the board that is running, with its token.
 pub fn print_link(paths: &Paths) -> anyhow::Result<i32> {
     let Some(serving) = running(paths) else {

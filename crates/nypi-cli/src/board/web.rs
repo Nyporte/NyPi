@@ -536,10 +536,10 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             board.acknowledge(key);
             ActionResult { ok: true, message: "Cleared.".into() }
         }
-        Action::Say { text } if text.trim().is_empty() => {
+        Action::Say { text, .. } if text.trim().is_empty() => {
             ActionResult { ok: false, message: "Write a message first.".into() }
         }
-        Action::Say { text } => say(&board.paths, &text).await,
+        Action::Say { text, device, folder } => say(&board.paths, &text, device.as_deref(), folder.as_deref()).await,
         Action::Admit { code, exec_only } => {
             let trust = if exec_only { nypi_hub::pairing::Trust::ExecOnly } else { nypi_hub::pairing::Trust::Personal };
             join_answer(board, &code, nypi_hub::pairing::JoinAnswer::Admit { trust })
@@ -549,11 +549,20 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
     json(board, StatusCode::OK, &outcome)
 }
 
-/// Say `text` to Lucia as the owner, in the daemon's conversation (decision D86): the board is
-/// one more interface, so chat answers it as it answers any.
-async fn say(paths: &Paths, text: &str) -> ActionResult {
+/// Say `text` to Lucia as the owner, in the hub's conversation (decision D86): the board is
+/// one more interface, so chat answers it as it answers any. Said from a place (decision D102),
+/// a folder on the hub or on a device, the message carries that focus, which the hub checks as
+/// it checks any interface's.
+async fn say(paths: &Paths, text: &str, device: Option<&str>, folder: Option<&str>) -> ActionResult {
+    let folder = folder.map(str::trim).filter(|folder| !folder.is_empty());
     let sent = async {
-        let Some(mut link) = nypi_hub::link::Link::hub(paths, None, false).await? else {
+        let link = match (device.map(str::trim).filter(|device| !device.is_empty()), folder) {
+            (Some(device), folder) => {
+                nypi_hub::link::Link::at_device(paths, device, folder.unwrap_or("~"), false).await?
+            }
+            (None, folder) => nypi_hub::link::Link::hub(paths, folder.map(std::path::Path::new), false).await?,
+        };
+        let Some(mut link) = link else {
             return Ok(false);
         };
         link.send(nypi_hub::link::message(&nypi_hub::link::new_id(), text)).await?;
@@ -562,7 +571,7 @@ async fn say(paths: &Paths, text: &str) -> ActionResult {
     }
     .await;
     match sent {
-        Ok(true) => ActionResult { ok: true, message: "Sent. Chat answers on the Chat screen.".into() },
+        Ok(true) => ActionResult { ok: true, message: "Sent.".into() },
         Ok(false) => ActionResult { ok: false, message: "The hub is not running: start it with nypi hub up.".into() },
         Err(error) => ActionResult { ok: false, message: format!("Not sent: {error:#}") },
     }

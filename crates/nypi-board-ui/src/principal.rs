@@ -21,10 +21,12 @@ use crate::{Board, api};
 /// How often the list is read again while the screen is open, besides when the stack changes.
 const REFRESH_MS: f64 = 5000.0;
 
-const FILTERS: [(&str, &str); 4] = [("", "All"), ("p0", "P0 User"), ("p1", "P1 Event"), ("p2", "P2 Idle")];
+const FILTERS: [(&str, &str); 4] = [("", "All"), ("p0", "For you"), ("p1", "On events"), ("p2", "In idle time")];
 
+/// How Lucia planned (decision D102, inside Activity): what she is planning now, what waits, and
+/// every planning session, newest first.
 #[component]
-pub fn PrincipalPage() -> impl IntoView {
+pub fn Plans() -> impl IntoView {
     let board = expect_context::<Board>();
     api::live(board, "/api/live", |_| {});
     let view_now = RwSignal::new(None::<PrincipalView>);
@@ -60,18 +62,13 @@ pub fn PrincipalPage() -> impl IntoView {
         })
     });
     view! {
-        <div class="screen-head">
-            <div>
-                <h1>"Principal"</h1>
-                <p class="muted">"What it decides, one activation at a time: the user first, then events, then idle time."</p>
-            </div>
-        </div>
+        <p class="lede">"Lucia plans one thing at a time: what you ask first, then what happened, then what she does in idle time."</p>
         {move || match card.get() {
-            None => view! { <p class="loading">"Reading the Principal…"</p> }.into_any(),
+            None => view! { <p class="loading">"Opening…"</p> }.into_any(),
             Some(card) => view! { <Stack card/> }.into_any(),
         }}
         <section class="section">
-            <h2 class="heading">"Activations"</h2>
+            <h2 class="heading">"Planning sessions"</h2>
             <div class="chips" role="group" aria-label="Priority">
                 {FILTERS
                     .iter()
@@ -92,7 +89,7 @@ pub fn PrincipalPage() -> impl IntoView {
                     return view! { <span></span> }.into_any();
                 }
                 if rows.is_empty() {
-                    return view! { <p class="quiet">"No activation yet."</p> }.into_any();
+                    return view! { <p class="quiet">"Nothing planned yet."</p> }.into_any();
                 }
                 let clock = board.clock.get_untracked();
                 let mut days: Vec<(String, Vec<ActivationRow>)> = Vec::new();
@@ -117,6 +114,30 @@ pub fn PrincipalPage() -> impl IntoView {
     }
 }
 
+/// A planning session's state, in words.
+fn state_words(state: &str) -> String {
+    match state {
+        "active" => "Planning".into(),
+        "suspended" => "Set aside".into(),
+        "queued" => "Waiting".into(),
+        "joined" => "Joined another".into(),
+        other => capitalize(other),
+    }
+}
+
+/// What a planning session answers, in words.
+fn kind_words(kind: &str) -> &'static str {
+    match kind {
+        "userSignal" => "you",
+        "taskSettled" => "a finished task",
+        "inbound" => "something that came in",
+        "schedulePrompt" => "a schedule",
+        "idle" => "idle time",
+        "goalReview" => "a goal review",
+        _ => "an event",
+    }
+}
+
 /// The running activation, the suspended stack, and the queue.
 #[component]
 fn Stack(card: PrincipalCard) -> impl IntoView {
@@ -127,12 +148,12 @@ fn Stack(card: PrincipalCard) -> impl IntoView {
             <div class="facts-line muted">
                 {(!on).then(|| view! { <span class="kind">"Off"</span> })}
                 {(!model.is_empty()).then(|| view! { <span class="chip">{model.clone()}</span> })}
-                <span>{decisions_today} " decisions today"</span>
+                <span>{decisions_today} " planned today"</span>
                 <span>{format::money(cost_today)} " today"</span>
             </div>
             <div class="stack">
                 <div class="card plane lane-principal stack-active">
-                    <span class="label">"Active"</span>
+                    <span class="label">"Planning now"</span>
                     {match active {
                         Some(a) => {
                             let created = a.created.clone();
@@ -143,20 +164,20 @@ fn Stack(card: PrincipalCard) -> impl IntoView {
                                     <span class="topic">{a.topic.clone()}</span>
                                 </a>
                                 <p class="sub">
-                                    {a.steps} " steps · " {a.kind.clone()} " · running "
+                                    {a.steps} " steps · for " {kind_words(&a.kind)} " · for "
                                     {move || format::since(&created, board.clock.get())}
                                 </p>
                             }
                                 .into_any()
                         }
-                        None => view! { <p class="idle-line"><span class="kind">"Idle"</span> <span class="muted">"Nothing is being decided."</span></p> }.into_any(),
+                        None => view! { <p class="idle-line"><span class="muted">"Nothing being planned right now."</span></p> }.into_any(),
                     }}
                     <PlaneLiveLine live=board.principal_live/>
                 </div>
                 <div class="stack-side">
-                    <h3 class="subheading">"Suspended" <span class="count">{suspended.len()}</span></h3>
+                    <h3 class="subheading">"Set aside" <span class="count">{suspended.len()}</span></h3>
                     {if suspended.is_empty() {
-                        view! { <p class="quiet">"None set aside."</p> }.into_any()
+                        view! { <p class="quiet">"Nothing set aside."</p> }.into_any()
                     } else {
                         let total = suspended.len();
                         view! {
@@ -171,7 +192,7 @@ fn Stack(card: PrincipalCard) -> impl IntoView {
                         }
                             .into_any()
                     }}
-                    <h3 class="subheading">"Queued" <span class="count">{queued.len()}</span></h3>
+                    <h3 class="subheading">"Next" <span class="count">{queued.len()}</span></h3>
                     {if queued.is_empty() {
                         view! { <p class="quiet">"Nothing waits."</p> }.into_any()
                     } else {
@@ -181,7 +202,7 @@ fn Stack(card: PrincipalCard) -> impl IntoView {
                                     <li>
                                         <PriorityPill priority=a.priority.clone()/>
                                         <a href=parts::activation_href(&a.id)>{a.topic.clone()}</a>
-                                        <span class="muted">{a.kind.clone()}</span>
+                                        <span class="muted">{kind_words(&a.kind)}</span>
                                     </li>
                                 }).collect_view()}
                             </ol>
@@ -232,11 +253,11 @@ fn ActivationLine(row: ActivationRow) -> impl IntoView {
                 <div class="row-title">
                     <PriorityPill priority/>
                     <a href=parts::activation_href(&id)>{if topic.is_empty() { id.clone() } else { topic }}</a>
-                    <span class=format!("kind {}", parts::state_class(&state))>{capitalize(&state)}</span>
+                    <span class=format!("kind {}", parts::state_class(&state))>{state_words(&state)}</span>
                 </div>
-                {(!summary.is_empty()).then(|| view! { <p class="row-detail">{summary}</p> })}
+                {(!summary.is_empty() && summary != "(no summary)").then(|| view! { <p class="row-detail">{summary}</p> })}
                 <div class="row-links">
-                    <span class="chip">{kind}</span>
+                    <span class="chip">"For " {kind_words(&kind)}</span>
                     {(finished || !disposition.is_empty()).then(|| view! { <DispositionBadge disposition=disposition.clone() finished/> })}
                     {stimulated_chat.then(|| view! { <span class="pill chat">"told you"</span> })}
                     {tasks.into_iter().map(|t| view! { <LinkPill href=parts::task_href(&t) lane="tasks" label=t.clone()/> }).collect_view()}
@@ -285,9 +306,9 @@ pub fn ActivationPage() -> impl IntoView {
         board.principal_live.get().filter(|live| live.id == id)
     });
     view! {
-        <a class="back" href="/principal">"← Principal"</a>
+        <a class="back" href="/activity?view=plans">"← How Lucia planned"</a>
         <Show when=move || missing.get()>
-            <p class="empty">"There is no activation " <code>{move || id.get()}</code> "."</p>
+            <p class="empty">"There is no such plan: " <code>{move || id.get()}</code></p>
         </Show>
         {move || detail.get().map(|d| view! { <ActivationHead detail=d/> })}
         <Show when=move || detail.with(Option::is_some)>
@@ -297,7 +318,7 @@ pub fn ActivationPage() -> impl IntoView {
                 </For>
                 <Show when=move || !finished.get() || live_here.with(Option::is_some)>
                     <li class="step live">
-                        <div class="who">"Still deciding"</div>
+                        <div class="who">"Still planning"</div>
                         <PlaneLiveLine live=live_here/>
                     </li>
                 </Show>
@@ -325,7 +346,7 @@ fn ActivationHead(detail: ActivationDetail) -> impl IntoView {
             <div class="task-state">
                 <PriorityPill priority=row.priority.clone()/>
                 <span class=format!("kind {}", parts::state_class(&row.state))>{capitalize(&row.state)}</span>
-                <span class="chip">{row.kind.clone()}</span>
+                <span class="chip">{kind_words(&row.kind)}</span>
                 <DispositionBadge disposition=row.disposition.clone() finished/>
                 <code class="muted">{row.id.clone()}</code>
             </div>
@@ -340,20 +361,20 @@ fn ActivationHead(detail: ActivationDetail) -> impl IntoView {
             </dl>
             {(!row.summary.is_empty()).then(|| view! {
                 <div class="decision">
-                    <span class="label">"Decision"</span>
+                    <span class="label">"What she decided"</span>
                     <div class="md" inner_html=markdown(&row.summary)></div>
                 </div>
             })}
             {(!row.tasks.is_empty() || !row.goals.is_empty() || row.stimulated_chat).then(|| view! {
                 <div class="row-links">
-                    {row.stimulated_chat.then(|| view! { <a class="pill chat" href="/chat">"told you in chat"</a> })}
+                    {row.stimulated_chat.then(|| view! { <a class="pill chat" href="/">"told you"</a> })}
                     {row.tasks.iter().map(|t| view! { <LinkPill href=parts::task_href(t) lane="tasks" label=t.clone()/> }).collect_view()}
                     {row.goals.iter().map(|g| view! { <LinkPill href=parts::goal_href(g) lane="vault" label=g.clone()/> }).collect_view()}
                 </div>
             })}
             {(!trigger.trim().is_empty()).then(|| view! {
                 <details class="drawer">
-                    <summary><span class="drawer-title">"What woke it"</span></summary>
+                    <summary><span class="drawer-title">"What it answered"</span></summary>
                     <pre>{parts::pretty(&trigger)}</pre>
                 </details>
             })}
@@ -366,14 +387,26 @@ fn ActivationHead(detail: ActivationDetail) -> impl IntoView {
 #[component]
 fn DispositionBadge(disposition: String, finished: bool) -> impl IntoView {
     let (class, label) = if disposition.is_empty() {
-        let label = if finished { "no disposition" } else { "no disposition yet" };
+        let label = if finished { "decided nothing" } else { "deciding" };
         (if finished { "kind warn" } else { "kind" }, label.to_string())
-    } else if disposition.starts_with("noted_only") {
-        ("kind", disposition.replacen("noted_only", "noted only", 1))
+    } else if let Some(why) = disposition.strip_prefix("noted_only") {
+        let why = why.trim_start_matches(':').trim();
+        ("kind", if why.is_empty() { "only noted".to_string() } else { format!("only noted: {why}") })
     } else {
-        ("kind good", disposition.replace('_', " "))
+        let words: Vec<&str> = disposition
+            .split([',', ' '])
+            .filter(|part| !part.is_empty())
+            .map(|part| match part {
+                "stimulated_chat" => "told you",
+                "tasks_touched" => "started or steered tasks",
+                "stores_changed" => "updated what she keeps",
+                "schedules_changed" => "scheduled",
+                other => other,
+            })
+            .collect();
+        ("kind good", words.join(", "))
     };
-    view! { <span class=format!("{class} disposition") title="How it was disposed of">{label}</span> }
+    view! { <span class=format!("{class} disposition")>{label}</span> }
 }
 
 /// What was looked up for the activation before its first model call, closed until asked for.
@@ -457,12 +490,12 @@ fn ActivationStepItem(step: ActivationStep) -> impl IntoView {
         ActivationStep::Said { at, thinking, text, calls, stopped } => view! {
             <li class="step said">
                 <div class="who">
-                    "Principal" <time>{format::clock_time(&at)}</time>
+                    "Lucia, planning" <time>{format::clock_time(&at)}</time>
                     {stopped.then(|| view! { <span class="kind warn">"Stopped"</span> })}
                 </div>
                 {(!thinking.trim().is_empty()).then(|| view! {
                     <details class="thinking">
-                        <summary>"Reasoning"</summary>
+                        <summary>"Her thoughts"</summary>
                         <div class="md" inner_html=markdown(&thinking)></div>
                     </details>
                 })}
@@ -549,7 +582,7 @@ fn ActivationStepItem(step: ActivationStep) -> impl IntoView {
             view! {
                 <li class="step banner suspended">
                     <span class="banner-mark">"⏸"</span>
-                    <span>"Suspended by " {by_view} " after " {step_count} " steps"</span>
+                    <span>"Set aside for " {by_view} " after " {step_count} " steps"</span>
                     <time>{format::clock_time(&at)}</time>
                 </li>
             }
@@ -559,7 +592,7 @@ fn ActivationStepItem(step: ActivationStep) -> impl IntoView {
             <li class="step banner resumed">
                 <div class="banner-line">
                     <span class="banner-mark">"▶"</span>
-                    <span>"Resumed"</span>
+                    <span>"Taken up again"</span>
                     <time>{format::clock_time(&at)}</time>
                 </div>
                 {(!delta.trim().is_empty()).then(|| view! {
@@ -575,7 +608,7 @@ fn ActivationStepItem(step: ActivationStep) -> impl IntoView {
             <li class="step banner nudged">
                 <div class="banner-line">
                     <span class="banner-mark">"!"</span>
-                    <span>"Nudged: it had disposed of nothing, and the harness asked it to"</span>
+                    <span>"Reminded to finish: it had decided nothing yet"</span>
                     <time>{format::clock_time(&at)}</time>
                 </div>
                 {(!text.trim().is_empty()).then(|| view! {
@@ -589,7 +622,7 @@ fn ActivationStepItem(step: ActivationStep) -> impl IntoView {
         ActivationStep::Joined { at, activation, topic } => view! {
             <li class="step banner joined">
                 <span class="banner-mark">"+"</span>
-                <span>"Joined by " <a href=parts::activation_href(&activation)>{if topic.is_empty() { activation.clone() } else { topic }}</a></span>
+                <span>"More from you joined: " <a href=parts::activation_href(&activation)>{if topic.is_empty() { activation.clone() } else { topic }}</a></span>
                 <time>{format::clock_time(&at)}</time>
             </li>
         }

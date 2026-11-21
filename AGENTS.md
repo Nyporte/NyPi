@@ -63,7 +63,10 @@ never edit that tree.
   actions in `nypi-board-proto`. Every answer of its API and event of its stream goes through `Board::scrub`; a new
   endpoint must too. Text that streams in pieces (a reply to the board or to Telegram) is scrubbed with a
   `StreamScrub` as it comes, since scrubbing each piece alone misses a secret split between two (decision D101); what
-  a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn.
+  a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn. The
+  board's page (decision D102) is the user's workspace: it speaks the user's words (Lucia, planning, Notes, update),
+  never the program's internal names, keeps deeper views one step away, and keeps its deep links (`/?approval=`,
+  `/?join=`, `/?turn=`, `/task/`) and older addresses working.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
   `Port`. What a channel takes from outside the user (the inbound webhook) is saved as material and given to the
@@ -168,6 +171,8 @@ cargo clippy --workspace --all-targets
   rebuild `nypi` afterwards to embed it.
 - `scripts/nypi-gen-models.py` regenerates `crates/nypi-ai/data/models.json` from Pi's catalog. Run it after
   `(cd ../Pi/packages/ai && npm run generate-model-catalog)`. Set `PI_DIR` if Pi is elsewhere.
+- `swift scripts/make-icon.swift` (macOS, from the repository root) renders the icon into `docs/brand/` and the
+  board's icons into `crates/nypi-board-ui/static/`. Change the mark there, never in the generated files.
 - Commit only when asked. Stage explicit paths.
 - The pre-commit hook (`scripts/githooks/pre-commit`) runs fmt, clippy with `-D warnings`, and the tests when Rust
   files are staged. Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript

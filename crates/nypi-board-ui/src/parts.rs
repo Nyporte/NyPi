@@ -1,13 +1,12 @@
-//! Pieces several screens share: where a task, an activation, a goal, or a vault note is on the
-//! board (the links between them), the colour of a state or a priority, the card of a stimulus
-//! the Principal gave chat, a vault note read when its drawer is opened, and what a plane is
-//! doing this moment.
+//! Pieces several screens share: where a task, a plan, a goal, or a note is in the workspace (the
+//! links between them), the colour of a state or a priority, the card of an update Lucia was asked
+//! to give, a note read when its drawer is opened, and the step a run is at.
 
 use std::hash::{Hash, Hasher};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nypi_board_proto::{GoalCard, PlaneLive, StimulusView, VaultNoteText};
+use nypi_board_proto::{GoalCard, PlaneLive, Process, Step, StimulusView, VaultNoteText};
 use serde::Serialize;
 
 use crate::format::{capitalize, markdown};
@@ -22,22 +21,61 @@ pub fn activation_href(id: &str) -> String {
 }
 
 pub fn goal_href(id: &str) -> String {
-    format!("/vault?goal={}", api::encode(id))
+    format!("/work#goal-{}", api::encode(id))
 }
 
 pub fn note_href(path: &str) -> String {
-    format!("/vault?path={}", api::encode(path))
+    format!("/notes?path={}", api::encode(path))
+}
+
+/// What a step looks like on a card: its words, its tone, and when it began.
+pub fn describe(step: &Step) -> (String, &'static str, Option<String>) {
+    match step {
+        Step::Idle => ("Idle".into(), "idle", None),
+        Step::Waiting { since } => ("Starting".into(), "wait", Some(since.clone())),
+        Step::Thinking { since } => ("Thinking".into(), "think", Some(since.clone())),
+        Step::Writing { since, .. } => ("Writing".into(), "write", Some(since.clone())),
+        Step::Tool { since, name, .. } => {
+            let words = crate::flight::tool_words(name);
+            let label = if words == "Used" { format!("Using {name}") } else { words.trim_end_matches(':').to_string() };
+            (label, "tool", Some(since.clone()))
+        }
+        Step::Retrying { since, attempt, max_attempts, delay_ms, .. } => (
+            format!("Trying again ({attempt} of {max_attempts}) in {}", crate::format::seconds(*delay_ms)),
+            "warn",
+            Some(since.clone()),
+        ),
+        Step::Compacting { since, .. } => ("Tidying the conversation".into(), "wait", Some(since.clone())),
+        Step::Approval { since, tool, .. } => (format!("Waiting for you to allow {tool}"), "warn", Some(since.clone())),
+    }
+}
+
+/// A run's step in one line, with what it is doing when that says more.
+#[component]
+pub fn StepLine(process: Process) -> impl IntoView {
+    let board = expect_context::<Board>();
+    let (label, tone, since) = describe(&process.step);
+    let detail = match &process.step {
+        Step::Tool { summary, .. } => Some(summary.clone()),
+        Step::Retrying { error, .. } => Some(error.clone()),
+        Step::Compacting { reason, .. } => Some(reason.clone()),
+        _ => None,
+    }
+    .filter(|d| !d.is_empty());
+    view! {
+        <div class=format!("step-line {tone}")>
+            <span class="pulse" aria-hidden="true"></span>
+            <span class="what">{label}</span>
+            {detail.map(|d| view! { <span class="step-detail">{d}</span> })}
+            {since.map(|s| view! { <span class="age">{move || crate::format::since(&s, board.clock.get())}</span> })}
+        </div>
+    }
 }
 
 /// Where a goal's plan is in the vault: the note the goal names, else `plan.md` in its project.
 pub fn plan_path(goal: &GoalCard) -> Option<String> {
     let named = goal.plan.as_ref().filter(|plan| !plan.contains('\n') && plan.trim_end().ends_with(".md"));
     named.cloned().or_else(|| goal.project.as_ref().map(|project| format!("{}/plan.md", project.trim_end_matches('/'))))
-}
-
-/// A goal's plan as the card carries it, when it carries the text rather than where it is.
-pub fn plan_text(goal: &GoalCard) -> Option<String> {
-    goal.plan.clone().filter(|plan| plan.contains('\n') || !plan.trim_end().ends_with(".md"))
 }
 
 /// A key that changes when the value does, so an unchanged item keeps its place (and whatever the
@@ -72,8 +110,13 @@ pub fn priority_class(priority: &str) -> &'static str {
 #[component]
 pub fn PriorityPill(priority: String) -> impl IntoView {
     let class = format!("prio {}", priority_class(&priority));
-    let label = if priority.is_empty() { "P?".to_string() } else { priority };
-    view! { <span class=class>{label}</span> }
+    let label = match priority_class(&priority) {
+        "p0" => "For you",
+        "p1" => "Event",
+        "p2" => "Idle time",
+        _ => "Plan",
+    };
+    view! { <span class=class title=priority>{label}</span> }
 }
 
 /// A link to another object of the board, drawn as a small pill of the object's lane.
@@ -173,16 +216,6 @@ pub fn TextDrawer(
     }
 }
 
-/// The tone of a plane's step, in the classes the processes' step lines use.
-fn plane_tone(step: &str) -> &'static str {
-    match step {
-        "Thinking" => "think",
-        "Writing" => "write",
-        _ if step.starts_with("Reading ") || step.starts_with("Calling ") => "tool",
-        _ => "wait",
-    }
-}
-
 /// The last `max` characters of `text` (all of it when `max` is 0), marked when cut.
 pub fn tail_of(text: &str, max: usize) -> String {
     let count = text.chars().count();
@@ -193,29 +226,14 @@ pub fn tail_of(text: &str, max: usize) -> String {
     format!("…{}", cut.trim_start())
 }
 
-/// What chat or the Principal is doing this moment: the step, and the end of what it writes.
-/// Nothing while the plane is idle.
+/// What chat or the Principal is writing this moment (decision D101): its thoughts, its tool
+/// calls, and its text. Nothing while the plane is idle.
 #[component]
-pub fn PlaneLiveLine(
-    #[prop(into)] live: Signal<Option<PlaneLive>>,
-    /// How much of the tail to show; all of it when 0.
-    #[prop(optional)]
-    max: usize,
-) -> impl IntoView {
-    move || {
-        live.get().map(|PlaneLive { step, tail, .. }| {
-            let tail = tail_of(tail.trim_end(), max);
-            let line = format!("step-line {}", plane_tone(&step));
-            view! {
-                <div class="plane-live" class:long=max == 0>
-                    <div class=line>
-                        <span class="pulse" aria-hidden="true"></span>
-                        <span class="what">{step}</span>
-                    </div>
-                    {(!tail.is_empty()).then(|| view! { <div class="tail"><p>{tail}</p></div> })}
-                </div>
-            }
-        })
+pub fn PlaneLiveLine(#[prop(into)] live: Signal<Option<PlaneLive>>) -> impl IntoView {
+    view! {
+        <Show when=move || live.with(Option::is_some)>
+            <crate::flight::FlightView live/>
+        </Show>
     }
 }
 

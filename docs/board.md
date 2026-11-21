@@ -1,7 +1,7 @@
 # NyPi Board: product design
 
-Status: **accepted** as decision D56; phase 1 is built (it supersedes the read-only viewer of decision D55), and the
-System screen of decision D65. Serves principles A1
+Status: **accepted** as decision D56; phase 1 is built (it supersedes the read-only viewer of decision D55), the
+System screen of decision D65, and the workspace of decision D102 (§2), which replaced the six screens of D86. Serves principles A1
 (observability), A2 (comprehensibility), A3 (alertability), A4 (traceability), A5 (priority response), and B6 (the
 action chain never breaks silently).
 
@@ -38,151 +38,107 @@ Design rules that follow from these:
    connected, never blocks on it, and drops what the board cannot take.
 6. **Phone first for the inbox and the live view; desk first for evidence.**
 
-## 2. Screens
+## 2. The workspace (decision D102)
 
-### 2.1 Home: "Now"
+The board is the user's workspace with Lucia, not a console of the program's parts: one page, written in Rust and
+compiled to WebAssembly, in NyPi.app's window on a Mac (decision D103), in a desktop browser, and on a phone through
+the entry. It is built around the conversation and what waits on the user; everything deeper is a step away, and
+every screen speaks the user's words, not the program's (§2.8).
 
-The landing page answers Q1 and Q2 on one screen.
+### 2.1 Shape
 
-- **Inbox** (top, only when non-empty). One card per item that waits on the user, newest first:
-  - an approval request: tool, summary, why it was flagged, the task it belongs to, how long it has waited;
-    *Approve*, *Deny* (with a reason), *Open task*;
-  - a task Blocked on the user: the question Lucia asked; *Reply* (sends a message to that task), *Open task*;
-  - a stalled or failed task: what went wrong, the watchdog's plan; *Resume*, *Cancel*, *Open task*;
-  - an unread alert; *Acknowledge*.
-- **Live work.** One card per running process (the hub, a terminal with a session of its own, a scheduled run,
-  the DMN, each specialist), showing:
-  - who (agent and process), the task's goal, elapsed time, the model;
-  - the current step: *thinking*, *writing* (with the last lines of the reply streaming in), *running `bash: cargo
-    test`* (elapsed), *waiting to retry (2/3, 4 s)*, *compacting*, *waiting for your approval*;
-  - a context-window gauge and tokens/cost so far;
-  - *Open* (live task view), *Stop*, *Message* (steer).
-- **Today strip.** Runs by outcome (Done / Blocked / Failed / Continuing), tool calls and failures, retries, tokens
-  and cost, compared with the 7-day average.
-- **Up next.** The next three schedule firings and the next DMN window.
+- **Navigation.** On a wide screen a sidebar: *Lucia*, *Work*, *Notes*, *Activity*, and, quieter below, *Devices*
+  and *System*, with whether the page is live at its foot. On a phone a bar at the top with the screen's name, and
+  tabs at the bottom (Lucia, Work, Notes, Activity, Devices). Lucia's tab carries the number of things that wait on
+  the user, in the spark colour; Work's a pulse while something runs. The window's title says the same number.
+- **Look.** Warm paper and navy ink in light, deep navy in dark (`prefers-color-scheme`), the brand's blue for what
+  is Lucia's and its spark for what needs the user; the system's own typefaces; generous line height for reading;
+  motion only where something is under way, and none when the user asks for less (`prefers-reduced-motion`).
+- **In NyPi.app** (its user agent names `NyPiApp`) the page marks itself `in-app`.
 
-### 2.1a The three planes (decision D86)
+### 2.2 Lucia (`/`)
 
-Since D84 the hub thinks in three planes, and the board shows each step by step. Five screens lead the navigation:
-Now, Chat, Principal, Vault, System (Activity stays reachable).
+What needs the user comes first, then the conversation, then the box to talk to her.
 
-- **Now** adds a live strip of three cards. *Chat*: its model, the newest exchange, and today's turns, lookups,
-  lookups that ran out of time, and signals. *Principal*: idle, or the active activation with its priority (`P0
-  User`, `P1 Event`, `P2 Idle`), topic, and steps so far; the suspended stack, each with the steps it keeps; the
-  queue by priority. *Tasks and campaigns*: the tree of tasks under the goal each serves (its id, due date, and a
-  link to its `plan.md`), tasks for no goal last, each with its state, place, and a link to its story.
-- **Chat** (`/chat`) is the conversation as chat's turns, live. A turn says where it came from (the user, with
-  the device and folder they were at; or the Principal, with the stimulus: kind, headline, every fact to convey,
-  the question, the note to name), the memories recalled for it, chat's reasoning, each lookup (tool, arguments,
-  time in ms, a badge when it ran out of time, its output), each signal as a pill that opens the activation it
-  became, and the reply. Stimuli chat skipped are hidden unless *Show skipped* is on. A message box at the bottom
-  talks to Lucia in the hub's conversation (the `say` action; it needs the hub).
-- **Principal** (`/principal`): the stack and the queue, then every activation, newest first, filterable by
-  priority, with its decision, tokens, cost, and the tasks and goals it touched.
-- **An activation** (`/activation/:id`), live while it runs: priority, kind, state, times, tokens, cost, the
-  decision, what woke it (the hand-over with the conversation, the settled task, the material, the schedule, or the
-  goal digest), then its steps: reasoning and text, each tool call with its arguments and output (`start_task` and
-  the other task tools link the task), what it had chat say, and banners where it was suspended (by which
-  activation, after how many steps), resumed (with what was decided meanwhile), or joined.
-- **A task** gains links up to the goal it serves and the activation that started it, where it works, how many
-  times it was sent back, drawers with the goal's plan and the workspace's brief and findings as they read now, a
-  device chip on each call made on another device, the observer's steers as callouts, and the Principal's verdicts
-  (accepted, or sent back) where they fell.
-- **Vault** (`/vault`): the goals by term with due date, next step, tasks, and the plan; then the vault's folders
-  and their notes, each read in place (`/vault?path=…` links straight to one).
-- **Join requests (decision D93).** A machine asking to join the hub is an inbox card on Now, first in the list:
-  who asks (name and system), from which address, and its six-digit code, with **Admit as my computer**, **Admit as
-  exec-only**, and **Refuse** (actions `admit` and `refuse`). The card says to admit only when the code is the one on
-  the new machine's screen. The first answer anywhere counts. A browser asking through the entry is a card of the
-  same kind (decision D94), naming its user agent and address, admitted as the user's own or refused.
-- **Live and dossiers (decision D88).** While chat answers or the Principal works, the Now cards, the Chat screen
-  (an in-flight row at the bottom), the Principal's active card, and the activation being written show the step
-  (`Thinking`, `Writing`, `Reading vault_search`, `Calling start_task`) and the text as it is written. A task shows
-  its workspace's three notes (brief, findings, `report.md`) as drawers, the harness's evidence manifest, its cited
-  references as badges (green when they resolve to a call, amber when they match nothing), and a warning when it
-  changed a file and said Done without checking it. An activation shows its briefing pack (closed by default: each
-  plan, note excerpt with its links, memory, and asset that was put before it, and how long the lookup took), its
-  disposition as a badge (also on the Principal's rows), and the harness's nudge where it fell.
-- **System** draws the planes: chat, the Principal, the workers, the observer, the inbound webhook, and the planes'
-  logs, with the connections between them (chat signals the Principal, the Principal has chat speak, starts
-  tasks, keeps the vault and goals; chat reads files on devices; the scheduler and idle time wake the Principal).
+- **Needs you.** One card per item, each with its answer on it: a tool call to *Allow* or *Don't allow* (with a
+  reason Lucia reads), a computer asking to join (*Admit as my computer*, *Only to run work*, *Refuse*, with its
+  six-digit code large) or a browser (*Let it in*, *Refuse*), a task that asked something or stopped moving (*See
+  the task*), an alert (*Dismiss*). The card a link points at is brought into view and marked.
+- **The conversation.** The user's words on the right, with where they spoke from; Lucia's on the left, as written.
+  An update the Principal had her give is marked *update*, with *why* linking to the plan. Under each reply, *How
+  she answered* opens her thoughts, what she remembered, each lookup (what it did, in plain words, how long it took,
+  its output on a click), and what she handed on for planning. Replies she judged already said (`SKIP`) are not
+  shown.
+- **A reply being written** (decision D101) streams in place: her reasoning is a calm pulse, *Thinking*, that opens
+  on a click to the thoughts as they come; each lookup is one quiet line with a spinner, then a mark and its time;
+  the text appears with a caret. A reply set aside for the user's message disappears.
+- **Planning in the background.** While the Principal works, one dashed line under the conversation says on what;
+  it opens to the plan as it is written, and *Open* goes to its page.
+- **The box.** Enter sends, Shift+Enter is a new line, `/` or ⌘K puts the cursor there. *Anywhere* opens where the
+  user speaks from: the hub, or a connected device, and a folder; Lucia works there (the `say` action's `device` and
+  `folder`). *Stop* stops what she is doing in the conversation.
+- **Beside it,** on a wide screen: what runs now with its step, what comes next, and the day in numbers.
 
-### 2.2 Task view
+### 2.3 Work (`/work`) and a task (`/task/:id`)
 
-The story of one task, live while it runs (Q2, Q3, Q4, Q5).
+- **Running now:** a card per run with what it is for, its step (*Thinking*, *Writing*, *Searched*, *Ran*, *Waiting
+  for you to allow…*), where it came from, its cost, and *Tell her…* (steer) and *Stop*.
+- **Goals:** each goal with its horizon (*This week*, *This quarter*, *Long run*), due date, next step, its tasks
+  (state, step, place, and *why* to the plan that started it), and its plan in a drawer; goals with no task now are
+  shown too, and tasks for no goal last. Then *Coming up* and *Today*.
+- **A task** opens on how it stands and what it is for, then its report, the evidence NyPi itself recorded (which the
+  task could not write), the steps it cites (green when they match a step, amber when nothing matches), and a warning
+  when it changed a file and said it was done without checking. The goal's plan, its brief, and what it found are
+  drawers. *Step by step* is the whole story (open while it runs): what was asked, what Lucia said and thought, each
+  step with its input, output, and device, the observer's nudges, what was handed on, her review of the report, and
+  how it ended. While it runs, its reply streams at the bottom (§2.2) and a bar at the top holds *Tell her* and
+  *Stop*.
 
-- **Header**: goal, status (one of the four B6 states with its text), owner and origin, started, duration, attempts,
-  cost, parent task and child tasks (delegations).
-- **Steps**, as a vertical story rather than a log:
-  - the prompt (with memories the valve attached, marked);
-  - each turn: the model's reasoning (collapsed), what it said, each tool call as one line (`read src/main.rs ✓
-    0.2 s`, `bash cargo test ✗ exit 101`) that expands to arguments and full output;
-  - harness events inline where they happened: retry, compaction, context recovery, approval asked and answered,
-    prompt updates, steering messages from the user;
-  - a delegated child task as a nested, collapsible story with its own status.
-- **Report**: the final answer, its citations resolved to the tool calls they point at (click jumps to the step), and
-  the status line.
-- **Evidence** tab: the raw audit records and session entries for the task.
-- While running: the reply streams into the current step; *Stop*, *Message*, *Approve/Deny* sit in a sticky bar.
+### 2.4 Notes (`/notes`)
 
-### 2.3 Activity
+Lucia's notes by folder (inbox, projects, task workspaces, playbooks, people and things), with a filter; a note opens
+beside the list on a wide screen and in its place on a phone (`/notes?path=…`).
 
-Everything that happened, across processes and agents, newest first (Q3). Filters as chips: agent, origin
-(terminal, Telegram, schedule, DMN, specialist), outcome, time range, text. Rows are tasks and notable events
-(alerts, approvals, schedule firings, reflections, DMN notes), each opening its task view or detail.
+### 2.5 Activity (`/activity`)
 
-### 2.4 Agents
+Two views. *What happened*: every task with how it ended, alerts, permissions asked and answered, schedules that
+fired, and what the user did on the board, by day, filtered by kind, time, and words. *How Lucia planned*
+(`?view=plans`): what she is planning now (with the plan as it is written), what is set aside and what is next, then
+every planning session, filtered by what it answered (*For you*, *On events*, *In idle time*), with what she decided
+and how she disposed of it. A session's page (`/activation/:id`) shows what it answered, what was looked up for it,
+her thoughts, each step, the updates she gave, where it was set aside and taken up again, and what she decided.
 
-Who does the work (Q5): Lucia (worker), the chat module, Thinking, the DMN, and each specialist. Per agent: model,
-state (idle / working on X), tasks this week with outcomes, success rate, average duration and cost, and for
-specialists the experience log and profile.
+### 2.6 Devices (`/devices`) and System (`/system`)
 
-### 2.5 Knowledge
+*Devices*: each computer or browser linked to the hub, whether it is here or away and since when, what it runs (its
+NyPi version), how it is linked, and what it can do; join requests on top; a note on linking another computer when
+there is none. *System*: the whole program as a map (decision D65): modules in five regions with their connections,
+each module's state read live, the connections work goes over moving. Pointing at a module lights its connections;
+selecting one explains it. Below the map the same modules are a list by region, which is the map on a phone.
 
-What Lucia knows and believes (Q6), read-only in the first release:
+### 2.7 Deep links
 
-- **Memory**: recent memories, search, and per message what the valve recalled and attached;
-- **Portrait**: traits with the user's own words behind them;
-- **Self-prompt**: the current text and its version history as diffs;
-- **Lessons**: reflections and skill proposals waiting for review.
+`/?approval=<id>`, `/?join=<code>`, and `/?turn=<id>` open Lucia's screen on that card or turn; `/task/<id>`,
+`/activation/<id>`, and `/notes?path=<note>` open those. NyPi.app's notifications and the notices link here. The
+board's earlier addresses still lead on: `/chat` to `/`, `/vault` to Notes (and `?goal=` to the goal under Work),
+`/principal` to *How Lucia planned*.
 
-### 2.6 Plans
+### 2.8 Words
 
-Where she is heading (Q7): goals by horizon with their progress log; schedules (timers and conditions) with last and
-next firing; DMN passes with their notes and the daily budget used.
-
-### 2.7 Health and cost
-
-Q8: tokens and cost by day, model, and agent; retries and failures by provider; slowest and most failing tools; MCP
-servers and their tools; notification channels; watchdog checks; Inspector guard blocks and approval decisions.
-
-### 2.8 Audit
-
-The audit log itself: search, filter, and the causal trace of any pulse (what `nypi trace` shows), for when the story
-is not enough.
-
-### 2.9 System
-
-The whole program as a map (decision D65), for the question the other screens do not answer: what is NyPi made of,
-how do the parts connect, and which of them is alive right now.
-
-- **Regions**: *You* (the ways in: terminal, send/attach, Telegram, the board, other programs), *Always on*
-  (supervisor, hub, watchdog, scheduler, idle passes, outbox), *Lucia* (one runtime: chat, the Principal, worker, thinking,
-  recall, prompt, reflection, portrait, goals, compaction, pulse bus, Inspector), *Tools and models* (models, tools, sandbox,
-  MCP servers, specialists, skills), and *Kept on disk* (sessions, task ledger, audit log, memory, settings and
-  trust). Ways in are on top, stores at the bottom, Lucia in the middle between what keeps her running and what she
-  works with.
-- **Modules** are boxes with a name, a few words on what they are doing, and a state: *working* (blue), *ready*
-  (green dot), *not open* (hollow dot: it exists only while used), *off* (dashed: turned off or not set up), *needs
-  attention* (red: it should be there and is not, or it holds something that has not reached you).
-- **Connections** are lines with an arrowhead, of five kinds: messages, work handed on, watching, records, and
-  notices. A connection something is going over right now moves. Chips show one kind at a time.
-- **Pointing** at a module lights its connections and dims the rest; **selecting** one opens what it is for, its
-  numbers, what it acts on and what acts on it, where it lives in the code, and a link to the screen that shows
-  more (the running task, the activity list).
-- Below the map the same modules are a list by region, which is the map on a phone.
-
-The map is read again every few seconds while the screen is open.
+| The program's | The workspace says |
+|---|---|
+| chat, the chat module | Lucia, the conversation |
+| the Principal, an activation | planning, a planning session, "how Lucia planned" |
+| P0 / P1 / P2 | for you / on events / in idle time |
+| stimulus | update |
+| worker, task pool | the task, Work |
+| vault | Notes |
+| inbox | needs you |
+| approval | allow / don't allow |
+| exec-only | only to run work |
+| front end | where it came from (the conversation, Telegram, a terminal) |
+| evidence manifest | evidence, what NyPi itself recorded |
+| disposition | how she disposed of it (told you, started or steered tasks, only noted) |
 
 ## 3. How the board gets its information
 

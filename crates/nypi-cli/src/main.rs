@@ -331,8 +331,9 @@ enum Command {
         /// Keep the page on this machine (127.0.0.1) instead of the local network.
         #[arg(long)]
         local: bool,
-        #[arg(long, default_value_t = 7878)]
-        port: u16,
+        /// The port to serve on (7878). Without it, a board that already runs is opened instead.
+        #[arg(long)]
+        port: Option<u16>,
         /// Make a new token; links with the old one stop working.
         #[arg(long)]
         new_token: bool,
@@ -1011,7 +1012,16 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Some(Command::Board { link: true, .. }) => return board::print_link(&Paths::discover()),
         Some(Command::Board { local, port, new_token, .. }) => {
-            return board::run(&Paths::discover(), *local, *port, *new_token).await;
+            let paths = Paths::discover();
+            // Asked plainly while one runs: open it, rather than fail to take its port (D102).
+            if port.is_none()
+                && !*new_token
+                && !*local
+                && let Some(serving) = board::running(&paths)
+            {
+                return board::open_running(&paths, &serving);
+            }
+            return board::run(&paths, *local, port.unwrap_or(board::DEFAULT_PORT), *new_token).await;
         }
         Some(Command::Eval { scenarios, as_json, three_planes, principal_model, suite, .. }) => {
             let options = eval::Options {

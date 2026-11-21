@@ -1,6 +1,6 @@
-//! Everything that happened, newest first: tasks with how they ended, alerts, approvals,
-//! schedule firings, reflections, and what the owner did from the board. Filtered by kind,
-//! time, and text; refreshed as runs settle.
+//! Activity (decision D102): everything that happened, newest first (tasks with how they ended,
+//! alerts, approvals, schedules that fired, what the user did on the board), filtered by kind,
+//! time, and text and refreshed as runs settle; and, as a second view, how Lucia planned.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -13,14 +13,33 @@ const KINDS: [(&str, &str); 6] = [
     ("", "All"),
     ("task", "Tasks"),
     ("alert", "Alerts"),
-    ("approval", "Approvals"),
+    ("approval", "Permissions"),
     ("trigger", "Schedules"),
-    ("board", "Your actions"),
+    ("board", "What you did"),
 ];
 const RANGES: [(u32, &str); 4] = [(24, "24 hours"), (72, "3 days"), (168, "7 days"), (720, "30 days")];
 
+/// Activity (decision D102): what happened, or, a tab away, how Lucia planned it.
 #[component]
 pub fn ActivityPage() -> impl IntoView {
+    let query = leptos_router::hooks::use_query_map();
+    let plans = Memo::new(move |_| query.with(|q| q.get("view").as_deref() == Some("plans")));
+    view! {
+        <div class="page">
+            <header class="page-head">
+                <h1>"Activity"</h1>
+                <nav class="segmented" aria-label="View">
+                    <a href="/activity" class:on=move || !plans.get()>"What happened"</a>
+                    <a href="/activity?view=plans" class:on=move || plans.get()>"How Lucia planned"</a>
+                </nav>
+            </header>
+            {move || if plans.get() { view! { <crate::principal::Plans/> }.into_any() } else { view! { <Happened/> }.into_any() }}
+        </div>
+    }
+}
+
+#[component]
+fn Happened() -> impl IntoView {
     let board = expect_context::<Board>();
     api::live(board, "/api/live", |_| {});
     let kind = RwSignal::new(String::new());
@@ -87,7 +106,7 @@ pub fn ActivityPage() -> impl IntoView {
             </div>
         </div>
         {move || match rows.get() {
-            None => view! { <p class="loading">"Reading the record…"</p> }.into_any(),
+            None => view! { <p class="loading">"Opening…"</p> }.into_any(),
             Some(rows) if rows.is_empty() => view! { <p class="quiet">"Nothing in this range."</p> }.into_any(),
             Some(rows) => {
                 let clock = board.clock.get_untracked();

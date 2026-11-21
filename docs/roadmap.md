@@ -235,6 +235,7 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | Part | Serves | Status |
 |---|---|---|
 | 1. Streaming end to end: a stimulus held only while it may be `SKIP`, then streamed, and taken back (`chat_cancelled`) when the user's message stops it; every flight (chat, the Principal, a watched task) sent to the board whole and piece by piece, scrubbed as it streams, in every snapshot and at the start of every live stream, its pieces numbered; Telegram editing one message as chat writes, at most once a second (D101) | A5, B6 | done; tested with scripted models, a local board, and a mock Bot API, not a real bot |
+| 2. The workspace: Lucia's screen (what needs you, the conversation streaming, planning in the background, where you speak from), Work (runs, goals, tasks; a task's report and evidence first), Notes, Activity (what happened, how Lucia planned), Devices, System; deep links; the user's words; a new look, light and dark, on a Mac, a browser, and a phone; `nypi board` opening a running board (D102) | A2, A4, A5 | done; checked in the built-in browser on a copy of a real home, wide and phone-sized, light and dark |
 
 ## Open items
 

@@ -86,17 +86,12 @@ pub fn tokens(count: u64) -> String {
 }
 
 pub fn money(cost: f64) -> String {
+    let cost = cost.max(0.0);
     if cost > 0.0 && cost < 0.01 { "<$0.01".into() } else { format!("${cost:.2}") }
 }
 
 pub fn seconds(ms: u64) -> String {
     if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
-}
-
-/// The last two parts of a path: enough to tell projects apart.
-pub fn short_path(path: &str) -> String {
-    let parts: Vec<&str> = path.trim_end_matches('/').rsplit('/').take(2).collect();
-    parts.into_iter().rev().collect::<Vec<_>>().join("/")
 }
 
 pub fn capitalize(text: &str) -> String {
@@ -145,6 +140,5 @@ mod tests {
         assert_eq!(span(3_900_000.0), "1 h 5 min");
         assert_eq!(tokens(12_345), "12.3k");
         assert_eq!(money(0.004), "<$0.01");
-        assert_eq!(short_path("/Users/me/Projects/NyPi/"), "Projects/NyPi");
     }
 }

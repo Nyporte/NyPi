@@ -703,3 +703,15 @@ async fn the_pages_files_are_revalidated_and_the_api_is_never_stored() {
         assert_eq!(again.status(), 304);
     }
 }
+
+/// `nypi board` while a board runs opens it where the user is (decision D102): NyPi.app on a Mac
+/// that has it, else the default browser at the link.
+#[test]
+fn a_running_board_is_opened_in_the_app_or_the_browser() {
+    let link = "http://127.0.0.1:7878/?token=t";
+    if cfg!(target_os = "macos") {
+        assert_eq!(opener(link, None), Some(("open", vec![link.to_string()])));
+        let app = std::path::Path::new("/Applications/NyPi.app");
+        assert_eq!(opener(link, Some(app)), Some(("open", vec!["-a".to_string(), app.display().to_string()])));
+    }
+}

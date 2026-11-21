@@ -1,18 +1,18 @@
-//! A task's story: the goal it serves and the activation that started it, the plan it works under,
-//! its workspace notes (brief, findings, report), the evidence the harness drew for its report
-//! (which cited calls resolve, and whether a change went unchecked), what was asked, what the model said and reasoned, each tool call with
-//! its arguments, output, and device, where the observer steered it, what the harness did,
-//! delegated work, the Principal's reviews, and how it ended. While the task runs, the story grows
-//! as it happens and the reply streams in as it is written.
+//! A task (decision D102): how it stands and what it is for first, then its report and the
+//! evidence behind it (which cited steps resolve, and whether a change went unchecked), the notes
+//! it works under (plan, brief, findings), and its story a step further down: what was asked,
+//! what Lucia said and thought, each step with its input, output, and device, where she was
+//! steered, what was handed on, how her review went, and how it ended. While it runs, the reply
+//! streams in as it is written (decision D101), with Stop and Tell her at the top.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_params_map;
-use nypi_board_proto::{Action, LiveEvent, StoryStep, TaskDetail, Tone};
+use nypi_board_proto::{Action, LiveEvent, PlaneLive, StoryStep, TaskDetail, Tone};
 
+use crate::flight::FlightView;
 use crate::format::{self, capitalize, markdown};
-use crate::now::StepLine;
-use crate::parts::{self, LinkPill, TextDrawer, state_class};
+use crate::parts::{self, LinkPill, StepLine, TextDrawer, state_class};
 use crate::{Board, api};
 
 #[component]
@@ -22,14 +22,17 @@ pub fn TaskPage() -> impl IntoView {
     let id = Memo::new(move |_| params.with(|p| p.get("id").unwrap_or_default()));
     let detail = RwSignal::new(None::<TaskDetail>);
     let missing = RwSignal::new(false);
-    let writing = RwSignal::new(String::new());
+    let flight = RwSignal::new(None::<PlaneLive>);
     Effect::new(move |_| {
         let id = id.get();
         detail.set(None);
         missing.set(false);
         spawn_local(async move {
             match api::get::<TaskDetail>(board, &format!("/api/task/{}", api::encode(&id))).await {
-                Ok(found) => detail.set(Some(found)),
+                Ok(found) => {
+                    flight.set(found.flight.clone());
+                    detail.set(Some(found));
+                }
                 Err(_) => missing.set(true),
             }
         });
@@ -42,23 +45,57 @@ pub fn TaskPage() -> impl IntoView {
             Some(process) => format!("/api/live?task={}&watch={}", api::encode(&id), api::encode(&process)),
             None => format!("/api/live?task={}", api::encode(&id)),
         };
+        // The reply as it is written comes as a flight of the process running it (decision D101).
         api::live(board, &url, move |event| match event {
             LiveEvent::Task { task } => {
-                writing.set(String::new());
+                if task.live.is_none() {
+                    flight.set(None);
+                }
                 detail.set(Some(*task));
             }
-            LiveEvent::Delta { text, .. } => writing.update(|w| w.push_str(&text)),
+            LiveEvent::Plane { live } if live.plane == "worker" => {
+                let older = flight.with_untracked(|f| f.as_ref().is_some_and(|f| f.id == live.id && live.seq < f.seq));
+                if !older {
+                    flight.set(Some(live));
+                }
+            }
+            LiveEvent::PlaneDelta { plane, seq, thinking, text, .. } if plane == "worker" => flight.update(|f| {
+                if let Some(f) = f.as_mut() {
+                    f.take_delta(seq, thinking, &text);
+                }
+            }),
+            LiveEvent::PlaneTool { plane, seq, tool, .. } if plane == "worker" => flight.update(|f| {
+                if let Some(f) = f.as_mut() {
+                    f.take_tool(seq, &tool);
+                }
+            }),
+            LiveEvent::PlaneEnd { plane, .. } if plane == "worker" => flight.set(None),
             _ => {}
         });
     });
     view! {
-        <a class="back" href="/">"← Now"</a>
+        <div class="page task-page">
+        <a class="back" href="/work">"← Work"</a>
         <Show when=move || missing.get()>
-            <p class="empty">"There is no task " <code>{move || id.get()}</code> "."</p>
+            <p class="empty">"There is no such task: " <code>{move || id.get()}</code></p>
         </Show>
         <Show when=move || detail.with(Option::is_some)>
-            <Story detail writing/>
+            <Story detail flight/>
         </Show>
+        </div>
+    }
+}
+
+/// Where a task was asked from, in words.
+fn origin_words(origin: &str) -> String {
+    match origin {
+        "hub" | "daemon" => "The conversation".into(),
+        "telegram" => "Telegram".into(),
+        "tui" | "cli" => "A terminal".into(),
+        "board" => "This page".into(),
+        "schedule" => "A schedule".into(),
+        "dmn" => "Idle time".into(),
+        other => capitalize(other),
     }
 }
 
@@ -72,7 +109,7 @@ fn tone_class(tone: Tone) -> &'static str {
 }
 
 #[component]
-fn Story(detail: RwSignal<Option<TaskDetail>>, writing: RwSignal<String>) -> impl IntoView {
+fn Story(detail: RwSignal<Option<TaskDetail>>, flight: RwSignal<Option<PlaneLive>>) -> impl IntoView {
     let board = expect_context::<Board>();
     let steps = Memo::new(move |_| detail.with(|d| d.as_ref().map(|d| d.steps.clone()).unwrap_or_default()));
     let live = Memo::new(move |_| detail.with(|d| d.as_ref().and_then(|d| d.live.clone())));
@@ -92,8 +129,8 @@ fn Story(detail: RwSignal<Option<TaskDetail>>, writing: RwSignal<String>) -> imp
                 </div>
                 <h1>{detail.goal.clone()}</h1>
                 <dl class="facts">
-                    <div><dt>"Who"</dt><dd>{capitalize(&detail.owner)}</dd></div>
-                    <div><dt>"From"</dt><dd>{detail.origin.clone()}</dd></div>
+                    <div><dt>"Done by"</dt><dd>{capitalize(&detail.owner)}</dd></div>
+                    <div><dt>"Asked from"</dt><dd>{origin_words(&detail.origin)}</dd></div>
                     <div><dt>"Started"</dt><dd title=created.clone()>{format::day(&created, board.clock.get_untracked())} " " {format::clock_time(&created)}</dd></div>
                     {(!duration.is_empty()).then(|| view! { <div><dt>"Took"</dt><dd>{duration.clone()}</dd></div> })}
                     {(detail.attempts > 1).then(|| view! { <div><dt>"Attempts"</dt><dd>{detail.attempts}</dd></div> })}
@@ -107,28 +144,35 @@ fn Story(detail: RwSignal<Option<TaskDetail>>, writing: RwSignal<String>) -> imp
                 })}
                 {(detail.goal_id.is_some() || detail.activation.is_some()).then(|| view! {
                     <div class="row-links up-links">
-                        {detail.goal_id.clone().map(|g| view! { <span class="muted">"Serves"</span> <LinkPill href=parts::goal_href(&g) lane="vault" label=g.clone()/> })}
-                        {detail.activation.clone().map(|a| view! { <span class="muted">"Started by"</span> <LinkPill href=parts::activation_href(&a) lane="principal" label=a.clone()/> })}
+                        {detail.goal_id.clone().map(|g| view! { <span class="muted">"For the goal"</span> <LinkPill href=parts::goal_href(&g) lane="vault" label=g.clone()/> })}
+                        {detail.activation.clone().map(|a| view! { <span class="muted">"Why it was started"</span> <LinkPill href=parts::activation_href(&a) lane="principal" label="the plan".to_string()/> })}
                     </div>
                 })}
             </header>
             <Pinned detail=detail.clone()/>
         })
     };
+    let count = Memo::new(move |_| steps.with(Vec::len));
     view! {
-        {header}
         {move || live.get().map(|id| view! { <LiveBar id/> })}
-        <ol class="story">
-            <For each=move || steps.get() key=parts::content_key let:step>
-                <StoryItem step who=who.get_untracked()/>
-            </For>
-            <Show when=move || !writing.with(String::is_empty)>
-                <li class="step said live">
-                    <div class="who">"Writing now"</div>
-                    <div class="md streaming">{move || writing.get()}</div>
-                </li>
-            </Show>
-        </ol>
+        {header}
+        <details class="story-drawer" open=move || live.with(Option::is_some)>
+            <summary>
+                <span class="drawer-title">"Step by step"</span>
+                <span class="count">{count}</span>
+            </summary>
+            <ol class="story">
+                <For each=move || steps.get() key=parts::content_key let:step>
+                    <StoryItem step who=who.get_untracked()/>
+                </For>
+                <Show when=move || flight.with(Option::is_some)>
+                    <li class="step said live">
+                        <div class="who">"Now"</div>
+                        <FlightView live=flight/>
+                    </li>
+                </Show>
+            </ol>
+        </details>
     }
 }
 
@@ -160,7 +204,7 @@ fn LiveBar(id: String) -> impl IntoView {
             <div class="live-actions">
                 <input
                     type="text"
-                    placeholder="Message Lucia"
+                    placeholder="Tell her something before her next step"
                     prop:value=move || message.get()
                     on:input=move |ev| message.set(event_target_value(&ev))
                     on:keydown=move |ev: web_sys::KeyboardEvent| {
@@ -198,7 +242,7 @@ fn StoryItem(step: StoryStep, who: String) -> impl IntoView {
                 <div class="who">{who} <time>{format::clock_time(&at)}</time></div>
                 {(!thinking.trim().is_empty()).then(|| view! {
                     <details class="thinking">
-                        <summary>"Reasoning"</summary>
+                        <summary>"Her thoughts"</summary>
                         <div class="md" inner_html=markdown(&thinking)></div>
                     </details>
                 })}
@@ -241,7 +285,7 @@ fn StoryItem(step: StoryStep, who: String) -> impl IntoView {
         }
         StoryStep::Steer { at, text } => view! {
             <li class="step callout steer">
-                <div class="who"><span class="label">"Observer steered"</span> <time>{format::clock_time(&at)}</time></div>
+                <div class="who"><span class="label">"A nudge from the observer"</span> <time>{format::clock_time(&at)}</time></div>
                 <div class="md" inner_html=markdown(&text)></div>
             </li>
         }
@@ -250,8 +294,8 @@ fn StoryItem(step: StoryStep, who: String) -> impl IntoView {
             <li class=format!("step verdict {}", if accepted { "good" } else { "bad" })>
                 <div class="who">
                     <span class=format!("kind {}", if accepted { "good" } else { "bad" })>{if accepted { "Accepted" } else { "Sent back" }}</span>
-                    <span>"The Principal's review"</span>
-                    <LinkPill href=parts::activation_href(&activation) lane="principal" label=activation.clone()/>
+                    <span>"Lucia's review of the report"</span>
+                    <LinkPill href=parts::activation_href(&activation) lane="principal" label="the review".to_string()/>
                     <time>{format::clock_time(&at)}</time>
                 </div>
                 {(!summary.trim().is_empty()).then(|| view! { <div class="md" inner_html=markdown(&summary)></div> })}
@@ -284,7 +328,7 @@ fn StoryItem(step: StoryStep, who: String) -> impl IntoView {
                 </div>
                 {(!answer.trim().is_empty()).then(|| view! {
                     <details class="answer">
-                        <summary>"The answer as delivered"</summary>
+                        <summary>"What you were told"</summary>
                         <div class="md" inner_html=markdown(&answer)></div>
                     </details>
                 })}
@@ -320,31 +364,31 @@ fn Pinned(detail: TaskDetail) -> impl IntoView {
         {unchecked_change.then(|| view! {
             <p class="evidence-warning" role="alert">
                 <span class="banner-mark" aria-hidden="true">"!"</span>
-                "Changed a file and reported Done without a check after it."
+                "It changed a file and said it was done without checking the change."
             </p>
         })}
         {(!verified_refs.is_empty() || !unknown_refs.is_empty()).then(|| view! {
             <div class="row-links evidence-refs">
-                <span class="muted">"Cited calls"</span>
+                <span class="muted">"Steps it cites"</span>
                 {verified_refs.into_iter().map(|r| view! {
-                    <span class="kind good" title="Matches a call of this task">{r}</span>
+                    <span class="kind good" title="Matches a step of this task">{r}</span>
                 }).collect_view()}
                 {unknown_refs.into_iter().map(|r| view! {
-                    <span class="kind warn" title="Matches no call of this task: unverified">{r} " ?"</span>
+                    <span class="kind warn" title="Matches no step of this task: not checked">{r} " ?"</span>
                 }).collect_view()}
             </div>
         })}
         <div class="pinned">
-            {plan.map(|plan| view! { <TextDrawer title="Project plan".to_string() text=plan.text path=Some(plan.path)/> })}
-            {brief.map(|text| view! { <TextDrawer title="Brief".to_string() text path=in_workspace("brief.md")/> })}
-            {findings.map(|text| view! { <TextDrawer title="Findings".to_string() text path=in_workspace("findings.md")/> })}
             {report.map(|text| view! { <TextDrawer title="Report".to_string() text path=in_workspace("report.md") open=true/> })}
             {manifest.map(|text| view! {
                 <details class="drawer manifest">
-                    <summary><span class="drawer-title">"Evidence manifest"</span> <span class="drawer-path">"drawn by the harness"</span></summary>
+                    <summary><span class="drawer-title">"Evidence"</span> <span class="drawer-path">"what NyPi itself recorded, which the task could not write"</span></summary>
                     <pre>{text}</pre>
                 </details>
             })}
+            {plan.map(|plan| view! { <TextDrawer title="The goal's plan".to_string() text=plan.text path=Some(plan.path)/> })}
+            {brief.map(|text| view! { <TextDrawer title="What it was asked to do".to_string() text path=in_workspace("brief.md")/> })}
+            {findings.map(|text| view! { <TextDrawer title="What it found on the way".to_string() text path=in_workspace("findings.md")/> })}
         </div>
     })
 }

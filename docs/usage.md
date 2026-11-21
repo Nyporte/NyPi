@@ -1377,37 +1377,31 @@ within 30 seconds, and stopping it changes nothing for them. Away from home, ope
 (`https://nypi.example.com`) instead: the board there asks to be admitted with a code, as a new machine does, and
 needs no token (section "More machines").
 
-The home screen also shows the hub as a whole: **Tasks** is the tree of what is being worked on (a task under the
-task it works for, with where it works, what it waits on, and its workspace in the vault), **Devices** lists every
-device with whether it is connected and what it is paired as, and **Vault** lists the notes of the inbox and of
-task workspaces that changed last.
+Run `nypi board` again while one runs and it opens that board instead: in NyPi.app on a Mac that has it, else in your
+default browser. `nypi board --link` only prints the link.
 
-- **Now** answers "does anything need me, and what is happening": the inbox (approvals with Approve and Deny, blocked
-  and stalled tasks, unacknowledged alerts), one card per running process with its current step (thinking, writing
-  with the reply streaming in, running `bash: cargo test` for 12 s, retrying 2/3, compacting, waiting for your
-  approval), its context gauge and cost, and Stop and Message; then the last 24 hours (runs by outcome, tool calls
-  and failures, retries, tokens, cost against a usual day) and the next schedule firings.
-- **A task** reads as a story: what was asked, each reply with its reasoning folded, each tool call as one line
-  that opens to its arguments and output, retries, compactions, approvals, steering, delegated work, and how it
-  ended. While it runs, the story grows and the reply streams in; Stop and Message stay at the top.
-- **Chat**, **Principal**, and **Vault** (with chat in front): every turn of chat's, with what it looked up, how
-  long each lookup took, and what it handed to the Principal, linked to the activation it became; the Principal's
-  stack, queue, and every activation step by step, with where it was set aside for you and taken up again; your
-  goals with their plans, and every note of the vault. You can talk to Lucia from the Chat screen (the hub must
-  run). A task's story shows the goal and activation it belongs to, the plan and workspace it works under, the
-  observer's steers, and the Principal's verdicts. While chat answers or the Principal works, you see what it is
-  doing and everything it has written so far, its reasoning, reply, and tool calls, even when you open the page in
-  the middle; a reply the Principal had chat give you streams too, and one she set aside to answer you first goes away
-  again. A task shows its brief, findings, and report, what the harness found behind
-  each `[tN]` it cites, and a warning when it changed a file and said Done without checking; an activation shows
-  what was looked up for it before it began and how it was disposed of. Secrets are taken out of everything the
-  board shows.
-- **Activity**: tasks and notable events, newest first, by kind (tasks, alerts, approvals, schedules, your own board
-  actions), time range, and text.
+The board is your workspace with Lucia. On a computer a sidebar leads to each part; on a phone, tabs at the bottom.
+
+- **Lucia** opens on what needs you: a step to allow or not (with a reason she reads), a computer or browser asking
+  to join (compare its six-digit code first), a task that asked you something or stopped, an alert. Then the
+  conversation: her reply appears as she writes it, her thinking a quiet pulse you can open, each lookup one line.
+  *How she answered* under a reply shows her thoughts and lookups. What she plans in the background is one line
+  under the conversation; open it to follow. Type below (Enter sends, `/` or ⌘K jumps there); *Anywhere* chooses
+  where you speak from, a device and a folder, which is where she works. *Stop* stops her.
+- **Work**: what runs now (with *Tell her…* and *Stop*), your goals with their next steps, plans, and tasks, what
+  comes next, and the day in numbers. A task opens on its report and the evidence behind it; *Step by step* is the
+  whole story, growing while it runs.
+- **Notes**: what Lucia keeps, by folder, with a filter; a note opens beside the list.
+- **Activity**: what happened, by kind, time, and words; and *How Lucia planned*: what she is planning, what waits,
+  and each planning session with what she decided.
+- **Devices**: your computers and browsers, here or away, their NyPi version, and requests to join.
 - **System** is the whole program as a map: every module in its region (You, Always on, Lucia, Tools and models, Kept on
   disk), the connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow
   dot is not open, dashed is off, red needs attention; a line that moves has work going over it. Point at a module
   to light what it is connected to; select it to read what it is for, its numbers, and where it lives in the code.
+
+Links open one thing: `/?approval=<id>`, `/?join=<code>`, `/task/<id>`, `/notes?path=<note>`. Secrets are taken out
+of everything the board shows, also while a reply streams.
   The chips show one kind of connection at a time. Below the map the same modules are a list, for a phone.
 
 Approvals can be answered from the board or where the run started, whichever comes first. Message steers a running
