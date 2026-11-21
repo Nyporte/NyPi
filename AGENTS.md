@@ -38,11 +38,14 @@ never edit that tree.
   (nypi-core/src/place.rs). A tool that is Lucia's own (memory, schedules, goals, delegation) stays with the runtime.
 - Three planes, kept apart (decision D84). Chat (`nypi-core/src/chat.rs`) is the only module that speaks to the
   user; it reads everything and changes nothing: its tools are the read-only wrappers and the time-boxed device
-  reads in `nypi-core/src/introspect.rs`, `tasks_inspect`, and `signal_principal`. The Principal
+  reads in `nypi-core/src/introspect.rs`, `tasks_inspect`, `web_fetch`, and `signal_principal`. The Principal
   (`nypi-core/src/principal/`) decides: it holds the stores' tools, the task pool's, and `stimulate_chat`, its
   only way to the user, and no shell, device, network, or MCP tool. The task pool's workers act. A tool that
-  changes a store is the Principal's or a worker's; one that touches a device or the network is a worker's. A
-  device read of chat's never waits on an approval (`Inspector::allowed_unasked`) or longer than 1.5 seconds. What
+  changes a store is the Principal's or a worker's; one that touches a device or the network is a worker's, with one
+  exception: chat's `web_fetch` (decision D105), a GET of one public `https://` page whose safety is code, not
+  prompt: no credentials, every resolved address public and pinned for the connection, redirects checked again,
+  3.5 seconds at most, the result scrubbed. A device read of chat's never waits on an approval
+  (`Inspector::allowed_unasked`) or longer than 1.5 seconds, and neither does `web_fetch` (refused rather than asked). What
   the planes log (`chat/turns.jsonl`, `principal/activations/`, `stores/decisions.jsonl`) goes through the secret
   store's `SecretScrubber` first.
 - A goal's campaign is `10-projects/<slug>/plan.md` in the vault (decision D85). What the Principal starts or sets for
@@ -54,8 +57,12 @@ never edit that tree.
   kept in chat's history; the leading system prompt never changes mid-run on any provider (updates go into the
   conversation); `<portrait>` and other cache-stable sections carry no counters; audit records are written whole and
   without partial tool output; and a browser that only looks at the entry asks nothing.
-- The Principal reviews a settled task by its dossier (decision D87): the worker's `report.md` and the evidence
-  manifest `evidence.rs` draws from the task's session, which the worker cannot write. Keep the manifest the
+- How much ceremony a task gets is the model's call (decision D105); what keeps it safe is code. A workspace, a
+  `## Done when`, `report.md`, a status line, and a review are chosen, not forced: a quick lookup runs with
+  `workspace: false` and `review_policy: "direct"` (its Done answer goes to chat with no review), heavier work with a
+  workspace, `done_when`, and a review. Do not add defaults that bring the rituals back.
+- The Principal reviews a settled task by its dossier (decision D87): the worker's `report.md` (or its reply) and the
+  evidence manifest `evidence.rs` draws from the task's session, which the worker cannot write. Keep the manifest the
   harness's, and keep the Principal's system prompt cache-stable (`principal.md`, `<portrait>`, `<self>`): what
   changes opens the activation. A user's, review, or schedule activation ends disposed of (a task, a store change,
   `stimulate_chat`, or `conclude_activation`); the one nudge is the whole enforcement. A process that runs for days

@@ -321,10 +321,11 @@ one-shot calls (`oneshot.rs`: reflection, portrait, the observer), which show no
 
 **Run status** (principle B6, `status.rs`). Every `RunOutcome` carries a `RunStatus`: Done, Blocked, Failed, or
 Continuing, with its text. `status::parse` reads it from the last lines of the reply (in English whatever the reply's
-language; a table row is not a status line). A reply that ends normally without one gets one fixed nudge
-(`STATUS_NUDGE`, when `enforceStatusLine` is on); when there is still none, or the run ended in an error, abort, or
-the token limit, the harness derives the status from the stop reason and marks it `synthesized`. A synthesized Done
-raises a warning.
+language; a table row is not a status line). A reply that ends normally without one is Done (decision D105): the
+status is derived from the stop reason and marked `synthesized`, with no extra model turn and no warning. Only with
+`enforceStatusLine` on (off by default) does such a reply get one fixed nudge (`STATUS_NUDGE`) and a synthesized Done
+raise a warning. A run that ended in an error, abort, or the token limit is derived the same way. The worker is asked
+for a status line when it is Blocked, Failed, or Continuing; `Done:` is welcome on multi-step work and never forced.
 
 **Continuing needs a way back** (decision D59). A run that ends `Continuing` is over unless something brings the agent
 back, so the status stands only when the run set a schedule that is still active, or has a specialist working for it
@@ -543,7 +544,14 @@ everything, and changes nothing.
   and the wrapper refuses anything else again. `tasks_inspect` shows the pool, the ledger's ten newest tasks, the
   Principal's active, suspended, and queued activations, and its five newest decisions. The device reads `read`,
   `grep`, `find`, and `ls` go through the conversation's `Place` (`Runtime::device_read_tools` makes them whether or
-  not the worker has them). And one tool upward: `signal_principal { topic, urgency: normal | interrupt }`.
+  not the worker has them). `web_fetch` (decision D105) reads one public page or API for a quick lookup (weather,
+  documentation, package data): GET over `https://` only, no credentials in the URL, every address the host resolves
+  to public unicast (loopback, private, link-local and cloud metadata, carrier-grade NAT, documentation, multicast,
+  and reserved ranges refused, IPv6 too, a mapped IPv4 judged by its IPv4), the checked addresses pinned for the
+  connection so the name cannot be resolved again in between, no system proxy, at most three redirects each checked
+  again, no cookies or auth, 3.5 s and 6,000 characters in chat (15 s and 24,000 for a worker), at most 256 KB read,
+  HTML reduced to text, and the result scrubbed. In chat it never waits on an approval: a call the policy would ask
+  about is refused at once. And one tool upward: `signal_principal { topic, urgency: normal | interrupt }`.
 - **Device reads never wait.** A read is judged before it runs and never asked about (`Inspector::allowed_unasked`):
   the guard refuses a key file as for any agent, and a read the policy would put to the user is refused at once
   ("Reading this path requires approval; signal the Principal to inspect it in a task"). It is stopped after 1.5 s
@@ -637,7 +645,12 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   it is, with candour about what stays open. A report `Blocked` at a boundary only the user may cross (a payment, a
   credential, an irreversible send) is accepted as such. `chat.review` is `auto` (reviews unless the chat model is a
   scripted test model), `always`, or `off` (reports shown verbatim).
-- **Reviews that go together.** `start_task`'s `review_policy` is `immediate` (default) or `batch_unless_failed`: a
+- **Delivered without a review** (decision D105). With `review_policy: "direct"`, a task that settles Done is released,
+  its `report.md` (else its answer) scrubbed and cut at 6,000 characters, and handed to chat as a `result` stimulus at
+  once, with `Reviewed { accepted, said }` and a `taskDelivered` line in the decision journal, and no activation; one
+  that settles Blocked or Failed wakes the Principal as `immediate` does. The Principal chooses it for quick lookups
+  and single steps whose answer needs no synthesis.
+- **Reviews that go together.** `start_task`'s `review_policy` is `immediate` (default), `direct`, or `batch_unless_failed`: a
   Done settlement of the latter waits while a task for the same goal, or started by the same activation, still works,
   until those settle or `tasks.batchHoldSeconds` (60) pass; a Blocked or Failed one is never held. Whenever a review
   is taken from the queue, the settlements waiting there that go with it come along as one `taskSettledBatch`
@@ -679,22 +692,22 @@ refused with the list of what runs. The pool remembers where its last task on th
 another place begins a fresh session there, one for the same place keeps it.
 
 - **The brief.** `TaskBrief { title, topic, instruction, done_when, bounds, place, conversation, goal,
-  spawned_by_activation, review_policy }`. `start_task` takes a one-sentence `topic`; the harness attaches the
-  conversation the Principal was handed (`<conversation_context>`) and where the user is. `place` is the user's focus
+  spawned_by_activation, review_policy, workspace }`. `start_task` takes a one-sentence `topic` or a self-contained
+  `instruction`; the harness attaches where the user is, and the conversation the Principal was handed
+  (`<conversation_context>`) when `include_conversation` says so, by default only for a topic brief (decision D105). `place` is the user's focus
   unless `start_task` names a `folder` and `device`. `goal` is checked against the goals file.
-- **The workspace.** A task whose brief says what counts as done, or that comes with the conversation attached (a
-  topic brief), gets `10-workspaces/YYMMDD-<slug>/` in the vault with `brief.md` and an empty `findings.md`; a
-  one-step errand gets none. Without `done_when`, the worker appends a `## Done when` section to `brief.md` on its
-  first step, and the review reads the brief as it is then (`task_pool::done_when_in`). Every turn's prompt carries
+- **The workspace** (decision D105: the Principal's choice). A task started with `workspace: true`, or with a
+  `done_when` and no `workspace: false`, gets `10-workspaces/YYMMDD-<slug>/` in the vault with `brief.md` (its `## Done
+  when` only when one was stated) and an empty `findings.md`; a quick lookup gets none and writes nothing to the vault.
+  The review reads the brief as it is then (`task_pool::done_when_in`). Every turn's prompt carries
   `<task_workspace>` (findings cut at 6 KB, with a note to move detail into other notes of the workspace), and a task
   for a goal carries the goal's `plan.md` as `<project_plan>` above it (§4.6), so what the run has ruled out survives
   compaction. `core.md`'s conduct rules tell the worker to write falsified approaches, dead ends, and verified
   findings there as it goes.
-- **The dossier** (decision D87, `evidence.rs`). A task with a workspace writes `report.md` there before it ends Done
-  or Blocked: `## Contract Check` (each item of `Done when` with its `[tN]`), `## Key Findings & Deliverables`, and
-  `## Falsified Paths & Residual Risks`. A run that ends Done or Blocked without one, or with one that cites no tool
-  result although the run ran tools, is sent back once to write it (`tasks.requireReport`: `auto` for real models
-  only, `always`, `off`).
+- **The dossier** (decision D87, `evidence.rs`). A task with a workspace writes `report.md` there when it hands back a
+  multi-step investigation or a deliverable: what the brief asked and whether it is met, the results, and what is
+  still uncertain, each claim with its `[tN]`. Sending a run back to write one is opt-in since D105
+  (`tasks.requireReport`: `off` by default, `auto` for real models only, `always`).
 - **The review note** the Principal gets holds the brief, the status, `report.md` (the final reply without one), and
   the **Harness Evidence Manifest**, drawn from the task's session file (compacted messages too), which the worker
   cannot write: each `[tN]` the report and reply cite with its tool, arguments, ok or error, time, and 400 characters
@@ -796,7 +809,11 @@ recall_count, emotion? {valence, arousal}, embedding?}`. The agent uses the `mem
 `update`, `forget`); a memory can be marked sensitive (health, money, loss, conflict), and one remembered as painful
 and intense (valence <= -0.3, arousal >= 0.4) counts as sensitive. The prompt says to recall before answering about
 the user, people, past decisions, or earlier work, and never to store secrets. `nypi memory` lists, searches
-(`--explain` shows the factors), adds, forgets, and re-embeds.
+(`--explain` shows the factors), adds, forgets, and re-embeds. `remember` and `update` wait at most 250 ms for the
+embedding (decision D105): a slower one is written without it, found by words, tags, and recency at once, and given
+its vector by a background task when the embedding arrives (unless the memory was forgotten or changed meanwhile;
+the backfill at the next start covers a process that ended first). A `bash` call reports progress only when its
+output grew.
 
 - **Embeddings** (`nypi-ai/src/embeddings/`). `memory.embeddings` is an ordered list of sources: OpenAI-compatible
   endpoints (`baseUrl`, `model`, `apiKeyEnv`) and local models (`local`); the first that works is used, and one that
@@ -1586,3 +1603,4 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D102 | The board becomes the user's workspace with Lucia: one page for NyPi.app, a browser, and a phone, with a sidebar (tabs on a phone) for Lucia, Work, Notes, and Activity, and Devices and System below them. Lucia's screen is what needs the user, then the conversation with replies streaming (reasoning a pulse that opens on a click, lookups as quiet lines), the Principal's work one line beneath, and a box that says where the user speaks from (`say` takes `device` and `folder`). Work holds runs, goals, and tasks; a task opens on its report and evidence; Activity holds what happened and how Lucia planned. The page speaks the user's words, links straight to one thing (`/?approval=`, `/?join=`, `/?turn=`, `/task/`), and keeps the old addresses working. A new stylesheet in the brand's colours, light and dark. `nypi board` opens a board that already runs | Principles A2, A4, and A5: the six equal screens of D86 showed the program's parts (chat, the Principal, activations, the vault) to someone who wants to talk to Lucia and see what needs them; the conversation sat under telemetry, and a phone had six screens of diagnostics. Depth stays (the task's story, each plan's steps, the map), one step further. The app and notifications need one page and stable links to open on | Keeping the six screens and restyling them (the order of what matters stays wrong); a separate app page beside the board (two pages to keep in step); hiding the deeper views (checking an answer must stay possible, A4) |
 | D103 | NyPi.app: on a Mac NyPi ships as one bundle (`dev.nypi.app`), a Swift/AppKit shell in `apps/macos/` (no third-party code, no model, session, or tool) around the `nypi` binary inside it. It lives in the menu bar and joins the Dock while its window is open; a global shortcut summons it; its window is the workspace page, opened with the board's token once; its notifications answer approvals and join requests from the banner and open the page on what they are about, and stay quiet while the window is in front. The desktop notices go through it rather than `osascript`. The LaunchAgent runs the app's `nypi` and names the app, so macOS shows NyPi in its background items; the app is a protected folder; releases, the installer, and `nypi update` carry and swap the whole app, with rollback | Decisions D66 and D98, principles A3 and A5: notices came from Script Editor, the background item showed as `exec`, the board lived in a browser tab, and an approval meant opening a page. A bundle gives NyPi one identity on a Mac and a place to answer from. The Swift executable is `NyPiApp` because a case-insensitive disk cannot hold `NyPi` and `nypi` side by side | An Xcode project or SwiftPM packages (downloads and tooling the build does not need); a separate notifier helper (a second identity); an Electron or Tauri shell (a runtime to ship and update); reloading the LaunchAgent during an update (it would stop the process doing the update) |
 | D104 | Refinements from running the planes: the vault's secret check names the line and a masked value and no longer takes URLs or short-segment paths for keys (but checks a URL's password, query, and fragment); Gemini keeps its system instruction fixed, with section updates in the conversation; Gemini's malformed generations are retried; thinking `off` asks for no thoughts; the portrait carries no counts; a Principal task runs in a session of its own; the Principal retries transient failures, never takes a failed review as accepted, counts a continuation's run as its own, holds a batch longer while a sibling makes progress, and passes no raw report after `conclude_activation`; chat keeps no failed reply; audit records are written whole under one lock per folder, without partial tool output; `task_status` shows a running call's time and latest output, and `steer_task` can stop just the current command; a browser that only looks at the entry asks nothing; a reply read on the board is not a notice; the asset steward is "user" | Principles A1, A4, A5, and B6, and decisions D40, D84, D87, D88, and D89, from what live runs showed: a report refused for a bilibili link, a prompt cache broken by every findings note on Gemini, a task inheriting 100k tokens of another's transcript, a failed review dropping a task silently, interleaved audit lines and megabytes of progress bars, guessing a command's ETA, a monitor exhausting the join requests in minutes, and desktop notices for replies the user was watching | Turning the secret check off for URLs (a credential in a query string is common); folding Gemini's updates into the instruction (the cache cost is the point); retrying a failed review until it passes (a rule of the "after N failures" kind; one retry, then the user is told); a separate cookie for pairing (the pending session is already what admission turns into a session) |
+| D105 | Proportional work, with the harness keeping safety and leaving judgment to the model: a workspace only when the Principal asks for one or states what done means; the conversation attached only to a topic brief unless asked; no forced `## Done when`, `report.md`, or status line (a plain reply is Done, `requireReport` and `enforceStatusLine` off by default); `review_policy: "direct"` delivers a Done task's answer to chat with no review activation; chat reads public pages with `web_fetch` (https only, public addresses only, pinned, 3.5 s); memory never waits more than 250 ms for an embedding; `bash` reports progress only when its output grew | Principles A2 and A5, and B1's leverage clause (D41, D78): a question like tomorrow's weather took ten minutes, because rituals meant for projects ran on every task (a vault folder, a contract, a report template, a review, a status line). What must hold stays in code (the sandbox, scrubbing, the address checks, the audit); how much ceremony a task needs is the model's call, and the prompts say how to weigh it | Keeping the rituals and making them faster (the cost is the round trips, not their speed); a chat tool with any network access (a private address or a credential is a door, so the checks are code); a separate quick-answer plane (chat with one guarded read does it) |

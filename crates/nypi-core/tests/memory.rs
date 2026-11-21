@@ -136,3 +136,118 @@ async fn the_valve_attaches_relevant_memories_and_holds_back_sensitive_ones() {
     assert!(decision().is_open());
     assert_eq!(store.get(&tyre).unwrap().recall_count, 1, "held-back memories are not counted as used");
 }
+
+/// An embeddings endpoint that takes `delay` to answer, putting anything about teal or cyan on
+/// one axis and everything else on the other.
+async fn slow_embeddings(delay: std::time::Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    buffer.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buffer).to_string();
+                    if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0usize);
+                        if rest.len() >= length {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        return;
+                    }
+                }
+                tokio::time::sleep(delay).await;
+                let request = String::from_utf8_lossy(&buffer).to_lowercase();
+                let body = if request.contains("teal") || request.contains("cyan") {
+                    r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#
+                } else {
+                    r#"{"data":[{"index":0,"embedding":[0.0,1.0]}]}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{address}/v1")
+}
+
+fn slow_memory_tool(store: &std::sync::Arc<MemoryStore>, base_url: String) -> nypi_core::tools::memory::MemoryTool {
+    use nypi_ai::embeddings::{Embedder, Embeddings, RemoteEmbedder};
+    let embedder = Embedder::Remote(RemoteEmbedder { base_url, model: "e".into(), api_key: None });
+    nypi_core::tools::memory::MemoryTool {
+        store: store.clone(),
+        embeddings: Some(std::sync::Arc::new(Embeddings::new(vec![embedder]).unwrap())),
+        weights: nypi_core::memory::RetrievalWeights::default(),
+        agent: "lucia".into(),
+        session: "s".into(),
+        task: std::sync::Arc::default(),
+    }
+}
+
+async fn call(tool: &nypi_core::tools::memory::MemoryTool, arguments: serde_json::Value) -> String {
+    use nypi_agent::Tool;
+    let (sink, _) = mpsc::unbounded_channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let output = tool.execute(arguments, nypi_agent::ToolContext::new("c1".into(), "memory".into(), cancel, sink));
+    let output = output.await.unwrap();
+    assert!(!output.is_error, "{}", text_of(&output.content));
+    text_of(&output.content)
+}
+
+/// Decision D105: a slow embedding source does not hold up `remember`; the memory is on disk at
+/// once, and its vector follows and is used by recall.
+#[tokio::test]
+async fn a_slow_embedder_does_not_hold_up_remember_and_the_vector_follows() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memories.jsonl");
+    let store = std::sync::Arc::new(MemoryStore::new(path.clone()));
+    let tool = slow_memory_tool(&store, slow_embeddings(Duration::from_millis(600)).await);
+
+    let started = Instant::now();
+    let remember = json!({ "action": "remember", "text": "The user's favourite colour is teal.", "tags": ["colour"] });
+    let said = call(&tool, remember).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(350), "remember waited {took:?}");
+    let id = said.strip_prefix("Remembered as ").and_then(|rest| rest.strip_suffix('.')).unwrap().to_string();
+    let on_disk = MemoryStore::new(path.clone()).get(&id).expect("written at once");
+    assert!(on_disk.embedding.is_none(), "written before its vector came");
+
+    let returned = Instant::now();
+    while store.get(&id).unwrap().embedding.is_none() {
+        assert!(returned.elapsed() < Duration::from_secs(1), "the vector was not added within a second");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // "cyan" shares no word with the memory: only its vector finds it.
+    let recalled = call(&tool, json!({ "action": "recall", "query": "cyan" })).await;
+    assert!(recalled.contains(&id), "{recalled}");
+}
+
+#[tokio::test]
+async fn a_memory_forgotten_before_its_vector_comes_is_not_given_one() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memories.jsonl");
+    let store = std::sync::Arc::new(MemoryStore::new(path.clone()));
+    let tool = slow_memory_tool(&store, slow_embeddings(Duration::from_millis(600)).await);
+    let said = call(&tool, json!({ "action": "remember", "text": "The user's car is teal." })).await;
+    let id = said.strip_prefix("Remembered as ").and_then(|rest| rest.strip_suffix('.')).unwrap().to_string();
+    call(&tool, json!({ "action": "forget", "id": id, "reason": "sold" })).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+    assert_eq!(lines, 2, "added and forgotten, and no vector after");
+}

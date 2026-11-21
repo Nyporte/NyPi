@@ -1,8 +1,9 @@
 //! The task pool (decision D78): the background tasks of one conversation, several at a time.
-//! The principal (the chat module, in front) hands a task over as a brief: what to do, what
-//! counts as done, and where to stop. A brief that says what counts as done gets a workspace in
-//! the vault (`10-workspaces/YYMMDD-<slug>/` with `brief.md` and `findings.md`), which the
-//! working agent sees on every turn, so its notes outlive any compaction.
+//! The principal hands a task over as a brief: what to do, what counts as done, and where to
+//! stop. A brief that asks for one (`workspace`), or says what counts as done without declining
+//! one, gets a workspace in the vault (`10-workspaces/YYMMDD-<slug>/` with `brief.md` and
+//! `findings.md`), which the working agent sees on every turn, so its notes outlive any
+//! compaction; a quick lookup gets none and leaves nothing in the vault (decision D105).
 //!
 //! A task the Principal starts always gets a runtime of its own beside the conversation's (the
 //! same home, folder, model, and tools; a new session and a bus thread of its own, decision
@@ -13,10 +14,10 @@
 //! principal has reviewed it, so a report that falls short can be sent back to the agent that
 //! wrote it, with its context intact (`continue_task`).
 //!
-//! A brief may be a topic (decision D82): a one-line anchor, with what the owner said in the
-//! conversation attached verbatim by the harness instead of retold by the principal. The worker
-//! then writes what counts as done into the workspace's `brief.md` on its first step, and the
-//! principal reviews against the brief as it reads then. A runtime beside the conversation's
+//! A brief may be a topic (decision D82): a one-line anchor, with what the user said in the
+//! conversation attached verbatim by the harness instead of retold by the principal. A worker
+//! may still add what counts as done to the workspace's `brief.md`, and the principal reviews
+//! against the brief as it reads then. A runtime beside the conversation's
 //! connects its MCP servers in its own task, so starting a task never waits on them; and the
 //! conversation's own worker begins a fresh session when a task is for another place than its
 //! last one, so one project's transcript does not lead the next astray.
@@ -52,6 +53,10 @@ pub struct TaskBrief {
     pub place: Option<Focus>,
     /// The recent exchanges of the conversation, verbatim, attached by the harness.
     pub conversation: Option<String>,
+    /// Whether the task gets a workspace in the vault (decision D105): the principal's choice;
+    /// without one, a brief that says what counts as done gets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<bool>,
     /// The goal (`g-…`) the task serves: its project plan is pinned into the worker's prompt
     /// (decision D85).
     pub goal: Option<String>,
@@ -72,6 +77,9 @@ pub enum ReviewPolicy {
     /// Settled Done while tasks for the same goal (or started by the same activation) still
     /// work: with them, once they settle or the hold runs out. Blocked or Failed: at once.
     BatchUnlessFailed,
+    /// Settled Done: not reviewed, its answer goes to chat to tell the user, with no
+    /// activation of the Principal's (decision D105). Blocked or Failed: reviewed at once.
+    Direct,
 }
 
 impl ReviewPolicy {
@@ -82,11 +90,12 @@ impl ReviewPolicy {
 
 /// The heading of the section of `brief.md` that says what counts as done.
 const DONE_WHEN: &str = "## Done when";
-/// What that section says until the worker has set it.
-const DONE_WHEN_UNSET: &str = "(not set yet: the worker sets it on its first step, from the conversation)";
+/// What briefs written before decision D105 said in that section until the worker set it: read
+/// as unset, so a workspace made then and resumed now is not reviewed against it.
+const LEGACY_DONE_WHEN_UNSET: &str = "(not set yet: the worker sets it on its first step, from the conversation)";
 
 /// What counts as done, as the workspace's `brief.md` says now: its last `## Done when`
-/// section (the worker may have appended one), or None while it is unset or empty.
+/// section (the worker may have appended one), or None while there is none or it is empty.
 pub fn done_when_in(brief: &str) -> Option<String> {
     let at = brief.rfind(DONE_WHEN)?;
     let rest = &brief[at + DONE_WHEN.len()..];
@@ -95,7 +104,7 @@ pub fn done_when_in(brief: &str) -> Option<String> {
         None => rest,
     };
     let section = section.trim();
-    (!section.is_empty() && section != DONE_WHEN_UNSET).then(|| section.to_string())
+    (!section.is_empty() && section != LEGACY_DONE_WHEN_UNSET).then(|| section.to_string())
 }
 
 impl TaskBrief {
@@ -140,14 +149,6 @@ impl TaskBrief {
                 "\n\nThis task has a workspace in your vault, {workspace}/ (brief.md is this brief; findings.md is \
                  yours to keep as you go)."
             ));
-            if self.done_when.trim().is_empty() {
-                text.push_str(&format!(
-                    " What counts as done is not set yet. On your first step, before the work, append a `{DONE_WHEN}` \
-                     section to {workspace}/brief.md (vault_write, mode append) that says, from the conversation, \
-                     what will show this task is done (a passing check, data confirmed at its source, a verified \
-                     response), or `one step` for a single action. Your report is reviewed against it."
-                ));
-            }
         }
         text
     }
@@ -160,8 +161,9 @@ impl TaskBrief {
             self.name(),
             self.what()
         );
-        let done_when = if self.done_when.trim().is_empty() { DONE_WHEN_UNSET } else { self.done_when.trim() };
-        note.push_str(&format!("\n{DONE_WHEN}\n{done_when}\n"));
+        if !self.done_when.trim().is_empty() {
+            note.push_str(&format!("\n{DONE_WHEN}\n{}\n", self.done_when.trim()));
+        }
         if let Some(bounds) = self.bounds.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
             note.push_str(&format!("\n## Stop before\n{bounds}\n"));
         }
@@ -333,9 +335,9 @@ impl TaskPool {
             ));
         }
         let task = ledger::new_task_id();
-        // A brief that says what counts as done is a task worth a workspace, and so is one the
-        // conversation describes: its worker writes there what counts as done.
-        let worth = !brief.done_when.trim().is_empty() || brief.conversation.is_some();
+        // A workspace is the principal's choice (decision D105); without one stated, a brief
+        // that says what counts as done is worth one. A quick lookup leaves nothing in the vault.
+        let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
         let workspace = if worth { self.provision(&brief, &task) } else { None };
         let text = brief.for_worker(workspace.as_deref());
         let mut setup = RunSetup {

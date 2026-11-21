@@ -547,8 +547,7 @@ fn review_note(settled: &Settled, max_rounds: u32, dossier: Option<&crate::evide
     let set_since = dossier.and_then(|dossier| dossier.brief.as_deref()).and_then(crate::task_pool::done_when_in);
     let done_when = match (&set_since, brief.done_when.trim()) {
         (Some(set), _) => set.as_str(),
-        (None, "") if brief.conversation.is_some() => "(not set: the worker did not say what would show it is done)",
-        (None, "") => "(a one-step action; none stated)",
+        (None, "") => "(none stated: judge it by the instruction)",
         (None, given) => given,
     };
     let bounds =
@@ -569,10 +568,7 @@ fn review_note(settled: &Settled, max_rounds: u32, dossier: Option<&crate::evide
             cut(report, crate::evidence::REPORT_CHARS),
             cut(answer, 1500)
         ),
-        None if workspace.is_some() => {
-            format!("The worker's report:\n{}\n\n(It wrote no report.md in its workspace.)", cut(answer, REPORT_CHARS))
-        }
-        None => format!("The worker's report:\n{}", cut(answer, REPORT_CHARS)),
+        None => format!("The worker's reply:\n{}", cut(answer, REPORT_CHARS)),
     };
     let manifest = dossier.map(|dossier| format!("\n\n{}", dossier.manifest)).unwrap_or_default();
     let rounds_left = max_rounds.saturating_sub(*round);

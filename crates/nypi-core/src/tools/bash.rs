@@ -157,12 +157,26 @@ pub(crate) async fn capture(
     tokio::pin!(deadline);
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     ticker.tick().await;
+    // A quiet command is not reported again on every tick (decision D105): each report is an
+    // event the session, the board, and the audit log all carry.
+    let mut reported_len = 0usize;
     let outcome = loop {
         tokio::select! {
             status = child.wait() => break Outcome::Exited(status.ok().and_then(|s| s.code())),
             _ = &mut deadline => break Outcome::TimedOut(timeout.unwrap_or_default() as u64),
             _ = cancel.cancelled() => break Outcome::Aborted,
-            _ = ticker.tick() => progress(&String::from_utf8_lossy(&buffer.lock().unwrap())),
+            _ = ticker.tick() => {
+                let grown = {
+                    let buf = buffer.lock().unwrap();
+                    (buf.len() != reported_len).then(|| {
+                        reported_len = buf.len();
+                        String::from_utf8_lossy(&buf).into_owned()
+                    })
+                };
+                if let Some(text) = grown {
+                    progress(&text);
+                }
+            }
         }
     };
     if !matches!(outcome, Outcome::Exited(_)) {
@@ -275,5 +289,20 @@ mod tests {
         let raw = "\x1B[1;31merror\x1B[0m: bad\r\n\x1B]0;title\x07done\x01\x02\tok\n\u{FFFA}end";
         assert_eq!(clean_output(raw), "error: bad\ndone\tok\nend");
         assert_eq!(clean_output("plain text\n"), "plain text\n");
+    }
+
+    #[tokio::test]
+    async fn a_quiet_command_reports_progress_only_when_its_output_grows() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 1.2; echo done; sleep 0.8"]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut reports: Vec<String> = Vec::new();
+        let captured = capture(cmd, None, None, &cancel, false, |text| reports.push(text.to_string())).await.unwrap();
+        assert!(matches!(captured.outcome, Outcome::Exited(Some(0))));
+        assert_eq!(captured.output, "done");
+        // Four ticks pass in two seconds; the two before the output and the one after it are silent.
+        assert!(reports.iter().all(|text| !text.is_empty()), "no empty snapshot: {reports:?}");
+        assert!(reports.windows(2).all(|pair| pair[0] != pair[1]), "no repeated snapshot: {reports:?}");
+        assert_eq!(reports, ["done\n"], "one report, when the output grew");
     }
 }

@@ -279,9 +279,11 @@ impl Runtime {
                 synthesized: true,
             });
         }
+        // Without a status line the stop reason says how the run ended. A plain reply is Done
+        // (decision D105); only a run asked to state its status is warned that it did not.
         let status = status.unwrap_or_else(|| {
             let derived = status::synthesize(last.as_ref());
-            if derived.kind == status::StatusKind::Done {
+            if derived.kind == status::StatusKind::Done && self.settings.enforce_status_line {
                 self.raise(sink, Alert::new(AlertLevel::Warning, "The run ended without a status line"));
             }
             derived

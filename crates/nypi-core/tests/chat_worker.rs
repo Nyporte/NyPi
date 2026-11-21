@@ -55,7 +55,12 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
         FauxResponse::tool_call(
             "p1",
             "start_task",
-            json!({ "topic": "Count the files", "instruction": "Count the files in the working directory." }),
+            // With an instruction, the conversation goes along only when asked for (decision D105).
+            json!({
+                "topic": "Count the files",
+                "instruction": "Count the files in the working directory.",
+                "include_conversation": true,
+            }),
         ),
         FauxResponse::text("Started a task to count the files."),
     ]);

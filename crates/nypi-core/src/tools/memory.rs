@@ -1,7 +1,14 @@
 //! `memory`: the agent's access to long-term memory (nypi-vault/src/episodic.rs, as `nypi_core::memory`): remember, recall,
 //! update, forget. The guard blocks writing the memory log any other way.
+//!
+//! A memory's vector is waited for at most `INLINE_EMBED_WAIT` (decision D105): a slow
+//! embedding source must not hold up the turn that remembers. Past that, the memory is written
+//! at once without one (found by keywords meanwhile), and the vector is added when it comes,
+//! unless the memory was forgotten or changed since. A vector the process does not live to add
+//! is made by the backfill at the next start.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nypi_agent::{ExecutionMode, Tool, ToolContext, ToolOutput};
@@ -16,6 +23,20 @@ use crate::memory::{
 
 const DEFAULT_RECALL: usize = 8;
 const MAX_RECALL: usize = 20;
+/// How long `remember` and `update` wait for a memory's vector before writing it without one.
+const INLINE_EMBED_WAIT: Duration = Duration::from_millis(250);
+
+/// A vector with the model that made it.
+type Embedding = (String, Vec<f32>);
+type InFlight = tokio::task::JoinHandle<anyhow::Result<Embedding>>;
+
+/// What the inline wait for a memory's vector came to.
+enum Embedded {
+    /// Finished in time (a vector, or why there is none), or nothing to embed with.
+    Now(Option<Embedding>, Option<String>),
+    /// Still running: the memory is written without it and the vector added when it comes.
+    Later(InFlight),
+}
 
 pub struct MemoryTool {
     pub store: Arc<MemoryStore>,
@@ -108,7 +129,11 @@ impl Tool for MemoryTool {
                 let tags = tags.unwrap_or_default();
                 let kind = args["kind"].as_str().and_then(MemoryKind::parse).unwrap_or_default();
                 let importance = args["importance"].as_f64().unwrap_or(0.5);
-                let (embedding, note) = self.embed(&embedding_text(&memory, &tags), EmbedKind::Document).await;
+                let embedded_text = embedding_text(&memory, &tags);
+                let (embedding, note, later) = match self.embed_document(embedded_text.clone()).await {
+                    Embedded::Now(embedding, note) => (embedding, note, None),
+                    Embedded::Later(task) => (None, None, Some(task)),
+                };
                 let provenance = Provenance {
                     session: Some(self.session.clone()),
                     task: self.task.lock().unwrap().as_ref().map(|t| t.0.clone()),
@@ -124,6 +149,9 @@ impl Tool for MemoryTool {
                     sensitive: sensitive.unwrap_or(false),
                     embedding,
                 })?;
+                if let Some(task) = later {
+                    self.add_vector_later(id.clone(), embedded_text, task);
+                }
                 let note = note.map(|n| format!(" ({n}; it is still found by keywords)")).unwrap_or_default();
                 ToolOutput::text(format!("Remembered as {id}.{note}"))
             }
@@ -133,12 +161,16 @@ impl Tool for MemoryTool {
                     return Ok(ToolOutput::error(format!("No memory {id}")));
                 };
                 let new_text = text("text");
-                let embedding = if new_text.is_some() || tags.is_some() {
+                let (embedding, later) = if new_text.is_some() || tags.is_some() {
                     let text = new_text.as_deref().unwrap_or(&current.text);
                     let all_tags = tags.as_deref().unwrap_or(&current.tags);
-                    self.embed(&embedding_text(text, all_tags), EmbedKind::Document).await.0
+                    let embedded_text = embedding_text(text, all_tags);
+                    match self.embed_document(embedded_text.clone()).await {
+                        Embedded::Now(embedding, _) => (embedding, None),
+                        Embedded::Later(task) => (None, Some((embedded_text, task))),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 self.store.append(&MemoryEvent::Updated {
                     id: id.clone(),
@@ -150,6 +182,9 @@ impl Tool for MemoryTool {
                     sensitive,
                     embedding,
                 })?;
+                if let Some((embedded_text, task)) = later {
+                    self.add_vector_later(id.clone(), embedded_text, task);
+                }
                 ToolOutput::text(format!("Updated {id}."))
             }
             "forget" => {
@@ -174,6 +209,41 @@ impl MemoryTool {
             Ok(embedding) => (Some(embedding), None),
             Err(error) => (None, Some(format!("embedding failed: {error:#}"))),
         }
+    }
+
+    /// The vector of a memory's `text`, waited for at most `INLINE_EMBED_WAIT`.
+    async fn embed_document(&self, text: String) -> Embedded {
+        let Some(embeddings) = self.embeddings.clone() else { return Embedded::Now(None, None) };
+        let mut task = tokio::spawn(async move { embeddings.embed_one(&text, EmbedKind::Document).await });
+        match tokio::time::timeout(INLINE_EMBED_WAIT, &mut task).await {
+            Ok(Ok(Ok(embedding))) => Embedded::Now(Some(embedding), None),
+            Ok(Ok(Err(error))) => Embedded::Now(None, Some(format!("embedding failed: {error:#}"))),
+            Ok(Err(error)) => Embedded::Now(None, Some(format!("embedding failed: {error}"))),
+            Err(_) => Embedded::Later(task),
+        }
+    }
+
+    /// Append memory `id`'s vector when `task` finishes, if the memory is still there and still
+    /// reads as `embedded_text`: a later update brings a vector of its own.
+    fn add_vector_later(&self, id: String, embedded_text: String, task: InFlight) {
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(embedding)) = task.await else { return };
+            let unchanged =
+                store.get(&id).is_some_and(|memory| embedding_text(&memory.text, &memory.tags) == embedded_text);
+            if unchanged {
+                let _ = store.append(&MemoryEvent::Updated {
+                    id,
+                    at: now(),
+                    text: None,
+                    tags: None,
+                    importance: None,
+                    emotion: None,
+                    sensitive: None,
+                    embedding: Some(embedding),
+                });
+            }
+        });
     }
 }
 

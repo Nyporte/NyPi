@@ -621,7 +621,7 @@ const PLANE_TAIL: usize = 600;
 /// How often a plane's growing text is reported, at most.
 const PLANE_EVERY: Duration = Duration::from_millis(250);
 /// Tools that only look: a plane "reads" with them and "calls" the rest.
-const LOOKS: [&str; 11] = [
+const LOOKS: [&str; 12] = [
     "read",
     "grep",
     "find",
@@ -633,6 +633,7 @@ const LOOKS: [&str; 11] = [
     "task_status",
     "inspect_task_evidence",
     "memory",
+    "web_fetch",
 ];
 
 /// Follows a plane's agent events and tells the board what it is doing (decision D88) and

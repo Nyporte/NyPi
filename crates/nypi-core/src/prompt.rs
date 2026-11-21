@@ -92,8 +92,8 @@ fn workspace_section(workspace: &TaskWorkspace) -> String {
     format!(
         "Your workspace for this task is {path}/ in your vault. brief.md is the contract you work to. findings.md is \
          your working memory: it is shown here on every turn and outlives compaction, so write to it with vault_write \
-         as you go. Before you end Done or Blocked, write {path}/report.md (Contract Check; Key Findings & \
-         Deliverables; Falsified Paths & Residual Risks, each claim with its [tN]).\n\n## brief.md\n{brief}\n\n## findings.md\n{findings}{note}",
+         as you go. When you hand back a multi-step investigation or a deliverable, write {path}/report.md: what the \
+         brief asked for and whether it is met, the results, and what is still uncertain, each claim with its [tN].\n\n## brief.md\n{brief}\n\n## findings.md\n{findings}{note}",
         path = workspace.path,
         brief = workspace.brief.trim(),
     )

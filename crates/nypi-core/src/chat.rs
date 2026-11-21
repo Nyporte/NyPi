@@ -1,7 +1,7 @@
 //! The chat module (decision D84): the information and interaction plane of a conversation,
 //! and the only part of Lucia that speaks to the user. It runs on the fast model, reads
-//! everything (Lucia's stores, the work under way, and files on the devices, quickly and
-//! never waiting on an approval, crate::introspect), and acts on nothing. What needs acting,
+//! everything (Lucia's stores, the work under way, files on the devices, and public web pages,
+//! quickly and never waiting on an approval, crate::introspect), and acts on nothing. What needs acting,
 //! deciding, or thinking through goes up to the Principal (crate::principal) with its one
 //! upward tool, `signal_principal`; the Principal comes back with a stimulus, which chat
 //! tells the user in Lucia's one voice.
@@ -303,6 +303,7 @@ pub fn start(
         focus.clone(),
         place.is_routed().then(|| place.here_name()).flatten(),
     ));
+    reads.extend(crate::introspect::web_reads(runtime.inspector(), scrubber.clone()));
     let store_tools: Vec<Arc<dyn Tool>> = runtime
         .agent
         .config

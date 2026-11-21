@@ -736,3 +736,202 @@ async fn a_steer_can_stop_the_command_a_worker_is_stuck_on() {
         principal_model.requests().into_iter().find(|ctx| first_said(ctx).starts_with("[A task settled")).unwrap();
     assert!(first_said(&review).contains("Status the worker reported: Done"), "{}", first_said(&review));
 }
+
+/// A Principal that starts one task with `start` for a signal, and reviews a settlement by
+/// telling the user.
+fn principal_starting(start: serde_json::Value) -> FauxProvider {
+    FauxProvider::answering(move |ctx| {
+        let opened = first_said(ctx);
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Handled.")
+        } else if opened.starts_with("[A task settled") {
+            tell_the_user()
+        } else {
+            FauxResponse::tool_call("p1", "start_task", start.clone())
+        })
+    })
+}
+
+/// The `10-workspaces/...` folder a text names, when it names one.
+fn workspace_named(text: &str) -> Option<String> {
+    let at = text.find("10-workspaces/")?;
+    Some(text[at..].split(|c: char| c == '/' || c.is_whitespace()).take(2).collect::<Vec<_>>().join("/"))
+}
+
+/// A `direct` task that settles Done goes to the user through chat with no review (decision
+/// D105): no activation but the one that started it, its answer scrubbed of secrets, the task
+/// let go, and a line in the decision journal. A quick instruction gets no workspace and none
+/// of the conversation.
+#[tokio::test]
+async fn a_direct_task_that_settles_done_reaches_the_user_without_a_review() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://weather/key").unwrap(), "sk-weather-5521-value").unwrap();
+    // A plain reply, with no status line: Done under the default settings.
+    let worker = FauxProvider::answering(|_| {
+        Some(FauxResponse::text("Tomorrow is sunny, 21 C (asked with key sk-weather-5521-value)."))
+    });
+    let principal_model = principal_starting(json!({
+        "instruction": "Look up tomorrow's weather at api.example.com.",
+        "workspace": false,
+        "review_policy": "direct",
+    }));
+    let chat_model = phrasing_chat();
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    chat.principal().wake(signal("What is the weather tomorrow?", None));
+    let (mut reviewed, mut told) = (None, None);
+    while reviewed.is_none() || told.is_none() {
+        match next(&mut events).await {
+            ModuleEvent::Reviewed { accepted, said, round, .. } => reviewed = Some((accepted, said, round)),
+            ModuleEvent::Replied { text, stimulus: true, .. } => told = Some(text),
+            _ => {}
+        }
+    }
+    assert_eq!(reviewed, Some((true, true, 0)), "through, and told by chat rather than shown raw");
+    let told = told.unwrap();
+    assert!(told.starts_with("Look up tomorrow's weather at api.example.com. / Tomorrow is sunny, 21 C"), "{told}");
+    let asked = format!("{:?}", chat_model.requests());
+    assert!(!asked.contains("sk-weather-5521-value"), "the answer is scrubbed before chat sees it");
+    assert!(chat.pool().views().is_empty(), "the task is let go");
+    // One activation in all, the one that started the task; the Principal never read the result.
+    let created = activation_lines(&paths).into_iter().filter(|line| line.state == "created").count();
+    assert_eq!(created, 1);
+    assert!(!principal_model.requests().iter().any(|ctx| first_said(ctx).starts_with("[A task settled")));
+    let decisions = DecisionJournal::new(&paths).load();
+    let delivered = decisions.iter().find(|d| d.trigger_kind == "taskDelivered").expect("a line of it");
+    assert!(delivered.stimulated_chat && delivered.disposition == "delivered_direct", "{delivered:?}");
+    // The instruction was enough: no workspace, and none of the conversation.
+    let given = last_said(&worker.requests()[0]);
+    assert!(!given.contains("<conversation_context>") && !given.contains("10-workspaces/"), "{given}");
+    let made = std::fs::read_dir(home.path().join("vault/10-workspaces")).map(|dir| dir.count()).unwrap_or(0);
+    assert_eq!(made, 0, "nothing is left in the vault");
+}
+
+/// A `direct` task that wrote a report has its report delivered, not its closing line.
+#[tokio::test]
+async fn a_direct_task_with_a_report_delivers_the_report() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let worker = FauxProvider::answering(|ctx| {
+        let workspace = workspace_named(&last_said(ctx)).unwrap_or_default();
+        Some(if tool_results(ctx) == 0 {
+            FauxResponse::tool_call(
+                "w1",
+                "vault_write",
+                json!({ "path": format!("{workspace}/report.md"), "content": "Three mirrors answer; the fastest is the second." }),
+            )
+        } else {
+            FauxResponse::text("Done: the report is written.")
+        })
+    });
+    let principal_model = principal_starting(json!({
+        "instruction": "Find which mirror answers fastest.",
+        "workspace": true,
+        "review_policy": "direct",
+    }));
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    chat.principal().wake(signal("Which mirror is fastest?", None));
+    let told = loop {
+        if let ModuleEvent::Replied { text, stimulus: true, .. } = next(&mut events).await {
+            break text;
+        }
+    };
+    assert!(told.ends_with("/ Three mirrors answer; the fastest is the second."), "{told}");
+    assert!(!principal_model.requests().iter().any(|ctx| first_said(ctx).starts_with("[A task settled")));
+}
+
+/// A `direct` task that fails is the Principal's to recover from (decision D105): it is
+/// reviewed at once, as an immediate one is.
+#[tokio::test]
+async fn a_direct_task_that_fails_wakes_the_principal() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Failed: the weather service refused it.")));
+    let principal_model = principal_starting(json!({
+        "instruction": "Look up tomorrow's weather at api.example.com.",
+        "review_policy": "direct",
+    }));
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    chat.principal().wake(signal("What is the weather tomorrow?", None));
+    let (mut reviewed, mut told) = (None, None);
+    while reviewed.is_none() || told.is_none() {
+        match next(&mut events).await {
+            ModuleEvent::Reviewed { accepted, said, .. } => reviewed = Some((accepted, said)),
+            ModuleEvent::Replied { text, stimulus: true, .. } => told = Some(text),
+            _ => {}
+        }
+    }
+    assert_eq!(reviewed, Some((true, true)));
+    assert_eq!(told.as_deref(), Some("The files are counted / Three files."), "the review's words, not the task's");
+    let review = principal_model.requests().into_iter().find(|ctx| first_said(ctx).starts_with("[A task settled"));
+    let review = first_said(&review.expect("the Principal reviewed it"));
+    assert!(review.contains("Status the worker reported: Failed"), "{review}");
+    assert!(review.contains("The worker's reply:\nFailed: the weather service refused it."), "{review}");
+    assert!(!review.contains("wrote no report.md"), "{review}");
+    let decisions = DecisionJournal::new(&paths).load();
+    assert!(decisions.iter().any(|d| d.trigger_kind == "taskSettled"), "{decisions:?}");
+    assert!(!decisions.iter().any(|d| d.trigger_kind == "taskDelivered"), "{decisions:?}");
+}
+
+/// Workspaces are the Principal's to choose (decision D105), and so is the conversation: a
+/// quick instruction gets neither, `workspace: true` gets a workspace, a `done_when` gets one
+/// unless declined, and a topic alone still carries the user's words (decision D82).
+#[tokio::test]
+async fn workspaces_and_the_conversation_go_only_to_tasks_that_need_them() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: done.")));
+    let call = |id: &str, arguments: serde_json::Value| FauxStep::ToolCall {
+        id: id.into(),
+        name: "start_task".into(),
+        arguments,
+    };
+    let starts = vec![
+        call("s1", json!({ "instruction": "quick-lookup of the time in Tokyo" })),
+        call("s2", json!({ "instruction": "declined-workspace check", "done_when": "it answers", "workspace": false })),
+        call("s3", json!({ "instruction": "asked-workspace refactor of the parser", "workspace": true })),
+        call("s4", json!({ "topic": "topic-only fix of the importer", "done_when": "the import test passes" })),
+        call("s5", json!({ "instruction": "quoted-words summary", "include_conversation": true })),
+    ];
+    let principal_model = FauxProvider::answering(move |ctx| {
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Started them.")
+        } else {
+            FauxResponse { steps: starts.clone(), stop_reason: StopReason::ToolUse, error: None }
+        })
+    });
+    let settings = json!({ "sandbox": "off", "tasks": { "maxConcurrent": 5 } });
+    std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    chat.principal().wake(signal("Please fix the importer the way I said", None));
+    until("every task asked its worker", || worker.requests().len() >= 5).await;
+    let given = |marker: &str| {
+        worker.requests().iter().map(last_said).find(|said| said.contains(marker)).unwrap_or_else(|| panic!("{marker}"))
+    };
+    let conversation = "<conversation_context>\nUser: Please fix the importer the way I said";
+    for marker in ["quick-lookup", "declined-workspace"] {
+        let text = given(marker);
+        assert!(workspace_named(&text).is_none() && !text.contains("<conversation_context>"), "{text}");
+    }
+    let asked = given("asked-workspace");
+    assert!(!asked.contains("<conversation_context>"), "{asked}");
+    let asked_at = workspace_named(&asked).expect("asked for, so made");
+    let brief = std::fs::read_to_string(home.path().join("vault").join(&asked_at).join("brief.md")).unwrap();
+    assert!(!brief.contains("## Done when"), "no placeholder for what was not stated: {brief}");
+    assert!(!asked.contains("append a `## Done when`"), "the worker is not told to set it: {asked}");
+    let topic = given("topic-only");
+    assert!(topic.contains(conversation), "a topic alone carries the user's words: {topic}");
+    let topic_at = workspace_named(&topic).expect("done_when stated, so made");
+    let brief = std::fs::read_to_string(home.path().join("vault").join(&topic_at).join("brief.md")).unwrap();
+    assert!(brief.contains("## Done when\nthe import test passes"), "{brief}");
+    let quoted = given("quoted-words");
+    assert!(quoted.contains(conversation) && workspace_named(&quoted).is_none(), "{quoted}");
+    let made = std::fs::read_dir(home.path().join("vault/10-workspaces")).unwrap().count();
+    assert_eq!(made, 2, "only the two that needed one");
+}

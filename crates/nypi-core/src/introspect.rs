@@ -5,13 +5,17 @@
 //!
 //! Only reading. Each tool here wraps the worker's own and lets through only the actions that
 //! read; anything else is refused with a result that says the Principal does it. No tool here
-//! reaches the network or changes a store, so the chat module still holds nothing that acts.
+//! changes a store, so the chat module still holds nothing that acts.
 //!
 //! Since decision D84 chat also reads files on the devices (`read`, `grep`, `find`, `ls`),
 //! through the conversation's place and at the owner's focus, under three guards that keep a
 //! read from ever holding the owner up: the Inspector's guard and approval policy are judged
 //! before the call, and a read that would ask the owner is refused at once instead of asking;
 //! the call has 1.5 seconds; and what it returns is cut to 4,000 characters.
+//!
+//! Since decision D105 chat also reads the public web with `web_fetch` (tools/web_fetch.rs):
+//! GET only, public addresses only, no credentials, 3.5 seconds and 6,000 characters, scrubbed
+//! of secrets; judged like a device read and refused at once where it would need approval.
 
 use std::sync::Arc;
 
@@ -38,9 +42,10 @@ const READ_ONLY: [(&str, &[&str], Option<usize>); 7] = [
 /// Whether a call of store tool `name` with `arguments` only reads (decision D87: any other
 /// call changes a store).
 pub fn reads_only(name: &str, arguments: &Value) -> bool {
-    READ_ONLY.iter().any(|(tool, actions, _)| {
-        *tool == name && (actions.is_empty() || arguments["action"].as_str().is_some_and(|a| actions.contains(&a)))
-    })
+    WEB_READS.contains(&name)
+        || READ_ONLY.iter().any(|(tool, actions, _)| {
+            *tool == name && (actions.is_empty() || arguments["action"].as_str().is_some_and(|a| actions.contains(&a)))
+        })
 }
 
 /// How long a device read of chat's may take.
@@ -49,6 +54,43 @@ pub const DEVICE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 pub const DEVICE_READ_CHARS: usize = 4000;
 /// The device tools chat reads with.
 pub const DEVICE_READS: [&str; 4] = ["read", "grep", "find", "ls"];
+/// The web tools chat reads with (decision D105).
+pub const WEB_READS: [&str; 1] = ["web_fetch"];
+
+/// Chat's quick read of the public web (decision D105): `web_fetch` at chat's limits, scrubbed
+/// with `scrubber`, judged by `inspector` and never asked about.
+pub fn web_reads(
+    inspector: Arc<crate::inspector::Inspector>,
+    scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+) -> Vec<Arc<dyn Tool>> {
+    let inner: Arc<dyn Tool> = Arc::new(crate::tools::web_fetch::WebFetchTool::for_chat(scrubber));
+    vec![Arc::new(Unasked { inner, inspector }) as Arc<dyn Tool>]
+}
+
+/// A tool of chat's that the Inspector judges before the call and that never waits for the
+/// user: what would need approval is refused at once, as a result chat can act on.
+struct Unasked {
+    inner: Arc<dyn Tool>,
+    inspector: Arc<crate::inspector::Inspector>,
+}
+
+#[async_trait]
+impl Tool for Unasked {
+    fn definition(&self) -> ToolDefinition {
+        self.inner.definition()
+    }
+
+    async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+        let name = self.inner.definition().name;
+        match self.inspector.allowed_unasked(&name, &arguments) {
+            Ok(()) => self.inner.execute(arguments, ctx).await,
+            Err(why) if why.contains("requires approval") => Ok(ToolOutput::error(format!(
+                "{name} would need the user's approval here; signal the Principal to have a worker do it"
+            ))),
+            Err(why) => Ok(ToolOutput::error(why)),
+        }
+    }
+}
 
 /// Chat's time-boxed reads of `tools` (the worker's device tools), judged by `inspector`, at
 /// the owner's `focus` (decision D84). `here` is the name of the computer the hub runs on, when
@@ -159,7 +201,7 @@ impl Tool for TimeBoxed {
 
 /// The tool names chat may look things up with.
 pub fn names() -> Vec<&'static str> {
-    READ_ONLY.iter().map(|(name, _, _)| *name).collect()
+    READ_ONLY.iter().map(|(name, _, _)| *name).chain(WEB_READS).collect()
 }
 
 /// Chat's read-only view of `tools` (the worker's): the ones in `READ_ONLY` that the runtime
@@ -318,5 +360,33 @@ mod tests {
         let output = tool.execute(json!({ "path": "big.log" }), ctx()).await.unwrap();
         let text = nypi_ai::text_of(&output.content);
         assert!(!output.is_error && text.chars().count() < DEVICE_READ_CHARS + 100, "{}", text.chars().count());
+    }
+
+    #[tokio::test]
+    async fn chats_web_read_is_quick_and_refused_at_once_where_it_would_be_asked_about() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let inspector = |approval: &ApprovalSettings| {
+            let protected = Protected::from_parts(home.path(), None, Vec::new(), vec![paths.auth()]);
+            let guard = Guard::new(&paths, home.path(), protected, false);
+            let (alerts, _) = tokio::sync::mpsc::unbounded_channel();
+            Arc::new(Inspector::new(&paths, "s", approval, alerts, guard))
+        };
+        let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(home.path()));
+        let quick = web_reads(inspector(&ApprovalSettings::default()), scrubber.clone()).remove(0);
+        assert_eq!(quick.definition().name, "web_fetch");
+        assert!(quick.definition().description.contains("3.5 seconds"));
+        assert!(reads_only("web_fetch", &json!({ "url": "https://api.example.com/" })));
+        // Judged and let through: refused by the tool itself, a private address never reached.
+        let output = quick.execute(json!({ "url": "https://10.0.0.1/" }), ctx()).await.unwrap();
+        assert!(output.is_error && nypi_ai::text_of(&output.content).contains("private"));
+
+        let listed = ApprovalSettings { tools: vec!["web_fetch".into()], ..Default::default() };
+        let asked = web_reads(inspector(&listed), scrubber).remove(0);
+        let started = Instant::now();
+        let output = asked.execute(json!({ "url": "https://api.example.com/" }), ctx()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500), "nothing waited for an answer");
+        let text = nypi_ai::text_of(&output.content);
+        assert!(output.is_error && text.contains("signal the Principal"), "{text}");
     }
 }

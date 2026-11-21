@@ -121,26 +121,35 @@ impl Tool for TaskTool {
             TaskAction::Start => (
                 "start_task",
                 "Hand a task to a worker, which has a strong model and every tool (files, the shell, the network, \
-                 devices). Give it in one sentence as `topic`: the user's conversation handed to you is attached \
-                 verbatim, with where they are. Add `instruction` for what the conversation does not say, \
-                 `done_when` when you know what will show it is done (otherwise the worker sets it in the task's \
-                 workspace and you review against that), and `bounds`, `folder`, `device` only when needed. Several \
-                 tasks may work at once. Returns the task's id.",
+                 devices). Give it in one sentence as `topic`: with `topic` alone, the user's conversation handed \
+                 to you is attached verbatim, with where they are. A self-contained `instruction` goes without the \
+                 conversation unless `include_conversation` is true. Match the brief to the work: a quick lookup \
+                 needs a one- or two-sentence instruction and `review_policy: direct`; multi-step or risky work \
+                 needs `workspace: true`, `done_when`, and `bounds`. Give `folder` and `device` only when needed. \
+                 Several tasks may work at once. Returns the task's id.",
                 json!({
                     "type": "object",
                     "properties": {
                         "topic": { "type": "string", "description": "The task in one sentence" },
                         "title": { "type": "string", "description": "A few words naming the task" },
-                        "instruction": { "type": "string", "description": "What the conversation does not say; optional" },
+                        "instruction": { "type": "string", "description": "The task in a few self-contained sentences; optional. With it, the conversation goes along only with include_conversation" },
                         "done_when": { "type": "string", "description": "The proof needed before it counts as done; optional" },
+                        "workspace": {
+                            "type": "boolean",
+                            "description": "Create a 10-workspaces/ folder in the vault for working notes on multi-step research or engineering work. Omit or set false for quick lookups and short tasks. Without it, a task with done_when gets one."
+                        },
+                        "include_conversation": {
+                            "type": "boolean",
+                            "description": "Attach recent verbatim chat turns when the worker needs the user's exact phrasing. Defaults to true when only `topic` is given, false when `instruction` is provided."
+                        },
                         "bounds": { "type": "string", "description": "Where to stop, beyond the usual boundaries" },
                         "folder": { "type": "string", "description": "Folder to work in, when not where the user is" },
                         "device": { "type": "string", "description": "Device that folder is on, when not this computer" },
                         "goal": { "type": "string", "description": "The goal (g-...) this task advances: its project plan is shown to the worker" },
                         "review_policy": {
                             "type": "string",
-                            "enum": ["immediate", "batch_unless_failed"],
-                            "description": "immediate (the default): review it as soon as it settles. batch_unless_failed: when it settles Done while tasks for the same goal (or started by this activation) still work, review it with them (a Blocked or Failed one is reviewed at once)"
+                            "enum": ["immediate", "batch_unless_failed", "direct"],
+                            "description": "immediate (the default): review it as soon as it settles. batch_unless_failed: when it settles Done while tasks for the same goal (or started by this activation) still work, review it with them (a Blocked or Failed one is reviewed at once). direct: for a quick lookup whose answer needs no review; when it settles Done, its answer goes straight to chat to tell the user, and you are not woken (a Blocked or Failed one is reviewed at once)"
                         }
                     }
                 }),
@@ -220,18 +229,24 @@ impl Tool for TaskTool {
                     let review_policy = match args["review_policy"].as_str() {
                         None | Some("immediate") => crate::task_pool::ReviewPolicy::Immediate,
                         Some("batch_unless_failed") => crate::task_pool::ReviewPolicy::BatchUnlessFailed,
+                        Some("direct") => crate::task_pool::ReviewPolicy::Direct,
                         Some(other) => {
                             return Ok(ToolOutput::error(format!(
-                                "review_policy is immediate or batch_unless_failed, not {other}"
+                                "review_policy is immediate, batch_unless_failed, or direct, not {other}"
                             )));
                         }
                     };
+                    // A self-contained instruction goes lean (decision D105); a topic alone leans
+                    // on the user's own words (decision D82).
+                    let with_conversation = args["include_conversation"].as_bool().unwrap_or(instruction.is_none());
+                    let direct = review_policy == crate::task_pool::ReviewPolicy::Direct;
                     let brief = TaskBrief {
                         review_policy,
                         goal,
                         spawned_by_activation: Some(current.id.clone()).filter(|id| !id.is_empty()),
                         title: text("title").unwrap_or_default(),
-                        conversation: current.conversation.clone(),
+                        conversation: current.conversation.clone().filter(|_| with_conversation),
+                        workspace: args["workspace"].as_bool(),
                         topic: topic.unwrap_or_default(),
                         instruction: instruction.unwrap_or_default(),
                         done_when: text("done_when").unwrap_or_default(),
@@ -256,8 +271,14 @@ impl Tool for TaskTool {
                                 .map(|w| format!(" Its workspace is {w}/ in the vault."))
                                 .unwrap_or_default();
                             let beside = if begun.beside { " It works beside the task already running." } else { "" };
+                            let review = if direct {
+                                "If it settles Done, chat tells the user its answer; you review it only if it is \
+                                 Blocked or Failed."
+                            } else {
+                                "You review it when it settles."
+                            };
                             ToolOutput::text(format!(
-                                "Started task {} (pulse {}).{workspace}{beside} You review it when it settles.",
+                                "Started task {} (pulse {}).{workspace}{beside} {review}",
                                 begun.task, begun.pulse
                             ))
                             .with_details(json!({ "task": begun.task, "workspace": begun.workspace }))

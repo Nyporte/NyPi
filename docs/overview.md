@@ -279,6 +279,14 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **审计与观测**：审计日志每条记录一次写入、同一目录全进程共用一把锁，不记录工具的中间输出；`task_status` / `tasks_inspect` 显示运行中命令的已用时间与最新几行输出；`steer_task` 可加 `interrupt_current_tool` 只打断当前命令而不取消任务。
 - **入口与通知**：通过入口只是"看一眼"（`GET`/`HEAD`）的浏览器只得到静态门页，不产生加入请求也不占配额，点击"Request access"（`POST /pair`）才发起；看板或 `NyPi.app` 正在观看时，对话回复不再作为"你不在时"的通知推送。资产管理者在线上统一写作 `"user"`（仍可读旧的 `"owner"`）。
 
+### 2c. 按分量做事（D105，"苦涩的教训"）
+安全、隔离、脱敏与审计继续由 Rust 代码强制；任务该有多少仪式交给模型判断：
+- **工作区按需**：只有 `start_task` 指定 `workspace: true`，或写明 `done_when` 且未设 `workspace: false` 时，才在金库建 `10-workspaces/`；`brief.md` 不再强制补写 `## Done when`。`<conversation_context>` 默认只随仅给 `topic` 的任务附带（`include_conversation` 可改）。
+- **不再强制报告与状态行**：`tasks.requireReport` 与 `enforceStatusLine` 默认关闭；普通回复直接视为 `Done`，不追加模型轮次也不告警；只有受阻、失败或待续时才需要状态行。
+- **直达交付**：`review_policy: "direct"` 的任务完成（Done）后直接把（脱敏、截断到 6,000 字的）结果交给 `Chat` 告诉用户，不再唤醒 `Principal` 审阅；受阻或失败仍立即唤醒 `Principal`。
+- **Chat 的 `web_fetch`**：只读查询公共网页/API（天气、文档、包信息）：仅 `GET` 与 `https://`，URL 不得含凭证，解析出的每个地址都必须是公网单播（拒绝回环、私网、链路本地/云元数据、CGNAT、文档与保留段，IPv6 同理），并把校验过的地址钉死用于连接，最多 3 次重定向且每跳重验，不带 Cookie 与认证，Chat 中 3.5 秒、6,000 字上限（工人 15 秒、24,000 字），最多读 256 KB，HTML 转纯文本并脱敏；需审批的调用在 Chat 中直接拒绝而不等待。
+- **记忆与 `bash`**：`memory` 的 `remember` / `update` 最多等嵌入 250 毫秒，超时先写入（可按词、标签、时间检索），嵌入稍后在后台补上；`bash` 只在输出增长时才上报进度。
+
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。
 - **离线故障沙盒基准评测（`nypi eval`）**：在临时隔离目录与本地 `FaultServer` 上运行 16 道故障与协作考题（12 道执行阻碍题 + 4 道三层配合题：模糊目标预探、未验证修改拦截、并行检查汇总、快速查询留存 `Chat`），支持单层 Worker 与 `--three-planes` 三层全链路模式，不听模型自报状态，只按磁盘与服务端真实结果打分。

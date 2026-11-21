@@ -13,6 +13,7 @@ mod read;
 pub mod schedule;
 mod self_prompt;
 pub mod truncate;
+pub mod web_fetch;
 mod write;
 
 use std::collections::HashMap;
@@ -32,12 +33,25 @@ pub use self_prompt::SelfPromptTool;
 pub use write::WriteTool;
 
 /// Names of the tools enabled by default: Pi's default set plus the self-prompt layer and goals.
-pub const DEFAULT_TOOLS: [&str; 11] =
-    ["read", "bash", "edit", "write", "self_prompt", "goals", "memory", "schedule", "vault", "assets", "http_request"];
+pub const DEFAULT_TOOLS: [&str; 12] = [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "self_prompt",
+    "goals",
+    "memory",
+    "schedule",
+    "vault",
+    "assets",
+    "http_request",
+    "web_fetch",
+];
 /// `memory` needs the runtime (store, task, embedder), so the runtime builds it, not `create_tools`.
 /// `vault` stands for the six `vault_*` tools and `assets` for `asset_manage` (nypi-vault); the
-/// runtime builds those and `http_request` too, since they need its stores.
-pub const ALL_TOOLS: [&str; 14] = [
+/// runtime builds those and `http_request` too, since they need its stores, and `web_fetch`,
+/// which scrubs with the secret store of its home.
+pub const ALL_TOOLS: [&str; 15] = [
     "read",
     "bash",
     "edit",
@@ -52,6 +66,7 @@ pub const ALL_TOOLS: [&str; 14] = [
     "vault",
     "assets",
     "http_request",
+    "web_fetch",
 ];
 
 /// Build the named tools, rooted at `cwd`; `self_prompt_path` backs the `self_prompt` tool.
@@ -145,6 +160,7 @@ pub fn prompt_contribution(name: &str) -> Option<(&'static str, &'static [&'stat
             ],
         ),
         "http_request" => ("One HTTP request, with a credential used on your behalf by handle (auth), never seen", &[]),
+        "web_fetch" => ("Read one public https:// page or API as text (GET only, no credentials)", &[]),
         "goals" => (
             "Read and update the user's goals (versioned)",
             &[

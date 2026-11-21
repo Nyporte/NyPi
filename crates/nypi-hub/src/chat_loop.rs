@@ -662,7 +662,11 @@ mod tests {
         ]);
         // The Principal starts the task chat signalled.
         let principal = FauxProvider::new(vec![
-            FauxResponse::tool_call("p1", "start_task", json!({ "instruction": "Push the release branch." })),
+            FauxResponse::tool_call(
+                "p1",
+                "start_task",
+                json!({ "instruction": "Push the release branch.", "include_conversation": true }),
+            ),
             FauxResponse::text("Started the push."),
         ]);
         // The worker's first step waits for an approval, so chat can be asked meanwhile.

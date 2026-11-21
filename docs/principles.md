@@ -78,14 +78,17 @@ are biased decisions.
 This is the most serious failure mode. A task must never stop silently. A run ends in exactly one of these states, and
 the user is told which one:
 
-- **Done**: here is the result, the evidence, and the next step Lucia proposes or is already taking.
+- **Done**: here is the result; for larger work, also the evidence and the next step Lucia proposes or is already
+  taking.
 - **Blocked on the user**: here is the specific decision or resource needed.
 - **Failed**: here is what went wrong, what was tried, and the recovery plan.
 - **Continuing**: here is what is running, its expected completion, and when the next report comes.
 
-Ending on a bare conclusion is a defect. Every report closes with a plan, a question, or a request. Lucia keeps
-short-, medium-, and long-term goals and keeps advancing them: generate ideas, plan, execute, review, report, and repeat.
-Frequent reporting is welcome.
+A report is as large as the work behind it (decision D105). A plain answer to a plain question is a complete Done;
+it needs no status line and no next step tacked on. Multi-step work reports its evidence and what comes next. A run
+that is not Done always says so, with what is needed, what went wrong, or when she will be back: what must never
+happen is a stop that looks like an end. Lucia keeps short-, medium-, and long-term goals and keeps advancing them:
+generate ideas, plan, execute, review, report, and repeat. Frequent reporting is welcome.
 
 Mechanism: every task is a record in the task ledger with an owner, a state, and a heartbeat. A watchdog pulse flags any
 task that is not in a terminal state and has no heartbeat as `Stalled`, raises an alert, and resumes or escalates it.
@@ -93,8 +96,9 @@ See [architecture.md](architecture.md#task-ledger-and-watchdog). Status: since M
 written before it starts; a task cut off by a crash resumes when its session is opened again, and `nypi tasks` shows
 them all. A watchdog marks silent tasks `Stalled` and alerts, resumes tasks of dead processes in
 the background, and fails tasks that cannot go on. Since M2,
-every run ends with a status in code: it is read from the reply, asked for once when missing, or derived from how the
-run stopped. Runs with no progress for 10 minutes raise a stall notice, repeated while the quiet lasts, and long runs
+every run ends with a status in code: it is read from the reply or derived from how the run stopped (a reply that
+ends normally without one is Done; asking once for a missing status line is a setting, off by default since D105).
+Runs with no progress for 10 minutes raise a stall notice, repeated while the quiet lasts, and long runs
 report their status.
 
 Since decisions D57 to D60 the chain holds with the terminal closed. "Continuing" stands only with a schedule that

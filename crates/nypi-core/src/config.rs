@@ -271,7 +271,9 @@ pub struct Settings {
     pub append_system_prompt: Option<String>,
     /// MCP servers to start, keyed by name (Claude Desktop / Cursor format).
     pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
-    /// Ask once for the status line when a reply ends without one (principle B6).
+    /// Ask once for the status line when a reply ends without one (principle B6). Off by
+    /// default (decision D105): such a reply is taken as Done, with no extra turn and no
+    /// warning; a stated Blocked, Failed, or Continuing is read as before.
     pub enforce_status_line: bool,
     /// How often a run that ends `Continuing` without a schedule to bring it back is told to go
     /// on, before it is reported as Blocked (decision D59). 0 accepts the word as given.
@@ -786,8 +788,9 @@ pub struct TaskSettings {
     /// How many times the principal may send a settled task back before reporting it as it is.
     pub max_review_rounds: u32,
     /// Whether a task with a workspace that ends Done or Blocked without a `report.md` citing
-    /// its tool results is nudged once to write one (decision D87): `auto` (scripted test
-    /// models only with `always`), `always`, or `off`.
+    /// its tool results is nudged once to write one (decision D87): `off` (the default since
+    /// decision D105: the worker writes one when the work calls for it), `auto` (not for
+    /// scripted test models), or `always`.
     pub require_report: ReviewMode,
     /// How long a `batch_unless_failed` task that settled Done waits for its siblings before
     /// it is reviewed anyway.
@@ -799,7 +802,7 @@ impl Default for TaskSettings {
         TaskSettings {
             max_concurrent: 4,
             max_review_rounds: 2,
-            require_report: ReviewMode::Auto,
+            require_report: ReviewMode::Off,
             batch_hold_seconds: 60,
         }
     }
@@ -904,7 +907,7 @@ impl Default for Settings {
             skill_paths: Vec::new(),
             append_system_prompt: None,
             mcp_servers: Default::default(),
-            enforce_status_line: true,
+            enforce_status_line: false,
             max_continuations: 3,
             stuck_minutes: 30.0,
             sandbox: Default::default(),

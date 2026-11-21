@@ -750,6 +750,10 @@ impl Runtime {
         if wants("http_request") {
             tools.push(Arc::new(crate::tools::http_request::HttpRequestTool { home: paths.home.clone(), store: None }));
         }
+        if wants("web_fetch") {
+            let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
+            tools.push(Arc::new(crate::tools::web_fetch::WebFetchTool::for_worker(scrubber)));
+        }
         if tool_names.iter().any(|t| t == "schedule") {
             tools.push(Arc::new(crate::tools::schedule::ScheduleTool {
                 store: Arc::new(

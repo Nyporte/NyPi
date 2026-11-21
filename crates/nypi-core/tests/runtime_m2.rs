@@ -23,9 +23,15 @@ fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) 
     .unwrap()
 }
 
+/// Ask for the status line when a reply has none: off by default since decision D105.
+fn enforce_status_line(home: &std::path::Path) {
+    std::fs::write(home.join("settings.json"), json!({ "enforceStatusLine": true }).to_string()).unwrap();
+}
+
 #[tokio::test]
 async fn a_reply_without_status_line_gets_one_nudge() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    enforce_status_line(home.path());
     let faux = FauxProvider::new(vec![
         FauxResponse::text("The answer is 42."),
         FauxResponse::text("Done: answered the question. Next: none needed."),
@@ -45,6 +51,7 @@ async fn a_reply_without_status_line_gets_one_nudge() {
 #[tokio::test]
 async fn a_stated_status_needs_no_nudge_and_an_ignored_nudge_is_not_repeated() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    enforce_status_line(home.path());
     let faux = FauxProvider::new(vec![
         FauxResponse::text("Checked it.\n\nBlocked: I need the deploy key."),
         FauxResponse::text("Here you go."),
@@ -59,6 +66,27 @@ async fn a_stated_status_needs_no_nudge_and_an_ignored_nudge_is_not_repeated() {
     let outcome = runtime.prompt("again", &tx).await.unwrap();
     assert!(outcome.status.synthesized);
     assert_eq!(faux.requests().len(), 3, "one nudge, then the harness derives the status");
+}
+
+/// Under the default settings a plain reply is Done (decision D105): one request, no nudge, and
+/// no warning that it gave no status line.
+#[tokio::test]
+async fn by_default_a_plain_reply_is_done_in_one_request_without_a_warning() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faux = FauxProvider::new(vec![FauxResponse::text("The answer is 42.")]);
+    let mut runtime = runtime(home.path(), work.path(), &faux);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let outcome = runtime.prompt("question", &tx).await.unwrap();
+    assert_eq!((outcome.status.kind, outcome.status.synthesized), (StatusKind::Done, true));
+    assert_eq!(outcome.answer, "The answer is 42.");
+    assert_eq!(faux.requests().len(), 1);
+    let mut raised = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let nypi_core::runtime::RuntimeEvent::Alert { alert } = event {
+            raised.push(alert.message);
+        }
+    }
+    assert!(!raised.iter().any(|message| message.contains("status line")), "{raised:?}");
 }
 
 #[tokio::test]

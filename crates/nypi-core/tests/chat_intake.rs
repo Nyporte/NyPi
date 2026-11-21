@@ -119,6 +119,7 @@ fn principal_that_delegates() -> FauxProvider {
             let report = opened
                 .split("The worker's report:\n")
                 .nth(1)
+                .or_else(|| opened.split("The worker's reply:\n").nth(1))
                 .unwrap_or_default()
                 .lines()
                 .next()
@@ -132,7 +133,8 @@ fn principal_that_delegates() -> FauxProvider {
         } else {
             let topic =
                 opened.lines().find_map(|line| line.strip_prefix("Topic: ")).unwrap_or("the request").to_string();
-            FauxResponse::tool_call("p1", "start_task", json!({ "topic": topic }))
+            // A workspace is asked for by name (decision D105): a topic alone no longer makes one.
+            FauxResponse::tool_call("p1", "start_task", json!({ "topic": topic, "workspace": true }))
         })
     })
 }
@@ -148,7 +150,7 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
     let worker_model = FauxProvider::answering(|ctx| {
         let workspace = workspace_in(&seen(ctx)).expect("the worker is told its workspace");
         Some(match tool_results(ctx) {
-            // On its first step it says what will show the task is done.
+            // On its first step it says what will show the task is done, unasked.
             0 => FauxResponse::tool_call(
                 "w1",
                 "vault_write",
@@ -199,7 +201,7 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
     assert!(given.starts_with("Topic: Fix the importer panic shown above"), "{given}");
     assert!(given.contains("<conversation_context>") && given.contains(&trace), "{given}");
     assert!(given.contains("You: That trace points at the importer's merge.") && given.contains("User: fix it"));
-    assert!(given.contains("append a `## Done when` section"), "the worker is asked to set it: {given}");
+    assert!(!given.contains("append a `## Done when` section"), "the worker is not told to (D105): {given}");
     // The brief in the vault holds the conversation, and what the worker set.
     let workspace = workspace_in(&seen(first)).unwrap();
     let brief = std::fs::read_to_string(home.path().join("vault").join(&workspace).join("brief.md")).unwrap();
@@ -274,6 +276,7 @@ async fn chat_reads_everything_changes_nothing_and_hands_up_what_it_found() {
         "vault_list",
         "vault_read",
         "vault_search",
+        "web_fetch",
     ];
     expected.sort();
     assert_eq!(tools, expected, "lookups and one way up, and nothing that acts");

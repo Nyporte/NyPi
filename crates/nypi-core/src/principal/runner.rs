@@ -2,7 +2,9 @@
 //! that runs, suspension and resumption, the four rings of its context (the system prompt, the
 //! situational radar, the briefing pack, its transcript), retries of a reply that failed with a
 //! transient error, the disposition nudge, and how each ends in the decision journal (a review
-//! that failed is held and run once more, then the user is told what the task reported).
+//! that failed is held and run once more, then the user is told what the task reported). A
+//! `direct` task that settled Done is no activation at all: its answer goes to chat as it comes
+//! (decision D105).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -196,6 +198,13 @@ impl Runner {
 
     /// Take a wake into the queue, by priority, as long as there is room.
     pub(super) fn enqueue(&mut self, wake: Wake) {
+        // A `direct` task's Done needs no review: chat tells the user now (decision D105).
+        if let Trigger::TaskSettled(settled) = &wake.trigger
+            && settled.brief.review_policy == crate::task_pool::ReviewPolicy::Direct
+            && settled.done()
+        {
+            return self.deliver_direct(&wake.id, settled);
+        }
         let activation = Activation::of(wake);
         self.logs.event(
             &activation.id,
@@ -219,6 +228,60 @@ impl Runner {
             return;
         }
         self.insert(activation);
+    }
+
+    /// A `direct` task that settled Done (decision D105): let go of it, and hand its answer
+    /// (its `report.md` when it wrote one, else its final reply), scrubbed, to chat as a result
+    /// for the user, without an activation. The decision journal keeps a line of it, so the
+    /// next activation's radar and the board show it was told.
+    fn deliver_direct(&self, id: &str, settled: &Settled) {
+        let report = match (self.parts.vault.as_deref(), settled.workspace.as_deref()) {
+            (Some(vault), Some(workspace)) => vault
+                .read(&format!("{workspace}/{}", crate::evidence::REPORT_FILE))
+                .ok()
+                .filter(|text| !text.trim().is_empty()),
+            _ => None,
+        };
+        let answer = self.parts.scrubber.scrub(report.as_deref().unwrap_or(&settled.answer).trim());
+        let cut = answer.chars().count() > crate::evidence::REPORT_CHARS;
+        let mut must_convey = vec![if cut {
+            format!("{}… [cut]", answer.chars().take(crate::evidence::REPORT_CHARS).collect::<String>())
+        } else {
+            answer
+        }];
+        if cut {
+            must_convey.push(format!("The full report: nypi tasks show {}", settled.ledger_task));
+        }
+        if must_convey[0].trim().is_empty() {
+            must_convey[0] = format!("The task finished: {}", self.parts.scrubber.scrub(&settled.status));
+        }
+        let headline = settled.brief.name();
+        self.parts.pool.release(&settled.task);
+        (self.parts.stimulate)(Stimulus {
+            activation: settled.brief.spawned_by_activation.clone().unwrap_or_else(|| id.to_string()),
+            kind: "result".into(),
+            headline: headline.clone(),
+            must_convey,
+            ask_user: None,
+            vault_ref: None,
+        });
+        (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
+        let decision = Decision {
+            seq: 0,
+            activation_id: id.to_string(),
+            at: now(),
+            priority: Priority::P1.label().into(),
+            trigger_kind: "taskDelivered".into(),
+            topic: self.logs.scrubber.scrub(&format!("Deliver task {}: {headline}", settled.task)),
+            summary: format!("Delivered the answer of direct task {} to chat without a review.", settled.task),
+            tasks_touched: vec![settled.task.clone()],
+            goals_touched: settled.brief.goal.iter().cloned().collect(),
+            stimulated_chat: true,
+            disposition: "delivered_direct".into(),
+            tokens: 0,
+            cost: 0.0,
+        };
+        let _ = self.journal.append(decision);
     }
 
     /// Held settlements whose siblings have settled, or whose hold ran out, go into the queue.
