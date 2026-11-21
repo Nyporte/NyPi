@@ -127,6 +127,15 @@ impl Paths {
     pub fn node_status(&self) -> PathBuf {
         self.home.join("run").join("node.json")
     }
+    /// What NyPi.app writes while it runs on macOS (decision D103): its pid, start, and version.
+    pub fn app_status(&self) -> PathBuf {
+        self.home.join("run").join("app.json")
+    }
+    /// Desktop notices handed to NyPi.app (decision D103), one file each; the app shows and
+    /// removes them. In `run/`, so no tool can read or plant one.
+    pub fn app_notices(&self) -> PathBuf {
+        self.home.join("run").join("app-notices")
+    }
     /// The hub's links up now, each direct (with its address) or relayed (decision D94).
     pub fn links(&self) -> PathBuf {
         self.home.join("run").join("links.json")

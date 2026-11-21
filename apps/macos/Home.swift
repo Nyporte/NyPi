@@ -1,0 +1,137 @@
+// What NyPi.app reads from, and writes to, the NyPi home (decision D103): what this Mac is
+// (`instance.json`), where the local board serves (`run/board.json`, `run/board.token`), whether
+// the supervisor is doing its rounds (`run/supervisor.json`), and the app's own `run/app.json`,
+// which tells `nypi` that the app runs and shows desktop notices. Nothing here is a secret the app
+// sends anywhere but to the board on 127.0.0.1.
+import Foundation
+
+/// What this Mac is to NyPi.
+enum MachineMode: Equatable {
+    case unconfigured
+    case hub(name: String, stopped: Bool)
+    case node(name: String, trust: String, stopped: Bool)
+
+    var stopped: Bool {
+        switch self {
+        case .unconfigured: return false
+        case .hub(_, let stopped), .node(_, _, let stopped): return stopped
+        }
+    }
+
+    /// `hub` or `node`, as `nypi` names the commands.
+    var command: String? {
+        switch self {
+        case .unconfigured: return nil
+        case .hub: return "hub"
+        case .node: return "node"
+        }
+    }
+}
+
+/// The board this Mac serves, as `run/board.json` says.
+struct BoardAddress: Equatable {
+    let port: Int
+    let token: String
+
+    var base: String { "http://127.0.0.1:\(port)" }
+
+    /// `path` (starting with `/`) with the token, which the board takes once, sets as its
+    /// HttpOnly cookie, and drops from the address by a redirect.
+    func link(_ path: String) -> URL? {
+        let separator = path.contains("?") ? "&" : "?"
+        let token = self.token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        return URL(string: "\(base)\(path)\(separator)token=\(token)")
+    }
+
+    func url(_ path: String) -> URL? { URL(string: "\(base)\(path)") }
+}
+
+struct NyPiHome {
+    let root: URL
+
+    static func defaultRoot(_ environment: [String: String]) -> URL {
+        if let home = environment["NYPI_HOME"], !home.isEmpty {
+            return URL(fileURLWithPath: (home as NSString).expandingTildeInPath)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".nypi")
+    }
+
+    var run: URL { root.appendingPathComponent("run") }
+    var appStatus: URL { run.appendingPathComponent("app.json") }
+    var appNotices: URL { run.appendingPathComponent("app-notices") }
+
+    /// Whether `root` is the home `nypi` finds on its own; else its children are told.
+    var isDefault: Bool {
+        root.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".nypi").standardizedFileURL
+    }
+
+    private func json(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    var mode: MachineMode {
+        guard let instance = json(root.appendingPathComponent("instance.json")) else { return .unconfigured }
+        let name = instance["name"] as? String ?? ""
+        let stopped = instance["down"] as? Bool ?? false
+        if (instance["mode"] as? String) == "hub" {
+            return .hub(name: name, stopped: stopped)
+        }
+        return .node(name: name, trust: instance["trust"] as? String ?? "", stopped: stopped)
+    }
+
+    /// The board that serves now: its file names a live process and its token is there.
+    var board: BoardAddress? {
+        guard let serving = json(run.appendingPathComponent("board.json")),
+              let port = serving["port"] as? Int, let pid = serving["pid"] as? Int, alive(pid),
+              let token = try? String(contentsOf: run.appendingPathComponent("board.token"), encoding: .utf8)
+        else { return nil }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : BoardAddress(port: port, token: trimmed)
+    }
+
+    /// Whether a supervisor is doing its rounds: its heartbeat names a live process and was
+    /// written within three minutes.
+    var supervisorAlive: Bool {
+        let file = run.appendingPathComponent("supervisor.json")
+        guard let beat = json(file), let pid = beat["pid"] as? Int, alive(pid),
+              let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        else { return false }
+        return Date().timeIntervalSince(written) < 180
+    }
+
+    /// Write `run/app.json` (owner-only): the app runs, with this pid.
+    func writeAppStatus(version: String) {
+        let status: [String: Any] = [
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "started": ISO8601DateFormatter().string(from: Date()),
+            "version": version,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return }
+        try? FileManager.default.createDirectory(at: run, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let draft = run.appendingPathComponent("app.json.tmp")
+        FileManager.default.createFile(atPath: draft.path, contents: data, attributes: [.posixPermissions: 0o600])
+        _ = try? FileManager.default.replaceItemAt(appStatus, withItemAt: draft)
+        if !FileManager.default.fileExists(atPath: appStatus.path) {
+            try? FileManager.default.moveItem(at: draft, to: appStatus)
+        }
+    }
+
+    /// Remove `run/app.json`, when it is this process's.
+    func removeAppStatus() {
+        guard let status = json(appStatus), let pid = status["pid"] as? Int,
+              pid == Int(ProcessInfo.processInfo.processIdentifier) else { return }
+        try? FileManager.default.removeItem(at: appStatus)
+    }
+}
+
+func alive(_ pid: Int) -> Bool {
+    pid > 0 && (kill(pid_t(pid), 0) == 0 || errno == EPERM)
+}
+
+/// The app's version, from its Info.plist.
+var appVersion: String {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+}

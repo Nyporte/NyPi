@@ -1,0 +1,319 @@
+// NyPi.app's window (decision D103): the board's page in a WKWebView once the local board serves,
+// and native views before that: the first-run choice (this Mac as the hub, or joining one), what a
+// running `nypi` command says, the wait for the board, and what a node shows (it serves no board).
+// The page is loaded once through the token link, which the board turns into its HttpOnly cookie
+// and a redirect, so the token never stays in the page's address. Links that leave the board open
+// in the default browser.
+import AppKit
+import WebKit
+
+/// What the first-run and status views ask the app to do.
+protocol WindowActions: AnyObject {
+    func useAsHub()
+    func joinHub(entry: String, code: String)
+    func startServices()
+    func reloadState()
+}
+
+final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    let window: NSWindow
+    private(set) var web: WKWebView
+    private let native = NSView()
+    private weak var actions: WindowActions?
+    /// Called when the window closes (the app then leaves the Dock).
+    var closed: () -> Void = {}
+    private(set) var address: BoardAddress?
+    private var lastRetry = Date.distantPast
+    private var log: NSTextView?
+
+    init(actions: WindowActions) {
+        self.actions = actions
+        let configuration = WKWebViewConfiguration()
+        // The page tells it runs in the app by this (decision D102: it adds `body.in-app`).
+        configuration.applicationNameForUserAgent = "NyPiApp/\(appVersion)"
+        configuration.websiteDataStore = .default()
+        web = WKWebView(frame: .zero, configuration: configuration)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        super.init()
+        window.title = "NyPi"
+        window.minSize = NSSize(width: 420, height: 480)
+        window.isReleasedWhenClosed = false
+        window.setFrameAutosaveName("NyPiMainWindow")
+        window.delegate = self
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.allowsBackForwardNavigationGestures = true
+        let content = NSView()
+        window.contentView = content
+        for view in [web, native] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                view.topAnchor.constraint(equalTo: content.topAnchor),
+                view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+        }
+        web.isHidden = true
+        if window.frame.origin == .zero { window.center() }
+    }
+
+    var isVisible: Bool { window.isVisible && !window.isMiniaturized }
+
+    func windowWillClose(_ notification: Notification) {
+        closed()
+    }
+
+    // MARK: The board's page
+
+    /// Show the page at `path`. The first load, or a board with a new address, goes through the
+    /// token link; later ones too, so a token made again (`nypi board --new-token`) still works.
+    func show(board: BoardAddress, path: String = "/") {
+        let changed = address != board
+        address = board
+        native.isHidden = true
+        web.isHidden = false
+        if changed || path != "/" || web.url == nil, let link = board.link(path) {
+            web.load(URLRequest(url: link))
+        }
+    }
+
+    func navigate(_ path: String) {
+        guard let address, let link = address.link(path) else { return }
+        native.isHidden = true
+        web.isHidden = false
+        web.load(URLRequest(url: link))
+    }
+
+    func reload() {
+        if web.url == nil, let address { show(board: address) } else { web.reload() }
+    }
+
+    func zoom(by factor: CGFloat?) {
+        guard let factor else { web.pageZoom = 1; return }
+        web.pageZoom = min(3, max(0.5, web.pageZoom * factor))
+    }
+
+    /// Put the cursor in the page's message box, for New Message.
+    func focusComposer() {
+        window.makeFirstResponder(web)
+        web.evaluateJavaScript("(document.querySelector('textarea') || document.querySelector('input[type=text]'))?.focus()")
+    }
+
+    private func isBoard(_ url: URL) -> Bool {
+        guard let address, url.scheme == "http", let host = url.host else { return false }
+        return (host == "127.0.0.1" || host == "localhost") && url.port == address.port
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
+        if isBoard(url) || url.scheme == "about" || url.scheme == "blob" || url.scheme == "data" {
+            return decisionHandler(.allow)
+        }
+        if ["http", "https", "mailto"].contains(url.scheme ?? "") {
+            NSWorkspace.shared.open(url)
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // A cookie the board no longer takes (its token was made again): through the link once more.
+        if navigationResponse.isForMainFrame, (navigationResponse.response as? HTTPURLResponse)?.statusCode == 401,
+           Date().timeIntervalSince(lastRetry) > 10, let url = navigationResponse.response.url {
+            lastRetry = Date()
+            decisionHandler(.cancel)
+            var path = url.path.isEmpty ? "/" : url.path
+            if let query = url.query { path += "?\(query)" }
+            actions?.reloadState()
+            if let address, let link = address.link(path) { webView.load(URLRequest(url: link)) }
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if isBoard(url) { webView.load(navigationAction.request) } else { NSWorkspace.shared.open(url) }
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.canChooseFiles = true
+        panel.beginSheetModal(for: window) { answer in
+            completionHandler(answer == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.beginSheetModal(for: window) { _ in completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
+    }
+
+    // MARK: Native views
+
+    private func present(_ views: [NSView]) {
+        web.isHidden = true
+        native.isHidden = false
+        native.subviews.forEach { $0.removeFromSuperview() }
+        log = nil
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        native.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: native.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: native.centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: native.widthAnchor, constant: -48),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+        ])
+    }
+
+    private func label(_ text: String, size: CGFloat = 13, bold: Bool = false, secondary: Bool = false) -> NSTextField {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size)
+        field.alignment = .center
+        if secondary { field.textColor = .secondaryLabelColor }
+        field.preferredMaxLayoutWidth = 520
+        return field
+    }
+
+    private func button(_ title: String, primary: Bool = false, _ action: @escaping () -> Void) -> NSButton {
+        let button = ClosureButton(title: title, run: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .large
+        if primary { button.keyEquivalent = "\r" }
+        return button
+    }
+
+    private func icon() -> NSImageView {
+        let view = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        view.heightAnchor.constraint(equalToConstant: 96).isActive = true
+        return view
+    }
+
+    func showLoading(_ message: String, detail: String = "") {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.startAnimation(nil)
+        var views: [NSView] = [icon(), label(message, size: 15, bold: true), spinner]
+        if !detail.isEmpty { views.append(label(detail, secondary: true)) }
+        present(views)
+    }
+
+    func showSetup() {
+        let entry = NSTextField()
+        entry.placeholderString = "Entry, if the hub is not on this network (nypi.example.com:443)"
+        let code = NSTextField()
+        code.placeholderString = "Invite code (optional)"
+        for field in [entry, code] { field.widthAnchor.constraint(equalToConstant: 380).isActive = true }
+        let join = NSStackView(views: [
+            entry, code,
+            button("Join") { [weak self] in
+                self?.actions?.joinHub(entry: entry.stringValue.trimmingCharacters(in: .whitespaces),
+                                       code: code.stringValue.trimmingCharacters(in: .whitespaces))
+            },
+        ])
+        join.orientation = .vertical
+        join.spacing = 8
+        join.isHidden = true
+        present([
+            icon(),
+            label("Welcome to NyPi", size: 22, bold: true),
+            label("Lucia keeps one conversation and all her work on one machine, the hub. Other machines join it "
+                  + "as nodes and carry out its calls there.", secondary: true),
+            button("Use this Mac as your Hub", primary: true) { [weak self] in self?.actions?.useAsHub() },
+            button("Join an existing Hub") { join.isHidden.toggle() },
+            join,
+        ])
+    }
+
+    /// What a running command says, line by line.
+    func showCommand(_ title: String) {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.widthAnchor.constraint(equalToConstant: 520).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 260).isActive = true
+        let text = scroll.documentView as? NSTextView
+        text?.isEditable = false
+        text?.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        present([icon(), label(title, size: 15, bold: true), scroll])
+        log = text
+    }
+
+    func appendLog(_ line: String) {
+        guard let log else { return }
+        log.textStorage?.append(NSAttributedString(string: line + "\n", attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor.labelColor,
+        ]))
+        log.scrollToEndOfDocument(nil)
+    }
+
+    /// After a command: what to do next.
+    func addButtons(_ buttons: [(String, () -> Void)]) {
+        guard let stack = native.subviews.first as? NSStackView else { return }
+        let row = NSStackView(views: buttons.map { button($0.0, $0.1) })
+        row.orientation = .horizontal
+        stack.addArrangedSubview(row)
+    }
+
+    func showStopped(_ which: String) {
+        present([
+            icon(),
+            label("NyPi is stopped on this Mac", size: 18, bold: true),
+            label("The \(which) and its data are kept; nothing runs until it is started again.", secondary: true),
+            button("Start the \(which)", primary: true) { [weak self] in self?.actions?.startServices() },
+        ])
+    }
+
+    func showNode(name: String, trust: String) {
+        let can = trust == "exec-only"
+            ? "It carries out the hub's calls here; it cannot talk to the hub."
+            : "It carries out the hub's calls here. Talk to Lucia on the hub's board, or with nypi in a terminal."
+        present([
+            icon(),
+            label("This Mac is a node of your hub", size: 18, bold: true),
+            label("\(name.isEmpty ? "This Mac" : name) (\(trust.isEmpty ? "personal" : trust)). \(can)", secondary: true),
+            label("This Mac's own notices still reach you here as notifications.", secondary: true),
+        ])
+    }
+}
+
+/// A button that runs a closure.
+final class ClosureButton: NSButton {
+    private var run: () -> Void = {}
+
+    convenience init(title: String, run: @escaping () -> Void) {
+        self.init(frame: .zero)
+        self.title = title
+        self.run = run
+        target = self
+        action = #selector(clicked)
+    }
+
+    @objc private func clicked() { run() }
+}

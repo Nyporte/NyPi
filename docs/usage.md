@@ -1336,7 +1336,21 @@ curl -fsSL https://raw.githubusercontent.com/Nyporte/NyPi/main/scripts/install.s
 ```
 
 It checks the archive against the release's `SHA256SUMS`, installs `~/.nypi/bin/nypi` (the binary the supervisor
-runs), and links `~/.local/bin/nypi` to it. `NYPI_VERSION=v0.4.1` installs that version.
+runs), and links `~/.local/bin/nypi` to it. `NYPI_VERSION=v0.4.1` installs that version. On a Mac it installs
+**NyPi.app** instead (in `/Applications`, or `~/Applications` when you may not write there), with `nypi` inside it and
+both links pointing there; `nypi update` replaces the whole app and `nypi update rollback` puts the previous app back.
+
+**NyPi.app.** Open it once. On a new Mac it asks whether this Mac is your hub (`nypi hub up`) or joins an existing
+one (`nypi node up`, with your entry or an invite code), and shows what that says, the six-digit code included; after
+that it starts the services quietly whenever they are not running. It lives in the menu bar: the icon gets an orange
+dot when something waits for you, and the menu says what this Mac is, how many devices are linked, and what waits,
+with *Open NyPi* (⌘O), *New Message*, the global shortcut (⌃⌥Space, on or off), *Check for Updates…*, *Close Window*
+(it keeps running), *Quit Menu Bar*, and *Stop All NyPi Services*. While its window is open NyPi is in the Dock and
+⌘Tab; the window is the board's workspace, with ⌘R, zoom, and copy and paste, and links elsewhere open in your
+browser. Its notifications carry the answer: *Approve* or *Deny* a step, *Admit (Personal)*, *Admit (Exec-Only)*, or
+*Refuse* a machine, without opening anything; a click on one opens the window on what it is about. While the window
+is in front it does not repeat what you are looking at. Notices that used to come from Script Editor come from NyPi,
+and System Settings lists NyPi with its icon among the items allowed in the background.
 
 | Command | What it does |
 |---|---|

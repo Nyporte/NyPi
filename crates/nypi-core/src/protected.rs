@@ -6,6 +6,7 @@
 //! - any `.nypi` folder under the user's home directory: a project's own NyPi configuration,
 //!   which can turn approvals off or add programs as tools;
 //! - the supervisor's LaunchAgent;
+//! - NyPi.app on macOS (decision D103), whose `nypi` the supervisor runs outside every sandbox;
 //! - secrets, which may not be read either: `auth.json`, the env files, and `run/` (tokens).
 
 use std::collections::VecDeque;
@@ -193,8 +194,20 @@ impl Protected {
         let mut protected = Protected::from_parts(&paths.home, user_home, files, secrets);
         // Skills load into every prompt; a service unit runs, outside every sandbox, at the next
         // login or reload (decision D99): only the user puts either there.
-        protected.folders =
-            crate::skills::user_skill_dirs().iter().chain(&services).map(|dir| real_path(dir)).collect();
+        // NyPi.app (decision D103): the supervisor runs the `nypi` inside it, so a tool that
+        // could change the bundle would run outside every sandbox at the next start.
+        let mut bundles = app_bundles();
+        if let Some(own) = std::env::current_exe().ok().and_then(|exe| bundle_of(&exe))
+            && !bundles.contains(&own)
+        {
+            bundles.push(own);
+        }
+        protected.folders = crate::skills::user_skill_dirs()
+            .iter()
+            .chain(&services)
+            .chain(&bundles)
+            .map(|dir| real_path(dir))
+            .collect();
         protected
     }
 
@@ -225,8 +238,11 @@ impl Protected {
         }
         if let Some(folder) = self.folders.iter().find(|folder| path.starts_with(folder)) {
             let service = folder.ends_with("Library/LaunchAgents") || folder.ends_with(".config/systemd/user");
+            let app = folder.extension().is_some_and(|extension| extension == "app");
             let why = if service {
                 "where a service file runs at the user's next login or reload, outside every sandbox"
+            } else if app {
+                "NyPi's app, whose nypi the supervisor runs outside every sandbox"
             } else {
                 "whose skills load into every prompt"
             };
@@ -262,6 +278,32 @@ pub fn service_folders() -> Vec<PathBuf> {
         let _ = std::fs::create_dir_all(&units);
     }
     vec![home.join("Library").join("LaunchAgents"), units]
+}
+
+/// NyPi.app's bundle identifier (decision D103): the LaunchAgent names it, so macOS shows the
+/// supervisor as NyPi with the app's icon.
+pub const APP_BUNDLE_ID: &str = "dev.nypi.app";
+/// NyPi.app's own executable in `Contents/MacOS`, beside `nypi`: not `NyPi`, which a disk that
+/// ignores case would take for `nypi`.
+pub const APP_EXECUTABLE: &str = "NyPiApp";
+
+/// Where NyPi.app is installed on macOS, whether or not it is there now: `/Applications`, then
+/// the user's own `~/Applications`. Both are protected on every system, like the service folders.
+pub fn app_bundles() -> Vec<PathBuf> {
+    let mut bundles = vec![PathBuf::from("/Applications/NyPi.app")];
+    if let Some(home) = dirs::home_dir() {
+        bundles.push(home.join("Applications").join("NyPi.app"));
+    }
+    bundles
+}
+
+/// The app bundle `exe` is the `nypi` of (`<X>.app/Contents/MacOS/nypi`), its links followed;
+/// None for a binary that is not inside one.
+pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let macos = exe.parent().filter(|dir| dir.file_name().is_some_and(|name| name == "MacOS"))?;
+    let contents = macos.parent().filter(|dir| dir.file_name().is_some_and(|name| name == "Contents"))?;
+    contents.parent().filter(|app| app.extension().is_some_and(|extension| extension == "app")).map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -390,5 +432,41 @@ mod tests {
         let unit = protected.write_denied(&user.join(".config/systemd/user/evil.service")).unwrap();
         assert!(unit.contains("outside every sandbox"), "{unit}");
         assert!(protected.write_denied(&user.join(".config/other/file")).is_none(), "the rest of ~/.config is not");
+    }
+
+    /// NyPi.app (decision D103): nothing inside either install place may be written by a tool,
+    /// whether or not the app is there yet; it may be read, and other apps are not the guard's.
+    #[test]
+    fn no_tool_changes_nypi_app() {
+        let home = tempfile::tempdir().unwrap();
+        let protected = Protected::new(&Paths { home: home.path().to_path_buf() }, &[]);
+        let user = dirs::home_dir().unwrap();
+        for path in [
+            PathBuf::from("/Applications/NyPi.app/Contents/MacOS/nypi"),
+            PathBuf::from("/Applications/NyPi.app/Contents/Info.plist"),
+            user.join("Applications/NyPi.app/Contents/Resources/AppIcon.icns"),
+        ] {
+            let why = protected.write_denied(&path).unwrap_or_else(|| panic!("{} may be written", path.display()));
+            assert!(why.contains("NyPi's app"), "{why}");
+            assert!(protected.read_denied(&path).is_none(), "{} may still be read", path.display());
+        }
+        assert!(protected.write_denied(Path::new("/Applications/Other.app/Contents/Info.plist")).is_none());
+        let profile = crate::sandbox::profile(&protected);
+        assert!(profile.contains("/Applications/NyPi.app"), "{profile}");
+    }
+
+    #[test]
+    fn a_binary_inside_an_app_bundle_names_its_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_path(dir.path());
+        let macos = root.join("dist/NyPi.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("nypi"), b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(macos.join("nypi"), root.join("nypi")).unwrap();
+        assert_eq!(bundle_of(&macos.join("nypi")), Some(root.join("dist/NyPi.app")));
+        assert_eq!(bundle_of(&root.join("nypi")), Some(root.join("dist/NyPi.app")), "through a link");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/nypi"), b"").unwrap();
+        assert_eq!(bundle_of(&root.join("bin/nypi")), None);
     }
 }

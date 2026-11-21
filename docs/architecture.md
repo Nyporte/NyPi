@@ -33,8 +33,11 @@ NyPi/
     nypi-node-proto/      what a hub and a node say to each other (serde only)
     nypi-board-proto/     the board's wire types (serde only)
     nypi-board-ui/        the board's page, Rust compiled to WebAssembly (Leptos)
+  apps/macos/             NyPi.app (decision D103): a thin Swift/AppKit shell around the `nypi` binary, with no
+                          model, session, or tool: the workspace page in a window, the menu-bar item, and
+                          native notifications; compiled with plain `swiftc`, no third-party code
   docs/                   this documentation (normative); docs/plans/ holds the completed stage plans
-  scripts/                model catalog generator, board build, git hooks
+  scripts/                model catalog generator, board build, icon set, the macOS app's build, git hooks
 ../Pi/                    sibling checkout of upstream Pi (TypeScript): a read-only reference, not built (D18)
 ```
 
@@ -229,7 +232,9 @@ and the sandbox:
   user's own skill folders (`~/.agents/skills`, `~/.pi/agent/skills`), and the user's service folders on both
   systems (decision D99): `~/Library/LaunchAgents` and `~/.config/systemd/user`, with the supervisor's own plist and
   unit in them, so no tool plants a service that would run outside the sandbox at the next login (they may be read; on
-  Linux the unit folder is made when missing, since bubblewrap keeps only what exists read-only);
+  Linux the unit folder is made when missing, since bubblewrap keeps only what exists read-only); and NyPi.app
+  (decision D103): `/Applications/NyPi.app`, `~/Applications/NyPi.app`, and the bundle the running `nypi` is in,
+  whose `nypi` the supervisor runs outside every sandbox;
 - may not be read either: `auth.json`, the env files, `run/` (tokens and sockets), `secrets.enc`, `secrets.key`, the
   machine keys (`hub-id.key`, `device-id.key`, and a D80 `interface-id.key` until it is forgotten), unused invite
   codes, join requests, a standby copy of the hub's state (`standby/`), a hub's state set aside (`diverged/`), and env
@@ -400,7 +405,10 @@ the conversation's pump (§4.8).
   and retry events, `approval_request` (answered with `approval_response`), and `agent_settled` with the status,
   citations, and pulse id. While a run is active only queue, abort, state, and approval commands are taken. Toggles
   are saved to the global settings file. Not ported: extension UI requests, since NyPi loads no extensions (D4).
-- **The board's page** watches and acts in a browser (§4.10); **Telegram** is a channel, not an interface (§4.8).
+- **The board's page** watches and acts in a browser (§4.10), and in **NyPi.app** on a Mac (decision D103: the page in
+  a window, a menu-bar item with what waits, native notifications whose buttons answer an approval or a join request
+  through the board's actions, and a click that opens the page on that item); **Telegram** is a channel, not an
+  interface (§4.8).
 
 **What still runs a runtime of its own** (`needs_own_runtime` in `main.rs`): `--standalone`, `--json` and `--mode`,
 a model, thinking level, tool set, or session given on the command line, and `--chat-model` or `--no-chat`. Everything
@@ -1012,7 +1020,10 @@ the binary to `~/.nypi/bin/nypi` and install the service: on macOS the LaunchAge
 login, restart on exit, log in `~/.nypi/logs/supervisor.log`, only `PATH` and a non-default `NYPI_HOME` in its
 environment), on Linux the systemd user unit `~/.config/systemd/user/nypi-supervisor.service` (`Restart=always`,
 enabled with `systemctl --user`; `loginctl enable-linger` keeps it running while logged out). The `down` of the last
-service on a machine (`hub`, `node`, or `relay`) removes it. A hub from before decision D100 wrote
+service on a machine (`hub`, `node`, or `relay`) removes it. When the running `nypi` is inside NyPi.app
+(`<app>/Contents/MacOS/nypi`, decision D103), the LaunchAgent runs that binary instead of a copy, names the app in
+`AssociatedBundleIdentifiers` (`dev.nypi.app`, so *Allow in the Background* shows NyPi with its icon rather than
+`exec`), `~/.nypi/bin/nypi` and `~/.local/bin/nypi` become links to it, and the app is opened in the menu bar. A hub from before decision D100 wrote
 `run/daemon.json` instead; while there is no `run/hub.json`, stopping the services and removing the last one look
 there too, so the first update stops it (`heartbeat::running_pid`).
 `NYPI_SERVICE=off` keeps `up` from installing anything. `hub.enabled: false` keeps the supervisor to its rounds;
@@ -1058,6 +1069,17 @@ the nodes one by one, each back on the new version before the next (a node that 
 command, or the hub's own socket), never for an exec-only machine. `nypi --version` says the version, target, and
 commit; each node's version is in its report, `nypi devices`, and the board. The agent cannot run `nypi update` (the
 guard), and `~/.nypi/bin` is in `Protected`'s home.
+
+**NyPi.app's updates** (decision D103). On a Mac the release archive holds `NyPi.app/` (the Swift app as
+`Contents/MacOS/NyPiApp`, which a case-insensitive disk could not tell from `nypi`, and the Rust binary as
+`Contents/MacOS/nypi`); an archive with a top-level `nypi` is still read. The app is unpacked whole under the same
+checks (no path that leaves, no link, nothing but files and folders, an app without `Contents/MacOS/nypi` refused),
+its `nypi --version` checked, its quarantine cleared, and it is placed where the installed one is (else
+`/Applications` when the user may write there, else `~/Applications`) by renames: the new app beside the target, the
+old one to `~/.nypi/bin/NyPi.app.prev`, the new one into place, the links repointed, the LaunchAgent's file rewritten,
+and a running app restarted. Rolling back (`roll_back_failed`, `nypi update rollback`) renames `NyPi.app.prev` back,
+or, where the first app replaced a plain binary, puts `nypi.prev` back and the plist with it. A plain archive is
+refused on a machine that runs the app. Linux keeps the single binary.
 
 **Jobs** (decision D67, part 3; `jobs.rs`). Work no conversation asked for comes back from the scheduler's and the
 watchdog's rounds as an `Order` (`Prompt`, `Resume`, `IdlePass`), and `Jobs` carries it out inside the hub; no second
@@ -1125,7 +1147,9 @@ ones the settings turn on, and the hub runs them.
   lists them with how each arrived.
 - **Where they go.** Every notice is offered first to each running channel (`Channel::deliver_notice`, decision D83),
   then to the notifier's services: paired Telegram chats (send-only, when no channel carried it) and
-  `notify.channels`: `desktop` (macOS Notification Center through `osascript`, `notify-send` on Linux; the default, so
+  `notify.channels`: `desktop` (on a Mac, NyPi.app's own notification: handed to the running app as a file in
+  `run/app-notices/`, or to the installed app started with `--notify`, and `osascript` only where there is no app;
+  `notify-send` on Linux; the default, so
   being told does not depend on configuration; `[]` turns it off), `webhook` (POST as `slack`, `discord`, `text` for
   ntfy, or `json`; `${NAME}` in the URL and headers resolves through the private lookup, and the URL is never printed),
   and `command` (an argv template with `{title}` and `{text}`, no shell, for example sendmail). `nypi notify test`
@@ -1527,3 +1551,4 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D100 | One name for the always-on process: it is the hub everywhere the user or a setting sees it, beside the node, the board, and the relay, all kept by the supervisor. The settings are `hub.enabled` and `hub.cwd` (from `daemon.enabled` and `daemon.cwd`) and `channels.telegram.enabled` (from `daemon.telegram`); an old `daemon` section is still read, per file, wherever that file does not set the new key. Its files are `run/hub.sock`, `run/hub.json`, and `logs/hub.log`; a stop or `down` looks once at a `run/daemon.json` an earlier hub left. The board's System map calls the module `hub` ("Hub"), and the conversation's front end is `hub`, with `daemon` still read as the same. A refused connection is `hub_refused`, with `daemon_refused` still understood. The inbound webhook listens on `127.0.0.1:7683` by default, apart from the relay's 7682. The module `nypi-hub/src/daemon/` and the wire records `daemon_hello` and `daemon_lagged` keep their names | Principle B6 and the rule of plain names: since D80 the user runs `nypi hub up`, `nypi hub run`, and `nypi status`, but the settings, the files, the board, and the messages still said "daemon", so one process had two names, and a user who read `logs/daemon.log` could not tell it belonged to the hub. The webhook's old default was the relay's port, so a VPS running both could not start one of them. Old settings, an old hub's heartbeat, and a client one version behind keep working, so an update needs nothing of the user | Renaming the module and every wire record too (churn in code no user sees, and every client would need both names for a version); dropping the old settings at once (a settings file the user wrote would be silently ignored after an update) |
 | D101 | Streaming from end to end: a stimulus chat phrases is held only while its reply could still be `SKIP`, then streams; a phrasing the user's message stopped after it began to show is taken back (`chat_cancelled`). Chat's turn, the Principal's activation, and a watched task's reply send the board their flight whole (origin, model, reasoning, reply, tool calls) and then piece by piece (`Flight`, `FlightDelta`, `FlightTool`, `FlightEnd`); the board keeps each flight scrubbed as it streams (`StreamScrub`), puts it in every snapshot, opens each live stream with it, and numbers its pieces (`seq`). Telegram edits one message as chat writes, at most once a second, finishing with one last edit | Principles A5 and B6, and the board's rule "live by default": a report the Principal had chat give appeared all at once when it was done, the board showed only a step and the last 600 characters, a page opened mid-turn lost what came before, and Telegram showed nothing until the reply ended. Scrubbing a whole event does not catch a secret split between two pieces, so the stream holds back what may still grow into one | Streaming the stimulus with a filter that hides `SKIP` afterwards (it would flash); sending every delta through the board only while watched, as before (a page opened mid-turn would still start blank); a draft message per tool call in Telegram (noise, and Telegram limits edits); scrubbing in the hub instead of the board (the board scrubs everything it serves anyway, and the link is the user's own socket) |
 | D102 | The board becomes the user's workspace with Lucia: one page for NyPi.app, a browser, and a phone, with a sidebar (tabs on a phone) for Lucia, Work, Notes, and Activity, and Devices and System below them. Lucia's screen is what needs the user, then the conversation with replies streaming (reasoning a pulse that opens on a click, lookups as quiet lines), the Principal's work one line beneath, and a box that says where the user speaks from (`say` takes `device` and `folder`). Work holds runs, goals, and tasks; a task opens on its report and evidence; Activity holds what happened and how Lucia planned. The page speaks the user's words, links straight to one thing (`/?approval=`, `/?join=`, `/?turn=`, `/task/`), and keeps the old addresses working. A new stylesheet in the brand's colours, light and dark. `nypi board` opens a board that already runs | Principles A2, A4, and A5: the six equal screens of D86 showed the program's parts (chat, the Principal, activations, the vault) to someone who wants to talk to Lucia and see what needs them; the conversation sat under telemetry, and a phone had six screens of diagnostics. Depth stays (the task's story, each plan's steps, the map), one step further. The app and notifications need one page and stable links to open on | Keeping the six screens and restyling them (the order of what matters stays wrong); a separate app page beside the board (two pages to keep in step); hiding the deeper views (checking an answer must stay possible, A4) |
+| D103 | NyPi.app: on a Mac NyPi ships as one bundle (`dev.nypi.app`), a Swift/AppKit shell in `apps/macos/` (no third-party code, no model, session, or tool) around the `nypi` binary inside it. It lives in the menu bar and joins the Dock while its window is open; a global shortcut summons it; its window is the workspace page, opened with the board's token once; its notifications answer approvals and join requests from the banner and open the page on what they are about, and stay quiet while the window is in front. The desktop notices go through it rather than `osascript`. The LaunchAgent runs the app's `nypi` and names the app, so macOS shows NyPi in its background items; the app is a protected folder; releases, the installer, and `nypi update` carry and swap the whole app, with rollback | Decisions D66 and D98, principles A3 and A5: notices came from Script Editor, the background item showed as `exec`, the board lived in a browser tab, and an approval meant opening a page. A bundle gives NyPi one identity on a Mac and a place to answer from. The Swift executable is `NyPiApp` because a case-insensitive disk cannot hold `NyPi` and `nypi` side by side | An Xcode project or SwiftPM packages (downloads and tooling the build does not need); a separate notifier helper (a second identity); an Electron or Tauri shell (a runtime to ship and update); reloading the LaunchAgent during an update (it would stop the process doing the update) |

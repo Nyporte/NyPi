@@ -105,6 +105,11 @@ another.
 | **Node** | `nypi node` or the phone app on a paired device | Answer the hub's calls, report job states, offer a trusted folder's configuration | Give tasks, answer approvals, read the hub's state |
 | **Board** | `nypi board` | Read states and stories; pass on the user's answers made on its page | Anything an interface may not |
 
+On a Mac, NyPi.app (decision D103) is how the user sees this: it is an interface of the board on that machine (the
+workspace page in its window, and notifications whose buttons are the board's own actions), and it starts the
+machine's supervisor, which runs the hub or the node from the `nypi` inside the app. It holds no model, session, or
+tool, and on a node, which serves no board, it shows the node's state and the notices handed to it.
+
 - **Joining (built, decision D93).** A machine joins once, with `nypi node up`. It finds the hub on its network by
   mDNS, or at the entry the user names (there is none by default, decision D97), links
   with any key, and shows a six-digit code made from both keys and the TLS session; the hub records a join request

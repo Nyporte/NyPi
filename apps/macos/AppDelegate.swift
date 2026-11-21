@@ -1,0 +1,413 @@
+// NyPi.app's controller (decision D103): it keeps the menu-bar item, shows the window (and the app
+// in the Dock and Cmd-Tab only while the window is open), starts this Mac's services through the
+// bundled `nypi` when they are set up but not running, follows the local board's live stream for
+// notifications, and shows the notices `nypi` hands over. Work never stops when the window closes
+// or the menu bar quits: the supervisor keeps it, and only "Stop All NyPi Services" stops it.
+import AppKit
+import UserNotifications
+
+final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowActions {
+    /// A second launch asks the running app, by this distributed notification, to open its window.
+    static let openWindowNotice = NSNotification.Name("dev.nypi.app.open-window")
+
+    private enum Shown: Equatable { case nothing, setup, stopped, node, loading, board, command }
+
+    private let options: LaunchOptions
+    private let home: NyPiHome
+    private let defaults = UserDefaults.standard
+    private var status: StatusItem?
+    private var main: MainWindow?
+    private let notifier = Notifier()
+    private var hotKey: HotKey?
+    private var client: BoardClient?
+    private var stream: LiveStream?
+    private var nextStream = Date.distantPast
+    private var waiting = Waiting()
+    private var command: Process?
+    private var shown = Shown.nothing
+    private var loadingSince = Date()
+    private var slowShown = false
+    private var pendingPath: String?
+    private var ticker: Timer?
+    private var terminate: DispatchSourceSignal?
+
+    init(options: LaunchOptions) {
+        self.options = options
+        home = NyPiHome(root: options.home)
+        super.init()
+    }
+
+    // MARK: Lifecycle
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // The notification delegate must be set before launch ends, to get the answer a banner
+        // that launched the app carries.
+        notifier.start()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        home.writeAppStatus(version: appVersion)
+        let byNotification = notification.userInfo?[NSApplication.launchUserNotificationUserInfoKey] != nil
+        if !options.notifyOnly && !byNotification { defaults.set(false, forKey: "quitByUser") }
+        NSApp.mainMenu = mainMenu()
+        status = StatusItem(actions: self)
+        let window = MainWindow(actions: self)
+        window.closed = { [weak self] in self?.windowClosed() }
+        main = window
+        notifier.userIsLooking = { [weak self] in NSApp.isActive && (self?.main?.isVisible ?? false) }
+        notifier.open = { [weak self] path in self?.openWindow(path: path) }
+        notifier.send = { [weak self] action, done in
+            guard let client = self?.client else { return done(false, "The board is not running on this Mac.") }
+            client.send(action, done: done)
+        }
+        hotKey = HotKey { [weak self] in self?.toggleWindow() }
+        if defaults.object(forKey: "hotKey") as? Bool ?? true { hotKey?.register() }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(openFromAnotherLaunch), name: AppDelegate.openWindowNotice, object: nil)
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        terminate = source
+
+        bootstrap()
+        tick()
+        ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        if !options.notifyOnly && !byNotification {
+            openWindow()
+        } else if defaults.bool(forKey: "quitByUser") {
+            // The user quit the menu bar: a notice that started the app is shown, and it leaves again.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                if !(self?.main?.isVisible ?? false) { NSApp.terminate(nil) }
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openWindow()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stream?.stop()
+        hotKey?.unregister()
+        home.removeAppStatus()
+    }
+
+    @objc private func openFromAnotherLaunch() { openWindow() }
+
+    // MARK: Services
+
+    /// Set up but not running: start the supervisor quietly through `up`, which installs it.
+    private func bootstrap() {
+        guard let which = home.mode.command, !home.mode.stopped, !home.supervisorAlive, command == nil else { return }
+        command = NyPiCommand.run([which, "up"], home: home, done: { [weak self] _ in
+            self?.command = nil
+            self?.refreshWindow()
+        })
+    }
+
+    private func tick() {
+        notifier.drain(home.appNotices)
+        let board = home.board
+        if board != client?.address {
+            stream?.stop()
+            stream = nil
+            client = board.map { BoardClient(address: $0) }
+            nextStream = .distantPast
+        }
+        if let client, stream == nil, Date() >= nextStream {
+            notifier.streamStarted()
+            stream = LiveStream(client: client, event: { [weak self] name, json in
+                self?.live(name, json)
+            }, ended: { [weak self] in
+                self?.stream = nil
+                self?.nextStream = Date().addingTimeInterval(3)
+            })
+        }
+        if board == nil { waiting = Waiting() }
+        refreshWindow()
+        updateStatus()
+    }
+
+    private func live(_ name: String, _ json: [String: Any]) {
+        switch name {
+        case "now":
+            if let now = json["now"] as? [String: Any] { waiting = notifier.now(now) }
+            updateStatus()
+        case "chat":
+            if let chat = json["chat"] as? [String: Any] { notifier.chat(chat) }
+        default:
+            break
+        }
+    }
+
+    private func updateStatus() {
+        var lines: [String] = []
+        switch home.mode {
+        case .unconfigured:
+            lines.append("Not set up yet")
+        case .hub(let name, let stopped):
+            let state = stopped ? "stopped" : (client != nil ? "running" : "starting")
+            lines.append("Hub\(name.isEmpty ? "" : " \(name)") — \(state)")
+            if client != nil {
+                lines.append(waiting.devicesLinked == 1 ? "1 device linked" : "\(waiting.devicesLinked) devices linked")
+            }
+        case .node(let name, let trust, let stopped):
+            let state = stopped ? "stopped" : (home.supervisorAlive ? "running" : "starting")
+            lines.append("Node\(name.isEmpty ? "" : " \(name)") (\(trust.isEmpty ? "personal" : trust)) — \(state)")
+        }
+        switch waiting.total {
+        case 0: lines.append("Nothing waits for you")
+        case 1: lines.append("1 thing waits for you")
+        default: lines.append("\(waiting.total) things wait for you")
+        }
+        status?.update(summary: lines, attention: waiting.total > 0)
+    }
+
+    // MARK: The window
+
+    /// What the window shows for the state of this Mac, changed only when it should change.
+    private func refreshWindow(force: Bool = false) {
+        guard let main, main.isVisible || force, shown != .command else { return }
+        switch home.mode {
+        case .unconfigured:
+            if shown != .setup { main.showSetup(); shown = .setup }
+        case .hub(_, true), .node(_, _, true):
+            if shown != .stopped { main.showStopped(home.mode.command ?? "hub"); shown = .stopped }
+        case .node(let name, let trust, false):
+            if shown != .node { main.showNode(name: name, trust: trust); shown = .node }
+        case .hub:
+            if let board = home.board {
+                if shown != .board || pendingPath != nil || main.address != board {
+                    main.show(board: board, path: pendingPath ?? "/")
+                    pendingPath = nil
+                    shown = .board
+                }
+            } else if shown != .loading {
+                loadingSince = Date()
+                slowShown = false
+                main.showLoading("Starting NyPi…")
+                shown = .loading
+            } else if !slowShown && Date().timeIntervalSince(loadingSince) > 20 {
+                slowShown = true
+                main.showLoading("Starting NyPi…",
+                                 detail: "The board has not started yet. Its log is \(home.root.path)/logs/board.log.")
+            }
+        }
+    }
+
+    func openWindow() { openWindow(path: nil) }
+
+    private func openWindow(path: String?) {
+        guard let main else { return }
+        defaults.set(false, forKey: "quitByUser")
+        NSApp.setActivationPolicy(.regular)
+        if let path {
+            if shown == .board, main.address != nil {
+                main.navigate(path)
+            } else {
+                pendingPath = path
+            }
+        }
+        main.window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refreshWindow(force: true)
+    }
+
+    private func windowClosed() {
+        // Out of the Dock and Cmd-Tab; the menu bar and every service stay.
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    private func toggleWindow() {
+        if let main, main.isVisible, NSApp.isActive { main.window.performClose(nil) } else { openWindow() }
+    }
+
+    // MARK: StatusActions
+
+    var hotKeyOn: Bool { hotKey?.isRegistered ?? false }
+    var windowVisible: Bool { main?.isVisible ?? false }
+
+    func newMessage() {
+        openWindow(path: "/")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.main?.focusComposer() }
+    }
+
+    func toggleHotKey() {
+        if hotKeyOn { hotKey?.unregister() } else { hotKey?.register() }
+        defaults.set(hotKeyOn, forKey: "hotKey")
+    }
+
+    func checkForUpdates() {
+        NyPiCommand.output(["update", "--check"], home: home) { [weak self] code, said in
+            guard let self else { return }
+            let alert = NSAlert()
+            alert.messageText = code == 0 ? "NyPi updates" : "The update check did not work"
+            alert.informativeText = said.isEmpty ? "nypi update --check said nothing." : said
+            let available = code == 0 && said.contains("is available")
+            if available {
+                alert.addButton(withTitle: "Update Now")
+                alert.addButton(withTitle: "Later")
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn && available { self.update() }
+        }
+    }
+
+    private func update() {
+        NyPiCommand.output(["update", "--yes"], home: home) { code, said in
+            let alert = NSAlert()
+            alert.messageText = code == 0 ? "NyPi is updated" : "The update did not work"
+            alert.informativeText = said
+            alert.runModal()
+        }
+    }
+
+    func closeWindow() { main?.window.performClose(nil) }
+
+    func quitMenuBar() {
+        defaults.set(true, forKey: "quitByUser")
+        NSApp.terminate(nil)
+    }
+
+    func stopServices() {
+        guard let which = home.mode.command else {
+            NSApp.terminate(nil)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Stop all NyPi services on this Mac?"
+        alert.informativeText = which == "hub"
+            ? "The hub stops: Lucia does no work and answers nobody until it is started again. Its data is kept."
+            : "The node stops: the hub cannot use this Mac until it is started again. Its data is kept."
+        alert.addButton(withTitle: "Stop")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        NyPiCommand.output([which, "down"], home: home) { code, said in
+            if code != 0 {
+                let failed = NSAlert()
+                failed.messageText = "NyPi could not stop its services"
+                failed.informativeText = said
+                failed.runModal()
+                return
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
+    // MARK: WindowActions
+
+    func useAsHub() { runInWindow(["hub", "up"], title: "Making this Mac your hub…") }
+
+    func joinHub(entry: String, code: String) {
+        var arguments = ["node", "up"]
+        if !entry.isEmpty { arguments += ["--entry", entry] }
+        if !code.isEmpty { arguments += ["--code", code] }
+        runInWindow(arguments, title: "Asking your hub to admit this Mac…")
+    }
+
+    func startServices() {
+        guard let which = home.mode.command else { return }
+        runInWindow([which, "up"], title: "Starting NyPi…")
+    }
+
+    func reloadState() {
+        client = nil
+        stream?.stop()
+        stream = nil
+    }
+
+    private func runInWindow(_ arguments: [String], title: String) {
+        guard let main, command == nil else { return }
+        shown = .command
+        main.showCommand(title)
+        main.appendLog("$ nypi \(arguments.joined(separator: " "))")
+        command = NyPiCommand.run(arguments, home: home, line: { [weak main] line in
+            main?.appendLog(line)
+        }, done: { [weak self] code in
+            guard let self, let main = self.main else { return }
+            self.command = nil
+            if code == 0 {
+                self.shown = .nothing
+                self.refreshWindow(force: true)
+            } else {
+                main.appendLog("(it ended with status \(code))")
+                main.addButtons([("Back", { [weak self] in
+                    self?.shown = .nothing
+                    self?.refreshWindow(force: true)
+                })])
+            }
+        })
+    }
+
+    // MARK: The menus of the window
+
+    @objc private func reloadPage() { main?.reload() }
+    @objc private func zoomIn() { main?.zoom(by: 1.1) }
+    @objc private func zoomOut() { main?.zoom(by: 1 / 1.1) }
+    @objc private func actualSize() { main?.zoom(by: nil) }
+    @objc private func openFromMenu() { openWindow() }
+    @objc private func newMessageFromMenu() { newMessage() }
+    @objc private func updatesFromMenu() { checkForUpdates() }
+    @objc private func quitFromMenu() { quitMenuBar() }
+
+    private func mainMenu() -> NSMenu {
+        let bar = NSMenu()
+        func menu(_ title: String, _ items: [NSMenuItem]) {
+            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: title)
+            items.forEach(submenu.addItem)
+            holder.submenu = submenu
+            bar.addItem(holder)
+        }
+        func item(_ title: String, _ action: Selector?, _ key: String = "",
+                  _ modifiers: NSEvent.ModifierFlags = .command, mine: Bool = true) -> NSMenuItem {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            entry.keyEquivalentModifierMask = modifiers
+            if mine { entry.target = self }
+            return entry
+        }
+        menu("NyPi", [
+            item("About NyPi", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), mine: false),
+            item("Check for Updates…", #selector(updatesFromMenu)),
+            .separator(),
+            item("Hide NyPi", #selector(NSApplication.hide(_:)), "h", mine: false),
+            item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option], mine: false),
+            item("Show All", #selector(NSApplication.unhideAllApplications(_:)), mine: false),
+            .separator(),
+            item("Quit Menu Bar", #selector(quitFromMenu), "q"),
+        ])
+        menu("File", [
+            item("New Message", #selector(newMessageFromMenu), "n"),
+            item("Open NyPi", #selector(openFromMenu), "o"),
+            .separator(),
+            item("Close Window", #selector(NSWindow.performClose(_:)), "w", mine: false),
+        ])
+        menu("Edit", [
+            item("Undo", Selector(("undo:")), "z", mine: false),
+            item("Redo", Selector(("redo:")), "z", [.command, .shift], mine: false),
+            .separator(),
+            item("Cut", #selector(NSText.cut(_:)), "x", mine: false),
+            item("Copy", #selector(NSText.copy(_:)), "c", mine: false),
+            item("Paste", #selector(NSText.paste(_:)), "v", mine: false),
+            item("Select All", #selector(NSText.selectAll(_:)), "a", mine: false),
+        ])
+        menu("View", [
+            item("Reload", #selector(reloadPage), "r"),
+            .separator(),
+            item("Actual Size", #selector(actualSize), "0"),
+            item("Zoom In", #selector(zoomIn), "="),
+            item("Zoom Out", #selector(zoomOut), "-"),
+        ])
+        menu("Window", [
+            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", mine: false),
+            item("Zoom", #selector(NSWindow.performZoom(_:)), mine: false),
+        ])
+        return bar
+    }
+}

@@ -43,3 +43,19 @@ jobs:
           if git ls-files | grep -E '\.(pem|key)$|nypi-release\.key' ; then
             echo "a key file is tracked"; exit 1
           fi
+
+  # NyPi.app's Swift shell (decision D103): it compiles with plain swiftc, and its icons render.
+  macos-app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile apps/macos
+        run: swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -o "$RUNNER_TEMP/NyPiApp" apps/macos/*.swift
+      - name: Icons
+        run: |
+          swift scripts/make-icon.swift --app "$RUNNER_TEMP/icons"
+          for file in AppIcon.icns MenuBarIcon.png MenuBarIcon@2x.png MenuBarIconAttention.png MenuBarIconAttention@2x.png; do
+            test -s "$RUNNER_TEMP/icons/$file" || { echo "missing $file"; exit 1; }
+          done
+      - name: The build script reads
+        run: bash -n scripts/build-macos-app.sh

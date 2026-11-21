@@ -7,6 +7,13 @@
 //! expected, keep the binary in place as `nypi.prev`, note the update as pending, and rename the
 //! new one over `~/.nypi/bin/nypi`. The supervisor confirms a pending update once its services
 //! stay up, and puts `nypi.prev` back when they do not.
+//!
+//! On macOS a release's archive holds `NyPi.app` instead (decision D103): the whole bundle is
+//! unpacked under the same checks (no path that leaves it, no link), its `nypi` says the version
+//! expected, and it goes where the app is installed (`/Applications`, else `~/Applications`) in
+//! renames: the new bundle beside the old, the old one out of the way as `NyPi.app.prev`, the new
+//! one into its place. `~/.nypi/bin/nypi` and `~/.local/bin/nypi` link to its `nypi`, which the
+//! LaunchAgent runs, and a rollback puts `NyPi.app.prev` back the same way.
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -56,6 +63,9 @@ pub struct Pending {
     /// How many times the supervisor has started while this update was pending.
     #[serde(default)]
     pub supervisor_starts: u32,
+    /// Where the update put NyPi.app (decision D103); None for a single binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
 }
 
 /// What the updater remembers between checks.
@@ -143,6 +153,11 @@ pub struct Updater {
     target: String,
     current: Version,
     http: reqwest::Client,
+    /// The folder NyPi.app goes in; None: where it is installed, else `/Applications` when
+    /// this user may write there, else `~/Applications`.
+    apps: Option<PathBuf>,
+    /// `~/.local/bin`, whose `nypi` links to the app's.
+    user_bin: Option<PathBuf>,
 }
 
 fn http() -> reqwest::Client {
@@ -166,14 +181,46 @@ impl Updater {
             target: TARGET.into(),
             current: Version::current(),
             http: http(),
+            apps: None,
+            user_bin: crate::supervisor::user_bin(),
         })
     }
 
     /// An updater for tests: a loopback source, a test key, a target, and the version to call
-    /// this one.
+    /// this one. An app goes in `Applications` inside the test's NyPi home, never the machine's.
     #[cfg(test)]
     pub fn with(paths: &Paths, source: Source, key: Option<String>, target: &str, current: Version) -> Updater {
-        Updater { paths: paths.clone(), source, key, target: target.into(), current, http: http() }
+        Updater {
+            paths: paths.clone(),
+            source,
+            key,
+            target: target.into(),
+            current,
+            http: http(),
+            apps: Some(paths.home.join("Applications")),
+            user_bin: None,
+        }
+    }
+
+    /// Where NyPi.app goes (decision D103): where it is installed now, else `/Applications`
+    /// when this user may write there (an administrator, or a folder of their own), else
+    /// `~/Applications`.
+    pub fn app_target(&self) -> PathBuf {
+        if let Some(apps) = &self.apps {
+            return apps.join("NyPi.app");
+        }
+        if let Some(app) = installed_bundle(&self.paths) {
+            return app;
+        }
+        let bundles = nypi_core::protected::app_bundles();
+        if let Some(app) = bundles.iter().find(|app| app.join("Contents").exists()) {
+            return app.clone();
+        }
+        let applications = Path::new("/Applications");
+        if writable(applications) {
+            return applications.join("NyPi.app");
+        }
+        bundles.last().cloned().unwrap_or_else(|| applications.join("NyPi.app"))
     }
 
     async fn get(&self, url: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -268,12 +315,45 @@ impl Updater {
         automatic: bool,
     ) -> anyhow::Result<Applied> {
         self.download(&self.source.asset(&manifest.tag, &asset.file), archive, asset).await?;
-        let new = self.paths.home.join("bin").join("nypi.new");
-        let (from, to) = (archive.to_path_buf(), new.clone());
-        tokio::task::spawn_blocking(move || extract(&from, &to)).await?.map_err(anyhow::Error::msg)?;
-        preflight(&new, version).await?;
-        swap(&self.paths, &new, &self.current.to_string(), &version.to_string(), automatic)?;
-        Ok(Applied::Swapped { from: self.current.to_string(), to: version.to_string() })
+        let unpacked_dir = archive.with_extension("unpacked");
+        let (from, to) = (archive.to_path_buf(), unpacked_dir.clone());
+        let unpacked = tokio::task::spawn_blocking(move || extract(&from, &to)).await?.map_err(anyhow::Error::msg)?;
+        let (from, to) = (self.current.to_string(), version.to_string());
+        match unpacked {
+            Unpacked::Binary(staged) => {
+                if let Some(app) = installed_bundle(&self.paths) {
+                    anyhow::bail!(
+                        "this machine runs NyPi from {}, and release {to} has no app for it: install it with the \
+                         installer instead",
+                        app.display()
+                    );
+                }
+                preflight(&staged, version).await?;
+                let new = self.paths.home.join("bin").join("nypi.new");
+                std::fs::rename(&staged, &new)?;
+                swap(&self.paths, &new, &from, &to, automatic)?;
+            }
+            Unpacked::Bundle(staged) => {
+                preflight(&staged.join("Contents").join("MacOS").join("nypi"), version).await?;
+                // A build signed only ad hoc would be stopped by Gatekeeper if it were marked as
+                // downloaded; nothing here marks it, but a copy made by hand may have been.
+                if cfg!(target_os = "macos") {
+                    let _ = tokio::process::Command::new("xattr")
+                        .args(["-dr", "com.apple.quarantine"])
+                        .arg(&staged)
+                        .output()
+                        .await;
+                }
+                let app_was_running = nypi_hub::notify::app_running(&self.paths.home);
+                let target = self.app_target();
+                let places = Places { target: target.clone(), user_bin: self.user_bin.clone() };
+                swap_bundle(&self.paths, &staged, &places, &from, &to, automatic)?;
+                if app_was_running {
+                    relaunch_app(&self.paths, &target).await;
+                }
+            }
+        }
+        Ok(Applied::Swapped { from, to })
     }
 
     /// Download `url` to `to`, refusing it unless it is exactly `asset`'s size and SHA-256.
@@ -297,12 +377,29 @@ impl Updater {
     }
 }
 
-/// Unpack the one `nypi` of a release archive to `to`, executable. An archive with a path that
-/// leaves it, a link, or no `nypi` is refused whole.
-pub fn extract(archive: &Path, to: &Path) -> Result<(), String> {
+/// The app bundle a macOS release's archive holds (decision D103).
+const APP: &str = "NyPi.app";
+
+/// What a release archive held, unpacked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unpacked {
+    /// One `nypi` (Linux, and macOS releases before decision D103).
+    Binary(PathBuf),
+    /// `NyPi.app`, with its `nypi` in `Contents/MacOS`.
+    Bundle(PathBuf),
+}
+
+/// Unpack a release archive into the new folder `into`: its one top-level `nypi`, executable,
+/// or its `NyPi.app`, whole. Anything else in it is left. An archive with a path that leaves it,
+/// a link (or any entry that is not a plain file or a folder in the app), a name twice, or
+/// neither `nypi` nor an app with one is refused whole.
+pub fn extract(archive: &Path, into: &Path) -> Result<Unpacked, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    let mut found = false;
+    std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
+    let mut binary = false;
+    let mut bundle = false;
     for entry in tar.entries().map_err(|e| format!("the archive does not read: {e}"))? {
         let mut entry = entry.map_err(|e| format!("the archive does not read: {e}"))?;
         let path = entry.path().map_err(|e| e.to_string())?.into_owned();
@@ -314,26 +411,268 @@ pub fn extract(archive: &Path, to: &Path) -> Result<(), String> {
         if kind.is_symlink() || kind.is_hard_link() {
             return Err(format!("the archive has a link: {}", path.display()));
         }
-        let is_binary = parts.len() == 1 && parts[0].as_os_str() == "nypi";
-        if !is_binary {
+        let Some(first) = parts.first() else { continue };
+        let is_binary = parts.len() == 1 && first.as_os_str() == "nypi";
+        let in_app = first.as_os_str() == APP;
+        if is_binary {
+            if !kind.is_file() || binary {
+                return Err("the archive's nypi is not one plain file".into());
+            }
+            binary = true;
+        } else if in_app {
+            // What a Mac's tar adds for extended attributes (`._name`) is no part of the app,
+            // and would break its signature's seal.
+            if parts.iter().any(|part| part.as_os_str().to_string_lossy().starts_with("._")) {
+                continue;
+            }
+            bundle = true;
+        } else {
             continue;
         }
-        if !kind.is_file() || found {
-            return Err("the archive's nypi is not one plain file".into());
+        let relative: PathBuf = parts.iter().collect();
+        let out_path = into.join(&relative);
+        if kind.is_dir() && in_app {
+            std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            continue;
         }
-        let mut out =
-            std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(to).map_err(|e| e.to_string())?;
+        if !kind.is_file() {
+            return Err(format!("the archive has an entry that is neither a file nor a folder: {}", path.display()));
+        }
+        if let Some(dir) = out_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        // Executable when it was, never more than the owner may write.
+        let mode = if is_binary { 0o755 } else { entry.header().mode().unwrap_or(0o644) & 0o755 };
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&out_path)
+            .map_err(|e| format!("the archive has {} twice, or it cannot be written: {e}", path.display()))?;
         std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         out.sync_all().map_err(|e| e.to_string())?;
         drop(out);
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        found = true;
+        std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
     }
-    if !found {
+    if bundle {
+        let app = into.join(APP);
+        let inside = app.join("Contents").join("MacOS").join("nypi");
+        if !std::fs::symlink_metadata(&inside).is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("the archive's {APP} holds no Contents/MacOS/nypi"));
+        }
+        return Ok(Unpacked::Bundle(app));
+    }
+    if !binary {
         return Err("the archive holds no nypi".into());
     }
+    Ok(Unpacked::Binary(into.join("nypi")))
+}
+
+/// Whether this user may make files in `dir`.
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: access reads a NUL-terminated path and reports through its return value.
+    unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// The app the installed binary links to (decision D103): `~/.nypi/bin/nypi` is a link to
+/// `<NyPi.app>/Contents/MacOS/nypi`.
+pub fn installed_bundle(paths: &Paths) -> Option<PathBuf> {
+    let link = std::fs::read_link(binary(paths)).ok()?;
+    let link = if link.is_relative() { paths.home.join("bin").join(link) } else { link };
+    let app = link.parent()?.parent()?.parent()?;
+    let shaped = link.file_name()? == "nypi"
+        && link.parent()?.file_name()? == "MacOS"
+        && link.parent()?.parent()?.file_name()? == "Contents"
+        && app.extension().is_some_and(|extension| extension == "app");
+    shaped.then(|| app.to_path_buf())
+}
+
+/// Where the app an update replaced is kept: `~/.nypi/bin/NyPi.app.prev`, when that is on the
+/// app's own disk (so keeping it and putting it back are renames); else beside the app.
+fn previous_bundle(paths: &Paths, target: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let bin = paths.home.join("bin");
+    let parent = target.parent().unwrap_or(Path::new("/"));
+    let device = |dir: &Path| std::fs::metadata(dir).map(|meta| meta.dev()).ok();
+    match (device(&bin), device(parent)) {
+        (Some(a), Some(b)) if a == b => bin.join(format!("{APP}.prev")),
+        _ => parent.join(format!(".{APP}.prev")),
+    }
+}
+
+/// Where an update puts the app, and the `~/.local/bin` whose `nypi` links to it.
+struct Places {
+    target: PathBuf,
+    user_bin: Option<PathBuf>,
+}
+
+/// A folder by another name beside `of`, which no other update would take.
+fn beside(of: &Path, what: &str) -> PathBuf {
+    let parent = of.parent().unwrap_or(Path::new("/"));
+    parent.join(format!(".{APP}.{what}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// Copy a folder of plain files and folders (what `extract` makes), keeping each file's mode.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        } else {
+            return Err(std::io::Error::other(format!("{} is not a plain file", entry.path().display())));
+        }
+    }
     Ok(())
+}
+
+/// Put the unpacked app in place (decision D103), each step that changes the installed app a
+/// rename: the new app first beside the target (copied there when the staging folder is on
+/// another disk), the installed app then kept as the previous one, the update noted as pending,
+/// and the new app renamed into the target. The links and the LaunchAgent's file then name it.
+fn swap_bundle(
+    paths: &Paths,
+    staged: &Path,
+    places: &Places,
+    from: &str,
+    to: &str,
+    automatic: bool,
+) -> anyhow::Result<()> {
+    let target = &places.target;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let new = beside(target, "new");
+    if let Err(error) = std::fs::rename(staged, &new) {
+        if error.raw_os_error() != Some(libc::EXDEV) {
+            return Err(
+                anyhow::Error::new(error).context(format!("cannot put the new app beside {}", target.display()))
+            );
+        }
+        if let Err(error) = copy_tree(staged, &new) {
+            let _ = std::fs::remove_dir_all(&new);
+            return Err(anyhow::Error::new(error).context(format!("cannot copy the new app to {}", new.display())));
+        }
+    }
+    // A machine that ran a single binary until now keeps it, for a rollback.
+    let installed = binary(paths);
+    if std::fs::symlink_metadata(&installed).is_ok_and(|meta| meta.is_file()) {
+        let draft = paths.home.join("bin").join("nypi.prev.tmp");
+        std::fs::copy(&installed, &draft)?;
+        std::fs::rename(&draft, previous(paths))?;
+    }
+    let prev = previous_bundle(paths, target);
+    if target.exists() {
+        if prev.exists() {
+            std::fs::remove_dir_all(&prev)?;
+        }
+        if let Err(error) = std::fs::rename(target, &prev) {
+            let _ = std::fs::remove_dir_all(&new);
+            return Err(anyhow::Error::new(error).context(format!("cannot set {} aside", target.display())));
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let pending = Pending {
+        from_version: from.into(),
+        to_version: to.into(),
+        started_at: now.clone(),
+        checked_at: now,
+        automatic,
+        bundle: Some(target.display().to_string()),
+        ..Default::default()
+    };
+    write_json(&pending_file(paths), &pending)?;
+    if let Err(error) = std::fs::rename(&new, target) {
+        // Nothing is left half done: the installed app goes back where it was.
+        if prev.exists() {
+            let _ = std::fs::rename(&prev, target);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        clear_pending(paths);
+        return Err(anyhow::Error::new(error).context(format!("cannot put the new app at {}", target.display())));
+    }
+    let program = target.join("Contents").join("MacOS").join("nypi");
+    crate::supervisor::link_binaries(paths, &program, places.user_bin.as_deref())?;
+    crate::supervisor::refresh_plist(paths, &program, true)?;
+    Ok(())
+}
+
+/// Put the app an update replaced back at `target`, in renames; the app that failed goes.
+fn roll_back_bundle(paths: &Paths, target: &Path, user_bin: Option<&Path>) -> anyhow::Result<()> {
+    let prev = previous_bundle(paths, target);
+    anyhow::ensure!(prev.exists(), "there is no previous app ({}) to go back to", prev.display());
+    let failed = beside(target, "failed");
+    if target.exists() {
+        std::fs::rename(target, &failed)?;
+    }
+    if let Err(error) = std::fs::rename(&prev, target) {
+        let _ = std::fs::rename(&failed, target);
+        return Err(error.into());
+    }
+    let _ = std::fs::remove_dir_all(&failed);
+    crate::supervisor::link_binaries(paths, &target.join("Contents").join("MacOS").join("nypi"), user_bin)?;
+    Ok(())
+}
+
+/// The app a rollback is about: the pending update's, else the one the installed binary links to.
+fn bundle_to_roll_back(paths: &Paths) -> Option<PathBuf> {
+    pending(paths).and_then(|pending| pending.bundle).map(PathBuf::from).or_else(|| installed_bundle(paths))
+}
+
+/// Put back what the last update replaced: the previous app when there is one; else the
+/// previous single binary, which a machine that ran one before its first app kept (the app that
+/// replaced it goes, and the LaunchAgent's file names the binary again).
+fn restore_previous(paths: &Paths) -> anyhow::Result<()> {
+    let user_bin = crate::supervisor::user_bin();
+    let user_bin = if cfg!(test) { None } else { user_bin };
+    if let Some(target) = bundle_to_roll_back(paths) {
+        if previous_bundle(paths, &target).exists() {
+            return roll_back_bundle(paths, &target, user_bin.as_deref());
+        }
+        let prev = previous(paths);
+        anyhow::ensure!(prev.exists(), "there is no previous app or binary to go back to");
+        std::fs::rename(&prev, binary(paths))?;
+        let failed = beside(&target, "failed");
+        if std::fs::rename(&target, &failed).is_ok() {
+            let _ = std::fs::remove_dir_all(&failed);
+        }
+        if let Some(dir) = user_bin.filter(|dir| dir.is_dir()) {
+            let _ = crate::supervisor::link_to(&binary(paths), &dir.join("nypi"));
+        }
+        crate::supervisor::refresh_plist(paths, &binary(paths), false)?;
+        return Ok(());
+    }
+    let prev = previous(paths);
+    anyhow::ensure!(prev.exists(), "there is no previous binary ({}) to go back to", prev.display());
+    std::fs::rename(&prev, binary(paths))?;
+    Ok(())
+}
+
+/// NyPi.app was running on the bundle just replaced: it is stopped and started again from the
+/// new one, in the menu bar, as it was.
+async fn relaunch_app(paths: &Paths, target: &Path) {
+    if cfg!(test) || !cfg!(target_os = "macos") {
+        return;
+    }
+    let status: Option<serde_json::Value> =
+        std::fs::read_to_string(paths.app_status()).ok().and_then(|text| serde_json::from_str(&text).ok());
+    if let Some(pid) = status.and_then(|status| status["pid"].as_u64()).and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: kill takes any pid and signal and reports failure through its return value.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        for _ in 0..30 {
+            if !nypi_core::ledger::process_alive(pid as u32) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let _ = tokio::process::Command::new("open").args(["-g", "-a"]).arg(target).output().await;
 }
 
 /// The new binary runs here and says the version expected, within five seconds; else it is
@@ -376,12 +715,11 @@ fn swap(paths: &Paths, new: &Path, from: &str, to: &str, automatic: bool) -> any
     Ok(())
 }
 
-/// `nypi update rollback`: put `nypi.prev` back. The version restored, from the pending note.
+/// `nypi update rollback`: put `nypi.prev` back, or `NyPi.app.prev` on a machine that runs the
+/// app. The version restored, from the pending note.
 pub fn rollback(paths: &Paths) -> anyhow::Result<String> {
-    let prev = previous(paths);
-    anyhow::ensure!(prev.exists(), "there is no previous binary ({}) to go back to", prev.display());
-    std::fs::rename(&prev, binary(paths))?;
     let from = pending(paths).map(|pending| pending.from_version).unwrap_or_default();
+    restore_previous(paths)?;
     clear_pending(paths);
     Ok(from)
 }
@@ -547,7 +885,7 @@ pub fn confirm(paths: &Paths) -> Option<Pending> {
 /// background, and say so. What to tell the user.
 pub fn roll_back_failed(paths: &Paths) -> anyhow::Result<String> {
     let pending = pending(paths).unwrap_or_default();
-    std::fs::rename(previous(paths), binary(paths))?;
+    restore_previous(paths)?;
     let mut state = state(paths);
     state.blocked_version = Some(pending.to_version.clone());
     save_state(paths, &state);
@@ -558,9 +896,9 @@ pub fn roll_back_failed(paths: &Paths) -> anyhow::Result<String> {
     ))
 }
 
-/// Whether a rollback is possible: there is a previous binary.
+/// Whether a rollback is possible: there is a previous binary, or a previous app.
 pub fn can_roll_back(paths: &Paths) -> bool {
-    previous(paths).exists()
+    previous(paths).exists() || bundle_to_roll_back(paths).is_some_and(|app| previous_bundle(paths, &app).exists())
 }
 
 /// `nypi update keygen`: a release signing key. The private half goes to `out` (owner-only);

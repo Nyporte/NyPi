@@ -3,7 +3,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/Nyporte/NyPi/main/scripts/install.sh | sh
 # It picks the archive for this machine, checks it against the release's SHA256SUMS, puts the
 # binary at ~/.nypi/bin/nypi (where the supervisor runs it, and `nypi update` replaces it), and
-# links ~/.local/bin/nypi to it. NYPI_VERSION=v0.4.1 installs that version instead of the latest;
+# links ~/.local/bin/nypi to it. On macOS the archive holds NyPi.app (decision D103), which goes in
+# /Applications (or ~/Applications), and both of those paths link to the nypi inside it. NYPI_VERSION=v0.4.1 installs that version instead of the latest;
 # NYPI_REPO=<owner>/<repo> installs from a fork.
 set -eu
 
@@ -55,12 +56,35 @@ if [ "$expected" != "$actual" ]; then
   echo "the archive's SHA-256 is not the release's: nothing was installed" >&2; exit 1
 fi
 
-tar -xzf "$work/$file" -C "$work" nypi
 mkdir -p "$home/bin" "$HOME/.local/bin"
-chmod 755 "$work/nypi"
-mv "$work/nypi" "$home/bin/nypi.new"
-mv "$home/bin/nypi.new" "$home/bin/nypi"
-ln -sf "$home/bin/nypi" "$HOME/.local/bin/nypi"
+if [ "$os" = apple-darwin ] && tar -tzf "$work/$file" | grep -q '^NyPi.app/'; then
+  # NyPi.app (decision D103): into /Applications when this user may write there, else
+  # ~/Applications, or where it is installed already; the old app is replaced by renames.
+  tar -xzf "$work/$file" -C "$work" NyPi.app
+  apps=/Applications
+  if [ -d "$HOME/Applications/NyPi.app" ] && [ ! -d /Applications/NyPi.app ]; then apps="$HOME/Applications"; fi
+  if [ ! -w "$apps" ]; then apps="$HOME/Applications"; fi
+  mkdir -p "$apps"
+  xattr -dr com.apple.quarantine "$work/NyPi.app" 2>/dev/null || true
+  if ! "$work/NyPi.app/Contents/MacOS/nypi" --version >/dev/null; then
+    echo "the app's nypi does not run on this Mac: nothing was installed" >&2; exit 1
+  fi
+  rm -rf "$apps/.NyPi.app.new" "$apps/.NyPi.app.old"
+  mv "$work/NyPi.app" "$apps/.NyPi.app.new"
+  if [ -d "$apps/NyPi.app" ]; then mv "$apps/NyPi.app" "$apps/.NyPi.app.old"; fi
+  mv "$apps/.NyPi.app.new" "$apps/NyPi.app"
+  rm -rf "$apps/.NyPi.app.old"
+  program="$apps/NyPi.app/Contents/MacOS/nypi"
+  ln -sfn "$program" "$home/bin/nypi"
+  ln -sfn "$program" "$HOME/.local/bin/nypi"
+  echo "NyPi.app is in $apps."
+else
+  tar -xzf "$work/$file" -C "$work" nypi
+  chmod 755 "$work/nypi"
+  mv "$work/nypi" "$home/bin/nypi.new"
+  mv "$home/bin/nypi.new" "$home/bin/nypi"
+  ln -sf "$home/bin/nypi" "$HOME/.local/bin/nypi"
+fi
 "$home/bin/nypi" --version
 
 case ":$PATH:" in
@@ -68,3 +92,4 @@ case ":$PATH:" in
   *) echo "Add ~/.local/bin to your PATH to run nypi by name." ;;
 esac
 echo "Next: nypi hub up (this machine as the hub), or nypi node up (to join a hub)."
+if [ "${apps:-}" ]; then echo "Or open NyPi from $apps: it offers the same two choices."; fi

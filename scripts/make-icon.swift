@@ -2,6 +2,9 @@
 //   swift scripts/make-icon.swift            (from the repository root)
 // writes the icon, the bare mark and the loading animation into docs/brand/, and the board's icons into
 // crates/nypi-board-ui/static/.
+//   swift scripts/make-icon.swift --app <folder>
+// writes NyPi.app's AppIcon.icns and its menu-bar icons (template PNGs at 1x and 2x, and the attention
+// variant with the spark-coloured dot) into <folder> instead; scripts/build-macos-app.sh uses it.
 //
 // The mark is an orbit: an orange spark at the centre of a tilted oval ring, open once toward the
 // upper-right corner. The ring is a touch heavier in front than behind, as if seen in perspective.
@@ -176,7 +179,7 @@ let tileGradient = """
 """
 let tileRect = "x=\"100\" y=\"100\" width=\"824\" height=\"824\" rx=\"\(f(Mark.tileRadius * Mark.unit))\""
 
-/// The app icon: tile on the 1024 grid, with a drop shadow under the tile and one under the mark.
+/// The app icon: tile on the 1024 grid, with a drop shadow under the tile and a shadow under the mark.
 let iconSVG = """
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <defs>
@@ -305,6 +308,93 @@ func loadingGIF(_ pixels: Int) -> Data {
     }
     CGImageDestinationFinalize(gif)
     return data as Data
+}
+
+// MARK: - The macOS app (decision D103)
+
+/// The attention dot of the menu-bar icon, as fractions of its square (y down), in the ring's
+/// gap toward the upper right. NyPi.app draws the dot again in the spark's colour at this place
+/// (apps/macos/StatusItem.swift), so the two must agree.
+enum Badge {
+    static let (x, y, radius, clearance) = (0.82, 0.19, 0.15, 0.23)
+}
+
+/// The menu-bar glyph: the ring and the spark in black on transparent, for a template image that
+/// macOS tints for a light or a dark menu bar. With `badge`, a gap is cut round the attention dot
+/// and the dot is drawn in the spark's colour.
+func menuBarIcon(_ pixels: Int, badge: Bool) -> Data {
+    let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let size = Double(pixels)
+    // y down, with the glyph's bounds fitted into the square.
+    let bounds = Mark.glyphBounds
+    let k = size * 0.94 / max(bounds.width, bounds.height)
+    ctx.translateBy(x: 0, y: size)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.saveGState()
+    ctx.translateBy(x: (size - bounds.width * k) / 2, y: (size - bounds.height * k) / 2)
+    ctx.scaleBy(x: k, y: k)
+    ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
+    ctx.setFillColor(.black)
+    let body = CGMutablePath()
+    body.addLines(between: Mark.still.outline)
+    body.closeSubpath()
+    ctx.addPath(body); ctx.fillPath()
+    for (c, radius) in Mark.still.caps {
+        ctx.fillEllipse(in: CGRect(x: c.x - radius, y: c.y - radius, width: 2 * radius, height: 2 * radius))
+    }
+    let d = Mark.sparkRadius * 1.25
+    ctx.fillEllipse(in: CGRect(x: Mark.spark.x - d, y: Mark.spark.y - d, width: d * 2, height: d * 2))
+    // Back to pixels, y down.
+    ctx.restoreGState()
+    if badge {
+        let (cx, cy) = (Badge.x * size, Badge.y * size)
+        let clear = Badge.clearance * size, dot = Badge.radius * size
+        ctx.setBlendMode(.clear)
+        ctx.fillEllipse(in: CGRect(x: cx - clear, y: cy - clear, width: clear * 2, height: clear * 2))
+        ctx.setBlendMode(.normal)
+        ctx.setFillColor(Palette.cg(Palette.spark))
+        ctx.fillEllipse(in: CGRect(x: cx - dot, y: cy - dot, width: dot * 2, height: dot * 2))
+    }
+    return NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
+}
+
+/// `swift scripts/make-icon.swift --app <folder>`: NyPi.app's `AppIcon.icns` (through an
+/// `.iconset` and `iconutil`) and its menu-bar icons at 1x and 2x, into `folder`.
+func writeAppAssets(_ out: URL) throws {
+    let files = FileManager.default
+    try files.createDirectory(at: out, withIntermediateDirectories: true)
+    let iconset = files.temporaryDirectory.appendingPathComponent("NyPi-\(UUID().uuidString).iconset")
+    try files.createDirectory(at: iconset, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: iconset) }
+    for points in [16, 32, 128, 256, 512] {
+        try render(points, Style()).write(to: iconset.appendingPathComponent("icon_\(points)x\(points).png"))
+        try render(points * 2, Style()).write(to: iconset.appendingPathComponent("icon_\(points)x\(points)@2x.png"))
+    }
+    let iconutil = Process()
+    iconutil.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+    iconutil.arguments = ["-c", "icns", iconset.path, "-o", out.appendingPathComponent("AppIcon.icns").path]
+    try iconutil.run()
+    iconutil.waitUntilExit()
+    guard iconutil.terminationStatus == 0 else {
+        FileHandle.standardError.write(Data("iconutil could not make AppIcon.icns.\n".utf8))
+        exit(1)
+    }
+    // The status item is 18 points square.
+    for (name, badge) in [("MenuBarIcon", false), ("MenuBarIconAttention", true)] {
+        try menuBarIcon(18, badge: badge).write(to: out.appendingPathComponent("\(name).png"))
+        try menuBarIcon(36, badge: badge).write(to: out.appendingPathComponent("\(name)@2x.png"))
+    }
+}
+
+let arguments = CommandLine.arguments
+if let flag = arguments.firstIndex(of: "--app") {
+    guard flag + 1 < arguments.count else {
+        FileHandle.standardError.write(Data("Usage: swift scripts/make-icon.swift --app <folder>\n".utf8))
+        exit(2)
+    }
+    try writeAppAssets(URL(fileURLWithPath: arguments[flag + 1]))
+    exit(0)
 }
 
 // MARK: - Output

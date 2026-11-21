@@ -446,3 +446,204 @@ async fn a_failed_automatic_update_is_told_and_an_unsigned_check_needs_asking() 
     assert!(format!("{refused:#}").contains("no release key"), "{refused:#}");
     assert_eq!(unsigned.check(true).await.unwrap().latest.version, "0.4.1", "by hand, with --allow-unsigned");
 }
+
+/// A `.tar.gz` of `(name, kind, bytes)`: a link's bytes are its target.
+fn tarball_of(entries: &[(&str, tar::EntryType, Vec<u8>)]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    for (name, kind, bytes) in entries {
+        let mut header = tar::Header::new_gnu();
+        let raw = &mut header.as_gnu_mut().unwrap().name;
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_mode(0o755);
+        header.set_entry_type(*kind);
+        if kind.is_symlink() {
+            header.set_link_name(String::from_utf8_lossy(bytes).as_ref()).unwrap();
+            header.set_size(0);
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+        } else {
+            header.set_size(bytes.len() as u64);
+            header.set_cksum();
+            builder.append(&header, bytes.as_slice()).unwrap();
+        }
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// A macOS release's archive (decision D103): `NyPi.app`, whose `nypi` says `says`, with the
+/// `._` file a Mac's tar adds for extended attributes.
+fn app_tarball(says: &str) -> Vec<u8> {
+    use tar::EntryType::{Directory, Regular};
+    tarball_of(&[
+        ("NyPi.app/", Directory, Vec::new()),
+        ("NyPi.app/Contents/", Directory, Vec::new()),
+        ("NyPi.app/Contents/Info.plist", Regular, format!("<plist>{says}</plist>").into_bytes()),
+        ("NyPi.app/Contents/._Info.plist", Regular, b"attributes".to_vec()),
+        ("NyPi.app/Contents/MacOS/NyPiApp", Regular, b"#!/bin/sh\n".to_vec()),
+        ("NyPi.app/Contents/MacOS/nypi", Regular, stub(says)),
+        ("NyPi.app/Contents/Resources/AppIcon.icns", Regular, b"icns".to_vec()),
+    ])
+}
+
+fn app(paths: &Paths) -> std::path::PathBuf {
+    paths.home.join("Applications/NyPi.app")
+}
+
+fn app_says(paths: &Paths) -> String {
+    std::fs::read_to_string(app(paths).join("Contents/Info.plist")).unwrap()
+}
+
+/// Decision D103: a bundle is unpacked whole and checked, put in place by renames, linked from
+/// `~/.nypi/bin/nypi`, kept as `NyPi.app.prev` by the next update, and put back by a rollback.
+#[tokio::test]
+async fn an_app_release_is_put_in_place_whole_and_can_be_rolled_back() {
+    let pair = nypi_core::update::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);
+    let (_home, paths) = home();
+    let applied = updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
+    assert_eq!(applied, Applied::Swapped { from: "0.4.0".into(), to: "0.4.1".into() });
+    let program = app(&paths).join("Contents/MacOS/nypi");
+    assert_eq!(std::fs::read(&program).unwrap(), stub("0.4.1"));
+    assert_eq!(std::fs::read_link(update::binary(&paths)).unwrap(), program, "the binary links to the app's");
+    assert_eq!(update::installed_bundle(&paths), Some(app(&paths)));
+    assert_eq!(std::fs::read(paths.home.join("bin/nypi.prev")).unwrap(), b"old", "the single binary is kept");
+    assert!(!app(&paths).join("Contents/._Info.plist").exists(), "what tar adds for attributes is left out");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&program).unwrap().permissions().mode() & 0o777, 0o755);
+    let pending = update::pending(&paths).unwrap();
+    assert_eq!(pending.bundle.as_deref(), Some(app(&paths).display().to_string().as_str()));
+    assert!(!paths.home.join("bin/.staging").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(paths.home.join("Applications")).unwrap().flatten().collect();
+    assert_eq!(leftovers.len(), 1, "nothing but the app beside it: {leftovers:?}");
+    update::confirm(&paths);
+
+    publish(&server, &pair, "0.4.2", &app_tarball("0.4.2"), None);
+    updater(&paths, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
+    assert_eq!(app_says(&paths), "<plist>0.4.2</plist>");
+    let prev = paths.home.join("bin/NyPi.app.prev");
+    assert_eq!(std::fs::read_to_string(prev.join("Contents/Info.plist")).unwrap(), "<plist>0.4.1</plist>");
+
+    assert_eq!(update::rollback(&paths).unwrap(), "0.4.1");
+    assert_eq!(app_says(&paths), "<plist>0.4.1</plist>");
+    assert!(!prev.exists() && update::pending(&paths).is_none());
+    assert_eq!(std::fs::read_link(update::binary(&paths)).unwrap(), program);
+    let leftovers: Vec<_> = std::fs::read_dir(paths.home.join("Applications")).unwrap().flatten().collect();
+    assert_eq!(leftovers.len(), 1, "the failed app is gone: {leftovers:?}");
+}
+
+/// An app archive is refused whole, before the installed app or binary changes: a link in it,
+/// a path that leaves it, no `nypi` inside, a `nypi` that says another version.
+#[tokio::test]
+async fn nothing_unchecked_replaces_the_installed_app() {
+    use tar::EntryType::{Regular, Symlink};
+    let pair = nypi_core::update::generate().unwrap();
+    let plist = || b"<plist/>".to_vec();
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "a link",
+            tarball_of(&[
+                ("NyPi.app/Contents/MacOS/nypi", Regular, stub("0.4.1")),
+                ("NyPi.app/Contents/Frameworks", Symlink, b"/usr/lib".to_vec()),
+            ]),
+            "has a link",
+        ),
+        (
+            "a path that leaves it",
+            tarball_of(&[
+                ("NyPi.app/Contents/MacOS/nypi", Regular, stub("0.4.1")),
+                ("NyPi.app/../../evil", Regular, plist()),
+            ]),
+            "leaves",
+        ),
+        (
+            "no nypi inside",
+            tarball_of(&[("NyPi.app/Contents/Info.plist", Regular, plist())]),
+            "holds no Contents/MacOS/nypi",
+        ),
+        ("another version", app_tarball("9.9.9"), "not nypi 0.4.1"),
+    ];
+    for (what, archive, said) in cases {
+        let server = Server::default();
+        let base = server.start().await;
+        publish(&server, &pair, "0.4.1", &archive, None);
+        let (_home, paths) = home();
+        let error = updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap_err();
+        assert!(format!("{error:#}").contains(said), "{what}: {error:#}");
+        assert_eq!(installed(&paths), b"old", "{what}: the installed binary is untouched");
+        assert!(!app(&paths).exists() && update::pending(&paths).is_none(), "{what}");
+        assert!(!paths.home.join("bin/.staging").exists(), "{what}");
+        assert!(!paths.home.join("evil").exists() && !paths.home.join("bin/evil").exists(), "{what}");
+    }
+}
+
+/// The supervisor's rollback of an app that did not stay up puts the previous app back and
+/// blocks the version; the first app on a machine that ran a single binary goes back to it.
+#[tokio::test]
+async fn the_supervisor_puts_back_the_previous_app_or_the_binary_before_it() {
+    let pair = nypi_core::update::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);
+    let (_home, paths) = home();
+    updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
+    update::confirm(&paths);
+    publish(&server, &pair, "0.4.2", &app_tarball("0.4.2"), None);
+    updater(&paths, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
+    assert!(update::can_roll_back(&paths));
+    let said = update::roll_back_failed(&paths).unwrap();
+    assert_eq!(said, "Failed: update to v0.4.2 did not stay healthy; rolled back to v0.4.1.");
+    assert_eq!(app_says(&paths), "<plist>0.4.1</plist>");
+    assert_eq!(update::state(&paths).blocked_version.as_deref(), Some("0.4.2"));
+
+    // A release with a single binary is not put over an app: the app would go on running.
+    publish(&server, &pair, "0.4.3", &tarball(&[("nypi", stub("0.4.3"))]), None);
+    let refused = updater(&paths, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("has no app for it"), "{refused:#}");
+    assert_eq!(app_says(&paths), "<plist>0.4.1</plist>");
+
+    let (_first_home, first) = home();
+    updater(&first, &base, &pair.public, "0.4.0")
+        .apply(&Options { version: Some("0.4.1".into()), allow_unsigned: false }, false)
+        .await
+        .unwrap();
+    assert!(update::can_roll_back(&first));
+    update::roll_back_failed(&first).unwrap();
+    assert_eq!(installed(&first), b"old", "the single binary is back");
+    assert!(!std::fs::symlink_metadata(update::binary(&first)).unwrap().file_type().is_symlink());
+    assert!(!app(&first).exists(), "the app that failed is gone");
+}
+
+/// What the system's own `tar` packs (as scripts/build-macos-app.sh does: pax headers on a Mac,
+/// GNU ones on Linux) unpacks whole, modes kept.
+#[test]
+fn an_app_packed_by_the_systems_tar_unpacks_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let macos = dir.path().join("dist/NyPi.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::create_dir_all(dir.path().join("dist/NyPi.app/Contents/Resources")).unwrap();
+    std::fs::write(macos.join("nypi"), stub("0.4.1")).unwrap();
+    std::fs::write(dir.path().join("dist/NyPi.app/Contents/Info.plist"), b"<plist/>").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(macos.join("nypi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let archive = dir.path().join("app.tar.gz");
+    let packed = std::process::Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-C")
+        .arg(dir.path().join("dist"))
+        .arg("-czf")
+        .arg(&archive)
+        .arg("NyPi.app")
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    let into = dir.path().join("unpacked");
+    let unpacked = update::extract(&archive, &into).unwrap();
+    assert_eq!(unpacked, update::Unpacked::Bundle(into.join("NyPi.app")));
+    let program = into.join("NyPi.app/Contents/MacOS/nypi");
+    assert_eq!(std::fs::read(&program).unwrap(), stub("0.4.1"));
+    assert_eq!(std::fs::metadata(&program).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(into.join("NyPi.app/Contents/Resources").is_dir());
+}

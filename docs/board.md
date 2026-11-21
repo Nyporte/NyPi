@@ -54,7 +54,11 @@ every screen speaks the user's words, not the program's (§2.8).
 - **Look.** Warm paper and navy ink in light, deep navy in dark (`prefers-color-scheme`), the brand's blue for what
   is Lucia's and its spark for what needs the user; the system's own typefaces; generous line height for reading;
   motion only where something is under way, and none when the user asks for less (`prefers-reduced-motion`).
-- **In NyPi.app** (its user agent names `NyPiApp`) the page marks itself `in-app`.
+- **In NyPi.app** (decision D103; its user agent names `NyPiApp`) the page marks itself `in-app`. The app opens the
+  page with the board's token once, so the cookie is set and the token leaves the address; its notifications answer
+  an approval (*Approve*, *Deny*) or a join request (*Admit (Personal)*, *Admit (Exec-Only)*, *Refuse*) from the
+  banner through the same actions, and a click on a banner opens the page on its deep link (§2.7). While its window is
+  in front it posts nothing the page already shows.
 
 ### 2.2 Lucia (`/`)
 

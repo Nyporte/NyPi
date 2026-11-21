@@ -1,5 +1,5 @@
 # Builds and publishes a release for a tag vX.Y.Z (decision D98): the board's page once, the
-# binary for each target with that same page built in, then SHA256SUMS, manifest.json, and its
+# binary for each target with that same page built in (on macOS inside NyPi.app, decision D103), then SHA256SUMS, manifest.json, and its
 # Ed25519 signature (manifest.json.sig) made with the release signing key, all on the GitHub
 # Release. `workflow_dispatch` runs everything but the publishing, as a dry run.
 #
@@ -79,10 +79,18 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           [ "$GITHUB_REF_TYPE" = tag ] || version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/nypi" dist/nypi
-          if [ "${{ matrix.cross }}" != "true" ]; then ./dist/nypi --version; fi
-          tar -C dist -czf "dist/nypi-${version}-${{ matrix.target }}.tar.gz" nypi
-          rm dist/nypi
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
+            # NyPi.app around this nypi (decision D103), signed ad hoc, packed by the script as
+            # dist/nypi-<version>-aarch64-apple-darwin.tar.gz.
+            NYPI_BINARY="target/${{ matrix.target }}/release/nypi" ./scripts/build-macos-app.sh
+            test -f "dist/nypi-${version}-${{ matrix.target }}.tar.gz"
+            rm -rf dist/NyPi.app
+          else
+            cp "target/${{ matrix.target }}/release/nypi" dist/nypi
+            if [ "${{ matrix.cross }}" != "true" ]; then ./dist/nypi --version; fi
+            tar -C dist -czf "dist/nypi-${version}-${{ matrix.target }}.tar.gz" nypi
+            rm dist/nypi
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: nypi-${{ matrix.target }}

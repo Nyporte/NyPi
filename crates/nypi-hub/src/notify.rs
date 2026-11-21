@@ -4,10 +4,12 @@
 //! it works beside a running bridge), desktop notifications, webhooks, and commands such as
 //! sendmail (`notify.channels`). What nobody is watching goes through the outbox first (`post`,
 //! decision D57): it is recorded before it is sent, sent again when no channel took it, and shown
-//! by the next front end the user opens.
+//! by the next front end the user opens. On macOS a desktop notice goes to NyPi.app when it is
+//! installed (decision D103), so it carries the app's name and icon; `osascript` is left for a
+//! machine with no app bundle at all.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nypi_agent::AgentEvent;
@@ -176,7 +178,7 @@ impl Notifier {
                     _ => Ok(()),
                 }
             }
-            Channel::Desktop => desktop(&title, text).await,
+            Channel::Desktop => desktop(&self.home, &title, text).await,
             Channel::Webhook { url, format, headers } => {
                 let client = reqwest::Client::new();
                 let mut request = match format {
@@ -212,12 +214,31 @@ impl Notifier {
     }
 }
 
-async fn desktop(title: &str, text: &str) -> anyhow::Result<()> {
+async fn desktop(home: &Path, title: &str, text: &str) -> anyhow::Result<()> {
     // The desktop channel is on by default; tests must not pop notices on the developer's screen.
     if cfg!(test) {
         return Ok(());
     }
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(DESKTOP_CHARS).collect();
+    if cfg!(target_os = "macos") {
+        match desktop_route(home, installed_app()) {
+            DesktopRoute::App { launch: None } => {
+                hand_to_app(home, title, &text)?;
+                return Ok(());
+            }
+            DesktopRoute::App { launch: Some(app) } => {
+                let handed = hand_to_app(home, title, &text)?;
+                match launch_app(&app, home).await {
+                    Ok(()) => return Ok(()),
+                    // The app would never read it: it is said the old way instead, once.
+                    Err(_) => {
+                        let _ = std::fs::remove_file(handed);
+                    }
+                }
+            }
+            DesktopRoute::Script => {}
+        }
+    }
     // Arguments, not string interpolation: the text needs no AppleScript escaping.
     let argv: Vec<String> = if cfg!(target_os = "macos") {
         [
@@ -239,6 +260,81 @@ async fn desktop(title: &str, text: &str) -> anyhow::Result<()> {
     } else {
         anyhow::bail!("desktop notifications are not supported on this system");
     };
+    run(&argv, None).await
+}
+
+/// Where a desktop notice goes on macOS (decision D103).
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopRoute {
+    /// To NyPi.app: it runs (`launch` None), or it is installed and is started in the background
+    /// to show it.
+    App { launch: Option<PathBuf> },
+    /// No app bundle on this machine: `osascript`, as a development build has it.
+    Script,
+}
+
+fn desktop_route(home: &Path, installed: Option<PathBuf>) -> DesktopRoute {
+    if app_running(home) {
+        return DesktopRoute::App { launch: None };
+    }
+    match installed {
+        Some(app) => DesktopRoute::App { launch: Some(app) },
+        None => DesktopRoute::Script,
+    }
+}
+
+/// Whether NyPi.app runs for this NyPi home: `run/app.json`, which it writes, names a live pid.
+pub fn app_running(home: &Path) -> bool {
+    let paths = Paths { home: home.to_path_buf() };
+    let status: Option<Value> =
+        std::fs::read_to_string(paths.app_status()).ok().and_then(|text| serde_json::from_str(&text).ok());
+    status
+        .and_then(|status| status["pid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .is_some_and(|pid| pid > 0 && nypi_core::ledger::process_alive(pid))
+}
+
+/// NyPi.app on this machine: the bundle this `nypi` is inside, else one installed in
+/// `/Applications` or `~/Applications`. Its own executable is `NyPiApp`: beside `nypi` in
+/// `Contents/MacOS`, a `NyPi` would be the same file on a disk that ignores case.
+pub fn installed_app() -> Option<PathBuf> {
+    let own = std::env::current_exe().ok().and_then(|exe| nypi_core::protected::bundle_of(&exe));
+    own.into_iter()
+        .chain(nypi_core::protected::app_bundles())
+        .find(|app| app.join("Contents").join("MacOS").join(nypi_core::protected::APP_EXECUTABLE).is_file())
+}
+
+/// Leave a notice for NyPi.app in `run/app-notices/`: one owner-only file, written whole and
+/// renamed, which the app shows and removes.
+fn hand_to_app(home: &Path, title: &str, text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let folder = Paths { home: home.to_path_buf() }.app_notices();
+    std::fs::create_dir_all(&folder)?;
+    let name = format!("{}-{}", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple());
+    let draft = folder.join(format!("{name}.tmp"));
+    let file = folder.join(format!("{name}.json"));
+    let body = json!({ "title": title, "text": text, "at": chrono::Utc::now().to_rfc3339() });
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft)?;
+    out.write_all(body.to_string().as_bytes())?;
+    out.sync_all()?;
+    std::fs::rename(&draft, &file)?;
+    Ok(file)
+}
+
+/// Start NyPi.app in the background to show what was handed to it: no window, not in front.
+async fn launch_app(app: &Path, home: &Path) -> anyhow::Result<()> {
+    let argv: Vec<String> = vec![
+        "open".into(),
+        "-g".into(),
+        "-j".into(),
+        "-a".into(),
+        app.display().to_string(),
+        "--args".into(),
+        "--notify".into(),
+        "--home".into(),
+        home.display().to_string(),
+    ];
     run(&argv, None).await
 }
 
@@ -625,6 +721,36 @@ mod tests {
         assert_eq!(away.len(), 1);
         assert!(missed_line(&away[0]).starts_with("While you were away ("), "{}", missed_line(&away[0]));
         assert!(missed(&paths, "terminal").is_empty(), "shown once");
+    }
+
+    /// Decision D103: a desktop notice goes to NyPi.app when it runs, starts it when it is only
+    /// installed, and falls back to `osascript` with no bundle; a handed notice is one owner-only
+    /// file in the run folder.
+    #[test]
+    fn a_desktop_notice_goes_to_the_app_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let app = dir.path().join("Applications/NyPi.app");
+        assert_eq!(desktop_route(&paths.home, None), DesktopRoute::Script);
+        assert_eq!(desktop_route(&paths.home, Some(app.clone())), DesktopRoute::App { launch: Some(app.clone()) });
+        std::fs::create_dir_all(paths.home.join("run")).unwrap();
+        std::fs::write(paths.app_status(), json!({ "pid": u32::MAX - 1 }).to_string()).unwrap();
+        assert!(!app_running(&paths.home), "a pid that is gone is not the app");
+        std::fs::write(paths.app_status(), json!({ "pid": std::process::id() }).to_string()).unwrap();
+        assert!(app_running(&paths.home));
+        assert_eq!(desktop_route(&paths.home, Some(app)), DesktopRoute::App { launch: None });
+        assert_eq!(desktop_route(&paths.home, None), DesktopRoute::App { launch: None }, "a running app is enough");
+
+        let file = hand_to_app(&paths.home, "NyPi · Lucia · site", "Done: the deploy finished.").unwrap();
+        assert_eq!(file.parent().unwrap(), paths.app_notices());
+        assert_eq!(file.extension().unwrap(), "json");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let handed: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(handed["title"], "NyPi · Lucia · site");
+        assert_eq!(handed["text"], "Done: the deploy finished.");
+        let left = std::fs::read_dir(paths.app_notices()).unwrap().flatten().count();
+        assert_eq!(left, 1, "no draft is left behind");
     }
 
     #[test]

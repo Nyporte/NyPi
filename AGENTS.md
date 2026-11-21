@@ -1,7 +1,9 @@
 # NyPi development rules
 
-NyPi is the Rust workspace in `crates/`; this repository holds nothing else. The upstream Pi TypeScript sources are a
-read-only reference in the sibling checkout `../Pi` (decision D18). Pi's own rules (`../Pi/AGENTS.md`) apply only there;
+NyPi is the Rust workspace in `crates/`, accompanied only by `apps/macos/` (decision D103): NyPi.app, a thin,
+dependency-free Swift/AppKit shell around the `nypi` binary that holds no model, session, or tool; it shows the workspace
+page in a window, keeps a menu-bar item, and posts native notifications, and acts only through the board's actions. The
+upstream Pi TypeScript sources are a read-only reference in the sibling checkout `../Pi` (decision D18). Pi's own rules (`../Pi/AGENTS.md`) apply only there;
 never edit that tree.
 
 ## Before changing behavior
@@ -172,7 +174,11 @@ cargo clippy --workspace --all-targets
 - `scripts/nypi-gen-models.py` regenerates `crates/nypi-ai/data/models.json` from Pi's catalog. Run it after
   `(cd ../Pi/packages/ai && npm run generate-model-catalog)`. Set `PI_DIR` if Pi is elsewhere.
 - `swift scripts/make-icon.swift` (macOS, from the repository root) renders the icon into `docs/brand/` and the
-  board's icons into `crates/nypi-board-ui/static/`. Change the mark there, never in the generated files.
+  board's icons into `crates/nypi-board-ui/static/`; `--app <folder>` renders NyPi.app's `AppIcon.icns` and menu-bar
+  icons. Change the mark there, never in the generated files.
+- `./scripts/build-macos-app.sh` (macOS) builds the board, `nypi` in release, the icons, and the Swift app, and puts
+  `dist/NyPi.app` and the macOS release archive together. The app's executable is `NyPiApp`: a case-insensitive disk
+  cannot hold `NyPi` beside `nypi`. NyPi.app's folders are in `Protected`; nothing the agent can call writes there.
 - Commit only when asked. Stage explicit paths.
 - The pre-commit hook (`scripts/githooks/pre-commit`) runs fmt, clippy with `-D warnings`, and the tests when Rust
   files are staged. Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript

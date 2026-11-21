@@ -268,6 +268,9 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **`Devices` 与 `System`**：已连接的电脑与浏览器（在线状态、NyPi 版本、能力）及加入请求；`System` 为全系统模块拓扑图（由单元测试强制校验与源码目录一致）。
 - **深链接**：`/?approval=<id>`、`/?join=<code>`、`/?turn=<id>`、`/task/<id>`、`/notes?path=…` 直达某一项；旧地址 `/chat`、`/vault`、`/principal` 自动跳转。再次运行 `nypi board` 时若已有看板在运行，会直接用 `NyPi.app`（若已安装）或默认浏览器打开它。
 
+### 2a. macOS 原生应用 `NyPi.app`（D103）
+在 Mac 上 NyPi 以单个应用包 `dev.nypi.app` 发布：`apps/macos/` 中零第三方依赖的 Swift/AppKit 外壳（可执行文件 `NyPiApp`，因为大小写不敏感的磁盘无法同时容纳 `NyPi` 与 `nypi`）加上包内的 Rust 二进制 `Contents/MacOS/nypi`。它常驻菜单栏（有待办时图标出现橙色圆点），打开窗口时出现在 Dock 与 ⌘Tab 中，关闭窗口退回菜单栏而不停止任何工作；⌃⌥Space 全局快捷键唤出；窗口即工作台页面（只用一次 Token 登录，之后靠 HttpOnly Cookie）。原生通知可直接在横幅上"批准/拒绝"某一步、"准入（个人）/准入（仅执行）/拒绝"新机器，点击横幅打开对应深链接；窗口在前台时不重复提醒。桌面通知改由应用发出（`run/app-notices/` 交接），不再借用 Script Editor 的 `osascript`。`supervisor` 的 LaunchAgent 直接运行应用包内的 `nypi` 并声明 `AssociatedBundleIdentifiers`，系统设置的"允许在后台"中显示 NyPi 图标而非 `exec`；`~/.nypi/bin/nypi` 与 `~/.local/bin/nypi` 改为指向包内二进制的链接。应用目录列入 `Protected`。发布包、安装脚本与 `nypi update` 在 macOS 上整体替换应用并可回滚（`NyPi.app.prev`），Linux 仍为单一二进制。
+
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。
 - **离线故障沙盒基准评测（`nypi eval`）**：在临时隔离目录与本地 `FaultServer` 上运行 16 道故障与协作考题（12 道执行阻碍题 + 4 道三层配合题：模糊目标预探、未验证修改拦截、并行检查汇总、快速查询留存 `Chat`），支持单层 Worker 与 `--three-planes` 三层全链路模式，不听模型自报状态，只按磁盘与服务端真实结果打分。
