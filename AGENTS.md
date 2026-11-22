@@ -1,6 +1,7 @@
 # NyPi development rules
 
-NyPi is the Rust workspace in `crates/`, accompanied only by `apps/macos/` (decision D103): NyPi.app, a thin,
+NyPi is the Rust workspace in `crates/`, accompanied by the board's page in `crates/nypi-board-ui/` (a React +
+TypeScript web app, not a Cargo package; decision D107) and by `apps/macos/` (decision D103): NyPi.app, a thin,
 dependency-free Swift/AppKit shell around the `nypi` binary that holds no model, session, or tool; it shows the workspace
 page in a window, keeps a menu-bar item, and posts native notifications, and acts only through the board's actions. The
 upstream Pi TypeScript sources are a read-only reference in the sibling checkout `../Pi` (decision D18). Pi's own rules (`../Pi/AGENTS.md`) apply only there;
@@ -33,7 +34,10 @@ never edit that tree.
   (threads, jobs, channels, the protocol) is `nypi-hub`; `nypi-cli` is the program, its interfaces, the supervisor,
   and the board. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
   model, session, or provider code, so they build for a phone: keep it that way. The board's wire types
-  (`nypi-board-proto`, serde only) sit beside them; `nypi-board-ui` (WebAssembly) depends on nothing else of NyPi.
+  (`nypi-board-proto`, serde only) sit beside them; the board's page (`crates/nypi-board-ui`, React + TypeScript,
+  decision D107) mirrors those types in `src/api/types.ts` and changes with them. It talks to the board only through
+  its HTTP API and live stream, and nothing it uses may inject `<style>` or need `eval`: the page's
+  Content-Security-Policy allows only its own scripts, styles, and fonts.
 - A tool that touches the device (files, the shell) is the node's: the agent calls it through the thread's `Place`
   (nypi-core/src/place.rs). A tool that is Lucia's own (memory, schedules, goals, delegation) stays with the runtime.
 - Three planes, kept apart (decision D84). Chat (`nypi-core/src/chat.rs`) is the only module that speaks to the
@@ -77,10 +81,15 @@ never edit that tree.
   actions in `nypi-board-proto`. Every answer of its API and event of its stream goes through `Board::scrub`; a new
   endpoint must too. Text that streams in pieces (a reply to the board or to Telegram) is scrubbed with a
   `StreamScrub` as it comes, since scrubbing each piece alone misses a secret split between two (decision D101); what
-  a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn. The
-  board's page (decision D102) is the user's workspace: it speaks the user's words (Lucia, planning, Notes, update),
-  never the program's internal names, keeps deeper views one step away, and keeps its deep links (`/?approval=`,
-  `/?join=`, `/?turn=`, `/task/`) and older addresses working.
+  a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn; a running
+  command's `output_tail` is scrubbed whole before it is kept or sent. The board's page (decision D107) is mission
+  control for the three planes: it names them as they are (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Evidence
+  Manifest, Cache Hit, Vault, Memory, Portrait, DMN), keeps one live stream at its root, and keeps its deep links
+  (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/trace/`) and every older address working. Traces,
+  Brain, and telemetry are read from what the planes already log (`board/traces.rs`, `brain.rs`, `telemetry.rs`):
+  no store of their own, no full prompts kept, and secrets as `cred://` handles only, never the secret store's values.
+  Usage is logged split by cache (uncached input, cache reads, cache writes, output) with `#[serde(default)]`, so
+  older lines still read.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
   `Port`. What a channel takes from outside the user (the inbound webhook) is saved as material and given to the
@@ -89,6 +98,18 @@ never edit that tree.
   secret store and does not start without it. A channel's own credential (Telegram's bot token,
   `channels.telegram.botTokenSecret`) is read from the secret store by handle, with the old environment variable only
   as a fallback; a handle that is named but holds nothing keeps the channel off (decision D91).
+- A task may run on a coding agent over the Agent Client Protocol (decision D109): agy by default, others by name under
+  `tasks.acpAgents`, as the task runtime's turn loop (`nypi_agent::ExternalLoop`, `nypi-core/src/acp_worker.rs`), so
+  its ledger, session, `[tN]`, and review stay the harness's. Start it only through `acp_worker::launch` (inside NyPi's
+  sandbox, NyPi's keys out, never a flag that skips questions), rely only on ACP's standard fields (a call's `kind`,
+  not an agent's tool names), and never let an agent write the vault (the harness writes its `report.md`). A runtime
+  on a scripted test model never starts a real agent: tests pass a connection (`RuntimeOptions::acp`).
+- Every approval question goes through one gate in the Inspector (decision D109): the guard (`Guard::check` /
+  `check_external`), then the approval reviewer (`guardian.rs`), then the user. The reviewer may only let a call run
+  (clean JSON, `allow`, risk at or under `maxAutoApproveRisk`, never above medium); every other outcome, its own errors
+  included, goes to the user. It never runs on chat's reads (`allowed_unasked`). A question unanswered within
+  `approval.timeoutSeconds` is denied and closed everywhere. `USER_ONLY_SETTINGS` (approvals, the reviewer's limits,
+  `tasks.agy`, `tasks.acpAgents`) are never read from a project's settings.
 - A trusted folder on another device may set only what shapes a run there and cannot weaken the hub (decision D91,
   `Runtime::apply_trusted_settings`): the thinking level, compaction, retries, and tools added to the approval list.
   Never read the approval mode, env files, MCP servers, the sandbox, channels, the hub, the board, or command tools
@@ -97,6 +118,14 @@ never edit that tree.
   conversations by folder again: where work is done is the focus of the message (`Focus`), and a call that goes to
   another folder or device is judged for where it goes (`Place::judged`, the Inspector's router) and carried out
   under that node's own rules. A new device tool must work with a folder given per call.
+- Every prompt a model reads lives as a standalone file in `crates/nypi-core/prompts/<name>.md`, is named in
+  `nypi-core/src/prompt_book.rs` (`PROMPTS`) with its exact required `{{...}}` placeholders, and is read/rendered
+  through `PromptBook` where it is used, so the user's version in `~/.nypi/prompt/<name>.md` hot-reloads from the next
+  turn, activation, task, or call (decisions D106, D108); never hardcode a prompt in Rust code. `PromptBook` validates
+  required placeholders on both save and load (falling back safely to built-in text if a disk override is invalid), and
+  renders in a single pass. The worker charter is `worker.md` (not `core.md`). A plane takes its model and thinking
+  level from `LiveSettings` at the start of its turn, activation, task, or call, never only when it starts; a new model
+  setting goes into `MODEL_SLOTS`. Settings about safety (approvals, the sandbox, channels, the hub) stay read once.
 - Every file starts with a `//!` comment saying what it is for. Comments explain non-obvious reasons, not what the
   next line does.
 - Tagged enums for states and results. Providers never fail out of band: errors are a final message with
@@ -181,7 +210,8 @@ cargo clippy --workspace --all-targets
 - No error counters and no file-type gates to make the agent persist (decision D78). What keeps a task on course is
   the brief it was given, the workspace notes it keeps, the observer's rare steer, and the principal's review of the
   report; a new rule of the "after N failures do X" kind needs a decision in the log first.
-- `scripts/build-board.sh` builds the board's page (WebAssembly) into `crates/nypi-cli/assets/board/` (not committed);
+- `scripts/build-board.sh` builds the board's page (`npm ci` and `npm run build`, Node 20 or later) into
+  `crates/nypi-cli/assets/board/` (not committed); `npm run typecheck` and `npm test` in `crates/nypi-board-ui` check it;
   rebuild `nypi` afterwards to embed it.
 - `scripts/nypi-gen-models.py` regenerates `crates/nypi-ai/data/models.json` from Pi's catalog. Run it after
   `(cd ../Pi/packages/ai && npm run generate-model-catalog)`. Set `PI_DIR` if Pi is elsewhere.

@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{TaskSettings, WorkerRunner};
 use crate::ledger::{self, TaskId};
 use crate::place::Focus;
 use crate::pulse::{Delivery, PulseId, PulseSource};
@@ -65,6 +66,10 @@ pub struct TaskBrief {
     /// When the Principal reviews it (decision D87).
     #[serde(skip_serializing_if = "ReviewPolicy::is_immediate")]
     pub review_policy: ReviewPolicy,
+    /// Who carries it out (decision D109): NyPi's own worker or a coding agent over ACP; `auto`
+    /// leaves it to `tasks.defaultRunner`.
+    #[serde(skip_serializing_if = "WorkerRunner::is_auto")]
+    pub runner: WorkerRunner,
 }
 
 /// When a settled task is reviewed (decision D87).
@@ -125,18 +130,28 @@ impl TaskBrief {
 
     /// The task as the working agent is given it.
     pub fn for_worker(&self, workspace: Option<&str>) -> String {
+        let conv = crate::prompt_book::info("worker-brief-conversation").expect("registered").builtin_text();
+        let ws = crate::prompt_book::info("worker-brief-workspace").expect("registered").builtin_text();
+        self.render_for_worker(workspace, conv, ws)
+    }
+
+    /// `for_worker`, reading `worker-brief-conversation` and `worker-brief-workspace` through
+    /// `prompts` for hot reload.
+    pub fn for_worker_with(&self, workspace: Option<&str>, prompts: &crate::prompt_book::PromptBook) -> String {
+        let conv = prompts.get("worker-brief-conversation");
+        let ws = prompts.get("worker-brief-workspace");
+        self.render_for_worker(workspace, &conv, &ws)
+    }
+
+    fn render_for_worker(&self, workspace: Option<&str>, conv_template: &str, ws_template: &str) -> String {
         let mut text = match (self.topic.trim(), self.instruction.trim()) {
             (topic, "") => format!("Topic: {topic}"),
             ("", instruction) => instruction.to_string(),
             (topic, instruction) => format!("Topic: {topic}\n\n{instruction}"),
         };
         if let Some(conversation) = self.conversation.as_deref().filter(|c| !c.trim().is_empty()) {
-            text.push_str(&format!(
-                "\n\n<conversation_context>\n{}\n</conversation_context>\nThat is what was said in the conversation, \
-                 verbatim and newest last; the topic is the principal's one-line anchor for it. Work from the user's \
-                 own words: every detail, constraint, and preference in them stands.",
-                conversation.trim()
-            ));
+            let block = crate::prompt_book::render_template(conv_template, &[("conversation", conversation.trim())]);
+            text.push_str(&format!("\n\n{block}"));
         }
         if !self.done_when.trim().is_empty() {
             text.push_str(&format!("\n\nDone when: {}", self.done_when.trim()));
@@ -145,10 +160,8 @@ impl TaskBrief {
             text.push_str(&format!("\nStop before: {bounds}"));
         }
         if let Some(workspace) = workspace {
-            text.push_str(&format!(
-                "\n\nThis task has a workspace in your vault, {workspace}/ (brief.md is this brief; findings.md is \
-                 yours to keep as you go)."
-            ));
+            let block = crate::prompt_book::render_template(ws_template, &[("workspace", workspace)]);
+            text.push_str(&format!("\n\n{block}"));
         }
         text
     }
@@ -219,6 +232,8 @@ enum Lane {
 
 struct Run {
     brief: TaskBrief,
+    /// What carries it out: `Native`, or the ACP agent by name.
+    runner: WorkerRunner,
     workspace: Option<String>,
     lane: Lane,
     /// The ledger task of the run under way or last ended (a continuation is a task of its own).
@@ -238,6 +253,8 @@ pub struct Started {
     pub pulse: PulseId,
     /// Whether it runs in a runtime of its own beside the conversation's worker.
     pub beside: bool,
+    /// What carries it out: `Native`, or an ACP agent.
+    pub runner: WorkerRunner,
 }
 
 /// A task as the principal sees it in a list.
@@ -335,11 +352,37 @@ impl TaskPool {
             ));
         }
         let task = ledger::new_task_id();
+        let settings = self.0.own.settings_now().tasks;
+        let mut runner = self.route(&brief, &settings)?;
         // A workspace is the principal's choice (decision D105); without one stated, a brief
         // that says what counts as done is worth one. A quick lookup leaves nothing in the vault.
         let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
         let workspace = if worth { self.provision(&brief, &task) } else { None };
-        let text = brief.for_worker(workspace.as_deref());
+        let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
+        // An ACP agent is started and its session opened before the task is handed to it, so an
+        // agent that cannot run leaves the task to NyPi's own worker before anything was done.
+        let mut acp_worker = None;
+        if let WorkerRunner::Acp(agent) = &runner {
+            match self.beside_acp(&task, agent, &brief).await {
+                Ok(worker) => acp_worker = Some(worker),
+                Err(error) => {
+                    let explicit = matches!(&brief.runner, WorkerRunner::Acp(_));
+                    let fallback = settings.acp_agent(agent).is_none_or(|agent| agent.fallback_to_native);
+                    if explicit && !fallback {
+                        return Err(format!("The coding agent {agent} could not take the task: {error}"));
+                    }
+                    self.0.own.inspector().alert(crate::inspector::Alert::new(
+                        crate::inspector::AlertLevel::Warning,
+                        format!("{agent} could not take task {task} ({error}); NyPi's own worker carries it out"),
+                    ));
+                    runner = WorkerRunner::Native;
+                }
+            }
+        }
+        let text = match &runner {
+            WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), &prompts),
+            _ => brief.for_worker_with(workspace.as_deref(), &prompts),
+        };
         let mut setup = RunSetup {
             id: Some(task.clone()),
             workspace: workspace.clone(),
@@ -351,7 +394,10 @@ impl TaskPool {
         // The Principal's tasks are unrelated to one another and to the conversation: each starts
         // afresh beside it (decision D104), never inheriting another task's transcript.
         let own_free = brief.spawned_by_activation.is_none() && self.0.own.current().is_none();
-        let (lane, pulse) = if own_free {
+        let (lane, pulse) = if let Some(worker) = acp_worker {
+            let pulse = worker.start_with(&text, source, cause, setup)?;
+            (Lane::Beside(worker), pulse)
+        } else if own_free {
             // Another place than the last task's: what the worker held is another project's.
             let mut last = self.0.own_place.lock().unwrap();
             setup.fresh_session = last.as_ref().is_some_and(|before| *before != brief.place);
@@ -365,6 +411,7 @@ impl TaskPool {
         };
         let beside = matches!(lane, Lane::Beside(_));
         let run = Run {
+            runner: runner.clone(),
             brief,
             workspace: workspace.clone(),
             lane,
@@ -374,12 +421,97 @@ impl TaskPool {
             settled: None,
         };
         self.0.runs.lock().unwrap().insert(task.0.clone(), run);
-        Ok(Started { task, workspace, pulse, beside })
+        Ok(Started { task, workspace, pulse, beside, runner })
+    }
+
+    /// What carries a task out (decision D109): NyPi's own worker for another device, else the
+    /// brief's runner, else `tasks.defaultRunner`, when that agent can run here. An agent that
+    /// cannot is passed over for NyPi's own worker, with a warning the first time, unless the
+    /// brief named it and it is set not to fall back.
+    fn route(&self, brief: &TaskBrief, settings: &TaskSettings) -> Result<WorkerRunner, String> {
+        if brief.place.as_ref().is_some_and(|place| place.device.is_some()) {
+            return Ok(WorkerRunner::Native);
+        }
+        let wanted = match &brief.runner {
+            WorkerRunner::Auto => settings.default_runner.clone(),
+            named => named.clone(),
+        };
+        let WorkerRunner::Acp(agent) = wanted else { return Ok(WorkerRunner::Native) };
+        let explicit = matches!(&brief.runner, WorkerRunner::Acp(_));
+        let Some(profile) = settings.acp_agent(&agent) else {
+            if explicit {
+                return Err(format!(
+                    "No coding agent is named {agent}. The user's agents: {}; or use runner native.",
+                    settings.acp_agent_names().join(", ")
+                ));
+            }
+            return Ok(WorkerRunner::Native);
+        };
+        match self.0.own.acp_reachable(&agent, profile) {
+            Ok(()) => Ok(WorkerRunner::Acp(agent)),
+            Err(why) if explicit && !profile.fallback_to_native => {
+                Err(format!("The coding agent {agent} cannot run here: {why}"))
+            }
+            Err(Unreachable::Scripted) => Ok(WorkerRunner::Native),
+            Err(Unreachable::Missing(why)) => {
+                warn_once(&agent, || {
+                    self.0.own.inspector().alert(crate::inspector::Alert::new(
+                        crate::inspector::AlertLevel::Warning,
+                        format!("Tasks run on NyPi's own worker: {why}"),
+                    ));
+                });
+                Ok(WorkerRunner::Native)
+            }
+        }
+    }
+
+    /// The first prompt an ACP agent gets: the brief, how to work, and how to report
+    /// (`worker-agy-envelope`). The vault is NyPi's: the agent reports in its reply, and the
+    /// harness keeps that reply as the workspace's `report.md`.
+    fn envelope(&self, brief: &TaskBrief, workspace: Option<&str>, prompts: &crate::prompt_book::PromptBook) -> String {
+        let text = brief.for_worker_with(None, prompts);
+        let workspace_note = workspace
+            .map(|w| {
+                format!(
+                    "- NyPi keeps this task's notes in its own workspace ({w}/), which you cannot write. Put \
+                     your findings in your final reply; NyPi saves it there as report.md.\n"
+                )
+            })
+            .unwrap_or_default();
+        let goal_plan = brief
+            .goal
+            .as_deref()
+            .and_then(|goal| crate::campaign::project_plan(&self.0.own.paths(), goal))
+            .map(|plan| {
+                format!(
+                    "\nThe goal this task serves, and its plan (for context):\n{}\n",
+                    crate::campaign::plan_section_with(&plan, prompts)
+                )
+            })
+            .unwrap_or_default();
+        prompts.render(
+            "worker-agy-envelope",
+            &[("brief", &text), ("workspace_note", &workspace_note), ("goal_plan", &goal_plan)],
+        )
+    }
+
+    /// A runtime of the task's own whose turns run in the ACP agent `agent`, its session open.
+    async fn beside_acp(&self, task: &TaskId, agent: &str, brief: &TaskBrief) -> Result<WorkerHandle, String> {
+        let mut runtime = self.runtime_for(task)?;
+        runtime.set_focus(brief.place.clone());
+        let acp = runtime.use_acp_agent(agent, Some(task))?;
+        acp.connect().await?;
+        Ok(self.spawn_beside(runtime, task))
     }
 
     /// A worker of the task's own: a runtime like the conversation's, asking the same approver
     /// and raising its alerts in the same place, its events passed on marked with the task.
     async fn beside(&self, task: &TaskId) -> Result<WorkerHandle, String> {
+        let runtime = self.runtime_for(task)?;
+        Ok(self.spawn_beside(runtime, task))
+    }
+
+    fn runtime_for(&self, task: &TaskId) -> Result<Runtime, String> {
         let own = &self.0.own;
         let mut runtime = Runtime::new(own.beside(&format!("task:{task}")))
             .map_err(|error| format!("a runtime for the task could not be made: {error:#}"))?;
@@ -389,6 +521,11 @@ impl TaskPool {
         if let Some(approver) = own.inspector().approver() {
             runtime.inspector().set_approver(approver);
         }
+        Ok(runtime)
+    }
+
+    fn spawn_beside(&self, mut runtime: Runtime, task: &TaskId) -> WorkerHandle {
+        let own = &self.0.own;
         if let Some(mut alerts) = runtime.take_alerts() {
             // What was raised while it was made is not this task's news.
             while alerts.try_recv().is_ok() {}
@@ -417,7 +554,7 @@ impl TaskPool {
                 }
             }
         });
-        Ok(worker)
+        worker
     }
 
     /// The task a call means: the one named, or the only one working when none is.
@@ -563,6 +700,14 @@ impl TaskPool {
         let run = runs.get_mut(task)?;
         let settlement = Settlement::of(outcome);
         run.settled = Some(settlement.clone());
+        // An ACP agent cannot write the vault: its final reply is the workspace's report.
+        if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&run.runner, &run.workspace, &self.0.vault)
+            && !settlement.answer.trim().is_empty()
+        {
+            let scrubber = nypi_vault::secrets::LiveScrubber::new(&self.0.own.paths().home);
+            let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
+            let _ = vault.write(&path, &scrubber.scrub(&settlement.answer), nypi_vault::vault::WriteMode::Replace);
+        }
         Some(Review {
             task: task.to_string(),
             ledger_task: run.current.clone(),
@@ -602,13 +747,18 @@ impl TaskPool {
         }
         let round = run.round + 1;
         let next = ledger::new_task_id();
-        let text = format!(
-            "[Review of your report on this task, round {round} of {max_rounds}. This is your principal, not the \
-             user.] The report is not accepted yet:\n{}\n\nGo on with the task. Its brief stands{}. Report again \
-             when what counts as done is shown, or when you are at something only the user can do, with what you \
-             tried, what you verified, and the options.",
-            critique.trim(),
-            run.workspace.as_deref().map(|w| format!(" ({w}/brief.md)")).unwrap_or_default()
+        let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
+        let round_str = round.to_string();
+        let max_str = max_rounds.to_string();
+        let brief_ref = run.workspace.as_deref().map(|w| format!(" ({w}/brief.md)")).unwrap_or_default();
+        let text = prompts.render(
+            "worker-review-feedback",
+            &[
+                ("round", &round_str),
+                ("max_rounds", &max_str),
+                ("critique", critique.trim()),
+                ("brief_ref", &brief_ref),
+            ],
         );
         let setup = RunSetup {
             id: Some(next.clone()),
@@ -684,7 +834,11 @@ pub struct Review {
 }
 
 fn describe(id: &str, run: &Run, worker: &WorkerHandle) -> String {
-    let head = format!("Task {id}: {}", run.brief.name());
+    let by = match &run.runner {
+        WorkerRunner::Acp(agent) => format!(" (carried out by {agent})"),
+        _ => String::new(),
+    };
+    let head = format!("Task {id}: {}{by}", run.brief.name());
     let workspace = run.workspace.as_deref().map(|w| format!("\nWorkspace: {w}/")).unwrap_or_default();
     match &run.settled {
         Some(settled) => format!("{head}\nSettled ({}), waiting for review.{workspace}", settled.status),
@@ -702,4 +856,29 @@ fn list(runs: &BTreeMap<String, Run>) -> String {
     }
     let known: Vec<String> = runs.iter().map(|(id, run)| format!("{id} ({})", run.brief.name())).collect();
     format!("Known tasks: {}.", known.join(", "))
+}
+
+/// Why an ACP agent cannot carry a task out here.
+#[derive(Debug)]
+pub enum Unreachable {
+    /// A runtime on a scripted test model starts no real agent.
+    Scripted,
+    Missing(String),
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreachable::Scripted => write!(f, "a scripted test runtime starts no real agent"),
+            Unreachable::Missing(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// Run `warn` the first time an agent is passed over in this process.
+fn warn_once(agent: &str, warn: impl FnOnce()) {
+    static WARNED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
+    if WARNED.get_or_init(Mutex::default).lock().unwrap().insert(agent.to_string()) {
+        warn();
+    }
 }

@@ -30,6 +30,9 @@ impl Runtime {
         self.open_valve(&mut message, &text, &pulse).await;
         let task = self.begin_task(&text, &pulse, sink);
         self.inspector.set_cause(Some(pulse.clone()));
+        // What the approval reviewer reads as the task the user wants (decision D109).
+        let context: String = text.chars().take(4000).collect();
+        self.inspector.set_task_context(&context);
         let outcome = self.run_prompt(Some(message), &pulse, sink).await;
         self.inspector.set_cause(None);
         let outcome = self.end_task(task, outcome, sink);
@@ -91,21 +94,31 @@ impl Runtime {
         };
         let agent_name = self.settings.agent_name.clone();
         let self_prompt = std::fs::read_to_string(self.paths.self_prompt(&agent_name)).unwrap_or_default();
-        let prompt = crate::reflection::build_prompt(&review, &self_prompt);
+        // The user's versions of the look back's prompts, when they saved some (decision D106).
+        let book = crate::prompt_book::PromptBook::new(&self.paths);
+        let prompt = crate::reflection::build_prompt(&review, &self_prompt, &book.get("reflection"));
+        let system = book.get("reflection-system");
         let (stream_fn, paths, inspector, goal) =
             (self.agent.config.stream_fn.clone(), self.paths.clone(), self.inspector.clone(), goal.to_string());
         let retry = self.settings.retry.clone();
         self.reflections.push(tokio::spawn(async move {
-            let reflection =
-                match crate::reflection::reflect(&model, &stream_fn, api_key, prompt, &retry, CancellationToken::new())
-                    .await
-                {
-                    Ok(reflection) => reflection,
-                    Err(error) => {
-                        inspector.record("reflection", json!({ "task": task, "error": format!("{error:#}") }));
-                        return None;
-                    }
-                };
+            let reflection = match crate::reflection::reflect(
+                &model,
+                &stream_fn,
+                api_key,
+                &system,
+                prompt,
+                &retry,
+                CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(reflection) => reflection,
+                Err(error) => {
+                    inspector.record("reflection", json!({ "task": task, "error": format!("{error:#}") }));
+                    return None;
+                }
+            };
             match crate::reflection::apply(&paths, &agent_name, &task, &goal, &reflection).await {
                 Ok(applied) => {
                     inspector
@@ -173,6 +186,7 @@ impl Runtime {
         self.refresh_mcp_tools(sink).await;
         self.ensure_observer();
         self.refresh_folder(sink);
+        self.refresh_live(sink);
         // A run at a folder on another device reads that folder's context files there.
         *self.place_context.lock().unwrap() = self.place.remote_context().await;
         self.apply_place_context();
@@ -197,7 +211,12 @@ impl Runtime {
             && last_assistant(&new_messages).is_some_and(|a| a.stop_reason == StopReason::Stop)
         {
             self.inspector.record("harness", json!({ "statusNudge": true }));
-            let nudged = self.run_agent(Some(Message::user_text(STATUS_NUDGE)), sink).await;
+            let nudged = self
+                .run_agent(
+                    Some(Message::user_text(crate::prompt_book::PromptBook::new(&self.paths).get("status-nudge"))),
+                    sink,
+                )
+                .await;
             if let Some(reply) = last_assistant(&nudged).filter(|a| a.stop_reason == StopReason::Stop) {
                 status = status::parse(&reply.text());
                 let reply = reply.text();
@@ -228,7 +247,8 @@ impl Runtime {
             }
             nudges += 1;
             self.inspector.record("harness", json!({ "continueNudge": nudges, "promise": &promise.text }));
-            let nudge = Message::user_text(status::continue_nudge(self.can_schedule()));
+            let prompts = crate::prompt_book::PromptBook::new(&self.paths);
+            let nudge = Message::user_text(status::continue_nudge_with(&prompts, self.can_schedule()));
             let continued = self.run_agent(Some(nudge), sink).await;
             let reply = last_assistant(&continued).cloned();
             new_messages.extend(continued);
@@ -372,14 +392,7 @@ impl Runtime {
             return None;
         }
         let why = if report.trim().is_empty() { "there is no report.md" } else { "report.md cites no tool result" };
-        Some(format!(
-            "[NyPi harness] Before this task settles, write {path} with vault_write ({why}). Three sections: \
-             `## Contract Check` (each item of brief.md's Done when, met or not, with its [tN]); `## Key Findings & \
-             Deliverables` (exact paths and numbers, with the [tN] and findings.md entries they rest on); `## \
-             Falsified Paths & Residual Risks` (dead ends with their [tN], what is still uncertain, and when Blocked, \
-             the options). Cite only results that show what you claim: the harness checks every [tN]. Then end with \
-             your status line again."
-        ))
+        Some(crate::prompt_book::PromptBook::new(&self.paths).render("report-nudge", &[("path", &path), ("why", why)]))
     }
 
     /// Ids of the schedules that can still fire.
@@ -638,6 +651,7 @@ impl Runtime {
             bus: self.bus.clone(),
             board: self.board.clone(),
             compacted: self.compacted.clone(),
+            prompts: crate::prompt_book::PromptBook::new(&self.paths),
         }
     }
 }

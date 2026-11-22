@@ -117,7 +117,7 @@ fn stimulus_view(stimulus: &principal::Stimulus) -> StimulusView {
     }
 }
 
-fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
+pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
     ChatTurn {
         turn_id: turn.turn_id.clone(),
         at: turn.at.clone(),
@@ -152,6 +152,13 @@ fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
         skipped: turn.skipped,
         tokens: turn.tokens,
         cost: turn.cost,
+        model: turn.model.clone(),
+        duration_ms: turn.duration_ms,
+        input_tokens: turn.input_tokens,
+        cache_read_tokens: turn.cache_read_tokens,
+        cache_write_tokens: turn.cache_write_tokens,
+        output_tokens: turn.output_tokens,
+        trace_id: None,
     }
 }
 
@@ -221,7 +228,7 @@ pub fn principal_view(paths: &Paths, settings: &Settings, now: DateTime<Utc>) ->
 }
 
 /// The task a Principal's tool call started or acted on, for a link.
-fn task_of(tool: &str, arguments: &serde_json::Value, output: &str) -> Option<String> {
+pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, output: &str) -> Option<String> {
     match tool {
         "start_task" => output
             .strip_prefix("Started task ")
@@ -270,12 +277,34 @@ pub fn activation_detail(paths: &Paths, id: &str) -> Option<ActivationDetail> {
                 });
                 continue;
             }
-            ActivationEvent::AssistantTurn { at, thinking, text, tool_calls, stop_reason } => ActivationStep::Said {
+            ActivationEvent::AssistantTurn {
+                at,
+                thinking,
+                text,
+                tool_calls,
+                stop_reason,
+                model,
+                duration_ms,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                cost,
+            } => ActivationStep::Said {
                 at,
                 thinking,
                 text,
                 calls: tool_calls.iter().filter_map(|call| call["name"].as_str().map(str::to_string)).collect(),
                 stopped: matches!(stop_reason.as_str(), "aborted" | "error"),
+                model,
+                duration_ms,
+                usage: nypi_board_proto::Usage {
+                    input_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    output_tokens,
+                    cost,
+                },
             },
             ActivationEvent::ToolResult { at, tool, arguments, output, duration_ms, is_error, .. } => {
                 let task = task_of(&tool, &arguments, &output);
@@ -297,7 +326,7 @@ pub fn activation_detail(paths: &Paths, id: &str) -> Option<ActivationDetail> {
             }
             ActivationEvent::Resumed { at, delta_summary } => ActivationStep::Resumed { at, delta: delta_summary },
             ActivationEvent::Joined { at, activation, topic } => ActivationStep::Joined { at, activation, topic },
-            ActivationEvent::Finished { at, summary, tokens, cost } => {
+            ActivationEvent::Finished { at, summary, tokens, cost, .. } => {
                 ActivationStep::Finished { at, summary, tokens, cost }
             }
         };

@@ -43,6 +43,16 @@ pub fn project_plan(paths: &Paths, goal_id: &str) -> Option<ProjectPlan> {
 /// The `<project_plan>` section: the plan, cut at `PLAN_SHOWN_BYTES`, above the task's own
 /// workspace, so the task is done as a step of the campaign.
 pub fn plan_section(plan: &ProjectPlan) -> String {
+    let template = crate::prompt_book::info("worker-project-plan").expect("registered").builtin_text();
+    render_plan_section(plan, template)
+}
+
+/// `plan_section`, reading `worker-project-plan` through `prompts` for hot reload.
+pub fn plan_section_with(plan: &ProjectPlan, prompts: &crate::prompt_book::PromptBook) -> String {
+    render_plan_section(plan, &prompts.get("worker-project-plan"))
+}
+
+fn render_plan_section(plan: &ProjectPlan, template: &str) -> String {
     let mut text = plan.text.trim().to_string();
     let mut note = String::new();
     if text.len() > PLAN_SHOWN_BYTES {
@@ -53,11 +63,9 @@ pub fn plan_section(plan: &ProjectPlan) -> String {
         text.truncate(cut);
         note = format!("\n[plan.md is over {} KB and is cut here; vault_read has the rest.]", PLAN_SHOWN_BYTES / 1024);
     }
-    format!(
-        "This task serves goal {goal}, whose campaign is {path} in your vault. Work toward its objective; when your \
-         task finishes a milestone, say so in your report (the Principal keeps the plan).\n\n{text}{note}",
-        goal = plan.goal,
-        path = plan.path,
+    crate::prompt_book::render_template(
+        template,
+        &[("goal", plan.goal.as_str()), ("path", plan.path.as_str()), ("text", &text), ("note", &note)],
     )
 }
 

@@ -39,7 +39,8 @@ const CSRF_HEADER: &str = "x-board-csrf";
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// A task's story is rebuilt at most this often while it runs.
 const STORY_EVERY: Duration = Duration::from_millis(900);
-const MAX_ACTION: usize = 64 * 1024;
+// A prompt saved from the Settings page is the largest action (decision D106).
+const MAX_ACTION: usize = 3 * nypi_core::prompt_book::MAX_PROMPT_BYTES;
 /// How often a live stream through the entry checks that its browser is still admitted.
 const SESSION_LOOK: Duration = Duration::from_secs(2);
 
@@ -226,7 +227,7 @@ pub(super) fn secure(response: &mut Response<Body>) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         ),
     );
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -260,6 +261,8 @@ fn content_type(name: &str) -> &'static str {
         "css" => "text/css; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
         "json" | "webmanifest" => "application/manifest+json",
         _ => "application/octet-stream",
     }
@@ -372,7 +375,12 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, "/api/topology" | "/api/system") => topology(&board).await,
         (&Method::GET, "/api/chat") => {
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
-            let mut view = read_planes(&board, move |paths, settings| planes::chat_view(paths, settings, limit)).await;
+            let mut view = read_planes(&board, move |paths, settings| {
+                let mut view = planes::chat_view(paths, settings, limit);
+                super::traces::attach(paths, settings, &mut view.turns);
+                view
+            })
+            .await;
             view.live = board.hub.plane("chat");
             json(&board, StatusCode::OK, &view)
         }
@@ -404,6 +412,46 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
                 Some(detail) => json(&board, StatusCode::OK, &detail),
                 None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such activation" })),
             }
+        }
+        (&Method::GET, "/api/traces") => {
+            let ask = super::traces::TraceQuery::from_query(&query);
+            let live = flights(&board);
+            json(
+                &board,
+                StatusCode::OK,
+                &read_planes(&board, move |paths, settings| super::traces::list(paths, settings, &ask, &live)).await,
+            )
+        }
+        (&Method::GET, _) if path.starts_with("/api/trace/") => {
+            let id = decode(&path["/api/trace/".len()..]);
+            let live = flights(&board);
+            match read_planes(&board, move |paths, settings| super::traces::detail(paths, settings, &id, &live)).await {
+                Some(detail) => json(&board, StatusCode::OK, &detail),
+                None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such trace" })),
+            }
+        }
+        (&Method::GET, "/api/telemetry") => {
+            let days = param(&query, "days").and_then(|n| n.parse().ok()).unwrap_or(7u32).clamp(1, 30);
+            let dropped: u64 = board.hub.processes().iter().map(|process| process.dropped).sum();
+            json(
+                &board,
+                StatusCode::OK,
+                &read_planes(&board, move |paths, settings| {
+                    super::telemetry::build(paths, settings, days, dropped, chrono::Utc::now())
+                })
+                .await,
+            )
+        }
+        (&Method::GET, "/api/schedules") => json(
+            &board,
+            StatusCode::OK,
+            &read_planes(&board, |paths, _| super::brain::schedules(paths, chrono::Utc::now())).await,
+        ),
+        (&Method::GET, _) if path.starts_with("/api/brain/") => {
+            brain(&board, &path["/api/brain/".len()..], &query).await
+        }
+        (&Method::GET, "/api/settings") => {
+            json(&board, StatusCode::OK, &read_planes(&board, |paths, _| super::settings::view(paths)).await)
         }
         (&Method::GET, "/api/live") => live(&board, &query, session),
         (&Method::POST, "/api/action") => act(&board, request).await,
@@ -441,6 +489,40 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
     .await
     .unwrap_or_default();
     json(board, StatusCode::OK, &rows)
+}
+
+/// What every plane and task's run is writing now, for the traces still in flight.
+fn flights(board: &Board) -> Vec<nypi_board_proto::PlaneLive> {
+    ["chat", "principal"]
+        .into_iter()
+        .filter_map(|plane| board.hub.plane(plane))
+        .chain(board.hub.worker_flights())
+        .collect()
+}
+
+/// `/api/brain/<part>`: what Lucia keeps, read-only (decision D107).
+async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
+    let now = chrono::Utc::now();
+    match part {
+        "summary" => json(
+            board,
+            StatusCode::OK,
+            &read_planes(board, move |paths, settings| super::brain::summary(paths, settings, now)).await,
+        ),
+        "memories" => {
+            let ask = super::brain::MemoryQuery::from_query(query);
+            json(board, StatusCode::OK, &read_planes(board, move |paths, _| super::brain::memories(paths, &ask)).await)
+        }
+        "portrait" => json(board, StatusCode::OK, &read_planes(board, |paths, _| super::brain::portrait(paths)).await),
+        "self" => json(board, StatusCode::OK, &read_planes(board, super::brain::self_view).await),
+        "dmn" => json(
+            board,
+            StatusCode::OK,
+            &read_planes(board, move |paths, settings| super::brain::dmn(paths, settings, now)).await,
+        ),
+        "assets" => json(board, StatusCode::OK, &read_planes(board, |paths, _| super::brain::assets(paths)).await),
+        _ => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" })),
+    }
 }
 
 /// Read what the planes keep, off the async threads: it is files on disk.
@@ -523,6 +605,11 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             result(board.hub.answer(&id, false, reason), "Denied.", "")
         }
         Action::Stop { process } => result(board.hub.stop(&process), "Stopping.", "Nothing is running there."),
+        Action::InterruptTool { process } => result(
+            board.hub.interrupt_tool(&process),
+            "Interrupting the tool call; the run goes on.",
+            "Nothing is running there.",
+        ),
         Action::Message { process, text } if text.trim().is_empty() => {
             let _ = process;
             ActionResult { ok: false, message: "Write a message first.".into() }
@@ -545,6 +632,18 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             join_answer(board, &code, nypi_hub::pairing::JoinAnswer::Admit { trust })
         }
         Action::Refuse { code } => join_answer(board, &code, nypi_hub::pairing::JoinAnswer::Refuse),
+        Action::SetModel { key, model } => {
+            read_planes(board, move |paths, _| super::settings::set_model(paths, &key, model.as_deref())).await
+        }
+        Action::SetThinking { key, level } => {
+            read_planes(board, move |paths, _| super::settings::set_thinking(paths, &key, &level)).await
+        }
+        Action::SavePrompt { name, text } => {
+            read_planes(board, move |paths, _| super::settings::save_prompt(paths, &name, &text)).await
+        }
+        Action::ResetPrompt { name } => {
+            read_planes(board, move |paths, _| super::settings::reset_prompt(paths, &name)).await
+        }
     };
     json(board, StatusCode::OK, &outcome)
 }
@@ -657,10 +756,13 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         }
         // What is being written now, whole, so a page opened mid-turn misses nothing; the
         // pieces that follow carry a `seq` that says whether they are in it (decision D101).
-        let flying = ["chat", "principal"]
-            .into_iter()
-            .filter_map(|plane| board.hub.plane(plane))
-            .chain(process.as_deref().and_then(|process| board.hub.flight(process)));
+        // Watching everything, every task's run in flight too (decision D107).
+        let workers = if everyone {
+            board.hub.worker_flights()
+        } else {
+            process.as_deref().and_then(|process| board.hub.flight(process)).into_iter().collect()
+        };
+        let flying = ["chat", "principal"].into_iter().filter_map(|plane| board.hub.plane(plane)).chain(workers);
         for live in flying {
             if tx.send(event(&board, &LiveEvent::Plane { live })).await.is_err() {
                 return;
@@ -788,7 +890,8 @@ async fn planes_event(board: &Arc<Board>, chat: bool, activation: Option<String>
     let events = read_planes(board, move |paths, settings| {
         let mut events = Vec::new();
         if chat {
-            let view = ChatView { live: chat_live, ..planes::chat_view(paths, settings, planes::CHAT_TURNS) };
+            let mut view = ChatView { live: chat_live, ..planes::chat_view(paths, settings, planes::CHAT_TURNS) };
+            super::traces::attach(paths, settings, &mut view.turns);
             events.push(LiveEvent::Chat { chat: Box::new(view) });
         }
         if let Some(detail) = activation.and_then(|id| planes::activation_detail(paths, &id)) {

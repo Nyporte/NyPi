@@ -113,60 +113,29 @@ pub fn prepare_device_arguments(tool: &str, arguments: serde_json::Value) -> ser
     }
 }
 
-/// One-line description and prompt rules each tool contributes to the system prompt.
-pub fn prompt_contribution(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+/// One-line description each tool contributes to the worker's `<tools>` section.
+/// Behavioral guidelines for each tool live in `prompts/worker-tool-rules.md` (`PromptBook`).
+pub fn prompt_snippet(name: &str) -> Option<&'static str> {
     Some(match name {
-        "read" => ("Read file contents", &["Use read to examine files instead of cat or sed."]),
-        "bash" => ("Execute bash commands (ls, grep, find, etc.)", &[]),
-        "edit" => (
-            "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
-            &[
-                "Use edit for targeted changes. Batch changes to one file in a single call.",
-                "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
-            ],
-        ),
-        "write" => ("Create or overwrite files", &["Use write only for new files or complete rewrites."]),
-        "grep" => ("Search file contents for patterns (respects .gitignore)", &[]),
-        "find" => ("Find files by glob pattern (respects .gitignore)", &[]),
-        "ls" => ("List directory contents", &[]),
-        "self_prompt" => (
-            "View and evolve your own read-write self-prompt (versioned)",
-            &[
-                "When you learn something durable about the user or how to work better with them, record it with self_prompt; keep it concise and remove what is stale.",
-            ],
-        ),
-        "memory" => (
-            "Long-term memory across sessions: recall, remember, update, forget",
-            &[
-                "Before answering anything about the user, the people in their life, past decisions, or earlier work, recall from memory; when the user shares a durable fact, preference, decision, or commitment, remember it with helpful tags. Never store secrets. A message may carry <recalled-memories> that the harness attached: background to use where it helps, not to recite; if one is wrong or outdated, update or forget it.",
-            ],
-        ),
-        "schedule" => (
-            "Timers and condition triggers that notify the user or run a prompt later",
-            &[
-                "When the user asks to be reminded or for a follow-up, or something slow should be checked later, set it with schedule instead of waiting. To watch for text in a file or output, use a command condition that tests for it, not fileChanged with a prompt: a prompt action costs a model run on every firing.",
-            ],
-        ),
-        "vault" => (
-            "Your own Markdown vault: vault_search, vault_read, vault_write, vault_list, vault_attach, vault_archive",
-            &[
-                "Your vault is where what you know lasts: entity pages for projects, systems, and people (30-entities), playbooks for how something is done (20-playbooks), a workspace per substantial task (10-workspaces), and an inbox (00-inbox). Search it before working on something you may have notes on; write down what you verified and what turned out false while it is fresh; link related notes with [[name]]. Single facts and preferences belong in memory; anything with structure belongs in the vault.",
-            ],
-        ),
-        "assets" => (
-            "asset_manage: the registry of accounts, servers, domains, subscriptions, and deliverables you look after",
-            &[
-                "Keep what you are trusted to look after in the asset registry, with when it renews. Secrets never go into it, a note, a memory, or a command: refer to one by its cred://<scope>/<name> handle, and ask the user to store its value with `nypi secrets set`.",
-            ],
-        ),
-        "http_request" => ("One HTTP request, with a credential used on your behalf by handle (auth), never seen", &[]),
-        "web_fetch" => ("Read one public https:// page or API as text (GET only, no credentials)", &[]),
-        "goals" => (
-            "Read and update the user's goals (versioned)",
-            &[
-                "Relate your work to the user's goals. After you advance one, record the new next step with goals; mark it done when it is done.",
-            ],
-        ),
+        "read" => "Read file contents",
+        "bash" => "Execute bash commands (ls, grep, find, etc.)",
+        "edit" => "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+        "write" => "Create or overwrite files",
+        "grep" => "Search file contents for patterns (respects .gitignore)",
+        "find" => "Find files by glob pattern (respects .gitignore)",
+        "ls" => "List directory contents",
+        "self_prompt" => "View and evolve your own read-write self-prompt (versioned)",
+        "memory" => "Long-term memory across sessions: recall, remember, update, forget",
+        "schedule" => "Timers and condition triggers that notify the user or run a prompt later",
+        "vault" => {
+            "Your own Markdown vault: vault_search, vault_read, vault_write, vault_list, vault_attach, vault_archive"
+        }
+        "assets" => {
+            "asset_manage: the registry of accounts, servers, domains, subscriptions, and deliverables you look after"
+        }
+        "http_request" => "One HTTP request, with a credential used on your behalf by handle (auth), never seen",
+        "web_fetch" => "Read one public https:// page or API as text (GET only, no credentials)",
+        "goals" => "Read and update the user's goals (versioned)",
         _ => return None,
     })
 }

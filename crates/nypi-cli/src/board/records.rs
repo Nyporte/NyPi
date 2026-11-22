@@ -28,16 +28,22 @@ fn pulse_kind(record: &Value) -> &str {
     record["payload"]["payload"]["kind"].as_str().unwrap_or_default()
 }
 
-/// The day so far (the last 24 hours of records), against the seven days before.
+/// The workers' day so far (the last 24 hours of audit records), against the seven days before.
+/// Only the workers' own model calls (source `agent`) count here: chat's are in its turn log,
+/// and `today_across` adds them with the Principal's (decision D107).
 pub fn today(day: &[&Value], week_cost: f64) -> Today {
     let mut today = Today { cost_week_average: week_cost / 7.0, ..Today::default() };
     for record in day {
         let payload = &record["payload"];
-        if payload["type"] == "message_end" && payload["message"]["role"] == "assistant" {
-            let usage = &payload["message"]["usage"];
-            today.tokens_in += usage["input"].as_u64().unwrap_or(0) + usage["cacheRead"].as_u64().unwrap_or(0);
-            today.tokens_out += usage["output"].as_u64().unwrap_or(0);
-            today.cost += usage["cost"]["total"].as_f64().unwrap_or(0.0);
+        if record["source"] == "agent" && payload["type"] == "message_end" && payload["message"]["role"] == "assistant"
+        {
+            let usage = super::traces::usage_of(&payload["message"]["usage"]);
+            today.tokens_in += usage.input_tokens;
+            today.cache_read_tokens += usage.cache_read_tokens;
+            today.cache_write_tokens += usage.cache_write_tokens;
+            today.tokens_out += usage.output_tokens;
+            today.worker_cost += usage.cost;
+            today.errors += u32::from(payload["message"]["stopReason"] == "error");
         }
         match pulse_kind(record) {
             "runSettled" => match payload["payload"]["status"]["kind"].as_str().unwrap_or_default() {
@@ -50,6 +56,7 @@ pub fn today(day: &[&Value], week_cost: f64) -> Today {
                 today.tool_calls += 1;
                 if payload["payload"]["isError"] == true {
                     today.tool_failures += 1;
+                    today.errors += 1;
                 }
             }
             _ => {}
@@ -62,6 +69,57 @@ pub fn today(day: &[&Value], week_cost: f64) -> Today {
             }
         }
     }
+    today.cost = today.worker_cost;
+    today.cache_hit_pct = cache_hit(&today);
+    today
+}
+
+fn cache_hit(today: &Today) -> Option<f64> {
+    nypi_board_proto::Usage {
+        input_tokens: today.tokens_in,
+        cache_read_tokens: today.cache_read_tokens,
+        ..Default::default()
+    }
+    .cache_hit_pct()
+}
+
+/// The day so far across the three planes (decision D107): the workers' audit records of the
+/// last 24 hours (`day`), chat's turns, and the Principal's decisions of the same hours.
+/// `week_cost` is the audit log's model cost of the seven days before, which has chat's model
+/// calls as well as the workers'; the Principal's of those days are added from its journal.
+pub fn today_across(paths: &nypi_core::config::Paths, day: &[&Value], week_cost: f64, now: DateTime<Utc>) -> Today {
+    let mut today = today(day, 0.0);
+    let since = now - chrono::Duration::hours(24);
+    let (week_start, week_end) = (now - chrono::Duration::days(8), now - chrono::Duration::days(1));
+    let at = |text: &str| DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc));
+    for turn in nypi_core::chat::read_turns(paths) {
+        if at(&turn.at).is_none_or(|at| at < since) {
+            continue;
+        }
+        today.chat_cost += turn.cost;
+        today.tokens_in += turn.input_tokens;
+        today.cache_read_tokens += turn.cache_read_tokens;
+        today.cache_write_tokens += turn.cache_write_tokens;
+        today.tokens_out += turn.output_tokens;
+        today.errors += turn.tool_calls.iter().filter(|call| call.is_error).count() as u32;
+    }
+    let mut week = week_cost;
+    for decision in nypi_core::principal::DecisionJournal::new(paths).load() {
+        match at(&decision.at) {
+            Some(at) if at >= since => {
+                today.principal_cost += decision.cost;
+                today.tokens_in += decision.input_tokens;
+                today.cache_read_tokens += decision.cache_read_tokens;
+                today.cache_write_tokens += decision.cache_write_tokens;
+                today.tokens_out += decision.output_tokens;
+            }
+            Some(at) if at >= week_start && at < week_end => week += decision.cost,
+            _ => {}
+        }
+    }
+    today.cost = today.chat_cost + today.principal_cost + today.worker_cost;
+    today.cache_hit_pct = cache_hit(&today);
+    today.cost_week_average = week / 7.0;
     today
 }
 

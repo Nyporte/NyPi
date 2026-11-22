@@ -49,27 +49,33 @@ impl std::fmt::Display for RunStatus {
 }
 
 /// Sent when a reply ends without a status line. One nudge per run, so a model that ignores
-/// it cannot cause a loop.
-pub const STATUS_NUDGE: &str = "[NyPi harness] Your last reply did not end with the required status line. Reply now \
-with only the status line: start it with Done:, Blocked:, Failed:, or Continuing:, then give the next step. Do not \
-repeat the earlier answer.";
+/// it cannot cause a loop. Built-in default; runtime reads `status-nudge` through `PromptBook`.
+pub const STATUS_NUDGE: &str = crate::prompt_book::trim_end_newlines(include_str!("../prompts/status-nudge.md"));
 
 /// Sent when a run ends `Continuing` with no schedule set to bring the agent back (decision
 /// D59): the turn is over, so "continuing" is a promise nothing will keep. The agent either does
 /// the work now, sets its own way back, or says how things really stand.
 pub fn continue_nudge(can_schedule: bool) -> String {
-    let way_back = if can_schedule {
-        "If the rest truly has to wait (a long job, a time of day, an outside event), set a schedule with the \
-         `schedule` tool that brings you back to it, a command condition where you can test for the thing you \
-         wait on, then end with Continuing: and say when you will be back. "
+    let template = crate::prompt_book::info("continue-nudge").expect("registered").builtin_text();
+    let schedule = crate::prompt_book::info("continue-nudge-schedule").expect("registered").builtin_text();
+    render_continue_nudge(template, schedule, can_schedule)
+}
+
+/// `continue_nudge`, reading `continue-nudge` and `continue-nudge-schedule` through `prompts`
+/// for hot reload.
+pub fn continue_nudge_with(prompts: &crate::prompt_book::PromptBook, can_schedule: bool) -> String {
+    let template = prompts.get("continue-nudge");
+    let schedule = prompts.get("continue-nudge-schedule");
+    render_continue_nudge(&template, &schedule, can_schedule)
+}
+
+fn render_continue_nudge(template: &str, schedule_hint: &str, can_schedule: bool) -> String {
+    let way_back = if can_schedule && !schedule_hint.trim().is_empty() {
+        format!("{} ", schedule_hint.trim())
     } else {
-        ""
+        String::new()
     };
-    format!(
-        "[NyPi harness] You ended with Continuing, but your turn is over: nothing runs from here unless you act, \
-         and nobody will prompt you again. Do the remaining work now. {way_back}Otherwise finish, and end with \
-         Done:, Blocked: (say exactly what you need from the user), or Failed:."
-    )
+    crate::prompt_book::render_template(template, &[("way_back", &way_back)])
 }
 
 /// The status of a run that kept saying `Continuing` without continuing or setting a way back.

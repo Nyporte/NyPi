@@ -164,15 +164,6 @@ fn parse(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text).ok().map(|t| t.with_timezone(&Utc))
 }
 
-const INSTRUCTIONS: &str = "This is your idle time: nobody asked you anything. Look over the state below the way a mind \
-returns to unfinished business, and decide whether anything deserves action now: a goal whose next step you can \
-take, a blocked or failed task worth another look, a commitment coming due, something the user should hear about.\n\
-You may act with your tools as you would for the user (advance a goal, set a reminder with schedule, remember, \
-delegate), but only what they would expect without asking: nothing sent to other people, nothing irreversible, no \
-spending. This run is on a budget, so keep it short.\n\
-Most of the time nothing deserves attention: then reply with exactly NOTHING. Otherwise reply with a note of two to \
-four lines for the user: what you did, or what they should know. It is sent to them as a notification.";
-
 /// What the vault needs from an idle pass (decision D81): what the harness put away itself,
 /// and what is there for Lucia to file, distil, or write up.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -253,25 +244,12 @@ pub fn consolidate(paths: &Paths, archive_after_days: u64, now: DateTime<Utc>) -
     found
 }
 
-const VAULT_INSTRUCTIONS: &str = "Your vault is yours to keep in order, and idle time is when you do it, with the \
-vault tools and within this run's budget. Work on what is listed and stop when it is done; with nothing listed, \
-leave the vault alone.\n\
-- Inbox: file each note where it belongs. What it is about goes into the page of that person, project, or thing \
-under 30-entities/ (make the page if there is none, link related pages with [[links]]); what belongs to a task \
-under way goes into that task's workspace. A note you have filed leaves the inbox; one you cannot place stays.\n\
-- Memory: where the commitments, events, and decisions above keep coming back to the same person, project, or \
-thing, write what is durable about it into its page under 30-entities/, with [[links]], so it is found as one \
-page and not as scattered sentences.\n\
-- Lessons: a lesson that came up more than once, or that proved itself, becomes a draft under 20-playbooks/ \
-(begin the note with `status: draft`): when it applies, the steps, how to check it worked. Do not touch skill \
-folders or anything outside the vault.";
-
 /// The vault's part of the digest; None when there is nothing to do or to say.
-fn vault_section(found: &Consolidation) -> Option<String> {
+fn vault_section(found: &Consolidation, book: &crate::prompt_book::PromptBook) -> Option<String> {
     if found == &Consolidation::default() {
         return None;
     }
-    let mut lines = vec![VAULT_INSTRUCTIONS.to_string()];
+    let mut lines = vec![book.get("idle-notes")];
     if !found.archived.is_empty() {
         lines.push("Put away just now, since their tasks settled a while ago (nothing for you to do):".into());
         lines.extend(found.archived.iter().map(|(from, to)| format!("- {from} -> {to}")));
@@ -294,7 +272,9 @@ pub fn build_prompt(paths: &Paths, now: DateTime<Utc>) -> String {
 
 /// `build_prompt`, with what the vault needs from this pass (`consolidate`).
 pub fn build_prompt_with(paths: &Paths, now: DateTime<Utc>, vault: &Consolidation) -> String {
-    format!("{INSTRUCTIONS}\n\n{}", state_digest(paths, now, vault))
+    // The user's version of the instructions, when they saved one (decision D106).
+    let instructions = crate::prompt_book::PromptBook::new(paths).get("idle");
+    format!("{instructions}\n\n{}", state_digest(paths, now, vault))
 }
 
 /// The state a pass looks over (the time, goals, recent tasks, schedules, commitments in memory,
@@ -360,7 +340,7 @@ pub fn state_digest(paths: &Paths, now: DateTime<Utc>, vault: &Consolidation) ->
             last.note.as_deref().unwrap_or_default()
         ));
     }
-    if let Some(section) = vault_section(vault) {
+    if let Some(section) = vault_section(vault, &crate::prompt_book::PromptBook::new(paths)) {
         sections.push(format!("Vault:\n{section}"));
     }
     sections.join("\n\n")

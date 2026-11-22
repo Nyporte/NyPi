@@ -3,8 +3,8 @@
   "short_name": "NyPi",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f6f3ec",
-  "theme_color": "#3054eb",
+  "background_color": "#faf9f6",
+  "theme_color": "#335cff",
   "icons": [
     { "src": "/assets/icon.svg", "sizes": "any", "type": "image/svg+xml" },
     { "src": "/assets/icon-192.png", "sizes": "192x192", "type": "image/png" },

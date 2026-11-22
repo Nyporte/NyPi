@@ -40,7 +40,7 @@ async fn prompt_changes_append_to_the_transcript() {
     let requests = faux.requests();
     assert!(has_leading_system(&requests[0].messages));
     let Message::System(head) = &requests[0].messages[0] else { unreachable!() };
-    assert_eq!(head.sections.0[0].0, "core");
+    assert_eq!(head.sections.0[0].0, "worker");
     assert!(head.tools_added.iter().any(|t| t.name == "bash"), "the tools are declared in the head");
 
     GoalsFile::new(paths.goals()).add(Term::Short, "Ship the release", &Change::default(), "test").unwrap();

@@ -237,3 +237,46 @@ async fn the_process_hears_whether_anyone_watches_the_board() {
     until(false).await;
     assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
 }
+
+/// Decision D107: a running command's output reaches the board while it runs, and the board can
+/// cut short just that call: the run goes on to its next turn instead of waiting it out.
+#[tokio::test]
+async fn the_board_sees_a_commands_output_and_can_interrupt_only_that_call() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.board_socket().parent().unwrap()).unwrap();
+    std::fs::write(paths.settings(), r#"{ "sandbox": "off" }"#).unwrap();
+    let board = tokio::net::UnixListener::bind(paths.board_socket()).unwrap();
+    let faux = FauxProvider::new(vec![
+        FauxResponse::tool_call("t1", "bash", json!({ "command": "echo first-line; echo second-line; sleep 30" })),
+        FauxResponse::text("Done: stopped waiting."),
+    ]);
+    let mut runtime = runtime(home.path(), work.path(), &faux);
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), board.accept()).await.unwrap().unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut next = async || -> Framed<LinkUp> {
+        let line = tokio::time::timeout(Duration::from_secs(15), lines.next_line()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let hello = next().await;
+    let watch = Framed { ch: hello.ch.clone(), message: LinkDown::Watch { deltas: true } };
+    write.write_all(format!("{}\n", serde_json::to_string(&watch).unwrap()).as_bytes()).await.unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let started = std::time::Instant::now();
+    let running = tokio::spawn(async move { runtime.prompt("wait for it", &sink).await.unwrap() });
+    loop {
+        if let LinkUp::Event { event } = next().await.message
+            && event["event"]["type"] == "tool_execution_update"
+            && event["event"]["partial"].to_string().contains("second-line")
+        {
+            break;
+        }
+    }
+    let interrupt = Framed { ch: hello.ch.clone(), message: LinkDown::InterruptTool };
+    write.write_all(format!("{}\n", serde_json::to_string(&interrupt).unwrap()).as_bytes()).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(20), running).await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(25), "the call was cut short, not waited out");
+    assert_eq!(outcome.status.kind, nypi_core::status::StatusKind::Done);
+    assert_eq!(faux.requests().len(), 2, "the run went on to its next turn");
+}

@@ -48,18 +48,6 @@ impl Default for ReflectionSettings {
     }
 }
 
-const SYSTEM_PROMPT: &str = "You review a task you just finished, to get better at future ones. You write lessons, not \
-summaries. Reply with JSON only.";
-
-const INSTRUCTIONS: &str = "Write only lessons that will change how you work on future tasks: a mistake to avoid, a \
-better method you found, a preference the user showed by correcting you, a quirk of a tool or system. Each lesson is \
-one short imperative sentence that stands on its own. Leave out anything specific to this one task, anything already \
-in your self-prompt, and anything you would do anyway. Usually there is nothing new: then return empty lists.\n\
-Propose a skill change only when a skill would have made this task clearly better (a missing procedure, a wrong \
-instruction); say which skill (existing or new), what to change, and why.\n\
-Reply with this JSON and nothing else:\n\
-{\"lessons\": [\"...\"], \"skill_proposals\": [{\"skill\": \"name\", \"proposal\": \"what to change and why\"}]}";
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SkillProposal {
     pub skill: String,
@@ -120,7 +108,7 @@ pub fn qualifies(settings: &ReflectionSettings, review: &RunReview) -> bool {
 }
 
 /// The reflection request: goal, outcome, corrections, a condensed transcript, and the current self-prompt.
-pub fn build_prompt(review: &RunReview, self_prompt: &str) -> String {
+pub fn build_prompt(review: &RunReview, self_prompt: &str, instructions: &str) -> String {
     let mut steps = Vec::new();
     let mut calls = std::collections::HashMap::new();
     for message in review.messages {
@@ -163,7 +151,7 @@ pub fn build_prompt(review: &RunReview, self_prompt: &str) -> String {
     format!(
         "<task id=\"{}\">\n{}\n</task>\n<outcome>{}</outcome>\n<user_corrections>\n{corrections}\n</user_corrections>\n\
          <steps>\n{transcript}\n</steps>\n<final_report>\n{}\n</final_report>\n<your_self_prompt>\n{self_prompt}\n\
-         </your_self_prompt>\n\n{INSTRUCTIONS}",
+         </your_self_prompt>\n\n{instructions}",
         review.task,
         clip(review.goal, 2000),
         review.status,
@@ -181,6 +169,7 @@ pub async fn reflect(
     model: &Model,
     stream_fn: &StreamFn,
     api_key: Option<String>,
+    system: &str,
     prompt: String,
     retry: &nypi_ai::retry::RetryPolicy,
     cancel: CancellationToken,
@@ -189,7 +178,7 @@ pub async fn reflect(
         model,
         stream_fn,
         api_key,
-        SYSTEM_PROMPT,
+        system,
         prompt,
         nypi_ai::ThinkingLevel::Off,
         retry,
@@ -351,7 +340,8 @@ mod tests {
         let corrected = [Message::user_text("do x"), Message::user_text("no, use y")];
         let r = RunReview { task: &task, goal: "g", status: &done, answer: "a", messages: &corrected };
         assert!(qualifies(&settings, &r), "a correction is worth learning from");
-        assert!(build_prompt(&r, "").contains("<user_corrections>\n- no, use y"));
+        let instructions = crate::prompt_book::info("reflection").expect("registered").builtin_text();
+        assert!(build_prompt(&r, "", instructions).contains("<user_corrections>\n- no, use y"));
         assert!(!qualifies(&ReflectionSettings { mode: ReflectionMode::Off, ..settings }, &r));
 
         let parsed = parse(

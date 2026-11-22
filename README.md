@@ -26,8 +26,9 @@ per-user name (the default is **Lucia**). It started as a reimplementation of [P
 - **Safety**: an Inspector with an append-only audit log, a guard, approvals for risky calls, the OS sandbox (Seatbelt
   on macOS, bubblewrap on Linux), protected paths no tool can read or write, and a secret store whose values the
   model never sees.
-- **The board**: a web page, compiled to WebAssembly and built into the binary, showing what needs you, what runs now,
-  every task as a story, and the whole system as a map, with approve, deny, stop, and message.
+- **The board**: a web page (React + TypeScript), built into the binary, showing the three planes live, every piece
+  of work as a causal trace, what Lucia keeps, what it all costs, and the whole system as a map, with approve, deny,
+  steer, interrupt, and stop.
 - **Channels**: Telegram and an inbound webhook, beside the terminal (line or full-screen) and an RPC mode.
 - **Across machines**: one **hub** holds the conversation and all state; a **node** on each other machine carries out
   calls under that machine's own rules. Machines join with a six-digit code you confirm, link directly on the local
@@ -104,7 +105,7 @@ crates/nypi-hub         the hub: the conversation, jobs, channels, devices, the 
 crates/nypi-cli         the `nypi` binary: interfaces, the supervisor, the board's service
 crates/nypi-node        what carries out calls on a device (nypi-node-proto: its wire types)
 crates/nypi-eval        the offline benchmark
-crates/nypi-board-ui    the board's page (WebAssembly)
+crates/nypi-board-ui    the board's page (React + TypeScript, built with Vite)
 docs/                   the design documents (normative)
 scripts/                the installer, the board's build, the model catalog generator, git hooks
 ```

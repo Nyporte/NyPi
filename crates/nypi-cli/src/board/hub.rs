@@ -63,6 +63,8 @@ struct Flying {
     live: PlaneLive,
     thinking: StreamScrub,
     text: StreamScrub,
+    /// When a running command's output was last shown (decision D107).
+    tail_shown: Option<std::time::Instant>,
 }
 
 impl Flying {
@@ -80,6 +82,7 @@ impl Flying {
             },
             thinking: StreamScrub::default(),
             text: StreamScrub::default(),
+            tail_shown: None,
         };
         flying.live.thinking = flying.thinking.push(scrubber, &flight.thinking);
         flying.live.text = flying.text.push(scrubber, &flight.text);
@@ -116,6 +119,7 @@ fn tool_live(tool: &FlightTool, scrubber: &SecretScrubber) -> ToolLive {
         summary: scrubber.scrub(&tool.summary),
         status: tool.status.clone(),
         duration_ms: tool.duration_ms,
+        output_tail: scrubber.scrub(&tool.output_tail),
     }
 }
 
@@ -513,6 +517,23 @@ impl Hub {
         if link.down.send(command).is_ok() { Reach::Delivered } else { Reach::Gone }
     }
 
+    /// Every task's run in flight, as far as the board has seen it (decision D107): what a
+    /// stream that watches every process is told first.
+    pub fn worker_flights(&self) -> Vec<PlaneLive> {
+        let state = self.state.lock().unwrap();
+        state.links.values().filter_map(|link| link.flight.as_ref()).map(|flying| flying.live.clone()).collect()
+    }
+
+    /// Cut short the tool call the process's run is carrying out now (decision D107).
+    pub fn interrupt_tool(&self, process: &str) -> Reach {
+        let state = self.state.lock().unwrap();
+        let Some(link) = state.links.get(process) else { return Reach::Gone };
+        if link.process.run_started.is_none() {
+            return Reach::Idle;
+        }
+        if link.down.send(LinkDown::InterruptTool).is_ok() { Reach::Delivered } else { Reach::Gone }
+    }
+
     pub fn stop(&self, process: &str) -> Reach {
         let state = self.state.lock().unwrap();
         let Some(link) = state.links.get(process) else { return Reach::Gone };
@@ -644,7 +665,9 @@ fn step(link: &mut Link, event: &Value, watched: bool, scrubber: &SecretScrubber
                     let name = event["tool_name"].as_str().unwrap_or_default().to_string();
                     let summary = scrubber.scrub(&argument_summary(&event["arguments"]));
                     let mut changes = vec![Change::Now, story];
-                    if let Some(flying) = flight.as_mut() {
+                    // Watched, a run that calls a tool before it writes has a flight from then on.
+                    if watched || flight.is_some() {
+                        let flying = worker_flight(flight, &id, scrubber);
                         let call_id = event["call_id"].as_str().unwrap_or_default().to_string();
                         let tool = ToolLive {
                             call_id,
@@ -652,11 +675,32 @@ fn step(link: &mut Link, event: &Value, watched: bool, scrubber: &SecretScrubber
                             summary: summary.clone(),
                             status: "running".into(),
                             duration_ms: None,
+                            output_tail: String::new(),
                         };
                         changes.push(Change::Flight(flying.tool(tool)));
                     }
                     process.step = Step::Tool { since, name, summary };
                     changes
+                }
+                // A running command's output so far (decision D107): its end, scrubbed whole,
+                // shown at most four times a second.
+                "tool_execution_update" => {
+                    let call_id = event["call_id"].as_str().unwrap_or_default();
+                    let Some(flying) = flight.as_mut() else { return vec![] };
+                    let due = flying.tail_shown.is_none_or(|shown| shown.elapsed() >= TAIL_EVERY);
+                    let Some(known) = flying.live.tools.iter().find(|tool| tool.call_id == call_id).cloned() else {
+                        return vec![];
+                    };
+                    let text: String = event["partial"]["content"]
+                        .as_array()
+                        .map(|blocks| blocks.iter().filter_map(|block| block["text"].as_str()).collect())
+                        .unwrap_or_default();
+                    let output_tail = scrubber.scrub(&nypi_board_proto::output_tail(&text));
+                    if !due || output_tail == known.output_tail {
+                        return vec![];
+                    }
+                    flying.tail_shown = Some(std::time::Instant::now());
+                    vec![Change::Flight(flying.tool(ToolLive { output_tail, ..known }))]
                 }
                 "tool_execution_end" => {
                     process.step = waiting();
@@ -722,6 +766,9 @@ fn step(link: &mut Link, event: &Value, watched: bool, scrubber: &SecretScrubber
 }
 
 /// The run's reply as viewers see it, begun when a viewer first sees it write.
+/// How often a running command's output is shown, at most.
+const TAIL_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn worker_flight<'a>(flight: &'a mut Option<Flying>, process: &str, scrubber: &SecretScrubber) -> &'a mut Flying {
     flight.get_or_insert_with(|| {
         Flying::new(&Flight { plane: "worker".into(), id: process.to_string(), ..Default::default() }, scrubber)
@@ -823,6 +870,7 @@ mod tests {
             summary: "keys".into(),
             status: "running".into(),
             duration_ms: None,
+            output_tail: "found tok-4f9a-very-secret".into(),
         };
         hub.apply(&id, LinkUp::FlightTool { plane: "chat".into(), id: "pulse-1".into(), tool });
         let live = hub.plane("chat").unwrap();
@@ -832,6 +880,7 @@ mod tests {
         );
         assert_eq!(live.text, "The key is [REDACTED:cred://api/main], rotate it.");
         assert_eq!((live.seq, live.tools.len(), live.tools[0].status.as_str()), (4, 1, "running"));
+        assert_eq!(live.tools[0].output_tail, "found [REDACTED:cred://api/main]");
         let streamed = pieces(&mut changes);
         let text: String = streamed
             .iter()
@@ -880,6 +929,43 @@ mod tests {
         assert_eq!((tool.status.as_str(), tool.duration_ms), ("ok", Some(12)));
         hub.apply(&id, agent(json!({ "type": "agent_end" })));
         assert!(hub.flight(&id).is_none());
+    }
+
+    /// Decision D107: a running command's output reaches the board as its last lines, scrubbed
+    /// whole, at most four times a second; every watched run's flight is there for a stream that
+    /// opens mid-run; and only the tool call under way is cut short on request.
+    #[test]
+    fn a_commands_output_tail_is_scrubbed_and_its_call_can_be_interrupted() {
+        let hub = secret_hub();
+        let (down, mut sent) = mpsc::unbounded_channel();
+        let id = hub.connect(down);
+        assert_eq!(hub.interrupt_tool(&id), Reach::Idle, "no run, no tool call to cut short");
+        assert_eq!(hub.interrupt_tool("nobody"), Reach::Gone);
+        hub.watch(None, true);
+        hub.apply(&id, agent(json!({ "type": "agent_start" })));
+        hub.apply(&id, agent(json!({ "type": "tool_execution_start", "call_id": "c1", "tool_name": "bash", "arguments": { "command": "make" } })));
+        let output: String = (1..=40).map(|n| format!("step {n}\n")).collect::<String>() + "key tok-4f9a-very-secret\n";
+        let update = |text: &str| {
+            agent(
+                json!({ "type": "tool_execution_update", "call_id": "c1", "tool_name": "bash", "partial": { "content": [{ "type": "text", "text": text }] } }),
+            )
+        };
+        hub.apply(&id, update(&output));
+        let flights = hub.worker_flights();
+        assert_eq!(flights.len(), 1);
+        let tail = &flights[0].tools[0].output_tail;
+        assert_eq!(tail.lines().count(), nypi_board_proto::OUTPUT_TAIL_LINES);
+        assert!(tail.ends_with("key [REDACTED:cred://api/main]"), "{tail}");
+        assert!(!tail.contains("tok-4f9a"));
+        // Another piece at once is held back: the next one after the pause shows it.
+        hub.apply(&id, update(&format!("{output}more\n")));
+        assert_eq!(&hub.worker_flights()[0].tools[0].output_tail, tail);
+
+        while sent.try_recv().is_ok() {}
+        assert_eq!(hub.interrupt_tool(&id), Reach::Delivered);
+        assert!(matches!(sent.try_recv(), Ok(LinkDown::InterruptTool)));
+        hub.apply(&id, agent(json!({ "type": "agent_end" })));
+        assert!(hub.worker_flights().is_empty());
     }
 
     /// Decision D104: open live streams are counted while they live, and every process hears

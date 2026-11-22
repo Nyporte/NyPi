@@ -334,14 +334,14 @@ pub(super) async fn pump(
             Some("agent_settled") if beside => {
                 dec_saturating(&hub.beside);
                 let (level, text) = settled_report(&record);
-                if !hub.quiet && hub.attached() == 0 {
+                if !hub.quiet && !hub.attended() {
                     let task = record["task"].as_str().map(|id| TaskId(id.to_string()));
                     teller.tell(level, &text, task.as_ref()).await;
                 }
             }
             Some("task_report") => {
                 let (level, text) = settled_report(&record);
-                if !hub.quiet && hub.attached() == 0 {
+                if !hub.quiet && !hub.attended() {
                     let task = record["task"].as_str().map(|id| TaskId(id.to_string()));
                     teller.tell(level, &text, task.as_ref()).await;
                 }
@@ -432,7 +432,7 @@ pub(super) async fn pump(
                 let took = run.take().map(|run| run.started.elapsed()).unwrap_or_default();
                 if hub.quiet {
                     // Whoever started this job reads the record and says what there is to say.
-                } else if hub.attached() == 0 && !relayed {
+                } else if !hub.attended() && !relayed {
                     let task = record["task"].as_str().map(|id| TaskId(id.to_string()));
                     teller.tell(level, &text, task.as_ref()).await;
                 } else if !relayed && took >= Duration::from_secs(teller.notify.after_seconds) {
@@ -520,6 +520,10 @@ mod tests {
         };
         feed(json!({ "type": "chat_settled", "reply": "Sent from the board, read there.", "working": false })).await;
         feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": true, "stimulus": true }))
+            .await;
+        feed(json!({ "type": "task_report", "task": "t-1", "status": { "kind": "done", "text": "Report on board." } }))
+            .await;
+        feed(json!({ "type": "agent_settled", "task": "t-2", "status": { "kind": "done", "text": "Settled on board." } }))
             .await;
         assert!(Outbox::new(paths.outbox()).load().is_empty(), "the user is reading the board");
 

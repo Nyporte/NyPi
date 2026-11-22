@@ -216,8 +216,8 @@ impl Paths {
     pub fn skills(&self) -> PathBuf {
         self.home.join("skills")
     }
-    /// Read-only prompt layer files (guarded by the Inspector).
-    pub fn core_prompt_dir(&self) -> PathBuf {
+    /// Prompt override files (guarded by the Inspector; decision D106/D108).
+    pub fn prompt_dir(&self) -> PathBuf {
         self.home.join("prompt")
     }
     /// The agent's own read-write prompt layer.
@@ -795,6 +795,13 @@ pub struct TaskSettings {
     /// How long a `batch_unless_failed` task that settled Done waits for its siblings before
     /// it is reviewed anyway.
     pub batch_hold_seconds: u64,
+    /// Where a task the Principal starts runs when its brief does not say (decision D109):
+    /// `native`, or the name of an ACP agent (`agy`, or one under `acpAgents`).
+    pub default_runner: WorkerRunner,
+    /// The Antigravity CLI, the ACP agent NyPi knows out of the box (decision D109).
+    pub agy: AcpAgentSettings,
+    /// More agents that speak the Agent Client Protocol, by the name a brief's `runner` uses.
+    pub acp_agents: std::collections::BTreeMap<String, AcpAgentSettings>,
 }
 
 impl Default for TaskSettings {
@@ -804,9 +811,154 @@ impl Default for TaskSettings {
             max_review_rounds: 2,
             require_report: ReviewMode::Off,
             batch_hold_seconds: 60,
+            default_runner: WorkerRunner::Acp("agy".into()),
+            agy: AcpAgentSettings::agy(),
+            acp_agents: Default::default(),
         }
     }
 }
+
+impl TaskSettings {
+    /// The ACP agent named `name`: `agy`, or one the user set up under `acpAgents`.
+    pub fn acp_agent(&self, name: &str) -> Option<&AcpAgentSettings> {
+        match name {
+            "agy" => Some(&self.agy),
+            other => self.acp_agents.get(other),
+        }
+    }
+
+    /// The names a brief's `runner` may take besides `auto` and `native`.
+    pub fn acp_agent_names(&self) -> Vec<String> {
+        let mut names = vec!["agy".to_string()];
+        names.extend(self.acp_agents.keys().filter(|name| name.as_str() != "agy").cloned());
+        names
+    }
+}
+
+/// What carries out a task (decision D109): NyPi's own worker, or a coding agent that speaks the
+/// Agent Client Protocol (the Antigravity CLI by default), which spends that agent's own plan
+/// rather than NyPi's API tokens. Written as a string: `auto`, `native`, or an agent's name.
+///
+/// A runtime on a scripted test model (`Api::Faux`) never starts a real agent: a task routed to
+/// one there runs only on an ACP connection the test supplies (`RuntimeOptions::acp`), and
+/// otherwise on the native worker, so the tests stay offline and deterministic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkerRunner {
+    /// The brief leaves it to `tasks.defaultRunner`.
+    #[default]
+    Auto,
+    Native,
+    /// An ACP agent, by name.
+    Acp(String),
+}
+
+impl WorkerRunner {
+    pub fn is_auto(&self) -> bool {
+        *self == WorkerRunner::Auto
+    }
+
+    pub fn parse(text: &str) -> WorkerRunner {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => WorkerRunner::Auto,
+            "native" | "nypi" => WorkerRunner::Native,
+            name => WorkerRunner::Acp(name.to_string()),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            WorkerRunner::Auto => "auto",
+            WorkerRunner::Native => "native",
+            WorkerRunner::Acp(name) => name,
+        }
+    }
+}
+
+impl Serialize for WorkerRunner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerRunner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(WorkerRunner::parse(&String::deserialize(deserializer)?))
+    }
+}
+
+/// One coding agent spoken to over the Agent Client Protocol (decision D109). How it is started
+/// is all here, so a new version of the agent, or another agent, needs a settings change rather
+/// than code. Every field is a safety setting: read from the user's settings only, never a
+/// project's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AcpAgentSettings {
+    pub enabled: bool,
+    /// The program: a name looked up on `PATH`, or a path.
+    pub binary: String,
+    /// What makes it speak ACP on stdin and stdout (`["acp", "--stdio"]` for agy).
+    pub args: Vec<String>,
+    /// Run it sandboxed: inside NyPi's own tool sandbox where the system has one, and with
+    /// `sandboxFlag` where it does not (an agent's own sandbox cannot apply inside NyPi's).
+    pub sandbox: bool,
+    pub sandbox_flag: Option<String>,
+    /// Which of the agent's own profiles to use, given with `agentFlag`.
+    pub agent: Option<String>,
+    pub agent_flag: Option<String>,
+    /// More flags. A flag that approves everything without asking (`--dangerously-skip-permissions`,
+    /// `--yolo`) is always taken out.
+    pub extra_args: Vec<String>,
+    /// Environment variables passed through even though they look like secrets. NyPi's own
+    /// provider keys are never passed.
+    pub pass_env: Vec<String>,
+    /// When the agent cannot start or sign in, the task runs on NyPi's own worker instead, and
+    /// the user is told.
+    pub fallback_to_native: bool,
+    pub startup_timeout_seconds: u64,
+}
+
+impl Default for AcpAgentSettings {
+    fn default() -> Self {
+        AcpAgentSettings {
+            enabled: true,
+            binary: String::new(),
+            args: Vec::new(),
+            sandbox: true,
+            sandbox_flag: None,
+            agent: None,
+            agent_flag: None,
+            extra_args: Vec::new(),
+            pass_env: Vec::new(),
+            fallback_to_native: true,
+            startup_timeout_seconds: 30,
+        }
+    }
+}
+
+impl AcpAgentSettings {
+    /// The Antigravity CLI as its version 1.5 is started (checked with `nypi acp check agy`).
+    pub fn agy() -> AcpAgentSettings {
+        AcpAgentSettings {
+            binary: "agy".into(),
+            args: vec!["acp".into(), "--stdio".into()],
+            sandbox_flag: Some("--sandbox".into()),
+            agent_flag: Some("--agent".into()),
+            ..AcpAgentSettings::default()
+        }
+    }
+}
+
+/// Settings a project's `.nypi/settings.json` may not set, even in a folder the user trusts
+/// (decision D109): what guards the user from the agent stays as the user's own settings say.
+pub const USER_ONLY_SETTINGS: &[&str] = &[
+    "approval.mode",
+    "approval.timeoutSeconds",
+    "approval.guardian.enabled",
+    "approval.guardian.maxAutoApproveRisk",
+    "approval.guardian.timeoutSeconds",
+    "tasks.agy",
+    "tasks.acpAgents",
+];
 
 impl ReviewMode {
     /// Whether it applies to a run on `api`: a scripted test model only when asked by name.
@@ -942,7 +1094,8 @@ impl Settings {
     /// Global settings merged with the project's `.nypi/settings.json` (project keys win).
     ///
     /// The project's file is read only from a folder the user trusts (decision D61): it can
-    /// turn approvals off, add programs as tools, and start MCP servers. From any other folder
+    /// add programs as tools and start MCP servers (never what guards the user from the agent:
+    /// `USER_ONLY_SETTINGS`, decision D109). From any other folder
     /// it is left out, and `untrusted_project` says what was.
     pub fn load(paths: &Paths, cwd: &Path) -> anyhow::Result<Self> {
         let store = crate::trust::TrustStore::new(paths);
@@ -952,13 +1105,22 @@ impl Settings {
             files.push(cwd.join(".nypi").join("settings.json"));
         }
         let mut merged = serde_json::to_value(Settings::default())?;
+        // What the user's own settings say, before any project's: the user-only keys come back
+        // from it.
+        let mut users = None;
         for file in files {
             if let Ok(text) = std::fs::read_to_string(&file) {
                 let mut value: Value = serde_json::from_str(&text)
                     .map_err(|e| anyhow::anyhow!("invalid settings file {}: {e}", file.display()))?;
                 fold_daemon(&mut value);
+                if users.is_some() {
+                    for key in USER_ONLY_SETTINGS {
+                        remove_at(&mut value, key);
+                    }
+                }
                 merge(&mut merged, value);
             }
+            users.get_or_insert(());
         }
         let mut settings: Settings = serde_json::from_value(merged)?;
         if !trust.is_trusted() {
@@ -1008,6 +1170,22 @@ impl Settings {
         std::fs::write(&partial, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
         std::fs::rename(&partial, &file)?;
         Ok(())
+    }
+}
+
+/// Take `key` (`approval.guardian.enabled`) out of a settings file's JSON.
+fn remove_at(value: &mut Value, key: &str) {
+    let parts: Vec<&str> = key.split('.').collect();
+    let Some((last, parents)) = parts.split_last() else { return };
+    let mut node = value;
+    for part in parents {
+        match node.get_mut(*part) {
+            Some(next) => node = next,
+            None => return,
+        }
+    }
+    if let Some(object) = node.as_object_mut() {
+        object.remove(*last);
     }
 }
 

@@ -247,33 +247,7 @@ impl Applied {
     }
 }
 
-const SYSTEM_PROMPT: &str = "You keep a portrait of the user: the lasting traits that help an assistant work well with \
-them. You read what they said and update the portrait. Reply with JSON only.";
-
-const INSTRUCTIONS: &str = "Say what the user's new messages show about them, if anything. A trait is one short sentence \
-in the third person (\"Prefers ...\", \"Values ...\", \"Writes in ...\") in one category:\n\
-- identity: role, expertise, languages they use\n\
-- value: what they care about\n\
-- goal: what they keep working toward\n\
-- style: how they communicate and decide\n\
-- preference: how they like things done\n\
-- dislike: what they want avoided\n\
-Rules:\n\
-- Only lasting traits. One-off requests and specific facts (names, dates, appointments, devices) belong to memory, not here.\n\
-- Nothing sensitive: no health, money, relationships, beliefs, or private life, and no secrets.\n\
-- Every change quotes the user: copy their exact words into evidence, verbatim and short. A change whose quote is not in \
-their messages is discarded.\n\
-- When a message shows an existing trait again, revise it by id with the new evidence (and better wording if the \
-message refines it). Revise only when the meaning stays the same. When the user contradicts a trait or changes their \
-mind, remove the old trait with the contradicting quote and add the new one: never revise a trait into its opposite, \
-since its evidence would then argue against it.\n\
-- Usually there is nothing new: return no changes.\n\
-Reply with this JSON and nothing else:\n\
-{\"changes\": [{\"op\": \"add\", \"category\": \"style\", \"text\": \"...\", \"evidence\": [\"...\"]}, \
-{\"op\": \"revise\", \"id\": \"u-...\", \"text\": \"... (optional)\", \"evidence\": [\"...\"]}, \
-{\"op\": \"remove\", \"id\": \"u-...\", \"evidence\": [\"...\"]}]}";
-
-pub fn build_prompt(traits: &[Trait], said: &[Said]) -> String {
+pub fn build_prompt(instructions: &str, traits: &[Trait], said: &[Said]) -> String {
     let portrait = if traits.is_empty() {
         "(empty)".to_string()
     } else {
@@ -289,7 +263,7 @@ pub fn build_prompt(traits: &[Trait], said: &[Said]) -> String {
         .map(|(i, s)| format!("{}. {}", i + 1, clip(&s.text, MESSAGE_CHARS)))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{INSTRUCTIONS}\n\nThe portrait now:\n{portrait}\n\nThe user's new messages:\n{messages}")
+    format!("{instructions}\n\nThe portrait now:\n{portrait}\n\nThe user's new messages:\n{messages}")
 }
 
 /// Lowercase, whitespace collapsed, quotes and outer punctuation trimmed: how quotes are matched.
@@ -418,6 +392,8 @@ pub struct PortraitKeeper {
     retry: nypi_ai::retry::RetryPolicy,
     session: String,
     inspector: Arc<Inspector>,
+    prompts: crate::prompt_book::PromptBook,
+    pick: Option<crate::live_settings::ModelPick>,
     heard: Mutex<Subscription>,
     pending: Mutex<Vec<Said>>,
     running: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -432,6 +408,10 @@ pub struct KeeperOptions {
     pub retry: nypi_ai::retry::RetryPolicy,
     pub session: String,
     pub inspector: Arc<Inspector>,
+    /// The user's versions of its prompts (decision D106).
+    pub prompts: crate::prompt_book::PromptBook,
+    /// The model as the settings say now; None keeps `model`.
+    pub pick: Option<crate::live_settings::ModelPick>,
 }
 
 impl PortraitKeeper {
@@ -445,6 +425,8 @@ impl PortraitKeeper {
             retry: options.retry,
             session: options.session,
             inspector: options.inspector,
+            prompts: options.prompts,
+            pick: options.pick,
             heard: Mutex::new(bus.subscribe("portrait", &[PulseKind::UserMessage])),
             pending: Mutex::new(Vec::new()),
             running: Mutex::new(Vec::new()),
@@ -482,22 +464,23 @@ impl PortraitKeeper {
             return;
         }
         let said = std::mem::take(&mut *self.pending.lock().unwrap());
-        let (portrait, model, stream_fn, api_key, retry, session, inspector) = (
+        let (model, api_key) =
+            self.pick.as_ref().and_then(|pick| pick()).unwrap_or_else(|| (self.model.clone(), self.api_key.clone()));
+        let (instructions, system) = (self.prompts.get("portrait"), self.prompts.get("portrait-system"));
+        let (portrait, stream_fn, retry, session, inspector) = (
             self.portrait.clone(),
-            self.model.clone(),
             self.stream_fn.clone(),
-            self.api_key.clone(),
             self.retry.clone(),
             self.session.clone(),
             self.inspector.clone(),
         );
         running.push(tokio::spawn(async move {
-            let prompt = build_prompt(&portrait.load(), &said);
+            let prompt = build_prompt(&instructions, &portrait.load(), &said);
             let result = match crate::oneshot::complete(
                 &model,
                 &stream_fn,
                 api_key,
-                SYSTEM_PROMPT,
+                &system,
                 prompt,
                 nypi_ai::ThinkingLevel::Off,
                 &retry,

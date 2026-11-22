@@ -216,6 +216,26 @@ pub struct FlightTool {
     /// `running`, `ok`, or `failed`.
     pub status: String,
     pub duration_ms: Option<u64>,
+    /// The last lines a running command printed (decision D107); the board scrubs it.
+    pub output_tail: String,
+}
+
+/// How much of a running command's output a flight keeps: its last lines, within a size.
+const OUTPUT_TAIL_LINES: usize = 24;
+const OUTPUT_TAIL_BYTES: usize = 2048;
+
+/// The end of a command's output so far, as the board shows it under the call.
+fn command_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let kept = lines[lines.len().saturating_sub(OUTPUT_TAIL_LINES)..].join("\n");
+    if kept.len() <= OUTPUT_TAIL_BYTES {
+        return kept;
+    }
+    let mut start = kept.len() - OUTPUT_TAIL_BYTES;
+    while !kept.is_char_boundary(start) {
+        start += 1;
+    }
+    kept[start..].to_string()
 }
 
 /// What the board asks a process to do.
@@ -232,6 +252,8 @@ pub enum LinkDown {
         reason: Option<String>,
     },
     Stop,
+    /// Cut short the tool call being carried out now; the run goes on (decision D107).
+    InterruptTool,
     /// Steer the running run with the owner's message.
     Message {
         text: String,
@@ -430,7 +452,13 @@ impl BoardLink {
                 summary: argument_summary(arguments),
                 status: "running".into(),
                 duration_ms: None,
+                output_tail: String::new(),
             }),
+            AgentEvent::ToolExecutionUpdate { call_id, partial, .. } => {
+                if let Some(tool) = current.tools.iter_mut().find(|tool| tool.call_id == *call_id) {
+                    tool.output_tail = command_tail(&nypi_ai::text_of(&partial.content));
+                }
+            }
             AgentEvent::ToolExecutionEnd { call_id, output, duration_ms, .. } => {
                 if let Some(tool) = current.tools.iter_mut().find(|tool| tool.call_id == *call_id) {
                     tool.status = if output.is_error { "failed" } else { "ok" }.into();
@@ -505,6 +533,10 @@ impl BoardLink {
             LinkDown::Stop => {
                 self.inspector.record("board", serde_json::json!({ "stop": true }));
                 self.agent.abort();
+            }
+            LinkDown::InterruptTool => {
+                self.inspector.record("board", serde_json::json!({ "interruptTool": true }));
+                self.agent.interrupt_tool();
             }
             LinkDown::Message { text } => {
                 self.inspector.record("board", serde_json::json!({ "steer": &text }));
@@ -649,6 +681,8 @@ pub struct PlaneReporter {
     step: String,
     tail: String,
     sent: Option<std::time::Instant>,
+    /// When a running command's output was last told.
+    tool_sent: Option<std::time::Instant>,
 }
 
 impl PlaneReporter {
@@ -660,7 +694,15 @@ impl PlaneReporter {
             started_at: chrono::Utc::now().to_rfc3339(),
             ..Default::default()
         };
-        PlaneReporter { link, flight, told_on: None, step: String::new(), tail: String::new(), sent: None }
+        PlaneReporter {
+            link,
+            flight,
+            told_on: None,
+            step: String::new(),
+            tail: String::new(),
+            sent: None,
+            tool_sent: None,
+        }
     }
 
     /// What the flight answers and the model writing it, for the board's card.
@@ -720,10 +762,27 @@ impl PlaneReporter {
                     summary: argument_summary(arguments),
                     status: "running".into(),
                     duration_ms: None,
+                    output_tail: String::new(),
                 };
                 self.flight.tools.push(tool.clone());
                 told = Some(LinkUp::FlightTool { plane, id, tool });
                 looking(tool_name)
+            }
+            // A running command's output, told at most four times a second (decision D107).
+            AgentEvent::ToolExecutionUpdate { call_id, partial, .. } => {
+                let due = self.tool_sent.is_none_or(|sent| sent.elapsed() >= PLANE_EVERY);
+                let Some(tool) = self.flight.tools.iter_mut().find(|tool| tool.call_id == *call_id) else { return };
+                let tail = command_tail(&nypi_ai::text_of(&partial.content));
+                if tail == tool.output_tail {
+                    return;
+                }
+                tool.output_tail = tail;
+                if !due {
+                    return;
+                }
+                self.tool_sent = Some(std::time::Instant::now());
+                told = Some(LinkUp::FlightTool { plane, id, tool: tool.clone() });
+                self.step.clone()
             }
             AgentEvent::ToolExecutionEnd { call_id, output, duration_ms, .. } => {
                 if let Some(tool) = self.flight.tools.iter_mut().find(|tool| tool.call_id == *call_id) {

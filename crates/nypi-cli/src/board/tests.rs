@@ -188,7 +188,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
         (node.state, node.status.clone())
     };
     let quiet: Topology = client.json("/api/topology").await;
-    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 40, 66));
+    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
     assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 processes linked".into()));
     assert_eq!(state(&quiet, "terminal"), (NodeState::Absent, "not open".into()));
     assert_eq!(state(&quiet, "hub").0, NodeState::Absent);
@@ -820,4 +820,171 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     let (status, head, _) = public_request(&socket, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
     assert_eq!((status, header_of(&head, "location").as_deref()), (303, Some("/chat?activation=a-1")));
     assert_eq!(public_request(&socket, &with("GET /api/now HTTP/1.1")).await.0, 200);
+}
+
+/// The Settings page (decision D106): every model setting and prompt is served, scrubbed like
+/// every answer; the actions change only what they name, and refuse what is not a setting.
+#[tokio::test]
+async fn the_settings_page_reads_and_changes_models_and_prompts() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::write(paths.settings(), r#"{ "envFiles": [], "entry": "nypi.example.com:443" }"#).unwrap();
+    std::fs::write(paths.models(), serde_json::to_string(&[faux_model()]).unwrap()).unwrap();
+    let client = start_board(home.path()).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap().to_string();
+
+    let view: nypi_board_proto::SettingsView = client.json("/api/settings").await;
+    assert_eq!(view.models.len(), nypi_core::live_settings::MODEL_SLOTS.len());
+    assert!(view.catalog.iter().any(|model| model.reference == "faux/faux-1"));
+    assert!(view.prompts.iter().any(|prompt| prompt.name == "principal" && !prompt.edited));
+
+    let chosen = client.act(&csrf, json!({ "action": "setModel", "key": "chat.model", "model": "faux/faux-1" })).await;
+    assert_eq!(chosen["ok"], true, "{chosen}");
+    let unknown = client.act(&csrf, json!({ "action": "setModel", "key": "chat.model", "model": "nobody/none" })).await;
+    assert_eq!(unknown["ok"], false);
+    let thinking = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
+    assert_eq!(thinking["ok"], true, "{thinking}");
+    let invalid = client.act(&csrf, json!({ "action": "savePrompt", "name": "chat", "text": "Be brief." })).await;
+    assert_eq!(invalid["ok"], false, "missing required placeholders must be refused");
+    let custom = "Be brief, {{agent_name}}, for {{user_ref}} work.";
+    let saved = client.act(&csrf, json!({ "action": "savePrompt", "name": "chat", "text": custom })).await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    let forged = client.act("not-the-csrf", json!({ "action": "savePrompt", "name": "chat", "text": custom })).await;
+    assert_eq!(forged["ok"], false, "an action needs the board's CSRF value");
+
+    let view: nypi_board_proto::SettingsView = client.json("/api/settings").await;
+    let chat = view.models.iter().find(|slot| slot.key == "chat.model").unwrap();
+    assert_eq!((chat.model.as_deref(), chat.thinking.as_deref()), (Some("faux/faux-1"), Some("low")));
+    let prompt = view.prompts.iter().find(|prompt| prompt.name == "chat").unwrap();
+    assert!(prompt.edited && prompt.text == custom);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
+    assert_eq!(file["entry"], "nypi.example.com:443", "the rest of the settings is kept");
+
+    let reset = client.act(&csrf, json!({ "action": "resetPrompt", "name": "chat" })).await;
+    assert_eq!(reset["ok"], true);
+    assert!(!paths.prompt_dir().join("chat.md").exists());
+}
+
+/// The observability endpoints of decision D107 serve what the planes logged, stitched, and a
+/// secret written into any of those logs never reaches the page.
+#[tokio::test]
+async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
+    use nypi_board_proto::{
+        BrainSummary, ChatView, MemoryList, SchedulesView, SelfView, Telemetry, TraceDetail, TraceList,
+    };
+
+    use super::traces::fixture::{Home, chain};
+
+    const SECRET: &str = "sk-board-test-1111-secret";
+    let home = Home::new();
+    let store = nypi_vault::secrets::SecretStore::open(&home.paths.home).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://shop/key").unwrap(), SECRET).unwrap();
+    std::fs::write(home.paths.settings(), json!({ "agentName": "Lucia" }).to_string()).unwrap();
+    chain(&home, SECRET);
+    // The secret in every store the Brain view reads.
+    let memories = nypi_vault::episodic::MemoryStore::new(home.paths.memory());
+    memories
+        .append(&nypi_vault::episodic::MemoryEvent::Added {
+            id: "m-1".into(),
+            at: home.ago(60),
+            text: format!("The shop's key is {SECRET}"),
+            tags: vec!["shop".into()],
+            kind: Default::default(),
+            importance: 0.5,
+            provenance: Default::default(),
+            emotion: None,
+            sensitive: false,
+            embedding: None,
+        })
+        .unwrap();
+    let self_prompt = home.paths.self_prompt("Lucia");
+    std::fs::create_dir_all(self_prompt.parent().unwrap()).unwrap();
+    std::fs::write(&self_prompt, format!("Remember {SECRET}\n")).unwrap();
+    let reflections = nypi_core::reflection::reflections_dir(&home.paths);
+    std::fs::create_dir_all(&reflections).unwrap();
+    std::fs::write(reflections.join("2026-11-20-t-1.md"), format!("# Reflection\n\n## Lessons\n- {SECRET}\n")).unwrap();
+    nypi_core::portrait::Portrait::new(home.paths.portrait())
+        .append(&nypi_core::portrait::PortraitEvent::Added {
+            id: "tr-1".into(),
+            at: home.ago(60),
+            category: nypi_core::portrait::Category::Preference,
+            text: "Pastes keys".into(),
+            evidence: vec![nypi_core::portrait::Evidence {
+                quote: format!("use {SECRET}"),
+                pulse: "p".into(),
+                session: "s".into(),
+                at: home.ago(60),
+            }],
+        })
+        .unwrap();
+    nypi_core::outbox::Outbox::new(home.paths.outbox())
+        .queue(nypi_core::inspector::AlertLevel::Warning, "run", &format!("Leaked {SECRET}"), None)
+        .unwrap();
+    nypi_core::dmn::PassLog::new(home.paths.dmn_passes())
+        .append(&nypi_core::dmn::Pass {
+            at: home.ago(30),
+            why: nypi_core::dmn::Why::Idle,
+            outcome: nypi_core::dmn::Outcome::Note,
+            tokens: 10,
+            cost: 0.0,
+            task: Some("t-1".into()),
+            note: Some(format!("Found {SECRET}")),
+        })
+        .unwrap();
+    nypi_core::schedule::ScheduleStore::new(home.paths.schedules())
+        .add(
+            nypi_core::schedule::Trigger::Every { minutes: 15 },
+            nypi_core::schedule::Action::Prompt { text: format!("Rotate {SECRET}") },
+            "lucia",
+            std::path::Path::new("/work"),
+            true,
+        )
+        .unwrap();
+
+    let client = start_board(&home.paths.home).await;
+    let mut answers: Vec<String> = Vec::new();
+    let mut fetch = async |path: &str| -> String {
+        let response = client.get(path).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let text = response.text().await.unwrap();
+        answers.push(text.clone());
+        text
+    };
+
+    let list: TraceList = serde_json::from_str(&fetch("/api/traces").await).unwrap();
+    assert_eq!(list.traces[0].id, "c-1");
+    assert_eq!(list.traces[0].planes, ["chat", "principal", "worker"]);
+    let found: TraceList = serde_json::from_str(&fetch("/api/traces?turn=c-2&anomaly=retry").await).unwrap();
+    assert_eq!(found.traces.len(), 1);
+    let detail: TraceDetail = serde_json::from_str(&fetch("/api/trace/c-1").await).unwrap();
+    assert!(detail.spans.iter().any(|span| span.label.starts_with("Run the tests, the key is")));
+    assert!(detail.spans.iter().any(|span| span.id == "task:t-1/tool:w1"));
+    let missing = client.get("/api/trace/c-none").send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    let chat: ChatView = serde_json::from_str(&fetch("/api/chat").await).unwrap();
+    assert!(chat.turns.iter().all(|turn| turn.trace_id.as_deref() == Some("c-1")), "{:?}", chat.turns);
+
+    let summary: BrainSummary = serde_json::from_str(&fetch("/api/brain/summary").await).unwrap();
+    assert_eq!((summary.agent.as_str(), summary.memories, summary.schedules), ("Lucia", 1, 1));
+    let list: MemoryList = serde_json::from_str(&fetch("/api/brain/memories?q=shop").await).unwrap();
+    assert!(list.memories[0].text.starts_with("The shop's key is"));
+    fetch("/api/brain/portrait").await;
+    let own: SelfView = serde_json::from_str(&fetch("/api/brain/self").await).unwrap();
+    assert!(own.text.starts_with("Remember") && own.reflections.len() == 1);
+    fetch("/api/brain/dmn").await;
+    fetch("/api/brain/assets").await;
+    let schedules: SchedulesView = serde_json::from_str(&fetch("/api/schedules").await).unwrap();
+    assert!(schedules.schedules[0].text.starts_with("Rotate") && schedules.schedules[0].next_fire.is_some());
+    let telemetry: Telemetry = serde_json::from_str(&fetch("/api/telemetry?days=7").await).unwrap();
+    assert_eq!(telemetry.daily.len(), 7);
+    assert!(telemetry.tools.iter().any(|tool| tool.name == "bash"));
+    let now: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
+    assert!(now.today.cache_hit_pct.is_some() && now.today.principal_cost > 0.0, "{:?}", now.today);
+    let unknown = client.get("/api/brain/nothing").send().await.unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    for answer in &answers {
+        assert!(!answer.contains(SECRET), "a secret reached the board: {answer}");
+    }
 }

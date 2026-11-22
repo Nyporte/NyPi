@@ -173,6 +173,44 @@ impl WorkerHandle {
         self.session.lock().unwrap().clone()
     }
 
+    /// The NyPi home paths this worker runs under.
+    pub fn paths(&self) -> crate::config::Paths {
+        self.template.paths.clone().unwrap_or_else(crate::config::Paths::discover)
+    }
+
+    /// The settings as the files say now (for routing a task, decision D109).
+    pub fn settings_now(&self) -> crate::config::Settings {
+        crate::config::Settings::load(&self.paths(), &self.template.cwd).unwrap_or_default()
+    }
+
+    /// Whether the ACP agent `name`, set up as `profile`, can carry out a task here: turned on and
+    /// its program found, or a connection given (the tests). A runtime given a scripted stream
+    /// or model starts no real agent, so tests never reach one by accident.
+    pub fn acp_reachable(
+        &self,
+        name: &str,
+        profile: &crate::config::AcpAgentSettings,
+    ) -> Result<(), crate::task_pool::Unreachable> {
+        use crate::task_pool::Unreachable;
+        if !profile.enabled {
+            return Err(Unreachable::Missing(format!("the coding agent {name} is turned off")));
+        }
+        if self.template.acp.is_some() {
+            return Ok(());
+        }
+        let scripted = self.template.stream_fn.is_some()
+            || self.template.model.as_deref().is_some_and(|model| model.starts_with("faux"));
+        if scripted {
+            return Err(Unreachable::Scripted);
+        }
+        crate::acp_worker::resolve_binary(&profile.binary).map(|_| ()).ok_or_else(|| {
+            Unreachable::Missing(format!(
+                "the coding agent {name}'s program ({}) was not found; install it or set tasks.defaultRunner",
+                profile.binary
+            ))
+        })
+    }
+
     /// Start a task. Fails when one is already running, so a second request is never silently
     /// merged into the first; the caller steers or queues instead.
     pub fn start(&self, task: &str, source: PulseSource, cause: Option<PulseId>) -> Result<PulseId, String> {

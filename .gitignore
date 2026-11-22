@@ -20,3 +20,6 @@
 nypi-release.key
 *.bak*
 /dist/
+
+# Downloaded external reference materials: never committed
+/references/

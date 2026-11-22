@@ -1,7 +1,8 @@
 # NyPi Board: product design
 
 Status: **accepted** as decision D56; phase 1 is built (it supersedes the read-only viewer of decision D55), the
-System screen of decision D65, and the workspace of decision D102 (§2), which replaced the six screens of D86. Serves principles A1
+System screen of decision D65, and the mission control of decision D107 (§2), which replaced D102's workspace (itself
+in place of the six screens of D86). Serves principles A1
 (observability), A2 (comprehensibility), A3 (alertability), A4 (traceability), A5 (priority response), and B6 (the
 action chain never breaks silently).
 
@@ -38,111 +39,160 @@ Design rules that follow from these:
    connected, never blocks on it, and drops what the board cannot take.
 6. **Phone first for the inbox and the live view; desk first for evidence.**
 
-## 2. The workspace (decision D102)
+## 2. Mission control (decision D107)
 
-The board is the user's workspace with Lucia, not a console of the program's parts: one page, written in Rust and
-compiled to WebAssembly, in NyPi.app's window on a Mac (decision D103), in a desktop browser, and on a phone through
-the entry. It is built around the conversation and what waits on the user; everything deeper is a step away, and
-every screen speaks the user's words, not the program's (§2.8).
+The board is mission control for the three planes: one page, a React + TypeScript app built with Vite
+(`crates/nypi-board-ui`), in NyPi.app's window on a Mac (decision D103), in a desktop browser, and on a phone through
+the entry. It names the parts of the system as they are (§2.8), so the question the user asks of it (what is each
+plane doing, why did this cost that, which step failed, did the cache hold) is answered on the screen it is asked on.
+It keeps one live stream (`/api/stream?watch=*`) at its root; every view reads from it and from the API, and acts
+only through the actions in `nypi-board-proto`.
 
 ### 2.1 Shape
 
-- **Navigation.** On a wide screen a sidebar: *Lucia*, *Work*, *Notes*, *Activity*, and, quieter below, *Devices*
-  and *System*, with whether the page is live at its foot. On a phone a bar at the top with the screen's name, and
-  tabs at the bottom (Lucia, Work, Notes, Activity, Devices). Lucia's tab carries the number of things that wait on
-  the user, in the spark colour; Work's a pulse while something runs. The window's title says the same number.
-- **Look.** Warm paper and navy ink in light, deep navy in dark (`prefers-color-scheme`), the brand's blue for what
-  is Lucia's and its spark for what needs the user; the system's own typefaces; generous line height for reading;
-  motion only where something is under way, and none when the user asks for less (`prefers-reduced-motion`).
+- **Plane Pulse Strip.** Across the top of every view: *Chat* (idle or writing, and its turn), *Principal* (its
+  step, the priority it runs at, and how many activations are suspended and queued), *Workers* (how many run),
+  *Needs You* (how many wait on the user, in the spark colour), and *Today* (cost, Cache Hit, errors), with whether
+  the page is live at its end and the drawer's button. Each capsule leads to where it is shown in full.
+- **Navigation.** On a wide screen a sidebar: *Live*, *Traces*, *Work*, *Brain*, *Health*, and *Settings* below.
+  Live carries the Needs You count; Work a pulse while a Worker runs. On a phone a bar at the top with the view's
+  name, the planes' dots, and Settings, and five tabs at the bottom. The window's title carries the Needs You count.
+- **The drawer** (on Live, ⌘\ to open or close): *Live Flight*, the Principal's current activation as it is written
+  and every running task (its step, the command's output tail, its Context gauge, *Steer*, *Interrupt Tool*, and
+  *Stop*, asked twice); and the *Inspector*, which shows whatever span, turn, or step was selected. On a phone it is a
+  bottom sheet that opens only when asked.
+- **Look.** An editorial page rather than a dashboard: each view on a white sheet over a warm ivory canvas (deep
+  graphite in dark, `prefers-color-scheme`), with soft depth and hairline borders. Lucia's words and the titles are
+  set in Newsreader, the interface in Inter with tabular figures, both bundled with the page. Cobalt marks what is
+  Lucia's and the spark only what needs the user. Each plane has one colour wherever it appears (Chat blue, Principal
+  plum, Worker teal, chosen to stay apart for colour-blind readers). Technical text sits on a light code surface,
+  not a dark terminal. Charts are drawn as SVG by the page. Motion only where something is under way, and none when
+  the user asks for less (`prefers-reduced-motion`). Every view except Live loads when first opened.
 - **In NyPi.app** (decision D103; its user agent names `NyPiApp`) the page marks itself `in-app`. The app opens the
-  page with the board's token once, so the cookie is set and the token leaves the address; its notifications answer
-  an approval (*Approve*, *Deny*) or a join request (*Admit (Personal)*, *Admit (Exec-Only)*, *Refuse*) from the
-  banner through the same actions, and a click on a banner opens the page on its deep link (§2.7). While its window is
-  in front it posts nothing the page already shows.
+  page with the board's token once, so the cookie is set and the token leaves the address. Its window is one surface:
+  the title bar is transparent over the page, which keeps its top strip free of controls there, and the window has
+  the page's canvas colour (`#FAF9F6`, `#0B0C0F` in dark), so nothing flashes white while the page loads. The
+  composer is the page's first text area, where the app's *New message* puts the cursor. Its notifications answer an
+  approval (*Approve*, *Deny*) or a join request (*Admit (Personal)*, *Admit (Exec-Only)*, *Refuse*) from the banner
+  through the same actions, and a click on a banner opens the page on its deep link (§2.7). While its window is in
+  front it posts nothing the page already shows.
 
-### 2.2 Lucia (`/`)
+### 2.2 Live (`/`)
 
-What needs the user comes first, then the conversation, then the box to talk to her.
+The conversation with Chat, what needs the user, and the box to talk to her.
 
-- **Needs you.** One card per item, each with its answer on it: a tool call to *Allow* or *Don't allow* (with a
-  reason Lucia reads), a computer asking to join (*Admit as my computer*, *Only to run work*, *Refuse*, with its
-  six-digit code large) or a browser (*Let it in*, *Refuse*), a task that asked something or stopped moving (*See
-  the task*), an alert (*Dismiss*). The card a link points at is brought into view and marked.
-- **The conversation.** The user's words on the right, with where they spoke from; Lucia's on the left, as written.
-  An update the Principal had her give is marked *update*, with *why* linking to the plan. Under each reply, *How
-  she answered* opens her thoughts, what she remembered, each lookup (what it did, in plain words, how long it took,
-  its output on a click), and what she handed on for planning. Replies she judged already said (`SKIP`) are not
-  shown.
-- **A reply being written** (decision D101) streams in place: her reasoning is a calm pulse, *Thinking*, that opens
-  on a click to the thoughts as they come; each lookup is one quiet line with a spinner, then a mark and its time;
-  the text appears with a caret. A reply set aside for the user's message disappears.
-- **Planning in the background.** While the Principal works, one dashed line under the conversation says on what;
-  it opens to the plan as it is written, and *Open* goes to its page.
-- **The box.** Enter sends, Shift+Enter is a new line, `/` or ⌘K puts the cursor there. *Anywhere* opens where the
-  user speaks from: the hub, or a connected device, and a folder; Lucia works there (the `say` action's `device` and
-  `folder`). *Stop* stops what she is doing in the conversation.
-- **Beside it,** on a wide screen: what runs now with its step, what comes next, and the day in numbers.
+- **The conversation.** The user's words on the right, with where they spoke from; Lucia's on the left, set as
+  prose. What the user sends shows at once, until the conversation's record of it arrives (and goes back into the
+  box, with the error, if the hub did not take it). A stimulus the Principal had her give is marked, with its
+  activation. Under each reply a one-line trace card: the planes it went through (Chat → Principal → Worker), its
+  time, cost, and Cache Hit; it opens inline to its spans, a span opens in the Inspector, and *Waterfall* opens the
+  whole trace. A reply being written streams in place (decision D101): its thinking, each tool call as one line with
+  a spinner, then its time, and the text. The page follows the newest words only while the user is at the bottom;
+  scrolled up, *Jump to latest* leads back. An empty conversation offers a few ways to begin.
+- **Needs You,** just above the box: one card per item, each with its answer on it: a tool call to *Allow* or
+  *Don't allow* (with a reason Lucia reads), a computer asking to join (*Personal*, *Exec-Only*, *Refuse*, with its
+  six-digit code as six large tiles) or a browser (*Let it in*, *Refuse*), a task that asked something (*See the
+  task*); alerts are grouped in one card, each with *Dismiss*. The button pressed says what is happening and then
+  what was done.
+- **The Principal at work:** one line under the conversation with its priority and what it works on; *Open* goes to
+  its activation.
+- **The box.** Enter sends (not while an input method is composing), Shift+Enter is a new line, `/` or ⌘K puts the
+  cursor there. *Anywhere* chooses where the user speaks from: the hub, or a connected device, a folder, or a place of
+  their last messages (the `say` action's `device` and `folder`). *Stop* stops what Chat is doing, asked twice.
 
-### 2.3 Work (`/work`) and a task (`/task/:id`)
+### 2.3 Traces (`/traces`, `/trace/:id`)
 
-- **Running now:** a card per run with what it is for, its step (*Thinking*, *Writing*, *Searched*, *Ran*, *Waiting
-  for you to allow…*), where it came from, its cost, and *Tell her…* (steer) and *Stop*.
-- **Goals:** each goal with its horizon (*This week*, *This quarter*, *Long run*), due date, next step, its tasks
-  (state, step, place, and *why* to the plan that started it), and its plan in a drawer; goals with no task now are
-  shown too, and tasks for no goal last. Then *Coming up* and *Today*.
-- **A task** opens on how it stands and what it is for, then its report, the evidence NyPi itself recorded (which the
-  task could not write), the steps it cites (green when they match a step, amber when nothing matches), and a warning
-  when it changed a file and said it was done without checking. The goal's plan, its brief, and what it found are
-  drawers. *Step by step* is the whole story (open while it runs): what was asked, what Lucia said and thought, each
-  step with its input, output, and device, the observer's nudges, what was handed on, her review of the report, and
-  how it ended. While it runs, its reply streams at the bottom (§2.2) and a bar at the top holds *Tell her* and
-  *Stop*.
+Causal traces (`/api/traces`, `/api/trace/:id`): one piece of work followed across the planes, from the chat turn or
+the trigger that began it (a schedule, a webhook, idle time, or a task started from a terminal), through the
+Principal's activations and the Workers' tasks, to what Chat finally said. Nothing new is stored for them; the board
+stitches them from the planes' logs (§3).
 
-### 2.4 Notes (`/notes`)
+- **The list,** newest first, filtered by words, time (today, 7 days, 30 days), and kind (*All*, *Running*,
+  *Error*, *Retry*, *Slow >30s*, *Unchecked*, *User*, *Autonomous*). Each row has its planes as dots, its origin,
+  age, duration, cost, Cache Hit, and a mark when it failed.
+- **A trace** opens beside the list on a wide screen (the newest by default) and in its place on a phone: its title,
+  origin and status; its duration, cost, Cache Hit, tokens (input, output), and number of spans; then the waterfall,
+  one row per span indented under its parent, each a bar in its plane's colour placed on the trace's time line, with
+  the model, the briefing pack, each model call, tool call, approval, retry, compaction, review, and delivery. A span
+  opens in the inspector below: a chat turn's thoughts, tool calls, and reply; an activation's trigger (as JSON),
+  steps, and disposition; the Briefing Pack's items; a task's brief, plan, and story; the worker's report beside the
+  Evidence Manifest (the verified and unknown `[tN]` references, and a warning when it changed a file with nothing
+  checking it); a tool call's arguments and output. `?span=` opens the page on one span.
+- **Raw Events:** the audit's own record, newest first: tasks with how they ended, alerts, approvals, schedules that
+  fired, reflections, idle passes, and what the user did on the board.
 
-Lucia's notes by folder (inbox, projects, task workspaces, playbooks, people and things), with a filter; a note opens
-beside the list on a wide screen and in its place on a phone (`/notes?path=…`).
+### 2.4 Work (`/work`) and a task (`/task/:id`)
 
-### 2.5 Activity (`/activity`)
+- **Active Pool:** a card per running task with what it is for, its id, Worker, place, and cost; its step, a
+  running command's output tail (its last lines, scrubbed), the tool calls so far, its Context gauge, and *Steer*,
+  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked.
+- **Goals & Campaigns:** each goal with its horizon and due date, its campaign (`10-projects/<slug>/plan.md`), and its
+  tasks, with the activation that started each.
+- **Schedules** (`/api/schedules`): each schedule with when it next fires, its goal, and the activation and trace it
+  last started.
+- **A task** opens on how it stands and what it is for, then the report with its references checked against the
+  Evidence Manifest, the goal's plan, its brief, and its findings; *Step by step* is the whole story as a timeline
+  (open while it runs), with each step's input, output, and device, the observer's nudges, the Principal's review,
+  and how it ended. While it runs, its reply streams at the bottom and a bar at the top holds *Steer* and *Stop*.
+- **An activation** (`/activation/:id`) shows its priority and trigger, the Briefing Pack it was given, its
+  thoughts, each step with its model, time, and tokens, where it was suspended and resumed, and its disposition.
 
-Two views. *What happened*: every task with how it ended, alerts, permissions asked and answered, schedules that
-fired, and what the user did on the board, by day, filtered by kind, time, and words. *How Lucia planned*
-(`?view=plans`): what she is planning now (with the plan as it is written), what is set aside and what is next, then
-every planning session, filtered by what it answered (*For you*, *On events*, *In idle time*), with what she decided
-and how she disposed of it. A session's page (`/activation/:id`) shows what it answered, what was looked up for it,
-her thoughts, each step, the updates she gave, where it was set aside and taken up again, and what she decided.
+### 2.5 Brain (`/brain`)
 
-### 2.6 Devices (`/devices`) and System (`/system`)
+What Lucia knows and believes, read only (`/api/brain/*`):
 
-*Devices*: each computer or browser linked to the hub, whether it is here or away and since when, what it runs (its
-NyPi version), how it is linked, and what it can do; join requests on top; a note on linking another computer when
-there is none. *System*: the whole program as a map (decision D65): modules in five regions with their connections,
-each module's state read live, the connections work goes over moving. Pointing at a module lights its connections;
-selecting one explains it. Below the map the same modules are a list by region, which is the map on a phone.
+- **Vault:** notes by folder with a filter; a note opens beside the list (`?path=`), its `[[links]]` followed in
+  place.
+- **Memory:** what Lucia remembers, searched and sorted by when, how important, or how often recalled; a sensitive
+  one shows that it exists, not its text.
+- **Portrait:** what Lucia has learned about the user, by category, each trait with the user's own words it
+  rests on.
+- **Self & Reflections:** her Self prompt as it reads now, and the Reflections written after finished tasks with
+  the changes they propose.
+- **DMN:** the day's budget of idle passes, and each pass with why it ran, what came of it, and its trace.
+- **Assets & Outbox:** the asset registry (credentials as `cred://` handles only, never a value), the notices
+  waiting to reach the user and how they went, and the specialists Lucia can hand work to.
+
+### 2.6 Health (`/health`)
+
+Read from what the planes log (`/api/telemetry`), over today, 7 days, or 30 days:
+
+- **Economics & Cache:** cost, Cache Hit, tokens (uncached input, cache reads, cache writes, output), and errors;
+  cost per plane per day and Cache Hit per day; then each plane and each model with its spend and Cache Hit.
+- **Tool Health:** every tool the planes called, sortable by calls, errors, timeouts, and time (p50, p95,
+  longest).
+- **Reliability:** retries and how many recovered, compactions, the Principal's nudges, reviews and how often they
+  sent work back, unchecked changes, and events dropped because the board fell behind.
+- **Devices & Nodes:** each computer or browser linked to the hub, here or away and since when, its NyPi version, how
+  it is linked, and what it can do; join requests on top.
+- **System Map:** the whole program as a map (decision D65), each module's state read live and the connections work
+  goes over moving; on a phone the same modules as a list.
+
+### 2.6a Settings (`/settings`)
+
+Decision D106. *Models*: one card per part of Lucia (Conversation, Planning, Work, Looking back, Learning about you,
+Idle time, Watching work), each with what it does, the model it runs on now, and a choice of the models NyPi has a key
+for (those without one when asked, and the one chosen always), grouped by provider; the three that think have a
+thinking level beside. A part that can run on another's model offers "Same as the Work model". *Prompts*: every
+prompt by its plain name and who reads it, folded; open, it is an editor with Save, Undo changes, Show the built-in
+text, and, for one the user changed, Restore the default (asked twice). Each says that a change applies from the next
+turn, planning step, or task, and that what is under way finishes as it began.
 
 ### 2.7 Deep links
 
-`/?approval=<id>`, `/?join=<code>`, and `/?turn=<id>` open Lucia's screen on that card or turn; `/task/<id>`,
-`/activation/<id>`, and `/notes?path=<note>` open those. NyPi.app's notifications and the notices link here. The
-board's earlier addresses still lead on: `/chat` to `/`, `/vault` to Notes (and `?goal=` to the goal under Work),
-`/principal` to *How Lucia planned*.
+`/?approval=<id>`, `/?join=<code>`, and `/?turn=<id>` open Live on that card or turn; `/task/<id>`,
+`/activation/<id>`, and `/trace/<id>` (with `?span=<id>`) open those. NyPi.app's notifications and the notices link
+here. Every earlier address still leads on: `/chat` to Live, `/vault` and `/notes` (with `?path=`) to Brain's Vault,
+`/vault?goal=` to the goal under Work, `/principal` and `/activity` to Traces, `/devices` and `/system` to Health.
 
 ### 2.8 Words
 
-| The program's | The workspace says |
-|---|---|
-| chat, the chat module | Lucia, the conversation |
-| the Principal, an activation | planning, a planning session, "how Lucia planned" |
-| P0 / P1 / P2 | for you / on events / in idle time |
-| stimulus | update |
-| worker, task pool | the task, Work |
-| vault | Notes |
-| inbox | needs you |
-| approval | allow / don't allow |
-| exec-only | only to run work |
-| front end | where it came from (the conversation, Telegram, a terminal) |
-| evidence manifest | evidence, what NyPi itself recorded |
-| disposition | how she disposed of it (told you, started or steered tasks, only noted) |
+The board uses the system's own names, the same in the code, the docs, and the page: *Chat*, *Principal*, *Worker*
+(the task pool), *P0* / *P1* / *P2* (an activation's priority: for the user, on events, in idle time), *activation*,
+*Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache reads over all input read), *Context*, *Steer*, *Interrupt
+Tool*, *Vault*, *Memory*, *Portrait*, *Self*, *Reflections*, *DMN* (idle time), *Schedules*, *Assets*, *Outbox*, and
+*Needs You* (the inbox). Only the actions speak plainly to the person pressing them: *Allow*, *Don't allow*, *Let it
+in*, *Refuse*, *Dismiss*.
 
 ## 3. How the board gets its information
 
@@ -193,7 +243,9 @@ when processes start. It keeps a bounded in-memory index of recent activity, reb
 **The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`, `/api/principal`,
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
 verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks), `/api/system`
-(the map; `/api/topology` is the same), `/api/activity`. The live stream `/api/live` takes `chat=1` (a `chat` event
+(the map; `/api/topology` is the same), `/api/activity`, `/api/settings` (every model setting, the models there
+are, and every prompt; decision D106, changed by the `setModel`, `setThinking`, `savePrompt`, and `resetPrompt`
+actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`; the planes' logs are files another process writes, so the stream looks at them every
 0.9 s. The `say` action sends the user's words to the hub's conversation as an interface does. Since D88 every
@@ -238,8 +290,9 @@ works in temporary homes of its own and never shows on the board.
 
 ## 6. Decisions the user made
 
-- **Front end**: Rust compiled to WebAssembly (Leptos, `crates/nypi-board-ui`), sharing its wire types with the
-  service (`crates/nypi-board-proto`); built by `scripts/build-board.sh` and embedded in `nypi`.
+- **Front end**: a React + TypeScript app built with Vite (`crates/nypi-board-ui`, decision D107; at first Rust
+  compiled to WebAssembly with Leptos), whose `src/api/types.ts` mirrors the service's wire types
+  (`crates/nypi-board-proto`); built by `scripts/build-board.sh` and embedded in `nypi`.
 - **Actions in phase 1**: approve, deny, stop, and message (steering a running task), plus clearing inbox items.
 - **Reply streaming**: yes, while a viewer watches; the Now screen watches every process while open, a task view
   watches the process running it.

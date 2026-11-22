@@ -173,6 +173,73 @@ pub struct Agent {
     handle: AgentHandle,
     /// The next run starts aborted (see `abort_next_run`).
     abort_next: bool,
+    /// Runs the turns in place of the loop below: another agent that keeps its own context and
+    /// carries out its own tool calls, spoken to over a protocol (decision D109).
+    external: Option<Arc<dyn ExternalLoop>>,
+}
+
+/// A loop run outside this one: an external coding agent that holds its own model, context, and
+/// tools (decision D109). It reports what happens as this loop's events and messages, so
+/// whatever follows a run (the session file, the audit log, the board) sees one shape of run.
+#[async_trait::async_trait]
+pub trait ExternalLoop: Send + Sync {
+    /// Carry out the run's prompts, already appended to the transcript, and anything steered
+    /// or queued as a follow-up meanwhile. It returns when the run is over; `turn.cancel` is
+    /// the run's abort.
+    async fn run(&self, turn: ExternalTurn<'_>);
+}
+
+/// What an external loop works with during one run.
+pub struct ExternalTurn<'a> {
+    pub config: &'a AgentConfig,
+    pub messages: &'a mut Vec<Message>,
+    pub new_messages: &'a mut Vec<Message>,
+    pub cancel: &'a CancellationToken,
+    pub sink: &'a EventSink,
+    handle: &'a AgentHandle,
+}
+
+impl ExternalTurn<'_> {
+    /// Add a message to the transcript and the run, as the loop's own messages are added.
+    pub fn append(&mut self, message: Message) {
+        emit(self.sink, AgentEvent::MessageStart { message: message.clone() });
+        emit(self.sink, AgentEvent::MessageEnd { message: message.clone() });
+        self.messages.push(message.clone());
+        self.new_messages.push(message);
+    }
+
+    /// Add a message that was already shown streaming (its start and updates were emitted).
+    pub fn finish(&mut self, message: Message) {
+        emit(self.sink, AgentEvent::MessageEnd { message: message.clone() });
+        self.messages.push(message.clone());
+        self.new_messages.push(message);
+    }
+
+    pub fn emit(&self, event: AgentEvent) {
+        emit(self.sink, event);
+    }
+
+    /// What was steered since the last call, in order.
+    pub fn steered(&self) -> Vec<Message> {
+        self.handle.steering.drain()
+    }
+
+    /// What was queued to follow once the run would otherwise end.
+    pub fn follow_ups(&self) -> Vec<Message> {
+        self.handle.follow_up.drain()
+    }
+
+    /// The token `AgentHandle::interrupt_tool` cancels while a tool call is under way: a child
+    /// of the run's, so an abort cancels it too.
+    pub fn begin_tool(&self) -> CancellationToken {
+        let batch = self.cancel.child_token();
+        *self.handle.tool_batch.lock().unwrap() = Some(batch.clone());
+        batch
+    }
+
+    pub fn end_tool(&self) {
+        *self.handle.tool_batch.lock().unwrap() = None;
+    }
 }
 
 impl Agent {
@@ -184,7 +251,17 @@ impl Agent {
             tool_batch: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
         };
-        Agent { config, messages, handle, abort_next: false }
+        Agent { config, messages, handle, abort_next: false, external: None }
+    }
+
+    /// Run every turn through `external` from now on (decision D109).
+    pub fn set_external(&mut self, external: Arc<dyn ExternalLoop>) {
+        self.external = Some(external);
+    }
+
+    /// Whether the turns run in an external loop.
+    pub fn is_external(&self) -> bool {
+        self.external.is_some()
     }
 
     pub fn handle(&self) -> AgentHandle {
@@ -235,7 +312,20 @@ impl Agent {
         for message in prompts {
             self.append(message, &mut new_messages, sink);
         }
-        self.run_loop(&mut new_messages, &cancel, sink).await;
+        match self.external.clone() {
+            Some(external) => {
+                let turn = ExternalTurn {
+                    config: &self.config,
+                    messages: &mut self.messages,
+                    new_messages: &mut new_messages,
+                    cancel: &cancel,
+                    sink,
+                    handle: &self.handle,
+                };
+                external.run(turn).await;
+            }
+            None => self.run_loop(&mut new_messages, &cancel, sink).await,
+        }
         self.handle.running.store(false, Ordering::SeqCst);
         emit(sink, AgentEvent::AgentEnd { new_messages: new_messages.clone() });
         new_messages

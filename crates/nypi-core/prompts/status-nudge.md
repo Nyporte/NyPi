@@ -1,0 +1,1 @@
+[NyPi harness] Your last reply did not end with the required status line. Reply now with only the status line: start it with Done:, Blocked:, Failed:, or Continuing:, then give the next step. Do not repeat the earlier answer.

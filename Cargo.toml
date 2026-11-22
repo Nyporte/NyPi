@@ -12,10 +12,9 @@ members = [
     "crates/nypi-hub",
     "crates/nypi-cli",
     "crates/nypi-board-proto",
-    "crates/nypi-board-ui",
 ]
-# The board's page is built for WebAssembly by scripts/build-board.sh; `cargo build` skips it,
-# `--workspace` checks it.
+# The board's page (crates/nypi-board-ui) is a TypeScript web app built by scripts/build-board.sh
+# (decision D107); it is not a Cargo package.
 default-members = [
     "crates/nypi-ai",
     "crates/nypi-agent",

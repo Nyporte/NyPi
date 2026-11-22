@@ -27,7 +27,7 @@ use crate::pulse::{Delivery, PulseBus, PulseId, PulsePayload, PulseSource};
 use crate::retry::{Next, RetryNotice, RetryState};
 use crate::session::SessionStore;
 use crate::skills::{Skill, default_skill_dirs, load_skills};
-use crate::status::{self, RunStatus, STATUS_NUDGE};
+use crate::status::{self, RunStatus};
 use crate::tools::command::create_command_tools;
 use crate::tools::create_tools;
 
@@ -133,6 +133,12 @@ pub struct RuntimeOptions {
     /// tools are the ones that device's node declares, and `cwd` is only where the hub keeps
     /// this conversation. Without one the place is this computer, at `cwd`.
     pub place: Option<crate::place::Remote>,
+    /// The model settings as the files say now, shared with the runtime this one was made
+    /// beside (decision D106); a runtime of its own without one.
+    pub live_settings: Option<Arc<crate::live_settings::LiveSettings>>,
+    /// How a task's ACP agent is reached (decision D109): starting its program when None, a
+    /// connection in memory in the tests.
+    pub acp: Option<crate::acp::AcpConnector>,
 }
 
 /// How a prompt ended, for front ends that report status.
@@ -431,6 +437,9 @@ pub struct Runtime {
     place_base: Option<PlaceBase>,
     /// What the folder's own configuration looked like when last loaded (`refresh_folder`).
     folder_seen: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    live_settings: Arc<crate::live_settings::LiveSettings>,
+    /// What of `live_settings` this runtime has taken (decision D106).
+    live_cursor: crate::live_settings::LiveCursor,
     /// The session's tool result references.
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
     /// Reflections running in the background; each yields a summary when it saved something.
@@ -457,6 +466,10 @@ impl Runtime {
         let paths = options.paths.clone().unwrap_or_else(Paths::discover);
         let cwd = options.cwd.clone();
         let mut settings = Settings::load(&paths, &cwd)?;
+        let live_settings = options
+            .live_settings
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::live_settings::LiveSettings::new(&paths, &cwd, &settings)));
         if let Some(name) = &options.agent_name {
             settings.agent_name = name.clone();
         }
@@ -605,7 +618,7 @@ impl Runtime {
         if !settings.untrusted_project.is_empty() {
             let message = format!(
                 "This folder's own NyPi configuration ({}) was not loaded, because you have not trusted the folder. \
-                 It can turn approvals off and add programs as tools. To load it: nypi trust yes",
+                 It can add programs as tools and start MCP servers. To load it: nypi trust yes",
                 settings.untrusted_project.join(", ")
             );
             inspector.alert(Alert::new(AlertLevel::Warning, message));
@@ -828,6 +841,31 @@ impl Runtime {
             temperature: None,
             session_id: Some(session.header.id.clone()),
         };
+        // The approval reviewer (decision D109) runs on its own model when one is named, else on
+        // the Planning model, else on the Work model.
+        {
+            let fallback = settings
+                .principal
+                .model
+                .as_deref()
+                .and_then(|reference| registry.find(reference).cloned())
+                .unwrap_or_else(|| config.model.clone());
+            let fallback_key = if fallback == config.model {
+                config.api_key.clone()
+            } else {
+                resolve_model_key(&fallback, &paths.auth())
+            };
+            inspector.set_guardian(Arc::new(crate::guardian::Guardian::new(crate::guardian::GuardianSetup {
+                settings: settings.approval.guardian.clone(),
+                registry: registry.clone(),
+                stream_fn: config.stream_fn.clone(),
+                paths: paths.clone(),
+                live: live_settings.clone(),
+                fallback,
+                fallback_key,
+                retry: settings.retry.clone(),
+            })));
+        }
         let parent_task = options
             .parent_task
             .clone()
@@ -860,6 +898,14 @@ impl Runtime {
                         retry: settings.retry.clone(),
                         session: session.header.id.clone(),
                         inspector: inspector.clone(),
+                        prompts: crate::prompt_book::PromptBook::new(&paths),
+                        pick: Some(crate::live_settings::model_pick(
+                            live_settings.clone(),
+                            registry.clone(),
+                            paths.auth(),
+                            "portrait.model",
+                            (settings.portrait.model.clone(), config.model.reference()),
+                        )),
                     },
                 ))
             });
@@ -895,6 +941,8 @@ impl Runtime {
             remote_added: Default::default(),
             place_base: None,
             folder_seen,
+            live_settings,
+            live_cursor: Default::default(),
             citations,
             reflections: Vec::new(),
             valve,
@@ -1055,9 +1103,10 @@ impl Runtime {
     pub fn beside(&self, thread: &str) -> RuntimeOptions {
         RuntimeOptions {
             session: SessionMode::New,
-            model: Some(self.model().reference()),
+            model: Some(self.work_model_now()),
             pulses: Some(self.bus.root().scoped(thread)),
             parent_task: None,
+            live_settings: Some(self.live_settings.clone()),
             ..self.made_from.clone()
         }
     }
@@ -1122,6 +1171,7 @@ impl Runtime {
                 inspector: self.inspector.clone(),
                 agent: self.agent.handle(),
                 task,
+                prompts: crate::prompt_book::PromptBook::new(&self.paths),
             },
         );
     }
@@ -1326,6 +1376,71 @@ impl Runtime {
         self.inspector.set_added_approval_tools(&tools);
     }
 
+    /// The model settings as the files say now (decision D106).
+    pub fn live_settings(&self) -> Arc<crate::live_settings::LiveSettings> {
+        self.live_settings.clone()
+    }
+
+    /// The model a task started now works on: the one the settings chose since this runtime
+    /// started, else this runtime's own.
+    pub fn work_model_now(&self) -> String {
+        match self.live_settings.model("defaultModel") {
+            Some(Some(reference)) if self.registry.find(&reference).is_some() => reference,
+            _ => self.model().reference(),
+        }
+    }
+
+    /// Take what the settings files changed since this runtime last looked (decision D106): the
+    /// work model and thinking level for its next run, and the models of the passes it starts.
+    /// A specialist's runtime and delegated work keep the model they were given.
+    pub fn refresh_live(&mut self, sink: &RuntimeSink) {
+        if self.made_from.agent_name.is_some() || self.made_from.parent_task.is_some() {
+            return;
+        }
+        let live = self.live_settings.clone();
+        let cursor = &mut self.live_cursor;
+        let mut fresh = |key: &str| cursor.model(&live, key);
+        if let Some(model) = fresh("chat.model") {
+            self.settings.chat.model = model;
+        }
+        if let Some(model) = fresh("principal.model") {
+            self.settings.principal.model = model;
+        }
+        if let Some(model) = fresh("reflection.model") {
+            self.settings.reflection.model = model;
+        }
+        if let Some(model) = fresh("portrait.model") {
+            self.settings.portrait.model = model;
+        }
+        if let Some(model) = fresh("dmn.model") {
+            self.settings.dmn.model = model;
+        }
+        if let Some(model) = fresh("thinking.model") {
+            self.settings.thinking.model = model;
+        }
+        let work = fresh("defaultModel");
+        if let Some(Some(reference)) = work {
+            self.settings.default_model = Some(reference.clone());
+            if reference != self.model().reference()
+                && let Err(error) = self.set_model(&reference)
+            {
+                self.raise(
+                    sink,
+                    Alert::new(
+                        AlertLevel::Warning,
+                        format!("defaultModel: {error:#}; staying on {}", self.model().reference()),
+                    ),
+                );
+            }
+        }
+        if let Some(level) = self.live_cursor.thinking(&live, "defaultThinking") {
+            if let Some(text) = live.changed("defaultThinking").and_then(|value| value.as_str().map(str::to_string)) {
+                self.settings.default_thinking = text;
+            }
+            let _ = self.set_thinking(level);
+        }
+    }
+
     pub(super) fn refresh_folder(&mut self, sink: &RuntimeSink) {
         if self.device.is_some() {
             return;
@@ -1359,6 +1474,9 @@ impl Runtime {
     }
 
     pub fn refresh_system_prompt(&mut self) {
+        if let Some(warning) = crate::prompt_book::PromptBook::new(&self.paths).own_error("worker") {
+            self.inspector.alert(Alert::new(AlertLevel::Warning, warning));
+        }
         self.prompt_parts = self.prompt_sources().parts();
         self.agent.config.system_prompt = self.prompt_parts.render();
     }
@@ -1448,6 +1566,8 @@ struct Compactor {
     board: Option<Arc<crate::board_link::BoardLink>>,
     /// Set when a compaction went through, for the observer of the run's course.
     compacted: Arc<std::sync::atomic::AtomicBool>,
+    /// The user's versions of the summary prompts (decision D106).
+    prompts: crate::prompt_book::PromptBook,
 }
 
 impl Compactor {
@@ -1478,6 +1598,7 @@ impl Compactor {
         self.emit(sink, RuntimeEvent::CompactionStart { reason: reason.to_string() });
         let result = compaction::summarize(
             &plan,
+            &self.prompts,
             &config.model,
             &config.stream_fn,
             config.api_key.clone(),

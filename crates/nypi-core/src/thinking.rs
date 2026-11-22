@@ -83,29 +83,27 @@ pub struct ObserverOptions {
     /// The run's agent: a steer goes into its queue and is read after its current step.
     pub agent: nypi_agent::AgentHandle,
     pub task: Arc<dyn Fn() -> ObservedTask + Send + Sync>,
+    /// Where the user's versions of its two prompts are, read at every look (decision D106).
+    pub prompts: crate::prompt_book::PromptBook,
 }
 
 /// Tool calls of a run the observer keeps in view.
 const DIGEST_LINES: usize = 40;
 
-const OBSERVER_SYSTEM: &str = "You are the reasoning module that watches a working agent's course from outside. You \
-see its task, its notes, and a digest of its recent tool calls. You do not do its work, and you do not second-guess \
-sound work. Reply with JSON only.";
-
-const OBSERVER_INSTRUCTIONS: &str = "Judge where this run is heading:\n\
-- assessment: one or two sentences on what the agent is doing and whether that serves the task\n\
-- steer: what the agent should hear, in one to three sentences at the level of approach (not a command to run). \
-  Leave it empty whenever the agent is making sensible progress or legitimately probing a hypothesis: most of the \
-  time it is, and an unneeded note costs it attention. Write one only when the digest shows the agent repeating an \
-  approach that already failed, trusting a document over the source, schema, or raw data it could inspect, \
-  overlooking a tool, specialist, or note of its own that would settle the question, about to stop at an obstacle \
-  it could go around, or drifting from its brief.\n\
-Reply with this JSON and nothing else:\n\
-{\"assessment\": \"...\", \"steer\": \"\"}";
-
 /// The observer's question for one look.
-pub fn observer_prompt(task: &ObservedTask, digest: &[String], compacted: bool) -> String {
-    let mut prompt = format!("{OBSERVER_INSTRUCTIONS}\n\nThe task:\n{}", clip(&task.goal));
+pub fn observer_prompt(instructions: &str, task: &ObservedTask, digest: &[String], compacted: bool) -> String {
+    let compacted_note =
+        compacted.then(|| crate::prompt_book::info("observer-compacted").expect("registered").builtin_text());
+    observer_prompt_with(instructions, task, digest, compacted_note)
+}
+
+fn observer_prompt_with(
+    instructions: &str,
+    task: &ObservedTask,
+    digest: &[String],
+    compacted_note: Option<&str>,
+) -> String {
+    let mut prompt = format!("{instructions}\n\nThe task:\n{}", clip(&task.goal));
     if let Some(brief) = task.brief.as_deref().filter(|b| !b.trim().is_empty()) {
         prompt.push_str(&format!("\n\nIts brief (brief.md):\n{}", brief.trim()));
     }
@@ -115,11 +113,8 @@ pub fn observer_prompt(task: &ObservedTask, digest: &[String], compacted: bool) 
         }
         None => prompt.push_str("\n\nThe agent has written no notes yet."),
     }
-    if compacted {
-        prompt.push_str(
-            "\n\nThe agent's context was just compacted: it now remembers its earlier steps only through a summary \
-             and its notes. Check that it is not about to retry something the digest or the notes show already failed.",
-        );
+    if let Some(note) = compacted_note.filter(|n| !n.trim().is_empty()) {
+        prompt.push_str(&format!("\n\n{}", note.trim()));
     }
     prompt.push_str(&format!("\n\nIts recent tool calls, oldest first:\n{}", digest.join("\n")));
     prompt
@@ -175,7 +170,15 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
             since = 0;
             let cancel = CancellationToken::new();
             let lines: Vec<String> = digest.iter().cloned().collect();
-            let prompt = observer_prompt(&(options.task)(), &lines, compacted);
+            let compacted_note = compacted.then(|| options.prompts.get("observer-compacted"));
+            let prompt = observer_prompt_with(
+                &options.prompts.get("observer"),
+                &(options.task)(),
+                &lines,
+                compacted_note.as_deref(),
+            );
+            let system = options.prompts.get("observer-system");
+            let prompts = options.prompts.clone();
             let (bus, inspector, model, stream_fn, api_key, retry, token, cause, agent) = (
                 bus.clone(),
                 options.inspector.clone(),
@@ -192,7 +195,7 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                     &model,
                     &stream_fn,
                     api_key,
-                    OBSERVER_SYSTEM,
+                    &system,
                     prompt,
                     level,
                     &retry,
@@ -216,11 +219,8 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                                 Some(cause),
                                 PulsePayload::Thought { thought },
                             );
-                            agent.steer(nypi_ai::Message::user_text(format!(
-                                "[Metacognitive note]: {} (From your own reasoning module, which watches the course of \
-                                 this task. It is not the user speaking.)",
-                                observation.steer
-                            )));
+                            let note = prompts.render("observer-steer", &[("steer", &observation.steer)]);
+                            agent.steer(nypi_ai::Message::user_text(note));
                         }
                     }
                     Err(error) => inspector

@@ -26,6 +26,26 @@ pub const REPORT_FILE: &str = "report.md";
 const FILE_CHANGES: [&str; 2] = ["write", "edit"];
 /// Tools that look at what is there. `bash` is both: it changes files and it runs the checks.
 const CHECKS: [&str; 5] = ["read", "grep", "find", "ls", "bash"];
+/// What a call of a coding agent over ACP is, by the protocol's own `kind` (decision D109):
+/// whatever the agent names its tools, a change is a change and a command is a command.
+const ACP_CHANGES: [&str; 3] = ["edit", "delete", "move"];
+const ACP_CHECKS: [&str; 2] = ["read", "search"];
+
+/// Whether a step changes files.
+fn changes_files(step: &Step) -> bool {
+    FILE_CHANGES.contains(&step.tool.as_str()) || step.kind.as_deref().is_some_and(|kind| ACP_CHANGES.contains(&kind))
+}
+
+/// Whether a step runs commands, which may change files and may check them.
+fn runs_commands(step: &Step) -> bool {
+    step.tool == "bash" || step.kind.as_deref() == Some("execute")
+}
+
+/// Whether a step looks at what is there.
+fn checks(step: &Step) -> bool {
+    CHECKS.contains(&step.tool.as_str())
+        || step.kind.as_deref().is_some_and(|kind| ACP_CHECKS.contains(&kind) || kind == "execute")
+}
 
 /// One tool call of a task's session, by the reference its result was given.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +55,8 @@ pub struct Step {
     pub arguments: Value,
     pub is_error: bool,
     pub duration_ms: Option<u64>,
+    /// The ACP kind of a coding agent's call (`edit`, `execute`, `read`), None for NyPi's own.
+    pub kind: Option<String>,
     /// What came back, without its leading reference.
     pub output: String,
     /// Its place among the session's messages.
@@ -100,6 +122,7 @@ fn steps_of(messages: &[Message]) -> Vec<Step> {
                     arguments,
                     is_error: result.is_error,
                     duration_ms: result.duration_ms,
+                    kind: result.details.as_ref().and_then(|d| d["acpKind"].as_str()).map(str::to_string),
                     output: output.to_string(),
                     position,
                 });
@@ -218,10 +241,10 @@ pub fn manifest(steps: &TaskSteps, cited_in: &str) -> Manifest {
     manifest.run_steps = run.len();
     let mut last_change_at = None;
     for (index, step) in run.iter().enumerate() {
-        if FILE_CHANGES.contains(&step.tool.as_str()) || step.tool == "bash" {
+        if changes_files(step) || runs_commands(step) {
             manifest.changes.push(format!("[{}] {}", step.reference, one_line(&step.call(), 100)));
         }
-        if FILE_CHANGES.contains(&step.tool.as_str()) && !step.is_error {
+        if changes_files(step) && !step.is_error {
             last_change_at = Some(index);
             manifest.last_change = Some(format!("[{}] {}", step.reference, one_line(&step.call(), 100)));
         }
@@ -229,7 +252,7 @@ pub fn manifest(steps: &TaskSteps, cited_in: &str) -> Manifest {
     if let Some(at) = last_change_at {
         manifest.checked_after = run[at + 1..]
             .iter()
-            .find(|step| CHECKS.contains(&step.tool.as_str()))
+            .find(|step| checks(step))
             .map(|step| format!("[{}] {}", step.reference, one_line(&step.call(), 100)));
     }
     manifest

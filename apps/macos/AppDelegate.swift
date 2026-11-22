@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
     private var client: BoardClient?
     private var stream: LiveStream?
     private var nextStream = Date.distantPast
+    private var nextBootstrap = Date.distantPast
     private var waiting = Waiting()
     private var command: Process?
     private var shown = Shown.nothing
@@ -102,7 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
 
     /// Set up but not running: start the supervisor quietly through `up`, which installs it.
     private func bootstrap() {
-        guard let which = home.mode.command, !home.mode.stopped, !home.supervisorAlive, command == nil else { return }
+        guard let which = home.mode.command, !home.mode.stopped, !home.supervisorAlive, home.board == nil,
+              command == nil, Date() >= nextBootstrap else { return }
+        nextBootstrap = Date().addingTimeInterval(6)
         command = NyPiCommand.run([which, "up"], home: home, done: { [weak self] _ in
             self?.command = nil
             self?.refreshWindow()
@@ -112,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
     private func tick() {
         notifier.drain(home.appNotices)
         let board = home.board
+        if board == nil { bootstrap() }
         if board != client?.address {
             stream?.stop()
             stream = nil

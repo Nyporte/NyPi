@@ -1,0 +1,1 @@
+[NyPi harness] You ended this activation without dispatching or updating any task, changing a store, sending stimulate_chat, or calling conclude_activation with a reason. Complete the required action so the user's request never drops silently: do what it needs, or call conclude_activation (already_handled, waiting_on_running_task, noted_only) with why.

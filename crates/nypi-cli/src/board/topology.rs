@@ -31,7 +31,7 @@ const GROUPS: [(&str, &str, &str); 5] = [
 ];
 
 /// Every module: id, group, name, what it is for, where it lives.
-const MODULES: [(&str, &str, &str, &str, &str); 40] = [
+const MODULES: [(&str, &str, &str, &str, &str); 41] = [
     ("owner", "you", "You", "The user. Everything here serves you and answers to you.", "docs/principles.md"),
     (
         "terminal",
@@ -238,6 +238,13 @@ const MODULES: [(&str, &str, &str, &str, &str); 40] = [
         "crates/nypi-core/src/specialist.rs",
     ),
     (
+        "acp",
+        "resources",
+        "Coding agents",
+        "Tasks carried out by a coding agent over the Agent Client Protocol (agy by default), inside NyPi's sandbox, its questions put through the Inspector.",
+        "crates/nypi-core/src/acp_worker.rs",
+    ),
+    (
         "skills",
         "resources",
         "Skills",
@@ -305,7 +312,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 40] = [
 use EdgeKind::{Message, Notice, Record, Watch, Work};
 
 /// Every connection: from, to, what goes over it, of which kind.
-const LINKS: [(&str, &str, &str, EdgeKind); 66] = [
+const LINKS: [(&str, &str, &str, EdgeKind); 69] = [
     ("owner", "terminal", "you type", Message),
     ("owner", "attach", "you type", Message),
     ("owner", "telegram", "you message", Message),
@@ -343,6 +350,9 @@ const LINKS: [(&str, &str, &str, EdgeKind); 66] = [
     ("hub", "devices", "keeps the register of nodes", Watch),
     ("worker", "mcp", "calls a server's tool", Work),
     ("worker", "specialists", "delegates", Work),
+    ("worker", "acp", "hands a task to a coding agent", Work),
+    ("acp", "sandbox", "runs inside", Work),
+    ("acp", "inspector", "asks before risky calls", Work),
     ("worker", "compaction", "when the context fills", Work),
     ("worker", "reflection", "after a task", Work),
     ("dmn", "worker", "an idle pass", Work),
@@ -867,6 +877,16 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                 (NodeState::Ready, input.specialists.join(", ").chars().take(60).collect(), facts, None)
             }
         }
+        "acp" => {
+            let tasks = &settings.tasks;
+            let facts = tasks.acp_agent_names().into_iter().map(|name| fact("Agent", &name)).collect();
+            match &tasks.default_runner {
+                nypi_core::config::WorkerRunner::Acp(agent) => {
+                    (NodeState::Ready, format!("tasks go to {agent} by default"), facts, None)
+                }
+                _ => (NodeState::Off, "tasks run on NyPi's own worker".into(), facts, None),
+            }
+        }
         "skills" => match input.skills {
             0 => (NodeState::Off, "none installed".into(), vec![], None),
             count => (NodeState::Ready, plural(count, "skill", "skills"), vec![], None),
@@ -1148,6 +1168,10 @@ mod tests {
             "retry.rs",
             "status.rs",
             "oneshot.rs",
+            // The protocol under the coding agents (D109): part of Coding agents.
+            "acp.rs",
+            // The approval reviewer before the user is asked (D109): part of the Inspector.
+            "guardian.rs",
             "worker.rs",
             // The tasks of one conversation, several at a time: part of the Worker.
             "task_pool.rs",
@@ -1169,6 +1193,10 @@ mod tests {
             "device.rs",
             // Releases and their signatures: part of the supervisor, which applies updates (D98).
             "update.rs",
+            // Every prompt by name, and the model settings as the files say now: parts of the
+            // system prompt and of each plane, set on the Settings page (D106).
+            "prompt_book.rs",
+            "live_settings.rs",
         ];
         let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
         for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {
@@ -1196,7 +1224,8 @@ mod tests {
         let mut settings = Settings::default();
         settings.notify.telegram = false;
         let quiet = build(&Inputs { settings, sandbox_here: true, ..Default::default() });
-        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 40, 66));
+        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
+        assert_eq!(node(&quiet, "acp").status, "tasks go to agy by default");
         let state = |id: &str| (node(&quiet, id).state, node(&quiet, id).status.as_str());
         assert_eq!(state("supervisor"), (NodeState::Off, "not installed: nypi hub up"));
         assert_eq!(state("hub"), (NodeState::Absent, "not running: nothing keeps it up"));

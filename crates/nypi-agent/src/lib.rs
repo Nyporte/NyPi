@@ -6,6 +6,8 @@ pub mod events;
 pub mod tool;
 pub mod validate;
 
-pub use agent::{Agent, AgentConfig, AgentHandle, MessageQueue, QueueMode, TurnHooks, TurnUpdate};
+pub use agent::{
+    Agent, AgentConfig, AgentHandle, ExternalLoop, ExternalTurn, MessageQueue, QueueMode, TurnHooks, TurnUpdate,
+};
 pub use events::{AgentEvent, EventSink};
 pub use tool::{Block, ExecutionMode, Tool, ToolContext, ToolHooks, ToolOutput};

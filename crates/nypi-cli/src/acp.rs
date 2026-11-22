@@ -1,0 +1,66 @@
+//! `nypi acp`: the coding agents that carry out tasks over the Agent Client Protocol (decision
+//! D109). `list` shows them as the settings set them up; `check` starts one as a task would and
+//! says whether it still works as NyPi uses it, which is worth running after the agent updates.
+
+use std::path::Path;
+
+use nypi_core::config::{Paths, Settings, WorkerRunner};
+
+pub fn list(paths: &Paths, cwd: &Path) -> anyhow::Result<()> {
+    let settings = Settings::load(paths, cwd)?;
+    let tasks = &settings.tasks;
+    let default = match &tasks.default_runner {
+        WorkerRunner::Acp(agent) => agent.clone(),
+        other => other.name().to_string(),
+    };
+    println!("Tasks go to: {default} (tasks.defaultRunner)");
+    for name in tasks.acp_agent_names() {
+        let Some(agent) = tasks.acp_agent(&name) else { continue };
+        let found = nypi_core::acp_worker::resolve_binary(&agent.binary)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "not found".into());
+        let state = if agent.enabled { "on" } else { "off" };
+        println!("  {name}: {state}, {} {} ({found})", agent.binary, agent.args.join(" "));
+    }
+    Ok(())
+}
+
+pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool) -> anyhow::Result<()> {
+    let settings = Settings::load(paths, cwd)?;
+    let name = agent.unwrap_or_else(|| match &settings.tasks.default_runner {
+        WorkerRunner::Acp(agent) => agent.clone(),
+        _ => "agy".into(),
+    });
+    let Some(profile) = settings.tasks.acp_agent(&name) else {
+        anyhow::bail!("no ACP agent is named {name}; the agents: {}", settings.tasks.acp_agent_names().join(", "));
+    };
+    let protected = nypi_core::protected::Protected::new(paths, &settings.env_files);
+    // In a folder of its own, so a check never touches the user's work.
+    let folder = std::env::temp_dir().join(format!("nypi-acp-check-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&settings.sandbox, &protected);
+    let sandbox = sandbox.in_folder(&folder);
+    let own_keys = Default::default();
+    let launch = nypi_core::acp_worker::launch(nypi_core::acp_worker::LaunchInputs {
+        agent: &name,
+        settings: profile,
+        sandbox: &sandbox,
+        cwd: folder.clone(),
+        task: None,
+        own_keys: &own_keys,
+    })
+    .map_err(|error| anyhow::anyhow!(error))?;
+    println!("Checking {name} ({}){}", profile.binary, if full { ", with a refused write" } else { "" });
+    let lines = nypi_core::acp_worker::check(&name, launch, std::sync::Arc::new(nypi_core::acp::spawn), full).await;
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut failed = 0;
+    for line in &lines {
+        println!("  {} {}", if line.ok { "ok  " } else { "FAIL" }, line.text);
+        failed += usize::from(!line.ok);
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} check(s) failed: see tasks.{name} in settings, or run tasks on runner native");
+    }
+    println!("{name} works as NyPi uses it.");
+    Ok(())
+}

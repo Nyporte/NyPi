@@ -31,6 +31,15 @@ pub struct Decision {
     pub disposition: String,
     pub tokens: u64,
     pub cost: f64,
+    /// How its model calls were spent (decision D107): the model, the time its runs took, and
+    /// the tokens as the provider bills them (`input` not read from its cache). Zero in lines
+    /// written before D107.
+    pub model: String,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// `stores/decisions.jsonl`: what the Principal decided, in order. Read through a fold shared
@@ -100,6 +109,21 @@ pub enum ActivationEvent {
         text: String,
         tool_calls: Vec<Value>,
         stop_reason: String,
+        /// The model call's spending and time (decision D107); empty in logs before it.
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        cache_read_tokens: u64,
+        #[serde(default)]
+        cache_write_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+        #[serde(default)]
+        cost: f64,
     },
     ToolResult {
         at: String,
@@ -145,7 +169,37 @@ pub enum ActivationEvent {
         summary: String,
         tokens: u64,
         cost: f64,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        cache_read_tokens: u64,
+        #[serde(default)]
+        cache_write_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
+}
+
+impl ActivationEvent {
+    /// An activation that ended having made no model call of its own.
+    pub fn finished_unspent(summary: impl Into<String>) -> ActivationEvent {
+        ActivationEvent::Finished {
+            at: now(),
+            summary: summary.into(),
+            tokens: 0,
+            cost: 0.0,
+            model: String::new(),
+            duration_ms: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+        }
+    }
 }
 
 /// The story of activation `id`, as its log holds it.
@@ -229,4 +283,57 @@ pub struct SavedStatus {
 pub fn saved_status(paths: &Paths) -> Option<SavedStatus> {
     let saved: SavedStatus = serde_json::from_str(&std::fs::read_to_string(paths.principal_status()).ok()?).ok()?;
     crate::ledger::process_alive(saved.pid).then_some(saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines written before decision D107 read with the spending fields at zero, and the new
+    /// fields go out and come back as they were.
+    #[test]
+    fn journal_lines_from_before_the_spending_fields_still_read() {
+        let old: Decision = serde_json::from_str(
+            r#"{"seq":3,"activationId":"a-1","at":"2026-11-01T00:00:00Z","priority":"P0","tokens":120,"cost":0.01}"#,
+        )
+        .unwrap();
+        assert_eq!((old.seq, old.tokens, old.input_tokens, old.duration_ms, old.model.as_str()), (3, 120, 0, 0, ""));
+        let turn: ActivationEvent = serde_json::from_str(
+            r#"{"event":"assistantTurn","at":"t","thinking":"","text":"ok","toolCalls":[],"stopReason":"stop"}"#,
+        )
+        .unwrap();
+        assert!(matches!(turn, ActivationEvent::AssistantTurn { input_tokens: 0, cost, .. } if cost == 0.0));
+        let finished: ActivationEvent =
+            serde_json::from_str(r#"{"event":"finished","at":"t","summary":"s","tokens":9,"cost":0.5}"#).unwrap();
+        assert!(matches!(finished, ActivationEvent::Finished { tokens: 9, cache_read_tokens: 0, .. }));
+
+        let new = Decision {
+            model: "faux/faux-1".into(),
+            duration_ms: 1200,
+            input_tokens: 10,
+            cache_read_tokens: 900,
+            cache_write_tokens: 40,
+            output_tokens: 30,
+            ..old
+        };
+        let line = serde_json::to_string(&new).unwrap();
+        assert!(line.contains(r#""cacheReadTokens":900"#), "{line}");
+        assert_eq!(serde_json::from_str::<Decision>(&line).unwrap(), new);
+        let event = ActivationEvent::AssistantTurn {
+            at: "t".into(),
+            thinking: String::new(),
+            text: "ok".into(),
+            tool_calls: Vec::new(),
+            stop_reason: "stop".into(),
+            model: "faux/faux-1".into(),
+            duration_ms: 800,
+            input_tokens: 5,
+            cache_read_tokens: 95,
+            cache_write_tokens: 0,
+            output_tokens: 12,
+            cost: 0.002,
+        };
+        let line = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<ActivationEvent>(&line).unwrap(), event);
+    }
 }

@@ -146,6 +146,10 @@ impl Tool for TaskTool {
                         "folder": { "type": "string", "description": "Folder to work in, when not where the user is" },
                         "device": { "type": "string", "description": "Device that folder is on, when not this computer" },
                         "goal": { "type": "string", "description": "The goal (g-...) this task advances: its project plan is shown to the worker" },
+                        "runner": {
+                            "type": "string",
+                            "description": "Who carries it out: auto (the default: the coding agent the user set, agy unless they chose otherwise, for work on this computer), native (NyPi's own worker: needed for another device, a cred:// credential through http_request, or the vault, goals, schedules, or assets), or the name of a coding agent the user set up"
+                        },
                         "review_policy": {
                             "type": "string",
                             "enum": ["immediate", "batch_unless_failed", "direct"],
@@ -241,6 +245,7 @@ impl Tool for TaskTool {
                     let with_conversation = args["include_conversation"].as_bool().unwrap_or(instruction.is_none());
                     let direct = review_policy == crate::task_pool::ReviewPolicy::Direct;
                     let brief = TaskBrief {
+                        runner: crate::config::WorkerRunner::parse(&text("runner").unwrap_or_default()),
                         review_policy,
                         goal,
                         spawned_by_activation: Some(current.id.clone()).filter(|id| !id.is_empty()),
@@ -271,6 +276,13 @@ impl Tool for TaskTool {
                                 .map(|w| format!(" Its workspace is {w}/ in the vault."))
                                 .unwrap_or_default();
                             let beside = if begun.beside { " It works beside the task already running." } else { "" };
+                            let runner = match &begun.runner {
+                                crate::config::WorkerRunner::Acp(agent) => {
+                                    format!(" The coding agent {agent} carries it out.")
+                                }
+                                _ => String::new(),
+                            };
+                            let beside = format!("{beside}{runner}");
                             let review = if direct {
                                 "If it settles Done, chat tells the user its answer; you review it only if it is \
                                  Blocked or Failed."
@@ -281,7 +293,9 @@ impl Tool for TaskTool {
                                 "Started task {} (pulse {}).{workspace}{beside} {review}",
                                 begun.task, begun.pulse
                             ))
-                            .with_details(json!({ "task": begun.task, "workspace": begun.workspace }))
+                            .with_details(
+                                json!({ "task": begun.task, "workspace": begun.workspace, "runner": begun.runner }),
+                            )
                         }
                         Err(error) => ToolOutput::error(error),
                     }

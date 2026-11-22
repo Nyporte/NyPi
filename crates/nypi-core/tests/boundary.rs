@@ -66,7 +66,9 @@ async fn a_folders_own_configuration_loads_only_once_the_user_trusts_it() {
 
     TrustStore::new(&paths).set(work.path(), Some(true)).unwrap();
     let settings = Settings::load(&paths, work.path()).unwrap();
-    assert_eq!(settings.approval.mode, ApprovalMode::Off, "trusted: the folder's settings apply");
+    // Trusted, its tools and servers apply; what guards the user from the agent stays the
+    // user's own (decision D109).
+    assert_eq!(settings.approval.mode, ApprovalMode::Risky, "trusted: approvals stay as the user set them");
     assert!(settings.command_tools.contains_key("sh") && settings.untrusted_project.is_empty());
     assert_eq!(specialist_dirs(&paths, work.path()).len(), 2);
 

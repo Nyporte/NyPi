@@ -64,24 +64,30 @@ pub struct BriefingPack {
 impl BriefingPack {
     /// The `<briefing_pack>` section, or None when nothing was found.
     pub fn render(&self) -> Option<String> {
+        let template = crate::prompt_book::info("briefing-pack").expect("registered").builtin_text();
+        self.render_template(template)
+    }
+
+    /// `render`, reading `briefing-pack` through `prompts` for hot reload.
+    pub fn render_with(&self, prompts: &crate::prompt_book::PromptBook) -> Option<String> {
+        self.render_template(&prompts.get("briefing-pack"))
+    }
+
+    fn render_template(&self, template: &str) -> Option<String> {
         if self.items.is_empty() {
             return None;
         }
-        let mut text = format!(
-            "<briefing_pack>\nLooked up for this activation in {} ms, by words (vault_read, vault_search, and memory \
-             recall go further):",
-            self.took_ms
-        );
+        let mut items = String::new();
         for item in &self.items {
             let at = item.path.as_deref().map(|path| format!(" ({path})")).unwrap_or_default();
-            text.push_str(&format!("\n\n### {} · {}{at}\n{}", item.kind, item.title, item.text.trim()));
+            items.push_str(&format!("\n\n### {} · {}{at}\n{}", item.kind, item.title, item.text.trim()));
             if !item.links.is_empty() {
                 let links: Vec<String> = item.links.iter().map(|link| format!("[[{link}]]")).collect();
-                text.push_str(&format!("\nLinked: {}", links.join(", ")));
+                items.push_str(&format!("\nLinked: {}", links.join(", ")));
             }
         }
-        text.push_str("\n</briefing_pack>");
-        Some(text)
+        let took = self.took_ms.to_string();
+        Some(crate::prompt_book::render_template(template, &[("took_ms", &took), ("items", &items)]))
     }
 }
 

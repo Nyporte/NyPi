@@ -33,11 +33,8 @@ Format: - [ ] goal · next: next step · due: YYYY-MM-DD · dir: project folder 
 ";
 
 /// The prompt for a goal review run (`nypi goals review`, or the bridge on a schedule).
-pub const REVIEW_PROMPT: &str = "Goal review. Look at the open goals in your prompt. Pick the one where progress matters \
-most and whose next step you can take now without the user, and take that step: do the work, or delegate it when it is \
-specialist work. Then update the goal with the goals tool: what moved, and the new next step (or mark it done). Advance \
-one goal well rather than many a little. If no goal can move without the user, say exactly what you need from them \
-(Blocked:). Report what you did, with evidence, and end with the status line.";
+/// Built-in default; runtime callers read `goal-review` through `PromptBook` for hot reload.
+pub const REVIEW_PROMPT: &str = crate::prompt_book::trim_end_newlines(include_str!("../prompts/goal-review.md"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -608,20 +608,16 @@ impl SessionStore {
 }
 
 fn parse_entry(line: &str) -> Option<Entry> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    match value["type"].as_str()? {
-        "message" | "model_change" | "thinking_level_change" | "compaction" | "context_edit" | "session_info"
-            if let Ok(entry) = serde_json::from_value(value.clone()) =>
-        {
-            Some(entry)
-        }
-        // Kept as written, so the tree stays whole: Pi's other message roles (`bashExecution`,
-        // `custom`, `branchSummary`) are not provider messages, and other entry types are Pi's.
-        _ => {
-            let meta: Meta = serde_json::from_value(value.clone()).ok()?;
-            Some(Entry::Other { meta, raw: value })
-        }
+    // Deserialize directly from `line` first so ordered maps such as `SystemMessage::sections`
+    // keep their written order instead of being sorted by `serde_json::Value`'s `BTreeMap`.
+    if let Ok(entry) = serde_json::from_str::<Entry>(line) {
+        return Some(entry);
     }
+    let value: Value = serde_json::from_str(line).ok()?;
+    // Kept as written, so the tree stays whole: Pi's other message roles (`bashExecution`,
+    // `custom`, `branchSummary`) are not provider messages, and other entry types are Pi's.
+    let meta: Meta = serde_json::from_value(value.clone()).ok()?;
+    Some(Entry::Other { meta, raw: value })
 }
 
 /// A shell command the user ran, as Pi records it (`!command`; `!!command` keeps it out of

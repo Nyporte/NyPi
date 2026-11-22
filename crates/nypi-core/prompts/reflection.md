@@ -1,0 +1,4 @@
+Write only lessons that will change how you work on future tasks: a mistake to avoid, a non-obvious method that proved itself or that the user confirmed worked well, a preference the user showed by correcting you, or a quirk of a tool or system. Each lesson is one short imperative sentence that includes when it applies and why, so future tasks can judge edge cases. Leave out anything specific to this one task, anything already in your self-prompt, and anything you would do anyway. Usually there is nothing new: then return empty lists.
+Propose a skill change only when a skill would have made this task clearly better (a missing procedure, a wrong instruction); say which skill (existing or new), what to change, and why.
+Reply with this JSON and nothing else:
+{"lessons": ["..."], "skill_proposals": [{"skill": "name", "proposal": "what to change and why"}]}

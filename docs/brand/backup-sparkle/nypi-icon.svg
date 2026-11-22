@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3054EB"/><stop offset="1" stop-color="#1A33AD"/></linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".16"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#000" flood-opacity=".3"/></filter>
+    <filter id="lift" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="8" stdDeviation="9" flood-color="#08124D" flood-opacity=".4"/></filter>
+    <clipPath id="clip"><rect x="100" y="100" width="824" height="824" rx="185.40"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185.40" fill="url(#tile)" filter="url(#drop)"/>
+  <rect x="100" y="100" width="824" height="412" fill="url(#sheen)" clip-path="url(#clip)"/>
+  <g filter="url(#lift)">
+    <circle cx="448.91" cy="575.09" r="133.90" fill="none" stroke="#F6EFE3" stroke-width="77.25" stroke-linecap="round"/>
+    <path d="M448.91 338.19 L448.91 315.01 M616.43 407.57 L632.81 391.19 M685.81 575.09 L708.99 575.09" fill="none" stroke="#F6EFE3" stroke-width="77.25" stroke-linecap="round"/>
+    <circle cx="448.91" cy="575.09" r="51.50" fill="#EB7A47"/>
+  </g>
+</svg>

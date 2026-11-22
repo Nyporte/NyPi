@@ -1,13 +1,12 @@
-//! Layered system prompt: core (read-only), self (agent-editable), situational (project
-//! context, skills, environment). See docs/architecture.md, "Prompt layers".
+//! Layered system prompt for a worker: worker charter (read-only), self (agent-editable),
+//! situational (project context, skills, environment). See docs/architecture.md, "Prompt layers".
 
 use std::path::{Path, PathBuf};
 
 use crate::config::{Paths, Settings};
-use crate::skills::{Skill, format_for_prompt};
-use crate::tools::prompt_contribution;
-
-const BUILTIN_CORE: &str = include_str!("../prompts/core.md");
+use crate::prompt_book::{PromptBook, parse_sections};
+use crate::skills::{Skill, format_for_prompt_with};
+use crate::tools::prompt_snippet;
 
 /// Context file names, first match per directory wins (Pi's order).
 const CONTEXT_FILE_NAMES: [&str; 3] = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
@@ -71,7 +70,7 @@ pub const FINDINGS_SHOWN_BYTES: usize = 6 * 1024;
 
 /// The pinned `<task_workspace>` section: the brief and the findings as they are now. It is
 /// rebuilt on every turn (decision D47), so what the agent wrote down survives any compaction.
-fn workspace_section(workspace: &TaskWorkspace) -> String {
+fn workspace_section(workspace: &TaskWorkspace, prompts: &PromptBook) -> String {
     let mut findings = workspace.findings.trim().to_string();
     let mut note = String::new();
     if findings.len() > FINDINGS_SHOWN_BYTES {
@@ -89,19 +88,16 @@ fn workspace_section(workspace: &TaskWorkspace) -> String {
     if findings.is_empty() {
         findings = "(nothing written yet)".into();
     }
-    format!(
-        "Your workspace for this task is {path}/ in your vault. brief.md is the contract you work to. findings.md is \
-         your working memory: it is shown here on every turn and outlives compaction, so write to it with vault_write \
-         as you go. When you hand back a multi-step investigation or a deliverable, write {path}/report.md: what the \
-         brief asked for and whether it is met, the results, and what is still uncertain, each claim with its [tN].\n\n## brief.md\n{brief}\n\n## findings.md\n{findings}{note}",
-        path = workspace.path,
-        brief = workspace.brief.trim(),
+    prompts.render(
+        "worker-workspace",
+        &[
+            ("path", workspace.path.as_str()),
+            ("brief", workspace.brief.trim()),
+            ("findings", &findings),
+            ("note", &note),
+        ],
     )
 }
-
-/// How the portrait is meant to be used; shared with chat's prompt.
-pub const PORTRAIT_INTRO: &str = "Who the user is, from their own words (with each trait's category). Let it shape how you work \
-with them; do not recite it or mention that you keep it.";
 
 /// The system prompt as named sections, in order (decision D40): a changed section can go to
 /// the model as an update instead of a new prompt.
@@ -123,26 +119,26 @@ pub fn build_system_prompt(inputs: &PromptInputs) -> String {
 
 pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
     let settings = inputs.settings;
+    let prompts = PromptBook::new(inputs.paths);
     let mut sections: Vec<(String, String)> = Vec::new();
 
-    // Core layer: a user-maintained override file replaces the built-in text.
-    let core = std::fs::read_to_string(inputs.paths.core_prompt_dir().join("core.md"))
-        .unwrap_or_else(|_| BUILTIN_CORE.to_string());
+    // Worker layer: a user-maintained override file replaces the built-in text.
     let user_ref = match &settings.user_name {
         Some(name) => format!("{name}'s"),
         None => "the user's".to_string(),
     };
-    sections.push((
-        "core".to_string(),
-        core.replace("{{agent_name}}", &settings.agent_name).replace("{{user_ref}}", &user_ref).trim().to_string(),
-    ));
+    let worker = prompts.render("worker", &[("agent_name", &settings.agent_name), ("user_ref", &user_ref)]);
+    sections.push(("worker".to_string(), worker.trim().to_string()));
 
+    let tool_rules = parse_sections(&prompts.get("worker-tool-rules"));
     let mut tool_lines = Vec::new();
     let mut rules: Vec<String> = Vec::new();
     for name in inputs.tools {
-        if let Some((snippet, guidelines)) = prompt_contribution(name) {
+        if let Some(snippet) = prompt_snippet(name) {
             tool_lines.push(format!("- {name}: {snippet}"));
-            rules.extend(guidelines.iter().map(|g| g.to_string()));
+            if let Some(guidelines) = tool_rules.get(name) {
+                rules.extend(guidelines.iter().cloned());
+            }
         } else if let Some(command) = settings.command_tools.get(name) {
             let summary = command.description.lines().next().unwrap_or_default();
             tool_lines
@@ -154,33 +150,32 @@ pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
         tool_lines.push(format!("- mcp__<server>__<tool>: {mcp_count} tools from connected MCP servers"));
     }
     let has = |n: &str| inputs.tools.iter().any(|t| t == n);
-    if has("bash") && !has("grep") && !has("find") && !has("ls") {
-        rules.insert(0, "Use bash for file operations like ls, rg, find".into());
+    if has("bash")
+        && !has("grep")
+        && !has("find")
+        && !has("ls")
+        && let Some(bash_only) = tool_rules.get("bash-only")
+    {
+        for rule in bash_only.iter().rev() {
+            rules.insert(0, rule.clone());
+        }
     }
-    rules.push("Show file paths clearly when working with files".into());
-    rules.push(
-        "When the request leaves a convention open (rounding, time zones, inclusive ranges, units, what counts) and \
-         the choice changes the result, say which one you used and give the result under the other too"
-            .into(),
-    );
-    if !tool_lines.is_empty() {
-        rules.push(
-            "Each tool result starts with a reference such as [t3]. Cite the results your claims rest on with those \
-             references, inline (for example: the tests pass [t3]); cite files as path:line and web pages by URL. The \
-             harness checks every reference and marks the ones that match nothing as unverified"
-                .into(),
-        );
+    for raw in prompts.get("worker-rules").lines() {
+        let line = raw.trim().strip_prefix("- ").unwrap_or(raw.trim()).trim();
+        if !line.is_empty() {
+            rules.push(line.to_string());
+        }
+    }
+    if !tool_lines.is_empty()
+        && let Some(citations) = tool_rules.get("citations")
+    {
+        rules.extend(citations.iter().cloned());
     }
     if has("delegate") && !inputs.specialists.is_empty() {
         tool_lines.push("- delegate: Hand a self-contained task to a specialist and review its report".into());
-        rules.push(
-            "Professional work in a specialist's domain goes to that specialist through delegate, not to your own \
-             general tools (conduct rule 1). You stay accountable: review the report and verify what you can before \
-             reporting it. The exception is a change you already understand that is small: about 20 lines or fewer in \
-             one or two files, with no design or investigation left. A delegation costs minutes, so make that change \
-             yourself and verify it"
-                .into(),
-        );
+        if let Some(delegate) = tool_rules.get("delegate") {
+            rules.extend(delegate.iter().cloned());
+        }
     }
     if !tool_lines.is_empty() {
         sections.push(section("tools", &tool_lines.join("\n")));
@@ -188,17 +183,12 @@ pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
     if has("goals")
         && let Some(goals) = crate::goals::GoalsFile::new(inputs.paths.goals()).prompt_section()
     {
-        sections.push(section(
-            "goals",
-            &format!(
-                "The user's open goals (id, term, goal; next step). Keep advancing them; record progress with goals.\n{goals}"
-            ),
-        ));
+        sections.push(section("goals", &prompts.render("goals-intro", &[("goals", &goals)])));
     }
     if settings.portrait.mode != crate::portrait::PortraitMode::Off
         && let Some(portrait) = crate::portrait::Portrait::new(inputs.paths.portrait()).prompt_section()
     {
-        sections.push(section("portrait", &format!("{PORTRAIT_INTRO}\n{portrait}")));
+        sections.push(section("portrait", &prompts.render("portrait-intro", &[("portrait", &portrait)])));
     }
     if has("delegate") && !inputs.specialists.is_empty() {
         let roster: Vec<String> = inputs
@@ -247,10 +237,10 @@ pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
         ));
     }
     if let Some(plan) = inputs.project_plan {
-        sections.push(section("project_plan", &crate::campaign::plan_section(plan)));
+        sections.push(section("project_plan", &crate::campaign::plan_section_with(plan, &prompts)));
     }
     if let Some(workspace) = inputs.workspace {
-        sections.push(section("task_workspace", &workspace_section(workspace)));
+        sections.push(section("task_workspace", &workspace_section(workspace, &prompts)));
     }
     if let Some(active) = inputs.active_tasks.filter(|text| !text.trim().is_empty()) {
         sections.push(section("active_tasks", active.trim()));
@@ -259,7 +249,7 @@ pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
         sections.push(section("devices", devices.trim()));
     }
     if has("read") || has("bash") {
-        let skills = format_for_prompt(inputs.skills);
+        let skills = format_for_prompt_with(inputs.skills, &prompts);
         if !skills.is_empty() {
             sections.push(section("skills", &skills));
         }

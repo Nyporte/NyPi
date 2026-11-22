@@ -4,8 +4,16 @@
 
 use serde::{Deserialize, Serialize};
 
+mod brain;
 mod planes;
+mod settings;
+mod telemetry;
+mod traces;
+pub use brain::*;
 pub use planes::*;
+pub use settings::*;
+pub use telemetry::*;
+pub use traces::*;
 
 /// The home screen: what needs the owner, what runs, and the day so far.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -203,8 +211,10 @@ pub enum Step {
     },
 }
 
+/// The day so far, across all three planes (decision D107): the workers' audit logs, chat's
+/// turns, and the Principal's decisions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Today {
     pub done: u32,
     pub blocked: u32,
@@ -214,9 +224,19 @@ pub struct Today {
     pub tool_failures: u32,
     pub retries: u32,
     pub retries_recovered: u32,
+    /// Input not read from the provider's cache; what was is `cache_read_tokens`.
     pub tokens_in: u64,
     pub tokens_out: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
     pub cost: f64,
+    pub chat_cost: f64,
+    pub principal_cost: f64,
+    pub worker_cost: f64,
+    /// `cache_read / (tokens_in + cache_read)`, as a percentage.
+    pub cache_hit_pct: Option<f64>,
+    /// Model calls and tool calls that failed today, on any plane.
+    pub errors: u32,
     /// The average daily cost over the seven days before today.
     pub cost_week_average: f64,
 }
@@ -466,6 +486,11 @@ pub enum Action {
     Stop {
         process: String,
     },
+    /// Cut short only the tool call the process is carrying out now; the run goes on with
+    /// the call's result marked as interrupted (decision D107).
+    InterruptTool {
+        process: String,
+    },
     /// Send a message into the process's run (steering), or start one when idle.
     Message {
         process: String,
@@ -492,9 +517,29 @@ pub enum Action {
     Refuse {
         code: String,
     },
+    /// Choose the model a part of Lucia runs on (decision D106): `key` is one of the Settings
+    /// page's (`chat.model`, ...); None goes back to what runs without one.
+    SetModel {
+        key: String,
+        model: Option<String>,
+    },
+    /// Choose a thinking level (`chat.thinking`, ...).
+    SetThinking {
+        key: String,
+        level: String,
+    },
+    /// Save the user's version of a prompt.
+    SavePrompt {
+        name: String,
+        text: String,
+    },
+    /// Go back to a prompt's built-in text.
+    ResetPrompt {
+        name: String,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionResult {
     pub ok: bool,
@@ -577,5 +622,40 @@ mod tests {
             serde_json::to_value(&step).unwrap(),
             serde_json::json!({ "kind": "retrying", "since": "t", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "error": "e" })
         );
+    }
+
+    #[test]
+    fn interrupting_a_tool_and_the_new_fields_keep_their_wire_shape() {
+        let action: Action = serde_json::from_str(r#"{"action":"interruptTool","process":"p1"}"#).unwrap();
+        assert_eq!(action, Action::InterruptTool { process: "p1".into() });
+        assert_eq!(
+            serde_json::to_value(&action).unwrap(),
+            serde_json::json!({ "action": "interruptTool", "process": "p1" })
+        );
+        // What a board before D107 sent reads with the new fields empty.
+        let tool: ToolLive = serde_json::from_str(r#"{"callId":"c","name":"bash","status":"running"}"#).unwrap();
+        assert_eq!(tool.output_tail, "");
+        let today: Today = serde_json::from_str(r#"{"done":1,"tokensIn":5,"cost":0.5}"#).unwrap();
+        assert_eq!((today.done, today.cache_read_tokens, today.cache_hit_pct), (1, 0, None));
+        let turn: ChatTurn = serde_json::from_str(r#"{"turnId":"t","tokens":9}"#).unwrap();
+        assert_eq!((turn.tokens, turn.trace_id, turn.duration_ms), (9, None, 0));
+    }
+
+    #[test]
+    fn an_output_tail_keeps_the_last_lines_within_its_bytes() {
+        let text: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let tail = output_tail(&text);
+        assert_eq!(tail.lines().count(), OUTPUT_TAIL_LINES);
+        assert!(tail.starts_with("line 17") && tail.ends_with("line 40"));
+        let wide = "é".repeat(OUTPUT_TAIL_BYTES);
+        let cut = output_tail(&wide);
+        assert!(cut.len() <= OUTPUT_TAIL_BYTES && cut.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn a_cache_hit_counts_reads_over_all_input() {
+        let usage = Usage { input_tokens: 25, cache_read_tokens: 75, ..Default::default() };
+        assert_eq!(usage.cache_hit_pct(), Some(75.0));
+        assert_eq!(Usage::default().cache_hit_pct(), None);
     }
 }

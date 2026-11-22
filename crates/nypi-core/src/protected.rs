@@ -4,7 +4,7 @@
 //! - NyPi's home (`~/.nypi`): the audit log, ledger, outbox, prompts, settings, trust store,
 //!   specialists, and everything else there is written by the harness or the user only;
 //! - any `.nypi` folder under the user's home directory: a project's own NyPi configuration,
-//!   which can turn approvals off or add programs as tools;
+//!   which can add programs as tools;
 //! - the supervisor's LaunchAgent;
 //! - NyPi.app on macOS (decision D103), whose `nypi` the supervisor runs outside every sandbox;
 //! - secrets, which may not be read either: `auth.json`, the env files, and `run/` (tokens).

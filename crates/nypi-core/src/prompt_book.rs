@@ -1,0 +1,774 @@
+//! Every prompt a model reads, by name (decisions D106 and D108): its built-in text lives in
+//! `crates/nypi-core/prompts/<name>.md` and the user's own version in `~/.nypi/prompt/<name>.md`
+//! replaces it while it exists and passes validation. A prompt is read where it is used, at the
+//! start of the turn, activation, task, or call that sends it, so a version saved on the board or
+//! edited on disk applies from the next one, and one under way finishes as it began (decision
+//! D104: a leading system prompt never changes mid-run). Nothing the agent can call writes the
+//! folder: it is inside NyPi's home (`Protected`).
+
+use std::path::{Path, PathBuf};
+
+use crate::config::Paths;
+
+/// One prompt the user may rewrite.
+#[derive(Clone, Copy, Debug)]
+pub struct PromptInfo {
+    /// The file's name without `.md`, and the name the board uses.
+    pub name: &'static str,
+    /// What the user calls it.
+    pub title: &'static str,
+    /// Who reads it, and when, in the user's words.
+    pub reads: &'static str,
+    pub builtin: &'static str,
+    /// The placeholders filled in where it is used. Every placeholder listed here is required
+    /// when saving or hot-reloading a user override.
+    pub placeholders: &'static [&'static str],
+}
+
+/// Strip trailing ASCII line endings (`\r`, `\n`) at compile time so `.md` files with a POSIX
+/// final newline match trimmed prompt text byte-for-byte.
+pub const fn trim_end_newlines(s: &'static str) -> &'static str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\n' || bytes[end - 1] == b'\r') {
+        end -= 1;
+    }
+    s.split_at(end).0
+}
+
+impl PromptInfo {
+    /// Built-in prompt text without trailing line endings.
+    pub fn builtin_text(&self) -> &'static str {
+        trim_end_newlines(self.builtin)
+    }
+}
+
+const NAMES: &[&str] = &["{{agent_name}}", "{{user_ref}}"];
+
+/// In the order the Settings page lists them.
+pub const PROMPTS: &[PromptInfo] = &[
+    // --- Three planes' core charters ---
+    PromptInfo {
+        name: "chat",
+        title: "Conversation",
+        reads: "Lucia, when she talks with you. Read at the start of every turn.",
+        builtin: include_str!("../prompts/chat.md"),
+        placeholders: NAMES,
+    },
+    PromptInfo {
+        name: "principal",
+        title: "Planning",
+        reads: "Lucia's planning, which decides what to do, starts work, and reviews it. Read at the start of every \
+                planning step.",
+        builtin: include_str!("../prompts/principal.md"),
+        placeholders: NAMES,
+    },
+    PromptInfo {
+        name: "worker",
+        title: "Worker",
+        reads: "Every task worker Lucia runs: the first part of its instructions. Read at the start of every turn.",
+        builtin: include_str!("../prompts/worker.md"),
+        placeholders: NAMES,
+    },
+    // --- Worker rules, framing, and prompt sections ---
+    PromptInfo {
+        name: "worker-rules",
+        title: "Worker: general rules",
+        reads: "Baseline rules added to every worker's `<rules>` section (one rule per line).",
+        builtin: include_str!("../prompts/worker-rules.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "worker-tool-rules",
+        title: "Worker: tool rules",
+        reads: "Per-tool rules added to a worker's `<rules>` section when that tool is enabled (grouped under `## <name>`).",
+        builtin: include_str!("../prompts/worker-tool-rules.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "worker-brief-conversation",
+        title: "Worker: attached conversation",
+        reads: "Added to a worker's task brief when recent conversation exchanges are attached.",
+        builtin: include_str!("../prompts/worker-brief-conversation.md"),
+        placeholders: &["{{conversation}}"],
+    },
+    PromptInfo {
+        name: "worker-brief-workspace",
+        title: "Worker: workspace brief note",
+        reads: "Added to a worker's task brief when the task has a vault workspace.",
+        builtin: include_str!("../prompts/worker-brief-workspace.md"),
+        placeholders: &["{{workspace}}"],
+    },
+    PromptInfo {
+        name: "worker-review-feedback",
+        title: "Worker: review send-back",
+        reads: "Sent to a worker when the Principal sends a settled task back via `continue_task`.",
+        builtin: include_str!("../prompts/worker-review-feedback.md"),
+        placeholders: &["{{round}}", "{{max_rounds}}", "{{critique}}", "{{brief_ref}}"],
+    },
+    PromptInfo {
+        name: "worker-agy-envelope",
+        title: "Worker on agy: the task",
+        reads: "The first prompt of a task carried out by the Antigravity CLI (`agy`): the brief, how to work, and how to report.",
+        builtin: include_str!("../prompts/worker-agy-envelope.md"),
+        placeholders: &["{{brief}}", "{{workspace_note}}", "{{goal_plan}}"],
+    },
+    PromptInfo {
+        name: "guardian-system",
+        title: "Approval reviewer: role",
+        reads: "The approval reviewer, which answers plainly safe requests before you are asked.",
+        builtin: include_str!("../prompts/guardian-system.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "guardian-policy",
+        title: "Approval reviewer: what may run unasked",
+        reads: "Follows the reviewer's role: which actions run without asking you, and which you decide.",
+        builtin: include_str!("../prompts/guardian-policy.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "guardian-review",
+        title: "Approval reviewer: one request",
+        reads: "Sent to the reviewer with each request a worker or agy makes.",
+        builtin: include_str!("../prompts/guardian-review.md"),
+        placeholders: &[
+            "{{origin}}",
+            "{{tool}}",
+            "{{kind}}",
+            "{{cwd}}",
+            "{{summary}}",
+            "{{locations}}",
+            "{{policy_reason}}",
+            "{{arguments}}",
+            "{{task_context}}",
+            "{{recent_steps}}",
+        ],
+    },
+    PromptInfo {
+        name: "worker-workspace",
+        title: "Worker: workspace section",
+        reads: "The pinned `<task_workspace>` section shown to a worker on every turn.",
+        builtin: include_str!("../prompts/worker-workspace.md"),
+        placeholders: &["{{path}}", "{{brief}}", "{{findings}}", "{{note}}"],
+    },
+    PromptInfo {
+        name: "worker-project-plan",
+        title: "Worker: project plan section",
+        reads: "The pinned `<project_plan>` section shown to a worker when a task serves a goal.",
+        builtin: include_str!("../prompts/worker-project-plan.md"),
+        placeholders: &["{{goal}}", "{{path}}", "{{text}}", "{{note}}"],
+    },
+    PromptInfo {
+        name: "specialist-external",
+        title: "Specialist: external CLI preamble",
+        reads: "Prepended to every task handed to an external specialist CLI (Codex, Claude Code, etc.).",
+        builtin: include_str!("../prompts/specialist-external.md"),
+        placeholders: &["{{briefing}}", "{{task}}"],
+    },
+    PromptInfo {
+        name: "portrait-intro",
+        title: "Portrait: section intro",
+        reads: "Introduces `<portrait>` in Chat, Principal, and Worker system prompts.",
+        builtin: include_str!("../prompts/portrait-intro.md"),
+        placeholders: &["{{portrait}}"],
+    },
+    PromptInfo {
+        name: "goals-intro",
+        title: "Goals: section intro",
+        reads: "Introduces `<goals>` in a worker's system prompt.",
+        builtin: include_str!("../prompts/goals-intro.md"),
+        placeholders: &["{{goals}}"],
+    },
+    PromptInfo {
+        name: "skills-intro",
+        title: "Skills: section intro",
+        reads: "Introduces `<available_skills>` in a worker's system prompt.",
+        builtin: include_str!("../prompts/skills-intro.md"),
+        placeholders: &["{{skills}}"],
+    },
+    PromptInfo {
+        name: "briefing-pack",
+        title: "Principal: briefing pack",
+        reads: "Wraps the `<briefing_pack>` looked up before a Principal activation.",
+        builtin: include_str!("../prompts/briefing-pack.md"),
+        placeholders: &["{{took_ms}}", "{{items}}"],
+    },
+    // --- Inter-plane messages & Principal activation triggers ---
+    PromptInfo {
+        name: "chat-stimulus",
+        title: "Chat: relaying from Principal",
+        reads: "Sent to Chat when the Principal calls `stimulate_chat` to relay information to the user.",
+        builtin: include_str!("../prompts/chat-stimulus.md"),
+        placeholders: &[
+            "{{kind}}",
+            "{{activation}}",
+            "{{headline}}",
+            "{{facts}}",
+            "{{ask}}",
+            "{{vault_note}}",
+            "{{agent_name}}",
+        ],
+    },
+    PromptInfo {
+        name: "principal-user-signal",
+        title: "Principal: user request",
+        reads: "Opening message of a Principal P0 activation when Chat calls `signal_principal`.",
+        builtin: include_str!("../prompts/principal-user-signal.md"),
+        placeholders: &["{{topic}}", "{{urgency}}", "{{where_line}}", "{{conversation}}", "{{gathered_block}}"],
+    },
+    PromptInfo {
+        name: "principal-user-join",
+        title: "Principal: follow-up user message",
+        reads: "Steered into a running P0 activation when the user sends another message.",
+        builtin: include_str!("../prompts/principal-user-join.md"),
+        placeholders: &["{{topic}}", "{{conversation}}"],
+    },
+    PromptInfo {
+        name: "principal-review-task",
+        title: "Principal: task review",
+        reads: "Opening message of a Principal P1 activation reviewing a settled task.",
+        builtin: include_str!("../prompts/principal-review-task.md"),
+        placeholders: &[
+            "{{task}}",
+            "{{name}}",
+            "{{round}}",
+            "{{status}}",
+            "{{instruction}}",
+            "{{done_when}}",
+            "{{bounds}}",
+            "{{goal_line}}",
+            "{{workspace_line}}",
+            "{{evidence}}",
+            "{{report}}",
+            "{{manifest}}",
+            "{{verdict}}",
+        ],
+    },
+    PromptInfo {
+        name: "principal-review-verdict",
+        title: "Principal: review criteria",
+        reads: "Review verdict guidance included when review rounds remain for a settled task.",
+        builtin: include_str!("../prompts/principal-review-verdict.md"),
+        placeholders: &["{{task}}", "{{ledger_task}}", "{{rounds_left}}"],
+    },
+    PromptInfo {
+        name: "principal-review-final",
+        title: "Principal: final review round",
+        reads: "Review verdict guidance included when no review rounds remain for a settled task.",
+        builtin: include_str!("../prompts/principal-review-final.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "principal-review-batch",
+        title: "Principal: batch task review",
+        reads: "Wraps multiple settled tasks reviewed together in one Principal P1 activation.",
+        builtin: include_str!("../prompts/principal-review-batch.md"),
+        placeholders: &["{{count}}", "{{notes}}"],
+    },
+    PromptInfo {
+        name: "principal-inbound",
+        title: "Principal: inbound material",
+        reads: "Opening message of a Principal P1 activation for external inbound material.",
+        builtin: include_str!("../prompts/principal-inbound.md"),
+        placeholders: &["{{source}}", "{{note}}", "{{text}}"],
+    },
+    PromptInfo {
+        name: "principal-schedule",
+        title: "Principal: scheduled trigger",
+        reads: "Opening message of a Principal P1 activation when a schedule fires.",
+        builtin: include_str!("../prompts/principal-schedule.md"),
+        placeholders: &["{{schedule}}", "{{goal_note}}", "{{text}}"],
+    },
+    PromptInfo {
+        name: "principal-idle",
+        title: "Principal: idle activation",
+        reads: "Opening message of a Principal P2 idle activation.",
+        builtin: include_str!("../prompts/principal-idle.md"),
+        placeholders: &["{{why}}", "{{digest}}"],
+    },
+    PromptInfo {
+        name: "principal-resume",
+        title: "Principal: resuming after preemption",
+        reads: "Sent to a suspended Principal activation when it resumes with intervening decisions.",
+        builtin: include_str!("../prompts/principal-resume.md"),
+        placeholders: &["{{delta}}"],
+    },
+    PromptInfo {
+        name: "webhook-filing",
+        title: "Inbound webhook: filing task",
+        reads: "Task prompt created when external material arrives on the inbound webhook channel.",
+        builtin: include_str!("../prompts/webhook-filing.md"),
+        placeholders: &["{{note}}", "{{files}}", "{{from}}"],
+    },
+    // --- Goals, reflection, portrait, DMN, observer, compaction ---
+    PromptInfo {
+        name: "goal-review",
+        title: "Goal review",
+        reads: "The message that starts a timed review of your goals.",
+        builtin: include_str!("../prompts/goal-review.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "reflection-system",
+        title: "Looking back: role",
+        reads: "The look back after a finished task, which writes lessons for later.",
+        builtin: include_str!("../prompts/reflection-system.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "reflection",
+        title: "Looking back: instructions",
+        reads: "Follows the finished task's steps and outcome in the look back.",
+        builtin: include_str!("../prompts/reflection.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "portrait-system",
+        title: "Learning about you: role",
+        reads: "The pass that keeps a short portrait of your lasting preferences from what you write.",
+        builtin: include_str!("../prompts/portrait-system.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "portrait",
+        title: "Learning about you: instructions",
+        reads: "Comes before the portrait and your new messages in that pass.",
+        builtin: include_str!("../prompts/portrait.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "idle",
+        title: "Idle time",
+        reads: "What Lucia does with time nobody asked her for: goals, schedules, and memory.",
+        builtin: include_str!("../prompts/idle.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "idle-notes",
+        title: "Idle time: notes",
+        reads: "How she tidies her notes in idle time.",
+        builtin: include_str!("../prompts/idle-notes.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "observer-system",
+        title: "Watching work: role",
+        reads: "The check that watches a long task from outside and steers it when it goes wrong.",
+        builtin: include_str!("../prompts/observer-system.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "observer",
+        title: "Watching work: instructions",
+        reads: "Comes before the task and its recent steps in that check.",
+        builtin: include_str!("../prompts/observer.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "observer-compacted",
+        title: "Watching work: post-compaction note",
+        reads: "Added to the observer's check right after the worker's context was compacted.",
+        builtin: include_str!("../prompts/observer-compacted.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "observer-steer",
+        title: "Watching work: steer message",
+        reads: "Wraps the observer's steering note when injected into a running worker.",
+        builtin: include_str!("../prompts/observer-steer.md"),
+        placeholders: &["{{steer}}"],
+    },
+    PromptInfo {
+        name: "summary-system",
+        title: "Summaries: role",
+        reads: "The call that shortens a long conversation or task so it fits the model.",
+        builtin: include_str!("../prompts/summary-system.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "summary",
+        title: "Summaries: first summary",
+        reads: "What a first summary must hold.",
+        builtin: include_str!("../prompts/summary.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "summary-update",
+        title: "Summaries: updating one",
+        reads: "How an earlier summary takes in what came after it.",
+        builtin: include_str!("../prompts/summary-update.md"),
+        placeholders: &[],
+    },
+    // --- Harness nudges ---
+    PromptInfo {
+        name: "status-nudge",
+        title: "Asking for a status line",
+        reads: "Sent to a task that ended without a status line, when that setting is on.",
+        builtin: include_str!("../prompts/status-nudge.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "continue-nudge",
+        title: "Continuing without a schedule",
+        reads: "Sent to a task that ended with Continuing without scheduling a way back.",
+        builtin: include_str!("../prompts/continue-nudge.md"),
+        placeholders: &["{{way_back}}"],
+    },
+    PromptInfo {
+        name: "continue-nudge-schedule",
+        title: "Continuing: schedule hint",
+        reads: "Inserted into `continue-nudge` when the worker has the `schedule` tool.",
+        builtin: include_str!("../prompts/continue-nudge-schedule.md"),
+        placeholders: &[],
+    },
+    PromptInfo {
+        name: "report-nudge",
+        title: "Asking for report.md",
+        reads: "Sent to a task that settled without a verified `report.md`, when that setting is on.",
+        builtin: include_str!("../prompts/report-nudge.md"),
+        placeholders: &["{{path}}", "{{why}}"],
+    },
+    PromptInfo {
+        name: "disposition-nudge",
+        title: "Asking planning to finish",
+        reads: "Sent once to a planning step that ended without acting on what started it.",
+        builtin: include_str!("../prompts/disposition-nudge.md"),
+        placeholders: &[],
+    },
+];
+
+/// The largest prompt the board saves: a prompt is read on every turn, and one this long is a
+/// paste gone wrong rather than instructions.
+pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
+
+pub fn info(name: &str) -> Option<&'static PromptInfo> {
+    PROMPTS.iter().find(|prompt| prompt.name == name)
+}
+
+/// Validate `text` against `prompt`: non-empty, within `MAX_PROMPT_BYTES`, and containing every
+/// placeholder listed in `prompt.placeholders`.
+pub fn validate_text(prompt: &PromptInfo, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("a prompt cannot be empty; restore the default instead".into());
+    }
+    if text.len() > MAX_PROMPT_BYTES {
+        return Err(format!("a prompt can be at most {} KB", MAX_PROMPT_BYTES / 1024));
+    }
+    let missing: Vec<&str> =
+        prompt.placeholders.iter().copied().filter(|placeholder| !text.contains(placeholder)).collect();
+    if !missing.is_empty() {
+        return Err(format!("prompt `{}` is missing required placeholder(s): {}", prompt.name, missing.join(", ")));
+    }
+    Ok(())
+}
+
+/// Validate `text` for the named prompt in `PROMPTS`.
+pub fn validate_prompt(name: &str, text: &str) -> Result<(), String> {
+    let prompt = info(name).ok_or_else(|| format!("there is no prompt named {name}"))?;
+    validate_text(prompt, text)
+}
+
+/// Replace `{{placeholder}}` tokens in `template` in a single left-to-right pass so substituted
+/// values (user conversation, tool outputs, worker reports) are never re-scanned for placeholders.
+/// Keys in `vars` may be given either with `{{...}}` or bare (`"agent_name"`).
+pub fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
+    if vars.is_empty() || !template.contains("{{") {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let key = &after_open[..close];
+        let token = &rest[open..open + 2 + close + 2];
+        if let Some((_, value)) = vars.iter().find(|(k, _)| *k == token || *k == key) {
+            out.push_str(value);
+        } else {
+            out.push_str(token);
+        }
+        rest = &after_open[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse a markdown prompt organized by `## <section>` headings into a map of section name to
+/// non-empty lines (stripping an optional leading `- ` bullet).
+pub fn parse_sections(text: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut sections: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut current: Option<String> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            let key = heading.trim().to_string();
+            if !key.is_empty() {
+                sections.entry(key.clone()).or_default();
+                current = Some(key);
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(key) = &current {
+            let line = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+            if !line.is_empty() {
+                sections.entry(key.clone()).or_default().push(line.to_string());
+            }
+        }
+    }
+    sections
+}
+
+/// The prompts of one NyPi home.
+#[derive(Clone, Debug)]
+pub struct PromptBook {
+    dir: PathBuf,
+}
+
+impl PromptBook {
+    pub fn new(paths: &Paths) -> PromptBook {
+        PromptBook { dir: paths.prompt_dir() }
+    }
+
+    pub fn at(dir: &Path) -> PromptBook {
+        PromptBook { dir: dir.to_path_buf() }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.md"))
+    }
+
+    /// Read and validate the user's override file for `prompt`:
+    /// - `Ok(None)`: no override file, or the file is blank.
+    /// - `Ok(Some(text))`: valid override in use.
+    /// - `Err(why)`: override exists on disk but failed validation (missing placeholder, too large).
+    pub fn own_checked(&self, prompt: &PromptInfo) -> Result<Option<String>, String> {
+        let Ok(raw) = std::fs::read_to_string(self.file(prompt.name)) else {
+            return Ok(None);
+        };
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        validate_text(prompt, &raw)?;
+        Ok(Some(raw.trim_end_matches(['\r', '\n']).to_string()))
+    }
+
+    /// The user's version, when there is one that is not blank and passes validation.
+    pub fn own(&self, name: &str) -> Option<String> {
+        let prompt = info(name)?;
+        self.own_checked(prompt).ok().flatten()
+    }
+
+    /// Validation error on the user's override file for `name`, if one exists on disk and is invalid.
+    pub fn own_error(&self, name: &str) -> Option<String> {
+        let prompt = info(name)?;
+        self.own_checked(prompt).err()
+    }
+
+    /// Validate `text` against the prompt named `name`.
+    pub fn validate(&self, name: &str, text: &str) -> Result<(), String> {
+        validate_prompt(name, text)
+    }
+
+    /// Validate every user override file currently on disk, returning `(name, error)` pairs.
+    pub fn validate_all(&self) -> Vec<(String, String)> {
+        PROMPTS
+            .iter()
+            .filter_map(|prompt| self.own_checked(prompt).err().map(|err| (prompt.name.to_string(), err)))
+            .collect()
+    }
+
+    /// Load the effective text for `name`, returning any validation error if a broken override on
+    /// disk was rejected and fell back to the built-in prompt.
+    pub fn load_checked(&self, name: &str) -> (String, Option<String>) {
+        let Some(prompt) = info(name) else {
+            return (String::new(), Some(format!("there is no prompt named {name}")));
+        };
+        match self.own_checked(prompt) {
+            Ok(Some(text)) => (text, None),
+            Ok(None) => (prompt.builtin_text().to_string(), None),
+            Err(error) => (prompt.builtin_text().to_string(), Some(error)),
+        }
+    }
+
+    /// The text in use now: the user's validated version, else the built-in one.
+    pub fn text(&self, prompt: &PromptInfo) -> String {
+        match self.own_checked(prompt) {
+            Ok(Some(text)) => text,
+            Ok(None) | Err(_) => prompt.builtin_text().to_string(),
+        }
+    }
+
+    /// The text in use now for a prompt named in `PROMPTS`.
+    pub fn get(&self, name: &str) -> String {
+        match info(name) {
+            Some(prompt) => self.text(prompt),
+            None => String::new(),
+        }
+    }
+
+    /// Load `name` (hot-reloading any valid override on disk) and render `vars` in a single pass.
+    pub fn render(&self, name: &str, vars: &[(&str, &str)]) -> String {
+        render_template(&self.get(name), vars)
+    }
+
+    /// Like `render`, also returning any validation error if an invalid disk override fell back
+    /// to the built-in prompt.
+    pub fn render_checked(&self, name: &str, vars: &[(&str, &str)]) -> (String, Option<String>) {
+        let (template, err) = self.load_checked(name);
+        (render_template(&template, vars), err)
+    }
+
+    /// Save the user's version, written whole beside the file and then moved over it. Refuses text
+    /// that is empty, too large, or missing any required placeholder. A text equal to the built-in
+    /// one removes the user's version instead.
+    pub fn save(&self, name: &str, text: &str) -> Result<(), String> {
+        let prompt = info(name).ok_or_else(|| format!("there is no prompt named {name}"))?;
+        validate_text(prompt, text)?;
+        if text.trim() == prompt.builtin_text().trim() {
+            return self.reset(name);
+        }
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("could not make {}: {error}", self.dir.display()))?;
+        let file = self.file(name);
+        let partial = self.dir.join(format!(".{name}.md.partial"));
+        std::fs::write(&partial, text).map_err(|error| format!("could not write the prompt: {error}"))?;
+        std::fs::rename(&partial, &file).map_err(|error| format!("could not save the prompt: {error}"))
+    }
+
+    /// Go back to the built-in text.
+    pub fn reset(&self, name: &str) -> Result<(), String> {
+        info(name).ok_or_else(|| format!("there is no prompt named {name}"))?;
+        match std::fs::remove_file(self.file(name)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("could not restore the default: {error}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Extract every `{{...}}` placeholder token from `text`.
+    fn placeholders_in(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut rest = text;
+        while let Some(open) = rest.find("{{") {
+            let after = &rest[open + 2..];
+            let Some(close) = after.find("}}") else { break };
+            let key = &after[..close];
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                found.insert(format!("{{{{{key}}}}}"));
+            }
+            rest = &after[close + 2..];
+        }
+        found
+    }
+
+    #[test]
+    fn every_prompt_has_a_distinct_name_valid_builtin_and_matching_placeholders() {
+        let mut names: Vec<_> = PROMPTS.iter().map(|prompt| prompt.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), PROMPTS.len());
+        for prompt in PROMPTS {
+            assert!(!prompt.title.is_empty(), "{} needs a title", prompt.name);
+            assert!(!prompt.reads.is_empty(), "{} needs a reads description", prompt.name);
+            validate_text(prompt, prompt.builtin).unwrap_or_else(|e| panic!("{}: {e}", prompt.name));
+            let declared: BTreeSet<String> = prompt.placeholders.iter().map(|p| (*p).to_string()).collect();
+            let actual = placeholders_in(prompt.builtin);
+            assert_eq!(declared, actual, "prompt `{}` declared placeholders do not match built-in text", prompt.name);
+        }
+    }
+
+    #[test]
+    fn every_prompt_file_in_prompts_dir_is_registered() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let on_disk: BTreeSet<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension().and_then(|e| e.to_str()) == Some("md"))
+                    .then(|| path.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        let registered: BTreeSet<String> = PROMPTS.iter().map(|p| p.name.to_string()).collect();
+        assert_eq!(on_disk, registered, "prompts/ files and PROMPTS registry must match 1:1");
+    }
+
+    #[test]
+    fn a_saved_version_replaces_the_builtin_until_reset() {
+        let home = tempfile::tempdir().unwrap();
+        let book = PromptBook::at(home.path());
+        let chat = info("chat").unwrap();
+        assert_eq!(book.text(chat), chat.builtin_text());
+        let custom = "Be brief, {{agent_name}}, helping {{user_ref}} work.";
+        book.save("chat", custom).unwrap();
+        assert_eq!(book.get("chat"), custom);
+        assert!(!home.path().join(".chat.md.partial").exists(), "the partial file is moved, not left");
+        book.reset("chat").unwrap();
+        assert_eq!(book.get("chat"), chat.builtin_text());
+        book.reset("chat").unwrap();
+    }
+
+    #[test]
+    fn saving_and_loading_validate_required_placeholders() {
+        let home = tempfile::tempdir().unwrap();
+        let book = PromptBook::at(home.path());
+        assert!(book.save("nope", "x").is_err());
+        assert!(book.save("chat", "  \n").is_err());
+        assert!(book.save("chat", &"x".repeat(MAX_PROMPT_BYTES + 1)).is_err());
+
+        // Missing one or both placeholders is rejected on save, naming what is missing.
+        let err = book.save("chat", "Be brief, {{agent_name}}.").unwrap_err();
+        assert!(err.contains("{{user_ref}}"), "{err}");
+        let err = book.save("principal-review-task", "Review {{task}} only.").unwrap_err();
+        assert!(err.contains("{{manifest}}") && err.contains("{{verdict}}"), "{err}");
+
+        // A hand-edited file on disk missing a placeholder is ignored and falls back to built-in.
+        std::fs::write(home.path().join("worker.md"), "You are {{agent_name}} with no user ref.").unwrap();
+        assert!(book.own("worker").is_none());
+        let issue = book.own_error("worker").expect("validation error reported");
+        assert!(issue.contains("{{user_ref}}"), "{issue}");
+        assert_eq!(book.validate_all(), vec![("worker".to_string(), issue.clone())]);
+        let (effective, fallback_err) = book.load_checked("worker");
+        assert_eq!(effective, info("worker").unwrap().builtin_text());
+        assert_eq!(fallback_err.as_deref(), Some(issue.as_str()));
+
+        // Fixing the file on disk hot-reloads immediately.
+        let fixed = "You are {{agent_name}}, {{user_ref}} worker.";
+        std::fs::write(home.path().join("worker.md"), fixed).unwrap();
+        assert_eq!(book.own("worker").as_deref(), Some(fixed));
+        assert!(book.own_error("worker").is_none());
+        assert_eq!(book.get("worker"), fixed);
+
+        // The built-in text saved back is no version of the user's.
+        book.save("worker", info("worker").unwrap().builtin).unwrap();
+        assert!(book.own("worker").is_none());
+        // A blank file left by hand counts as none.
+        std::fs::write(home.path().join("idle.md"), "\n").unwrap();
+        assert_eq!(book.get("idle"), info("idle").unwrap().builtin_text());
+    }
+
+    #[test]
+    fn render_template_is_single_pass_and_immune_to_injected_placeholders() {
+        let rendered = render_template(
+            "Report: {{report}}\nVerdict: {{verdict}}",
+            &[("report", "Look at {{verdict}} literally"), ("verdict", "ACCEPT")],
+        );
+        assert_eq!(rendered, "Report: Look at {{verdict}} literally\nVerdict: ACCEPT");
+    }
+}

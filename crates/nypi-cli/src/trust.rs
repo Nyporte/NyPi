@@ -8,8 +8,7 @@ use std::path::Path;
 use nypi_core::config::Paths;
 use nypi_core::trust::{Trust, TrustStore};
 
-const WHY: &str =
-    "It can turn approvals off, add programs as tools, start MCP servers, and add specialists and skills.";
+const WHY: &str = "It can add programs as tools, start MCP servers, and add specialists and skills.";
 
 /// What applies to `cwd` and why.
 pub fn status(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {

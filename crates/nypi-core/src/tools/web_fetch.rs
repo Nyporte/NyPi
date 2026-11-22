@@ -6,7 +6,9 @@
 //! prompt: GET only; `https://` only; no user name, password, or `cred://` handle in the URL;
 //! the host is looked up first and every address it has must be public unicast (no loopback,
 //! private, link-local or cloud metadata, shared, multicast, documentation, or reserved range,
-//! and an IPv4-mapped IPv6 address is judged by its IPv4), and the request is then pinned to
+//! and an IPv4-mapped IPv6 address is judged by its IPv4; when a local TUN proxy returns a
+//! `198.18.0.0/15` Fake-IP for a domain name, public DNS-over-HTTPS must first confirm its real
+//! A/AAAA records are public unicast), and the request is then pinned to
 //! the addresses that were checked, so a second lookup cannot answer differently (DNS
 //! rebinding). Redirects are followed by hand, at most three, each hop checked again in full.
 //! No proxy, no cookies, no credentials: only `User-Agent` and `Accept` are sent. A call has a
@@ -36,6 +38,9 @@ pub const WORKER_MAX_CHARS: usize = 24_000;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const ACCEPT_VALUE: &str = "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5";
+const DOH_ACCEPT: &str = "application/dns-json";
+const DOH_TIMEOUT: Duration = Duration::from_millis(1200);
+const DOH_MAX_BYTES: usize = 64 * 1024;
 
 pub struct WebFetchTool {
     timeout: Duration,
@@ -44,17 +49,40 @@ pub struct WebFetchTool {
     /// Tests only: `http://` and loopback addresses at the origin the call began at, so a test
     /// can serve the pages itself. Nothing outside this file can set it.
     allow_loopback_http: bool,
+    #[cfg(test)]
+    fake_ip_test: Option<FakeIpTest>,
+}
+
+#[cfg(test)]
+struct FakeIpTest {
+    local_dns: Vec<IpAddr>,
+    doh_urls: Vec<String>,
+    dial: Option<SocketAddr>,
 }
 
 impl WebFetchTool {
     /// Chat's instance (3.5 seconds, 6,000 characters).
     pub fn for_chat(scrubber: Arc<LiveScrubber>) -> WebFetchTool {
-        WebFetchTool { timeout: CHAT_TIMEOUT, max_chars: CHAT_MAX_CHARS, scrubber, allow_loopback_http: false }
+        WebFetchTool {
+            timeout: CHAT_TIMEOUT,
+            max_chars: CHAT_MAX_CHARS,
+            scrubber,
+            allow_loopback_http: false,
+            #[cfg(test)]
+            fake_ip_test: None,
+        }
     }
 
     /// A worker's instance (15 seconds, 24,000 characters).
     pub fn for_worker(scrubber: Arc<LiveScrubber>) -> WebFetchTool {
-        WebFetchTool { timeout: WORKER_TIMEOUT, max_chars: WORKER_MAX_CHARS, scrubber, allow_loopback_http: false }
+        WebFetchTool {
+            timeout: WORKER_TIMEOUT,
+            max_chars: WORKER_MAX_CHARS,
+            scrubber,
+            allow_loopback_http: false,
+            #[cfg(test)]
+            fake_ip_test: None,
+        }
     }
 }
 
@@ -136,7 +164,7 @@ impl WebFetchTool {
             if let Some(why) = refused(&url, self.allow_loopback_http) {
                 return Err(why);
             }
-            let (domain, addresses) = resolve(&url, loopback).await?;
+            let (domain, addresses) = self.resolve(&url, loopback).await?;
             let mut client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -263,39 +291,229 @@ fn url_rest(url: &Url) -> String {
     url.as_str().split_once("://").map(|(_, rest)| rest.to_string()).unwrap_or_default()
 }
 
-/// Every address `url`'s host has, once each is known to be public (or loopback, when
-/// `loopback` allows it), with the port the request goes to; and the host's name, when it is a
-/// name and not an address, for the request to be pinned to those addresses.
-async fn resolve(url: &Url, loopback: bool) -> Result<(Option<String>, Vec<SocketAddr>), String> {
-    let port = url.port_or_known_default().unwrap_or(443);
-    // The URL parser has already put an address literal in its one canonical form.
-    let Some(host) = url.host_str() else { return Err(format!("{url} names no host")) };
-    let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    let (domain, addresses): (Option<String>, Vec<SocketAddr>) = match literal.parse::<IpAddr>() {
-        Ok(ip) => (None, vec![SocketAddr::new(ip, port)]),
-        Err(_) => {
-            let found = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|error| format!("{host} could not be looked up: {error}"))?;
-            (Some(host.to_string()), found.collect())
+impl WebFetchTool {
+    /// Every address `url`'s host has, once each is known to be public (or loopback, when
+    /// `loopback` allows it), with the port the request goes to; and the host's name, when it is a
+    /// name and not an address, for the request to be pinned to those addresses.
+    async fn resolve(&self, url: &Url, loopback: bool) -> Result<(Option<String>, Vec<SocketAddr>), String> {
+        let port = url.port_or_known_default().unwrap_or(443);
+        // The URL parser has already put an address literal in its one canonical form.
+        let Some(host) = url.host_str() else { return Err(format!("{url} names no host")) };
+        let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let (domain, addresses): (Option<String>, Vec<SocketAddr>) = match literal.parse::<IpAddr>() {
+            Ok(ip) => (None, vec![SocketAddr::new(ip, port)]),
+            Err(_) => {
+                let found = self.lookup_domain(host, port).await?;
+                (Some(host.to_string()), found)
+            }
+        };
+        if addresses.is_empty() {
+            return Err(format!("{host} has no address"));
         }
-    };
-    if addresses.is_empty() {
-        return Err(format!("{host} has no address"));
+        let mut saw_fake_ip = false;
+        for address in &addresses {
+            let ip = address.ip();
+            if loopback && ip.is_loopback() {
+                continue;
+            }
+            if domain.is_some() && is_fake_ip(ip) {
+                saw_fake_ip = true;
+                continue;
+            }
+            if let Some(kind) = non_public(ip) {
+                return Err(format!(
+                    "{host} is at {ip}, a {kind} address; web_fetch reads only the public internet. Something on this \
+                     network or device is a worker's to look at."
+                ));
+            }
+        }
+        if saw_fake_ip {
+            self.verify_public_dns(host).await?;
+        }
+        #[cfg(test)]
+        let addresses = match self.fake_ip_test.as_ref().and_then(|test| test.dial) {
+            Some(dial) if domain.is_some() => vec![dial],
+            _ => addresses,
+        };
+        Ok((domain, addresses))
     }
-    for address in &addresses {
-        let ip = address.ip();
-        if loopback && ip.is_loopback() {
-            continue;
+
+    async fn lookup_domain(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        #[cfg(test)]
+        if let Some(test) = &self.fake_ip_test {
+            return Ok(test.local_dns.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
         }
-        if let Some(kind) = non_public(ip) {
+        let found = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|error| format!("{host} could not be looked up: {error}"))?;
+        Ok(found.collect())
+    }
+
+    /// Confirm through public DNS-over-HTTPS that `host` resolves only to public unicast A/AAAA
+    /// addresses before allowing a connection through a local TUN proxy's `198.18.0.0/15` Fake-IP.
+    async fn verify_public_dns(&self, host: &str) -> Result<(), String> {
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
             return Err(format!(
-                "{host} is at {ip}, a {kind} address; web_fetch reads only the public internet. Something on this \
-                 network or device is a worker's to look at."
+                "{host} is a loopback name; web_fetch reads only the public internet. Something on this network or \
+                 device is a worker's to look at."
             ));
         }
+        if lower.ends_with(".local") {
+            return Err(format!(
+                "{host} is a link-local name; web_fetch reads only the public internet. Something on this network or \
+                 device is a worker's to look at."
+            ));
+        }
+        #[cfg(test)]
+        if let Some(test) = &self.fake_ip_test {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .referer(false)
+                .timeout(DOH_TIMEOUT)
+                .build()
+                .map_err(|error| format!("web_fetch DNS check could not start: {error}"))?;
+            return verify_against_doh(&client, &test.doh_urls, host).await;
+        }
+        let client = doh_client()?;
+        let endpoints: Vec<String> = DOH_RESOLVERS.iter().map(|resolver| resolver.url.to_string()).collect();
+        verify_against_doh(client, &endpoints, host).await
     }
-    Ok((domain, addresses))
+}
+
+struct DohResolver {
+    url: &'static str,
+    domain: &'static str,
+    addr: SocketAddr,
+}
+
+const DOH_RESOLVERS: [DohResolver; 2] = [
+    DohResolver {
+        url: "https://cloudflare-dns.com/dns-query",
+        domain: "cloudflare-dns.com",
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+    },
+    DohResolver {
+        url: "https://dns.alidns.com/resolve",
+        domain: "dns.alidns.com",
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 443),
+    },
+];
+
+fn doh_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .referer(false)
+                .timeout(DOH_TIMEOUT)
+                .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")));
+            for resolver in &DOH_RESOLVERS {
+                builder = builder.resolve_to_addrs(resolver.domain, &[resolver.addr]);
+            }
+            builder.build().map_err(|error| format!("web_fetch DNS check could not start: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[derive(serde::Deserialize)]
+struct DohMessage {
+    #[serde(rename = "Status")]
+    status: u32,
+    #[serde(rename = "Answer", default)]
+    answer: Option<Vec<DohRecord>>,
+}
+
+#[derive(serde::Deserialize)]
+struct DohRecord {
+    #[serde(rename = "type")]
+    rr_type: u16,
+    data: String,
+}
+
+enum DohOutcome {
+    Authoritative(Result<(), String>),
+    Retryable(String),
+}
+
+async fn verify_against_doh(client: &reqwest::Client, endpoints: &[String], host: &str) -> Result<(), String> {
+    let mut last_error = String::from("no DNS-over-HTTPS resolver configured");
+    for endpoint in endpoints {
+        match check_doh_endpoint(client, endpoint, host).await {
+            DohOutcome::Authoritative(result) => return result,
+            DohOutcome::Retryable(why) => last_error = why,
+        }
+    }
+    Err(format!("{host} returned a local Fake-IP and its public DNS could not be verified ({last_error})"))
+}
+
+async fn check_doh_endpoint(client: &reqwest::Client, endpoint: &str, host: &str) -> DohOutcome {
+    let (v4, v6) = tokio::join!(doh_query(client, endpoint, host, 1), doh_query(client, endpoint, host, 28));
+    let (v4, v6) = match (v4, v6) {
+        (Ok(v4), Ok(v6)) => (v4, v6),
+        (Err(why), _) | (_, Err(why)) => return DohOutcome::Retryable(why),
+    };
+    if v4.status == 3 || v6.status == 3 {
+        return DohOutcome::Authoritative(Err(format!(
+            "{host} has no public DNS record; web_fetch reads only the public internet. Something on this network or \
+             device is a worker's to look at."
+        )));
+    }
+    if v4.status != 0 || v6.status != 0 {
+        return DohOutcome::Retryable(format!("DNS status {}/{}", v4.status, v6.status));
+    }
+    let mut public_ips = 0usize;
+    for record in v4.answer.into_iter().flatten().chain(v6.answer.into_iter().flatten()) {
+        if record.rr_type != 1 && record.rr_type != 28 {
+            continue;
+        }
+        let Ok(ip) = record.data.trim().parse::<IpAddr>() else {
+            return DohOutcome::Authoritative(Err(format!(
+                "{host} returned an invalid DNS address ({}); web_fetch refused it",
+                record.data
+            )));
+        };
+        if let Some(kind) = non_public(ip) {
+            return DohOutcome::Authoritative(Err(format!(
+                "{host} is at {ip}, a {kind} address; web_fetch reads only the public internet. Something on this \
+                 network or device is a worker's to look at."
+            )));
+        }
+        public_ips += 1;
+    }
+    if public_ips == 0 {
+        return DohOutcome::Authoritative(Err(format!(
+            "{host} has no public A or AAAA address; web_fetch reads only the public internet."
+        )));
+    }
+    DohOutcome::Authoritative(Ok(()))
+}
+
+async fn doh_query(client: &reqwest::Client, endpoint: &str, host: &str, rr_type: u16) -> Result<DohMessage, String> {
+    let mut query = Url::parse(endpoint).map_err(|error| format!("invalid DoH URL: {error}"))?;
+    query.query_pairs_mut().append_pair("name", host).append_pair("type", &rr_type.to_string());
+    let response = client.get(query).header(ACCEPT, DOH_ACCEPT).send().await.map_err(|error| describe(&error))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let (body, cut) = read_limited(response, DOH_MAX_BYTES).await?;
+    if cut {
+        return Err("DoH response too large".into());
+    }
+    serde_json::from_slice(&body).map_err(|error| format!("invalid DoH JSON: {error}"))
+}
+
+/// Whether `ip` is in RFC 2544's `198.18.0.0/15` benchmarking block, which transparent TUN
+/// proxies in Fake-IP mode return for domain lookups so they can route the socket by domain.
+fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => (u32::from(v4) & 0xfffe_0000) == u32::from(Ipv4Addr::new(198, 18, 0, 0)),
+        IpAddr::V6(_) => false,
+    }
 }
 
 /// What kind of address `ip` is when it is not public unicast, or None when it is. This is the
@@ -392,10 +610,14 @@ fn describe(error: &reqwest::Error) -> String {
 }
 
 /// The body, at most `MAX_BODY_BYTES` of it, and whether there was more.
-async fn read_body(mut response: reqwest::Response) -> Result<(Vec<u8>, bool), String> {
+async fn read_body(response: reqwest::Response) -> Result<(Vec<u8>, bool), String> {
+    read_limited(response, MAX_BODY_BYTES).await
+}
+
+async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| describe(&error))? {
-        let room = MAX_BODY_BYTES - body.len();
+        let room = limit - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
             return Ok((body, true));
@@ -522,7 +744,7 @@ mod tests {
 
     /// A tool against a server this test runs, on loopback.
     fn local(scrubber: Arc<LiveScrubber>, timeout: Duration) -> WebFetchTool {
-        WebFetchTool { timeout, max_chars: WORKER_MAX_CHARS, scrubber, allow_loopback_http: true }
+        WebFetchTool { timeout, max_chars: WORKER_MAX_CHARS, scrubber, allow_loopback_http: true, fake_ip_test: None }
     }
 
     fn unscrubbed() -> Arc<LiveScrubber> {
@@ -677,6 +899,7 @@ mod tests {
             ("https://127.0.0.1/", "loopback"),
             ("https://10.0.0.1/", "private"),
             ("https://169.254.169.254/latest/meta-data/", "link-local"),
+            ("https://198.18.0.1/", "benchmarking"),
             ("https://100.100.100.100/", "shared"),
             ("https://[::1]/", "loopback"),
             ("https://[fe80::1]/", "link-local"),
@@ -823,5 +1046,109 @@ mod tests {
         assert_eq!(html_to_text("a &amp;amp; b &unknown; &#0; c"), "a &amp; b &unknown; &#0; c");
         assert_eq!(html_to_text("x < y and y > z"), "x < y and y > z", "a bare < is text, not a tag");
         assert_eq!(html_to_text("<td>1</td><td>2</td>"), "1 2");
+    }
+
+    #[tokio::test]
+    async fn fake_ip_domains_are_verified_through_public_doh_before_fetching() {
+        let (origin_base, origin_asked) = serve(|_| ok("application/json", r#"{"forecast":"sunny"}"#)).await;
+        let origin_addr: SocketAddr = origin_base.strip_prefix("http://").unwrap().parse().unwrap();
+
+        let (broken_doh, _) = serve(|_| Reply {
+            head: "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain".into(),
+            ..ok("", "down")
+        })
+        .await;
+        let (doh_base, doh_asked) = serve(|path| {
+            if path.contains("name=weather.example.com") && path.contains("type=1") {
+                ok(
+                    "application/dns-json",
+                    r#"{"Status":0,"Question":{"name":"weather.example.com.","type":1},"Answer":[
+                        {"name":"weather.example.com.","type":5,"TTL":300,"data":"edge.example.com."},
+                        {"name":"edge.example.com.","type":1,"TTL":60,"data":"93.184.216.34"}
+                    ]}"#,
+                )
+            } else if path.contains("name=weather.example.com") && path.contains("type=28") {
+                ok("application/dns-json", r#"{"Status":0,"Answer":null}"#)
+            } else if path.contains("name=metadata.example.com") && path.contains("type=1") {
+                ok(
+                    "application/dns-json",
+                    r#"{"Status":0,"Answer":[{"name":"metadata.example.com.","type":1,"TTL":10,"data":"169.254.169.254"}]}"#,
+                )
+            } else if path.contains("name=ula.example.com") && path.contains("type=1") {
+                ok(
+                    "application/dns-json",
+                    r#"{"Status":0,"Answer":[{"name":"ula.example.com.","type":1,"TTL":10,"data":"93.184.216.34"}]}"#,
+                )
+            } else if path.contains("name=ula.example.com") && path.contains("type=28") {
+                ok(
+                    "application/dns-json",
+                    r#"{"Status":0,"Answer":[{"name":"ula.example.com.","type":28,"TTL":10,"data":"fd00::1"}]}"#,
+                )
+            } else if path.contains("name=intranet.example.com") {
+                ok("application/dns-json", r#"{"Status":3}"#)
+            } else {
+                ok("application/dns-json", r#"{"Status":0}"#)
+            }
+        })
+        .await;
+        let (backup_doh, backup_asked) = serve(|_| {
+            ok(
+                "application/dns-json",
+                r#"{"Status":0,"Answer":[{"name":"any.example.com.","type":1,"TTL":60,"data":"93.184.216.34"}]}"#,
+            )
+        })
+        .await;
+
+        // A retryable transport/5xx error falls back to the next DoH resolver; CNAMEs and null
+        // AAAA answers pass once a real public unicast record is confirmed.
+        let tool = WebFetchTool {
+            fake_ip_test: Some(FakeIpTest {
+                local_dns: vec!["198.18.0.25".parse().unwrap()],
+                doh_urls: vec![format!("{broken_doh}/dns-query"), format!("{doh_base}/resolve")],
+                dial: Some(origin_addr),
+            }),
+            ..local(unscrubbed(), Duration::from_secs(5))
+        };
+        let (text, failed) = fetch(&tool, "http://weather.example.com/v1").await;
+        assert!(!failed && text.contains(r#"{"forecast":"sunny"}"#), "{text}");
+        assert_eq!(origin_asked.lock().unwrap().len(), 1);
+
+        // Authoritative non-public answers (v4 or v6) and NXDOMAIN are refused at once without
+        // consulting a fallback resolver or dialing the origin.
+        let strict = WebFetchTool {
+            fake_ip_test: Some(FakeIpTest {
+                local_dns: vec!["198.18.0.25".parse().unwrap()],
+                doh_urls: vec![format!("{doh_base}/resolve"), format!("{backup_doh}/dns-query")],
+                dial: Some(origin_addr),
+            }),
+            ..local(unscrubbed(), Duration::from_secs(5))
+        };
+        for (url, expected) in [
+            ("http://metadata.example.com/", "link-local (cloud metadata)"),
+            ("http://ula.example.com/", "unique-local"),
+            ("http://intranet.example.com/", "no public DNS record"),
+            ("http://txt-only.example.com/", "no public A or AAAA address"),
+            ("http://router.local/", "link-local name"),
+            ("http://dev.localhost/", "loopback name"),
+        ] {
+            let (text, failed) = fetch(&strict, url).await;
+            assert!(failed && text.contains(expected), "{url}: {text}");
+        }
+        assert!(backup_asked.lock().unwrap().is_empty(), "authoritative refusals never fall back");
+        assert_eq!(origin_asked.lock().unwrap().len(), 1, "refused domains never dial the origin");
+
+        // Mixed Fake-IP + private local DNS is refused before any DoH query runs.
+        doh_asked.lock().unwrap().clear();
+        let mixed = WebFetchTool {
+            fake_ip_test: Some(FakeIpTest {
+                local_dns: vec!["198.18.0.25".parse().unwrap(), "10.0.0.5".parse().unwrap()],
+                doh_urls: vec![format!("{doh_base}/resolve")],
+                dial: Some(origin_addr),
+            }),
+            ..local(unscrubbed(), Duration::from_secs(5))
+        };
+        let (text, failed) = fetch(&mixed, "http://weather.example.com/v1").await;
+        assert!(failed && text.contains("10.0.0.5, a private address"), "{text}");
+        assert!(doh_asked.lock().unwrap().is_empty(), "rejected before DoH");
     }
 }

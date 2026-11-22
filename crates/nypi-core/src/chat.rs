@@ -41,7 +41,6 @@ use crate::runtime::{RunOutcome, Runtime};
 use crate::task_pool::TaskPool;
 use crate::worker::{self, WorkerEvent, WorkerHandle};
 
-const CHAT_PROMPT: &str = include_str!("../prompts/chat.md");
 /// The module name on pulses chat publishes.
 pub const CHAT_MODULE: &str = "chat";
 /// A long worker report is cut to this many characters in chat's context; the user saw all of it.
@@ -279,6 +278,19 @@ pub fn start(
         temperature: None,
         session_id: None,
     };
+    let principal_live = {
+        let alerts = runtime.inspector();
+        crate::principal::PrincipalLive {
+            settings: runtime.live_settings(),
+            models: runtime.registry.clone(),
+            started: (settings.principal.model.clone(), runtime.model().reference()),
+            on: principal_config.model.reference(),
+            cursor: Default::default(),
+            warn: Arc::new(move |warning| {
+                alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning))
+            }),
+        }
+    };
     let self_prompt = std::fs::read_to_string(runtime.paths.self_prompt(&settings.agent_name)).unwrap_or_default();
     let channel = runtime.channel().to_string();
     let bus = runtime.pulses().clone();
@@ -290,6 +302,7 @@ pub fn start(
     let portrait_file = crate::portrait::Portrait::new(runtime.paths.portrait());
     let vault = runtime.vault().cloned();
     let paths = runtime.paths.clone();
+    let (live_settings, models) = (runtime.live_settings(), runtime.registry.clone());
     let place = runtime.place().clone();
     // One scrubber for both planes, current with the store (decision D87).
     let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
@@ -339,6 +352,7 @@ pub fn start(
     let principal_api = principal_config.model.api;
     let principal = crate::principal::start(crate::principal::PrincipalParts {
         config: principal_config,
+        live: Some(principal_live),
         store_tools,
         pool: pool.clone(),
         started: started.clone(),
@@ -444,7 +458,12 @@ pub fn start(
         }
     });
     let mut module = Module {
-        base_prompt: base_prompt(&settings, &self_prompt),
+        base_prompt: BasePrompt {
+            book: crate::prompt_book::PromptBook::new(&paths),
+            agent_name: settings.agent_name.clone(),
+            user_ref: user_ref(&settings),
+            self_prompt,
+        },
         history: settings.chat.history_messages.max(4),
         channel,
         bus,
@@ -469,6 +488,9 @@ pub fn start(
         scrubber,
         board,
         preempted: Arc::default(),
+        live_settings,
+        live_cursor: Default::default(),
+        models,
     };
     tokio::spawn(async move {
         // What the user sent and no turn has taken yet, and stimuli a message stopped.
@@ -598,7 +620,8 @@ async fn run_agent(agent: &mut Agent, prompts: Option<Vec<Message>>, tx: &EventS
 }
 
 struct Module {
-    base_prompt: String,
+    /// Read again at every turn, so a prompt saved on the board applies from the next one (D106).
+    base_prompt: BasePrompt,
     history: usize,
     channel: String,
     bus: PulseBus,
@@ -630,6 +653,9 @@ struct Module {
     board: Option<Arc<crate::board_link::BoardLink>>,
     /// Set when a user message stopped the unseen turn under way.
     preempted: Arc<AtomicBool>,
+    live_settings: Arc<crate::live_settings::LiveSettings>,
+    live_cursor: crate::live_settings::LiveCursor,
+    models: nypi_ai::models::ModelRegistry,
 }
 
 /// One turn of chat's, as `chat/turns.jsonl` keeps it (decision D84).
@@ -651,6 +677,25 @@ pub struct TurnRecord {
     pub skipped: bool,
     pub tokens: u64,
     pub cost: f64,
+    /// How the turn's model calls were spent (decision D107): the model, the turn's time from
+    /// its first message to its log line, and the tokens as the provider bills them (`input`
+    /// is what was not read from its cache). Zero in turns logged before D107.
+    pub model: String,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// When a message was made, in milliseconds since the epoch.
+pub(crate) fn message_time(message: &Message) -> i64 {
+    match message {
+        Message::System(m) => m.timestamp,
+        Message::User(m) => m.timestamp,
+        Message::Assistant(m) => m.timestamp,
+        Message::ToolResult(m) => m.timestamp,
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -781,12 +826,32 @@ impl Module {
 
     /// The system prompt for a turn: who chat is, the portrait, where the user is, the devices,
     /// and what is being worked on.
+    /// Before a turn: the system prompt as it reads now, and the model and thinking level the
+    /// settings chose since the last turn (decision D106). Turning chat on or off still takes
+    /// a restart: a `chat.model` taken out keeps the model chat has.
+    fn prepare(&mut self, agent: &mut Agent) {
+        if let Some(warning) = crate::live_settings::follow(
+            &mut agent.config,
+            &self.live_settings,
+            &mut self.live_cursor,
+            &self.models,
+            &self.paths.auth(),
+            ("chat.model", "chat.thinking"),
+        ) {
+            self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
+        }
+        agent.config.system_prompt = self.system_prompt();
+    }
+
     fn system_prompt(&self) -> String {
         let portrait = self
             .portrait_file
             .as_ref()
             .and_then(crate::portrait::Portrait::prompt_section)
-            .map(|p| format!("\n\n<portrait>\n{}\n{p}\n</portrait>", crate::prompt::PORTRAIT_INTRO))
+            .map(|p| {
+                let body = self.base_prompt.book.render("portrait-intro", &[("portrait", &p)]);
+                format!("\n\n<portrait>\n{body}\n</portrait>")
+            })
             .unwrap_or_default();
         let at = self
             .focus
@@ -799,9 +864,12 @@ impl Module {
         let devices = crate::place::devices_section(&here, &self.place.devices())
             .map(|devices| format!("\n\n<devices>\n{devices}\n</devices>"))
             .unwrap_or_default();
+        let (base, warning) = self.base_prompt.render_checked();
+        if let Some(warning) = warning {
+            self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
+        }
         format!(
-            "{}{portrait}{at}{devices}\n\n## Tasks\n{}\n\n## Principal\n{}",
-            self.base_prompt,
+            "{base}{portrait}{at}{devices}\n\n## Tasks\n{}\n\n## Principal\n{}",
             self.pool.describe(None),
             self.principal.status().describe()
         )
@@ -862,7 +930,7 @@ impl Module {
             );
         }
         prompts.push(message);
-        agent.config.system_prompt = self.system_prompt();
+        self.prepare(agent);
 
         let shown = Shown { origin: "the user".into(), gate: None };
         let (added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
@@ -983,9 +1051,9 @@ impl Module {
             PulsePayload::Delegated { delivery: Delivery::Prompt, text: stimulus.headline.clone() },
         );
         *self.cause.lock().unwrap() = Some(cause.clone());
-        agent.config.system_prompt = self.system_prompt();
+        self.prepare(agent);
         let before = agent.messages.clone();
-        let note = Message::user_text(stimulus_note(&stimulus));
+        let note = Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
         let shown = Shown { origin: format!("the Principal: {}", stimulus.headline), gate: Some(Arc::default()) };
         let (added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
         if self.preempted.load(Ordering::SeqCst) {
@@ -1090,10 +1158,21 @@ impl Module {
             }
         }
         let mut thinking = Vec::new();
+        let began = added.iter().map(message_time).filter(|at| *at > 0).min();
+        if let Some(began) = began {
+            record.duration_ms = u64::try_from(nypi_ai::now_ms() - began).unwrap_or(0);
+        }
         for message in added {
             if let Message::Assistant(reply) = message {
                 record.tokens += reply.usage.input + reply.usage.output;
                 record.cost += reply.usage.cost.total;
+                record.input_tokens += reply.usage.input;
+                record.cache_read_tokens += reply.usage.cache_read;
+                record.cache_write_tokens += reply.usage.cache_write;
+                record.output_tokens += reply.usage.output;
+                if !reply.model.is_empty() {
+                    record.model = format!("{}/{}", reply.provider, reply.model);
+                }
                 thinking.extend(reply.content.iter().filter_map(|block| match block {
                     ContentBlock::Thinking { thinking, .. } => Some(thinking.clone()),
                     _ => None,
@@ -1108,23 +1187,25 @@ impl Module {
 }
 
 /// What chat is asked to tell the user, as its turn begins.
-fn stimulus_note(stimulus: &Stimulus) -> String {
-    let facts: Vec<String> = stimulus.must_convey.iter().map(|fact| format!("- {fact}")).collect();
+fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, stimulus: &Stimulus) -> String {
+    let facts: String = stimulus.must_convey.iter().map(|fact| format!("- {fact}")).collect::<Vec<_>>().join("\n");
     let ask = stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {ask}")).unwrap_or_default();
-    let note = stimulus
+    let vault_note = stimulus
         .vault_ref
         .as_ref()
         .map(|note| format!("\nThe details are in the vault at {note}; name it."))
         .unwrap_or_default();
-    format!(
-        "[The Principal asks you to tell the user something ({}, activation {}). This is not the user speaking.]\n\
-         {}\nWhat they must hear:\n{}{ask}{note}\n\nTell them now in Lucia's voice, briefly and naturally, keeping every \
-         fact, number, option, and [tN] citation above. If the conversation has already told them all of it, reply with \
-         exactly SKIP.",
-        stimulus.kind,
-        stimulus.activation,
-        stimulus.headline,
-        facts.join("\n"),
+    prompts.render(
+        "chat-stimulus",
+        &[
+            ("kind", stimulus.kind.as_str()),
+            ("activation", stimulus.activation.as_str()),
+            ("headline", stimulus.headline.as_str()),
+            ("facts", &facts),
+            ("ask", &ask),
+            ("vault_note", &vault_note),
+            ("agent_name", agent_name),
+        ],
     )
 }
 
@@ -1246,17 +1327,26 @@ fn user_ref(settings: &Settings) -> String {
     }
 }
 
-fn base_prompt(settings: &Settings, self_prompt: &str) -> String {
-    let mut prompt = CHAT_PROMPT
-        .replace("{{agent_name}}", &settings.agent_name)
-        .replace("{{user_ref}}", &user_ref(settings))
-        .trim()
-        .to_string();
-    if !self_prompt.trim().is_empty() {
-        prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self_prompt.trim()));
+/// Chat's charter, who Lucia is, and the date: the head of its system prompt.
+struct BasePrompt {
+    book: crate::prompt_book::PromptBook,
+    agent_name: String,
+    user_ref: String,
+    self_prompt: String,
+}
+
+impl BasePrompt {
+    fn render_checked(&self) -> (String, Option<String>) {
+        let (rendered, warning) = self
+            .book
+            .render_checked("chat", &[("agent_name", self.agent_name.as_str()), ("user_ref", self.user_ref.as_str())]);
+        let mut prompt = rendered.trim().to_string();
+        if !self.self_prompt.trim().is_empty() {
+            prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self.self_prompt.trim()));
+        }
+        prompt.push_str(&format!("\n\nToday is {}.", chrono::Local::now().format("%Y-%m-%d %A")));
+        (prompt, warning)
     }
-    prompt.push_str(&format!("\n\nToday is {}.", chrono::Local::now().format("%Y-%m-%d %A")));
-    prompt
 }
 
 fn result_note(pulse: crate::pulse::Pulse) -> Option<Message> {
@@ -1335,6 +1425,31 @@ fn trim_history(messages: &mut Vec<Message>, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn logged before decision D107 reads with its spending at zero; a new one keeps
+    /// the model, the time, and the tokens as the provider billed them.
+    #[test]
+    fn turns_from_before_the_spending_fields_still_read() {
+        let old: TurnRecord =
+            serde_json::from_str(r#"{"turnId":"c-1","origin":"userSay","replyText":"hi","tokens":40,"cost":0.1}"#)
+                .unwrap();
+        assert_eq!((old.tokens, old.input_tokens, old.duration_ms, old.model.as_str()), (40, 0, 0, ""));
+        let new = TurnRecord {
+            model: "faux/faux-1".into(),
+            duration_ms: 950,
+            input_tokens: 12,
+            cache_read_tokens: 3000,
+            cache_write_tokens: 100,
+            output_tokens: 28,
+            ..old
+        };
+        let line = serde_json::to_string(&new).unwrap();
+        let back: TurnRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (back.model.as_str(), back.duration_ms, back.input_tokens, back.cache_read_tokens, back.output_tokens),
+            ("faux/faux-1", 950, 12, 3000, 28)
+        );
+    }
 
     /// A stimulus's reply is held only while it could still be `SKIP` (decision D101).
     #[test]

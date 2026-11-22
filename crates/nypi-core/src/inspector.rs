@@ -4,10 +4,11 @@
 //! agent cannot modify it (docs/architecture.md §3.5).
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Paths;
+use crate::guardian::{ApprovalOrigin, ExternalApprovalRequest, Guardian, ReviewInput, Verdict};
 use crate::protected::{Protected, lexical_path, real_path};
 use crate::pulse::{Pulse, PulseId, PulseTap};
 
@@ -68,6 +70,8 @@ pub struct ApprovalSettings {
     pub tools: Vec<String>,
     /// Deny when nobody answers within this many seconds.
     pub timeout_seconds: u64,
+    /// The reviewer that answers what is plainly safe before the user is asked (decision D109).
+    pub guardian: crate::guardian::GuardianSettings,
     /// Credentials `http_request` may use unasked: a secret's scope, and the hosts it is trusted
     /// for (`"github": ["api.github.com"]`; `*.example.com` covers a domain). Any other use of a
     /// credential is asked about, whatever `mode` says (decision D77).
@@ -80,7 +84,10 @@ impl Default for ApprovalSettings {
             mode: ApprovalMode::Risky,
             commands: Vec::new(),
             tools: Vec::new(),
-            timeout_seconds: 900,
+            // Three minutes: long enough to answer from a phone, short enough that a task
+            // waiting on a question nobody saw does not hold its place for a quarter of an hour.
+            timeout_seconds: 180,
+            guardian: Default::default(),
             trusted_credentials: Default::default(),
         }
     }
@@ -162,6 +169,17 @@ enum Decision {
     Deny(Option<String>),
 }
 
+/// The answer to an approval request from outside NyPi's own tool loop (decision D109).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalDecision {
+    Approve,
+    /// Refused, with what the asking agent is told.
+    Deny(String),
+}
+
+/// Tool calls remembered for the approval reviewer's view of what led to a request.
+const RECENT_STEPS: usize = 8;
+
 pub struct Inspector {
     audit_dir: PathBuf,
     session_id: Mutex<String>,
@@ -189,6 +207,14 @@ pub struct Inspector {
     /// Tools a trusted folder on another device asks approval for while the run works there
     /// (decision D91): added to the hub's list, never taking anything from it.
     added_tools: std::sync::RwLock<globset::GlobSet>,
+    /// Answers what is plainly safe before the user is asked (decision D109).
+    guardian: std::sync::RwLock<Option<Arc<Guardian>>>,
+    /// The task of the run under way, as the reviewer is shown it.
+    task_context: Mutex<String>,
+    /// The run's last tool calls, oldest first, as the reviewer is shown them.
+    recent: Mutex<VecDeque<String>>,
+    /// Reviews under way: a run waiting on the reviewer is not stuck either.
+    reviewing: AtomicUsize,
 }
 
 /// Where a call of a tool with these arguments is carried out, when not at the runtime's own
@@ -241,7 +267,26 @@ impl Inspector {
             router: Mutex::new(None),
             judges: Mutex::new(HashMap::new()),
             added_tools: std::sync::RwLock::new(globset::GlobSet::empty()),
+            guardian: std::sync::RwLock::new(None),
+            task_context: Mutex::new(String::new()),
+            recent: Mutex::new(VecDeque::new()),
+            reviewing: AtomicUsize::new(0),
         }
+    }
+
+    /// Have `guardian` answer approval requests before the user is asked (decision D109).
+    pub fn set_guardian(&self, guardian: Arc<Guardian>) {
+        *self.guardian.write().unwrap() = Some(guardian);
+    }
+
+    /// The task the reviewer is shown with each request, until the next run sets another.
+    pub fn set_task_context(&self, task: &str) {
+        *self.task_context.lock().unwrap() = task.trim().to_string();
+        self.recent.lock().unwrap().clear();
+    }
+
+    pub fn approval_timeout(&self) -> Duration {
+        self.approval_timeout
     }
 
     /// Ask approval for these tool globs too, until the next call replaces them (an empty list
@@ -311,7 +356,7 @@ impl Inspector {
 
     /// Whether a call is waiting for the user's answer: a run that waits for a person is not stuck.
     pub fn is_asking(&self) -> bool {
-        !self.pending.lock().unwrap().is_empty()
+        !self.pending.lock().unwrap().is_empty() || self.reviewing.load(Ordering::SeqCst) > 0
     }
 
     /// The requests waiting now, as `Waiting` events (for a listener that just arrived).
@@ -361,13 +406,12 @@ impl Inspector {
             Some(approver) => approver.send(Approval::Asked(request)).is_ok(),
             None => false,
         };
+        // Whatever ends the wait (an answer, the timeout, or the asking run being stopped, which
+        // drops this future), every interface showing the question is told it is gone.
+        let mut closing = Closing { inspector: self, id, sent, approved: false };
         let decision = self.wait(tool, sent || listened, answer).await;
-        self.pending.lock().unwrap().remove(&id);
-        self.notify(ApprovalEvent::Closed { id: id.clone() });
-        if sent && let Some(approver) = self.approver.lock().unwrap().as_ref() {
-            let approved = matches!(decision, Decision::Approve);
-            let _ = approver.send(Approval::Closed { id, approved });
-        }
+        closing.approved = matches!(decision, Decision::Approve);
+        drop(closing);
         decision
     }
 
@@ -388,6 +432,10 @@ impl Inspector {
             Ok(Err(_)) => Decision::Deny(None),
             Err(_) => {
                 let why = format!("no answer within {} s", self.approval_timeout.as_secs());
+                self.record(
+                    "approval",
+                    json!({ "timedOut": true, "approved": false, "tool": tool, "afterSeconds": self.approval_timeout.as_secs() }),
+                );
                 self.alert(Alert::new(AlertLevel::Warning, format!("Approval for {tool} timed out; denied")));
                 Decision::Deny(Some(why))
             }
@@ -411,6 +459,7 @@ impl Inspector {
     /// final message and the tool's end carry the same content (a progress bar's partial output
     /// grows with every redraw, and each would be written whole).
     pub fn record_event(&self, event: &AgentEvent) {
+        self.remember_step(event);
         if streaming(event) {
             return;
         }
@@ -543,7 +592,20 @@ impl ToolHooks for Inspector {
             "approval",
             json!({ "request": { "callId": call.id, "tool": call.name, "summary": summary, "reason": reason } }),
         );
-        let decision = self.ask(&call.name, summary, reason.clone()).await;
+        let cwd = elsewhere.map(|target| target.folder.clone()).unwrap_or_else(|| guard.cwd.clone());
+        let decision = self
+            .review_and_ask(Review {
+                origin: &ApprovalOrigin::Nypi,
+                call_id: &call.id,
+                tool: &call.name,
+                kind: "",
+                summary,
+                arguments: judged_arguments,
+                locations: &[],
+                reason: reason.clone(),
+                cwd: &cwd,
+            })
+            .await;
         let (approved, note) = match &decision {
             Decision::Approve => (true, None),
             Decision::Deny(note) => (false, note.clone()),
@@ -561,6 +623,197 @@ impl ToolHooks for Inspector {
             ),
             terminate: false,
         })
+    }
+}
+
+/// Closes a question when its wait ends, however it ends.
+struct Closing<'a> {
+    inspector: &'a Inspector,
+    id: String,
+    sent: bool,
+    approved: bool,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        let inspector = self.inspector;
+        inspector.pending.lock().unwrap().remove(&self.id);
+        inspector.notify(ApprovalEvent::Closed { id: self.id.clone() });
+        if self.sent
+            && let Some(approver) = inspector.approver.lock().unwrap().as_ref()
+        {
+            let _ = approver.send(Approval::Closed { id: self.id.clone(), approved: self.approved });
+        }
+    }
+}
+
+/// Counts a review under way for `is_asking`, until dropped.
+struct Reviewing<'a>(&'a AtomicUsize);
+
+impl Drop for Reviewing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One request on its way through the reviewer to the user.
+struct Review<'a> {
+    origin: &'a ApprovalOrigin,
+    call_id: &'a str,
+    tool: &'a str,
+    kind: &'a str,
+    summary: String,
+    arguments: &'a Value,
+    locations: &'a [String],
+    /// Why NyPi's rules (or the asking agent's) ask.
+    reason: String,
+    cwd: &'a Path,
+}
+
+impl Inspector {
+    /// Remember a tool call for the reviewer's view of the run.
+    fn remember_step(&self, event: &AgentEvent) {
+        let line = match event {
+            AgentEvent::ToolExecutionStart { tool_name, arguments, .. } => {
+                let summary: String = call_summary(tool_name, arguments).chars().take(160).collect();
+                format!("{tool_name} {summary}")
+            }
+            AgentEvent::ToolExecutionEnd { tool_name, output, .. } => {
+                format!("{tool_name} {}", if output.is_error { "failed" } else { "ended" })
+            }
+            _ => return,
+        };
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back(line);
+        while recent.len() > RECENT_STEPS {
+            recent.pop_front();
+        }
+    }
+
+    /// The two stages after the guard (decision D109): the reviewer answers what is plainly safe
+    /// and part of the task; anything else, and any failure of the reviewer, is the user's
+    /// question, with the reviewer's reason and the timeout said with it.
+    async fn review_and_ask(&self, review: Review<'_>) -> Decision {
+        let guardian = self.guardian.read().unwrap().clone();
+        let mut note = None;
+        if let Some(guardian) = guardian.filter(|guardian| guardian.enabled()) {
+            self.reviewing.fetch_add(1, Ordering::SeqCst);
+            let counted = Reviewing(&self.reviewing);
+            let task = self.task_context.lock().unwrap().clone();
+            let steps: Vec<String> = self.recent.lock().unwrap().iter().cloned().collect();
+            let cwd = review.cwd.display().to_string();
+            let input = ReviewInput {
+                origin: review.origin,
+                tool: review.tool,
+                kind: review.kind,
+                cwd: &cwd,
+                summary: &review.summary,
+                arguments: review.arguments,
+                locations: review.locations,
+                policy_reason: &review.reason,
+                task_context: &task,
+                recent_steps: &steps,
+            };
+            let reviewed = guardian.review(&input).await;
+            drop(counted);
+            if let Some(reviewed) = reviewed {
+                let (allowed, risk, reason) = match &reviewed.verdict {
+                    Verdict::Allowed { risk, reason } => (true, Some(*risk), reason.clone()),
+                    Verdict::Escalated { risk, reason } => (false, *risk, reason.clone()),
+                };
+                self.record(
+                    "approval",
+                    json!({
+                        "stage": "guardian",
+                        "origin": review.origin,
+                        "callId": review.call_id,
+                        "tool": review.tool,
+                        "summary": review.summary,
+                        "decision": if allowed { "allow" } else { "escalate" },
+                        "risk": risk.map(|risk| risk.as_str()),
+                        "reason": reason,
+                        "model": reviewed.model,
+                        "durationMs": reviewed.duration_ms,
+                        "autoApproved": allowed,
+                    }),
+                );
+                if allowed {
+                    return Decision::Approve;
+                }
+                let risk = risk.map(|risk| format!(", {} risk", risk.as_str())).unwrap_or_default();
+                note = Some(format!(" The approval reviewer sent it to you{risk}: {reason}."));
+            }
+        }
+        let question = format!(
+            "{} {}.{} Denied if not answered within {} s.",
+            review.origin.tag(),
+            review.reason.trim_end_matches('.'),
+            note.unwrap_or_default(),
+            self.approval_timeout.as_secs()
+        );
+        self.ask(review.tool, review.summary, question).await
+    }
+
+    /// Judge an approval request from an agent NyPi does not run itself: an ACP agent's
+    /// `session/request_permission` (decision D109). The guard first, which refuses at once
+    /// what never runs, then the same reviewer and question as for NyPi's own calls.
+    pub async fn approve_external(&self, request: ExternalApprovalRequest) -> ExternalDecision {
+        let kind = request.kind.clone().unwrap_or_default();
+        self.record(
+            "approval",
+            json!({ "request": {
+                "origin": request.origin,
+                "callId": request.call_id,
+                "tool": request.tool,
+                "kind": kind,
+                "summary": request.summary,
+                "reason": request.policy_reason,
+            } }),
+        );
+        if let Some(why) = self.guard.check_external(&kind, &request.arguments, &request.locations) {
+            let message = format!("Inspector blocked {} {} call: {why}", request.origin.tag(), request.tool);
+            self.record(
+                "approval",
+                json!({ "decision": { "callId": request.call_id, "approved": false, "stage": "guard", "note": why } }),
+            );
+            self.alert(Alert::new(AlertLevel::Warning, message.clone()));
+            return ExternalDecision::Deny(format!("{message}. This action is not permitted."));
+        }
+        let decision = self
+            .review_and_ask(Review {
+                origin: &request.origin,
+                call_id: &request.call_id,
+                tool: &request.tool,
+                kind: &kind,
+                summary: request.summary.clone(),
+                arguments: &request.arguments,
+                locations: &request.locations,
+                reason: request.policy_reason.clone(),
+                cwd: &request.cwd,
+            })
+            .await;
+        let (approved, note) = match &decision {
+            Decision::Approve => (true, None),
+            Decision::Deny(note) => (false, note.clone()),
+        };
+        self.record(
+            "approval",
+            json!({ "decision": { "callId": request.call_id, "approved": approved, "note": note } }),
+        );
+        match decision {
+            Decision::Approve => ExternalDecision::Approve,
+            Decision::Deny(note) => ExternalDecision::Deny(
+                note.map(|note| format!("The user did not approve this ({note})."))
+                    .unwrap_or_else(|| "The user did not approve this.".into()),
+            ),
+        }
+    }
+
+    /// Why a call an external agent carried out without asking (it judged it safe itself) is one
+    /// the guard refuses: the caller stops the agent's work and the user is told. The system
+    /// sandbox around the agent has already kept it from what `Protected` names.
+    pub fn refused_unasked(&self, kind: &str, arguments: &Value, locations: &[String]) -> Option<String> {
+        self.guard.check_external(kind, arguments, locations)
     }
 }
 
@@ -636,10 +889,11 @@ impl Guard {
             (
                 // `nypi` by any path, with global flags (and their values) before the subcommand
                 // (decision D99): `~/.nypi/bin/nypi --mode text update` is still NyPi's own.
-                r#"(^|[\s/;&|(`'"])nypi(\s+--?[A-Za-z][\w-]*(=\S+|\s+[^\s\-;&|][^\s;&|]*)?)*\s+(trust|rate|send|attach|node|hub|relay|devices|pair|secrets|supervisor|update)\b"#,
+                r#"(^|[\s/;&|(`'"])nypi(\s+--?[A-Za-z][\w-]*(=\S+|\s+[^\s\-;&|][^\s;&|]*)?)*\s+(trust|rate|send|attach|node|hub|relay|devices|pair|secrets|supervisor|update|acp)\b"#,
                 "deciding what NyPi trusts, rating its work, speaking to the hub as the user, admitting \
                  machines, handling its secrets, starting, stopping, or moving its hub, node, or relay, or \
-                 replacing its own program (`nypi update`), which only the user does",
+                 replacing its own program (`nypi update`), or starting a coding agent outside a task (`nypi acp`), \
+                 which only the user does",
             ),
         ];
         let dangerous_commands = rules.iter().map(|(pattern, why)| (Regex::new(pattern).unwrap(), *why)).collect();
@@ -722,6 +976,61 @@ impl Guard {
             }),
             _ => None,
         }
+    }
+}
+
+impl Guard {
+    /// The guard's rules for an action of an external agent (decision D109), judged by its ACP
+    /// kind as the NyPi tool it is like: a command as `bash`, a change to a path as `write`, a
+    /// read as `read`. Every path it names is checked, and every string argument that holds a
+    /// command, so an agent that names its tools differently is judged the same.
+    pub fn check_external(&self, kind: &str, arguments: &Value, locations: &[String]) -> Option<String> {
+        let mut paths: Vec<String> = locations.to_vec();
+        let mut commands = Vec::new();
+        collect_external(arguments, &mut paths, &mut commands);
+        for command in &commands {
+            if let Some(why) = self.check("bash", &json!({ "command": command })) {
+                return Some(why);
+            }
+        }
+        let writes = !matches!(kind, "read" | "search" | "fetch" | "think");
+        for path in &paths {
+            let args = json!({ "path": path });
+            let refused = if writes { self.check("write", &args) } else { self.check("read", &args) };
+            // Reading what tools never read is refused for every kind of action.
+            let refused = refused.or_else(|| self.check("read", &args));
+            if refused.is_some() {
+                return refused;
+            }
+        }
+        None
+    }
+}
+
+/// The paths and commands in an external agent's arguments, by the keys such agents use.
+fn collect_external(value: &Value, paths: &mut Vec<String>, commands: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let key = key.to_ascii_lowercase();
+                match value.as_str() {
+                    Some(text) if ["commandline", "command", "cmd", "script"].contains(&key.as_str()) => {
+                        commands.push(text.to_string());
+                    }
+                    Some(text)
+                        if key.contains("path")
+                            || key.contains("file")
+                            || ["cwd", "dir", "directory", "target", "source", "destination"]
+                                .contains(&key.as_str()) =>
+                    {
+                        paths.push(text.to_string());
+                    }
+                    _ => collect_external(value, paths, commands),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_external(item, paths, commands)),
+        _ => {}
     }
 }
 
@@ -1100,7 +1409,7 @@ mod tests {
         let (home, guard) = guard();
         let audit_file = home.path().join("audit/2026-01-01.jsonl");
         assert!(guard.check("write", &json!({ "path": audit_file })).is_some());
-        assert!(guard.check("edit", &json!({ "path": home.path().join("prompt/core.md") })).is_some());
+        assert!(guard.check("edit", &json!({ "path": home.path().join("prompt/worker.md") })).is_some());
         let own = guard.check("write", &json!({ "path": home.path().join("agents/lucia/self.md") })).unwrap();
         assert!(own.contains("self_prompt tool"), "{own}");
         let goals = guard.check("edit", &json!({ "path": home.path().join("goals.md") })).unwrap();

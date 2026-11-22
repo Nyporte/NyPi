@@ -3,7 +3,63 @@
 
 use super::*;
 
+use std::sync::Arc;
+
 impl Runtime {
+    /// Run this runtime's turns in the ACP agent `name` from now on (decision D109), and return
+    /// it, not yet started. The agent keeps its own context, so the runtime does not compact.
+    pub fn use_acp_agent(
+        &mut self,
+        name: &str,
+        task: Option<&TaskId>,
+    ) -> Result<Arc<crate::acp_worker::AcpWorker>, String> {
+        let settings =
+            self.settings.tasks.acp_agent(name).cloned().ok_or_else(|| format!("no ACP agent is named {name}"))?;
+        let protected = crate::protected::Protected::new(&self.paths, &self.settings.env_files);
+        let (sandbox, _) = crate::sandbox::Sandbox::detect(&self.settings.sandbox, &protected);
+        // Where the task works, as its focus says (set before this is called).
+        let cwd = self.working_folder();
+        let sandbox = sandbox.in_folder(&cwd);
+        let own_keys: std::collections::HashSet<String> = self
+            .registry
+            .all()
+            .iter()
+            .filter_map(|model| nypi_ai::auth::env_var_for(&model.provider))
+            .map(str::to_string)
+            .collect();
+        let launch = match self.made_from.acp {
+            Some(_) => crate::acp::AcpLaunch {
+                program: settings.binary.clone().into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                env_clear: Vec::new(),
+                cwd: cwd.clone(),
+            },
+            None => crate::acp_worker::launch(crate::acp_worker::LaunchInputs {
+                agent: name,
+                settings: &settings,
+                sandbox: &sandbox,
+                cwd: cwd.clone(),
+                task,
+                own_keys: &own_keys,
+            })?,
+        };
+        let connector = self.made_from.acp.clone().unwrap_or_else(|| Arc::new(crate::acp::spawn));
+        let worker = Arc::new(crate::acp_worker::AcpWorker::new(crate::acp_worker::AcpWorkerSetup {
+            agent: name.to_string(),
+            launch,
+            connector,
+            startup_timeout: std::time::Duration::from_secs(settings.startup_timeout_seconds.max(1)),
+            inspector: self.inspector.clone(),
+            task: self.task.clone(),
+            home: self.paths.home.clone(),
+        }));
+        self.agent.set_external(worker.clone());
+        self.settings.compaction.enabled = false;
+        self.inspector.record("harness", serde_json::json!({ "acpAgent": name }));
+        Ok(worker)
+    }
+
     /// Set who owns this runtime's tasks in the ledger.
     pub fn set_task_owner(&mut self, owner: impl Into<String>) {
         self.owner = owner.into();
@@ -196,7 +252,8 @@ impl Runtime {
                 let status = status::parse(&last.text()).unwrap_or_else(|| status::synthesize(Some(&last)));
                 if status.kind == status::StatusKind::Continuing && self.settings.max_continuations > 0 {
                     // It promised to go on and its process died: hold it to its word (D59).
-                    let nudge = Message::user_text(status::continue_nudge(self.can_schedule()));
+                    let prompts = crate::prompt_book::PromptBook::new(&self.paths);
+                    let nudge = Message::user_text(status::continue_nudge_with(&prompts, self.can_schedule()));
                     return self.run_prompt(Some(nudge), pulse, sink).await;
                 }
                 Ok(RunOutcome {

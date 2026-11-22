@@ -4,11 +4,15 @@
 //! to a page compiled from Rust to WebAssembly (`crates/nypi-board-ui`), live, with the owner's
 //! actions (approve, deny, stop, message) going back the same way.
 
+mod brain;
 mod hub;
 mod planes;
 mod public;
 mod records;
+mod settings;
+mod telemetry;
 mod topology;
+mod traces;
 mod web;
 
 use std::collections::{HashSet, VecDeque};
@@ -173,7 +177,7 @@ impl Board {
                 joins.chain(inbox.drain(..)).collect()
             },
             processes,
-            today: records::today(&records, day.week_cost),
+            today: records::today_across(&self.paths, &records, day.week_cost, now),
             upcoming: records::upcoming(&schedules, now, 3),
             // The whole hub at a look (decision D80): the tree of tasks, the devices, and
             // what last changed in the vault, read from where the hub keeps them.

@@ -1,0 +1,1 @@
+[NyPi harness] You ended with Continuing, but your turn is over: nothing runs from here unless you act, and nobody will prompt you again. Do the remaining work now. {{way_back}}Otherwise finish, and end with Done:, Blocked: (say exactly what you need from the user), or Failed:.

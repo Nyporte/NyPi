@@ -22,7 +22,7 @@ git config core.hooksPath scripts/githooks
 | `models.json` | extra models (JSON array; same shape as the catalog) | user |
 | `auth.json` | `{ "provider": "api-key" }` fallback for keys | user only (Inspector-protected) |
 | `.env` | `KEY=value` file read for API keys | user only (Inspector-protected) |
-| `prompt/core.md` | optional override of the built-in read-only core prompt | user only (Inspector-protected) |
+| `prompt/<name>.md` | optional hot-reloaded override for any built-in prompt (e.g. `worker.md`, `chat.md`, `principal.md`; required `{{...}}` placeholders validated) | user only (Inspector-protected) |
 | `agents/<name>/self.md` | the agent's self prompt; edited through the `self_prompt` tool, history in `agents/<name>/history/` | agent (versioned) |
 | `AGENTS.md` | global instructions loaded into every session | user |
 | `skills/` | Agent Skills (`<name>/SKILL.md`) | user |
@@ -199,12 +199,30 @@ Settings (the defaults are shown, plus two example rules):
     "mode": "risky",
     "commands": ["deploy\\.sh"],
     "tools": ["mcp__gmail__*"],
-    "timeoutSeconds": 900
+    "timeoutSeconds": 180,
+    "guardian": {
+      "enabled": true,
+      "model": null,
+      "thinking": "off",
+      "maxAutoApproveRisk": "low",
+      "timeoutSeconds": 20
+    }
   }
 }
 ```
 
-`mode` is `risky`, `all` (everything except read-only tools), or `off`. Catastrophic commands (`rm -rf ~`, `mkfs`,
+`mode` is `risky`, `all` (everything except read-only tools), or `off`. A question nobody answers within
+`timeoutSeconds` is denied, and every place that showed it is told.
+
+**The approval reviewer** (`guardian`) answers before you are asked. It is a model that reads the task, the worker's
+last steps, and the action, and lets an action run without asking you only when it is plainly safe and plainly part
+of the task (running the tests, editing files in the task's folder, an everyday `git commit`). Everything else comes
+to you as before, with the reviewer's reason in the question; so does anything the reviewer fails at (an error, a
+timeout, an answer it was not asked for). It never refuses on its own. Every decision is in the audit log. Its model
+is "Approval reviewer" on the board's Settings page (`approval.guardian.model`; without one, the Planning model), and
+a change applies to the next request. Set `"enabled": false` to be asked about everything again. `maxAutoApproveRisk`
+may be `low` or `medium`. These settings, `mode`, and `timeoutSeconds` are read from your own `~/.nypi/settings.json`
+only: a project's `.nypi/settings.json` cannot change them, even in a folder you trust. Catastrophic commands (`rm -rf ~`, `mkfs`,
 ...) are always refused, whatever the mode. Using one of your stored secrets is always asked about, whatever the
 mode, unless you trusted it for that host (see [Secrets](#secrets)).
 
@@ -239,9 +257,10 @@ and command tools get the variables their own `env` names.
 ### Project trust
 
 A project can carry its own NyPi configuration: `.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, and
-`.agents/skills`. Because settings can turn approvals off and add programs as tools, NyPi loads these only from
+`.agents/skills`. Because settings can add programs as tools and start MCP servers, NyPi loads these only from
 folders you trust. The first time you start NyPi in a terminal in such a folder it asks; started any other way
-(print mode, Telegram, a schedule), it leaves the configuration out and tells you.
+(print mode, Telegram, a schedule), it leaves the configuration out and tells you. Even a trusted folder never changes your
+approvals, the approval reviewer's limits, or the coding agents (see [Approvals](#approvals)).
 
 ```bash
 nypi trust
@@ -574,6 +593,58 @@ nypi tasks resume t-dc32a39bf266
 ```
 
 `nypi tasks cancel <id>` closes a task that will not continue.
+
+### Coding agents
+
+A task Lucia starts runs on a coding agent you already use, which spends that agent's plan rather than your API
+tokens: the Antigravity CLI (`agy`) out of the box, or any agent that speaks the Agent Client Protocol (ACP). It is
+still NyPi's task: it shows on the board as it works, you can steer or stop it, Lucia reviews its report against what
+NyPi recorded of each step, and a task sent back goes on in the same agent session. The agent runs inside NyPi's
+sandbox, so it cannot touch NyPi's own folders, and every question it asks goes through the same approvals as NyPi's
+own workers. Work on another device, or that needs a `cred://` credential or the vault, goals, schedules, or assets,
+runs on NyPi's own worker; so does everything when the agent cannot start or sign in (you are told once).
+
+```json
+{
+  "tasks": {
+    "defaultRunner": "agy",
+    "agy": {
+      "enabled": true,
+      "binary": "agy",
+      "args": ["acp", "--stdio"],
+      "sandbox": true,
+      "sandboxFlag": "--sandbox",
+      "agent": null,
+      "agentFlag": "--agent",
+      "extraArgs": [],
+      "passEnv": [],
+      "fallbackToNative": true,
+      "startupTimeoutSeconds": 30
+    },
+    "acpAgents": {
+      "other": { "binary": "/path/to/agent", "args": ["--acp"] }
+    }
+  }
+}
+```
+
+`defaultRunner` is `native` (NyPi's own worker) or an agent's name. Any agent under `acpAgents` can be chosen by name.
+`passEnv` lets environment variables through that look like secrets (NyPi's own API keys never pass). A flag that
+approves everything (`--dangerously-skip-permissions`, `--yolo`) is never passed. Like approvals, `tasks.agy` and
+`tasks.acpAgents` are read from your own settings only.
+
+```bash
+nypi acp list
+```
+
+```bash
+nypi acp check agy --full
+```
+
+`check` starts the agent as a task would, in an empty folder of its own, and says whether it still works as NyPi
+uses it (the protocol version, a session, a streamed answer, and with `--full` that it asks before writing a file and
+that a refusal holds). Run it after the agent updates; if a flag changed, fix it in `tasks.agy` rather than waiting
+for a new NyPi.
 
 ### Benchmark
 

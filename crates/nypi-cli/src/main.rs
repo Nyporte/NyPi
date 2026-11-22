@@ -1,5 +1,6 @@
 //! `nypi`: the NyPi command-line agent.
 
+mod acp;
 #[cfg(test)]
 mod admin_tests;
 mod board;
@@ -209,6 +210,11 @@ enum Command {
     Goals {
         #[command(subcommand)]
         action: Option<GoalsCommand>,
+    },
+    /// The coding agents that carry out tasks over ACP (agy by default): list them, or check one.
+    Acp {
+        #[command(subcommand)]
+        action: Option<AcpCommand>,
     },
     /// List specialists, show or create one, or give one a task.
     Specialists {
@@ -615,6 +621,20 @@ enum GoalsCommand {
 }
 
 #[derive(Subcommand)]
+enum AcpCommand {
+    /// The agents, as the settings set them up, and which one tasks go to.
+    List,
+    /// Start an agent as a task would and check it works as NyPi uses it (run after it updates).
+    Check {
+        /// The agent: agy, or one under tasks.acpAgents; the default runner when left out.
+        agent: Option<String>,
+        /// Also check that it asks before writing a file and that a refusal holds.
+        #[arg(long)]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SpecialistsCommand {
     /// A specialist's profile, instructions, and recent experience.
     Show { name: String },
@@ -996,6 +1016,15 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 Some(ModelCommand::Download) => memory::model_download(&paths, &settings).await,
             };
         }
+        Some(Command::Acp { action }) => {
+            let paths = Paths::discover();
+            return match action {
+                None | Some(AcpCommand::List) => acp::list(&paths, &cwd).map(|_| 0),
+                Some(AcpCommand::Check { agent, full }) => {
+                    acp::check(&paths, &cwd, agent.clone(), *full).await.map(|_| 0)
+                }
+            };
+        }
         Some(Command::Models { filter }) => {
             let registry = nypi_ai::ModelRegistry::load(&Paths::discover().models())?;
             commands::print_models(&registry, filter.as_deref(), usize::MAX);
@@ -1277,7 +1306,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         runtime.set_channel("goals");
         // A review usually runs from cron or launchd; its result always goes out.
         runtime.settings.notify.after_seconds = 0;
-        let text = nypi_core::goals::REVIEW_PROMPT.to_string();
+        let text = nypi_core::prompt_book::PromptBook::new(&runtime.paths).get("goal-review");
         let job = Job::Sourced { text, source: nypi_core::pulse::PulseSource::module("goals"), cause: None };
         return print_mode(&mut runtime, job, cli.json, !common.hide_thinking).await;
     }
@@ -1386,7 +1415,8 @@ async fn through_the_daemon(
     match &cli.command {
         Some(Command::Goals { action: Some(GoalsCommand::Review) }) => {
             let source = serde_json::to_value(nypi_core::pulse::PulseSource::module("goals"))?;
-            let taken = client::deliver(paths, None, nypi_core::goals::REVIEW_PROMPT, &source, "goals").await?;
+            let review = nypi_core::prompt_book::PromptBook::new(paths).get("goal-review");
+            let taken = client::deliver(paths, None, &review, &source, "goals").await?;
             if taken {
                 println!("The goal review was handed to the hub; its result reaches you as a notice.");
             }

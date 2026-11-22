@@ -1,14 +1,14 @@
 // Renders the NyPi icon set:
 //   swift scripts/make-icon.swift            (from the repository root)
-// writes the icon, the bare mark and the loading animation into docs/brand/, and the board's icons into
+// writes the icon and the bare mark into docs/brand/, and the board's icons into
 // crates/nypi-board-ui/static/.
 //   swift scripts/make-icon.swift --app <folder>
 // writes NyPi.app's AppIcon.icns and its menu-bar icons (template PNGs at 1x and 2x, and the attention
 // variant with the spark-coloured dot) into <folder> instead; scripts/build-macos-app.sh uses it.
 //
-// The mark is an orbit: an orange spark at the centre of a tilted oval ring, open once toward the
-// upper-right corner. The ring is a touch heavier in front than behind, as if seen in perspective.
-// For loading, the gap travels round the still oval and the spark pulses (`nypi-loading.gif`).
+// The mark is a lens catching the light: a ring round the orange spark, with three short
+// sticks of shine off its upper right (straight up, at 45°, and level), set clear of the ring.
+// One cream line weight and one orange spark, flat, on the cobalt tile.
 import AppKit
 
 /// Geometry on Apple's 1024 icon grid, in a 160-unit tile space (y down) for readability.
@@ -16,129 +16,58 @@ enum Mark {
     static let tile = (x: 100.0, y: 100.0, size: 824.0)
     static let unit = 824.0 / 160.0
     static let tileRadius = 36.0
-    static let dotRadius = 9.5
-    /// The ring's semi-axes and tilt (degrees; negative lifts its right end), centred on the tile.
-    static let (across, deep, tilt) = (54.0, 31.0, -26.0)
-    /// The ring's stroke at its front (bottom) and back (top): close, so it stays one line.
-    static let (front, back) = (15.5, 12.0)
-    /// The screen angle (y down, 0 = right) from the spark to the middle of the gap, and the
-    /// centre-to-centre distance from there to each open end, so the gap is even on both sides.
-    static let (gapToward, halfGap) = (-60.0, 13.0)
+    static let stroke = 15.0
+    static let dotRadius = 10.0
+    /// The ring's radius (to the middle of its line).
+    static let ringRadius = 26.0
+    /// The sticks: their directions (degrees, y down, 0 = right), and where each starts and ends,
+    /// measured from the ring's centre to the middle of the line. A stick's round end starts
+    /// `inner - stroke/2` out, a clear 5 units beyond the ring's outer edge, so none touches it.
+    static let (stickAngles, inner, outer) = ([-90.0, -45.0, 0.0], 46.0, 50.5)
 
     static func rad(_ d: Double) -> Double { d * .pi / 180 }
-    static let centre = CGPoint(x: tile.x + unit * 80, y: tile.y + unit * 80)
 
-    /// A point of the ring's centre line at parameter angle `s` (degrees; before the tilt, 90 is
-    /// the front and 270 the back), on the canvas.
-    static func at(_ s: Double) -> CGPoint {
-        let (x, y) = (across * cos(rad(s)), deep * sin(rad(s)))
-        return CGPoint(x: centre.x + unit * (x * cos(rad(tilt)) - y * sin(rad(tilt))),
-                       y: centre.y + unit * (x * sin(rad(tilt)) + y * cos(rad(tilt))))
+    /// The glyph's bounds round the ring's centre, in tile units, with the line's width.
+    static let localBounds: CGRect = {
+        let h = stroke / 2, r = ringRadius + h
+        var box = CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r)
+        for a in stickAngles {
+            for d in [inner, outer] {
+                let (x, y) = (d * cos(rad(a)), d * sin(rad(a)))
+                box = box.union(CGRect(x: x - h, y: y - h, width: 2 * h, height: 2 * h))
+            }
+        }
+        return box
+    }()
+
+    /// The ring's centre on the canvas, placed so the whole glyph is centred on the tile.
+    static let centre = CGPoint(x: tile.x + unit * (80 - localBounds.midX), y: tile.y + unit * (80 - localBounds.midY))
+
+    static func point(_ angle: Double, _ distance: Double) -> CGPoint {
+        CGPoint(x: centre.x + unit * distance * cos(rad(angle)), y: centre.y + unit * distance * sin(rad(angle)))
     }
 
-    /// The stroke's width at `s`, in canvas units: heavier toward the front.
-    static func width(_ s: Double) -> Double { unit * (back + (front - back) * (1 + sin(rad(s))) / 2) }
+    /// Each stick's two ends on the canvas.
+    static var sticks: [(CGPoint, CGPoint)] { stickAngles.map { (point($0, inner), point($0, outer)) } }
 
-    /// The resting ring, as the icon shows it.
-    static let still = Ring(gapToward: gapToward)
+    /// The ring and the sticks, to be stroked `strokeWidth` wide with round ends.
+    static var glyph: CGPath {
+        let p = CGMutablePath()
+        p.addEllipse(in: CGRect(x: centre.x - ringRadius * unit, y: centre.y - ringRadius * unit,
+                                width: 2 * ringRadius * unit, height: 2 * ringRadius * unit))
+        for (a, b) in sticks { p.move(to: a); p.addLine(to: b) }
+        return p
+    }
 
+    static var strokeWidth: Double { stroke * unit }
     static var sparkRadius: Double { dotRadius * unit }
     static var spark: CGPoint { centre }
 
     /// The glyph's bounds on the canvas.
     static var glyphBounds: CGRect {
-        let xs = still.outline.map(\.x), ys = still.outline.map(\.y)
-        var box = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
-        for (c, r) in still.caps { box = box.union(CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)) }
-        return box
+        CGRect(x: centre.x + unit * localBounds.minX, y: centre.y + unit * localBounds.minY,
+               width: unit * localBounds.width, height: unit * localBounds.height)
     }
-
-    /// The loading animation: the gap goes round the oval once per `turn` seconds, its speed set
-    /// by where it is, as a body on an orbit moves: fastest across the front of the oval, straight
-    /// below the spark (`fastestToward`), slowest over the top, next to its resting place. The speed
-    /// is 1 + sway·cos(angle from the front), so it changes without a jolt anywhere, the seam of the
-    /// loop included, and with `sway` below 1 it never stops. The oval itself never moves.
-    static let (turn, framesPerSecond, sway, fastestToward) = (2.6, 50.0, 0.7, 90.0)
-    /// The spark fades with the gap's speed: brightest where the gap is slowest, `faintest` where it
-    /// is fastest, so it never disappears and stays in step with the ring.
-    static let faintest = 0.35
-
-    /// The gap's speed at screen angle `toward`.
-    static func speed(_ toward: Double) -> Double { 1 + sway * cos(rad(toward - fastestToward)) }
-
-    /// When (0...1 of a turn) the gap has gone `d` degrees past its resting place, for d = 0...360.
-    static let schedule: [Double] = {
-        var times = [0.0]
-        for d in 0..<360 {
-            // Time is distance over speed; ten slices to a degree.
-            let slices = (0..<10).map { 1 / speed(gapToward + Double(d) + (Double($0) + 0.5) / 10) / 10 }
-            times.append(times.last! + slices.reduce(0, +))
-        }
-        return times.map { $0 / times.last! }
-    }()
-
-    /// Where the gap is at time `x` (0...1 of a turn), as a screen angle.
-    static func toward(at x: Double) -> Double {
-        var d = 0
-        while d < 359 && schedule[d + 1] <= x { d += 1 }
-        let within = (x - schedule[d]) / (schedule[d + 1] - schedule[d])
-        return gapToward + Double(d) + within
-    }
-
-    /// The spark's opacity when the gap is at `toward`.
-    static func glow(_ toward: Double) -> Double {
-        faintest + (1 - faintest) * (0.5 - 0.5 * cos(rad(toward - fastestToward)))
-    }
-}
-
-/// The oval ring with its gap at one place. The oval and its weight are fixed to the ring's
-/// parameter angle; only where the gap is cut changes.
-struct Ring {
-    /// The screen angle (y down, 0 = right) from the spark to the middle of the gap.
-    let gapToward: Double
-    /// The ring runs from one side of the gap (`start`) the long way round to the other (`end`).
-    let start: Double, end: Double
-
-    init(gapToward: Double) {
-        self.gapToward = gapToward
-        let c = Mark.centre
-        func miss(_ s: Double) -> Double {
-            let p = Mark.at(s)
-            return abs(remainder(atan2(p.y - c.y, p.x - c.x) * 180 / .pi - gapToward, 360))
-        }
-        // The middle of the gap: where the ring meets the line from the spark at `gapToward`.
-        var gapAt = 0.0
-        for s in stride(from: 0.0, to: 360, by: 1) where miss(s) < miss(gapAt) { gapAt = s }
-        for s in stride(from: gapAt - 1, through: gapAt + 1, by: 0.01) where miss(s) < miss(gapAt) { gapAt = s }
-        // Each end is where the ring is first `halfGap` from the gap's middle.
-        let middle = Mark.at(gapAt)
-        func endFrom(step: Double) -> Double {
-            var s = gapAt
-            while hypot(Mark.at(s).x - middle.x, Mark.at(s).y - middle.y) < Mark.halfGap * Mark.unit { s += step }
-            return s
-        }
-        start = endFrom(step: 0.01)
-        end = endFrom(step: -0.01) + 360
-    }
-
-    /// The ring's outline: its two edges, offset from the centre line by half the width there.
-    var outline: [CGPoint] {
-        let steps = 360
-        var outer: [CGPoint] = [], inner: [CGPoint] = []
-        for i in 0...steps {
-            let s = start + (end - start) * Double(i) / Double(steps)
-            let (p, q) = (Mark.at(s), Mark.at(s + 0.01))
-            let length = hypot(q.x - p.x, q.y - p.y)
-            let (nx, ny) = (-(q.y - p.y) / length, (q.x - p.x) / length)
-            let w = Mark.width(s) / 2
-            outer.append(CGPoint(x: p.x + nx * w, y: p.y + ny * w))
-            inner.append(CGPoint(x: p.x - nx * w, y: p.y - ny * w))
-        }
-        return outer + inner.reversed()
-    }
-
-    /// The round ends: centre and radius.
-    var caps: [(CGPoint, Double)] { [start, end].map { (Mark.at($0), Mark.width($0) / 2) } }
 }
 
 enum Palette {
@@ -159,18 +88,14 @@ enum Palette {
 
 func f(_ v: Double) -> String { String(format: "%.2f", v) }
 
-/// The ring's outline as SVG path data.
-var outlineData: String {
-    let points = Mark.still.outline.map { String(format: "%.1f %.1f", $0.x, $0.y) }
-    return "M" + points.joined(separator: " L") + " Z"
-}
-
-/// The ring (outline and round ends) in `fill`, and the spark.
-func glyphSVG(fill: String, indent: String) -> String {
-    let ring = ["<path d=\"\(outlineData)\" fill=\"\(fill)\"/>"]
-        + Mark.still.caps.map { "<circle cx=\"\(f($0.0.x))\" cy=\"\(f($0.0.y))\" r=\"\(f($0.1))\" fill=\"\(fill)\"/>" }
+/// The ring and the sticks in `color`, and the spark.
+func glyphSVG(color: String, indent: String) -> String {
+    let line = "fill=\"none\" stroke=\"\(color)\" stroke-width=\"\(f(Mark.strokeWidth))\" stroke-linecap=\"round\""
+    let c = Mark.centre
+    let ring = "<circle cx=\"\(f(c.x))\" cy=\"\(f(c.y))\" r=\"\(f(Mark.ringRadius * Mark.unit))\" \(line)/>"
+    let sticks = Mark.sticks.map { "M\(f($0.0.x)) \(f($0.0.y)) L\(f($0.1.x)) \(f($0.1.y))" }.joined(separator: " ")
     let spark = "<circle cx=\"\(f(Mark.spark.x))\" cy=\"\(f(Mark.spark.y))\" r=\"\(f(Mark.sparkRadius))\" fill=\"\(Palette.spark)\"/>"
-    return (ring + [spark]).joined(separator: "\n" + indent)
+    return [ring, "<path d=\"\(sticks)\" \(line)/>", spark].joined(separator: "\n" + indent)
 }
 
 let tileGradient = """
@@ -191,7 +116,7 @@ let iconSVG = """
   <rect \(tileRect) fill="url(#tile)" filter="url(#drop)"/>
   <rect x="100" y="100" width="824" height="412" fill="url(#sheen)" clip-path="url(#clip)"/>
   <g filter="url(#lift)">
-    \(glyphSVG(fill: Palette.cream, indent: "    "))
+    \(glyphSVG(color: Palette.cream, indent: "    "))
   </g>
 </svg>
 
@@ -206,7 +131,7 @@ let faviconSVG = """
   </defs>
   <rect \(tileRect) fill="url(#tile)"/>
   <rect x="100" y="100" width="824" height="412" fill="url(#sheen)" clip-path="url(#clip)"/>
-  \(glyphSVG(fill: Palette.cream, indent: "  "))
+  \(glyphSVG(color: Palette.cream, indent: "  "))
 </svg>
 
 """
@@ -216,7 +141,7 @@ func markSVG(color: String) -> String {
     let b = Mark.glyphBounds.insetBy(dx: -8, dy: -8)
     return """
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="\(f(b.minX)) \(f(b.minY)) \(f(b.width)) \(f(b.height))">
-      \(glyphSVG(fill: color, indent: "  "))
+      \(glyphSVG(color: color, indent: "  "))
     </svg>
 
     """
@@ -234,8 +159,8 @@ func render(_ pixels: Int, _ style: Style) -> Data {
     NSBitmapImageRep(cgImage: image(pixels, style)).representation(using: .png, properties: [:])!
 }
 
-/// The icon as an image, with the ring's gap where `ring` has it.
-func image(_ pixels: Int, _ style: Style, ring: Ring = Mark.still, glow: Double = 1) -> CGImage {
+/// The icon as an image.
+func image(_ pixels: Int, _ style: Style) -> CGImage {
     let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
                         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     // y down, in 1024 grid units (or the 824 tile when cropped).
@@ -271,20 +196,16 @@ func image(_ pixels: Int, _ style: Style, ring: Ring = Mark.still, glow: Double 
 
     ctx.saveGState()
     if style.shadows { shadow(8, 18, Palette.cg("#08124D", 0.4)) }
-    // One layer, so the ring and the spark cast a single shadow.
+    // One layer, so the ring, the sticks and the spark cast a single shadow.
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-    // The ends are filled on their own: in one path their winding could cancel the outline's.
-    ctx.setFillColor(Palette.cg(Palette.cream))
-    let body = CGMutablePath()
-    body.addLines(between: ring.outline)
-    body.closeSubpath()
-    ctx.addPath(body); ctx.fillPath()
-    for (c, radius) in ring.caps {
-        ctx.fillEllipse(in: CGRect(x: c.x - radius, y: c.y - radius, width: 2 * radius, height: 2 * radius))
-    }
+    ctx.addPath(Mark.glyph)
+    ctx.setStrokeColor(Palette.cg(Palette.cream))
+    ctx.setLineWidth(Mark.strokeWidth)
+    ctx.setLineCap(.round)
+    ctx.strokePath()
 
     let d = Mark.sparkRadius
-    ctx.setFillColor(Palette.cg(Palette.spark, glow))
+    ctx.setFillColor(Palette.cg(Palette.spark))
     ctx.fillEllipse(in: CGRect(x: Mark.spark.x - d, y: Mark.spark.y - d, width: d * 2, height: d * 2))
     ctx.endTransparencyLayer()
     ctx.restoreGState()
@@ -292,34 +213,17 @@ func image(_ pixels: Int, _ style: Style, ring: Ring = Mark.still, glow: Double 
     return ctx.makeImage()!
 }
 
-/// The loading animation as a looping GIF: the tile cropped to its edges, the gap going round.
-func loadingGIF(_ pixels: Int) -> Data {
-    let frames = Int(Mark.turn * Mark.framesPerSecond)
-    let data = NSMutableData()
-    let gif = CGImageDestinationCreateWithData(data, "com.compuserve.gif" as CFString, frames, nil)!
-    CGImageDestinationSetProperties(gif, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
-    let delay = 1 / Mark.framesPerSecond
-    let timing = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay,
-                                                  kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary
-    for i in 0..<frames {
-        let toward = Mark.toward(at: Double(i) / Double(frames))
-        CGImageDestinationAddImage(gif, image(pixels, Style(crop: true), ring: Ring(gapToward: toward),
-                                              glow: Mark.glow(toward)), timing)
-    }
-    CGImageDestinationFinalize(gif)
-    return data as Data
-}
-
 // MARK: - The macOS app (decision D103)
 
-/// The attention dot of the menu-bar icon, as fractions of its square (y down), in the ring's
-/// gap toward the upper right. NyPi.app draws the dot again in the spark's colour at this place
+/// The attention dot of the menu-bar icon, as fractions of its square (y down): it takes the
+/// place of the level stick, whose whole length the clearance cut removes while stopping short of
+/// the ring. NyPi.app draws the dot again in the spark's colour at this place
 /// (apps/macos/StatusItem.swift), so the two must agree.
 enum Badge {
-    static let (x, y, radius, clearance) = (0.82, 0.19, 0.15, 0.23)
+    static let (x, y, radius, clearance) = (0.87, 0.626, 0.13, 0.15)
 }
 
-/// The menu-bar glyph: the ring and the spark in black on transparent, for a template image that
+/// The menu-bar glyph: the ring, the sticks and the spark in black on transparent, for a template image that
 /// macOS tints for a light or a dark menu bar. With `badge`, a gap is cut round the attention dot
 /// and the dot is drawn in the spark's colour.
 func menuBarIcon(_ pixels: Int, badge: Bool) -> Data {
@@ -335,14 +239,12 @@ func menuBarIcon(_ pixels: Int, badge: Bool) -> Data {
     ctx.translateBy(x: (size - bounds.width * k) / 2, y: (size - bounds.height * k) / 2)
     ctx.scaleBy(x: k, y: k)
     ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
+    ctx.addPath(Mark.glyph)
+    ctx.setStrokeColor(.black)
+    ctx.setLineWidth(Mark.strokeWidth)
+    ctx.setLineCap(.round)
+    ctx.strokePath()
     ctx.setFillColor(.black)
-    let body = CGMutablePath()
-    body.addLines(between: Mark.still.outline)
-    body.closeSubpath()
-    ctx.addPath(body); ctx.fillPath()
-    for (c, radius) in Mark.still.caps {
-        ctx.fillEllipse(in: CGRect(x: c.x - radius, y: c.y - radius, width: 2 * radius, height: 2 * radius))
-    }
     let d = Mark.sparkRadius * 1.25
     ctx.fillEllipse(in: CGRect(x: Mark.spark.x - d, y: Mark.spark.y - d, width: d * 2, height: d * 2))
     // Back to pixels, y down.
@@ -413,7 +315,6 @@ try write(brand, "nypi-icon.svg", Data(iconSVG.utf8))
 try write(brand, "nypi-mark.svg", Data(markSVG(color: Palette.ink).utf8))
 try write(brand, "nypi-mark-light.svg", Data(markSVG(color: Palette.cream).utf8))
 for size in [256, 512, 1024] { try write(brand, "nypi-icon-\(size).png", render(size, Style())) }
-try write(brand, "nypi-loading.gif", loadingGIF(256))
 
 try write(board, "icon.svg", Data(faviconSVG.utf8))
 for size in [192, 512] { try write(board, "icon-\(size).png", render(size, Style(crop: true))) }

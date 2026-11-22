@@ -20,9 +20,9 @@
 
 ---
 
-## 二、 仓库分层与 12 个 Crate 职责表
+## 二、 仓库分层与各 Crate 职责表
 
-仓库只包含纯 Rust 工作区，严格遵循**自左向右单向依赖**（左侧包绝不依赖右侧包）。端侧执行包与前端页面包被完全隔离在模型与会话代码之外，确保可独立编译到移动端与浏览器 WebAssembly：
+仓库主体是 Rust 工作区，严格遵循**自左向右单向依赖**（左侧包绝不依赖右侧包）；看板页面 `crates/nypi-board-ui` 是独立的 React + TypeScript 前端（D107），只通过看板的 HTTP 接口与实时流通信。端侧执行包被完全隔离在模型与会话代码之外，确保可独立编译到移动端：
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ flowchart LR
 
     subgraph Edge["端侧执行与前端视图 (零模型/零会话依赖)"]
         NODE["nypi-node"]
-        BUI["nypi-board-ui (WASM)"]
+        BUI["nypi-board-ui (React)"]
     end
 
     subgraph Stack["核心运行时栈 (严格自左向右依赖)"]
@@ -60,7 +60,7 @@ flowchart LR
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
 | **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector.rs` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
 | **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、前后端协议循环 `chat_loop.rs` / `rpc.rs`、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度 | `crates/nypi-hub/src/lib.rs` |
-| **nypi-board-proto** / **nypi-board-ui** | Web 实时监控看板的前后端通信结构与 Rust + Leptos 编写的 WebAssembly 单页应用 | `crates/nypi-board-ui/src/lib.rs` |
+| **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/types.ts` 镜像通信结构） | `crates/nypi-board-ui/src/main.tsx` |
 | **nypi-eval** | 离线沙盒评测框架：内置本地故障注入 HTTP 服务器 `FaultServer`，客观检查磁盘与请求结果，支持单层 Worker 与 `--three-planes` 三层全链路评测 | `crates/nypi-eval/src/lib.rs` |
 | **nypi-cli** | 最终生成单一 `nypi` 二进制文件：包含行终端、Ratatui 全屏 `--tui`、后台守护 `supervisor`、Web 看板服务端 `board/` 及全部管理子命令 | `crates/nypi-cli/src/main.rs` |
 
@@ -77,7 +77,7 @@ flowchart TB
         TUI["全屏终端 nypi --tui"]
         TG["Telegram 配对会话"]
         WH["外部入站 Webhook (文章/链接投喂)"]
-        WEB["手机/电脑浏览器 (Board WASM 页面)"]
+        WEB["手机/电脑浏览器 (Board 页面)"]
     end
 
     subgraph Services["常驻守护与观测服务"]
@@ -198,6 +198,7 @@ sequenceDiagram
   - `findings.md`：边执行边记录已证实的事实（带 `[tN]`）与已排除的死胡同，每轮置顶重现，即使长会话触发压缩（`Compaction`）也绝不丢记忆、不重走死路；
   - `report.md`：结项前写入的正式报告（完成标准逐条核对、核心交付物与依据、排除路径与残余风险）。
 - **宿主生成的不可伪造证据清单（`Harness Evidence Manifest`）**：任务结项交给 `Principal` 验收时，宿主代码直接读取该任务的原始会话文件，解析报告中引用的每一个 `[tN]`（列出真实调用的命令、耗时、成败与输出摘要、标出不存在的伪造引用），**并自动检测“最后一次改文件后是否运行过读取或测试命令”**——若改完文件没做任何检查就报 `Done`，清单直接亮出醒目告警。`Principal` 还可随时调用 `inspect_task_evidence` 查看任意步骤的完整原始输出。
+- **编码代理作为工人（D109，`acp.rs`、`acp_worker.rs`）**：`Principal` 派出的本机任务默认交给支持 Agent Client Protocol（ACP）的编码代理执行——开箱即用的是 Antigravity CLI（`agy acp --stdio`，配置项 `tasks.agy`），也可在 `tasks.acpAgents` 下按名称添加任意 ACP 代理，消耗的是该代理自己的订阅额度而非 NyPi 的 API Token。代理作为该任务运行时的回合循环（`nypi_agent::ExternalLoop`）运行，因此账本、会话文件、`[tN]` 引用、看板实时卡片、插话、叫停、`Principal` 验收与同会话退回（`continue_task`）都与原生工人完全一致；报告由宿主写成 `report.md`，证据清单按 ACP 标准 `kind`（`edit`/`execute`/`read` 等）归类而不依赖代理的工具名。路由：其他设备上的任务、需要 `cred://` 凭证或金库/目标/日程/资产工具的任务走原生工人（`runner: "native"`）；代理未安装、未登录或启动失败时自动回退原生工人并告警一次。安全：代理及其子进程整体运行在 NyPi 内核沙盒内（实测 agy 会不经询问运行它认为安全的命令，甚至绕过自带沙盒，故由内核守住 `Protected`），剥离 NyPi 的供应商密钥，永不传入 `--dangerously-skip-permissions` 一类跳过询问的参数；代理的每次权限请求都走 `Inspector` 统一审批闸门，且只批准本次（`allow_once`）。只依赖协议标准字段，启动方式全部写在设置里；代理升级后用 `nypi acp check [名称] [--full]` 实测是否仍可用。
 - **专业代理委派（`Specialist`）与行进间提醒（`Thinking`）**：在 `~/.nypi/specialists/` 下可配置带专属经验日志 `experience.md` 的原生专家或外部 CLI 专家（自动探测本机 `Codex`、`Claude Code` 等），支持后台并行委派与多路竞速择优（`AnyOf`）。任务执行期间，`Thinking` 模块监听长耗时与压缩节点，发现原地打转时通过 `steer` 发送换路提醒。
 
 ---
@@ -209,6 +210,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 ```text
 ~/.nypi/
 ├── settings.json / models.json / AGENTS.md   # 全局配置、自定义模型表与全局指令（常驻进程的开关与工作目录在 `hub.enabled` / `hub.cwd`，Telegram 在 `channels.telegram.enabled`；旧的 `daemon` 段仍照读，D100）
+├── prompt/<名称>.md                          # 用户改写的提示词，替代内置文本 (Settings 页写入，智能体不可写，D106)
 ├── auth.json / .env                          # 模型密钥与环境变量文件 (私有查表，绝不导出给子进程)
 ├── secrets.enc (secrets.key)                 # 加密机密库 (主密钥在系统 Keychain 或仅属主可读的 secrets.key)
 ├── hub-id.key / device-id.key                # Hub 与本机身份私钥 (Protected，工具不可读)
@@ -257,19 +259,23 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **统一受保护清单（`protected.rs`）**：逐级解析真实路径与悬空软链接，严禁任何智能体工具写入 `~/.nypi`、项目 `.nypi`、用户技能目录或读取任何密钥与配对文件。
 - **应用层 `Guard` + 操作系统内核沙盒（`sandbox.rs`）**：macOS 使用 `sandbox-exec`（Seatbelt），Linux 使用 `bwrap`（Bubblewrap），禁止子进程写受保护目录或连接 `~/.nypi/run/` 下的控制套接字；同时通过 `scrub_env` 剥离启动进程携带的敏感环境变量。
 - **四条硬性人工授权边界与跨端审批（`inspector.rs`）**：高危命令（如 `git push`、`rm -r`、改 `~/.ssh`、外发邮件等）及涉及花钱、凭证、身份核验、不可撤回公开发布的操作会挂起审批，同步推送至当前终端、TUI、Telegram 与 Web 看板，任一端首次确认即全端生效。
+- **三段式统一审批闸门（D109，`guardian.rs`）**：原生工人与 ACP 代理的每个审批请求都依次经过：① `Guard`（含 `check_external`）直接拒绝永不允许的操作；② 审批审查员（独立模型槽位 `approval.guardian.model`，默认回退到 Planning 模型，提示词 `guardian-system`/`guardian-policy`/`guardian-review` 存于提示词库）——只有返回干净 JSON、`allow`、风险不高于 `maxAutoApproveRisk`（默认 `low`，最高 `medium`）且附理由时才放行并记入审计，其余一切（升级、高风险、报错、超时、格式不符）连同理由转交用户，它从不自行拒绝，也不参与 `Chat` 的只读查询；③ 用户。超过 `approval.timeoutSeconds`（改为 180 秒）未答即拒绝、全端关闭并写入审计。项目的 `.nypi/settings.json` 即使被信任也不能改动审批模式、超时、审查员上限与 `tasks.agy`/`tasks.acpAgents`（`USER_ONLY_SETTINGS`）。
 - **外部投喂隔离（`channels/webhook.rs`）**：外部 Webhook 必须通过机密库中的密钥鉴权，推入的内容先存为 `00-inbox/` 素材，并以非用户来源唤醒 `Principal`，明确声明素材内容绝非用户指令，防范间接提示词注入。
 
-### 2. 工作台（`nypi board`，D102）
-独立进程运行（由 `supervisor` 守护，默认仅监听本机，支持带一次性 Token 链接局域网/Tailscale 手机访问），前端为编译内嵌的 Leptos WebAssembly 应用。D102 把它从"六个并列的诊断页"重做为用户与 Lucia 的工作台：同一个页面同时用于 `NyPi.app` 窗口、桌面浏览器与手机（宽屏左侧边栏，手机底部标签栏），浅色/深色两套品牌配色（暖纸色与深海军蓝，品牌蓝表示 Lucia，橙色火花表示"需要你"），界面用人话命名（Lucia、规划、更新、笔记），不暴露内部术语。
-- **`Lucia` 首页（`/`）**：最上方是"需要你"卡片（允许/不允许某一步、新机器或浏览器加入请求并大字显示六位码、任务提问或停滞、告警），每张卡片自带操作；下方是对话：你的话在右侧并标注所在位置，Lucia 的回复实时流式写出，思考默认折叠为一个安静的脉冲（点击展开实时思考），每次查询是一行安静的步骤；`Principal` 在后台的规划以一行虚线提示，可展开跟随；输入框可选择"在哪说话"（Hub 或已连接设备 + 文件夹），并可一键停止。宽屏右侧显示进行中的任务、即将到来的日程与今日统计。
-- **`Work`（`/work`）与任务页（`/task/:id`）**：运行中的任务卡（可插话、可停止）、按期限分组的目标及其下一步、计划与任务；任务页先给结论（报告、宿主证据、`[tN]` 引证核对、未验证修改警告），完整步骤折叠在"逐步过程"里，运行中实时流式显示。
-- **`Notes`（`/notes`）**：按文件夹浏览 Lucia 的笔记（带筛选），宽屏下在列表旁直接阅读。
-- **`Activity`（`/activity`）**："发生了什么"（按类型、时间、文字筛选）与"Lucia 如何规划"（当前规划、搁置与排队、每次规划会话及其决定；会话详情页 `/activation/:id`）。
-- **`Devices` 与 `System`**：已连接的电脑与浏览器（在线状态、NyPi 版本、能力）及加入请求；`System` 为全系统模块拓扑图（由单元测试强制校验与源码目录一致）。
-- **深链接**：`/?approval=<id>`、`/?join=<code>`、`/?turn=<id>`、`/task/<id>`、`/notes?path=…` 直达某一项；旧地址 `/chat`、`/vault`、`/principal` 自动跳转。再次运行 `nypi board` 时若已有看板在运行，会直接用 `NyPi.app`（若已安装）或默认浏览器打开它。
+### 2. 工作台（`nypi board`，D107 三平面指挥台）
+独立进程运行（由 `supervisor` 守护，默认仅监听本机，支持带一次性 Token 链接局域网/Tailscale 手机访问），前端为编译时内嵌进二进制的 React + TypeScript 单页应用（Vite 构建，字体本地打包，严格的内容安全策略只允许页面自身的脚本、样式与字体）。D107 从零重写了前端，取代 D102 的"口语化工作台"：同一个页面用于 `NyPi.app` 窗口、桌面浏览器与手机，直接使用系统的工程术语（`Chat`、`Principal`、`Worker`、`P0/P1/P2`、`Briefing Pack`、`Evidence Manifest`、`Cache Hit`、`Context`、`Steer`、`Interrupt Tool`、`Vault`、`Memory`、`Portrait`、`DMN`）。页面根部只保持一条实时流（`/api/live?chat=1&watch=*`），切换视图不断开；断线重连后重新拉取 `/api/now` 与 `/api/chat`，不留"幽灵转圈"。浅色/深色两套配色（画布与 `NyPi.app` 窗口一致：`#FAF9F6` / `#0B0C0F`），三平面各有柔和识别色（Chat 靛蓝、Principal 紫、Worker 青绿，"需要你"为橙色火花）。
+- **顶部 `Plane Pulse Strip`**：`Chat`、`Principal`（`P0/P1/P2` 与挂起 `S` / 排队 `Q`）、`Workers`（数量与重试告警）、`Needs You`、`Today`（三平面当日费用 · 缓存命中率 · 错误数）、实时连接指示与抽屉开关（`⌘\`）。在 `NyPi.app` 中位于 38px 原生拖拽条之下，不被遮挡。宽屏左侧边栏（`Live`、`Traces`、`Work`、`Brain`、`Health`，底部 `Settings`），手机为顶部精简状态栏加底部四个标签。
+- **`Live`（`/`）**：最上方是"需要你"卡片（允许/附理由拒绝、六位加入码、受阻、停滞、告警）；中间为居中的对话流，回复实时流式写出，向上翻阅时不抢滚动条而显示"Jump to latest"；中文输入法确认候选时按回车不会误发送，发送失败则恢复输入框内容。每轮用过查询或唤起 `Principal` 的回复下方常驻一张紧凑的因果轨迹卡（参与平面、总耗时、费用、缓存命中率、异常标记），可展开为步骤树。`Principal` 或任一 `Worker` 开始运行时右侧抽屉自动滑出（用户手动关闭后本轮不再弹出），显示每个工人的上下文占用条、重试信息、**运行中命令的最后几行输出**，以及 `Steer`、`Interrupt Tool`（只打断当前命令）与二次确认的 `Stop`；点击任一步骤则抽屉切换为检视器（`Esc` 退回）。
+- **`Traces`（`/traces`、`/trace/:id`）**：左侧为全部因果链（搜索与异常快筛：运行中、错误、重试、超过 30 秒、缓存命中低于 50%、未验证修改、用户发起、自主发起），右侧为同一时钟上的瀑布图（按平面着色、并行工人并排、重试段斜纹）与选中步骤的检视（Chat 的查询与工具输入输出；Principal 的触发、`Briefing Pack` 逐条与步骤；Worker 的 `report.md` 与宿主 `Evidence Manifest` 并排核对、`[tN]` 双向高亮、未验证修改警告），另有 `Raw Events` 原始事件页。
+- **`Work`（`/work`、`/task/:id`）**：运行中的任务池（含全部控制）、目标与战役（任务树并排预览 `plan.md`）、全部日程（下次触发时间，链接到上次触发的轨迹）；任务页显示完整证据与实时流。
+- **`Brain`（`/brain`）**：`Vault`（双栏笔记树与 `[[wikilink]]` 跳转）、`Memory`（搜索，按时间/重要性/召回次数排序，敏感记忆不显示正文）、`Portrait`（按类别分组，可展开用户原话引证）、`Self & Reflections`、`DMN`（每日预算条与巡检记录）、`Assets & Outbox`（凭据只显示 `cred://` 句柄，从不读取密钥库；通知投递状态；Specialists 列表）。
+- **`Health`（`/health`）**：经济与缓存（按天分平面堆叠费用柱图、各平面与各模型的缓存命中率，低于 50% 标琥珀色；工具健康表：调用数、错误率、超时率、P50/P95；可靠性：重试恢复率、压缩次数、Principal 提醒次数、审阅打回、未验证修改、事件丢弃）、设备与节点、系统拓扑图。
+- **`Settings`（`/settings`）**：D106 的模型槽位、思考等级与提示词编辑（`⌘S` 保存、查看内置原文、二次确认恢复默认）。
+- **后端可观测性（D107）**：`chat/turns.jsonl`、`Principal` 的每轮与每次激活、决策日志都记录所用模型、耗时，以及按缓存拆分的 Token（未命中缓存的输入、缓存读、缓存写、输出），旧日志照常读取；因果轨迹 `/api/traces`、`/api/trace/:id` 只从已有日志拼接（Chat 的信号 → 激活 → 任务 → 子任务 → 审阅激活 → 告诉用户的回复；`direct` 任务的直达交付挂在其工人之下；日程、外部来料、空闲巡检与终端直跑任务各自成根），不另建存储，也不保存完整提示词；另有 `/api/brain/*`、`/api/schedules`、`/api/telemetry?days=1|7|30` 只读接口，全部经 `Board::scrub` 脱敏，运行中命令的输出尾（最后 24 行、2 KB 以内）在看板端整体脱敏后才保存或发送。
+- **深链接**：`/?approval=<id>`、`/?join=<code>`、`/?turn=<id>`、`/task/<id>`、`/activation/<id>`、`/trace/<id>` 直达某一项；旧地址 `/chat`、`/vault`（含 `?goal=`）、`/notes?path=`、`/principal`、`/activity`、`/devices`、`/system` 自动跳转到新位置。再次运行 `nypi board` 时若已有看板在运行，会直接用 `NyPi.app`（若已安装）或默认浏览器打开它。
 
 ### 2a. macOS 原生应用 `NyPi.app`（D103）
-在 Mac 上 NyPi 以单个应用包 `dev.nypi.app` 发布：`apps/macos/` 中零第三方依赖的 Swift/AppKit 外壳（可执行文件 `NyPiApp`，因为大小写不敏感的磁盘无法同时容纳 `NyPi` 与 `nypi`）加上包内的 Rust 二进制 `Contents/MacOS/nypi`。它常驻菜单栏（有待办时图标出现橙色圆点），打开窗口时出现在 Dock 与 ⌘Tab 中，关闭窗口退回菜单栏而不停止任何工作；⌃⌥Space 全局快捷键唤出；窗口即工作台页面（只用一次 Token 登录，之后靠 HttpOnly Cookie）。原生通知可直接在横幅上"批准/拒绝"某一步、"准入（个人）/准入（仅执行）/拒绝"新机器，点击横幅打开对应深链接；窗口在前台时不重复提醒。桌面通知改由应用发出（`run/app-notices/` 交接），不再借用 Script Editor 的 `osascript`。`supervisor` 的 LaunchAgent 直接运行应用包内的 `nypi` 并声明 `AssociatedBundleIdentifiers`，系统设置的"允许在后台"中显示 NyPi 图标而非 `exec`；`~/.nypi/bin/nypi` 与 `~/.local/bin/nypi` 改为指向包内二进制的链接。应用目录列入 `Protected`。发布包、安装脚本与 `nypi update` 在 macOS 上整体替换应用并可回滚（`NyPi.app.prev`），Linux 仍为单一二进制。
+在 Mac 上 NyPi 以单个应用包 `dev.nypi.app` 发布：`apps/macos/` 中零第三方依赖的 Swift/AppKit 外壳（可执行文件 `NyPiApp`，因为大小写不敏感的磁盘无法同时容纳 `NyPi` 与 `nypi`）加上包内的 Rust 二进制 `Contents/MacOS/nypi`。它常驻菜单栏（有待办时图标出现橙色圆点），打开窗口时出现在 Dock 与 ⌘Tab 中，关闭窗口退回菜单栏而不停止任何工作；⌃⌥Space 全局快捷键唤出；窗口即工作台页面（只用一次 Token 登录，之后靠 HttpOnly Cookie），标题栏透明并与页面融为一体，窗口底色与页面画布一致，加载时不闪白。原生通知可直接在横幅上"批准/拒绝"某一步、"准入（个人）/准入（仅执行）/拒绝"新机器，点击横幅打开对应深链接；窗口在前台时不重复提醒。桌面通知改由应用发出（`run/app-notices/` 交接），不再借用 Script Editor 的 `osascript`。`supervisor` 的 LaunchAgent 直接运行应用包内的 `nypi` 并声明 `AssociatedBundleIdentifiers`，系统设置的"允许在后台"中显示 NyPi 图标而非 `exec`；`~/.nypi/bin/nypi` 与 `~/.local/bin/nypi` 改为指向包内二进制的链接。应用目录列入 `Protected`。发布包、安装脚本与 `nypi update` 在 macOS 上整体替换应用并可回滚（`NyPi.app.prev`），Linux 仍为单一二进制。
 
 ### 2b. 实测后的可靠性与缓存修正（D104）
 - **笔记密钥检查**：`vault_write` 拒绝疑似密钥时给出行号与打码片段（最多前 3 后 2 个字符加长度）；URL 的协议、主机与路径、短段组成的路径（如 `org/model-name`）不再被误判，但 URL 中的密码、查询参数与片段值仍会检查。
@@ -284,8 +290,13 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **工作区按需**：只有 `start_task` 指定 `workspace: true`，或写明 `done_when` 且未设 `workspace: false` 时，才在金库建 `10-workspaces/`；`brief.md` 不再强制补写 `## Done when`。`<conversation_context>` 默认只随仅给 `topic` 的任务附带（`include_conversation` 可改）。
 - **不再强制报告与状态行**：`tasks.requireReport` 与 `enforceStatusLine` 默认关闭；普通回复直接视为 `Done`，不追加模型轮次也不告警；只有受阻、失败或待续时才需要状态行。
 - **直达交付**：`review_policy: "direct"` 的任务完成（Done）后直接把（脱敏、截断到 6,000 字的）结果交给 `Chat` 告诉用户，不再唤醒 `Principal` 审阅；受阻或失败仍立即唤醒 `Principal`。
-- **Chat 的 `web_fetch`**：只读查询公共网页/API（天气、文档、包信息）：仅 `GET` 与 `https://`，URL 不得含凭证，解析出的每个地址都必须是公网单播（拒绝回环、私网、链路本地/云元数据、CGNAT、文档与保留段，IPv6 同理），并把校验过的地址钉死用于连接，最多 3 次重定向且每跳重验，不带 Cookie 与认证，Chat 中 3.5 秒、6,000 字上限（工人 15 秒、24,000 字），最多读 256 KB，HTML 转纯文本并脱敏；需审批的调用在 Chat 中直接拒绝而不等待。
+- **Chat 的 `web_fetch`**：只读查询公共网页/API（天气、文档、包信息）：仅 `GET` 与 `https://`，URL 不得含凭证，解析出的每个地址都必须是公网单播（拒绝回环、私网、链路本地/云元数据、CGNAT、文档与保留段，IPv6 同理；若本机透明代理 TUN 对域名返回 `198.18.0.0/15` Fake-IP，则先经公共 DoH 核验其真实 A/AAAA 记录全为公网单播），并把校验过的地址钉死用于连接，最多 3 次重定向且每跳重验，不带 Cookie 与认证，Chat 中 3.5 秒、6,000 字上限（工人 15 秒、24,000 字），最多读 256 KB，HTML 转纯文本并脱敏；需审批的调用在 Chat 中直接拒绝而不等待。
 - **记忆与 `bash`**：`memory` 的 `remember` / `update` 最多等嵌入 250 毫秒，超时先写入（可按词、标签、时间检索），嵌入稍后在后台补上；`bash` 只在输出增长时才上报进度。
+
+### 2d. 提示词与模型集中配置、全量外置热更新与占位符校验（D106 / D108）
+- **全部提示词零硬编码、热更新并校验占位符**：模型读到的全部 46 份提示词均作为独立 Markdown 文件存放在 `crates/nypi-core/prompts/<名称>.md`，统一注册于 `prompt_book.rs`（包括 `chat`、`principal`、`worker` 三份主提示词——原 `core.md` 已更名为 `worker.md`——工人通用与工具规则、任务简报/工作区/项目计划/专家/段落导语、三平面间通信与 Principal 各触发开场白及审阅准则、入站 Webhook 归档任务、目标复盘、反思、用户画像、空闲思考及其笔记整理、旁观者、三段摘要提示词及全部宿主提醒）。用户版本存为 `~/.nypi/prompt/<名称>.md`，在每次使用处热读取，下一轮/下一次规划或任务即生效且不影响进行中的运行。保存与磁盘热加载都会严格校验必填 `{{...}}` 占位符是否齐全（缺失则在保存时拒收、磁盘手改缺项时安全回退内置文本并向 Inspector 告警），模板替换采用单遍扫描防止用户输入或工具输出中的字面 `{{...}}` 被二次展开；单份上限 128 KB，与内置一致即恢复默认。
+- **全部模型一处可选**：`live_settings.rs` 跟踪 `settings.json` 中各模型槽位（`chat.model`、`principal.model`、`defaultModel`、`reflection.model`、`portrait.model`、`dmn.model`、`thinking.model`、`approval.guardian.model`）与各自的思考等级；文件变化（长度或修改时间）时才重读，写了一半的文件不算数。`Chat` 在下一轮、`Principal` 在下一次规划、工人在下一次运行或新任务、单次调用的旁路（画像等）在下一次调用时换用新模型，无需重启 Hub。进程启动后文件未改动的键不会覆盖 `--model` 等命令行选择；每个平面对同一次修改只采纳一次，之后用户用 `/model` 另选也不会被改回。未知模型会告警并保持原模型；开关 `Chat` 平面仍需重启。
+- **工作台 `Settings` 页（`/settings`）**：列出每个模型槽位（可选已有密钥的模型，也可显示无密钥的模型）与思考等级，以及每段提示词（可编辑、撤销、查看内置文本、恢复默认）。读写经 `/api/settings` 与 `setModel`、`setThinking`、`savePrompt`、`resetPrompt` 四个动作，只能改这些具名的键与文件。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

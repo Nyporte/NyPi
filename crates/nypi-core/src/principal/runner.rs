@@ -46,7 +46,21 @@ pub(super) struct Activation {
     pub(super) at_decision_seq: u64,
     pub(super) tokens: u64,
     pub(super) cost: f64,
+    /// How its model calls were spent, for the journal (decision D107).
+    pub(super) spent: Spent,
     pub(super) work: Arc<Mutex<Touched>>,
+}
+
+/// An activation's model calls in sum: the model last used, the time its runs took, and the
+/// tokens as the provider bills them.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Spent {
+    pub(super) model: String,
+    pub(super) run_ms: u64,
+    pub(super) input: u64,
+    pub(super) cache_read: u64,
+    pub(super) cache_write: u64,
+    pub(super) output: u64,
 }
 
 /// What an activation touched, for its journal entry, and what it did about what woke it.
@@ -84,12 +98,6 @@ impl Touched {
         did.join(", ")
     }
 }
-
-/// What the harness says to an activation that stopped having disposed of nothing.
-pub(super) const DISPOSITION_NUDGE: &str = "[NyPi harness] You ended this activation without dispatching or updating any task, \
-changing a store, sending stimulate_chat, or calling conclude_activation with a reason. Complete the required action \
-so the user's request never drops silently: do what it needs, or call conclude_activation (already_handled, \
-waiting_on_running_task, noted_only) with why.";
 
 /// Why an activation waits before it may be queued.
 pub(super) enum HoldReason {
@@ -136,6 +144,7 @@ impl Activation {
             at_decision_seq: 0,
             tokens: 0,
             cost: 0.0,
+            spent: Spent::default(),
             work,
         }
     }
@@ -278,8 +287,7 @@ impl Runner {
             goals_touched: settled.brief.goal.iter().cloned().collect(),
             stimulated_chat: true,
             disposition: "delivered_direct".into(),
-            tokens: 0,
-            cost: 0.0,
+            ..Default::default()
         };
         let _ = self.journal.append(decision);
     }
@@ -351,8 +359,7 @@ impl Runner {
     }
 
     pub(super) fn finish_unrun(&self, activation: &Activation, why: &str) {
-        self.logs
-            .event(&activation.id, &ActivationEvent::Finished { at: now(), summary: why.into(), tokens: 0, cost: 0.0 });
+        self.logs.event(&activation.id, &ActivationEvent::finished_unspent(why));
         self.index(activation, "finished", why);
         (self.parts.finished)(Decision {
             activation_id: activation.id.clone(),
@@ -401,12 +408,7 @@ impl Runner {
                     );
                     self.logs.event(
                         &joined.id,
-                        &ActivationEvent::Finished {
-                            at: now(),
-                            summary: format!("reviewed with activation {}", first.id),
-                            tokens: 0,
-                            cost: 0.0,
-                        },
+                        &ActivationEvent::finished_unspent(format!("reviewed with activation {}", first.id)),
                     );
                     self.logs.line(ActivationLine {
                         id: joined.id.clone(),
@@ -459,13 +461,19 @@ impl Runner {
     /// every activation and every turn, so the provider's cache of it holds (decision D87);
     /// what changes goes into the activation's opening message (`situation`).
     pub(super) fn system_prompt(&self) -> String {
-        let mut prompt = PRINCIPAL_PROMPT
-            .replace("{{agent_name}}", &self.parts.agent_name)
-            .replace("{{user_ref}}", &self.parts.user_ref)
-            .trim()
-            .to_string();
+        // Read at every activation, so a version saved on the board applies from the next (D106).
+        let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
+        let (rendered, warning) = prompts.render_checked(
+            "principal",
+            &[("agent_name", self.parts.agent_name.as_str()), ("user_ref", self.parts.user_ref.as_str())],
+        );
+        if let Some(warning) = warning {
+            self.parts.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
+        }
+        let mut prompt = rendered.trim().to_string();
         if let Some(portrait) = self.parts.portrait.as_ref().and_then(crate::portrait::Portrait::prompt_section) {
-            prompt.push_str(&format!("\n\n<portrait>\n{}\n{portrait}\n</portrait>", crate::prompt::PORTRAIT_INTRO));
+            let body = prompts.render("portrait-intro", &[("portrait", &portrait)]);
+            prompt.push_str(&format!("\n\n<portrait>\n{body}\n</portrait>"));
         }
         if !self.parts.self_prompt.trim().is_empty() {
             prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self.parts.self_prompt.trim()));
@@ -590,7 +598,7 @@ impl Runner {
             ..pack
         };
         self.logs.event(&activation.id, &ActivationEvent::Briefed { at: now(), pack: pack.clone() });
-        pack.render()
+        pack.render_with(&crate::prompt_book::PromptBook::new(&self.parts.paths))
     }
 
     /// Run `activation` until it ends or the user's signal suspends it.
@@ -608,8 +616,12 @@ impl Runner {
             work: activation.work.clone(),
         });
         let mut agent = self.agent.take().expect("the Principal's agent is back between activations");
+        if let Some(live) = self.parts.live.as_mut() {
+            live.follow(&mut agent.config, &self.parts.paths.auth());
+        }
         agent.config.system_prompt = self.system_prompt();
         agent.messages = std::mem::take(&mut activation.messages);
+        let prompts_book = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let mut prompts = if activation.started {
             // Back from suspension: what was decided meanwhile.
             let delta: Vec<String> = self
@@ -624,10 +636,7 @@ impl Runner {
             self.logs.event(&activation.id, &ActivationEvent::Resumed { at: now(), delta_summary: delta.clone() });
             self.index(&activation, "resumed", "");
             // The fourth ring goes on, with what changed while it waited (decision D88).
-            vec![Message::user_text(format!(
-                "<resumption_delta>\n[Resumed after handling higher-priority activation(s):\n{delta}\n]\n\
-                 </resumption_delta>\nGo on from where you were, taking that into account."
-            ))]
+            vec![Message::user_text(prompts_book.render("principal-resume", &[("delta", &delta)]))]
         } else {
             self.logs.event(&activation.id, &ActivationEvent::Started { at: now() });
             self.index(&activation, "started", "");
@@ -636,7 +645,7 @@ impl Runner {
             vec![Message::user_text(format!(
                 "{}\n\n{briefing}{}",
                 self.situation(&activation),
-                activation.trigger.message(self.parts.max_rounds, &dossiers)
+                activation.trigger.message(&prompts_book, self.parts.max_rounds, &dossiers)
             ))]
         };
         activation.started = true;
@@ -662,6 +671,7 @@ impl Runner {
                 plane,
             ));
             let handle = agent.handle();
+            let run_began = std::time::Instant::now();
             let added = {
                 let run = agent.prompt(std::mem::take(&mut prompts), &tx);
                 tokio::pin!(run);
@@ -680,10 +690,19 @@ impl Runner {
                 Ok(plane) => plane,
                 Err(_) => crate::board_link::PlaneReporter::new(None, "principal", activation.id.clone()),
             };
+            activation.spent.run_ms += u64::try_from(run_began.elapsed().as_millis()).unwrap_or(u64::MAX);
             for message in &added {
                 if let Message::Assistant(reply) = message {
                     activation.tokens += reply.usage.input + reply.usage.output;
                     activation.cost += reply.usage.cost.total;
+                    let spent = &mut activation.spent;
+                    spent.input += reply.usage.input;
+                    spent.cache_read += reply.usage.cache_read;
+                    spent.cache_write += reply.usage.cache_write;
+                    spent.output += reply.usage.output;
+                    if !reply.model.is_empty() {
+                        spent.model = format!("{}/{}", reply.provider, reply.model);
+                    }
                 }
             }
             if suspended_by.is_none() {
@@ -719,8 +738,9 @@ impl Runner {
                 && !activation.work.lock().unwrap().disposed()
             {
                 nudged = true;
-                self.logs.event(&activation.id, &ActivationEvent::Nudged { at: now(), text: DISPOSITION_NUDGE.into() });
-                prompts = vec![Message::user_text(DISPOSITION_NUDGE)];
+                let nudge = crate::prompt_book::PromptBook::new(&self.parts.paths).get("disposition-nudge");
+                self.logs.event(&activation.id, &ActivationEvent::Nudged { at: now(), text: nudge.clone() });
+                prompts = vec![Message::user_text(nudge)];
                 continue;
             }
             break;
@@ -846,13 +866,11 @@ impl Runner {
 
     pub(super) fn join(&mut self, activation: &Activation, wake: Wake, handle: &nypi_agent::AgentHandle) {
         let topic = wake.trigger.topic();
+        let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let text = match &wake.trigger {
-            Trigger::UserSignal { conversation, .. } => format!(
-                "[The user said more, and chat handed it to you as well.]\nTopic: {topic}\n<conversation>\n{}\n\
-                 </conversation>",
-                conversation.trim()
-            ),
-            other => other.message(self.parts.max_rounds, &[]),
+            Trigger::UserSignal { conversation, .. } => prompts
+                .render("principal-user-join", &[("topic", topic.as_str()), ("conversation", conversation.trim())]),
+            other => other.message(&prompts, self.parts.max_rounds, &[]),
         };
         handle.steer(Message::user_text(text));
         self.logs.event(
@@ -869,15 +887,7 @@ impl Runner {
                 trigger: Box::new(wake.trigger),
             },
         );
-        self.logs.event(
-            &wake.id,
-            &ActivationEvent::Finished {
-                at: now(),
-                summary: format!("joined activation {}", activation.id),
-                tokens: 0,
-                cost: 0.0,
-            },
-        );
+        self.logs.event(&wake.id, &ActivationEvent::finished_unspent(format!("joined activation {}", activation.id)));
         self.logs.line(ActivationLine {
             id: wake.id,
             at: now(),
@@ -944,6 +954,12 @@ impl Runner {
             disposition: self.logs.scrubber.scrub(&disposition),
             tokens: activation.tokens,
             cost: activation.cost,
+            model: activation.spent.model.clone(),
+            duration_ms: activation.spent.run_ms,
+            input_tokens: activation.spent.input,
+            cache_read_tokens: activation.spent.cache_read,
+            cache_write_tokens: activation.spent.cache_write,
+            output_tokens: activation.spent.output,
         };
         let seq = self.journal.append(decision.clone()).unwrap_or_default();
         (self.parts.finished)(Decision { seq, ..decision });
@@ -954,6 +970,12 @@ impl Runner {
                 summary: summary.clone(),
                 tokens: activation.tokens,
                 cost: activation.cost,
+                model: activation.spent.model.clone(),
+                duration_ms: activation.spent.run_ms,
+                input_tokens: activation.spent.input,
+                cache_read_tokens: activation.spent.cache_read,
+                cache_write_tokens: activation.spent.cache_write,
+                output_tokens: activation.spent.output,
             },
         );
         self.index(&activation, "finished", &summary);
@@ -1160,6 +1182,17 @@ pub(super) async fn log_steps(
                         text: reply.text(),
                         tool_calls: calls,
                         stop_reason: format!("{:?}", reply.stop_reason).to_lowercase(),
+                        model: if reply.model.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}/{}", reply.provider, reply.model)
+                        },
+                        duration_ms: u64::try_from(nypi_ai::now_ms() - reply.timestamp).unwrap_or(0),
+                        input_tokens: reply.usage.input,
+                        cache_read_tokens: reply.usage.cache_read,
+                        cache_write_tokens: reply.usage.cache_write,
+                        output_tokens: reply.usage.output,
+                        cost: reply.usage.cost.total,
                     },
                 );
                 if !aborted {

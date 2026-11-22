@@ -1,7 +1,7 @@
 //! Project trust (decision D61), ported from Pi's `core/trust-manager.ts` and
 //! `core/project-trust.ts`: a folder's own NyPi configuration (`.nypi/settings.json`,
-//! `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can turn approvals off, add programs
-//! as tools, and start MCP servers, so it is loaded only from folders the user has said they
+//! `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can add programs
+//! as tools and start MCP servers, so it is loaded only from folders the user has said they
 //! trust. Decisions live in `~/.nypi/trust.json`, a map from a canonical path to true or false;
 //! the nearest ancestor with a decision wins, as in Pi. Only the user writes it (`nypi trust`,
 //! or the question a terminal asks at startup); the Inspector guard and the tool sandbox keep

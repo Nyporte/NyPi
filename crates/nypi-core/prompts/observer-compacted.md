@@ -1,0 +1,1 @@
+The agent's context was just compacted: it now remembers its earlier steps only through a summary and its notes. Check that it is not about to retry something the digest or the notes show already failed.

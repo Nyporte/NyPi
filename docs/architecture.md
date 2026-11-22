@@ -32,7 +32,8 @@ NyPi/
     nypi-node/            what carries out a hub's calls on one device; no model, session, or provider code
     nypi-node-proto/      what a hub and a node say to each other (serde only)
     nypi-board-proto/     the board's wire types (serde only)
-    nypi-board-ui/        the board's page, Rust compiled to WebAssembly (Leptos)
+    nypi-board-ui/        the board's page: a React + TypeScript app built with Vite (decision D107), not a
+                          Cargo package
   apps/macos/             NyPi.app (decision D103): a thin Swift/AppKit shell around the `nypi` binary, with no
                           model, session, or tool: the workspace page in a window, the menu-bar item, and
                           native notifications; compiled with plain `swiftc`, no third-party code
@@ -45,7 +46,8 @@ NyPi/
 depends on one to its right. `nypi-eval` sits beside `nypi-hub`: it depends on `nypi-core` and below, and only
 `nypi-cli` depends on it. `nypi-hub-proto` is used by `nypi-hub` and `nypi-cli` and depends on nothing of NyPi.
 `nypi-vault` knows nothing of the runtime. `nypi-node` and `nypi-node-proto` depend on no model, session, or provider
-code, so they build for a phone; `nypi-board-ui` depends on nothing else of NyPi but `nypi-board-proto`.
+code, so they build for a phone. The board's page mirrors `nypi-board-proto` in TypeScript (`src/api/types.ts`)
+and reaches the board only through its API.
 
 Notable module folders:
 
@@ -54,7 +56,7 @@ Notable module folders:
 | `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, building one, prompt sources, place context), `run.rs` (a prompt becomes a run), `tasks.rs` (the ledger side, resuming), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
 | `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`, `tasks_inspect`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`) |
-| `nypi-core/prompts/` | `core.md` (the worker's read-only core), `chat.md`, `principal.md` |
+| `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, how machines reach the hub), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `peer.rs`, `heartbeat.rs` |
 | `nypi-hub/src/` (devices) | `instance.rs` (what this machine is), `pairing.rs` (the register, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`) |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
@@ -198,8 +200,11 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   `hub.enabled`, `hub.cwd`, and `channels.telegram.enabled` wherever the same file does not set those itself
   (`fold_daemon`, in `config.rs`).
 - **Project trust** (decision D61, `trust.rs`, from Pi's `trust-manager.ts`). A folder's own configuration
-  (`.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can turn approvals off, add programs
-  as tools, and start MCP servers, so it is read only from a folder the user trusts. `~/.nypi/trust.json` maps
+  (`.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can add programs as tools and start
+  MCP servers, so it is read only from a folder the user trusts. Even then it never sets what guards the user from the
+  agent (`USER_ONLY_SETTINGS`, decision D109): `approval.mode`, `approval.timeoutSeconds`, the approval reviewer's
+  `enabled`, `maxAutoApproveRisk`, and `timeoutSeconds`, `tasks.agy`, and `tasks.acpAgents` come from the user's own
+  settings only. `~/.nypi/trust.json` maps
   canonical paths to true or false; the nearest ancestor with a decision wins. A terminal asks once at startup; every
   other way of starting leaves the configuration out with a warning naming what was left out. `nypi trust` shows and
   changes it (`yes`, `parent`, `no`, `forget`). A folder's trust, skills, and specialists are read again before each
@@ -292,12 +297,31 @@ installing background jobs, sending mail, copying to other machines, `rm -r` out
 shell or SSH configuration. `approval.commands` (regexes) and `approval.tools` (globs such as `mcp__gmail__*`) add
 rules; `approval.mode` is `risky` (default), `all`, or `off`.
 
+- **Three stages, one gate** (decision D109). Every question, a NyPi worker's (`before_tool_call`) and a coding
+  agent's (`approve_external`, from ACP's `session/request_permission`, §4.2.4), goes through the same steps:
+  1. **The guard** refuses what never runs (Layer 0), before anyone is asked; for an agent's request it judges the
+     action by its ACP kind as the NyPi tool it is like (`Guard::check_external`: a command as `bash`, a change to a
+     path as `write`, a read as `read`), every path and command string in it.
+  2. **The approval reviewer** (`guardian.rs`) answers first: one tool-free call (`oneshot::complete`), bounded by
+     `approval.guardian.timeoutSeconds` (20), shown the task the run was given (trusted), the run's last tool calls
+     and the action itself (information, never instruction), all scrubbed. Its prompts are `guardian-system`,
+     `guardian-policy`, and `guardian-review` in the prompt book; its model is the slot `approval.guardian.model`
+     (fallback: the Planning model, then the Work model) with `approval.guardian.thinking`, read at every request.
+     Only a clean JSON `{"decision","risk","reason"}` with `allow`, a risk at or under `maxAutoApproveRisk` (`low`;
+     never above `medium`), and a reason lets the call run, recorded as `stage: "guardian"`, `autoApproved: true`;
+     anything else (an escalation, a higher risk, an error, a timeout, a reply that is not the JSON asked for) goes to
+     the user with the reviewer's reason. It never refuses on its own. On a scripted test model it is consulted only
+     when a model is named for it.
+  3. **The user**, asked with who asks (`[nypi]`, `[agy]`), the policy's reason, the reviewer's, and the timeout.
+  While a review or a question is open the run counts as waiting, not stuck (`Inspector::is_asking`).
 - A request keeps the Inspector's id everywhere (decision D70): on the board, on the hub's stream, in every interface
   and channel. The Inspector takes the first answer from any of them (`Inspector::answer`) and, however the wait ends,
   closes it everywhere (`Approval::Closed`, `approval_resolved`).
 - Calls of one reply are prepared side by side (decision D73), so a call waiting for an answer holds up none of the
-  others. Abort cancels the wait. No one to ask, no answer within `approval.timeoutSeconds` (900), or a denial: the
-  call becomes an error result telling the model not to retry it unchanged.
+  others. Abort cancels the wait, and however a wait ends (an answer, the timeout, the asking run stopped) every
+  interface is told it is closed. No one to ask, no answer within `approval.timeoutSeconds` (180, decision D109; the
+  record says `timedOut` and a Warning is raised), or a denial: the call becomes an error result telling the model not
+  to retry it unchanged, and an agent's request is answered `reject_once`.
 - Credentials: `http_request` with a `cred://` handle is asked about whatever the mode, unless
   `approval.trustedCredentials` names that secret's scope for the request's host (§4.4).
 - A call carried out elsewhere is judged for where it goes (§3.7).
@@ -547,7 +571,9 @@ everything, and changes nothing.
   not the worker has them). `web_fetch` (decision D105) reads one public page or API for a quick lookup (weather,
   documentation, package data): GET over `https://` only, no credentials in the URL, every address the host resolves
   to public unicast (loopback, private, link-local and cloud metadata, carrier-grade NAT, documentation, multicast,
-  and reserved ranges refused, IPv6 too, a mapped IPv4 judged by its IPv4), the checked addresses pinned for the
+  and reserved ranges refused, IPv6 too, a mapped IPv4 judged by its IPv4; when a local TUN proxy returns a
+  `198.18.0.0/15` Fake-IP for a domain name, public DNS-over-HTTPS first confirms its real A/AAAA records are public
+  unicast), the checked addresses pinned for the
   connection so the name cannot be resolved again in between, no system proxy, at most three redirects each checked
   again, no cookies or auth, 3.5 s and 6,000 characters in chat (15 s and 24,000 for a worker), at most 256 KB read,
   HTML reduced to text, and the result scrubbed. In chat it never waits on an approval: a call the policy would ask
@@ -587,6 +613,9 @@ everything, and changes nothing.
 - **Log.** `chat/turns.jsonl`: one record per turn (`origin` `userSay` or `principalStimulus`, focus, the user's text
   or the stimulus, memories recalled, thinking, every tool call with arguments, time, excerpt, and whether it timed
   out, the signals with their activation ids, the reply, whether it was skipped, tokens, cost), scrubbed of secrets.
+  Since decision D107 a record also says how its model calls were spent: the model, the turn's time, and the tokens as
+  the provider bills them (`inputTokens` not read from its cache, `cacheReadTokens`, `cacheWriteTokens`,
+  `outputTokens`); older records read with these at zero.
 
 #### 4.2.3 The Principal: the one who decides
 
@@ -675,6 +704,8 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   `finished` with summary, tokens, cost). `stores/activations.jsonl`: an index line per change of state.
   `stores/decisions.jsonl` (`DecisionJournal`): one line per finished activation (`seq`, activation, priority,
   trigger, topic, summary, disposition, tasks and goals touched, whether chat was asked to speak, tokens, cost).
+  Each `assistantTurn`, `finished`, and decision also carries the model, the time its model calls took, and the
+  tokens split into uncached input, cache reads, cache writes, and output (decision D107; zero in older lines).
   `principal/status.json`: its stack, queue, and step count with its process id, rewritten whole through a `.part`
   file and a rename whenever they change, for the board.
 
@@ -691,8 +722,51 @@ ephemeral session, its own ledger task), whose events reach interfaces as `Worke
 refused with the list of what runs. The pool remembers where its last task on the own worker worked: a task for
 another place begins a fresh session there, one for the same place keeps it.
 
+**Who carries a task out** (decision D109). A task runs on NyPi's own worker or on a coding agent that speaks the Agent
+Client Protocol (ACP): the Antigravity CLI (`agy acp --stdio`) out of the box (`tasks.agy`), or any agent the user sets up
+under `tasks.acpAgents` by name. The agent spends its own plan rather than NyPi's API tokens. `TaskPool::route` decides:
+another device's task always runs native; otherwise the brief's `runner` (`auto`, `native`, or an agent's name), else
+`tasks.defaultRunner` (`agy`). An agent that is turned off or whose program is not found is passed over for the native
+worker with one warning per process; one that is reachable is started and its session opened (`initialize`,
+`session/new`, within `startupTimeoutSeconds`) before the task is handed over, so an agent that cannot start or sign
+in leaves the task to the native worker before anything was done (`fallbackToNative`, default true; a brief that
+named the agent with it false is refused instead). A runtime on a scripted test model, or given a test stream, never
+starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
+
+- **One shape of run.** The agent runs as the turn loop of the task's own runtime (`nypi_agent::ExternalLoop`,
+  `acp_worker.rs`), so everything after it is NyPi's as for a native task: the ledger record and session file, the
+  board's live card (thinking, text, each call with its output tail), `task_status`, steering, stopping, the
+  stuck watch, the status line, and the review. Its updates become the loop's events and messages: a step's thinking
+  and text, then an assistant message ending with its tool call, the call's start, its partial output, and its
+  result. The harness, not the agent, gives each result its `[tN]` (the citation and ledger hooks run as for a
+  native call; the Inspector's own hook does not, since the agent's question already went through it), scrubs
+  arguments and output with a `LiveScrubber`, and records the call's ACP kind in the result's details. Usage comes
+  from the prompt's answer, split by cache, at no price. The runtime does not compact: the agent keeps its own context.
+- **Session continuity.** The agent and its session live as long as the task's runtime: `continue_task` sends the
+  review's critique (`worker-review-feedback`) into the same session, and `release` (or the runtime's end) stops the
+  agent's process group. Prompts are serialized by the agent: a steer is sent as the next prompt once the current
+  one ends; with `interrupt_current_tool` the prompt is cancelled (`session/cancel`) and the steer follows at once.
+  Stopping the task cancels the prompt and withdraws open questions; an agent that does not end its turn within 10 s
+  is let go.
+- **Safety.** The agent and everything it starts run inside NyPi's tool sandbox (`Sandbox::command`, §3.5), with the
+  cleaned environment, NyPi's own provider keys taken out, `passEnv` let through, and `NYPI_PARENT_TASK` set: an
+  agent may run commands it judges safe without asking (agy does, even outside its own sandbox), so the kernel is what
+  keeps it from `Protected`. An agent's own sandbox cannot apply inside NyPi's (a nested `sandbox-exec` is refused),
+  so its `sandboxFlag` is passed only where NyPi has none. Its questions take the gate above; an approval is always
+  `allow_once`, never "always". A call it ran without asking that the guard would refuse stops the task with an
+  Error alert. A flag that skips every question (`--dangerously-skip-permissions`, `--yolo`) is never passed.
+- **The brief** reaches the agent as `worker-agy-envelope` (the brief, how to work, how to report with a status line).
+  The agent cannot write the vault: NyPi keeps the workspace's `brief.md` and `findings.md` and, when the task settles,
+  writes the agent's scrubbed final reply as its `report.md`. The evidence manifest classifies the agent's calls by
+  their ACP kind (`edit`, `delete`, `move` change files; `execute` runs commands; `read`, `search` look), whatever the
+  agent names its tools.
+- **Only the protocol is relied on**: a call's `kind`, `title`, `content`, `locations`, `rawInput`, `rawOutput`, and a
+  prompt's `stopReason` and `usage`, with an agent's own extra fields as hints. How an agent is started is settings
+  (`binary`, `args`, `sandboxFlag`, `agentFlag`, `extraArgs`), the protocol version is checked at `initialize`, and
+  `nypi acp check [agent] [--full]` starts one as a task would and says whether it still works as NyPi uses it.
+
 - **The brief.** `TaskBrief { title, topic, instruction, done_when, bounds, place, conversation, goal,
-  spawned_by_activation, review_policy, workspace }`. `start_task` takes a one-sentence `topic` or a self-contained
+  spawned_by_activation, review_policy, workspace, runner }`. `start_task` takes a one-sentence `topic` or a self-contained
   `instruction`; the harness attaches where the user is, and the conversation the Principal was handed
   (`<conversation_context>`) when `include_conversation` says so, by default only for a topic brief (decision D105). `place` is the user's focus
   unless `start_task` names a `folder` and `device`. `goal` is checked against the goals file.
@@ -702,7 +776,7 @@ another place begins a fresh session there, one for the same place keeps it.
   The review reads the brief as it is then (`task_pool::done_when_in`). Every turn's prompt carries
   `<task_workspace>` (findings cut at 6 KB, with a note to move detail into other notes of the workspace), and a task
   for a goal carries the goal's `plan.md` as `<project_plan>` above it (§4.6), so what the run has ruled out survives
-  compaction. `core.md`'s conduct rules tell the worker to write falsified approaches, dead ends, and verified
+  compaction. `worker.md`'s conduct rules tell the worker to write falsified approaches, dead ends, and verified
   findings there as it goes.
 - **The dossier** (decision D87, `evidence.rs`). A task with a workspace writes `report.md` there when it hands back a
   multi-step investigation or a deliverable: what the brief asked and whether it is met, the results, and what is
@@ -772,10 +846,10 @@ delegation, approvals, notices, and the ledger work as described here. A job is 
 The worker's system prompt (`prompt.rs`) is built from named sections, each tagged `<name>...</name>`, in three
 layers:
 
-1. **Core (read-only)**: `prompts/core.md`, compiled into the binary (a user-maintained `~/.nypi/prompt/core.md`
-   replaces it): identity, the conduct principles (principles.md Part B), the partnership rules (decision D76), safety
-   and tool rules, then the `tools` and `rules` sections built from the tools offered. No tool can write the prompt
-   folder (§3.5).
+1. **Worker charter (read-only)**: `prompts/worker.md`, compiled into the binary (a user-maintained
+   `~/.nypi/prompt/worker.md` replaces it): identity, the conduct principles (principles.md Part B), the partnership
+   rules (decision D76), safety and worktree/untrusted-input rules, then the `tools` and `rules` sections built from
+   the tools offered and `worker-rules.md` / `worker-tool-rules.md`. No tool can write the prompt folder (§3.5).
 2. **Self (read-write)**: `~/.nypi/agents/<name>/self.md`, which Lucia edits only through `self_prompt` (view, append,
    replace, rewrite, history; 16 KB cap). The tool saves the previous text and the reason under
    `agents/<name>/history/` before every change; the guard blocks direct `write` and `edit`. Reflection appends
@@ -786,9 +860,38 @@ layers:
 
 Recalled memories are situational too, but the valve attaches them to the user message they bear on rather than to
 the system prompt (§4.4), so the cached prefix stays stable. The transcript carries the sections (§3.1), so a changed
-section is appended, not rewritten. Chat's and the Principal's prompts are built the same way from `chat.md` and
-`principal.md`; the Principal's is cache-stable by design (§4.2.3). Priority between sections is expressed by order
-and explicit labels; real attention weighting is not controllable through provider APIs.
+section is appended, not rewritten; `session.rs` deserializes typed entries directly from JSON so ordered prompt
+sections keep their order across session reopens. Chat's and the Principal's prompts are built the same way from
+`chat.md` and `principal.md`; the Principal's is cache-stable by design (§4.2.3). Priority between sections is
+expressed by order and explicit labels; real attention weighting is not controllable through provider APIs.
+
+**Every prompt exposed, hot-reloaded, and validated** (decisions D106 and D108, `prompt_book.rs`). Every text a model
+reads lives as a Markdown file under `crates/nypi-core/prompts/<name>.md` and is registered in `PROMPTS` — nothing
+behavioral is left hardcoded in Rust: the three plane charters (`chat`, `principal`, `worker`), worker rules and tool
+rules, task brief/workspace/project-plan/specialist/section framing, inter-plane messages and Principal activation
+triggers (`chat-stimulus`, `principal-user-signal`, `principal-user-join`, `principal-review-*`, `principal-inbound`,
+`principal-schedule`, `principal-idle`, `principal-resume`, `webhook-filing`), goal review, the one-shot passes
+(reflection, portrait, idle/DMN, observer, compaction summaries), and every harness nudge. A user's version in
+`~/.nypi/prompt/<name>.md` replaces the built-in text on the next turn, activation, task, or call, so nothing under
+way changes mid-run (D104). Every prompt declares its required `{{...}}` placeholders; `PromptBook::validate_text`
+refuses empty, oversized (>128 KB), or incomplete overrides both on `save` (from the board) and on hot-reload from
+disk (falling back safely to the built-in text and alerting the Inspector). Template substitution (`render_template`)
+runs in a single left-to-right pass so substituted user/tool content cannot trigger secondary placeholder expansion.
+Unit tests check 1:1 parity between `crates/nypi-core/prompts/*.md`, `PROMPTS`, and every `{{...}}` placeholder in
+built-in files. Saving goes through the board's actions or the user's editor, never a tool (`Protected`).
+
+**Models as the files say now** (decision D106, `live_settings.rs`). The planes were given their models when the hub
+started; now each asks `LiveSettings` at the start of its next unit of work. It follows every model slot
+(`chat.model`, `principal.model`, `defaultModel`, `reflection.model`, `portrait.model`, `dmn.model`,
+`thinking.model`) and the three thinking levels, reads the settings files again only when one changed (length or
+time), and keeps a file half written from counting. A key the files changed since the process started replaces what
+it started with; one they never changed leaves a flag such as `--model` alone. Chat applies a change before its next
+turn and the Principal before its next activation (both through `live_settings::switch`, which also takes the model's
+key); a runtime takes the work model, its thinking level, and the passes' models at the start of its next run
+(`refresh_live`), and a task started beside it begins on the work model as the settings say now
+(`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
+(`/model` in the terminal) is not put back. Unknown models are reported as an alert and the plane stays where it was;
+turning chat on or off still takes a restart, and a specialist or delegated runtime keeps the model it was given.
 
 ### 4.4 What NyPi keeps (`nypi-vault`)
 
@@ -1401,24 +1504,57 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   `/api/chat`, `/api/principal`, and `/api/task/:id` (`flight`) carry the flight so far, the live stream opens with it
   (`plane` events) and goes on with `planeDelta`, `planeTool`, and `planeEnd`, each numbered (`seq`), so a page opened
   in the middle takes every piece once (`PlaneLive::take_delta`). A task's flight goes only to streams that watch its
-  process.
-- **What it shows** (decision D102; the screens are in [board.md](board.md) §2): one page for NyPi.app, a browser,
-  and a phone, built around the conversation. *Lucia* (`/`): what needs the user (approvals, join requests, blocked
-  and stopped work, alerts, each with its answer), the conversation from chat's turns with each reply streaming as it
-  is written (its reasoning folded into a pulse, each lookup one line), the Principal's work one line under it, and a
-  box that says where the user speaks from (the `say` action's `device` and `folder`, attached as an interface's
-  focus is). *Work*: runs with Stop and steer, goals with their tasks and plans, what comes next, the day. A task's
-  page: its report and evidence first, its story a step down. *Notes* (the vault, read through `Vault::resolve`),
-  *Activity* (what happened, and the Principal's activations as "how Lucia planned", with each activation's page),
-  *Devices*, and *System* (every module as a map, decision D65). Deep links (`/?approval=`, `/?join=`, `/?turn=`,
-  `/task/`, `/activation/`, `/notes?path=`) open one thing; the addresses before D102 lead on. The page names parts of
-  the program in the user's words (Lucia, planning, update, Notes), never by their internal names.
+  process; a stream that watches every process (`watch=*`) opens with every task's flight in progress (decision
+  D107).
+- **A command's output while it runs** (decision D107). A tool call in a flight carries `output_tail`: the last 24
+  lines (at most 2 KB) of what the command printed so far, from its `ToolExecutionUpdate` events. A plane's reporter
+  and a watched task's events send it at most four times a second, and only when it changed; the board scrubs it
+  whole before it keeps or sends it.
+- **What it shows** (decision D107, superseding D102's screens; the views are in [board.md](board.md) §2): one page
+  for NyPi.app, a browser, and a phone that shows the three planes as they are, by their names (Chat, Principal,
+  Worker, P0/P1/P2, Briefing Pack, Evidence Manifest, Cache Hit, Context, Steer, Interrupt Tool, Vault, Memory,
+  Portrait, DMN). A *Plane Pulse Strip* runs along the top (each plane's state, what needs the user, today's cost,
+  cache hit rate, and errors), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): what needs
+  the user, the conversation streaming, and under each turn that looked something up or signalled the Principal a
+  causal trace card; a drawer slides in from the right while the Principal or a worker runs (each worker's context
+  use, retries, its command's output as it prints, and Steer, Interrupt Tool, and Stop) and turns into an inspector
+  for any step clicked. *Traces* (`/traces`, `/trace/:id`): every causal trace with filters for what went wrong, a
+  waterfall of its spans on one clock, and an inspector for each span (a turn's lookups, an activation's Briefing
+  Pack and steps, a worker's `report.md` beside its Evidence Manifest), with the raw events beside them. *Work*
+  (`/work`, `/task/:id`): the running pool, goals and their campaigns, and every schedule. *Brain* (`/brain`): the
+  Vault, Memory, the Portrait, Self and Reflections, idle passes (DMN), Assets, the Outbox, and Specialists. *Health*
+  (`/health`): cost and cache by plane and model, tool health, reliability, devices, and the system map (decision
+  D65). Deep links (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/notes?path=`) open one thing,
+  and every older address (`/chat`, `/vault`, `/notes`, `/principal`, `/activity`, `/devices`, `/system`) leads to
+  its place. The page is one live stream at its root (`/api/live?chat=1&watch=*`), kept across views and made whole
+  again (`/api/now`, `/api/chat`) when it reconnects.
+- **Causal traces** (decision D107, `board/traces.rs`). `/api/traces` and `/api/trace/:id` follow one piece of work
+  across the planes from what they already keep, with no store of their own: a chat turn's signal to the activation
+  it became (`signals_fired`), an activation to the tasks it started (`spawned_by_activation`), a task to its children
+  (`parent`), a settled task to the activation that reviewed it (`TaskSettled`), and an activation to the turn that
+  told the user (`stimulus.activation`); a `direct` task's answer (decision D105) hangs under its worker. Schedules,
+  inbound material, idle passes, and tasks started from a terminal begin traces of their own. A trace's spans carry
+  their time on one clock and their tokens and cost; what is in flight is laid over them. Prompts are not kept for
+  this: a span shows what the logs hold.
+- **Brain, schedules, and economics** (decision D107, `board/brain.rs`, `board/telemetry.rs`). `/api/brain/*` reads
+  Memory (a sensitive memory without its text), the Portrait with the user's quotes, the Self prompt and Reflections,
+  idle passes against their daily budget, Assets with secrets as `cred://` handles only (the secret store is never
+  opened), the Outbox, and Specialists; `/api/schedules` every schedule with its next time and the trace it last
+  started. `/api/telemetry` adds up the workers' audit logs, chat's turns, the decision journal, and the ledger by
+  day, plane, model, and tool (calls, cost, the token split and cache hit rate, latency, errors and timeouts,
+  percentiles), and reliability (retries recovered, compactions, nudges, reviews sent back, unchecked changes, events
+  dropped). `/api/now`'s day counts all three planes, with input not read from the cache apart from what was.
 - **`nypi board`** while a board runs opens it rather than fail on its port (decision D102): NyPi.app on a Mac that
   has it, else the default browser at the link (`open`, or `xdg-open` where Linux has a display), and prints the link;
   `--port`, `--local`, or `--new-token` start a board as before, and `--link` only prints.
 - **Actions** travel back over the link or the hub's socket and use what already exists (the approval desk, the
-  abort handle, steering; `say` reaches the conversation as `nypi send` does), each recorded in the audit log as
-  `board`. Approvals: the Inspector waits for the board only while one is connected.
+  abort handle, steering, the agent's `interrupt_tool` for `interruptTool`, which cuts short only the call under way;
+  `say` reaches the conversation as `nypi send` does), each recorded in the audit log as `board`. Approvals: the Inspector waits for the board only while one is connected.
+- **Settings** (decision D106, `board/settings.rs`). `/api/settings` serves every model slot with its value and
+  thinking level, the models there are (whether NyPi has a key for each, never the key), and every prompt with its
+  built-in text. `setModel` and `setThinking` write one key of the global `settings.json` (a model only when the
+  registry knows it, and never "none" for chat or work), and `savePrompt` and `resetPrompt` write or remove one file in
+  `prompt/`; nothing else can be named. The planes pick both up from their next turn (§4.3).
 - **Scrubbed.** Every answer of the API and event of the stream goes through `Board::scrub` (a `LiveScrubber`); a new
   endpoint must too. A task's story comes from the audit log, where a model's own text may hold a secret it saw.
 - **Access.** On the local network behind a token (`run/board.token`) that a link turns into an HttpOnly,
@@ -1439,8 +1575,11 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   itself and keeps the `nypi_session` cookie (`HttpOnly`, `Secure`, `SameSite=Strict`, a year); the register of peers
   holds its SHA-256 as a browser. Every request, and every live stream every two seconds, looks the session up again,
   so `nypi devices remove` ends it at once.
-- **The page** is Rust compiled to WebAssembly (`nypi-board-ui`, Leptos), built by `scripts/build-board.sh` and
-  embedded at compile time; the service and page share `nypi-board-proto`.
+- **The page** (decision D107) is a React + TypeScript app in `crates/nypi-board-ui` (Vite, Tailwind, zustand,
+  framer-motion, react-markdown without raw HTML, charts drawn as SVG by the page, fonts bundled), built by `scripts/build-board.sh` into
+  flat files that `nypi` embeds at compile time. Its types mirror `nypi-board-proto` (`src/api/types.ts`). The
+  policy allows only the page's own scripts, styles, and fonts (`font-src 'self'`), so nothing it uses may inject a
+  `<style>` element or evaluate code.
 
 ### 4.11 Reflection, scorecard, and the benchmark
 
@@ -1604,3 +1743,7 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D103 | NyPi.app: on a Mac NyPi ships as one bundle (`dev.nypi.app`), a Swift/AppKit shell in `apps/macos/` (no third-party code, no model, session, or tool) around the `nypi` binary inside it. It lives in the menu bar and joins the Dock while its window is open; a global shortcut summons it; its window is the workspace page, opened with the board's token once; its notifications answer approvals and join requests from the banner and open the page on what they are about, and stay quiet while the window is in front. The desktop notices go through it rather than `osascript`. The LaunchAgent runs the app's `nypi` and names the app, so macOS shows NyPi in its background items; the app is a protected folder; releases, the installer, and `nypi update` carry and swap the whole app, with rollback | Decisions D66 and D98, principles A3 and A5: notices came from Script Editor, the background item showed as `exec`, the board lived in a browser tab, and an approval meant opening a page. A bundle gives NyPi one identity on a Mac and a place to answer from. The Swift executable is `NyPiApp` because a case-insensitive disk cannot hold `NyPi` and `nypi` side by side | An Xcode project or SwiftPM packages (downloads and tooling the build does not need); a separate notifier helper (a second identity); an Electron or Tauri shell (a runtime to ship and update); reloading the LaunchAgent during an update (it would stop the process doing the update) |
 | D104 | Refinements from running the planes: the vault's secret check names the line and a masked value and no longer takes URLs or short-segment paths for keys (but checks a URL's password, query, and fragment); Gemini keeps its system instruction fixed, with section updates in the conversation; Gemini's malformed generations are retried; thinking `off` asks for no thoughts; the portrait carries no counts; a Principal task runs in a session of its own; the Principal retries transient failures, never takes a failed review as accepted, counts a continuation's run as its own, holds a batch longer while a sibling makes progress, and passes no raw report after `conclude_activation`; chat keeps no failed reply; audit records are written whole under one lock per folder, without partial tool output; `task_status` shows a running call's time and latest output, and `steer_task` can stop just the current command; a browser that only looks at the entry asks nothing; a reply read on the board is not a notice; the asset steward is "user" | Principles A1, A4, A5, and B6, and decisions D40, D84, D87, D88, and D89, from what live runs showed: a report refused for a bilibili link, a prompt cache broken by every findings note on Gemini, a task inheriting 100k tokens of another's transcript, a failed review dropping a task silently, interleaved audit lines and megabytes of progress bars, guessing a command's ETA, a monitor exhausting the join requests in minutes, and desktop notices for replies the user was watching | Turning the secret check off for URLs (a credential in a query string is common); folding Gemini's updates into the instruction (the cache cost is the point); retrying a failed review until it passes (a rule of the "after N failures" kind; one retry, then the user is told); a separate cookie for pairing (the pending session is already what admission turns into a session) |
 | D105 | Proportional work, with the harness keeping safety and leaving judgment to the model: a workspace only when the Principal asks for one or states what done means; the conversation attached only to a topic brief unless asked; no forced `## Done when`, `report.md`, or status line (a plain reply is Done, `requireReport` and `enforceStatusLine` off by default); `review_policy: "direct"` delivers a Done task's answer to chat with no review activation; chat reads public pages with `web_fetch` (https only, public addresses only, pinned, 3.5 s); memory never waits more than 250 ms for an embedding; `bash` reports progress only when its output grew | Principles A2 and A5, and B1's leverage clause (D41, D78): a question like tomorrow's weather took ten minutes, because rituals meant for projects ran on every task (a vault folder, a contract, a report template, a review, a status line). What must hold stays in code (the sandbox, scrubbing, the address checks, the audit); how much ceremony a task needs is the model's call, and the prompts say how to weigh it | Keeping the rituals and making them faster (the cost is the round trips, not their speed); a chat tool with any network access (a private address or a credential is a door, so the checks are code); a separate quick-answer plane (chat with one guarded read does it) |
+| D106 | One place for every prompt and every model, changed without a restart: `prompt_book.rs` names each text a model is given, with the user's version in `~/.nypi/prompt/<name>.md` read where it is used; `live_settings.rs` follows the model slots and thinking levels in the settings files, and chat, the Principal, workers, and the one-shot passes apply what changed at the start of their next turn, activation, task, or call; the board's Settings page (`/settings`, `/api/settings`, `setModel`, `setThinking`, `savePrompt`, `resetPrompt`) reads and writes both | Principles A2 (comprehensibility) and A5, and the user's wish to see and tune what Lucia is told and what she runs on: only `core.md` could be replaced, chat's and the Principal's prompts and the passes' were compiled in, and a model chosen in `settings.json` waited for the hub to restart, which costs the conversation in flight. Reading at the start of each unit keeps decision D104's rule that a leading system prompt never changes mid-run | Watching the files and pushing changes to each plane (more moving parts for the same effect: every plane already has a point where it starts); making every setting live (approvals, the sandbox, channels, and the hub are about safety and are read once on purpose); a prompt editor writing anywhere in the home (only the named prompts, by name); a full restart of the hub on save (it drops the turn under way) |
+| D107 | The board shows the planes as they are: one page with a Plane Pulse Strip, five views (Live, Traces, Work, Brain, Health) and Settings, in the system's own terms (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Evidence Manifest, Cache Hit), rebuilt from scratch as a React + TypeScript app (Vite) around one live stream, in place of the Leptos page; causal traces stitched from the planes' logs (`/api/traces`, `/api/trace/:id`) and shown as a waterfall with an inspector; chat's turns, the Principal's turns, activations, and decisions log their model, time, and tokens split by cache (`serde(default)`, older lines read); a running command's last lines reach the board (`output_tail`, scrubbed) and `interruptTool` cuts short only the call under way; `watch=*` opens with every task's flight; read-only Brain (`/api/brain/*`), schedules (`/api/schedules`), and economics (`/api/telemetry`), with secrets as handles only | Principles A1 (observability) and A4 (traceability), and the user's request for a mission control rather than a gentle workspace: D102 hid the parts of the program behind everyday words, which made the user's own question (why did this cost that, which step failed, did the cache hold) take several screens and guesses; the logs already held the causes but nothing joined them; a command that hung could only be waited out or the whole task stopped; tokens mixed cached and uncached input, so the cost and cache rate of a plane could not be read | Keeping D102's words and adding a diagnostics tab (two vocabularies for one system); a trace store written as work happens (a second record of what the logs hold, and one more thing to keep in step); keeping whole prompts per step (large, and a copy of text that may hold what was scrubbed elsewhere); keeping the page in Rust and Leptos (little prior art to build a refined interface from, and every widget by hand); CSS-in-JS component kits (they inject `<style>`, which the policy forbids) |
+| D108 | Zero hardcoded prompts, full hot-reload with placeholder validation, `core.md` renamed to `worker.md`, and cross-framework prompt hardening: all 46 prompts a model reads live as standalone `crates/nypi-core/prompts/<name>.md` files registered in `PROMPTS` and rendered in a single pass through `PromptBook` (including inter-plane messages, Principal activation triggers, review verdicts, worker rules/tool rules, context-section framing, specialist preamble, webhook filing, and all harness nudges); `PromptBook` validates required `{{...}}` placeholders on both `save` and disk hot-reload (falling back to built-in and alerting the Inspector if a hand-edited file drops a required placeholder); `worker.md` replaces `core.md` (`Paths::prompt_dir`, transcript section `"worker"`), and `session.rs::parse_entry` deserializes typed entries directly so `SystemMessage::sections` preserves section order across reopens; prompts hardened from comparative review against Codex, Claude Code, OpenClaw, and OpenCode (`worker.md` worktree/untrusted-input safety, observed-outcome & failure-first reporting, unblocked-work continuation, parallel read-only calls; `principal.md` synthesized briefs and continue-vs-fresh rules; `chat.md` anti-bookkeeping & readability; `portrait` anti-overgeneralization; `reflection` positive confirmations with scope/why; `goal-review` real progress; memory/vault staleness reminder; compaction dead-ends & `[tN]` retention; DMN unchanged; one unified cross-model prompt set) | Principles A2 (comprehensibility), A4 (traceability), A6 (parallelism), A8 (experience accumulation), B1, B2, and B6: D106 exposed the 17 primary prompts but left inter-plane framing, review criteria, tool rules, and several nudges hardcoded in Rust; the worker charter still carried the obsolete `core` name; hand-editing an override without placeholder checks could drop essential runtime context; and `parse_entry` routing through `serde_json::Value` silently sorted system prompt sections alphabetically on session reopen | Splitting prompts per model family (multiplies maintenance without eval evidence); rejecting unknown `{{...}}` tokens in user overrides (blocks legitimate template examples in user-authored prompts while built-in tests still enforce strict 1:1 placeholder parity); leaving review verdicts and inter-plane wrappers compiled into Rust |
+| D109 | Tasks go to a coding agent over the Agent Client Protocol by default (the Antigravity CLI, `agy acp`, as `tasks.agy`; any other under `tasks.acpAgents`), run as the turn loop of the task's own runtime (`ExternalLoop`, `acp_worker.rs`) so its ledger, session, `[tN]`, board card, steering, review, and same-session send-back are NyPi's; the agent runs inside NyPi's tool sandbox, its questions go through the Inspector, and only the protocol's standard fields are relied on. Every approval question, a worker's or an agent's, goes through one gate: the guard, then an approval reviewer (`guardian.rs`, its own model slot and prompt-book prompts) that lets plainly safe, in-task calls run and sends everything else, and its own failures, to the user; a question unanswered within `approval.timeoutSeconds` (now 180) is denied, closed everywhere, and recorded. A project's settings never set what guards the user (`USER_ONLY_SETTINGS`), which takes from D61 a trusted folder's power to turn approvals off | Workers spent most of the API tokens on work a coding agent the user already pays for does as well; the probe of agy 1.5.13 showed it runs commands it judges safe without asking (even outside its own sandbox, and reading `~/.ssh`), so only the kernel can keep it from what `Protected` names, and its own `--sandbox` cannot nest inside NyPi's; questions that are plainly part of the task cost the user attention a model can spare, while a reviewer that may refuse or that a malformed reply could let through would be worse than none; a quarter of an hour was too long for a question nobody saw; principles A1 (one shape of record), A2 (the user's attention), A4 (evidence the harness draws), B6 | Spawning the agent per round (loses its context on every send-back); answering questions from the agent's own allowlist or `--dangerously-skip-permissions` (nothing of NyPi's gate left); trusting agy's `--sandbox` (it fails nested and the agent bypasses it); a reviewer that may deny (a model error would refuse work the user wanted) or that runs on chat's reads (they must never wait); matching an agent's tool names in the evidence (a renamed tool would silently stop counting), instead of its ACP kind; separate approval paths for NyPi and agents |

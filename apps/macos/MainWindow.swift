@@ -4,6 +4,11 @@
 // The page is loaded once through the token link, which the board turns into its HttpOnly cookie
 // and a redirect, so the token never stays in the page's address. Links that leave the board open
 // in the default browser.
+//
+// The window is one surface: the title bar is transparent over the page (which keeps its top strip
+// free of controls in the app, `body.in-app`), the traffic lights sit at a unified toolbar's inset,
+// and the window and the web view are the page's own canvas colour, so nothing flashes white while
+// the page loads. The native views are a card on that canvas.
 import AppKit
 import WebKit
 
@@ -15,16 +20,64 @@ protocol WindowActions: AnyObject {
     func reloadState()
 }
 
+/// The workspace's colours (board.css's tokens), light and dark.
+enum Palette {
+    static let canvas = dynamic(light: 0xFAF9F6, dark: 0x0B0C0F)
+    static let surface = dynamic(light: 0xFFFFFF, dark: 0x12141A)
+    static let sunken = dynamic(light: 0xF3F1EC, dark: 0x171A22)
+    static let hairline = NSColor(name: nil) { appearance in
+        isDark(appearance) ? NSColor(white: 1, alpha: 0.08) : NSColor(white: 0.08, alpha: 0.09)
+    }
+
+    static func isDark(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private static func dynamic(light: UInt32, dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in rgb(isDark(appearance) ? dark : light) }
+    }
+
+    private static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+}
+
+/// The strip under the transparent title bar: it moves the window, and a double click does what
+/// the user set for a title bar (zoom, minimize, or nothing).
+final class DragStrip: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        if event.clickCount == 2 {
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "Minimize": window.performMiniaturize(nil)
+            case "None": break
+            default: window.performZoom(nil)
+            }
+            return
+        }
+        window.performDrag(with: event)
+    }
+}
+
 final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     let window: NSWindow
     private(set) var web: WKWebView
     private let native = NSView()
+    private let strip = DragStrip()
     private weak var actions: WindowActions?
     /// Called when the window closes (the app then leaves the Dock).
     var closed: () -> Void = {}
     private(set) var address: BoardAddress?
     private var lastRetry = Date.distantPast
     private var log: NSTextView?
+    /// The card's column, where buttons are added after a command.
+    private var column: NSStackView?
+
+    /// How wide the native card's text runs.
+    private let measure: CGFloat = 440
 
     init(actions: WindowActions) {
         self.actions = actions
@@ -34,10 +87,20 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         configuration.websiteDataStore = .default()
         web = WKWebView(frame: .zero, configuration: configuration)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
         window.title = "NyPi"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        // An empty unified toolbar gives the traffic lights a roomier inset than a bare title bar.
+        let toolbar = NSToolbar(identifier: "NyPiMainWindow")
+        toolbar.showsBaselineSeparator = false
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+        window.isMovableByWindowBackground = false
+        window.backgroundColor = Palette.canvas
         window.minSize = NSSize(width: 420, height: 480)
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("NyPiMainWindow")
@@ -45,6 +108,9 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
+        // The page's own background shows through while it loads: no white flash in dark mode.
+        web.setValue(false, forKey: "drawsBackground")
+        web.underPageBackgroundColor = Palette.canvas
         let content = NSView()
         window.contentView = content
         for view in [web, native] {
@@ -57,6 +123,17 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
                 view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             ])
         }
+        // Above the page: the window always moves by its top strip, leaving the right corner clear
+        // for the narrow mobile bar's settings link when the window is resized below 900pt.
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(strip)
+        let titlebar = max(28, window.frame.height - window.contentLayoutRect.height)
+        NSLayoutConstraint.activate([
+            strip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            strip.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -56),
+            strip.topAnchor.constraint(equalTo: content.topAnchor),
+            strip.heightAnchor.constraint(equalToConstant: titlebar),
+        ])
         web.isHidden = true
         if window.frame.origin == .zero { window.center() }
     }
@@ -173,6 +250,20 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     // MARK: Native views
 
+    /// A rounded surface with a hairline border, in the workspace's colours.
+    private func surface(_ fill: NSColor, radius: CGFloat) -> NSBox {
+        let box = NSBox()
+        box.boxType = .custom
+        box.titlePosition = .noTitle
+        box.fillColor = fill
+        box.borderColor = Palette.hairline
+        box.borderWidth = 1
+        box.cornerRadius = radius
+        box.contentViewMargins = .zero
+        return box
+    }
+
+    /// Show `views` in a card in the middle of the window, top to bottom, aligned at the left.
     private func present(_ views: [NSView]) {
         web.isHidden = true
         native.isHidden = false
@@ -180,25 +271,47 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         log = nil
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 14
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 32, left: 32, bottom: 32, right: 32)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        native.addSubview(stack)
+        for view in views { stack.setCustomSpacing(view is NSImageView ? 18 : 12, after: view) }
+        let card = surface(Palette.surface, radius: 14)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.contentView = stack
+        card.wantsLayer = true
+        card.shadow = {
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.08)
+            shadow.shadowBlurRadius = 24
+            shadow.shadowOffset = NSSize(width: 0, height: -6)
+            return shadow
+        }()
+        native.addSubview(card)
         NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: native.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: native.centerYAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualTo: native.widthAnchor, constant: -48),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            card.centerXAnchor.constraint(equalTo: native.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: native.centerYAnchor, constant: 12),
+            card.widthAnchor.constraint(lessThanOrEqualTo: native.widthAnchor, constant: -48),
+            card.widthAnchor.constraint(equalToConstant: measure + 64).withPriority(.defaultHigh),
+            card.heightAnchor.constraint(lessThanOrEqualTo: native.heightAnchor, constant: -96),
         ])
+        column = stack
     }
 
-    private func label(_ text: String, size: CGFloat = 13, bold: Bool = false, secondary: Bool = false) -> NSTextField {
+    private func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
+                       secondary: Bool = false) -> NSTextField {
         let field = NSTextField(wrappingLabelWithString: text)
-        field.font = bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size)
-        field.alignment = .center
-        if secondary { field.textColor = .secondaryLabelColor }
-        field.preferredMaxLayoutWidth = 520
+        field.font = .systemFont(ofSize: size, weight: weight)
+        field.alignment = .left
+        field.textColor = secondary ? .secondaryLabelColor : .labelColor
+        field.preferredMaxLayoutWidth = measure
+        field.lineBreakMode = .byWordWrapping
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
+    }
+
+    private func title(_ text: String) -> NSTextField {
+        label(text, size: 20, weight: .semibold)
     }
 
     private func button(_ title: String, primary: Bool = false, _ action: @escaping () -> Void) -> NSButton {
@@ -209,19 +322,27 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         return button
     }
 
+    private func row(_ views: [NSView]) -> NSStackView {
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.spacing = 8
+        return row
+    }
+
     private func icon() -> NSImageView {
         let view = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
         view.imageScaling = .scaleProportionallyUpOrDown
-        view.widthAnchor.constraint(equalToConstant: 96).isActive = true
-        view.heightAnchor.constraint(equalToConstant: 96).isActive = true
+        view.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        view.heightAnchor.constraint(equalToConstant: 56).isActive = true
         return view
     }
 
     func showLoading(_ message: String, detail: String = "") {
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
+        spinner.controlSize = .small
         spinner.startAnimation(nil)
-        var views: [NSView] = [icon(), label(message, size: 15, bold: true), spinner]
+        var views: [NSView] = [icon(), row([spinner, label(message, size: 15, weight: .semibold)])]
         if !detail.isEmpty { views.append(label(detail, secondary: true)) }
         present(views)
     }
@@ -231,8 +352,13 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         entry.placeholderString = "Entry, if the hub is not on this network (nypi.example.com:443)"
         let code = NSTextField()
         code.placeholderString = "Invite code (optional)"
-        for field in [entry, code] { field.widthAnchor.constraint(equalToConstant: 380).isActive = true }
+        for field in [entry, code] {
+            field.controlSize = .large
+            field.bezelStyle = .roundedBezel
+            field.widthAnchor.constraint(equalToConstant: measure).isActive = true
+        }
         let join = NSStackView(views: [
+            label("Join a hub", size: 13, weight: .semibold),
             entry, code,
             button("Join") { [weak self] in
                 self?.actions?.joinHub(entry: entry.stringValue.trimmingCharacters(in: .whitespaces),
@@ -240,15 +366,19 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             },
         ])
         join.orientation = .vertical
+        join.alignment = .leading
         join.spacing = 8
+        join.edgeInsets = NSEdgeInsets(top: 12, left: 0, bottom: 0, right: 0)
         join.isHidden = true
         present([
             icon(),
-            label("Welcome to NyPi", size: 22, bold: true),
+            title("Welcome to NyPi"),
             label("Lucia keeps one conversation and all her work on one machine, the hub. Other machines join it "
                   + "as nodes and carry out its calls there.", secondary: true),
-            button("Use this Mac as your Hub", primary: true) { [weak self] in self?.actions?.useAsHub() },
-            button("Join an existing Hub") { join.isHidden.toggle() },
+            row([
+                button("Use this Mac as your Hub", primary: true) { [weak self] in self?.actions?.useAsHub() },
+                button("Join an existing Hub") { join.isHidden.toggle() },
+            ]),
             join,
         ])
     }
@@ -256,35 +386,39 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// What a running command says, line by line.
     func showCommand(_ title: String) {
         let scroll = NSTextView.scrollableTextView()
-        scroll.widthAnchor.constraint(equalToConstant: 520).isActive = true
-        scroll.heightAnchor.constraint(equalToConstant: 260).isActive = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
         let text = scroll.documentView as? NSTextView
         text?.isEditable = false
-        text?.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        present([icon(), label(title, size: 15, bold: true), scroll])
+        text?.drawsBackground = false
+        text?.textContainerInset = NSSize(width: 10, height: 10)
+        text?.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let frame = surface(Palette.sunken, radius: 8)
+        frame.contentView = scroll
+        frame.widthAnchor.constraint(equalToConstant: measure).isActive = true
+        frame.heightAnchor.constraint(equalToConstant: 240).isActive = true
+        present([icon(), self.title(title), frame])
         log = text
     }
 
     func appendLog(_ line: String) {
         guard let log else { return }
         log.textStorage?.append(NSAttributedString(string: line + "\n", attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor.labelColor,
+            .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular), .foregroundColor: NSColor.labelColor,
         ]))
         log.scrollToEndOfDocument(nil)
     }
 
     /// After a command: what to do next.
     func addButtons(_ buttons: [(String, () -> Void)]) {
-        guard let stack = native.subviews.first as? NSStackView else { return }
-        let row = NSStackView(views: buttons.map { button($0.0, $0.1) })
-        row.orientation = .horizontal
-        stack.addArrangedSubview(row)
+        guard let column else { return }
+        column.addArrangedSubview(row(buttons.enumerated().map { button($0.element.0, primary: $0.offset == 0, $0.element.1) }))
     }
 
     func showStopped(_ which: String) {
         present([
             icon(),
-            label("NyPi is stopped on this Mac", size: 18, bold: true),
+            title("NyPi is stopped on this Mac"),
             label("The \(which) and its data are kept; nothing runs until it is started again.", secondary: true),
             button("Start the \(which)", primary: true) { [weak self] in self?.actions?.startServices() },
         ])
@@ -296,10 +430,17 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             : "It carries out the hub's calls here. Talk to Lucia on the hub's board, or with nypi in a terminal."
         present([
             icon(),
-            label("This Mac is a node of your hub", size: 18, bold: true),
+            title("This Mac is a node of your hub"),
             label("\(name.isEmpty ? "This Mac" : name) (\(trust.isEmpty ? "personal" : trust)). \(can)", secondary: true),
-            label("This Mac's own notices still reach you here as notifications.", secondary: true),
+            label("This Mac's own notices still reach you here as notifications.", size: 12, secondary: true),
         ])
+    }
+}
+
+private extension NSLayoutConstraint {
+    func withPriority(_ priority: NSLayoutConstraint.Priority) -> NSLayoutConstraint {
+        self.priority = priority
+        return self
     }
 }
 

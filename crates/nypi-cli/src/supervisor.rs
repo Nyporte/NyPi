@@ -652,6 +652,7 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
         return Ok(0);
     }
     log(&format!("supervisor started (pid {}), home {}", beat.pid, paths.home.display()));
+    let _ = write_heartbeat(paths, &beat);
     let mut state = State::default();
     let mut ticks = tokio::time::interval(scheduler::CHECK_EVERY);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -952,9 +953,27 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
     let nypi_home = std::env::var_os("NYPI_HOME").map(|_| paths.home.clone());
     if cfg!(target_os = "macos") {
         let plist_file = write_plist(paths, &program, bundle.is_some())?;
-        let service = format!("{}/{LABEL}", domain());
-        let _ = launchctl(&["bootout", &service]);
-        let started = launchctl(&["bootstrap", &domain(), &plist_file.display().to_string()])?;
+        let domain = domain();
+        let service = format!("{domain}/{LABEL}");
+        if launchctl(&["bootout", &service]).is_ok_and(|out| out.status.success()) {
+            // launchd tears the old supervisor down asynchronously while it stops its children;
+            // bootstrapping before the label leaves the domain fails with EIO.
+            for _ in 0..60 {
+                if !launchctl(&["print", &service]).is_ok_and(|out| out.status.success()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let plist_arg = plist_file.display().to_string();
+        let mut started = launchctl(&["bootstrap", &domain, &plist_arg])?;
+        for _ in 0..6 {
+            if started.status.success() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            started = launchctl(&["bootstrap", &domain, &plist_arg])?;
+        }
         if !started.status.success() {
             anyhow::bail!("launchctl bootstrap failed: {}", String::from_utf8_lossy(&started.stderr).trim());
         }

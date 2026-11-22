@@ -21,9 +21,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
         with:
-          targets: wasm32-unknown-unknown
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/nypi-board-ui/package-lock.json
       - name: Build the board's page
         run: ./scripts/build-board.sh
       - uses: actions/upload-artifact@v4

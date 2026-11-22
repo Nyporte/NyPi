@@ -457,6 +457,7 @@ pub async fn serve_hub(
     // prompt that is not the owner's words, so one waits behind a task under way.
     let reviewing = tokio::spawn({
         let port = home.port();
+        let prompts = nypi_core::prompt_book::PromptBook::new(&paths);
         async move {
             let Some(every) = review_every else { return std::future::pending().await };
             let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -465,7 +466,7 @@ pub async fn serve_hub(
                 log("goal review due");
                 port.send(json!({
                     "type": "prompt",
-                    "message": nypi_core::goals::REVIEW_PROMPT,
+                    "message": prompts.get("goal-review"),
                     "source": nypi_core::pulse::PulseSource::module("goals"),
                     "origin": "goals",
                 }));

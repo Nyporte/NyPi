@@ -36,11 +36,6 @@ pub const PARENT_TASK_ENV: &str = "NYPI_PARENT_TASK";
 const EXPERIENCE_ENTRIES: usize = 40;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 3600;
 
-/// Told to every external specialist, so its reply ends in a status NyPi can read (principle B6).
-const EXTERNAL_PREAMBLE: &str = "You are working as a specialist for NyPi, the user's personal agent. Work the task to \
-completion on your own. End your final reply with one status line starting with `Done:`, `Blocked:`, `Failed:`, or \
-`Continuing:` (in English, with the colon), saying what you did and what comes next.";
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpecialistKind {
@@ -437,7 +432,11 @@ pub async fn run_external(
     if profile.kind != SpecialistKind::External {
         bail!("{} is a native specialist", specialist.name);
     }
-    let briefing = format!("{EXTERNAL_PREAMBLE}\n\n{}\n## Task\n{task_text}\n", specialist.briefing());
+    let prompts = crate::prompt_book::PromptBook::new(paths);
+    let briefing = format!(
+        "{}\n",
+        prompts.render("specialist-external", &[("briefing", &specialist.briefing()), ("task", task_text)])
+    );
     let args = json!({ "task": briefing, "cwd": cwd.display().to_string(), "model": profile.model.clone().unwrap_or_default() });
     let argv = render_argv(&profile.command, &args).map_err(|e| anyhow!(e))?;
     let stdin = profile.stdin.as_deref().map(|t| render(t, &args)).transpose().map_err(|e| anyhow!(e))?;

@@ -72,6 +72,27 @@ pub struct ToolLive {
     /// `running`, `ok`, or `failed`.
     pub status: String,
     pub duration_ms: Option<u64>,
+    /// The last lines a running command printed, scrubbed (decision D107): at most
+    /// `OUTPUT_TAIL_LINES` lines and `OUTPUT_TAIL_BYTES` bytes.
+    pub output_tail: String,
+}
+
+pub const OUTPUT_TAIL_LINES: usize = 24;
+pub const OUTPUT_TAIL_BYTES: usize = 2048;
+
+/// The end of `text`: its last `OUTPUT_TAIL_LINES` lines, cut to the last `OUTPUT_TAIL_BYTES`
+/// bytes on a character boundary.
+pub fn output_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let kept = lines[lines.len().saturating_sub(OUTPUT_TAIL_LINES)..].join("\n");
+    if kept.len() <= OUTPUT_TAIL_BYTES {
+        return kept;
+    }
+    let mut start = kept.len() - OUTPUT_TAIL_BYTES;
+    while !kept.is_char_boundary(start) {
+        start += 1;
+    }
+    kept[start..].to_string()
 }
 
 impl PlaneLive {
@@ -207,6 +228,15 @@ pub struct ChatTurn {
     pub skipped: bool,
     pub tokens: u64,
     pub cost: f64,
+    /// How the turn's model calls were spent (decision D107); zero in turns logged before.
+    pub model: String,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    /// The causal trace the turn is part of (`/api/trace/<id>`).
+    pub trace_id: Option<String>,
 }
 
 /// What the Principal asked chat to tell the owner.
@@ -319,6 +349,13 @@ pub enum ActivationStep {
         text: String,
         calls: Vec<String>,
         stopped: bool,
+        /// The model call's model, time, and spending (decision D107); empty before it.
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        usage: crate::Usage,
     },
     /// A tool call and its result. `task` links a task the call started or acted on.
     Tool {
