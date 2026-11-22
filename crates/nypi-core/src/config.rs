@@ -802,6 +802,29 @@ pub struct TaskSettings {
     pub agy: AcpAgentSettings,
     /// More agents that speak the Agent Client Protocol, by the name a brief's `runner` uses.
     pub acp_agents: std::collections::BTreeMap<String, AcpAgentSettings>,
+    /// What NyPi's task-scoped Fabric MCP server offers an ACP agent (decision D110).
+    pub fabric: FabricSettings,
+}
+
+/// `tasks.fabric`: the MCP server NyPi gives every ACP session (decision D110), through which an
+/// agent on any device reaches the user's other devices, the vault (reading only), and brokered
+/// `cred://` requests, each call judged by the hub. A safety setting: the user's own only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FabricSettings {
+    pub enabled: bool,
+    /// `nypi_devices`, and the file, shell, and device tools on any connected device.
+    pub allow_devices: bool,
+    /// `nypi_vault_search` and `nypi_vault_read`.
+    pub allow_vault_read: bool,
+    /// `nypi_http_request`, with `cred://` handles the hub fills in.
+    pub allow_http_request: bool,
+}
+
+impl Default for FabricSettings {
+    fn default() -> Self {
+        FabricSettings { enabled: true, allow_devices: true, allow_vault_read: true, allow_http_request: true }
+    }
 }
 
 impl Default for TaskSettings {
@@ -814,6 +837,7 @@ impl Default for TaskSettings {
             default_runner: WorkerRunner::Acp("agy".into()),
             agy: AcpAgentSettings::agy(),
             acp_agents: Default::default(),
+            fabric: FabricSettings::default(),
         }
     }
 }
@@ -915,6 +939,9 @@ pub struct AcpAgentSettings {
     /// the user is told.
     pub fallback_to_native: bool,
     pub startup_timeout_seconds: u64,
+    /// How the agent reaches NyPi's Fabric MCP server (decision D110): `stdio`, which every ACP
+    /// agent supports, or `http`, which agy does without a relay process.
+    pub mcp_transport: nypi_node::proto::FabricTransport,
 }
 
 impl Default for AcpAgentSettings {
@@ -931,6 +958,7 @@ impl Default for AcpAgentSettings {
             pass_env: Vec::new(),
             fallback_to_native: true,
             startup_timeout_seconds: 30,
+            mcp_transport: nypi_node::proto::FabricTransport::Stdio,
         }
     }
 }
@@ -943,6 +971,8 @@ impl AcpAgentSettings {
             args: vec!["acp".into(), "--stdio".into()],
             sandbox_flag: Some("--sandbox".into()),
             agent_flag: Some("--agent".into()),
+            // Streamable HTTP works on agy 1.5.13, with no relay process.
+            mcp_transport: nypi_node::proto::FabricTransport::Http,
             ..AcpAgentSettings::default()
         }
     }
@@ -958,6 +988,7 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "approval.guardian.timeoutSeconds",
     "tasks.agy",
     "tasks.acpAgents",
+    "tasks.fabric",
 ];
 
 impl ReviewMode {

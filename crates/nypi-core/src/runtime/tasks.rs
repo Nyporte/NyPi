@@ -6,60 +6,119 @@ use super::*;
 use std::sync::Arc;
 
 impl Runtime {
-    /// Run this runtime's turns in the ACP agent `name` from now on (decision D109), and return
-    /// it, not yet started. The agent keeps its own context, so the runtime does not compact.
+    /// Run this runtime's turns in the ACP agent `name` from now on (decisions D109, D110), and
+    /// return it, not yet started. The agent runs on the node of the device the run's focus is on
+    /// (this computer's own, or another's), started there by that device's own settings, in the
+    /// folder of the focus; it is given the task's Fabric MCP server, through which it reaches the
+    /// other devices, judged by this hub. It keeps its own context, so the runtime does not compact.
     pub fn use_acp_agent(
         &mut self,
         name: &str,
         task: Option<&TaskId>,
     ) -> Result<Arc<crate::acp_worker::AcpWorker>, String> {
-        let settings =
-            self.settings.tasks.acp_agent(name).cloned().ok_or_else(|| format!("no ACP agent is named {name}"))?;
-        let protected = crate::protected::Protected::new(&self.paths, &self.settings.env_files);
-        let (sandbox, _) = crate::sandbox::Sandbox::detect(&self.settings.sandbox, &protected);
-        // Where the task works, as its focus says (set before this is called).
-        let cwd = self.working_folder();
-        let sandbox = sandbox.in_folder(&cwd);
-        let own_keys: std::collections::HashSet<String> = self
-            .registry
-            .all()
-            .iter()
-            .filter_map(|model| nypi_ai::auth::env_var_for(&model.provider))
-            .map(str::to_string)
-            .collect();
-        let launch = match self.made_from.acp {
-            Some(_) => crate::acp::AcpLaunch {
-                program: settings.binary.clone().into(),
+        let local = self.settings.tasks.acp_agent(name).cloned();
+        let startup =
+            std::time::Duration::from_secs(local.as_ref().map_or(30, |profile| profile.startup_timeout_seconds).max(1));
+        // The tests' connection, in memory: no node and no fabric.
+        if let Some(connector) = self.made_from.acp.clone() {
+            let cwd = self.working_folder();
+            let launch = crate::acp::AcpLaunch {
+                program: name.into(),
                 args: Vec::new(),
                 env: Vec::new(),
                 env_clear: Vec::new(),
-                cwd: cwd.clone(),
-            },
-            None => crate::acp_worker::launch(crate::acp_worker::LaunchInputs {
-                agent: name,
-                settings: &settings,
-                sandbox: &sandbox,
-                cwd: cwd.clone(),
-                task,
-                own_keys: &own_keys,
-            })?,
+                cwd,
+            };
+            return Ok(self.install_acp(name, launch, connector, startup, None, None, None));
+        }
+        let device = self.place.focus().and_then(|focus| focus.device);
+        let crate::place::HarnessSite { node, folder, target } = self.place.node_for(device.as_deref())?;
+        let transport = local.as_ref().map(|profile| profile.mcp_transport).unwrap_or(match name {
+            "agy" => nypi_node::proto::FabricTransport::Http,
+            _ => nypi_node::proto::FabricTransport::Stdio,
+        });
+        let origin = crate::guardian::ApprovalOrigin::Acp {
+            agent: name.to_string(),
+            task_id: task.map(|task| task.0.clone()).unwrap_or_default(),
+            device: target.as_ref().and_then(|target| target.device.clone()),
         };
-        let connector = self.made_from.acp.clone().unwrap_or_else(|| Arc::new(crate::acp::spawn));
+        let log: crate::fabric::FabricCallLog = Arc::default();
+        let fabric = self.settings.tasks.fabric.clone();
+        let session = fabric.enabled.then(|| {
+            Arc::new(crate::fabric::FabricSession::new(crate::fabric::FabricSetup {
+                settings: fabric,
+                tools: &self.agent.config.tools,
+                place: self.place.clone(),
+                inspector: self.inspector.clone(),
+                origin,
+                home: self.paths.home.clone(),
+                log: log.clone(),
+            }))
+        });
+        let session = session.filter(|session| !session.is_empty());
+        let server = session.as_ref().map(|_| format!("nypi_{}", nypi_node::fabric_mcp::nonce(4)));
+        let note = session.as_ref().map(|session| self.fabric_note(session, target.as_ref()));
+        let connector = node_connector(node, name, folder.clone(), task.cloned(), server.clone(), transport, session);
+        let launch = crate::acp::AcpLaunch {
+            program: name.into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            env_clear: Vec::new(),
+            cwd: std::path::PathBuf::from(folder),
+        };
+        let worker = self.install_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note);
+        Ok(worker)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_acp(
+        &mut self,
+        name: &str,
+        launch: crate::acp::AcpLaunch,
+        connector: crate::acp::AcpConnector,
+        startup_timeout: std::time::Duration,
+        target: Option<crate::place::CallTarget>,
+        fabric: Option<(String, crate::fabric::FabricCallLog)>,
+        fabric_note: Option<String>,
+    ) -> Arc<crate::acp_worker::AcpWorker> {
+        let (fabric_server_name, fabric_log) = match fabric {
+            Some((server, log)) => (Some(server), Some(log)),
+            None => (None, None),
+        };
         let worker = Arc::new(crate::acp_worker::AcpWorker::new(crate::acp_worker::AcpWorkerSetup {
             agent: name.to_string(),
             launch,
             connector,
-            startup_timeout: std::time::Duration::from_secs(settings.startup_timeout_seconds.max(1)),
+            startup_timeout,
             inspector: self.inspector.clone(),
             task: self.task.clone(),
             home: self.paths.home.clone(),
+            target,
+            mcp_servers: Vec::new(),
+            fabric_server_name,
+            fabric_log,
+            fabric_note,
         }));
         self.agent.set_external(worker.clone());
         self.settings.compaction.enabled = false;
         self.inspector.record("harness", serde_json::json!({ "acpAgent": name }));
-        Ok(worker)
+        worker
     }
 
+    /// What the agent's brief says of the fabric (`worker-acp-fabric`): where it runs, the
+    /// tools, and the devices.
+    fn fabric_note(&self, session: &crate::fabric::FabricSession, target: Option<&crate::place::CallTarget>) -> String {
+        let here = self.place.here_name().unwrap_or_else(|| "this computer".into());
+        let device = match target.and_then(|target| target.device.clone()) {
+            Some(device) => format!("the device {device}"),
+            None => format!("this computer ({here}), where NyPi's hub runs"),
+        };
+        let book = crate::prompt_book::PromptBook::new(&self.paths);
+        book.render(
+            "worker-acp-fabric",
+            &[("device", &device), ("tools", &session.tool_names().join(", ")), ("devices", &session.devices_text())],
+        )
+    }
     /// Set who owns this runtime's tasks in the ledger.
     pub fn set_task_owner(&mut self, owner: impl Into<String>) {
         self.owner = owner.into();
@@ -309,5 +368,93 @@ impl Runtime {
             }
             self.agent.messages.push(result);
         }
+    }
+}
+
+/// How an ACP session is opened on `node` (decision D110): the node starts the harness by its own
+/// settings, and its lines become the connection the agent's client speaks over. The Fabric
+/// session, when there is one, answers the requests of the endpoint the node serves; it ends with
+/// the connection. What the harness last wrote reaches the client as its stderr.
+fn node_connector(
+    node: Arc<dyn nypi_node::NodeLink>,
+    agent: &str,
+    folder: String,
+    task: Option<TaskId>,
+    server: Option<String>,
+    transport: nypi_node::proto::FabricTransport,
+    fabric: Option<Arc<crate::fabric::FabricSession>>,
+) -> crate::acp::AcpConnector {
+    let agent = agent.to_string();
+    Arc::new(move |_launch: crate::acp::AcpLaunch| {
+        let request = nypi_node::AcpOpenRequest {
+            session_id: format!("acp-{}", uuid::Uuid::now_v7().simple()),
+            agent: agent.clone(),
+            cwd: folder.clone(),
+            task: task.as_ref().map(|task| task.0.clone()),
+            fabric_server_name: server.clone(),
+            fabric_transport: transport,
+        };
+        let (node, fabric) = (node.clone(), fabric.clone());
+        Box::pin(async move {
+            let session = node.open_acp(request).await?;
+            Ok(bridge(session, fabric))
+        })
+    })
+}
+
+/// The connection an `AcpClient` speaks over, made of a node's session.
+fn bridge(
+    mut session: nypi_node::NodeAcpSession,
+    fabric: Option<Arc<crate::fabric::FabricSession>>,
+) -> crate::acp::AcpConnection {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (ours, theirs) = tokio::io::duplex(1 << 20);
+    let (err_ours, err_theirs) = tokio::io::duplex(1 << 14);
+    let mcp_servers = session.mcp_server.clone().into_iter().collect();
+    let serving = fabric.as_ref().map(|fabric| {
+        let requests = std::mem::replace(&mut session.rx_fabric, tokio::sync::mpsc::unbounded_channel().1);
+        fabric.clone().serve(requests, session.tx_fabric.clone())
+    });
+    tokio::spawn(async move {
+        let (their_read, mut their_write) = tokio::io::split(theirs);
+        let mut err_write = err_theirs;
+        let mut from_client = tokio::io::BufReader::new(their_read).lines();
+        loop {
+            tokio::select! {
+                line = from_client.next_line() => match line {
+                    Ok(Some(line)) => { let _ = session.tx_lines.send(line); }
+                    // The client let go: the session ends.
+                    _ => break,
+                },
+                said = session.rx_lines.recv() => match said {
+                    Some(nypi_node::AcpIncoming::Line(line)) => {
+                        if their_write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(nypi_node::AcpIncoming::Closed { reason, stderr_tail }) => {
+                        let why = [reason, stderr_tail].into_iter().flatten().collect::<Vec<_>>().join("\n");
+                        let _ = err_write.write_all(format!("{why}\n").as_bytes()).await;
+                        break;
+                    }
+                    None => break,
+                },
+            }
+        }
+        if let Some(fabric) = &fabric {
+            fabric.close();
+        }
+        if let Some(serving) = serving {
+            serving.abort();
+        }
+        drop(session);
+    });
+    let (reader, writer) = tokio::io::split(ours);
+    crate::acp::AcpConnection {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        child: None,
+        stderr: Some(Box::new(err_ours)),
+        mcp_servers,
     }
 }

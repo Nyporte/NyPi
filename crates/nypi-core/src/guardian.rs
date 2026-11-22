@@ -85,14 +85,21 @@ impl Risk {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ApprovalOrigin {
     Nypi,
-    Acp { agent: String, task_id: String },
+    /// An ACP agent, and the device it runs on when that is not the hub's (decision D110).
+    Acp {
+        agent: String,
+        task_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
 }
 
 impl ApprovalOrigin {
-    /// The tag shown with the question, wherever it is asked: `[nypi]`, `[agy]`.
+    /// The tag shown with the question, wherever it is asked: `[nypi]`, `[agy]`, `[agy@vps]`.
     pub fn tag(&self) -> String {
         match self {
             ApprovalOrigin::Nypi => "[nypi]".into(),
+            ApprovalOrigin::Acp { agent, device: Some(device), .. } => format!("[{agent}@{device}]"),
             ApprovalOrigin::Acp { agent, .. } => format!("[{agent}]"),
         }
     }
@@ -115,6 +122,9 @@ pub struct ExternalApprovalRequest {
     /// Why it is asked: the asking agent's own rule, as NyPi words it.
     pub policy_reason: String,
     pub cwd: PathBuf,
+    /// Where the action is carried out when that is another device than the hub's (decision
+    /// D110): judged against that device's home and folder.
+    pub target: Option<crate::place::CallTarget>,
 }
 
 /// What the reviewer was shown of one request.
@@ -344,7 +354,12 @@ impl Guardian {
         let task = if input.task_context.trim().is_empty() { "(not given)" } else { input.task_context };
         let origin = match input.origin {
             ApprovalOrigin::Nypi => "one of NyPi's own workers".to_string(),
-            ApprovalOrigin::Acp { agent, task_id } => format!("the coding agent {agent}, working task {task_id}"),
+            ApprovalOrigin::Acp { agent, task_id, device: None } => {
+                format!("the coding agent {agent}, working task {task_id}")
+            }
+            ApprovalOrigin::Acp { agent, task_id, device: Some(device) } => {
+                format!("the coding agent {agent} on the device {device}, working task {task_id}")
+            }
         };
         book.render(
             "guardian-review",

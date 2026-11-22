@@ -72,6 +72,8 @@ pub struct DeviceInfo {
     pub home: Option<String>,
     pub connected: bool,
     pub tools: Vec<ToolDeclaration>,
+    /// The coding harnesses its node hosts (decision D110).
+    pub harnesses: Vec<nypi_node::proto::HarnessDeclaration>,
 }
 
 /// The hub's devices, as a runtime reaches them. `nypi-hub` implements it on its register of
@@ -119,6 +121,14 @@ pub struct CallTarget {
     pub device: Option<String>,
     pub home: Option<PathBuf>,
     pub folder: PathBuf,
+}
+
+/// Where a coding harness runs (decision D110): the node that starts it, its folder there, and
+/// the target its own actions are judged against (None: this computer).
+pub struct HarnessSite {
+    pub node: Arc<dyn NodeLink>,
+    pub folder: String,
+    pub target: Option<CallTarget>,
 }
 
 /// The tool that reaches what only some device offers.
@@ -175,7 +185,22 @@ impl Place {
         also: &HashSet<String>,
         task: Arc<Mutex<Option<TaskId>>>,
     ) -> Arc<Place> {
+        Place::local_hosting(folder, tools, also, task, None)
+    }
+
+    /// `local`, with this computer's node hosting coding harnesses through `harnesses`, as
+    /// `nypi node` does on any other computer (decision D110).
+    pub fn local_hosting(
+        folder: &Path,
+        tools: &mut [Arc<dyn Tool>],
+        also: &HashSet<String>,
+        task: Arc<Mutex<Option<TaskId>>>,
+        harnesses: Option<Arc<dyn nypi_node::HarnessHost>>,
+    ) -> Arc<Place> {
         let mut node = Node::this_computer();
+        if let Some(host) = harnesses {
+            node = node.with_harnesses(host);
+        }
         let mut moved = Vec::new();
         for (index, tool) in tools.iter().enumerate() {
             let name = tool.definition().name;
@@ -396,6 +421,32 @@ impl Place {
         }
     }
 
+    /// The node a coding harness for `device` runs on (None: where the run works now), the folder
+    /// there, and the target its own actions are judged against (None: this computer, judged as
+    /// the place's own folder is). For a harness on another device, the folder is the focus's
+    /// when the focus is there, else the user's home on that device.
+    pub fn node_for(&self, device: Option<&str>) -> Result<HarnessSite, String> {
+        let route = self.route(device)?;
+        let name = route.node.report().identity.name;
+        let here = self.here_name();
+        let remote = here.as_deref() != Some(name.as_str()) && !(self.local && Arc::ptr_eq(&route.node, &self.node));
+        let target = remote.then(|| CallTarget {
+            device: Some(name.clone()),
+            home: route.node.report().identity.home.map(PathBuf::from),
+            folder: PathBuf::from(&route.folder),
+        });
+        Ok(HarnessSite { node: route.node, folder: route.folder, target })
+    }
+
+    /// The name of the device the current run works on.
+    pub fn current_device_name(&self) -> String {
+        match self.focus().map(|focus| self.at(&focus)) {
+            Some(Where::Device(name, _)) => name,
+            Some(Where::Here(_)) => self.here_name().unwrap_or_else(|| self.own_name()),
+            _ => self.own_name(),
+        }
+    }
+
     /// How the Inspector is to judge a call of `tool` with `arguments`, when not simply against
     /// the place's own folder: the target the call is carried out at, and for `on_device` the
     /// tool and arguments it carries. None for a call that stays at the place itself.
@@ -483,7 +534,10 @@ pub fn devices_section(this_computer: &str, devices: &[DeviceInfo]) -> Option<St
         let system = if device.system.is_empty() { String::new() } else { format!(", {}", device.system) };
         let home = device.home.as_ref().map(|home| format!(", home {home}")).unwrap_or_default();
         let state = if device.connected { "connected" } else { "not connected" };
-        lines.push(format!("- {} ({}{system}): {state}{home}", device.name, device.kind));
+        let hosts: Vec<&str> =
+            device.harnesses.iter().filter(|harness| harness.available).map(|harness| harness.name.as_str()).collect();
+        let hosts = if hosts.is_empty() { String::new() } else { format!(", coding agents: {}", hosts.join(", ")) };
+        lines.push(format!("- {} ({}{system}): {state}{home}{hosts}", device.name, device.kind));
         for tool in device.tools.iter().filter(|tool| !DEVICE_TOOLS.contains(&tool.name.as_str())) {
             let description: String = tool.description.split_whitespace().collect::<Vec<_>>().join(" ");
             lines.push(format!("  - {}: {description} Takes: {}", tool.name, tool.parameters));

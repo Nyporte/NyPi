@@ -109,6 +109,71 @@ pub enum ToNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
     },
+    /// Start the coding harness `agent` (one the node's own settings name) in `cwd` on the
+    /// device, for an ACP session `id` (decision D110). The hub names the harness only; how it is
+    /// started is the device's. With `fabric_server_name`, the node also serves the task's
+    /// Fabric MCP endpoint on its loopback and says how the harness reaches it.
+    AcpOpen {
+        id: String,
+        agent: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fabric_server_name: Option<String>,
+        #[serde(default)]
+        fabric_transport: FabricTransport,
+    },
+    /// One line of ACP JSON-RPC for the harness's stdin.
+    AcpSend {
+        id: String,
+        line: String,
+    },
+    /// End the session: the harness and its endpoint are stopped.
+    AcpClose {
+        id: String,
+    },
+    /// The hub's answer to a `fabric_request` of session `session_id`.
+    FabricResponse {
+        session_id: String,
+        req_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FabricError>,
+    },
+}
+
+/// A coding harness a node can start in its own sandbox (decision D110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessDeclaration {
+    /// The profile's name: `agy`, or a name under `tasks.acpAgents` on that device.
+    pub name: String,
+    /// The protocol it speaks: `acp`.
+    pub protocol: String,
+    /// It is turned on and its program is found on the device.
+    #[serde(default)]
+    pub available: bool,
+}
+
+/// How a harness on a node reaches the task's Fabric MCP endpoint on that node's loopback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FabricTransport {
+    /// Streamable HTTP, straight to the endpoint.
+    #[default]
+    Http,
+    /// A command (`nypi mcp-bridge`) that relays stdio to the endpoint.
+    Stdio,
+}
+
+/// A JSON-RPC error for a Fabric MCP request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FabricError {
+    pub code: i64,
+    pub message: String,
 }
 
 /// One context file of a folder (an `AGENTS.md` on the way down to it), as its device reads it.
@@ -201,6 +266,38 @@ pub enum FromNode {
         ok: bool,
         message: String,
     },
+    /// The harness of session `id` started; `mcp_server` is the ACP `McpServer` that reaches its
+    /// Fabric MCP endpoint, for `session/new`.
+    AcpOpened {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<Value>,
+    },
+    AcpOpenFailed {
+        id: String,
+        reason: String,
+    },
+    /// One line the harness wrote on its stdout.
+    AcpRecv {
+        id: String,
+        line: String,
+    },
+    /// The harness ended, with the last of what it wrote to stderr.
+    AcpClosed {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_tail: Option<String>,
+    },
+    /// A `tools/list` or `tools/call` the harness made of the task's Fabric MCP endpoint, for the
+    /// hub to judge and carry out; answered with `fabric_response`.
+    FabricRequest {
+        session_id: String,
+        req_id: String,
+        method: String,
+        params: Value,
+    },
 }
 
 impl FromNode {
@@ -211,8 +308,28 @@ impl FromNode {
             | FromNode::Output { id, .. }
             | FromNode::Finished { id, .. }
             | FromNode::Refused { id, .. } => Some(id),
-            // An answer to a question, not a word on a call.
-            FromNode::Hello { .. } | FromNode::Pong | FromNode::PlaceContext { .. } | FromNode::Updated { .. } => None,
+            // An answer to a question, or a word of an ACP session: not a word on a call.
+            FromNode::Hello { .. }
+            | FromNode::Pong
+            | FromNode::PlaceContext { .. }
+            | FromNode::Updated { .. }
+            | FromNode::AcpOpened { .. }
+            | FromNode::AcpOpenFailed { .. }
+            | FromNode::AcpRecv { .. }
+            | FromNode::AcpClosed { .. }
+            | FromNode::FabricRequest { .. } => None,
+        }
+    }
+
+    /// The ACP session this is about, when it is about one.
+    pub fn acp_id(&self) -> Option<&str> {
+        match self {
+            FromNode::AcpOpened { id, .. }
+            | FromNode::AcpOpenFailed { id, .. }
+            | FromNode::AcpRecv { id, .. }
+            | FromNode::AcpClosed { id, .. } => Some(id),
+            FromNode::FabricRequest { session_id, .. } => Some(session_id),
+            _ => None,
         }
     }
 
@@ -262,6 +379,9 @@ pub struct Report {
     /// The machine runs the relay too: a fleet update leaves it alone unless asked (D98).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// The coding harnesses this node can host (decision D110). None for phones and older nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessDeclaration>,
 }
 
 #[cfg(test)]
@@ -324,13 +444,97 @@ mod tests {
                 sequential: false,
             }],
             running: vec![],
+            harnesses: vec![],
         };
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(wire["identity"]["kind"], "computer");
+        assert!(wire.get("harnesses").is_none(), "an older hub sees nothing new");
         assert_eq!(
             wire["tools"][0],
             json!({ "name": "read", "description": "Read a file", "parameters": { "type": "object" } })
         );
         assert_eq!(serde_json::from_value::<Report>(wire).unwrap(), report);
+    }
+
+    #[test]
+    fn acp_sessions_and_fabric_requests_keep_their_wire_shape() {
+        let open = ToNode::AcpOpen {
+            id: "a-1".into(),
+            agent: "agy".into(),
+            cwd: "/srv/app".into(),
+            task: Some("t-1".into()),
+            fabric_server_name: Some("nypi_0a1b2c3d".into()),
+            fabric_transport: FabricTransport::Http,
+        };
+        let wire = serde_json::to_value(&open).unwrap();
+        assert_eq!(
+            wire,
+            json!({ "type": "acp_open", "id": "a-1", "agent": "agy", "cwd": "/srv/app", "task": "t-1",
+                    "fabric_server_name": "nypi_0a1b2c3d", "fabric_transport": "http" })
+        );
+        assert_eq!(serde_json::from_value::<ToNode>(wire).unwrap(), open);
+        // An older hub's open, without the fabric, reads with its defaults.
+        let bare: ToNode =
+            serde_json::from_value(json!({ "type": "acp_open", "id": "a-2", "agent": "agy", "cwd": "/" })).unwrap();
+        assert!(matches!(
+            bare,
+            ToNode::AcpOpen { fabric_server_name: None, fabric_transport: FabricTransport::Http, .. }
+        ));
+        for message in [
+            ToNode::AcpSend { id: "a-1".into(), line: "{}".into() },
+            ToNode::AcpClose { id: "a-1".into() },
+            ToNode::FabricResponse {
+                session_id: "a-1".into(),
+                req_id: "r-1".into(),
+                result: Some(json!({ "tools": [] })),
+                error: None,
+            },
+            ToNode::FabricResponse {
+                session_id: "a-1".into(),
+                req_id: "r-2".into(),
+                result: None,
+                error: Some(FabricError { code: -32601, message: "Method not found".into() }),
+            },
+        ] {
+            let wire = serde_json::to_value(&message).unwrap();
+            assert_eq!(serde_json::from_value::<ToNode>(wire).unwrap(), message);
+        }
+        for message in [
+            FromNode::AcpOpened {
+                id: "a-1".into(),
+                mcp_server: Some(json!({ "type": "http", "name": "nypi_0a1b2c3d" })),
+            },
+            FromNode::AcpOpenFailed { id: "a-1".into(), reason: "agy is not installed".into() },
+            FromNode::AcpRecv { id: "a-1".into(), line: "{}".into() },
+            FromNode::AcpClosed { id: "a-1".into(), reason: Some("exited".into()), stderr_tail: None },
+            FromNode::FabricRequest {
+                session_id: "a-1".into(),
+                req_id: "r-1".into(),
+                method: "tools/list".into(),
+                params: json!({}),
+            },
+        ] {
+            let wire = serde_json::to_value(&message).unwrap();
+            let back = serde_json::from_value::<FromNode>(wire).unwrap();
+            assert_eq!(back, message);
+            // Never taken for a word on a call, so the hub never acknowledges it as one.
+            assert_eq!((back.id(), back.ends_call(), back.acp_id()), (None, false, Some("a-1")));
+        }
+        assert_eq!(serde_json::to_value(FabricTransport::Stdio).unwrap(), json!("stdio"));
+    }
+
+    #[test]
+    fn a_report_from_an_older_node_reads_with_no_harnesses() {
+        let older = json!({
+            "identity": { "name": "vps", "kind": "computer", "system": "linux", "version": "0.3.0" },
+            "tools": [], "running": []
+        });
+        let report: Report = serde_json::from_value(older).unwrap();
+        assert!(report.harnesses.is_empty());
+        let declared = HarnessDeclaration { name: "agy".into(), protocol: "acp".into(), available: true };
+        let report = Report { harnesses: vec![declared.clone()], ..report };
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(wire["harnesses"], json!([{ "name": "agy", "protocol": "acp", "available": true }]));
+        assert_eq!(serde_json::from_value::<Report>(wire).unwrap().harnesses, [declared]);
     }
 }

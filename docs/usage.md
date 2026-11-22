@@ -619,10 +619,17 @@ runs on NyPi's own worker; so does everything when the agent cannot start or sig
       "extraArgs": [],
       "passEnv": [],
       "fallbackToNative": true,
-      "startupTimeoutSeconds": 30
+      "startupTimeoutSeconds": 30,
+      "mcpTransport": "http"
     },
     "acpAgents": {
-      "other": { "binary": "/path/to/agent", "args": ["--acp"] }
+      "other": { "binary": "/path/to/agent", "args": ["--acp"], "mcpTransport": "stdio" }
+    },
+    "fabric": {
+      "enabled": true,
+      "allowDevices": true,
+      "allowVaultRead": true,
+      "allowHttpRequest": true
     }
   }
 }
@@ -642,9 +649,24 @@ nypi acp check agy --full
 ```
 
 `check` starts the agent as a task would, in an empty folder of its own, and says whether it still works as NyPi
-uses it (the protocol version, a session, a streamed answer, and with `--full` that it asks before writing a file and
-that a refusal holds). Run it after the agent updates; if a flag changed, fix it in `tasks.agy` rather than waiting
-for a new NyPi.
+uses it (the protocol version, a session, a streamed answer, that it connects to NyPi's fabric and lists its tools, and
+with `--full` that it asks before writing a file and that a refusal holds). Run it after the agent updates; if a flag
+changed, fix it in `tasks.agy` rather than waiting for a new NyPi. `list` also shows what your other devices host.
+
+**On your other computers.** A coding agent runs wherever its task's place is. Install it on the VPS or laptop that
+runs `nypi node`, and name it in that machine's own `~/.nypi/settings.json` (`tasks.agy`, or `tasks.acpAgents`): the
+node says what it hosts (`nypi devices` shows it), starts the agent in its own sandbox and folder when a task there
+asks, and NyPi carries the session over the link. Which program runs, with which flags, is always that machine's own
+settings; the hub only names the agent.
+
+**The fabric.** Every coding agent is given NyPi's MCP tools: `nypi_devices`; `nypi_read`, `nypi_write`, `nypi_edit`,
+`nypi_grep`, `nypi_find`, `nypi_ls`, `nypi_bash`, and `nypi_on_device` on any of your connected devices; `nypi_vault_search`
+and `nypi_vault_read`; and `nypi_http_request`, where NyPi fills in a `cred://` secret without showing it. The agent uses
+its own tools on its own machine and these for everything beyond it. Each call is judged by NyPi exactly as its own
+worker's (the guard, the approval reviewer, and you, asked once), runs under the target device's rules, and is kept
+in the task's evidence. `tasks.fabric` turns the whole of it, or any part, off; like `tasks.agy`, it is read from your
+own settings only. `mcpTransport` says how an agent reaches these tools: `http` (agy, no extra process) or `stdio`
+(every ACP agent supports it; NyPi runs `nypi mcp-bridge` for it).
 
 ### Benchmark
 

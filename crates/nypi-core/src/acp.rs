@@ -31,6 +31,9 @@ pub struct AcpConnection {
     pub child: Option<tokio::process::Child>,
     /// The program's stderr, read into a short tail.
     pub stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    /// MCP servers that come with the connection, for `session/new` (decision D110): the task's
+    /// Fabric server, which the agent's node serves.
+    pub mcp_servers: Vec<serde_json::Value>,
 }
 
 /// How a connection for a task is made: by starting `agy acp`, or (in tests) in memory.
@@ -71,7 +74,13 @@ pub fn spawn(launch: AcpLaunch) -> BoxFuture<'static, Result<AcpConnection, Stri
         let reader = child.stdout.take().ok_or("the program has no stdout")?;
         let writer = child.stdin.take().ok_or("the program has no stdin")?;
         let stderr = child.stderr.take().map(|stderr| Box::new(stderr) as Box<dyn AsyncRead + Send + Unpin>);
-        Ok(AcpConnection { reader: Box::new(reader), writer: Box::new(writer), child: Some(child), stderr })
+        Ok(AcpConnection {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            child: Some(child),
+            stderr,
+            mcp_servers: Vec::new(),
+        })
     })
 }
 
@@ -274,8 +283,13 @@ mod tests {
     async fn requests_are_matched_and_what_comes_unasked_is_passed_on() {
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         let (our_read, our_write) = tokio::io::split(ours);
-        let connection =
-            AcpConnection { reader: Box::new(our_read), writer: Box::new(our_write), child: None, stderr: None };
+        let connection = AcpConnection {
+            reader: Box::new(our_read),
+            writer: Box::new(our_write),
+            child: None,
+            stderr: None,
+            mcp_servers: Vec::new(),
+        };
         let (client, mut incoming) = AcpClient::start(connection);
         let (their_read, mut their_write) = tokio::io::split(theirs);
         let server = tokio::spawn(async move {

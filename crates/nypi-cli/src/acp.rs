@@ -22,6 +22,42 @@ pub fn list(paths: &Paths, cwd: &Path) -> anyhow::Result<()> {
         let state = if agent.enabled { "on" } else { "off" };
         println!("  {name}: {state}, {} {} ({found})", agent.binary, agent.args.join(" "));
     }
+    // What the hub's other devices host, as each last said (decision D110).
+    let register = nypi_hub::nodes::read_register(paths);
+    let remote: Vec<String> = register
+        .values()
+        .filter(|known| !known.report.harnesses.is_empty())
+        .map(|known| {
+            let hosts: Vec<String> = known
+                .report
+                .harnesses
+                .iter()
+                .map(|h| if h.available { h.name.clone() } else { format!("{} (cannot start)", h.name) })
+                .collect();
+            let state = if known.connected { "connected" } else { "away" };
+            format!("  {} ({state}): {}", known.report.identity.name, hosts.join(", "))
+        })
+        .collect();
+    if !remote.is_empty() {
+        println!("On other devices:");
+        for line in remote {
+            println!("{line}");
+        }
+    }
+    let fabric = &tasks.fabric;
+    println!(
+        "Fabric MCP: {}",
+        if fabric.enabled {
+            format!(
+                "on (devices {}, vault reads {}, http requests {})",
+                on(fabric.allow_devices),
+                on(fabric.allow_vault_read),
+                on(fabric.allow_http_request)
+            )
+        } else {
+            "off".into()
+        }
+    );
     Ok(())
 }
 
@@ -51,7 +87,9 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
     })
     .map_err(|error| anyhow::anyhow!(error))?;
     println!("Checking {name} ({}){}", profile.binary, if full { ", with a refused write" } else { "" });
-    let lines = nypi_core::acp_worker::check(&name, launch, std::sync::Arc::new(nypi_core::acp::spawn), full).await;
+    let fabric = settings.tasks.fabric.enabled.then_some(profile.mcp_transport);
+    let lines =
+        nypi_core::acp_worker::check(&name, launch, std::sync::Arc::new(nypi_core::acp::spawn), full, fabric).await;
     let _ = std::fs::remove_dir_all(&folder);
     let mut failed = 0;
     for line in &lines {
@@ -63,4 +101,8 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
     }
     println!("{name} works as NyPi uses it.");
     Ok(())
+}
+
+fn on(yes: bool) -> &'static str {
+    if yes { "on" } else { "off" }
 }

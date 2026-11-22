@@ -362,9 +362,13 @@ impl TaskPool {
         // An ACP agent is started and its session opened before the task is handed to it, so an
         // agent that cannot run leaves the task to NyPi's own worker before anything was done.
         let mut acp_worker = None;
+        let mut fabric_note = None;
         if let WorkerRunner::Acp(agent) = &runner {
             match self.beside_acp(&task, agent, &brief).await {
-                Ok(worker) => acp_worker = Some(worker),
+                Ok((worker, note)) => {
+                    fabric_note = note;
+                    acp_worker = Some(worker);
+                }
                 Err(error) => {
                     let explicit = matches!(&brief.runner, WorkerRunner::Acp(_));
                     let fallback = settings.acp_agent(agent).is_none_or(|agent| agent.fallback_to_native);
@@ -380,7 +384,7 @@ impl TaskPool {
             }
         }
         let text = match &runner {
-            WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), &prompts),
+            WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
             _ => brief.for_worker_with(workspace.as_deref(), &prompts),
         };
         let mut setup = RunSetup {
@@ -429,32 +433,40 @@ impl TaskPool {
     /// cannot is passed over for NyPi's own worker, with a warning the first time, unless the
     /// brief named it and it is set not to fall back.
     fn route(&self, brief: &TaskBrief, settings: &TaskSettings) -> Result<WorkerRunner, String> {
-        if brief.place.as_ref().is_some_and(|place| place.device.is_some()) {
-            return Ok(WorkerRunner::Native);
-        }
         let wanted = match &brief.runner {
             WorkerRunner::Auto => settings.default_runner.clone(),
             named => named.clone(),
         };
         let WorkerRunner::Acp(agent) = wanted else { return Ok(WorkerRunner::Native) };
         let explicit = matches!(&brief.runner, WorkerRunner::Acp(_));
-        let Some(profile) = settings.acp_agent(&agent) else {
-            if explicit {
+        let profile = settings.acp_agent(&agent);
+        // A device decides what it hosts: the hub need not know the agent itself.
+        let fallback = profile.is_none_or(|profile| profile.fallback_to_native);
+        let named = brief.place.as_ref().and_then(|place| place.device.clone());
+        // A device a runtime with no register of devices cannot reach by name is not this computer.
+        if named.is_some() && !self.0.own.knows_devices() {
+            return Ok(WorkerRunner::Native);
+        }
+        let remote = named.filter(|device| self.0.own.is_other_device(device));
+        let reached = match (&remote, profile) {
+            // A harness on another device (decision D110): as that device declares it.
+            (Some(device), _) => self.0.own.acp_reachable_on(device, &agent),
+            (None, Some(profile)) => self.0.own.acp_reachable(&agent, profile),
+            (None, None) if explicit => {
                 return Err(format!(
                     "No coding agent is named {agent}. The user's agents: {}; or use runner native.",
                     settings.acp_agent_names().join(", ")
                 ));
             }
-            return Ok(WorkerRunner::Native);
+            (None, None) => return Ok(WorkerRunner::Native),
         };
-        match self.0.own.acp_reachable(&agent, profile) {
+        let at = remote.as_ref().map(|device| format!(" on {device}")).unwrap_or_default();
+        match reached {
             Ok(()) => Ok(WorkerRunner::Acp(agent)),
-            Err(why) if explicit && !profile.fallback_to_native => {
-                Err(format!("The coding agent {agent} cannot run here: {why}"))
-            }
+            Err(why) if explicit && !fallback => Err(format!("The coding agent {agent}{at} cannot run: {why}")),
             Err(Unreachable::Scripted) => Ok(WorkerRunner::Native),
             Err(Unreachable::Missing(why)) => {
-                warn_once(&agent, || {
+                warn_once(&format!("{agent}{at}"), || {
                     self.0.own.inspector().alert(crate::inspector::Alert::new(
                         crate::inspector::AlertLevel::Warning,
                         format!("Tasks run on NyPi's own worker: {why}"),
@@ -468,7 +480,13 @@ impl TaskPool {
     /// The first prompt an ACP agent gets: the brief, how to work, and how to report
     /// (`worker-agy-envelope`). The vault is NyPi's: the agent reports in its reply, and the
     /// harness keeps that reply as the workspace's `report.md`.
-    fn envelope(&self, brief: &TaskBrief, workspace: Option<&str>, prompts: &crate::prompt_book::PromptBook) -> String {
+    fn envelope(
+        &self,
+        brief: &TaskBrief,
+        workspace: Option<&str>,
+        fabric_note: Option<&str>,
+        prompts: &crate::prompt_book::PromptBook,
+    ) -> String {
         let text = brief.for_worker_with(None, prompts);
         let workspace_note = workspace
             .map(|w| {
@@ -491,17 +509,33 @@ impl TaskPool {
             .unwrap_or_default();
         prompts.render(
             "worker-agy-envelope",
-            &[("brief", &text), ("workspace_note", &workspace_note), ("goal_plan", &goal_plan)],
+            &[
+                ("brief", &text),
+                ("workspace_note", &workspace_note),
+                (
+                    "fabric_note",
+                    fabric_note.map(|note| format!("{}\n", note.trim_end())).as_deref().unwrap_or_default(),
+                ),
+                ("goal_plan", &goal_plan),
+            ],
         )
     }
 
     /// A runtime of the task's own whose turns run in the ACP agent `agent`, its session open.
-    async fn beside_acp(&self, task: &TaskId, agent: &str, brief: &TaskBrief) -> Result<WorkerHandle, String> {
+    /// A runtime of the task's own whose turns run in the ACP agent `agent`, its session open on
+    /// the device the brief names; and what its brief says of the task's fabric.
+    async fn beside_acp(
+        &self,
+        task: &TaskId,
+        agent: &str,
+        brief: &TaskBrief,
+    ) -> Result<(WorkerHandle, Option<String>), String> {
         let mut runtime = self.runtime_for(task)?;
         runtime.set_focus(brief.place.clone());
         let acp = runtime.use_acp_agent(agent, Some(task))?;
         acp.connect().await?;
-        Ok(self.spawn_beside(runtime, task))
+        let note = acp.fabric_note().map(str::to_string);
+        Ok((self.spawn_beside(runtime, task), note))
     }
 
     /// A worker of the task's own: a runtime like the conversation's, asking the same approver

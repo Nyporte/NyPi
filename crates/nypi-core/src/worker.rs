@@ -211,6 +211,37 @@ impl WorkerHandle {
         })
     }
 
+    /// Whether this worker's runtime knows the hub's devices (decision D79).
+    pub fn knows_devices(&self) -> bool {
+        self.template.devices.is_some()
+    }
+
+    /// Whether `device` names another device of the hub's than the one this worker's runtime
+    /// works on by default (decision D110).
+    pub fn is_other_device(&self, device: &str) -> bool {
+        self.template.devices.as_ref().is_some_and(|devices| devices.devices().iter().any(|known| known.name == device))
+    }
+
+    /// Whether the device `device` can host the coding agent `name` now: connected, and
+    /// declaring it available (decision D110). The device's own settings decide that.
+    pub fn acp_reachable_on(&self, device: &str, name: &str) -> Result<(), crate::task_pool::Unreachable> {
+        use crate::task_pool::Unreachable;
+        let devices = self.template.devices.as_ref().map(|devices| devices.devices()).unwrap_or_default();
+        let Some(known) = devices.iter().find(|known| known.name == device) else {
+            return Err(Unreachable::Missing(format!("no device named {device} is known")));
+        };
+        if !known.connected {
+            return Err(Unreachable::Missing(format!("{device} is not connected")));
+        }
+        match known.harnesses.iter().find(|harness| harness.name == name) {
+            Some(harness) if harness.available => Ok(()),
+            Some(_) => {
+                Err(Unreachable::Missing(format!("{device} has the coding agent {name}, but it cannot start there")))
+            }
+            None => Err(Unreachable::Missing(format!("{device} does not host the coding agent {name}"))),
+        }
+    }
+
     /// Start a task. Fails when one is already running, so a second request is never silently
     /// merged into the first; the caller steers or queues instead.
     pub fn start(&self, task: &str, source: PulseSource, cause: Option<PulseId>) -> Result<PulseId, String> {

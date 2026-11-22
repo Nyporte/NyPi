@@ -87,6 +87,7 @@ conversation run there.
 | The audit log | A local audit journal of what was done on this device |
 | Model keys and the model list | The trust decisions for folders on this device (D61) |
 | Global settings; the register of paired devices and what each last reported (section 8) | Nothing of Lucia's self, and no model keys |
+| The task's Fabric MCP gate (D110): every `nypi_*` call a coding agent makes is judged and carried out from here | The coding harnesses (ACP agents) its own settings name, started in its own sandbox, and the task's Fabric endpoint on its loopback while a session runs |
 
 The hub is the only writer of everything in the left column. That is what makes the append-only files of today
 (ledger, memory, outbox, audit) stay correct without any merging, and it is why a lost device leaks no model keys.
@@ -213,6 +214,16 @@ each device have the last word about itself.
   no durable jobs, no reattach, and no pairing, and those are what make a sleeping laptop or a phone in a pocket
   harmless.
 
+**Coding harnesses** (decision D110). A computer's node hosts the ACP agents its own settings name (agy, or any under
+`tasks.acpAgents`). The hub sends `acp_open` (session id, the harness's name, the folder, the task, and the Fabric
+server's name and transport), never a program or a flag; the node starts the harness in its sandbox and answers
+`acp_opened` (with the ACP `McpServer` that reaches the task's Fabric endpoint) or `acp_open_failed`. The session's
+JSON-RPC lines travel as `acp_send` and `acp_recv`, its end as `acp_closed` (with the last of its stderr) or the hub's
+`acp_close`. The Fabric endpoint runs on the node's loopback for the session's life; what the harness asks of it comes
+to the hub as `fabric_request` and goes back as `fabric_response`, after the hub has judged and carried out the call.
+None of these is a word on a call: they are never acknowledged, journaled, or reattached. A session ends with its link;
+the node stops the harness when its lease runs out.
+
 **Delegated specialists.** A long piece of autonomous work is not driven call by call. Lucia delegates it to a
 specialist on that device (Codex, Claude Code), which the node starts as a durable job; its loop runs beside the
 files, its progress streams back as output, and its report is the result. A native specialist is a NyPi loop, so it
@@ -237,6 +248,7 @@ knows:
 | What | For example | When the node sends it |
 |---|---|---|
 | Identity | The device's name, its kind (computer, Android phone, iPhone), its system and NyPi version | At pairing and on every connect |
+| Harnesses | The coding agents it can host (`harnesses`: name, protocol, available), from its own settings (D110) | On every connect |
 | Presence | Connected since when, or last seen when; how good the link is | With every heartbeat |
 | Resources | On mains or on battery and how full, free disk and memory, how busy it is, how many calls it takes at once | On connect, and when one changes by much |
 | Environment | The folders it serves and which of them are trusted, its shell, the programs installed that matter (compilers, Codex, Claude Code); on a phone, whether it is locked and which apps it may operate | On connect, and when it changes |

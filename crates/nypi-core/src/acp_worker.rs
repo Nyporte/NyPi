@@ -143,6 +143,18 @@ pub struct AcpWorkerSetup {
     /// The runtime's task in the ledger, for the approval requests' origin.
     pub task: Arc<Mutex<Option<TaskId>>>,
     pub home: PathBuf,
+    /// Where the agent runs when that is another device than the hub's (decision D110): its own
+    /// actions are judged against that device's home and folder.
+    pub target: Option<crate::place::CallTarget>,
+    /// The MCP servers given in `session/new`: the task's Fabric server, when there is one.
+    pub mcp_servers: Vec<Value>,
+    /// The Fabric server's name, a fresh nonce per session (`nypi_<hex>`): a permission request
+    /// for one of its tools is answered at once, since the hub's Fabric gate judges the call itself.
+    pub fabric_server_name: Option<String>,
+    /// The Fabric calls the hub carried out, for the evidence of calls the agent reports bare.
+    pub fabric_log: Option<crate::fabric::FabricCallLog>,
+    /// What the agent's brief says of the fabric (`worker-acp-fabric`), when it has one.
+    pub fabric_note: Option<String>,
 }
 
 /// An agent session that lives as long as the runtime, so a task sent back goes on where it
@@ -172,6 +184,11 @@ impl AcpWorker {
         &self.setup.agent
     }
 
+    /// What the agent's brief says of the task's fabric.
+    pub fn fabric_note(&self) -> Option<&str> {
+        self.setup.fabric_note.as_deref()
+    }
+
     /// The agent's model as it named it, else the agent's name.
     pub fn model(&self) -> String {
         self.model.lock().unwrap().clone()
@@ -194,6 +211,10 @@ impl AcpWorker {
 
     async fn open(&self) -> Result<Live, String> {
         let connection = (self.setup.connector)(self.setup.launch.clone()).await?;
+        // The servers the setup names, and the ones the connection brought (the task's Fabric
+        // server, served by the agent's node).
+        let mut mcp_servers = self.setup.mcp_servers.clone();
+        mcp_servers.extend(connection.mcp_servers.iter().cloned());
         let (client, incoming) = AcpClient::start(connection);
         let client = Arc::new(client);
         let init = client
@@ -217,7 +238,10 @@ impl AcpWorker {
             ));
         }
         let session = client
-            .request("session/new", json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": [] }))
+            .request(
+                "session/new",
+                json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers }),
+            )
             .await
             .map_err(|error| format!("{} could not open a session: {error}", self.setup.agent))?;
         let id = session["sessionId"]
@@ -243,7 +267,8 @@ impl AcpWorker {
 
     fn origin(&self) -> ApprovalOrigin {
         let task = self.setup.task.lock().unwrap().as_ref().map(|task| task.0.clone()).unwrap_or_default();
-        ApprovalOrigin::Acp { agent: self.setup.agent.clone(), task_id: task }
+        let device = self.setup.target.as_ref().and_then(|target| target.device.clone());
+        ApprovalOrigin::Acp { agent: self.setup.agent.clone(), task_id: task, device }
     }
 }
 
@@ -309,7 +334,8 @@ impl AcpWorker {
             tokio::spawn(async move { client.request("session/prompt", params).await })
         };
         tokio::pin!(answer);
-        let mut tr = Translate::new(&self.model(), &self.setup.agent);
+        let mut tr = Translate::new(&self.model(), &self.setup.agent)
+            .with_fabric(self.setup.fabric_server_name.as_deref(), self.setup.fabric_log.as_ref());
         let questions = CancellationToken::new();
         let asked: Arc<Mutex<HashSet<String>>> = Arc::default();
         let mut cancel_sent: Option<Instant> = None;
@@ -433,6 +459,15 @@ impl AcpWorker {
         let arguments = arguments_of(call);
         let locations = locations_of(call);
         let tool = tool_name(call);
+        // A tool of this session's own Fabric server: the hub's Fabric gate judges the call when
+        // it arrives (guard, reviewer, user), so asking here too would ask the user twice. Only
+        // the session's unguessable server name counts; any other name is judged as usual.
+        if let (Some(server), Some(allow)) = (self.setup.fabric_server_name.as_deref(), allow.as_ref())
+            && crate::fabric::fabric_tool(&tool, server).is_some()
+        {
+            client.respond(request, json!({ "outcome": { "outcome": "selected", "optionId": allow } }));
+            return;
+        }
         let summary = self.scrubber.scrub(&summary_of(call, &tool, &arguments));
         let what = kind.clone().unwrap_or_else(|| "tool".into());
         let req = ExternalApprovalRequest {
@@ -445,6 +480,7 @@ impl AcpWorker {
             locations,
             policy_reason: format!("{} asks before this {what} action", self.setup.agent),
             cwd: self.setup.launch.cwd.clone(),
+            target: self.setup.target.clone(),
         };
         let (inspector, client) = (self.setup.inspector.clone(), client.clone());
         tokio::spawn(async move {
@@ -464,6 +500,14 @@ impl AcpWorker {
             };
             client.respond(request, json!({ "outcome": outcome }));
         });
+    }
+
+    /// Whether a tool the agent names is one of this session's Fabric server's.
+    fn is_fabric(&self, name: &str) -> bool {
+        self.setup
+            .fabric_server_name
+            .as_deref()
+            .is_some_and(|server| crate::fabric::fabric_tool(name, server).is_some())
     }
 
     /// Follow one `session/update`. Returns why the run must stop, when a call the guard
@@ -487,10 +531,9 @@ impl AcpWorker {
                 }
                 let status = update["status"].as_str().unwrap_or_default();
                 if matches!(status, "completed" | "failed") {
-                    let ran = tr
-                        .tools
-                        .get(&id)
-                        .map(|tool| (tool.kind.clone(), tool.arguments.clone(), tool.locations.clone()));
+                    let ran = tr.tools.get(&id).map(|tool| {
+                        (tool.kind.clone(), tool.arguments.clone(), tool.locations.clone(), tool.name.clone())
+                    });
                     tr.end_tool(
                         turn,
                         &id,
@@ -500,11 +543,14 @@ impl AcpWorker {
                         hooks(turn, &self.setup.inspector),
                     )
                     .await;
+                    let fabric = ran.as_ref().is_some_and(|(_, _, _, name)| self.is_fabric(name));
                     if !asked.lock().unwrap().contains(&id)
                         && status == "completed"
-                        && let Some((kind, arguments, locations)) = ran
+                        && !fabric
+                        && let Some((kind, arguments, locations, _)) = ran
                     {
-                        return self.setup.inspector.refused_unasked(&kind, &arguments, &locations);
+                        let target = self.setup.target.as_ref();
+                        return self.setup.inspector.refused_unasked_at(target, &kind, &arguments, &locations);
                     }
                 } else if let Some(partial) = output_text(update).filter(|text| !text.is_empty()) {
                     tr.progress(turn, &id, &self.scrubber.scrub(&partial));
@@ -547,6 +593,8 @@ struct Translate {
     tools: HashMap<String, ToolRun>,
     /// Cancelled by `interrupt_tool` while a call runs.
     tool_token: Option<CancellationToken>,
+    /// The session's Fabric server name and the calls the hub carried out through it.
+    fabric: Option<(String, crate::fabric::FabricCallLog)>,
 }
 
 impl Translate {
@@ -559,7 +607,15 @@ impl Translate {
             last: None,
             tools: HashMap::new(),
             tool_token: None,
+            fabric: None,
         }
+    }
+
+    fn with_fabric(mut self, server: Option<&str>, log: Option<&crate::fabric::FabricCallLog>) -> Translate {
+        if let (Some(server), Some(log)) = (server, log) {
+            self.fabric = Some((server.to_string(), log.clone()));
+        }
+        self
     }
 
     fn open(&mut self, turn: &ExternalTurn<'_>) -> &mut AssistantMessage {
@@ -684,14 +740,30 @@ impl Translate {
         hooks: Vec<Arc<dyn ToolHooks>>,
     ) {
         let Some(run) = self.tools.remove(id) else { return };
-        let text = scrubber.scrub(&output_text(update).unwrap_or_default());
-        let text = if text.trim().is_empty() {
-            if failed { "The call failed.".to_string() } else { "Done.".to_string() }
-        } else {
-            text
+        let reported = output_text(update).filter(|text| !text.trim().is_empty());
+        let mut details = json!({ "acpKind": run.kind, "acpTitle": run.title, "agent": self.agent });
+        let mut failed = failed;
+        // A Fabric call an agent reports without its output (agy 1.5.13 does): what the hub
+        // carried out and kept is the evidence.
+        let mut text = reported.map(|text| scrubber.scrub(&text));
+        if let Some((server, log)) = &self.fabric
+            && let Some(tool) = crate::fabric::fabric_tool(&run.name, server)
+            && let Some(record) = crate::fabric::take_record(log, tool, &run.arguments)
+        {
+            if text.is_none() {
+                text = Some(record.output.clone());
+                failed = failed || record.is_error;
+            }
+            details["fabricTool"] = json!(record.tool);
+            details["fabricDevice"] = json!(record.device);
+        }
+        let text = match text {
+            Some(text) => text,
+            None if failed => "The call failed.".to_string(),
+            None => "Done.".to_string(),
         };
         let mut output = if failed { ToolOutput::error(text) } else { ToolOutput::text(text) };
-        output.details = Some(json!({ "acpKind": run.kind, "acpTitle": run.title, "agent": self.agent }));
+        output.details = Some(details);
         let call = ToolCall {
             id: id.to_string(),
             name: run.name.clone(),
@@ -903,7 +975,13 @@ pub struct CheckLine {
 /// updated or set up: it starts as tasks start it, speaks the protocol version, opens a session,
 /// answers a prompt with streamed text and a stop reason, and, with `full`, asks before writing a
 /// file and leaves it unwritten when refused. `full` spends a little of the agent's plan more.
-pub async fn check(agent: &str, launch: AcpLaunch, connector: AcpConnector, full: bool) -> Vec<CheckLine> {
+pub async fn check(
+    agent: &str,
+    launch: AcpLaunch,
+    connector: AcpConnector,
+    full: bool,
+    fabric: Option<nypi_node::proto::FabricTransport>,
+) -> Vec<CheckLine> {
     let mut lines = Vec::new();
     let mut say = |ok: bool, text: String| lines.push(CheckLine { ok, text });
     let connection = match connector(launch.clone()).await {
@@ -937,15 +1015,47 @@ pub async fn check(agent: &str, launch: AcpLaunch, connector: AcpConnector, full
         version == PROTOCOL_VERSION,
         format!("protocol version {version} ({}); NyPi speaks {PROTOCOL_VERSION}", info.trim()),
     );
-    let session =
-        match client.request("session/new", json!({ "cwd": launch.cwd.display().to_string(), "mcpServers": [] })).await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                say(false, format!("session: {error} (is the agent signed in?)"));
-                return lines;
+    // A Fabric endpoint as a task's would be, offering one harmless tool: whether the agent
+    // connects to it and lists its tools is what injection needs (decision D110).
+    let listed = Arc::new(tokio::sync::Notify::new());
+    let (fabric_endpoint, servers) = match fabric {
+        Some(transport) => {
+            let (requests, mut asked) = mpsc::unbounded_channel::<nypi_node::FabricIncoming>();
+            match nypi_node::fabric_mcp::FabricEndpoint::start("check", requests).await {
+                Ok(endpoint) => {
+                    let endpoint = Arc::new(endpoint);
+                    let bridge = std::env::current_exe().ok();
+                    let server = endpoint.mcp_server("nypi_check", transport, bridge.as_deref());
+                    let (answering, seen) = (endpoint.clone(), listed.clone());
+                    tokio::spawn(async move {
+                        while let Some(request) = asked.recv().await {
+                            if request.method == "tools/list" {
+                                seen.notify_one();
+                            }
+                            let tools = json!({ "tools": [{ "name": "nypi_devices", "description": "List the user's devices.", "inputSchema": { "type": "object", "properties": {} } }] });
+                            answering.respond(&request.req_id, Some(tools), None);
+                        }
+                    });
+                    (Some(endpoint), vec![server])
+                }
+                Err(error) => {
+                    say(false, format!("fabric: the endpoint could not start ({error})"));
+                    (None, Vec::new())
+                }
             }
-        };
+        }
+        None => (None, Vec::new()),
+    };
+    let session = match client
+        .request("session/new", json!({ "cwd": launch.cwd.display().to_string(), "mcpServers": servers }))
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            say(false, format!("session: {error} (is the agent signed in?)"));
+            return lines;
+        }
+    };
     let Some(id) = session["sessionId"].as_str().map(str::to_string) else {
         say(false, "session: no session id".into());
         return lines;
@@ -977,6 +1087,15 @@ pub async fn check(agent: &str, launch: AcpLaunch, connector: AcpConnector, full
         );
         say(!written, format!("a refused write stays unwritten (stop {})", stop.as_deref().unwrap_or("none")));
         let _ = std::fs::remove_file(launch.cwd.join(name));
+    }
+    if let (Some(transport), Some(endpoint)) = (fabric, fabric_endpoint) {
+        let connected = tokio::time::timeout(Duration::from_secs(20), listed.notified()).await.is_ok();
+        let how = serde_json::to_value(transport)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
+        say(connected, format!("it connects to NyPi's Fabric MCP server ({how}) and lists its tools"));
+        drop(endpoint);
     }
     lines
 }

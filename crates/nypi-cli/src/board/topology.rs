@@ -1170,6 +1170,8 @@ mod tests {
             "oneshot.rs",
             // The protocol under the coding agents (D109): part of Coding agents.
             "acp.rs",
+            // The task's Fabric MCP gate for coding agents (D110): part of Coding agents.
+            "fabric.rs",
             // The approval reviewer before the user is asked (D109): part of the Inspector.
             "guardian.rs",
             "worker.rs",

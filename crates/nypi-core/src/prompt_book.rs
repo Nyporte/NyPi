@@ -111,7 +111,14 @@ pub const PROMPTS: &[PromptInfo] = &[
         title: "Worker on agy: the task",
         reads: "The first prompt of a task carried out by the Antigravity CLI (`agy`): the brief, how to work, and how to report.",
         builtin: include_str!("../prompts/worker-agy-envelope.md"),
-        placeholders: &["{{brief}}", "{{workspace_note}}", "{{goal_plan}}"],
+        placeholders: &["{{brief}}", "{{workspace_note}}", "{{fabric_note}}", "{{goal_plan}}"],
+    },
+    PromptInfo {
+        name: "worker-acp-fabric",
+        title: "Worker on a coding agent: the device fabric",
+        reads: "Part of a coding agent's first prompt when NyPi gives it the task's Fabric MCP tools: where it runs, the tools, and the user's devices.",
+        builtin: include_str!("../prompts/worker-acp-fabric.md"),
+        placeholders: &["{{device}}", "{{tools}}", "{{devices}}"],
     },
     PromptInfo {
         name: "guardian-system",

@@ -535,6 +535,13 @@ pub fn devices(paths: &Paths) -> anyhow::Result<i32> {
             .filter(|version| !version.is_empty())
             .map(|version| format!("   NyPi {version}"))
             .unwrap_or_default();
+        // The coding agents it hosts (decision D110).
+        let hosts: Vec<String> = register
+            .get(&peer.name)
+            .map(|node| node.report.harnesses.iter().filter(|h| h.available).map(|h| h.name.clone()).collect())
+            .unwrap_or_default();
+        let version =
+            if hosts.is_empty() { version } else { format!("{version}   coding agents: {}", hosts.join(", ")) };
         nypi_hub::outln!(
             "{}   {} {}   {}   {linked}{version}",
             peer.name,

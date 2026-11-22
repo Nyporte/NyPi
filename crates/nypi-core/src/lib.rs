@@ -16,6 +16,7 @@ pub mod device;
 pub mod dmn;
 pub mod evidence;
 pub mod export_html;
+pub mod fabric;
 pub mod goals;
 pub mod guardian;
 pub mod html;

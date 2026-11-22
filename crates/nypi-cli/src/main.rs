@@ -9,6 +9,7 @@ mod dmn;
 mod eval;
 mod goals;
 mod machine;
+mod mcp_bridge;
 mod memory;
 mod node;
 mod portrait;
@@ -210,6 +211,14 @@ enum Command {
     Goals {
         #[command(subcommand)]
         action: Option<GoalsCommand>,
+    },
+    /// Relay a coding agent's stdio to the task's Fabric MCP endpoint (decision D110). Started by
+    /// an agent set up with `mcpTransport: "stdio"`, never by hand.
+    #[command(name = "mcp-bridge", hide = true)]
+    McpBridge {
+        /// The endpoint: http://127.0.0.1:<port>/mcp.
+        #[arg(long)]
+        url: String,
     },
     /// The coding agents that carry out tasks over ACP (agy by default): list them, or check one.
     Acp {
@@ -1016,6 +1025,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 Some(ModelCommand::Download) => memory::model_download(&paths, &settings).await,
             };
         }
+        Some(Command::McpBridge { url }) => return mcp_bridge::run(url).await,
         Some(Command::Acp { action }) => {
             let paths = Paths::discover();
             return match action {

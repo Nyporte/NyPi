@@ -111,6 +111,32 @@ where
                     let _ = events.send(FromNode::Updated { id, ok, message });
                 });
             }
+            ToNode::AcpOpen { id, agent, cwd, task, fabric_server_name, fabric_transport } => {
+                let request = crate::AcpOpenRequest {
+                    session_id: id.clone(),
+                    agent,
+                    cwd,
+                    task,
+                    fabric_server_name,
+                    fabric_transport,
+                };
+                tokio::spawn(carry_acp(node.clone(), request));
+            }
+            ToNode::AcpSend { id, line } => {
+                if let Some(session) = node.acp_sessions.lock().unwrap().get(&id) {
+                    let _ = session.tx_lines.send(line);
+                }
+            }
+            ToNode::AcpClose { id } => {
+                if let Some(session) = node.acp_sessions.lock().unwrap().get(&id) {
+                    session.stop.cancel();
+                }
+            }
+            ToNode::FabricResponse { session_id, req_id, result, error } => {
+                if let Some(session) = node.acp_sessions.lock().unwrap().get(&session_id) {
+                    let _ = session.tx_fabric.send((req_id, result, error));
+                }
+            }
             ToNode::ReadPlaceContext { id, folder } => {
                 // Reading files may take a moment; the link goes on meanwhile.
                 let (node, events) = (node.clone(), events.clone());
@@ -136,6 +162,64 @@ where
         }
     });
     ended
+}
+
+/// Say `event` on whichever link is up.
+fn tell(node: &Node, event: FromNode) {
+    if let Some(link) = node.current.lock().unwrap().as_ref() {
+        let _ = link.send(event);
+    }
+}
+
+/// Start an ACP session's harness on this device and carry it until it ends or is closed: its
+/// lines and its Fabric requests go to the hub on whichever link is up.
+async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
+    let id = request.session_id.clone();
+    let Some(host) = node.harness_host() else {
+        let reason = format!("{} hosts no coding harnesses", node.name());
+        return tell(&node, FromNode::AcpOpenFailed { id, reason });
+    };
+    let mut session = match crate::harness::host_session(&host, request).await {
+        Ok(session) => session,
+        Err(reason) => return tell(&node, FromNode::AcpOpenFailed { id, reason }),
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    node.acp_sessions.lock().unwrap().insert(
+        id.clone(),
+        crate::ActiveAcp {
+            tx_lines: session.tx_lines.clone(),
+            tx_fabric: session.tx_fabric.clone(),
+            stop: stop.clone(),
+        },
+    );
+    tell(&node, FromNode::AcpOpened { id: id.clone(), mcp_server: session.mcp_server.clone() });
+    loop {
+        tokio::select! {
+            line = session.rx_lines.recv() => match line {
+                Some(crate::AcpIncoming::Line(line)) => tell(&node, FromNode::AcpRecv { id: id.clone(), line }),
+                Some(crate::AcpIncoming::Closed { reason, stderr_tail }) => {
+                    tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail });
+                    break;
+                }
+                None => {
+                    tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some("the harness ended".into()), stderr_tail: None });
+                    break;
+                }
+            },
+            Some(request) = session.rx_fabric.recv() => tell(&node, FromNode::FabricRequest {
+                session_id: id.clone(),
+                req_id: request.req_id,
+                method: request.method,
+                params: request.params,
+            }),
+            _ = stop.cancelled() => {
+                tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some("the session was closed".into()), stderr_tail: None });
+                break;
+            }
+        }
+    }
+    node.acp_sessions.lock().unwrap().remove(&id);
+    drop(session);
 }
 
 #[cfg(test)]
@@ -292,5 +376,134 @@ mod tests {
         say(&mut to_node, ToNode::Ping).await;
         assert_eq!(next(&mut heard).await, FromNode::Pong);
         assert!(node.unacknowledged().is_empty(), "acknowledged, it is let go");
+    }
+
+    /// A harness played in memory: it answers each line with `echo: <line>`, and says when it was
+    /// stopped.
+    struct EchoHost {
+        killed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::HarnessHost for EchoHost {
+        fn declarations(&self) -> Vec<nypi_node_proto::HarnessDeclaration> {
+            vec![nypi_node_proto::HarnessDeclaration { name: "echo".into(), protocol: "acp".into(), available: true }]
+        }
+
+        async fn spawn(&self, agent: &str, cwd: &str, _task: Option<&str>) -> Result<crate::HarnessProcess, String> {
+            if agent != "echo" {
+                return Err(format!("no harness named {agent} here"));
+            }
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let (their_read, mut their_write) = tokio::io::split(theirs);
+            let cwd = cwd.to_string();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(their_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = their_write.write_all(format!("echo: {line} in {cwd}\n").as_bytes()).await;
+                }
+            });
+            let (reader, writer) = tokio::io::split(ours);
+            let killed = self.killed.clone();
+            Ok(crate::HarnessProcess {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                stderr: None,
+                killer: Some(Box::new(move || {
+                    killed.fetch_add(1, Ordering::SeqCst);
+                })),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_carries_an_acp_session_and_its_fabric_requests_and_stops_the_harness() {
+        let killed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let node = Node::this_computer().named("vps").with_harnesses(Arc::new(EchoHost { killed: killed.clone() }));
+        let node = Arc::new(node);
+        let (hub, device) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(device);
+        tokio::spawn(serve_with_lease(node.clone(), read, write, Duration::from_millis(100)));
+        let (from_node, mut to_node) = tokio::io::split(hub);
+        let mut heard = BufReader::new(from_node).lines();
+        async fn say(to_node: &mut (impl AsyncWrite + Unpin), message: ToNode) {
+            to_node.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
+        }
+        async fn next(heard: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>) -> FromNode {
+            serde_json::from_str::<FromNode>(&heard.next_line().await.unwrap().unwrap()).unwrap()
+        }
+        let FromNode::Hello { report } = next(&mut heard).await else { panic!("hello first") };
+        assert_eq!(report.harnesses[0].name, "echo", "the node says what it hosts");
+
+        let open = |id: &str, agent: &str| ToNode::AcpOpen {
+            id: id.into(),
+            agent: agent.into(),
+            cwd: "/srv/app".into(),
+            task: None,
+            fabric_server_name: Some("nypi_0a1b2c3d".into()),
+            fabric_transport: nypi_node_proto::FabricTransport::Http,
+        };
+        say(&mut to_node, open("a-0", "missing")).await;
+        assert!(
+            matches!(next(&mut heard).await, FromNode::AcpOpenFailed { reason, .. } if reason.contains("no harness named missing"))
+        );
+        say(&mut to_node, open("a-1", "echo")).await;
+        let FromNode::AcpOpened { id, mcp_server: Some(server) } = next(&mut heard).await else { panic!("opened") };
+        assert_eq!((id.as_str(), server["name"].as_str()), ("a-1", Some("nypi_0a1b2c3d")));
+        say(&mut to_node, ToNode::AcpSend { id: "a-1".into(), line: "{\"jsonrpc\":\"2.0\"}".into() }).await;
+        assert_eq!(
+            next(&mut heard).await,
+            FromNode::AcpRecv { id: "a-1".into(), line: "echo: {\"jsonrpc\":\"2.0\"} in /srv/app".into() }
+        );
+
+        // The harness calls the endpoint on the device's loopback; the request reaches the hub,
+        // and the hub's answer reaches the harness.
+        let url = server["url"].as_str().unwrap().to_string();
+        let bearer = server["headers"][0]["value"].as_str().unwrap().to_string();
+        let calling = tokio::spawn(async move {
+            let address = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let FromNode::FabricRequest { session_id, req_id, method, .. } = next(&mut heard).await else {
+            panic!("a request")
+        };
+        assert_eq!((session_id.as_str(), method.as_str()), ("a-1", "tools/list"));
+        let tools = json!({ "tools": [{ "name": "nypi_read" }] });
+        say(&mut to_node, ToNode::FabricResponse { session_id, req_id, result: Some(tools), error: None }).await;
+        assert!(calling.await.unwrap().contains("nypi_read"));
+
+        say(&mut to_node, ToNode::AcpClose { id: "a-1".into() }).await;
+        assert!(matches!(next(&mut heard).await, FromNode::AcpClosed { id, .. } if id == "a-1"));
+        for _ in 0..100 {
+            if killed.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(killed.load(Ordering::SeqCst), 1, "closed, the harness was stopped");
+
+        // A session whose hub went away is stopped once the lease runs out.
+        say(&mut to_node, open("a-2", "echo")).await;
+        assert!(matches!(next(&mut heard).await, FromNode::AcpOpened { .. }));
+        drop(to_node);
+        drop(heard);
+        for _ in 0..200 {
+            if killed.load(Ordering::SeqCst) == 2 && node.acp_sessions.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(killed.load(Ordering::SeqCst), 2);
+        assert!(node.acp_sessions.lock().unwrap().is_empty());
     }
 }

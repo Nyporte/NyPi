@@ -9,8 +9,13 @@
 //! messages over a link (`link::serve`), one JSON line each. Either way the hub sees a
 //! `NodeLink`. Its journal (`journal`) keeps every call id it took and each result until the
 //! hub has it, so a call outlives a dropped link and its result is handed over on the next one.
-//! Not here yet: pairing over a network.
+//!
+//! A node may also host coding harnesses (decision D110, `harness`): ACP agents its device's own
+//! settings name, started in its own sandbox, their lines carried to the hub, with the task's
+//! Fabric MCP endpoint on the device's loopback (`fabric_mcp`).
 
+pub mod fabric_mcp;
+pub mod harness;
 pub mod identity;
 mod journal;
 pub mod link;
@@ -19,6 +24,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+pub use harness::{
+    AcpIncoming, AcpOpenRequest, FabricIncoming, FabricReply, HarnessHost, HarnessProcess, NodeAcpSession,
+};
 pub use nypi_node_proto as proto;
 use nypi_node_proto::{Call, CallResult, FromNode, Identity, Report, ToolDeclaration};
 use serde_json::Value;
@@ -79,6 +87,11 @@ pub trait NodeLink: Send + Sync {
     async fn place_context(&self, _folder: &str) -> Option<proto::PlaceContext> {
         None
     }
+
+    /// Start a coding harness on the node's device for an ACP session (decision D110).
+    async fn open_acp(&self, _request: AcpOpenRequest) -> Result<NodeAcpSession, String> {
+        Err("this device does not host coding harnesses".into())
+    }
 }
 
 #[async_trait]
@@ -102,6 +115,21 @@ impl NodeLink for Node {
     async fn place_context(&self, folder: &str) -> Option<proto::PlaceContext> {
         Some(Node::place_context(self, folder))
     }
+
+    async fn open_acp(&self, request: AcpOpenRequest) -> Result<NodeAcpSession, String> {
+        match &self.harnesses {
+            Some(host) => harness::host_session(host, request).await,
+            None => Err(format!("{} hosts no coding harnesses", self.identity.name)),
+        }
+    }
+}
+
+/// An ACP session a link carries, as the node keeps it.
+pub(crate) struct ActiveAcp {
+    pub(crate) tx_lines: mpsc::UnboundedSender<String>,
+    pub(crate) tx_fabric: mpsc::UnboundedSender<FabricReply>,
+    /// Ends the session: its harness is stopped.
+    pub(crate) stop: CancellationToken,
 }
 
 /// The device's own last word on a call: Some(why) refuses it. The hub asks the owner; a node
@@ -132,6 +160,10 @@ pub struct Node {
     updater: Mutex<Option<Updater>>,
     /// This machine runs the relay too.
     relay: std::sync::atomic::AtomicBool,
+    /// How this device starts its coding harnesses, when it hosts any (decision D110).
+    harnesses: Option<Arc<dyn HarnessHost>>,
+    /// The ACP sessions links carry now, by id.
+    pub(crate) acp_sessions: Mutex<HashMap<String, ActiveAcp>>,
 }
 
 /// What a node does when the hub asks it to update: the program checks and puts in place the
@@ -159,7 +191,19 @@ impl Node {
             updater: Mutex::default(),
             relay: std::sync::atomic::AtomicBool::new(false),
             links: std::sync::atomic::AtomicU64::new(0),
+            harnesses: None,
+            acp_sessions: Mutex::default(),
         }
+    }
+
+    /// Host coding harnesses with `host` (decision D110).
+    pub fn with_harnesses(mut self, host: Arc<dyn HarnessHost>) -> Self {
+        self.harnesses = Some(host);
+        self
+    }
+
+    pub(crate) fn harness_host(&self) -> Option<Arc<dyn HarnessHost>> {
+        self.harnesses.clone()
     }
 
     /// This computer, as the node in the hub's own process names itself.
@@ -209,7 +253,7 @@ impl Node {
         let updater = self.updater.lock().unwrap().clone();
         let Some(updater) = updater else { return Err("this node cannot update itself".into()) };
         for _ in 0..600 {
-            if self.running.lock().unwrap().is_empty() {
+            if self.running.lock().unwrap().is_empty() && self.acp_sessions.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -248,7 +292,8 @@ impl Node {
         let mut running: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         running.sort();
         let relay = self.relay.load(std::sync::atomic::Ordering::SeqCst);
-        Report { identity: self.identity.clone(), tools: self.declarations(), running, relay }
+        let harnesses = self.harnesses.as_ref().map(|host| host.declarations()).unwrap_or_default();
+        Report { identity: self.identity.clone(), tools: self.declarations(), running, relay, harnesses }
     }
 
     fn tool(&self, name: &str) -> Option<&Arc<dyn NodeTool>> {
@@ -312,6 +357,10 @@ impl Node {
     pub fn cancel_all(&self) {
         for cancel in self.running.lock().unwrap().values() {
             cancel.cancel();
+        }
+        // A harness nobody can reach is stopped, so none outlives its hub on a lost link.
+        for session in self.acp_sessions.lock().unwrap().values() {
+            session.stop.cancel();
         }
     }
 

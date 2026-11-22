@@ -295,7 +295,8 @@ refusal, so it covers routine but consequential actions: `git push`, history-dis
 `curl | sh`, publishing packages, acting on GitHub, killing processes, infrastructure changes, `DROP TABLE`,
 installing background jobs, sending mail, copying to other machines, `rm -r` outside the working folder, and edits to
 shell or SSH configuration. `approval.commands` (regexes) and `approval.tools` (globs such as `mcp__gmail__*`) add
-rules; `approval.mode` is `risky` (default), `all`, or `off`.
+rules; `approval.mode` is `risky` (default), `all`, or `off`. The guard also refuses `nypi acp` and `nypi mcp-bridge`
+from the agent (decision D110).
 
 - **Three stages, one gate** (decision D109). Every question, a NyPi worker's (`before_tool_call`) and a coding
   agent's (`approve_external`, from ACP's `session/request_permission`, §4.2.4), goes through the same steps:
@@ -382,6 +383,10 @@ schedules, goals, delegation, the self-prompt, the vault, MCP tools) stay with t
   call can go to a second device (at the user's home there), and `on_device { device, tool, arguments, folder }` calls
   a tool only some device declares. The prompt's `<devices>` section lists each device with its kind, system, home,
   whether it is connected, and the tools only it has. Each tool works with a folder given per call.
+- **Harnesses on the fabric** (decision D110). A node's `Report.harnesses` (the coding agents its device's own settings
+  name, and whether each can start) reaches `DeviceInfo.harnesses` and the `<devices>` section; `Place::node_for`
+  gives the node, the folder, and the `CallTarget` a harness for a device runs at, and `Place::local_hosting` makes this
+  computer's node host harnesses as `nypi node` does elsewhere.
 - **Judged for where it goes.** The Inspector asks the place where a call would be carried out (`Place::judged`) and
   judges it with a guard and approval policy seated there, made once per target: the target folder for relative
   paths, and for a device its home and sensitive files, without following paths on this computer's disk. `on_device`
@@ -724,15 +729,41 @@ another place begins a fresh session there, one for the same place keeps it.
 
 **Who carries a task out** (decision D109). A task runs on NyPi's own worker or on a coding agent that speaks the Agent
 Client Protocol (ACP): the Antigravity CLI (`agy acp --stdio`) out of the box (`tasks.agy`), or any agent the user sets up
-under `tasks.acpAgents` by name. The agent spends its own plan rather than NyPi's API tokens. `TaskPool::route` decides:
-another device's task always runs native; otherwise the brief's `runner` (`auto`, `native`, or an agent's name), else
-`tasks.defaultRunner` (`agy`). An agent that is turned off or whose program is not found is passed over for the native
-worker with one warning per process; one that is reachable is started and its session opened (`initialize`,
+under `tasks.acpAgents` by name. The agent spends its own plan rather than NyPi's API tokens. `TaskPool::route` decides by
+the brief's `runner` (`auto`, `native`, or an agent's name), else `tasks.defaultRunner` (`agy`), on the device the task's
+place is (decision D110): a device of the hub's register runs the agent when it is connected and declares the harness
+available (`Report.harnesses`); this computer when its own settings name the agent and its program is found. An agent
+that cannot run there is passed over for the native worker with one warning per agent and device; one that is reachable
+is started and its session opened (`initialize`,
 `session/new`, within `startupTimeoutSeconds`) before the task is handed over, so an agent that cannot start or sign
 in leaves the task to the native worker before anything was done (`fallbackToNative`, default true; a brief that
 named the agent with it false is refused instead). A runtime on a scripted test model, or given a test stream, never
 starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
 
+- **Hosted by nodes, the same everywhere** (decision D110). A coding harness is a node's: this computer's node in the
+  hub's process and every `nypi node` host theirs through the same `device::LocalHarnessHost`, which reads only that
+  device's own settings (`tasks.agy`, `tasks.acpAgents`) and starts the harness with `acp_worker::launch` in that
+  device's sandbox. The hub names a harness and a folder (`NodeLink::open_acp`, `ToNode::AcpOpen`), never a program or
+  a flag. The session's JSON-RPC lines travel the node link (`AcpSend`, `AcpRecv`, `AcpClosed`; in process for this
+  computer), and `use_acp_agent` bridges them to the agent's client (`node_connector`), so a harness on a VPS runs as one
+  here does, in the folder of the task's place there, never the hub's. A session does not outlive its link: the hub's
+  side is told at once (the task settles), and the node stops the harness when its lease runs out.
+- **The device fabric** (decision D110, `fabric.rs`). Every session gets the task's Fabric MCP server: an endpoint the
+  harness's node serves on its own loopback (`nypi_node::fabric_mcp`: HTTP/1.1 on `127.0.0.1` and a port of its own, a
+  256-bit bearer compared in constant time, 404 to OAuth discovery, -32601 to `server/discover` and unknown methods,
+  202 to notifications), reached over HTTP or, for an agent set up with `mcpTransport: "stdio"`, through `nypi
+  mcp-bridge`. Its `tools/list` and `tools/call` come to the hub (`FromNode::FabricRequest`), where `FabricSession`
+  offers, per `tasks.fabric`, `nypi_devices` and the runtime's own routed tools as `nypi_read`, `nypi_write`,
+  `nypi_edit`, `nypi_grep`, `nypi_find`, `nypi_ls`, `nypi_bash`, `nypi_on_device` (each taking a required `device`),
+  `nypi_vault_search` and `nypi_vault_read` (reading only), and `nypi_http_request` (`cred://` filled in by the hub). The
+  hub is the one gate: every call is judged by `before_tool_call_as` exactly as a worker's (`Place::judged`, the guard,
+  the reviewer, the user, tagged `[agy@vps]`), carried out by the target node under its own guard and sandbox, scrubbed,
+  and kept in the session's `FabricCallLog`. The server's name is a fresh nonce per session (`nypi_<8 hex>`): a
+  permission request for one of its tools (`mcp_<name>_*`, `mcp__<name>__*`) is answered `allow_once` at once, since the
+  call is judged when it arrives, so the user is asked once; a request naming any other server is judged as usual, and a
+  call made with no request at all is judged all the same. agy reports such a call with no output; the harness takes
+  what the hub carried out from the log (the same tool, its arguments within what the agent reported) into the
+  session, with its `[tN]` and `fabricTool` and `fabricDevice` in the result's details.
 - **One shape of run.** The agent runs as the turn loop of the task's own runtime (`nypi_agent::ExternalLoop`,
   `acp_worker.rs`), so everything after it is NyPi's as for a native task: the ledger record and session file, the
   board's live card (thinking, text, each call with its output tail), `task_status`, steering, stopping, the
@@ -753,17 +784,22 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   agent may run commands it judges safe without asking (agy does, even outside its own sandbox), so the kernel is what
   keeps it from `Protected`. An agent's own sandbox cannot apply inside NyPi's (a nested `sandbox-exec` is refused),
   so its `sandboxFlag` is passed only where NyPi has none. Its questions take the gate above; an approval is always
-  `allow_once`, never "always". A call it ran without asking that the guard would refuse stops the task with an
+  `allow_once`, never "always". An agent on another device is judged at that device: its requests and the calls it ran
+  unasked are checked against that device's home and folder (`ExternalApprovalRequest.target`,
+  `Inspector::refused_unasked_at`). A call it ran without asking that the guard would refuse stops the task with an
   Error alert. A flag that skips every question (`--dangerously-skip-permissions`, `--yolo`) is never passed.
 - **The brief** reaches the agent as `worker-agy-envelope` (the brief, how to work, how to report with a status line).
   The agent cannot write the vault: NyPi keeps the workspace's `brief.md` and `findings.md` and, when the task settles,
   writes the agent's scrubbed final reply as its `report.md`. The evidence manifest classifies the agent's calls by
   their ACP kind (`edit`, `delete`, `move` change files; `execute` runs commands; `read`, `search` look), whatever the
-  agent names its tools.
+  agent names its tools, and its fabric calls by the fabric tool (`nypi_write`, `nypi_edit` change; `nypi_bash`,
+  `nypi_on_device` run; the reads look), shown with their device (`nypi_bash [vps] cargo test`). With the fabric, the
+  brief carries `worker-acp-fabric`: where the agent runs, its fabric tools, and the user's devices.
 - **Only the protocol is relied on**: a call's `kind`, `title`, `content`, `locations`, `rawInput`, `rawOutput`, and a
   prompt's `stopReason` and `usage`, with an agent's own extra fields as hints. How an agent is started is settings
   (`binary`, `args`, `sandboxFlag`, `agentFlag`, `extraArgs`), the protocol version is checked at `initialize`, and
-  `nypi acp check [agent] [--full]` starts one as a task would and says whether it still works as NyPi uses it.
+  `nypi acp check [agent] [--full]` starts one as a task would and says whether it still works as NyPi uses it,
+  including whether it connects to a Fabric endpoint and lists its tools.
 
 - **The brief.** `TaskBrief { title, topic, instruction, done_when, bounds, place, conversation, goal,
   spawned_by_activation, review_policy, workspace, runner }`. `start_task` takes a one-sentence `topic` or a self-contained
@@ -1747,3 +1783,4 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D107 | The board shows the planes as they are: one page with a Plane Pulse Strip, five views (Live, Traces, Work, Brain, Health) and Settings, in the system's own terms (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Evidence Manifest, Cache Hit), rebuilt from scratch as a React + TypeScript app (Vite) around one live stream, in place of the Leptos page; causal traces stitched from the planes' logs (`/api/traces`, `/api/trace/:id`) and shown as a waterfall with an inspector; chat's turns, the Principal's turns, activations, and decisions log their model, time, and tokens split by cache (`serde(default)`, older lines read); a running command's last lines reach the board (`output_tail`, scrubbed) and `interruptTool` cuts short only the call under way; `watch=*` opens with every task's flight; read-only Brain (`/api/brain/*`), schedules (`/api/schedules`), and economics (`/api/telemetry`), with secrets as handles only | Principles A1 (observability) and A4 (traceability), and the user's request for a mission control rather than a gentle workspace: D102 hid the parts of the program behind everyday words, which made the user's own question (why did this cost that, which step failed, did the cache hold) take several screens and guesses; the logs already held the causes but nothing joined them; a command that hung could only be waited out or the whole task stopped; tokens mixed cached and uncached input, so the cost and cache rate of a plane could not be read | Keeping D102's words and adding a diagnostics tab (two vocabularies for one system); a trace store written as work happens (a second record of what the logs hold, and one more thing to keep in step); keeping whole prompts per step (large, and a copy of text that may hold what was scrubbed elsewhere); keeping the page in Rust and Leptos (little prior art to build a refined interface from, and every widget by hand); CSS-in-JS component kits (they inject `<style>`, which the policy forbids) |
 | D108 | Zero hardcoded prompts, full hot-reload with placeholder validation, `core.md` renamed to `worker.md`, and cross-framework prompt hardening: all 46 prompts a model reads live as standalone `crates/nypi-core/prompts/<name>.md` files registered in `PROMPTS` and rendered in a single pass through `PromptBook` (including inter-plane messages, Principal activation triggers, review verdicts, worker rules/tool rules, context-section framing, specialist preamble, webhook filing, and all harness nudges); `PromptBook` validates required `{{...}}` placeholders on both `save` and disk hot-reload (falling back to built-in and alerting the Inspector if a hand-edited file drops a required placeholder); `worker.md` replaces `core.md` (`Paths::prompt_dir`, transcript section `"worker"`), and `session.rs::parse_entry` deserializes typed entries directly so `SystemMessage::sections` preserves section order across reopens; prompts hardened from comparative review against Codex, Claude Code, OpenClaw, and OpenCode (`worker.md` worktree/untrusted-input safety, observed-outcome & failure-first reporting, unblocked-work continuation, parallel read-only calls; `principal.md` synthesized briefs and continue-vs-fresh rules; `chat.md` anti-bookkeeping & readability; `portrait` anti-overgeneralization; `reflection` positive confirmations with scope/why; `goal-review` real progress; memory/vault staleness reminder; compaction dead-ends & `[tN]` retention; DMN unchanged; one unified cross-model prompt set) | Principles A2 (comprehensibility), A4 (traceability), A6 (parallelism), A8 (experience accumulation), B1, B2, and B6: D106 exposed the 17 primary prompts but left inter-plane framing, review criteria, tool rules, and several nudges hardcoded in Rust; the worker charter still carried the obsolete `core` name; hand-editing an override without placeholder checks could drop essential runtime context; and `parse_entry` routing through `serde_json::Value` silently sorted system prompt sections alphabetically on session reopen | Splitting prompts per model family (multiplies maintenance without eval evidence); rejecting unknown `{{...}}` tokens in user overrides (blocks legitimate template examples in user-authored prompts while built-in tests still enforce strict 1:1 placeholder parity); leaving review verdicts and inter-plane wrappers compiled into Rust |
 | D109 | Tasks go to a coding agent over the Agent Client Protocol by default (the Antigravity CLI, `agy acp`, as `tasks.agy`; any other under `tasks.acpAgents`), run as the turn loop of the task's own runtime (`ExternalLoop`, `acp_worker.rs`) so its ledger, session, `[tN]`, board card, steering, review, and same-session send-back are NyPi's; the agent runs inside NyPi's tool sandbox, its questions go through the Inspector, and only the protocol's standard fields are relied on. Every approval question, a worker's or an agent's, goes through one gate: the guard, then an approval reviewer (`guardian.rs`, its own model slot and prompt-book prompts) that lets plainly safe, in-task calls run and sends everything else, and its own failures, to the user; a question unanswered within `approval.timeoutSeconds` (now 180) is denied, closed everywhere, and recorded. A project's settings never set what guards the user (`USER_ONLY_SETTINGS`), which takes from D61 a trusted folder's power to turn approvals off | Workers spent most of the API tokens on work a coding agent the user already pays for does as well; the probe of agy 1.5.13 showed it runs commands it judges safe without asking (even outside its own sandbox, and reading `~/.ssh`), so only the kernel can keep it from what `Protected` names, and its own `--sandbox` cannot nest inside NyPi's; questions that are plainly part of the task cost the user attention a model can spare, while a reviewer that may refuse or that a malformed reply could let through would be worse than none; a quarter of an hour was too long for a question nobody saw; principles A1 (one shape of record), A2 (the user's attention), A4 (evidence the harness draws), B6 | Spawning the agent per round (loses its context on every send-back); answering questions from the agent's own allowlist or `--dangerously-skip-permissions` (nothing of NyPi's gate left); trusting agy's `--sandbox` (it fails nested and the agent bypasses it); a reviewer that may deny (a model error would refuse work the user wanted) or that runs on chat's reads (they must never wait); matching an agent's tool names in the evidence (a renamed tool would silently stop counting), instead of its ACP kind; separate approval paths for NyPi and agents |
+| D110 | Coding harnesses are a node's, hosted the same on every computer: this computer's node in the hub's process and each `nypi node` start the ACP agents their own settings name (`device::LocalHarnessHost`, `Report.harnesses`), in their own sandbox and folder, with the session's lines carried over the node link (`AcpOpen`, `AcpSend`, `AcpRecv`, `AcpClose`); a task goes to the agent on the device its place is. Every session gets the task's Fabric MCP server, served by its node on the loopback and answered by the hub (`FabricRequest`, `FabricSession`): `nypi_*` tools for the user's other devices, the vault (reading only), and brokered `cred://` requests, each call judged once by the hub's gate as a worker's call is, carried out by the target node under its rules, scrubbed, and kept for the task's evidence; a permission request for the session's own nonce-named server is answered at once; an agent on another device is judged at that device; `tasks.fabric` is user-only | D109 ran agents only on the hub's computer and gave them `mcpServers: []`, so an agent on a VPS or laptop could not be used and no agent could reach the user's other devices, the vault, or a credential; agy 1.5.13 (probed in Seatbelt) supports stdio and HTTP MCP without advertising it, asks permission for an MCP tool before calling it (asking the user there too would ask twice, yet other agents call without asking, so the hub must be the gate), and reports MCP calls with no output (the evidence would have said only "Done."); principles A1, A4, A6, B2, B6, decision D66 | Spawning remote agents through `bash` on the node (no session continuity, no evidence, no way to answer its questions); exposing `hub.sock` or the hub's tools to the agent directly (the socket speaks as the user); gating injection on `mcpCapabilities` (agy omits it); judging fabric calls only in the agent's permission request (other agents and agy's auto mode skip it); an HTTP framework in `nypi-node` (phone builds); buffered reattach of an ACP session across a reconnect (left for later) |

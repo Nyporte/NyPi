@@ -1129,6 +1129,7 @@ mod tests {
             },
             tools: vec![],
             running: vec!["c-1".into()],
+            harnesses: vec![],
         };
         let register =
             BTreeMap::from([("mini".to_string(), nypi_hub::nodes::Known { report, connected: true, since: at(3) })]);

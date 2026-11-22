@@ -559,6 +559,20 @@ impl Inspector {
 #[async_trait]
 impl ToolHooks for Inspector {
     async fn before_tool_call(&self, call: &ToolCall, arguments: &Value) -> Option<Block> {
+        self.before_tool_call_as(&ApprovalOrigin::Nypi, call, arguments).await
+    }
+}
+
+impl Inspector {
+    /// `before_tool_call`, for a call made on behalf of `origin`: a call an ACP agent makes
+    /// through the task's Fabric MCP server (decision D110) is judged exactly as a worker's, and
+    /// its question says who asks.
+    pub async fn before_tool_call_as(
+        &self,
+        origin: &ApprovalOrigin,
+        call: &ToolCall,
+        arguments: &Value,
+    ) -> Option<Block> {
         // A call that is carried out elsewhere is judged for where it goes: the same rules,
         // seated at that folder and that device. `on_device` is judged as the call it carries.
         let router = self.router.lock().unwrap().clone();
@@ -595,7 +609,7 @@ impl ToolHooks for Inspector {
         let cwd = elsewhere.map(|target| target.folder.clone()).unwrap_or_else(|| guard.cwd.clone());
         let decision = self
             .review_and_ask(Review {
-                origin: &ApprovalOrigin::Nypi,
+                origin,
                 call_id: &call.id,
                 tool: &call.name,
                 kind: "",
@@ -770,7 +784,14 @@ impl Inspector {
                 "reason": request.policy_reason,
             } }),
         );
-        if let Some(why) = self.guard.check_external(&kind, &request.arguments, &request.locations) {
+        // An agent on another device is judged against that device: its home, its folder.
+        let judges =
+            request.target.as_ref().filter(|target| target.device.is_some()).map(|target| self.judges_at(target));
+        let (guard, policy) = match &judges {
+            Some(judges) => (&judges.0, &judges.1),
+            None => (&self.guard, &self.policy),
+        };
+        if let Some(why) = guard.check_external(&kind, &request.arguments, &request.locations) {
             let message = format!("Inspector blocked {} {} call: {why}", request.origin.tag(), request.tool);
             self.record(
                 "approval",
@@ -779,6 +800,12 @@ impl Inspector {
             self.alert(Alert::new(AlertLevel::Warning, message.clone()));
             return ExternalDecision::Deny(format!("{message}. This action is not permitted."));
         }
+        // What NyPi's own rules say of it, judged where it runs, goes with the agent's reason.
+        let reason = match external_policy_reason(policy, &kind, &request.arguments, &request.locations) {
+            Some(ours) => format!("{ours}; {}", request.policy_reason),
+            None => request.policy_reason.clone(),
+        };
+        let cwd = request.target.as_ref().map(|target| target.folder.clone()).unwrap_or_else(|| request.cwd.clone());
         let decision = self
             .review_and_ask(Review {
                 origin: &request.origin,
@@ -788,8 +815,8 @@ impl Inspector {
                 summary: request.summary.clone(),
                 arguments: &request.arguments,
                 locations: &request.locations,
-                reason: request.policy_reason.clone(),
-                cwd: &request.cwd,
+                reason,
+                cwd: &cwd,
             })
             .await;
         let (approved, note) = match &decision {
@@ -814,6 +841,20 @@ impl Inspector {
     /// sandbox around the agent has already kept it from what `Protected` names.
     pub fn refused_unasked(&self, kind: &str, arguments: &Value, locations: &[String]) -> Option<String> {
         self.guard.check_external(kind, arguments, locations)
+    }
+
+    /// `refused_unasked`, for an agent that runs at `target` (another device): judged there.
+    pub fn refused_unasked_at(
+        &self,
+        target: Option<&crate::place::CallTarget>,
+        kind: &str,
+        arguments: &Value,
+        locations: &[String],
+    ) -> Option<String> {
+        match target.filter(|target| target.device.is_some()) {
+            Some(target) => self.judges_at(target).0.check_external(kind, arguments, locations),
+            None => self.refused_unasked(kind, arguments, locations),
+        }
     }
 }
 
@@ -889,7 +930,7 @@ impl Guard {
             (
                 // `nypi` by any path, with global flags (and their values) before the subcommand
                 // (decision D99): `~/.nypi/bin/nypi --mode text update` is still NyPi's own.
-                r#"(^|[\s/;&|(`'"])nypi(\s+--?[A-Za-z][\w-]*(=\S+|\s+[^\s\-;&|][^\s;&|]*)?)*\s+(trust|rate|send|attach|node|hub|relay|devices|pair|secrets|supervisor|update|acp)\b"#,
+                r#"(^|[\s/;&|(`'"])nypi(\s+--?[A-Za-z][\w-]*(=\S+|\s+[^\s\-;&|][^\s;&|]*)?)*\s+(trust|rate|send|attach|node|hub|relay|devices|pair|secrets|supervisor|update|acp|mcp-bridge)\b"#,
                 "deciding what NyPi trusts, rating its work, speaking to the hub as the user, admitting \
                  machines, handling its secrets, starting, stopping, or moving its hub, node, or relay, or \
                  replacing its own program (`nypi update`), or starting a coding agent outside a task (`nypi acp`), \
@@ -1005,6 +1046,18 @@ impl Guard {
         }
         None
     }
+}
+
+/// Why NyPi's own approval policy would ask about an external agent's action, judged as the NyPi
+/// tool it is like (as `Guard::check_external` judges it).
+fn external_policy_reason(policy: &Policy, kind: &str, arguments: &Value, locations: &[String]) -> Option<String> {
+    let mut paths: Vec<String> = locations.to_vec();
+    let mut commands = Vec::new();
+    collect_external(arguments, &mut paths, &mut commands);
+    commands.iter().find_map(|command| policy.check("bash", &json!({ "command": command }))).or_else(|| {
+        let tool = if matches!(kind, "read" | "search" | "fetch" | "think") { "read" } else { "write" };
+        paths.iter().find_map(|path| policy.check(tool, &json!({ "path": path })))
+    })
 }
 
 /// The paths and commands in an external agent's arguments, by the keys such agents use.

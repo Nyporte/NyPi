@@ -1,0 +1,402 @@
+//! The task-scoped Fabric MCP server (decision D110): what an ACP agent on any device is given in
+//! `session/new` to reach the rest of the user's devices, the vault (reading only), and brokered
+//! `cred://` requests. Its endpoint runs on the agent's own device (`nypi_node::fabric_mcp`); its
+//! requests come here, to the hub, which is the one gate every call passes, whether the agent
+//! asked permission first or not: each `nypi_*` call is the runtime's own tool (the routed device
+//! tools, `on_device`, `vault_search`, `vault_read`, `http_request`), judged by the Inspector as a
+//! worker's call is (`Place::judged`, the guard, the approval reviewer, the user) and tagged with
+//! who asks, carried out by the target device's node under its own guard and sandbox, and
+//! scrubbed before it goes back. Every finished call is kept in the session's `FabricCallLog`, so
+//! the task's evidence holds what really came back even when the agent reports nothing of it.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use nypi_agent::{Tool, ToolContext};
+use nypi_ai::{ToolCall, text_of};
+use nypi_node::proto::FabricError;
+use nypi_node::{FabricIncoming, FabricReply};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::FabricSettings;
+use crate::guardian::ApprovalOrigin;
+use crate::inspector::Inspector;
+use crate::place::{DEVICE_TOOLS, Place};
+
+/// One call carried out through the fabric, as the task's evidence records it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FabricCallRecord {
+    /// The tool as the agent called it: `nypi_read`, `nypi_bash`.
+    pub tool: String,
+    /// The device it was carried out on.
+    pub device: Option<String>,
+    pub arguments: Value,
+    /// Already scrubbed.
+    pub output: String,
+    pub is_error: bool,
+    pub duration_ms: u64,
+}
+
+/// The calls of one session, oldest first, until the agent's own report of each takes them.
+pub type FabricCallLog = Arc<Mutex<VecDeque<FabricCallRecord>>>;
+
+/// Calls kept at most, should an agent never report some.
+const LOG_LIMIT: usize = 256;
+
+/// The name prefix of every tool the fabric offers.
+pub const PREFIX: &str = "nypi_";
+
+/// The fabric tool a name means, when it is one of the session's server named `server`: the
+/// name with the agent's MCP prefix taken off (`mcp_<server>_nypi_read`, `mcp__<server>__nypi_read`).
+pub fn fabric_tool<'a>(name: &'a str, server: &str) -> Option<&'a str> {
+    let single = format!("mcp_{server}_");
+    let double = format!("mcp__{server}__");
+    name.strip_prefix(&single).or_else(|| name.strip_prefix(&double)).filter(|rest| rest.starts_with(PREFIX))
+}
+
+/// What the session offers and how it reaches it.
+pub struct FabricSetup<'a> {
+    pub settings: FabricSettings,
+    /// The runtime's tools, of which the fabric offers some.
+    pub tools: &'a [Arc<dyn Tool>],
+    pub place: Arc<Place>,
+    pub inspector: Arc<Inspector>,
+    /// Who asks: the agent, the task, the device it runs on.
+    pub origin: ApprovalOrigin,
+    pub home: std::path::PathBuf,
+    pub log: FabricCallLog,
+}
+
+pub struct FabricSession {
+    /// By the name the agent calls: the runtime's tool, and whether it takes a device.
+    tools: BTreeMap<String, (Arc<dyn Tool>, bool)>,
+    devices: bool,
+    place: Arc<Place>,
+    inspector: Arc<Inspector>,
+    origin: ApprovalOrigin,
+    scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+    log: FabricCallLog,
+    /// Cancelled with the session: calls still under way on any device are withdrawn.
+    cancel: CancellationToken,
+}
+
+impl FabricSession {
+    pub fn new(setup: FabricSetup<'_>) -> FabricSession {
+        let settings = setup.settings;
+        let by_name = |name: &str| setup.tools.iter().find(|tool| tool.definition().name == name).cloned();
+        let mut tools = BTreeMap::new();
+        let devices = settings.allow_devices && setup.place.is_routed();
+        if devices {
+            for name in DEVICE_TOOLS.iter().copied().chain([crate::place::ON_DEVICE]) {
+                if let Some(tool) = by_name(name) {
+                    tools.insert(format!("{PREFIX}{name}"), (tool, true));
+                }
+            }
+        }
+        if settings.allow_vault_read {
+            for name in ["vault_search", "vault_read"] {
+                if let Some(tool) = by_name(name) {
+                    tools.insert(format!("{PREFIX}{name}"), (tool, false));
+                }
+            }
+        }
+        if settings.allow_http_request
+            && let Some(tool) = by_name("http_request")
+        {
+            tools.insert(format!("{PREFIX}http_request"), (tool, false));
+        }
+        FabricSession {
+            tools,
+            devices,
+            place: setup.place,
+            inspector: setup.inspector,
+            origin: setup.origin,
+            scrubber: Arc::new(nypi_vault::secrets::LiveScrubber::new(&setup.home)),
+            log: setup.log,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Whether it offers anything at all.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty() && !self.devices
+    }
+
+    /// The tools' names, for the agent's brief.
+    pub fn tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        if self.devices {
+            names.insert(0, format!("{PREFIX}devices"));
+        }
+        names
+    }
+
+    /// Answer the session's requests until it ends.
+    pub fn serve(
+        self: Arc<Self>,
+        mut requests: mpsc::UnboundedReceiver<FabricIncoming>,
+        replies: mpsc::UnboundedSender<FabricReply>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let cancel = self.cancel.clone();
+            loop {
+                let request = tokio::select! {
+                    request = requests.recv() => match request { Some(request) => request, None => break },
+                    _ = cancel.cancelled() => break,
+                };
+                // Calls run side by side: one waiting on an approval holds up no other.
+                let (session, replies) = (self.clone(), replies.clone());
+                tokio::spawn(async move {
+                    let FabricIncoming { req_id, method, params } = request;
+                    let answer = session.answer(&method, &params).await;
+                    let (result, error) = match answer {
+                        Ok(result) => (Some(result), None),
+                        Err(error) => (None, Some(error)),
+                    };
+                    let _ = replies.send((req_id, result, error));
+                });
+            }
+            self.cancel.cancel();
+        })
+    }
+
+    /// End the session: calls under way on any device are withdrawn.
+    pub fn close(&self) {
+        self.cancel.cancel();
+    }
+
+    pub async fn answer(&self, method: &str, params: &Value) -> Result<Value, FabricError> {
+        match method {
+            "tools/list" => Ok(json!({ "tools": self.list() })),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let arguments = match params.get("arguments") {
+                    Some(Value::Object(map)) => Value::Object(map.clone()),
+                    _ => json!({}),
+                };
+                Ok(self.call(name, arguments).await)
+            }
+            other => Err(FabricError { code: -32601, message: format!("Method not found: {other}") }),
+        }
+    }
+
+    fn list(&self) -> Vec<Value> {
+        let mut listed = Vec::new();
+        if self.devices {
+            listed.push(json!({
+                "name": format!("{PREFIX}devices"),
+                "description": "List the user's devices that NyPi links: this computer and every paired one, with its \
+                                system, home folder, whether it is connected, the coding agents it hosts, and the tools \
+                                only it offers. Use the names with the other nypi_ tools.",
+                "inputSchema": { "type": "object", "properties": {} },
+            }));
+        }
+        for (name, (tool, takes_device)) in &self.tools {
+            let definition = tool.definition();
+            let mut schema = definition.parameters.clone();
+            if *takes_device {
+                require_device(&mut schema);
+            }
+            let description = if *takes_device {
+                format!(
+                    "{} Runs on the device named by `device` (from nypi_devices), under that device's own rules; \
+                     NyPi may ask the user first.",
+                    definition.description
+                )
+            } else {
+                definition.description.clone()
+            };
+            listed.push(json!({ "name": name, "description": description, "inputSchema": schema }));
+        }
+        listed
+    }
+
+    /// Carry out one call through the hub's gate: an MCP tool result, an error the agent reads
+    /// when it is refused or fails.
+    async fn call(&self, name: &str, mut arguments: Value) -> Value {
+        let started = Instant::now();
+        if self.devices && name == format!("{PREFIX}devices") {
+            let text = self.devices_text();
+            self.keep(name, None, &arguments, &text, false, started);
+            return result(&text, false);
+        }
+        let Some((tool, takes_device)) = self.tools.get(name).cloned() else {
+            return result(&format!("{name} is not a tool of this NyPi fabric session"), true);
+        };
+        let device =
+            arguments["device"].as_str().map(str::trim).filter(|device| !device.is_empty()).map(str::to_string);
+        if takes_device && device.is_none() {
+            return result(&format!("{name} needs `device`: the device to run on, from {PREFIX}devices"), true);
+        }
+        // Keys an agent adds that the tool does not take (a summary of the call) are let go.
+        if let Some(map) = arguments.as_object_mut() {
+            map.remove("toolSummary");
+        }
+        let underlying = name.trim_start_matches(PREFIX).to_string();
+        let id = format!("f-{}", uuid::Uuid::now_v7().simple());
+        let prepared = tool.prepare_arguments(arguments.clone());
+        let call =
+            ToolCall { id: id.clone(), name: underlying.clone(), arguments: prepared.clone(), arguments_error: None };
+        self.inspector.record(
+            "fabric",
+            json!({ "call": { "id": id, "tool": name, "device": device, "origin": self.origin, "summary": crate::inspector::call_summary(&underlying, &prepared) } }),
+        );
+        let (text, is_error) = match self.inspector.before_tool_call_as(&self.origin, &call, &prepared).await {
+            Some(block) => (block.reason, true),
+            None => {
+                let (sink, _updates) = mpsc::unbounded_channel();
+                let context = ToolContext::new(id.clone(), underlying.clone(), self.cancel.child_token(), sink);
+                match tool.execute(prepared, context).await {
+                    Ok(output) => (text_of(&output.content), output.is_error),
+                    Err(error) => (format!("{error:#}"), true),
+                }
+            }
+        };
+        let text = self.scrubber.scrub(&text);
+        self.keep(name, device, &arguments, &text, is_error, started);
+        self.inspector.record("fabric", json!({ "result": { "id": id, "isError": is_error } }));
+        result(&text, is_error)
+    }
+
+    fn keep(
+        &self,
+        tool: &str,
+        device: Option<String>,
+        arguments: &Value,
+        output: &str,
+        is_error: bool,
+        started: Instant,
+    ) {
+        let mut log = self.log.lock().unwrap();
+        log.push_back(FabricCallRecord {
+            tool: tool.to_string(),
+            device,
+            arguments: arguments.clone(),
+            output: output.to_string(),
+            is_error,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        while log.len() > LOG_LIMIT {
+            log.pop_front();
+        }
+    }
+
+    pub fn devices_text(&self) -> String {
+        let here = self.place.here_name().unwrap_or_else(|| "this computer".into());
+        let mut lines = vec![format!("- {here}: the computer NyPi's hub runs on")];
+        for device in self.place.devices() {
+            let state = if device.connected { "connected" } else { "not connected" };
+            let home = device.home.map(|home| format!(", home {home}")).unwrap_or_default();
+            let hosts: Vec<String> = device
+                .harnesses
+                .iter()
+                .filter(|harness| harness.available)
+                .map(|harness| harness.name.clone())
+                .collect();
+            let hosts = if hosts.is_empty() { String::new() } else { format!(", coding agents: {}", hosts.join(", ")) };
+            let own: Vec<String> = device
+                .tools
+                .iter()
+                .filter(|tool| !DEVICE_TOOLS.contains(&tool.name.as_str()))
+                .map(|tool| tool.name.clone())
+                .collect();
+            let own = if own.is_empty() {
+                String::new()
+            } else {
+                format!(", its own tools (nypi_on_device): {}", own.join(", "))
+            };
+            lines.push(format!("- {} ({}, {}): {state}{home}{hosts}{own}", device.name, device.kind, device.system));
+        }
+        lines.join("\n")
+    }
+}
+
+impl Drop for FabricSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn result(text: &str, is_error: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+/// Make `device` a required argument of a routed tool's schema.
+fn require_device(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else { return };
+    let properties = object.entry("properties").or_insert_with(|| json!({}));
+    if let Some(properties) = properties.as_object_mut() {
+        properties.insert(
+            "device".into(),
+            json!({ "type": "string", "description": "The device to run on: a name from nypi_devices. Relative paths start at the user's home there, so give absolute paths." }),
+        );
+    }
+    let required = object.entry("required").or_insert_with(|| json!([]));
+    if let Some(required) = required.as_array_mut()
+        && !required.iter().any(|name| name == "device")
+    {
+        required.push(json!("device"));
+    }
+}
+
+/// The record a fabric call reported by the agent stands for: the oldest of `tool` whose
+/// arguments are all among what the agent says it passed (an agent may add keys of its own).
+pub fn take_record(log: &FabricCallLog, tool: &str, reported: &Value) -> Option<FabricCallRecord> {
+    let mut log = log.lock().unwrap();
+    let at = log.iter().position(|record| record.tool == tool && within(&record.arguments, reported))?;
+    log.remove(at)
+}
+
+fn within(sent: &Value, reported: &Value) -> bool {
+    match (sent, reported) {
+        (Value::Object(sent), Value::Object(reported)) => {
+            sent.iter().all(|(key, value)| key == "toolSummary" || reported.get(key) == Some(value))
+        }
+        (sent, reported) => sent == reported || reported.is_null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_sessions_server_names_a_fabric_tool() {
+        assert_eq!(fabric_tool("mcp_nypi_0a1b2c3d_nypi_bash", "nypi_0a1b2c3d"), Some("nypi_bash"));
+        assert_eq!(fabric_tool("mcp__nypi_0a1b2c3d__nypi_read", "nypi_0a1b2c3d"), Some("nypi_read"));
+        assert_eq!(fabric_tool("mcp_other_server_nypi_bash", "nypi_0a1b2c3d"), None);
+        assert_eq!(fabric_tool("mcp_nypi_0a1b2c3d_rm", "nypi_0a1b2c3d"), None);
+        assert_eq!(fabric_tool("run_command", "nypi_0a1b2c3d"), None);
+    }
+
+    #[test]
+    fn a_reported_call_finds_its_record_despite_keys_the_agent_added() {
+        let log: FabricCallLog = Arc::default();
+        for (tool, path) in [("nypi_read", "/a"), ("nypi_read", "/b")] {
+            log.lock().unwrap().push_back(FabricCallRecord {
+                tool: tool.into(),
+                device: Some("laptop".into()),
+                arguments: json!({ "device": "laptop", "path": path }),
+                output: format!("content of {path}"),
+                is_error: false,
+                duration_ms: 1,
+            });
+        }
+        let reported = json!({ "device": "laptop", "path": "/b", "toolSummary": "Read b" });
+        assert_eq!(take_record(&log, "nypi_read", &reported).unwrap().output, "content of /b");
+        assert!(take_record(&log, "nypi_bash", &reported).is_none());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_device_tool_requires_its_device() {
+        let mut schema =
+            json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] });
+        require_device(&mut schema);
+        assert_eq!(schema["required"], json!(["path", "device"]));
+        assert!(schema["properties"]["device"].is_object());
+    }
+}

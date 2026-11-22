@@ -139,6 +139,9 @@ pub struct RuntimeOptions {
     /// How a task's ACP agent is reached (decision D109): starting its program when None, a
     /// connection in memory in the tests.
     pub acp: Option<crate::acp::AcpConnector>,
+    /// How this computer's node starts coding harnesses (decision D110): this machine's own
+    /// settings when None (`LocalHarnessHost`), a harness played in memory in the tests.
+    pub harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
 }
 
 /// How a prompt ended, for front ends that report status.
@@ -646,7 +649,13 @@ impl Runtime {
         // What is added from here on is Lucia's own.
         let device = options.place.as_ref().map(|place| place.node.report().identity.name);
         let place = match options.place.clone() {
-            None => crate::place::Place::local(&cwd, &mut tools, &command_names, task.clone()),
+            None => {
+                // This computer's node hosts its coding harnesses, as `nypi node` does elsewhere.
+                let host = options.harness_host.clone().unwrap_or_else(|| {
+                    Arc::new(crate::device::LocalHarnessHost::new(paths.clone())) as Arc<dyn nypi_node::HarnessHost>
+                });
+                crate::place::Place::local_hosting(&cwd, &mut tools, &command_names, task.clone(), Some(host))
+            }
             Some(remote) => {
                 let (place, declared) = crate::place::Place::remote(remote.node, &remote.folder, task.clone());
                 for tool in declared {
@@ -672,7 +681,13 @@ impl Runtime {
             None => place,
             Some(devices) => {
                 let here = match crate::device::this_computer(&paths, None) {
-                    Ok(node) => Some(Arc::new(node) as Arc<dyn nypi_node::NodeLink>),
+                    Ok(node) => {
+                        let node = match options.harness_host.clone() {
+                            Some(host) => node.with_harnesses(host),
+                            None => node,
+                        };
+                        Some(Arc::new(node) as Arc<dyn nypi_node::NodeLink>)
+                    }
                     Err(error) => {
                         inspector.record("place", json!({ "thisComputerUnavailable": format!("{error:#}") }));
                         None

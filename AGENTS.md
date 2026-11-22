@@ -98,12 +98,22 @@ never edit that tree.
   secret store and does not start without it. A channel's own credential (Telegram's bot token,
   `channels.telegram.botTokenSecret`) is read from the secret store by handle, with the old environment variable only
   as a fallback; a handle that is named but holds nothing keeps the channel off (decision D91).
-- A task may run on a coding agent over the Agent Client Protocol (decision D109): agy by default, others by name under
-  `tasks.acpAgents`, as the task runtime's turn loop (`nypi_agent::ExternalLoop`, `nypi-core/src/acp_worker.rs`), so
-  its ledger, session, `[tN]`, and review stay the harness's. Start it only through `acp_worker::launch` (inside NyPi's
-  sandbox, NyPi's keys out, never a flag that skips questions), rely only on ACP's standard fields (a call's `kind`,
-  not an agent's tool names), and never let an agent write the vault (the harness writes its `report.md`). A runtime
-  on a scripted test model never starts a real agent: tests pass a connection (`RuntimeOptions::acp`).
+- A task may run on a coding agent over the Agent Client Protocol (decisions D109, D110): agy by default, others by name
+  under `tasks.acpAgents`, as the task runtime's turn loop (`nypi_agent::ExternalLoop`, `nypi-core/src/acp_worker.rs`),
+  so its ledger, session, `[tN]`, and review stay the harness's. A harness is a node's: every computer's node (the hub's
+  own included) hosts it through `device::LocalHarnessHost`, from that device's own settings, and the hub only names it
+  (`NodeLink::open_acp`); never send a program or a flag to a node. Start it only through `acp_worker::launch` (inside
+  the device's sandbox, NyPi's keys out, never a flag that skips questions), rely only on ACP's standard fields (a call's
+  `kind`, not an agent's tool names), and never let an agent write the vault (the harness writes its `report.md`). A
+  runtime on a scripted test model never starts a real agent: tests pass a connection (`RuntimeOptions::acp`) or a
+  played harness (`RuntimeOptions::harness_host`, a node's `with_harnesses`). `nypi-node` stays free of model, session,
+  provider, and HTTP-framework code: its Fabric endpoint (`fabric_mcp.rs`) is plain tokio.
+- An agent reaches the user's other devices, the vault (reading only), and `cred://` requests only through the task's
+  Fabric MCP server (decision D110, `fabric.rs`): the hub's `FabricSession` is the one gate, judging every `nypi_*`
+  call with `Inspector::before_tool_call_as` as a worker's call, then the target node's own guard and sandbox, then the
+  `LiveScrubber`, and keeping it in the `FabricCallLog` for the evidence. Only a permission request naming the
+  session's own nonce server is answered without asking; `tasks.fabric` is in `USER_ONLY_SETTINGS`; the guard refuses
+  `nypi mcp-bridge` and `nypi acp` from the agent.
 - Every approval question goes through one gate in the Inspector (decision D109): the guard (`Guard::check` /
   `check_external`), then the approval reviewer (`guardian.rs`), then the user. The reviewer may only let a call run
   (clean JSON, `allow`, risk at or under `maxAutoApproveRisk`, never above medium); every other outcome, its own errors

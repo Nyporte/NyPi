@@ -81,7 +81,13 @@ impl Agent {
                 let (ours, theirs) = tokio::io::duplex(1 << 20);
                 tokio::spawn(agent.serve(theirs));
                 let (reader, writer) = tokio::io::split(ours);
-                Ok(AcpConnection { reader: Box::new(reader), writer: Box::new(writer), child: None, stderr: None })
+                Ok(AcpConnection {
+                    reader: Box::new(reader),
+                    writer: Box::new(writer),
+                    child: None,
+                    stderr: None,
+                    mcp_servers: Vec::new(),
+                })
             })
         })
     }
@@ -575,7 +581,7 @@ async fn the_check_command_finds_an_agent_that_asks_and_holds_a_refusal() {
         env_clear: vec![],
         cwd: folder.path().to_path_buf(),
     };
-    let lines = nypi_core::acp_worker::check("played", launch, agent.connector(), true).await;
+    let lines = nypi_core::acp_worker::check("played", launch, agent.connector(), true, None).await;
     assert!(lines.iter().all(|line| line.ok), "{lines:?}");
     assert_eq!(lines.len(), 5);
     assert_eq!(agent.log.lock().unwrap().answers[0]["outcome"]["optionId"], "deny");
@@ -622,7 +628,7 @@ fn push_call() -> (nypi_ai::ToolCall, Value) {
 
 fn external(command: &str) -> ExternalApprovalRequest {
     ExternalApprovalRequest {
-        origin: ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into() },
+        origin: ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into(), device: None },
         call_id: "c1".into(),
         tool: "run_command".into(),
         kind: Some("execute".into()),
@@ -631,6 +637,7 @@ fn external(command: &str) -> ExternalApprovalRequest {
         locations: vec![],
         policy_reason: "agy asks before this execute action".into(),
         cwd: std::env::temp_dir(),
+        target: None,
     }
 }
 

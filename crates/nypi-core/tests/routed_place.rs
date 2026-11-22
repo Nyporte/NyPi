@@ -61,6 +61,7 @@ impl DeviceLookup for Devices {
                     system: report.identity.system,
                     home: report.identity.home,
                     tools: report.tools,
+                    harnesses: report.harnesses,
                 }
             })
             .collect()

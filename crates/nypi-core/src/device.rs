@@ -3,6 +3,10 @@
 //! `tools/` (files, the shell), made for the folder each call names, under this machine's own
 //! sandbox and protected paths, read from this machine's own settings. Its gate is this
 //! machine's guard: what may never be touched here is decided here, whatever the hub asked.
+//!
+//! It also hosts this machine's coding harnesses (decision D110, `LocalHarnessHost`): the ACP
+//! agents this machine's own settings name, started in its own sandbox. The hub's own node uses
+//! the same host, so a harness on the hub's computer and one on any other run the same way.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -63,6 +67,94 @@ impl NodeTool for InFolder {
     }
 }
 
+/// This machine's coding harnesses (decision D110): the ACP agents its own settings name (`agy`,
+/// `tasks.acpAgents`), read at each use so a newly installed or enabled agent is picked up. A
+/// harness starts inside this machine's sandbox, without NyPi's own provider keys and without
+/// any flag that skips its questions (`acp_worker::launch`), in its own process group, which is
+/// stopped with the session.
+pub struct LocalHarnessHost {
+    paths: Paths,
+}
+
+impl LocalHarnessHost {
+    pub fn new(paths: Paths) -> LocalHarnessHost {
+        LocalHarnessHost { paths }
+    }
+
+    /// The user's own settings on this machine, never a project's.
+    fn settings(&self) -> Option<Settings> {
+        Settings::load(&self.paths, &self.paths.home).ok()
+    }
+}
+
+#[async_trait]
+impl nypi_node::HarnessHost for LocalHarnessHost {
+    fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+        let Some(settings) = self.settings() else { return Vec::new() };
+        settings
+            .tasks
+            .acp_agent_names()
+            .into_iter()
+            .filter_map(|name| {
+                let profile = settings.tasks.acp_agent(&name)?;
+                let available = profile.enabled && crate::acp_worker::resolve_binary(&profile.binary).is_some();
+                Some(nypi_node::proto::HarnessDeclaration { name, protocol: "acp".into(), available })
+            })
+            .collect()
+    }
+
+    async fn spawn(&self, agent: &str, cwd: &str, task: Option<&str>) -> Result<nypi_node::HarnessProcess, String> {
+        let settings = self.settings().ok_or_else(|| format!("{} does not read", self.paths.settings().display()))?;
+        let profile = settings.tasks.acp_agent(agent).ok_or_else(|| format!("no coding agent named {agent} here"))?;
+        if !profile.enabled {
+            return Err(format!("the coding agent {agent} is turned off here"));
+        }
+        let folder = Path::new(cwd);
+        if !folder.is_dir() {
+            return Err(format!("{cwd} is not a folder on this device"));
+        }
+        let protected = Protected::new(&self.paths, &settings.env_files);
+        let (sandbox, _) = Sandbox::detect(&settings.sandbox, &protected);
+        let sandbox = sandbox.in_folder(folder);
+        let registry = nypi_ai::ModelRegistry::load(&self.paths.models()).ok();
+        let own_keys: std::collections::HashSet<String> = registry
+            .iter()
+            .flat_map(|registry| registry.all().iter())
+            .filter_map(|model| nypi_ai::auth::env_var_for(&model.provider))
+            .map(str::to_string)
+            .collect();
+        let task = task.map(|task| crate::ledger::TaskId(task.to_string()));
+        let launch = crate::acp_worker::launch(crate::acp_worker::LaunchInputs {
+            agent,
+            settings: profile,
+            sandbox: &sandbox,
+            cwd: folder.to_path_buf(),
+            task: task.as_ref(),
+            own_keys: &own_keys,
+        })?;
+        let connection = crate::acp::spawn(launch).await?;
+        let mut child = connection.child;
+        Ok(nypi_node::HarnessProcess {
+            reader: connection.reader,
+            writer: connection.writer,
+            stderr: connection.stderr,
+            killer: Some(Box::new(move || {
+                if let Some(child) = child.as_mut() {
+                    #[cfg(unix)]
+                    if let Some(pid) = child.id() {
+                        // SAFETY: plain syscall; a negative pid names the process group the
+                        // harness leads (`process_group(0)` in `acp::spawn`).
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.start_kill();
+                }
+            })),
+        })
+    }
+}
+
 /// This computer's node, named `name` (the machine's own name without one). Settings that do
 /// not read are an error, not the defaults: they name the env files whose keys it protects.
 pub fn this_computer(paths: &Paths, name: Option<&str>) -> anyhow::Result<Node> {
@@ -82,7 +174,10 @@ pub fn this_computer(paths: &Paths, name: Option<&str>) -> anyhow::Result<Node> 
             node.register(Arc::new(InFolder { name, rules: rules.clone(), shape }));
         }
     }
-    Ok(node.with_gate(gate(rules)).with_context(context_reader(paths.clone())))
+    Ok(node
+        .with_gate(gate(rules))
+        .with_context(context_reader(paths.clone()))
+        .with_harnesses(Arc::new(LocalHarnessHost::new(paths.clone()))))
 }
 
 /// The longest context file a device hands over; a longer one is cut, and says so.

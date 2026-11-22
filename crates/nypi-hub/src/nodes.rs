@@ -15,6 +15,11 @@
 //! given up at once: the node keeps it running and journals its result
 //! (nypi-node/src/journal.rs), and the call waits up to the lease for the device to come back on
 //! a new link and hand the result over, which the hub then acknowledges (decision D74).
+//!
+//! A node may host coding harnesses (decision D110): an ACP session's lines and its Fabric MCP
+//! requests travel the same link, by session id. A session does not outlive its link: when the
+//! link drops, the hub's side is told the harness's device went away, so the task settles rather
+//! than waits (the node stops the harness when its lease runs out).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -77,7 +82,20 @@ pub struct RemoteNode {
     updates: Mutex<HashMap<String, tokio::sync::oneshot::Sender<(bool, String)>>>,
     /// It came over a machine's link, under the name its key was admitted with.
     paired: bool,
+    /// The ACP sessions on this link, by id (decision D110).
+    acp: Arc<Mutex<HashMap<String, RemoteAcp>>>,
 }
+
+/// One ACP session on a link, as the hub's side holds it.
+struct RemoteAcp {
+    /// Waits for the node to say whether the harness started.
+    opened: Option<tokio::sync::oneshot::Sender<Result<Option<serde_json::Value>, String>>>,
+    lines: mpsc::UnboundedSender<nypi_node::AcpIncoming>,
+    fabric: mpsc::UnboundedSender<nypi_node::FabricIncoming>,
+}
+
+/// How long a node gets to start a harness and say so.
+const ACP_OPEN_WAIT: Duration = Duration::from_secs(90);
 
 /// How long a node gets to say what a folder holds.
 const CONTEXT_WAIT: Duration = Duration::from_secs(5);
@@ -110,6 +128,9 @@ impl RemoteNode {
     }
 
     fn deliver(&self, event: FromNode) {
+        if event.acp_id().is_some() {
+            return self.deliver_acp(event);
+        }
         if let FromNode::Updated { id, ok, message } = event {
             if let Some(waiting) = self.updates.lock().unwrap().remove(&id) {
                 let _ = waiting.send((ok, message));
@@ -130,6 +151,121 @@ impl RemoteNode {
         if last {
             let _ = self.to_node.send(ToNode::Ack { id });
         }
+    }
+}
+
+impl RemoteNode {
+    /// Pass on a word of an ACP session to the session it is about.
+    fn deliver_acp(&self, event: FromNode) {
+        let mut sessions = self.acp.lock().unwrap();
+        match event {
+            FromNode::AcpOpened { id, mcp_server } => {
+                if let Some(opened) = sessions.get_mut(&id).and_then(|session| session.opened.take()) {
+                    let _ = opened.send(Ok(mcp_server));
+                }
+            }
+            FromNode::AcpOpenFailed { id, reason } => {
+                if let Some(mut session) = sessions.remove(&id)
+                    && let Some(opened) = session.opened.take()
+                {
+                    let _ = opened.send(Err(reason));
+                }
+            }
+            FromNode::AcpRecv { id, line } => {
+                if let Some(session) = sessions.get(&id) {
+                    let _ = session.lines.send(nypi_node::AcpIncoming::Line(line));
+                }
+            }
+            FromNode::AcpClosed { id, reason, stderr_tail } => {
+                if let Some(session) = sessions.remove(&id) {
+                    let _ = session.lines.send(nypi_node::AcpIncoming::Closed { reason, stderr_tail });
+                }
+            }
+            FromNode::FabricRequest { session_id, req_id, method, params } => {
+                if let Some(session) = sessions.get(&session_id) {
+                    let _ = session.fabric.send(nypi_node::FabricIncoming { req_id, method, params });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn acp_handle(&self) -> std::sync::Weak<Mutex<HashMap<String, RemoteAcp>>> {
+        Arc::downgrade(&self.acp)
+    }
+
+    /// Start a harness on this node for an ACP session, and carry it over the link.
+    async fn open_acp_here(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
+        let id = request.session_id.clone();
+        let (lines_in, rx_lines) = mpsc::unbounded_channel();
+        let (fabric_in, rx_fabric) = mpsc::unbounded_channel();
+        let (opened, answer) = tokio::sync::oneshot::channel();
+        self.acp
+            .lock()
+            .unwrap()
+            .insert(id.clone(), RemoteAcp { opened: Some(opened), lines: lines_in.clone(), fabric: fabric_in });
+        let open = ToNode::AcpOpen {
+            id: id.clone(),
+            agent: request.agent,
+            cwd: request.cwd,
+            task: request.task,
+            fabric_server_name: request.fabric_server_name,
+            fabric_transport: request.fabric_transport,
+        };
+        if self.gone.is_cancelled() || self.to_node.send(open).is_err() {
+            self.acp.lock().unwrap().remove(&id);
+            return Err(format!("{} is not connected", self.name()));
+        }
+        let started = tokio::select! {
+            answer = tokio::time::timeout(ACP_OPEN_WAIT, answer) => match answer {
+                Ok(Ok(started)) => started,
+                Ok(Err(_)) => Err("the node did not say whether the harness started".to_string()),
+                Err(_) => Err(format!("the harness did not start within {} s", ACP_OPEN_WAIT.as_secs())),
+            },
+            _ = self.gone.cancelled() => Err(format!("{} went away while the harness started", self.name())),
+        };
+        let mcp_server = match started {
+            Ok(server) => server,
+            Err(why) => {
+                self.acp.lock().unwrap().remove(&id);
+                let _ = self.to_node.send(ToNode::AcpClose { id });
+                return Err(why);
+            }
+        };
+        // Lines and the hub's Fabric answers go over the link as they come.
+        let (tx_lines, mut outgoing) = mpsc::unbounded_channel::<String>();
+        let (tx_fabric, mut answers) = mpsc::unbounded_channel::<nypi_node::FabricReply>();
+        let (to_node, sid) = (self.to_node.clone(), id.clone());
+        let carrying = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    line = outgoing.recv() => match line {
+                        Some(line) => { let _ = to_node.send(ToNode::AcpSend { id: sid.clone(), line }); }
+                        None => break,
+                    },
+                    Some((req_id, result, error)) = answers.recv() => {
+                        let _ = to_node.send(ToNode::FabricResponse { session_id: sid.clone(), req_id, result, error });
+                    }
+                }
+            }
+        });
+        // A session does not outlive its link: the task is told, rather than left waiting.
+        let (gone, device, watched) = (self.gone.clone(), self.name(), lines_in);
+        let watching = tokio::spawn(async move {
+            gone.cancelled().await;
+            let reason = format!("{device} disconnected during the ACP session");
+            let _ = watched.send(nypi_node::AcpIncoming::Closed { reason: Some(reason), stderr_tail: None });
+        });
+        let (to_node, sid, sessions) = (self.to_node.clone(), id, self.acp_handle());
+        let close = Box::new(move || {
+            carrying.abort();
+            watching.abort();
+            if let Some(sessions) = sessions.upgrade() {
+                sessions.lock().unwrap().remove(&sid);
+            }
+            let _ = to_node.send(ToNode::AcpClose { id: sid });
+        });
+        Ok(nypi_node::NodeAcpSession::new(mcp_server, rx_lines, tx_lines, rx_fabric, tx_fabric, close))
     }
 }
 
@@ -198,6 +334,10 @@ impl NodeLink for RemoteNode {
         self.asked.lock().unwrap().remove(&id);
         context
     }
+
+    async fn open_acp(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
+        self.open_acp_here(request).await
+    }
 }
 
 /// A device by its name, whichever link its node is on at the moment: what a thread whose place
@@ -225,6 +365,7 @@ impl NodeLink for ByName {
                     tools: Vec::new(),
                     running: Vec::new(),
                     relay: false,
+                    harnesses: Vec::new(),
                 })
             }
         }
@@ -248,6 +389,13 @@ impl NodeLink for ByName {
 
     async fn place_context(&self, folder: &str) -> Option<nypi_node::proto::PlaceContext> {
         self.nodes.get(&self.name)?.place_context(folder).await
+    }
+
+    async fn open_acp(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
+        match self.nodes.get(&self.name) {
+            Some(node) => node.open_acp(request).await,
+            None => Err(format!("{} is not connected (nypi devices shows when it was last seen)", self.name)),
+        }
     }
 }
 
@@ -276,6 +424,7 @@ impl nypi_core::place::DeviceLookup for Nodes {
                 home: known.report.identity.home,
                 connected: known.connected,
                 tools: known.report.tools,
+                harnesses: known.report.harnesses,
             })
             .collect()
     }
@@ -428,6 +577,7 @@ impl Nodes {
             asked: Mutex::default(),
             updates: Mutex::default(),
             paired: paired.is_some(),
+            acp: Arc::default(),
         });
         // One node per name. A machine's link is that machine's (its key says so), so a new one
         // takes the earlier one's place at once: the machine moved to another way to the hub
@@ -750,5 +900,105 @@ mod tests {
         until("the other node", || nodes.get("other").is_some()).await;
         let refused = nodes.get("other").unwrap().update(None, Duration::from_secs(5)).await.unwrap_err();
         assert!(refused.contains("cannot update itself"), "{refused}");
+    }
+
+    /// A harness played in memory: it answers each line with `echo: <line>`.
+    struct EchoHost;
+
+    #[async_trait]
+    impl nypi_node::HarnessHost for EchoHost {
+        fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+            vec![nypi_node::proto::HarnessDeclaration { name: "agy".into(), protocol: "acp".into(), available: true }]
+        }
+
+        async fn spawn(
+            &self,
+            _agent: &str,
+            _cwd: &str,
+            _task: Option<&str>,
+        ) -> Result<nypi_node::HarnessProcess, String> {
+            use tokio::io::AsyncBufReadExt;
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let (their_read, mut their_write) = tokio::io::split(theirs);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(their_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = their_write.write_all(format!("echo: {line}\n").as_bytes()).await;
+                }
+            });
+            let (reader, writer) = tokio::io::split(ours);
+            Ok(nypi_node::HarnessProcess {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                stderr: None,
+                killer: None,
+            })
+        }
+    }
+
+    /// A harness on another device (decision D110): the node says it hosts one, a session's lines
+    /// and its Fabric requests cross the link both ways, and when the device goes away the
+    /// session is told at once rather than left waiting.
+    #[tokio::test]
+    async fn an_acp_session_runs_over_a_nodes_link_and_ends_when_the_link_does() {
+        use nypi_core::place::DeviceLookup;
+        use tokio::io::AsyncReadExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let socket = home.path().join("n.sock");
+        let nodes = Nodes::open_with(&paths, Duration::from_millis(300));
+        tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+        let device = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let at = socket.clone();
+        device.spawn(async move {
+            let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(EchoHost)));
+            let (read, write) = dial(&at).await.unwrap().into_split();
+            nypi_node::link::serve(node, read, write).await
+        });
+        until("the node is registered", || nodes.get("vps").is_some()).await;
+        let listed = nodes.devices();
+        assert_eq!(listed[0].harnesses[0].name, "agy", "the register says what it hosts");
+
+        let link = nodes.node("vps").unwrap();
+        let request = nypi_node::AcpOpenRequest {
+            session_id: "a-1".into(),
+            agent: "agy".into(),
+            cwd: "/srv/app".into(),
+            task: Some("t-1".into()),
+            fabric_server_name: Some("nypi_0a1b2c3d".into()),
+            fabric_transport: nypi_node::proto::FabricTransport::Http,
+        };
+        let mut session = link.open_acp(request).await.unwrap();
+        let server = session.mcp_server.clone().expect("an endpoint on the device");
+        session.tx_lines.send("hello".into()).unwrap();
+        assert_eq!(session.rx_lines.recv().await, Some(nypi_node::AcpIncoming::Line("echo: hello".into())));
+
+        // The harness calls its endpoint on the device; the request crosses the link to the hub.
+        let url = server["url"].as_str().unwrap().to_string();
+        let bearer = server["headers"][0]["value"].as_str().unwrap().to_string();
+        let calling = tokio::spawn(async move {
+            let address = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let asked = session.rx_fabric.recv().await.unwrap();
+        assert_eq!(asked.method, "tools/list");
+        session.tx_fabric.send((asked.req_id, Some(json!({ "tools": [{ "name": "nypi_devices" }] })), None)).unwrap();
+        assert!(calling.await.unwrap().contains("nypi_devices"));
+
+        // The device goes away mid-session: the session is told, and settles.
+        device.shutdown_background();
+        let ended = tokio::time::timeout(Duration::from_secs(80), session.rx_lines.recv()).await.unwrap();
+        let Some(nypi_node::AcpIncoming::Closed { reason: Some(reason), .. }) = ended else { panic!("{ended:?}") };
+        assert!(reason.contains("vps disconnected during the ACP session"), "{reason}");
     }
 }

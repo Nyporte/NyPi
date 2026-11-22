@@ -31,20 +31,40 @@ const CHECKS: [&str; 5] = ["read", "grep", "find", "ls", "bash"];
 const ACP_CHANGES: [&str; 3] = ["edit", "delete", "move"];
 const ACP_CHECKS: [&str; 2] = ["read", "search"];
 
+/// What a coding agent's call through NyPi's fabric did, by the fabric tool the hub carried out
+/// (decision D110): an agent reports such a call as kind `other`.
+const FABRIC_CHANGES: [&str; 2] = ["nypi_write", "nypi_edit"];
+const FABRIC_COMMANDS: [&str; 2] = ["nypi_bash", "nypi_on_device"];
+const FABRIC_CHECKS: [&str; 8] = [
+    "nypi_read",
+    "nypi_grep",
+    "nypi_find",
+    "nypi_ls",
+    "nypi_devices",
+    "nypi_vault_search",
+    "nypi_vault_read",
+    "nypi_http_request",
+];
+
 /// Whether a step changes files.
 fn changes_files(step: &Step) -> bool {
-    FILE_CHANGES.contains(&step.tool.as_str()) || step.kind.as_deref().is_some_and(|kind| ACP_CHANGES.contains(&kind))
+    FILE_CHANGES.contains(&step.tool.as_str())
+        || step.kind.as_deref().is_some_and(|kind| ACP_CHANGES.contains(&kind))
+        || step.fabric.as_deref().is_some_and(|tool| FABRIC_CHANGES.contains(&tool))
 }
 
 /// Whether a step runs commands, which may change files and may check them.
 fn runs_commands(step: &Step) -> bool {
-    step.tool == "bash" || step.kind.as_deref() == Some("execute")
+    step.tool == "bash"
+        || step.kind.as_deref() == Some("execute")
+        || step.fabric.as_deref().is_some_and(|tool| FABRIC_COMMANDS.contains(&tool))
 }
 
 /// Whether a step looks at what is there.
 fn checks(step: &Step) -> bool {
     CHECKS.contains(&step.tool.as_str())
         || step.kind.as_deref().is_some_and(|kind| ACP_CHECKS.contains(&kind) || kind == "execute")
+        || step.fabric.as_deref().is_some_and(|tool| FABRIC_CHECKS.contains(&tool) || FABRIC_COMMANDS.contains(&tool))
 }
 
 /// One tool call of a task's session, by the reference its result was given.
@@ -57,6 +77,9 @@ pub struct Step {
     pub duration_ms: Option<u64>,
     /// The ACP kind of a coding agent's call (`edit`, `execute`, `read`), None for NyPi's own.
     pub kind: Option<String>,
+    /// The fabric tool a coding agent's call was (`nypi_bash`), and the device it ran on.
+    pub fabric: Option<String>,
+    pub device: Option<String>,
     /// What came back, without its leading reference.
     pub output: String,
     /// Its place among the session's messages.
@@ -66,8 +89,22 @@ pub struct Step {
 impl Step {
     /// The call in a line: the tool and what it was given.
     pub fn call(&self) -> String {
-        let summary = one_line(&crate::inspector::call_summary(&self.tool, &self.arguments), 200);
-        if summary.is_empty() { self.tool.clone() } else { format!("{} {summary}", self.tool) }
+        // A fabric call reads as the tool it was, on the device it ran on: `nypi_bash [vps] ...`.
+        let (tool, summarized) = match &self.fabric {
+            Some(fabric) => (fabric.as_str(), fabric.trim_start_matches(crate::fabric::PREFIX)),
+            None => (self.tool.as_str(), self.tool.as_str()),
+        };
+        let mut arguments = self.arguments.clone();
+        if let Some(map) = arguments.as_object_mut() {
+            map.remove("device");
+            map.remove("toolSummary");
+        }
+        let summary = one_line(&crate::inspector::call_summary(summarized, &arguments), 200);
+        let tool = match &self.device {
+            Some(device) => format!("{tool} [{device}]"),
+            None => tool.to_string(),
+        };
+        if summary.is_empty() { tool } else { format!("{tool} {summary}") }
     }
 
     fn status(&self) -> String {
@@ -123,6 +160,8 @@ fn steps_of(messages: &[Message]) -> Vec<Step> {
                     is_error: result.is_error,
                     duration_ms: result.duration_ms,
                     kind: result.details.as_ref().and_then(|d| d["acpKind"].as_str()).map(str::to_string),
+                    fabric: result.details.as_ref().and_then(|d| d["fabricTool"].as_str()).map(str::to_string),
+                    device: result.details.as_ref().and_then(|d| d["fabricDevice"].as_str()).map(str::to_string),
                     output: output.to_string(),
                     position,
                 });
