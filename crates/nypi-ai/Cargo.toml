@@ -21,14 +21,3 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
-candle-core = { workspace = true, optional = true }
-candle-nn = { workspace = true, optional = true }
-tokenizers = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { workspace = true, optional = true, features = ["metal"] }
-candle-nn = { workspace = true, optional = true, features = ["metal"] }
-
-[features]
-# A local embedding model for long-term memory (Qwen3-Embedding, quantized GGUF, run with candle).
-local-embeddings = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers"]

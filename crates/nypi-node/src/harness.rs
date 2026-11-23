@@ -33,7 +33,8 @@ pub struct AcpOpenRequest {
     pub task: Option<String>,
     /// Serve the task's Fabric MCP endpoint under this name (a fresh nonce per session).
     pub fabric_server_name: Option<String>,
-    pub fabric_transport: FabricTransport,
+    /// None: as the device's own profile for the harness says (`HarnessHost::mcp_transport`).
+    pub fabric_transport: Option<FabricTransport>,
 }
 
 /// A started harness: its stdio, and what stops it (its whole process group). Dropping it stops it.
@@ -65,6 +66,12 @@ pub trait HarnessHost: Send + Sync {
     /// (`<it> mcp-bridge --url ...`): this program, by default.
     fn stdio_bridge_command(&self) -> Option<PathBuf> {
         std::env::current_exe().ok()
+    }
+
+    /// How `agent` reaches a Fabric endpoint on this device, by its own settings: stdio, which
+    /// every ACP agent supports, unless the device says otherwise (decision D111).
+    fn mcp_transport(&self, _agent: &str) -> FabricTransport {
+        FabricTransport::Stdio
     }
 }
 
@@ -134,7 +141,8 @@ pub(crate) async fn host_session(
                 .await
                 .map_err(|error| format!("the task's Fabric endpoint could not start: {error}"))?;
             let bridge = host.stdio_bridge_command();
-            Some((endpoint.mcp_server(name, request.fabric_transport, bridge.as_deref()), Arc::new(endpoint)))
+            let transport = request.fabric_transport.unwrap_or_else(|| host.mcp_transport(&request.agent));
+            Some((endpoint.mcp_server(name, transport, bridge.as_deref()), Arc::new(endpoint)))
         }
         None => None,
     };

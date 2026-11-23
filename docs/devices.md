@@ -221,8 +221,13 @@ server's name and transport), never a program or a flag; the node starts the har
 JSON-RPC lines travel as `acp_send` and `acp_recv`, its end as `acp_closed` (with the last of its stderr) or the hub's
 `acp_close`. The Fabric endpoint runs on the node's loopback for the session's life; what the harness asks of it comes
 to the hub as `fabric_request` and goes back as `fabric_response`, after the hub has judged and carried out the call.
-None of these is a word on a call: they are never acknowledged, journaled, or reattached. A session ends with its link;
-the node stops the harness when its lease runs out.
+None of these is a word on a call: they are never acknowledged, journaled, or reattached. A session is the hub's, not
+a link's (decision D111): it carries on when its device's link is replaced (the relay by a direct link) or comes back
+within the reconnect grace, and ends only when the device stays away longer; the node stops a harness when its lease
+runs out with no link up. A frame for a session the hub does not know is answered `acp_close`, so a harness the hub
+gave up on is stopped as soon as it speaks again, and a close that comes while a harness starts stops it. Each node
+declares, with each harness, how it reaches the Fabric endpoint (`mcpTransport`, from its own settings); the hub
+leaves that to the device.
 
 **Delegated specialists.** A long piece of autonomous work is not driven call by call. Lucia delegates it to a
 specialist on that device (Codex, Claude Code), which the node starts as a durable job; its loop runs beside the

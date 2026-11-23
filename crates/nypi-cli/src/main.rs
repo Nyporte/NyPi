@@ -560,12 +560,6 @@ enum PortraitCommand {
 }
 
 #[derive(Subcommand)]
-enum ModelCommand {
-    /// Fetch the local embedding model (about 400 MB) and verify its checksum.
-    Download,
-}
-
-#[derive(Subcommand)]
 enum MemoryCommand {
     Search {
         query: Vec<String>,
@@ -584,13 +578,10 @@ enum MemoryCommand {
         #[arg(long, default_value = "fact")]
         kind: String,
     },
-    /// Give every memory a vector from the active embedding model.
+    /// Give every memory a vector from the active embedding source.
     Reembed,
-    /// The embedding sources, or `download` to fetch the local model.
-    Model {
-        #[command(subcommand)]
-        action: Option<ModelCommand>,
-    },
+    /// The embedding sources, and whether each can be used now.
+    Model,
     Forget {
         id: String,
     },
@@ -838,7 +829,7 @@ async fn hub_command(
                 Some(MemoryCommand::Forget { id }) => memory::forget(&paths, id),
                 Some(MemoryCommand::Reembed) => memory::reembed(&paths, &settings).await,
                 // This machine's own embedding model: run in `run`, never for another machine.
-                Some(MemoryCommand::Model { .. }) => anyhow::bail!("`nypi memory model` is about this machine"),
+                Some(MemoryCommand::Model) => anyhow::bail!("`nypi memory model` is about this machine"),
             };
         }
         Some(Command::Dmn { action: None }) => {
@@ -1017,13 +1008,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         return result;
     }
     match &cli.command {
-        Some(Command::Memory { action: Some(MemoryCommand::Model { action }) }) => {
+        Some(Command::Memory { action: Some(MemoryCommand::Model) }) => {
             let paths = Paths::discover();
             let settings = nypi_core::config::Settings::load(&paths, &cwd)?;
-            return match action {
-                None => memory::model_status(&paths, &settings),
-                Some(ModelCommand::Download) => memory::model_download(&paths, &settings).await,
-            };
+            return memory::model_status(&paths, &settings);
         }
         Some(Command::McpBridge { url }) => return mcp_bridge::run(url).await,
         Some(Command::Acp { action }) => {

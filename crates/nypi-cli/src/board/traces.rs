@@ -232,6 +232,11 @@ pub(super) struct AuditScan {
     pub harness: Vec<HarnessNote>,
     /// Every pulse, in log order: its id and the pulse that caused it.
     pulses: Vec<(String, Option<String>)>,
+    /// The approval reviewer's decisions, and the fabric's finished calls (decision D111).
+    pub guardian_auto_approved: u32,
+    pub guardian_escalated: u32,
+    pub fabric_calls: u32,
+    pub fabric_errors: u32,
 }
 
 fn audit_since(paths: &Paths, now: i64, since: i64) -> AuditScan {
@@ -295,6 +300,17 @@ pub(super) fn scan(records: &[Value], since: i64) -> AuditScan {
         }
         let cause = record["cause"].as_str().unwrap_or_default().to_string();
         let session = record["session"].as_str().unwrap_or_default().to_string();
+        if source == "approval" && payload["stage"] == "guardian" {
+            if payload["autoApproved"] == true {
+                audit.guardian_auto_approved += 1;
+            } else {
+                audit.guardian_escalated += 1;
+            }
+        }
+        if source == "fabric" && payload["result"].is_object() {
+            audit.fabric_calls += 1;
+            audit.fabric_errors += u32::from(payload["result"]["isError"] == true);
+        }
         match source {
             "agent" if payload["type"] == "message_end" => {
                 let message = &payload["message"];

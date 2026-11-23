@@ -155,6 +155,9 @@ pub struct AcpWorkerSetup {
     pub fabric_log: Option<crate::fabric::FabricCallLog>,
     /// What the agent's brief says of the fabric (`worker-acp-fabric`), when it has one.
     pub fabric_note: Option<String>,
+    /// The task's Fabric session: each prompt is a turn of it, and stopping or interrupting the
+    /// turn withdraws its calls (decision D111).
+    pub fabric_session: Option<Arc<crate::fabric::FabricSession>>,
 }
 
 /// An agent session that lives as long as the runtime, so a task sent back goes on where it
@@ -274,6 +277,9 @@ impl AcpWorker {
 
 /// How one prompt ended.
 enum Ended {
+    /// The connection was gone before anything came back on it (the harness had ended between
+    /// turns): the prompt may be sent again on a new session (decision D111).
+    Lost,
     /// The agent did not end its turn when told to stop: the session is let go.
     Unresponsive,
     /// The agent finished its turn, or stopped at the user's request.
@@ -295,12 +301,34 @@ impl ExternalLoop for AcpWorker {
             return;
         }
         let mut live = self.live.lock().await;
+        let mut reopened = false;
         loop {
             if text.trim().is_empty() {
                 break;
             }
             let Some(session) = live.as_mut() else { break };
             let ended = self.prompt(session, &text, &mut turn).await;
+            if matches!(ended, Ended::Lost) {
+                // Its harness ended since the last turn: once, a new session takes the prompt.
+                *live = None;
+                let opened = match reopened {
+                    true => Err(format!("{} stopped", self.setup.agent)),
+                    false => tokio::time::timeout(self.setup.startup_timeout, self.open())
+                        .await
+                        .unwrap_or_else(|_| Err(format!("{} did not start again in time", self.setup.agent))),
+                };
+                reopened = true;
+                match opened {
+                    Ok(session) => {
+                        *live = Some(session);
+                        continue;
+                    }
+                    Err(error) => {
+                        finish_failed(&mut turn, &self.model(), &error);
+                        break;
+                    }
+                }
+            }
             if matches!(ended, Ended::Over | Ended::Unresponsive) {
                 if matches!(ended, Ended::Unresponsive) || live.as_ref().is_some_and(|live| !live.client.is_alive()) {
                     *live = None;
@@ -334,6 +362,14 @@ impl AcpWorker {
             tokio::spawn(async move { client.request("session/prompt", params).await })
         };
         tokio::pin!(answer);
+        if let Some(fabric) = &self.setup.fabric_session {
+            fabric.begin_turn();
+        }
+        let cancel_fabric = || {
+            if let Some(fabric) = &self.setup.fabric_session {
+                fabric.cancel_turn();
+            }
+        };
         let mut tr = Translate::new(&self.model(), &self.setup.agent)
             .with_fabric(self.setup.fabric_server_name.as_deref(), self.setup.fabric_log.as_ref());
         let questions = CancellationToken::new();
@@ -342,6 +378,8 @@ impl AcpWorker {
         let mut interrupted = false;
         let mut refused: Option<String> = None;
         let mut unresponsive = false;
+        // Whether anything came back on the connection, and whether it was found gone.
+        let (mut heard, mut lost) = (false, false);
         let result = loop {
             let tool = tr.tool_token.clone();
             let deadline = cancel_sent.map(|at| tokio::time::Instant::from_std(at + CANCEL_GRACE));
@@ -349,6 +387,7 @@ impl AcpWorker {
                 biased;
                 _ = turn.cancel.cancelled(), if cancel_sent.is_none() => {
                     client.notify("session/cancel", json!({ "sessionId": id }));
+                    cancel_fabric();
                     questions.cancel();
                     cancel_sent = Some(Instant::now());
                 }
@@ -357,6 +396,7 @@ impl AcpWorker {
                 {
                     // `interrupt_tool`: cut the call short and take up what was steered.
                     client.notify("session/cancel", json!({ "sessionId": id }));
+                    cancel_fabric();
                     questions.cancel();
                     interrupted = true;
                     cancel_sent = Some(Instant::now());
@@ -366,10 +406,16 @@ impl AcpWorker {
                     break Err(format!("{} did not stop within {} s of being asked to", self.setup.agent, CANCEL_GRACE.as_secs()));
                 }
                 done = &mut answer => {
-                    break done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
+                    let done = done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
+                    lost = done.is_err();
+                    break done;
                 }
                 incoming = session.incoming.recv() => match incoming {
-                    None => break Err(format!("{} stopped", self.setup.agent)),
+                    None => {
+                        lost = true;
+                        break Err(format!("{} stopped", self.setup.agent));
+                    }
+                    Some(_) if { heard = true; false } => {}
                     Some(Incoming::Notification { method, params }) if method == "session/update" => {
                         if let Some(why) = self.update(&mut tr, &params["update"], turn, &asked).await
                             && refused.is_none()
@@ -402,8 +448,14 @@ impl AcpWorker {
             }
         }
         questions.cancel();
+        // The turn is over: nothing it started through the fabric goes on.
+        cancel_fabric();
         tr.abort_open_tools(turn, &self.scrubber);
         let aborted = turn.cancel.is_cancelled();
+        // Gone before a word came back: nothing of this prompt happened, and it may go again.
+        if result.is_err() && lost && !heard && !aborted && tr.is_untouched() {
+            return Ended::Lost;
+        }
         match result {
             // Stopped by the user is how it ended, even when the agent was slow to stop.
             Err(_) if aborted => {
@@ -609,6 +661,11 @@ impl Translate {
             tool_token: None,
             fabric: None,
         }
+    }
+
+    /// Nothing of the prompt was shown yet.
+    fn is_untouched(&self) -> bool {
+        self.open.is_none() && self.last.is_none() && self.tools.is_empty()
     }
 
     fn with_fabric(mut self, server: Option<&str>, log: Option<&crate::fabric::FabricCallLog>) -> Translate {

@@ -123,18 +123,20 @@ where
                 tokio::spawn(carry_acp(node.clone(), request));
             }
             ToNode::AcpSend { id, line } => {
-                if let Some(session) = node.acp_sessions.lock().unwrap().get(&id) {
-                    let _ = session.tx_lines.send(line);
+                if let Some(crate::ActiveAcp::Running { tx_lines, .. }) = node.acp_sessions.lock().unwrap().get(&id) {
+                    let _ = tx_lines.send(line);
                 }
             }
             ToNode::AcpClose { id } => {
                 if let Some(session) = node.acp_sessions.lock().unwrap().get(&id) {
-                    session.stop.cancel();
+                    session.stop().cancel();
                 }
             }
             ToNode::FabricResponse { session_id, req_id, result, error } => {
-                if let Some(session) = node.acp_sessions.lock().unwrap().get(&session_id) {
-                    let _ = session.tx_fabric.send((req_id, result, error));
+                if let Some(crate::ActiveAcp::Running { tx_fabric, .. }) =
+                    node.acp_sessions.lock().unwrap().get(&session_id)
+                {
+                    let _ = tx_fabric.send((req_id, result, error));
                 }
             }
             ToNode::ReadPlaceContext { id, folder } => {
@@ -179,19 +181,46 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
         let reason = format!("{} hosts no coding harnesses", node.name());
         return tell(&node, FromNode::AcpOpenFailed { id, reason });
     };
-    let mut session = match crate::harness::host_session(&host, request).await {
-        Ok(session) => session,
-        Err(reason) => return tell(&node, FromNode::AcpOpenFailed { id, reason }),
-    };
+    // Known before its harness starts: a close that comes while it starts stops it.
     let stop = tokio_util::sync::CancellationToken::new();
-    node.acp_sessions.lock().unwrap().insert(
-        id.clone(),
-        crate::ActiveAcp {
-            tx_lines: session.tx_lines.clone(),
-            tx_fabric: session.tx_fabric.clone(),
-            stop: stop.clone(),
-        },
-    );
+    node.acp_sessions.lock().unwrap().insert(id.clone(), crate::ActiveAcp::Opening { stop: stop.clone() });
+    let closed = |node: &Node| {
+        node.acp_sessions.lock().unwrap().remove(&id);
+        tell(
+            node,
+            FromNode::AcpClosed { id: id.clone(), reason: Some("the session was closed".into()), stderr_tail: None },
+        );
+    };
+    let opened = tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        opened = crate::harness::host_session(&host, request) => Some(opened),
+    };
+    let mut session = match opened {
+        None => return closed(&node),
+        Some(Err(reason)) => {
+            node.acp_sessions.lock().unwrap().remove(&id);
+            return tell(&node, FromNode::AcpOpenFailed { id, reason });
+        }
+        Some(Ok(session)) => session,
+    };
+    {
+        let mut sessions = node.acp_sessions.lock().unwrap();
+        if stop.is_cancelled() || !sessions.contains_key(&id) {
+            drop(sessions);
+            // Closed as it started: the harness it started is stopped at once.
+            drop(session);
+            return closed(&node);
+        }
+        sessions.insert(
+            id.clone(),
+            crate::ActiveAcp::Running {
+                tx_lines: session.tx_lines.clone(),
+                tx_fabric: session.tx_fabric.clone(),
+                stop: stop.clone(),
+            },
+        );
+    }
     tell(&node, FromNode::AcpOpened { id: id.clone(), mcp_server: session.mcp_server.clone() });
     loop {
         tokio::select! {
@@ -387,7 +416,12 @@ mod tests {
     #[async_trait]
     impl crate::HarnessHost for EchoHost {
         fn declarations(&self) -> Vec<nypi_node_proto::HarnessDeclaration> {
-            vec![nypi_node_proto::HarnessDeclaration { name: "echo".into(), protocol: "acp".into(), available: true }]
+            vec![nypi_node_proto::HarnessDeclaration {
+                name: "echo".into(),
+                protocol: "acp".into(),
+                available: true,
+                mcp_transport: Some(nypi_node_proto::FabricTransport::Http),
+            }]
         }
 
         async fn spawn(&self, agent: &str, cwd: &str, _task: Option<&str>) -> Result<crate::HarnessProcess, String> {
@@ -441,7 +475,7 @@ mod tests {
             cwd: "/srv/app".into(),
             task: None,
             fabric_server_name: Some("nypi_0a1b2c3d".into()),
-            fabric_transport: nypi_node_proto::FabricTransport::Http,
+            fabric_transport: Some(nypi_node_proto::FabricTransport::Http),
         };
         say(&mut to_node, open("a-0", "missing")).await;
         assert!(
@@ -504,6 +538,66 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(killed.load(Ordering::SeqCst), 2);
+        assert!(node.acp_sessions.lock().unwrap().is_empty());
+    }
+
+    /// A harness that takes a while to start: its process exists before it is handed back.
+    struct SlowHost {
+        killed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::HarnessHost for SlowHost {
+        fn declarations(&self) -> Vec<nypi_node_proto::HarnessDeclaration> {
+            Vec::new()
+        }
+
+        async fn spawn(&self, _agent: &str, _cwd: &str, _task: Option<&str>) -> Result<crate::HarnessProcess, String> {
+            let (ours, _theirs) = tokio::io::duplex(1 << 10);
+            let (reader, writer) = tokio::io::split(ours);
+            let killed = self.killed.clone();
+            let process = crate::HarnessProcess {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                stderr: None,
+                killer: Some(Box::new(move || {
+                    killed.fetch_add(1, Ordering::SeqCst);
+                })),
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(process)
+        }
+    }
+
+    /// A close that comes while the harness is still starting stops it: nothing is left running.
+    #[tokio::test]
+    async fn a_session_closed_while_it_starts_leaves_nothing_running() {
+        let killed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let node =
+            Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(SlowHost { killed: killed.clone() })));
+        let (hub, device) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(device);
+        tokio::spawn(serve_with_lease(node.clone(), read, write, Duration::from_secs(10)));
+        let (from_node, mut to_node) = tokio::io::split(hub);
+        let mut heard = BufReader::new(from_node).lines();
+        let say = |message: ToNode| format!("{}\n", serde_json::to_string(&message).unwrap());
+        assert!(heard.next_line().await.unwrap().unwrap().contains("hello"));
+        let open = ToNode::AcpOpen {
+            id: "a-1".into(),
+            agent: "slow".into(),
+            cwd: "/srv/app".into(),
+            task: None,
+            fabric_server_name: None,
+            fabric_transport: None,
+        };
+        to_node.write_all(say(open).as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(node.acp_sessions.lock().unwrap().contains_key("a-1"), "known while it starts");
+        to_node.write_all(say(ToNode::AcpClose { id: "a-1".into() }).as_bytes()).await.unwrap();
+        let closed: FromNode = serde_json::from_str(&heard.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(closed, FromNode::AcpClosed { id, .. } if id == "a-1"), "the hub is told it is closed");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(killed.load(Ordering::SeqCst), 1, "the harness it started was stopped");
         assert!(node.acp_sessions.lock().unwrap().is_empty());
     }
 }

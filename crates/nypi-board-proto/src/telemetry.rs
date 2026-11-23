@@ -101,4 +101,11 @@ pub struct ReliabilityMetrics {
     pub unchecked_changes: u32,
     /// Events connected processes could not send because the board fell behind, now.
     pub dropped: u64,
+    /// The approval reviewer's decisions (decision D109): let run, or sent to the user.
+    pub guardian_reviews: u32,
+    pub guardian_auto_approved: u32,
+    pub guardian_escalated: u32,
+    /// Coding agents' calls through NyPi's fabric (decision D110), and those that failed.
+    pub fabric_calls: u32,
+    pub fabric_errors: u32,
 }

@@ -86,6 +86,16 @@ pub struct DeviceCard {
     pub paired: Vec<String>,
     /// Calls it was carrying out when it last reported.
     pub running: u32,
+    /// The coding agents it hosts (decision D110), as it last declared them.
+    pub harnesses: Vec<HarnessBadge>,
+}
+
+/// A coding agent a device hosts, and whether it can start there now (decision D111).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HarnessBadge {
+    pub name: String,
+    pub available: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

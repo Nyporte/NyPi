@@ -51,8 +51,6 @@ nypi-node-proto = { path = "crates/nypi-node-proto" }
 nypi-board-proto = { path = "crates/nypi-board-proto" }
 
 anyhow = "1"
-candle-core = "0.11.1"
-candle-nn = "0.11.1"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
@@ -86,7 +84,6 @@ tar = { version = "0.4", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 thiserror = "2"
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 unicode-normalization = "0.1"
@@ -108,8 +105,3 @@ codegen-units = 1
 panic = "abort"
 # wasm-bindgen reads the module's feature section, which stripping removes.
 strip = false
-
-# Dependencies are optimized in debug builds too: the local embedding model (candle) is
-# unusably slow unoptimized, and dependencies rarely change, so this costs one rebuild.
-[profile.dev.package."*"]
-opt-level = 3

@@ -165,14 +165,31 @@ async fn serve_connection(stream: TcpStream, state: &State) -> std::io::Result<(
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     loop {
-        let Some((method, path, headers)) = read_head(&mut reader).await? else { return Ok(()) };
-        let length: usize = header(&headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        if length > MAX_FABRIC_BODY {
-            send(&mut write, Reply::status("413 Payload Too Large"), true).await?;
-            return Ok(());
-        }
-        let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).await?;
+        let (method, path, headers) = match read_head(&mut reader).await {
+            Ok(Some(head)) => head,
+            Ok(None) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return send(&mut write, Reply::status("431 Request Header Fields Too Large"), true).await;
+            }
+            Err(error) => return Err(error),
+        };
+        let chunked = header(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let body = if chunked {
+            match read_chunked(&mut reader).await {
+                Ok(body) => body,
+                Err(Framing::TooLarge) => return send(&mut write, Reply::status("413 Payload Too Large"), true).await,
+                Err(Framing::Malformed) => return send(&mut write, Reply::status("400 Bad Request"), true).await,
+                Err(Framing::Io(error)) => return Err(error),
+            }
+        } else {
+            let length: usize = header(&headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if length > MAX_FABRIC_BODY {
+                return send(&mut write, Reply::status("413 Payload Too Large"), true).await;
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).await?;
+            body
+        };
         let close = header(&headers, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
         let reply = handle(state, &method, &path, &headers, &body).await;
         send(&mut write, reply, close).await?;
@@ -188,23 +205,33 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
     headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
 }
 
+/// One line of at most `limit` bytes, newline kept; None at the end. A longer one is
+/// `InvalidData`, found before more than the limit is held (decision D111).
+async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let read = (&mut *reader).take(limit as u64 + 1).read_until(b'\n', &mut line).await?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.len() > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a line too long"));
+    }
+    String::from_utf8(line).map(Some).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 async fn read_head<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<(String, String, Headers)>> {
-    let mut size = 0;
-    let mut first = String::new();
-    if reader.read_line(&mut first).await? == 0 {
-        return Ok(None);
-    }
-    size += first.len();
+    let Some(first) = bounded_line(reader, MAX_HEAD).await? else { return Ok(None) };
+    let mut size = first.len();
     let mut parts = first.split_whitespace();
     let (method, path) = (parts.next().unwrap_or_default().to_string(), parts.next().unwrap_or_default().to_string());
     let mut headers = Vec::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
-            return Ok(None);
-        }
+        let Some(line) = bounded_line(reader, MAX_HEAD.saturating_sub(size)).await? else { return Ok(None) };
         size += line.len();
         if size > MAX_HEAD {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a request head too long"));
@@ -218,6 +245,62 @@ async fn read_head<R: tokio::io::AsyncBufRead + Unpin>(
         }
     }
     Ok(Some((method, path, headers)))
+}
+
+/// Why a chunked body was not taken.
+enum Framing {
+    TooLarge,
+    Malformed,
+    Io(std::io::Error),
+}
+
+/// A `Transfer-Encoding: chunked` body (RFC 9112 section 7.1), decoded: no more than
+/// `MAX_FABRIC_BODY` bytes in all, each size line and trailer line bounded.
+async fn read_chunked<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, Framing> {
+    const SIZE_LINE: usize = 1024;
+    let io = Framing::Io;
+    let mut body = Vec::new();
+    loop {
+        let line = match bounded_line(reader, SIZE_LINE).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err(Framing::Malformed),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(Framing::Malformed),
+            Err(error) => return Err(io(error)),
+        };
+        // The size, before any extension (`;name=value`).
+        let size = line.trim_end_matches(['\r', '\n']).split(';').next().unwrap_or_default().trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else { return Err(Framing::Malformed) };
+        if size == 0 {
+            break;
+        }
+        if body.len().saturating_add(size) > MAX_FABRIC_BODY {
+            return Err(Framing::TooLarge);
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..]).await.map_err(io)?;
+        let mut end = [0u8; 2];
+        reader.read_exact(&mut end).await.map_err(io)?;
+        if &end != b"\r\n" {
+            return Err(Framing::Malformed);
+        }
+    }
+    // Trailer lines, up to the empty one.
+    let mut trailers = 0;
+    loop {
+        let line = match bounded_line(reader, MAX_HEAD).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err(Framing::Malformed),
+            Err(_) => return Err(Framing::Malformed),
+        };
+        trailers += line.len();
+        if trailers > MAX_HEAD {
+            return Err(Framing::Malformed);
+        }
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            return Ok(body);
+        }
+    }
 }
 
 async fn send<W: tokio::io::AsyncWrite + Unpin>(write: &mut W, reply: Reply, close: bool) -> std::io::Result<()> {
@@ -430,5 +513,60 @@ mod tests {
         drop(endpoint);
         let (_, _, body) = pending.await.unwrap();
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"], "the session ended");
+    }
+
+    /// One raw request over a fresh connection: the whole answer.
+    async fn raw(url: &str, request: Vec<u8>) -> String {
+        let address = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer).await;
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_is_taken_and_framing_beyond_the_limits_is_refused() {
+        let (requests, mut asked) = mpsc::unbounded_channel();
+        let endpoint = Arc::new(FabricEndpoint::start("a-3", requests).await.unwrap());
+        let (url, token) = (endpoint.url.clone(), endpoint.token().to_string());
+        let head = |extra: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n{extra}Connection: close\r\n\r\n"
+            )
+        };
+
+        // Several chunks, an extension, and a trailer: one request.
+        let body = r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#;
+        let (a, b) = body.split_at(20);
+        let mut request = head("").into_bytes();
+        request.extend(
+            format!("{:x};note=1\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\nX-Trailer: yes\r\n\r\n", a.len(), b.len()).into_bytes(),
+        );
+        let answering = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move {
+                let request = asked.recv().await.unwrap();
+                endpoint.respond(&request.req_id, Some(json!({ "tools": [] })), None);
+            }
+        });
+        let answer = raw(&url, request).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK") && answer.contains("\"tools\""), "{answer}");
+        answering.await.unwrap();
+
+        // More than the endpoint takes, in chunks: refused before it is read.
+        let mut request = head("").into_bytes();
+        request.extend(format!("{:x}\r\n", MAX_FABRIC_BODY + 1).into_bytes());
+        assert!(raw(&url, request).await.starts_with("HTTP/1.1 413"));
+        // A chunk size that is not one, and a chunk without its line end.
+        let mut request = head("").into_bytes();
+        request.extend(b"zz\r\nhello\r\n0\r\n\r\n");
+        assert!(raw(&url, request).await.starts_with("HTTP/1.1 400"));
+        let mut request = head("").into_bytes();
+        request.extend(b"5\r\nhelloXX0\r\n\r\n");
+        assert!(raw(&url, request).await.starts_with("HTTP/1.1 400"));
+        // A request line longer than a head may be.
+        let long = format!("POST /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HEAD + 10));
+        assert!(raw(&url, long.into_bytes()).await.starts_with("HTTP/1.1 431"));
     }
 }

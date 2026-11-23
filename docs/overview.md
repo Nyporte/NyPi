@@ -54,7 +54,7 @@ flowchart LR
 
 | Crate | 核心职责与包含内容 | 关键入口文件 |
 | :--- | :--- | :--- |
-| **nypi-ai** | 统一消息与流事件枚举、零厂商 SDK 的五大模型协议适配（Anthropic、OpenAI Chat、OpenAI Responses、Gemini、Bedrock SigV4 二进制流、测试用 `faux`）、`candle` 本地量化 `Qwen3-Embedding-0.6B` 向量计算（权重与分词器均固定 SHA-256 校验） | `crates/nypi-ai/src/lib.rs` |
+| **nypi-ai** | 统一消息与流事件枚举、零厂商 SDK 的五大模型协议适配（Anthropic、OpenAI Chat、OpenAI Responses、Gemini、Bedrock SigV4 二进制流、测试用 `faux`）、Gemini（`gemini-embedding-2`）与 OpenAI 兼容端点的文本向量（D112，不在本机运行任何模型） | `crates/nypi-ai/src/lib.rs` |
 | **nypi-agent** | 纯粹的多轮状态机：请求模型 → 并行/串行执行工具 → 处理前后钩子（`ToolHooks` / `TurnHooks`）→ 排空插话（`steering`）与追问（`follow_up`）队列 | `crates/nypi-agent/src/agent.rs` |
 | **nypi-vault** | 持久化存储层：追加写 JSONL 增量折叠器 `Folded<S>`、情景记忆库、自带 Markdown 金库与双向链接检索索引、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber` | `crates/nypi-vault/src/lib.rs` |
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
@@ -200,6 +200,8 @@ sequenceDiagram
 - **宿主生成的不可伪造证据清单（`Harness Evidence Manifest`）**：任务结项交给 `Principal` 验收时，宿主代码直接读取该任务的原始会话文件，解析报告中引用的每一个 `[tN]`（列出真实调用的命令、耗时、成败与输出摘要、标出不存在的伪造引用），**并自动检测“最后一次改文件后是否运行过读取或测试命令”**——若改完文件没做任何检查就报 `Done`，清单直接亮出醒目告警。`Principal` 还可随时调用 `inspect_task_evidence` 查看任意步骤的完整原始输出。
 - **编码代理作为工人（D109，`acp.rs`、`acp_worker.rs`）**：`Principal` 派出的本机任务默认交给支持 Agent Client Protocol（ACP）的编码代理执行——开箱即用的是 Antigravity CLI（`agy acp --stdio`，配置项 `tasks.agy`），也可在 `tasks.acpAgents` 下按名称添加任意 ACP 代理，消耗的是该代理自己的订阅额度而非 NyPi 的 API Token。代理作为该任务运行时的回合循环（`nypi_agent::ExternalLoop`）运行，因此账本、会话文件、`[tN]` 引用、看板实时卡片、插话、叫停、`Principal` 验收与同会话退回（`continue_task`）都与原生工人完全一致；报告由宿主写成 `report.md`，证据清单按 ACP 标准 `kind`（`edit`/`execute`/`read` 等）归类而不依赖代理的工具名。路由：其他设备上的任务、需要 `cred://` 凭证或金库/目标/日程/资产工具的任务走原生工人（`runner: "native"`）；代理未安装、未登录或启动失败时自动回退原生工人并告警一次。安全：代理及其子进程整体运行在 NyPi 内核沙盒内（实测 agy 会不经询问运行它认为安全的命令，甚至绕过自带沙盒，故由内核守住 `Protected`），剥离 NyPi 的供应商密钥，永不传入 `--dangerously-skip-permissions` 一类跳过询问的参数；代理的每次权限请求都走 `Inspector` 统一审批闸门，且只批准本次（`allow_once`）。只依赖协议标准字段，启动方式全部写在设置里；代理升级后用 `nypi acp check [名称] [--full]` 实测是否仍可用。
 - **统一设备织网（D110，`fabric.rs`、`nypi_node::harness` / `fabric_mcp`）**：编码代理（ACP Harness）成为每台电脑 Node 的对称能力——Hub 进程内的本机 Node 与每个远端 `nypi node` 都通过同一个 `device::LocalHarnessHost`，只按**该设备自己**的 `settings.json`（`tasks.agy`、`tasks.acpAgents`）启动代理，运行在该设备的沙盒与目录中；Hub 只按名称请求（`AcpOpen`），从不下发可执行路径或参数。ACP 行经 Node 链路复用传输（`AcpSend` / `AcpRecv` / `AcpClosed`），任务路由到其工作地所在设备上声明可用（`Report.harnesses`）的代理，远端任务使用远端目录而非 Hub 目录；链路断开时会话立即结束、任务如实结算，Node 在租约到期后终止代理进程组。每个会话还会注入任务级 Fabric MCP 服务器：端点由代理所在 Node 在本机回环（`127.0.0.1`）上提供（256 位 Bearer 常量时间校验、OAuth 探测返回 404、`server/discover` 返回 -32601、通知返回 202），请求转给 Hub 的 `FabricSession`——这是唯一的权威闸门：`nypi_devices`、带必填 `device` 的 `nypi_read/write/edit/grep/find/ls/bash/on_device`、只读 `nypi_vault_search/read` 与代填 `cred://` 的 `nypi_http_request`，逐次经 `Place::judged` → Guard → 审批审查员 → 用户（标注 `[agy@vps]`）→ 目标 Node 的 Guard 与沙盒 → `LiveScrubber`，并写入 `FabricCallLog`。服务器名是每会话随机的 `nypi_<8位十六进制>`：只有该名称下的权限请求会被直接 `allow_once`（避免重复询问用户），其他名称照常审批，跳过权限请求直接调用也同样受闸门约束；agy 对 MCP 调用回报的结果为空，由宿主从日志回填真实输出、`[tN]` 与设备到证据清单（如 `nypi_bash [vps] cargo test`）。`tasks.fabric` 属于仅用户可设的安全配置；`mcpTransport` 选择 `http`（agy 默认）或 `stdio`（经隐藏命令 `nypi mcp-bridge`，仅允许 `http://127.0.0.1:<端口>/mcp`）。
+- **织网加固与跨链路稳定会话（D111）**：`FabricSession` 按连接与按回合分别取消——停止回合或中断工具会撤回其织网调用（等待用户的审批在各端立即关闭），连接结束只撤回该连接的调用，重连后会话照常服务；每次调用记录当时的任务 ID（`continue_task` 的新一轮不再带旧 ID）；跨设备工具可指定 `folder`，在该目录执行并按其审查。Hub 把 ACP 会话保存在设备注册表而非单条链路上：消息总走设备当前链路，链路被替换（Relay → Direct）或在宽限期（15 秒，且不超过租约）内重连时会话无缝继续，超时才结束；收到未知会话的帧立即回 `acp_close` 回收孤儿进程；Node 在代理启动前就登记会话，启动期间的关闭也能终止进程。`mcpTransport` 由设备自己的配置决定；回环端点支持 `chunked` 请求体并限制头部行长度；`nypi mcp-bridge` 并发转发。ACP 任务不再连接 Hub 的 MCP 服务器、也跳过记忆阀与原生提示准备；回合间代理退出时自动在新会话重发一次；供应商密钥名改用静态列表加缓存，不再每次加载 1360 个模型。看板设备卡显示编码代理徽标，可靠性页新增审批审查员（自动放行/转交用户）与织网调用（次数/错误）计数。
+- **向量改走 Gemini API（D112）**：移除本机 Qwen3 向量模型、`candle`、`tokenizers`、`local-embeddings` 特性与 `nypi memory model download`。默认来源为 Gemini `gemini-embedding-2`（768 维，`batchEmbedContents`，密钥走 `x-goog-api-key` 请求头，取自 `GEMINI_API_KEY` 或 `auth.json`），查询与文档分别加检索前缀，旧文本模型改用 `taskType`；向量仍按 24 条通用记忆的均值居中后归一化，引用名为 `gemini/<模型>/<维度>/centered`，换模型或维度时启动回填自动重算。无密钥则退回关键词检索；`"embeddings": []` 让一切留在本机。
 - **专业代理委派（`Specialist`）与行进间提醒（`Thinking`）**：在 `~/.nypi/specialists/` 下可配置带专属经验日志 `experience.md` 的原生专家或外部 CLI 专家（自动探测本机 `Codex`、`Claude Code` 等），支持后台并行委派与多路竞速择优（`AnyOf`）。任务执行期间，`Thinking` 模块监听长耗时与压缩节点，发现原地打转时通过 `steer` 发送换路提醒。
 
 ---
@@ -235,7 +237,6 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 ├── dmn/passes.jsonl                          # 空闲巡检记录与每日预算
 ├── audit/YYYY-MM-DD.jsonl                    # Inspector 同步记录的因果脉冲全量审计日志
 ├── reflections/                              # 任务事后复盘日志与技能改进建议
-├── models/embeddings/                        # 本地 Qwen3-Embedding-0.6B 权重与分词器 (SHA-256 校验)
 └── vault/                                    # Lucia 独立维护的结构化 Markdown 知识金库 (仅限 vault_* 工具读写)
     ├── 00-inbox/                             # Webhook 或随手投喂的外部链接、文章暂存池
     ├── 10-projects/<slug>/plan.md            # 跨多任务的长期目标项目计划
@@ -247,7 +248,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 
 ### 三层知识与机密协同亮点
 1. **防跑偏的情景记忆与防脑补的用户画像**：
-   - 记忆检索采用**相关性相乘过滤模型**（本地 `Qwen3-Embedding-0.6B` 语义相似度融合中文去停用词 BM25，乘以重要性、情绪与 ACT-R 使用频率衰减得分），低相关记忆直接一票否决，并在轻松语境下自动扣留负面敏感记忆；召回结果附在最新一条用户消息末尾，绝不破坏系统提示词缓存。
+   - 记忆检索采用**相关性相乘过滤模型**（Gemini `gemini-embedding-2` 语义相似度融合中文去停用词 BM25，乘以重要性、情绪与 ACT-R 使用频率衰减得分），低相关记忆直接一票否决，并在轻松语境下自动扣留负面敏感记忆；召回结果附在最新一条用户消息末尾，绝不破坏系统提示词缓存。
    - 画像（`Portrait`）在每轮对话后从用户原话提取长期偏好，**宿主代码强制核对每条特质附带的原文引述 `quote` 是否在原消息中真实存在**，找不到原文支撑的总结直接丢弃。
 2. **带 1 跳关联扩展的自有金库（`nypi-vault`）**：按 Markdown 标题分块建立混合索引，`vault_search` 命中笔记段落时自动附上该笔记通过 `[[WikiLink]]` 指向的相邻笔记列表，方便顺藤摸瓜查阅关联背景。
 3. **资产与机密彻底分家**：到期日、账号名、用途等管理信息放在明文 `assets.jsonl` 供日常巡检提醒；真实密码、渠道凭证（Webhook / Telegram）与 API Token 存入由系统 Keychain（或主密钥）加密的 `secrets.enc`。智能体调用 `http_request` 时只传 `cred://scope/name`，由宿主在请求发出瞬间填入请求头，并将响应与日志中的原始串及 4 种 Base64 变形全部抹除。

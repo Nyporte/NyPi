@@ -33,9 +33,6 @@ tokio-util.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
 
-[features]
-local-embeddings = ["nypi-ai/local-embeddings"]
-
 [dev-dependencies]
 http-body-util.workspace = true
 hyper.workspace = true

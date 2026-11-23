@@ -113,7 +113,10 @@ never edit that tree.
   call with `Inspector::before_tool_call_as` as a worker's call, then the target node's own guard and sandbox, then the
   `LiveScrubber`, and keeping it in the `FabricCallLog` for the evidence. Only a permission request naming the
   session's own nonce server is answered without asking; `tasks.fabric` is in `USER_ONLY_SETTINGS`; the guard refuses
-  `nypi mcp-bridge` and `nypi acp` from the agent.
+  `nypi mcp-bridge` and `nypi acp` from the agent. Fabric calls are cancelled per connection and per turn (decision
+  D111): never give a `FabricSession` one cancel for its whole life, and stop a turn's calls when the turn stops. ACP
+  sessions are the hub register's (`Nodes`), sent over the device's current link: a link's end is not a session's
+  end, and a frame of an unknown session is answered `acp_close`. A remote device's `mcpTransport` is its own.
 - Every approval question goes through one gate in the Inspector (decision D109): the guard (`Guard::check` /
   `check_external`), then the approval reviewer (`guardian.rs`), then the user. The reviewer may only let a call run
   (clean JSON, `allow`, risk at or under `maxAutoApproveRisk`, never above medium); every other outcome, its own errors

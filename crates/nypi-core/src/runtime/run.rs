@@ -27,7 +27,10 @@ impl Runtime {
     ) -> anyhow::Result<RunOutcome> {
         let text = message_text(&message);
         let mut message = message;
-        self.open_valve(&mut message, &text, &pulse).await;
+        // An external agent was given its brief whole: no memories are added to it (D111).
+        if !self.agent.is_external() {
+            self.open_valve(&mut message, &text, &pulse).await;
+        }
         let task = self.begin_task(&text, &pulse, sink);
         self.inspector.set_cause(Some(pulse.clone()));
         // What the approval reviewer reads as the task the user wants (decision D109).
@@ -183,17 +186,24 @@ impl Runtime {
         pulse: &PulseId,
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
-        self.refresh_mcp_tools(sink).await;
+        // An external agent (decision D109) holds its own prompt, tools, and context: what only a
+        // model NyPi prompts itself needs is skipped for it (decision D111).
+        let external = self.agent.is_external();
+        if !external {
+            self.refresh_mcp_tools(sink).await;
+        }
         self.ensure_observer();
         self.refresh_folder(sink);
         self.refresh_live(sink);
-        // A run at a folder on another device reads that folder's context files there.
-        *self.place_context.lock().unwrap() = self.place.remote_context().await;
-        self.apply_place_context();
-        self.refresh_system_prompt();
-        // As in Pi, an abort during this compaction is an abort of the prompt.
-        if self.compact_if_needed("context nearly full", sink).await {
-            self.agent.abort_next_run();
+        if !external {
+            // A run at a folder on another device reads that folder's context files there.
+            *self.place_context.lock().unwrap() = self.place.remote_context().await;
+            self.apply_place_context();
+            self.refresh_system_prompt();
+            // As in Pi, an abort during this compaction is an abort of the prompt.
+            if self.compact_if_needed("context nearly full", sink).await {
+                self.agent.abort_next_run();
+            }
         }
         self.sync_transcript();
         let schedules_before = self.active_schedules();

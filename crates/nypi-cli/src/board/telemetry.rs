@@ -270,6 +270,11 @@ pub fn build(paths: &Paths, _settings: &Settings, days: u32, dropped: u64, now: 
             _ => {}
         }
     }
+    reliability.guardian_auto_approved = audit.guardian_auto_approved;
+    reliability.guardian_escalated = audit.guardian_escalated;
+    reliability.guardian_reviews = audit.guardian_auto_approved + audit.guardian_escalated;
+    reliability.fabric_calls = audit.fabric_calls;
+    reliability.fabric_errors = audit.fabric_errors;
     reliability.recovery_pct = (reliability.retries > 0)
         .then(|| pct(reliability.retries_recovered.min(reliability.retries), reliability.retries));
 
@@ -385,6 +390,16 @@ mod tests {
             "s1",
             json!({ "compaction": { "tokensBefore": 90000, "reason": "threshold" } }),
         )]);
+        // The approval reviewer let one call run and sent one to the user; the fabric finished
+        // two calls, one failed (decision D111). A call's start is not a finished call.
+        home.audit(&[
+            home.record(139, "approval", "p-1", "s1", json!({ "stage": "guardian", "autoApproved": true })),
+            home.record(139, "approval", "p-1", "s1", json!({ "stage": "guardian", "autoApproved": false })),
+            home.record(139, "approval", "p-1", "s1", json!({ "decision": { "approved": true } })),
+            home.record(139, "fabric", "p-1", "s1", json!({ "call": { "id": "f-1", "tool": "nypi_read" } })),
+            home.record(139, "fabric", "p-1", "s1", json!({ "result": { "id": "f-1", "isError": false } })),
+            home.record(139, "fabric", "p-1", "s1", json!({ "result": { "id": "f-2", "isError": true } })),
+        ]);
         home.turn(json!({ "turnId": "c-6", "at": home.ago(120), "origin": "userSay", "userText": "Look at the page",
             "toolCalls": [ { "name": "web_fetch", "arguments": {}, "durationMs": 3500, "outputExcerpt": "Read timed out",
                 "timedOut": true, "isError": true } ],
@@ -437,6 +452,11 @@ mod tests {
         assert_eq!((reliability.compactions, reliability.principal_nudges), (1, 1));
         assert_eq!((reliability.reviews, reliability.review_rejections), (2, 1));
         assert_eq!((reliability.unchecked_changes, reliability.dropped), (0, 7));
+        assert_eq!(
+            (reliability.guardian_reviews, reliability.guardian_auto_approved, reliability.guardian_escalated),
+            (2, 1, 1)
+        );
+        assert_eq!((reliability.fabric_calls, reliability.fabric_errors), (2, 1));
         // One day only: the same, in one bucket.
         assert_eq!(build(&home.paths, &Settings::default(), 1, 0, home.now).daily.len(), 1);
     }

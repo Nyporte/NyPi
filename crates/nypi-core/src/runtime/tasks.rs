@@ -29,18 +29,15 @@ impl Runtime {
                 env_clear: Vec::new(),
                 cwd,
             };
-            return Ok(self.install_acp(name, launch, connector, startup, None, None, None));
+            return Ok(self.install_acp(name, launch, connector, startup, None, None, None, None));
         }
         let device = self.place.focus().and_then(|focus| focus.device);
         let crate::place::HarnessSite { node, folder, target } = self.place.node_for(device.as_deref())?;
-        let transport = local.as_ref().map(|profile| profile.mcp_transport).unwrap_or(match name {
-            "agy" => nypi_node::proto::FabricTransport::Http,
-            _ => nypi_node::proto::FabricTransport::Stdio,
-        });
-        let origin = crate::guardian::ApprovalOrigin::Acp {
-            agent: name.to_string(),
-            task_id: task.map(|task| task.0.clone()).unwrap_or_default(),
-            device: target.as_ref().and_then(|target| target.device.clone()),
+        // How the agent reaches the fabric is its device's to say (decision D111): a harness on
+        // another device follows that device's own profile; one here, this computer's.
+        let transport = match &target {
+            Some(_) => None,
+            None => local.as_ref().map(|profile| profile.mcp_transport),
         };
         let log: crate::fabric::FabricCallLog = Arc::default();
         let fabric = self.settings.tasks.fabric.clone();
@@ -50,7 +47,9 @@ impl Runtime {
                 tools: &self.agent.config.tools,
                 place: self.place.clone(),
                 inspector: self.inspector.clone(),
-                origin,
+                agent: name.to_string(),
+                device: target.as_ref().and_then(|target| target.device.clone()),
+                task: self.task.clone(),
                 home: self.paths.home.clone(),
                 log: log.clone(),
             }))
@@ -58,7 +57,8 @@ impl Runtime {
         let session = session.filter(|session| !session.is_empty());
         let server = session.as_ref().map(|_| format!("nypi_{}", nypi_node::fabric_mcp::nonce(4)));
         let note = session.as_ref().map(|session| self.fabric_note(session, target.as_ref()));
-        let connector = node_connector(node, name, folder.clone(), task.cloned(), server.clone(), transport, session);
+        let connector =
+            node_connector(node, name, folder.clone(), task.cloned(), server.clone(), transport, session.clone());
         let launch = crate::acp::AcpLaunch {
             program: name.into(),
             args: Vec::new(),
@@ -66,7 +66,8 @@ impl Runtime {
             env_clear: Vec::new(),
             cwd: std::path::PathBuf::from(folder),
         };
-        let worker = self.install_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note);
+        let worker =
+            self.install_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note, session);
         Ok(worker)
     }
 
@@ -80,6 +81,7 @@ impl Runtime {
         target: Option<crate::place::CallTarget>,
         fabric: Option<(String, crate::fabric::FabricCallLog)>,
         fabric_note: Option<String>,
+        fabric_session: Option<Arc<crate::fabric::FabricSession>>,
     ) -> Arc<crate::acp_worker::AcpWorker> {
         let (fabric_server_name, fabric_log) = match fabric {
             Some((server, log)) => (Some(server), Some(log)),
@@ -98,6 +100,7 @@ impl Runtime {
             fabric_server_name,
             fabric_log,
             fabric_note,
+            fabric_session,
         }));
         self.agent.set_external(worker.clone());
         self.settings.compaction.enabled = false;
@@ -381,7 +384,7 @@ fn node_connector(
     folder: String,
     task: Option<TaskId>,
     server: Option<String>,
-    transport: nypi_node::proto::FabricTransport,
+    transport: Option<nypi_node::proto::FabricTransport>,
     fabric: Option<Arc<crate::fabric::FabricSession>>,
 ) -> crate::acp::AcpConnector {
     let agent = agent.to_string();
@@ -413,7 +416,10 @@ fn bridge(
     let mcp_servers = session.mcp_server.clone().into_iter().collect();
     let serving = fabric.as_ref().map(|fabric| {
         let requests = std::mem::replace(&mut session.rx_fabric, tokio::sync::mpsc::unbounded_channel().1);
-        fabric.clone().serve(requests, session.tx_fabric.clone())
+        // This connection's own: a later connection of the same session is served afresh.
+        let conn = tokio_util::sync::CancellationToken::new();
+        let serving = fabric.clone().serve(requests, session.tx_fabric.clone(), conn.clone());
+        (serving, conn)
     });
     tokio::spawn(async move {
         let (their_read, mut their_write) = tokio::io::split(theirs);
@@ -441,12 +447,12 @@ fn bridge(
                 },
             }
         }
-        if let Some(fabric) = &fabric {
-            fabric.close();
-        }
-        if let Some(serving) = serving {
+        if let Some((serving, conn)) = serving {
+            // Calls of this connection still under way are withdrawn; the session lives on.
+            conn.cancel();
             serving.abort();
         }
+        drop(fabric);
         drop(session);
     });
     let (reader, writer) = tokio::io::split(ours);

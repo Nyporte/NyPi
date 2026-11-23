@@ -74,11 +74,36 @@ impl NodeTool for InFolder {
 /// stopped with the session.
 pub struct LocalHarnessHost {
     paths: Paths,
+    /// NyPi's own provider keys, as of `models.json`'s modification time (decision D111).
+    own_keys: Mutex<Option<(Option<std::time::SystemTime>, std::collections::HashSet<String>)>>,
 }
 
 impl LocalHarnessHost {
     pub fn new(paths: Paths) -> LocalHarnessHost {
-        LocalHarnessHost { paths }
+        LocalHarnessHost { paths, own_keys: Mutex::default() }
+    }
+
+    /// The variables NyPi's own provider keys live in, which a harness is never given: every
+    /// provider's, and any `apiKeyEnv` the user's `models.json` names. Read again only when that
+    /// file changed, never by loading the whole model catalog.
+    fn own_keys(&self) -> std::collections::HashSet<String> {
+        let file = self.paths.models();
+        let stamp = std::fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+        let mut cached = self.own_keys.lock().unwrap();
+        if let Some((seen, keys)) = cached.as_ref()
+            && *seen == stamp
+        {
+            return keys.clone();
+        }
+        let mut keys: std::collections::HashSet<String> =
+            nypi_ai::auth::KNOWN_PROVIDER_ENV_VARS.iter().map(|name| name.to_string()).collect();
+        if let Some(models) =
+            std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            collect_key_envs(&models, &mut keys);
+        }
+        *cached = Some((stamp, keys.clone()));
+        keys
     }
 
     /// The user's own settings on this machine, never a project's.
@@ -98,9 +123,20 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
             .filter_map(|name| {
                 let profile = settings.tasks.acp_agent(&name)?;
                 let available = profile.enabled && crate::acp_worker::resolve_binary(&profile.binary).is_some();
-                Some(nypi_node::proto::HarnessDeclaration { name, protocol: "acp".into(), available })
+                Some(nypi_node::proto::HarnessDeclaration {
+                    name,
+                    protocol: "acp".into(),
+                    available,
+                    mcp_transport: Some(profile.mcp_transport),
+                })
             })
             .collect()
+    }
+
+    fn mcp_transport(&self, agent: &str) -> nypi_node::proto::FabricTransport {
+        self.settings()
+            .and_then(|settings| settings.tasks.acp_agent(agent).map(|profile| profile.mcp_transport))
+            .unwrap_or(nypi_node::proto::FabricTransport::Stdio)
     }
 
     async fn spawn(&self, agent: &str, cwd: &str, task: Option<&str>) -> Result<nypi_node::HarnessProcess, String> {
@@ -116,13 +152,7 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
         let protected = Protected::new(&self.paths, &settings.env_files);
         let (sandbox, _) = Sandbox::detect(&settings.sandbox, &protected);
         let sandbox = sandbox.in_folder(folder);
-        let registry = nypi_ai::ModelRegistry::load(&self.paths.models()).ok();
-        let own_keys: std::collections::HashSet<String> = registry
-            .iter()
-            .flat_map(|registry| registry.all().iter())
-            .filter_map(|model| nypi_ai::auth::env_var_for(&model.provider))
-            .map(str::to_string)
-            .collect();
+        let own_keys = self.own_keys();
         let task = task.map(|task| crate::ledger::TaskId(task.to_string()));
         let launch = crate::acp_worker::launch(crate::acp_worker::LaunchInputs {
             agent,
@@ -152,6 +182,24 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
                 }
             })),
         })
+    }
+}
+
+/// Every `apiKeyEnv` a models file names.
+fn collect_key_envs(value: &Value, keys: &mut std::collections::HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_str() {
+                    Some(name) if key == "apiKeyEnv" => {
+                        keys.insert(name.to_string());
+                    }
+                    _ => collect_key_envs(value, keys),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_key_envs(item, keys)),
+        _ => {}
     }
 }
 

@@ -23,9 +23,6 @@ const OPEN_TAG: &str = "<recalled-memories>";
 const CLOSE_TAG: &str = "</recalled-memories>";
 /// Recall on the hot path must not hold up the answer when the embedding endpoint is slow.
 const EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// A local model still loading is waited for this long, once per process: without it recall is
-/// keywords only and misses memories in another language.
-const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Extra candidates looked at, so held-back ones do not crowd out the rest.
 const EXTRA_CANDIDATES: usize = 8;
 /// Drafts shorter than this say too little to recall from.
@@ -314,7 +311,6 @@ impl MemoryValve {
             return cached;
         }
         let embeddings = self.embeddings.as_ref()?;
-        let _ = tokio::time::timeout(LOAD_WAIT, embeddings.ready()).await;
         let vector =
             tokio::time::timeout(EMBED_TIMEOUT, embeddings.embed_one(text, EmbedKind::Query)).await.ok()?.ok()?;
         let mut prefetched = self.prefetched.lock().unwrap();

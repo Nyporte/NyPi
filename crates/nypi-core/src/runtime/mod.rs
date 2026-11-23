@@ -727,9 +727,7 @@ impl Runtime {
             if let Some(embeddings) = &embeddings
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                // Load the model before the first message needs it, then cover memories that
-                // have no vector from it yet (decision D33).
-                embeddings.warm();
+                // Cover memories that have no vector from the active source yet (decision D33).
                 let (embeddings, store, inspector) = (embeddings.clone(), store.clone(), inspector.clone());
                 handle.spawn(async move {
                     match store.backfill(&embeddings, BACKFILL_PER_START).await {

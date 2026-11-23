@@ -124,10 +124,10 @@ pub async fn reembed(paths: &Paths, settings: &Settings) -> anyhow::Result<i32> 
     Ok(0)
 }
 
-/// Where the local embedding model stands, and the sources in use.
+/// The embedding sources, and whether each can be used now.
 pub fn model_status(paths: &Paths, settings: &Settings) -> anyhow::Result<i32> {
     for (i, source) in settings.memory.embeddings.iter().enumerate() {
-        let name = source.local.clone().unwrap_or_else(|| format!("{} at {}", source.model, source.base_url));
+        let name = source.name();
         match source.embedder(paths) {
             Ok(_) => nypi_hub::outln!("{}. {name}: ready", i + 1),
             Err(why) => nypi_hub::outln!("{}. {name}: {why}", i + 1),
@@ -137,47 +137,4 @@ pub fn model_status(paths: &Paths, settings: &Settings) -> anyhow::Result<i32> {
         nypi_hub::outln!("Embeddings are off (memory.embeddings is empty): keyword search only.");
     }
     Ok(0)
-}
-
-#[cfg(feature = "local-embeddings")]
-pub async fn model_download(paths: &Paths, settings: &Settings) -> anyhow::Result<i32> {
-    use nypi_ai::embeddings::local;
-    use std::io::Write;
-    let name = settings.memory.embeddings.iter().find_map(|s| s.local.clone());
-    let model = name.as_deref().and_then(local::find).unwrap_or(&local::QWEN3_EMBEDDING_0_6B_Q4);
-    let models_dir = paths.embedding_models();
-    if model.is_installed(&models_dir) {
-        nypi_hub::outln!("{} is already installed in {}.", model.name, model.dir(&models_dir).display());
-        return Ok(0);
-    }
-    nypi_hub::outln!(
-        "Downloading {} (about {} MB) from huggingface.co/{} into {}",
-        model.name,
-        model.approx_bytes / 1_000_000,
-        model.gguf_repo,
-        model.dir(&models_dir).display()
-    );
-    let last = std::sync::Mutex::new(0u64);
-    let dir = model
-        .download(&models_dir, |done, total| {
-            let mut last = last.lock().unwrap();
-            if done - *last >= 16_000_000 || done == total {
-                *last = done;
-                nypi_hub::errout!("\r  {} / {} MB", done / 1_000_000, total / 1_000_000);
-                let _ = std::io::stderr().flush();
-            }
-        })
-        .await?;
-    nypi_hub::errln!();
-    nypi_hub::outln!(
-        "Installed in {}, checksum verified. Run `nypi memory reembed` to embed existing memories.",
-        dir.display()
-    );
-    Ok(0)
-}
-
-#[cfg(not(feature = "local-embeddings"))]
-pub async fn model_download(_paths: &Paths, _settings: &Settings) -> anyhow::Result<i32> {
-    nypi_hub::errln!("This build has no local embeddings; rebuild with the local-embeddings feature.");
-    Ok(1)
 }

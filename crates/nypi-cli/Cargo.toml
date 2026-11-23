@@ -45,9 +45,5 @@ tokio-util.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 
-[features]
-default = ["local-embeddings"]
-local-embeddings = ["nypi-core/local-embeddings", "nypi-hub/local-embeddings"]
-
 [dev-dependencies]
 tempfile.workspace = true

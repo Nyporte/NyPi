@@ -55,11 +55,21 @@ export function Devices() {
                   {d.connected ? "Connected" : "Last seen"} {ago(d.since)}
                   {d.running > 0 && <> · {d.running} running</>}
                 </p>
-                {(d.paired.length > 0 || d.tools.length > 0) && (
+                {(d.paired.length > 0 || d.tools.length > 0 || (d.harnesses?.length ?? 0) > 0) && (
                   <div className="mt-3 flex flex-wrap gap-1">
                     {d.paired.map((p) => (
                       <span key={p} className={clsx("tag", p === "personal" ? "tag-accent" : "")}>
                         {p}
+                      </span>
+                    ))}
+                    {d.harnesses?.map((h) => (
+                      <span
+                        key={`harness-${h.name}`}
+                        className={clsx("tag", h.available ? "tag-accent" : "text-ink-3")}
+                        title={h.available ? `Coding agent ${h.name}` : `Coding agent ${h.name} (unavailable)`}
+                      >
+                        {h.name}
+                        {!h.available && <span className="sr-only"> (unavailable)</span>}
                       </span>
                     ))}
                     {d.tools.map((t) => (

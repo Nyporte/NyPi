@@ -1,12 +1,10 @@
-//! Text embeddings for long-term memory (nypi-vault/src/episodic.rs, decision D33): from any
-//! OpenAI-compatible `/embeddings` endpoint, or from a quantized model run in-process. Sources are
-//! tried in order, so a configured endpoint wins and the local model is the fallback. Errors are
-//! returned, not raised: memory still works by keywords when no source does.
+//! Text embeddings for long-term memory and the vault's index (decisions D33, D112): from the
+//! Gemini API, or from any OpenAI-compatible `/embeddings` endpoint. Nothing runs in-process.
+//! Sources are tried in order. Errors are returned, not raised: memory still works by keywords when
+//! no source does.
 
-#[cfg(feature = "local-embeddings")]
-pub mod local;
-#[cfg(feature = "local-embeddings")]
-mod qwen3;
+mod centering;
+mod gemini;
 mod remote;
 
 use std::sync::Mutex;
@@ -14,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
+pub use gemini::{DEFAULT_GEMINI_DIMENSIONS, DEFAULT_GEMINI_MODEL, GEMINI_BASE_URL, GeminiEmbedder};
 pub use remote::RemoteEmbedder;
 
 /// How long a source that failed is skipped before it is tried again.
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 
-/// Retrieval embeddings are asymmetric: a query gets the model's task instruction, a stored
-/// memory does not.
+/// Retrieval embeddings are asymmetric: a query and a stored text are embedded for their own
+/// task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbedKind {
     Query,
@@ -29,30 +28,27 @@ pub enum EmbedKind {
 
 #[derive(Clone, Debug)]
 pub enum Embedder {
+    Gemini(GeminiEmbedder),
     Remote(RemoteEmbedder),
-    #[cfg(feature = "local-embeddings")]
-    Local(local::LocalEmbedder),
 }
 
 impl Embedder {
     /// Stored with each vector, so vectors from different models are never compared.
     pub fn reference(&self) -> String {
         match self {
+            Embedder::Gemini(gemini) => gemini.reference(),
             Embedder::Remote(remote) => remote.reference(),
-            #[cfg(feature = "local-embeddings")]
-            Embedder::Local(local) => local.reference(),
         }
     }
 
     pub async fn embed(&self, inputs: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         match self {
+            Embedder::Gemini(gemini) => gemini.embed(inputs, kind).await,
             // An endpoint's model has its own query conventions, unknown here; text goes as is.
             Embedder::Remote(remote) => {
                 let _ = kind;
                 remote.embed(inputs).await
             }
-            #[cfg(feature = "local-embeddings")]
-            Embedder::Local(local) => local.embed(inputs, kind).await,
         }
     }
 }
@@ -103,22 +99,6 @@ impl Embeddings {
     pub async fn embed_one(&self, input: &str, kind: EmbedKind) -> anyhow::Result<(String, Vec<f32>)> {
         let (reference, mut vectors) = self.embed(&[input.to_string()], kind).await?;
         vectors.pop().map(|v| (reference, v)).ok_or_else(|| anyhow!("no vector returned"))
-    }
-
-    /// Wait for a local model that is still loading; at once for an endpoint or a loaded model.
-    pub async fn ready(&self) {
-        #[cfg(feature = "local-embeddings")]
-        if let Some(Embedder::Local(local)) = self.active() {
-            local.clone().ready().await;
-        }
-    }
-
-    /// Start loading a local model in the background, so the first message does not wait for it.
-    pub fn warm(&self) {
-        #[cfg(feature = "local-embeddings")]
-        if let Some(Embedder::Local(local)) = self.active() {
-            local.warm();
-        }
     }
 }
 

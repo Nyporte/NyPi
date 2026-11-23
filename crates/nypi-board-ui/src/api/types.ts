@@ -40,6 +40,13 @@ export interface DeviceCard {
   tools: string[];
   paired: string[];
   running: number;
+  /** The coding agents it hosts (D110), and whether each can start there now. */
+  harnesses?: HarnessBadge[];
+}
+
+export interface HarnessBadge {
+  name: string;
+  available: boolean;
 }
 
 export interface VaultNote {
@@ -919,6 +926,12 @@ export interface ReliabilityMetrics {
   reviewRejections: number;
   uncheckedChanges: number;
   dropped: number;
+  /** The approval reviewer's decisions (D109), and the fabric's calls (D110). */
+  guardianReviews?: number;
+  guardianAutoApproved?: number;
+  guardianEscalated?: number;
+  fabricCalls?: number;
+  fabricErrors?: number;
 }
 
 // ---- settings.rs -----------------------------------------------------------------------------

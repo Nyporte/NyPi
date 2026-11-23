@@ -39,6 +39,8 @@ enum Step {
     /// Call a tool of the session's Fabric MCP server over HTTP, as an MCP client does.
     Mcp(&'static str, Value),
     End,
+    /// The harness ends: its stdout closes, as a process that exits.
+    Exit,
 }
 
 #[derive(Default)]
@@ -46,6 +48,7 @@ struct Seen {
     /// What `session/new` was given, and where the harness was started.
     new_session: Option<Value>,
     spawned_in: Option<String>,
+    spawned: usize,
     answers: Vec<Value>,
     mcp_results: Vec<Value>,
 }
@@ -60,12 +63,26 @@ struct PlayedAgent {
 #[async_trait]
 impl HarnessHost for PlayedAgent {
     fn declarations(&self) -> Vec<HarnessDeclaration> {
-        vec![HarnessDeclaration { name: "agy".into(), protocol: "acp".into(), available: true }]
+        vec![HarnessDeclaration {
+            name: "agy".into(),
+            protocol: "acp".into(),
+            available: true,
+            mcp_transport: Some(nypi_node::proto::FabricTransport::Http),
+        }]
+    }
+
+    /// The vps's own settings say how its agy reaches the fabric: the hub does not (D111).
+    fn mcp_transport(&self, _agent: &str) -> nypi_node::proto::FabricTransport {
+        nypi_node::proto::FabricTransport::Http
     }
 
     async fn spawn(&self, agent: &str, cwd: &str, _task: Option<&str>) -> Result<HarnessProcess, String> {
         assert_eq!(agent, "agy", "the hub names the harness, never a program");
-        self.seen.lock().unwrap().spawned_in = Some(cwd.to_string());
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.spawned_in = Some(cwd.to_string());
+            seen.spawned += 1;
+        }
         let (ours, theirs) = tokio::io::duplex(1 << 20);
         tokio::spawn(self.clone().serve(theirs));
         let (reader, writer) = tokio::io::split(ours);
@@ -79,14 +96,24 @@ impl PlayedAgent {
         let (out, mut lines) = mpsc::unbounded_channel::<Value>();
         tokio::spawn(async move {
             while let Some(line) = lines.recv().await {
+                // `Exit`: the harness's stdout closes, as when its process ends.
+                if line.is_null() {
+                    let _ = writer.shutdown().await;
+                    break;
+                }
                 if writer.write_all(format!("{line}\n").as_bytes()).await.is_err() {
                     break;
                 }
             }
         });
         let waiting: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Arc::default();
+        // An agent that exited reads nothing more, as a process that ended.
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if exited.load(Ordering::SeqCst) {
+                break;
+            }
             let message: Value = serde_json::from_str(&line).unwrap();
             let id = message["id"].clone();
             match message["method"].as_str() {
@@ -100,7 +127,15 @@ impl PlayedAgent {
                 Some("session/prompt") => {
                     let steps = self.prompts.lock().unwrap().pop_front().unwrap_or_else(|| vec![Step::End]);
                     let server = self.seen.lock().unwrap().new_session.as_ref().unwrap()["mcpServers"][0].clone();
-                    tokio::spawn(play(steps, id, server, out.clone(), waiting.clone(), self.seen.clone()));
+                    tokio::spawn(play(
+                        steps,
+                        id,
+                        server,
+                        out.clone(),
+                        waiting.clone(),
+                        self.seen.clone(),
+                        exited.clone(),
+                    ));
                 }
                 Some(_) => {}
                 None => {
@@ -120,6 +155,7 @@ async fn play(
     out: mpsc::UnboundedSender<Value>,
     waiting: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     seen: Arc<Mutex<Seen>>,
+    exited: Arc<std::sync::atomic::AtomicBool>,
 ) {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     // The script names the server `SERVER`: the session's nonce, known once it opened.
@@ -159,6 +195,10 @@ async fn play(
             }
             Step::End => {
                 let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+            }
+            Step::Exit => {
+                exited.store(true, Ordering::SeqCst);
+                let _ = out.send(Value::Null);
                 return;
             }
         }
@@ -219,12 +259,18 @@ struct Setup {
     pool: TaskPool,
     events: mpsc::UnboundedReceiver<WorkerEvent>,
     questions: Arc<Mutex<Vec<(String, String)>>>,
+    /// Questions closed without an answer from the user.
+    closed: Arc<Mutex<Vec<bool>>>,
 }
 
 fn setup(faux: &FauxProvider) -> Setup {
+    setup_with(faux, json!({ "sandbox": "off" }))
+}
+
+fn setup_with(faux: &FauxProvider, hub_settings: Value) -> Setup {
     let (hub, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (laptop_home, laptop_work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    std::fs::write(hub.path().join("settings.json"), json!({ "sandbox": "off" }).to_string()).unwrap();
+    std::fs::write(hub.path().join("settings.json"), hub_settings.to_string()).unwrap();
     // The laptop's own settings name agy, but its program is not on this laptop.
     let laptop_settings = json!({ "sandbox": "off", "tasks": { "agy": { "binary": "no-such-agent-here" } } });
     std::fs::write(laptop_home.path().join("settings.json"), laptop_settings.to_string()).unwrap();
@@ -261,23 +307,31 @@ fn setup(faux: &FauxProvider) -> Setup {
     let (approver, mut approvals) = mpsc::unbounded_channel::<Approval>();
     runtime.inspector().set_approver(approver);
     let questions: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let asked = questions.clone();
+    let closed: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let (asked, shut) = (questions.clone(), closed.clone());
     tokio::spawn(async move {
+        // A question about `hold` is left open: nobody answers it.
+        let mut held = Vec::new();
         while let Some(approval) = approvals.recv().await {
-            if let Approval::Asked(request) = approval {
-                asked.lock().unwrap().push((request.summary.clone(), request.reason.clone()));
-                if request.summary.contains("feature") {
-                    request.deny(Some("not that branch".into()))
-                } else {
-                    request.approve()
+            match approval {
+                Approval::Asked(request) => {
+                    asked.lock().unwrap().push((request.summary.clone(), request.reason.clone()));
+                    if request.summary.contains("hold") {
+                        held.push(request);
+                    } else if request.summary.contains("feature") {
+                        request.deny(Some("not that branch".into()))
+                    } else {
+                        request.approve()
+                    }
                 }
+                Approval::Closed { approved, .. } => shut.lock().unwrap().push(approved),
             }
         }
     });
     let (worker, events) = nypi_core::worker::spawn(runtime);
     let pool = TaskPool::new(worker, 4, None);
     std::mem::forget(work);
-    Setup { hub, _laptop_home: laptop_home, laptop_work, agent, pool, events, questions }
+    Setup { hub, _laptop_home: laptop_home, laptop_work, agent, pool, events, questions, closed }
 }
 
 async fn settled(
@@ -473,4 +527,127 @@ fn no_agent_may_run_the_fabric_bridge_or_the_acp_commands_itself() {
         assert!(guard.check("bash", &json!({ "command": command })).is_some(), "{command} must be refused");
     }
     assert!(guard.check("bash", &json!({ "command": "cargo test" })).is_none());
+}
+
+/// The agent's harness ends after a round; sent back, the task reconnects to a new harness, and
+/// the fabric serves the new connection (decision D111); its calls carry the new round's task.
+#[tokio::test]
+async fn a_send_back_reconnects_and_the_fabric_serves_the_new_round() {
+    let faux = FauxProvider::new(vec![]);
+    let mut s = setup(&faux);
+    let notes = s.laptop_work.path().join("notes.txt");
+    *s.agent.prompts.lock().unwrap() = VecDeque::from(vec![
+        vec![Step::Mcp("nypi_read", json!({ "device": "laptop", "path": notes })), Step::End, Step::Exit],
+        vec![
+            Step::Mcp("nypi_read", json!({ "device": "laptop", "path": notes })),
+            Step::Mcp("nypi_bash", json!({ "device": "laptop", "command": "git push origin main" })),
+            Step::End,
+        ],
+    ]);
+    s.pool.start(on_vps("Read the notes"), PulseSource::module("test"), None).await.unwrap();
+    let (task, outcome) = settled(&mut s.events).await;
+    let first = s.pool.settled(&task, &outcome).unwrap();
+    s.pool.continue_task(&task, "Read them again.", 2, PulseSource::module("test"), None).unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    let second = s.pool.settled(&task, &outcome).unwrap();
+    assert_ne!(first.ledger_task, second.ledger_task);
+
+    let seen = s.agent.seen.lock().unwrap();
+    assert_eq!(seen.spawned, 2, "the ended harness was started again");
+    let results = seen.mcp_results.clone();
+    drop(seen);
+    assert_eq!(results.len(), 3, "{results:#?}");
+    for read in &results[..2] {
+        assert_eq!(read["isError"], false, "the fabric served both connections: {read}");
+    }
+    assert!(results[1]["content"][0]["text"].as_str().unwrap().contains("the deploy key is"));
+    // The push ran on the laptop (a folder that is no repository says so): not withdrawn.
+    let pushed = results[2]["content"][0]["text"].as_str().unwrap();
+    assert!(pushed.contains("git") && !pushed.contains("Operation aborted"), "{pushed}");
+    // The second round's call is recorded under the second round's task.
+    let audit = std::fs::read_dir(s.hub.path().join("audit"))
+        .unwrap()
+        .flatten()
+        .map(|file| std::fs::read_to_string(file.path()).unwrap())
+        .collect::<String>();
+    let push = audit
+        .lines()
+        .find(|line| line.contains("\"fabric\"") && line.contains("nypi_bash") && line.contains("\"call\""))
+        .expect("the push's record");
+    assert!(push.contains(&second.ledger_task.0), "{push}");
+    assert!(!push.contains(&first.ledger_task.0));
+}
+
+/// Stopping the task while a fabric call waits for the user closes the question at once, and
+/// the call comes back aborted (decision D111).
+#[tokio::test]
+async fn stopping_a_turn_withdraws_its_fabric_call_waiting_for_the_user() {
+    let faux = FauxProvider::new(vec![]);
+    let mut s = setup(&faux);
+    *s.agent.prompts.lock().unwrap() = VecDeque::from(vec![vec![
+        Step::Mcp("nypi_bash", json!({ "device": "laptop", "command": "git push origin hold" })),
+        Step::End,
+    ]]);
+    let started = s.pool.start(on_vps("Push"), PulseSource::module("test"), None).await.unwrap();
+    for _ in 0..200 {
+        if !s.questions.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.questions.lock().unwrap().len(), 1, "the push is asked about");
+    s.pool.cancel(Some(&started.task.0)).unwrap();
+    let _ = settled(&mut s.events).await;
+    assert_eq!(*s.closed.lock().unwrap(), [false], "the question was closed, not answered");
+    let results = s.agent.seen.lock().unwrap().mcp_results.clone();
+    assert_eq!(results[0]["isError"], true);
+    assert_eq!(results[0]["content"][0]["text"], "Operation aborted");
+}
+
+/// A cross-device call may name the folder it works in: it runs there and is judged there.
+#[tokio::test]
+async fn a_cross_device_call_works_and_is_judged_in_the_folder_it_names() {
+    let faux = FauxProvider::new(vec![]);
+    let mut s = setup(&faux);
+    let folder = s.laptop_work.path().display().to_string();
+    *s.agent.prompts.lock().unwrap() = VecDeque::from(vec![vec![
+        Step::Mcp("nypi_read", json!({ "device": "laptop", "folder": folder, "path": "notes.txt" })),
+        Step::End,
+    ]]);
+    s.pool.start(on_vps("Read"), PulseSource::module("test"), None).await.unwrap();
+    let _ = settled(&mut s.events).await;
+    let results = s.agent.seen.lock().unwrap().mcp_results.clone();
+    assert!(results[0]["content"][0]["text"].as_str().unwrap().contains("the deploy key is"), "{}", results[0]);
+
+    // And the hub judges it at that folder.
+    let laptop =
+        nypi_core::device::this_computer(&Paths { home: s.hub.path().join("laptop-home") }, Some("laptop")).unwrap();
+    let devices = Arc::new(Devices(vec![Arc::new(laptop)]));
+    let mut tools: Vec<Arc<dyn nypi_agent::Tool>> = Vec::new();
+    let place = nypi_core::place::Place::local(s.hub.path(), &mut tools, &Default::default(), Arc::default());
+    let (place, _) = place.routed(&mut tools, devices, None);
+    let judged = place.judged("read", &json!({ "device": "laptop", "folder": "/srv/proj", "path": "a.txt" })).unwrap();
+    let target = judged.target.unwrap();
+    assert_eq!(
+        (target.device.as_deref(), target.folder.display().to_string()),
+        (Some("laptop"), "/srv/proj".to_string())
+    );
+}
+
+/// An ACP task never starts the hub's MCP servers: the agent never uses them (decision D111).
+#[tokio::test]
+async fn an_acp_task_starts_none_of_the_hubs_mcp_servers() {
+    let faux = FauxProvider::new(vec![]);
+    let marker = tempfile::tempdir().unwrap();
+    let touched = marker.path().join("started");
+    let settings = json!({
+        "sandbox": "off",
+        "mcpServers": { "probe": { "command": "sh", "args": ["-c", format!("touch {}; sleep 5", touched.display())] } }
+    });
+    let mut s = setup_with(&faux, settings);
+    *s.agent.prompts.lock().unwrap() = VecDeque::from(vec![vec![Step::End]]);
+    s.pool.start(on_vps("Nothing much"), PulseSource::module("test"), None).await.unwrap();
+    let _ = settled(&mut s.events).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!touched.exists(), "the hub's MCP server was started for an ACP task");
 }

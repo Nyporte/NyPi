@@ -64,8 +64,11 @@ pub struct FabricSetup<'a> {
     pub tools: &'a [Arc<dyn Tool>],
     pub place: Arc<Place>,
     pub inspector: Arc<Inspector>,
-    /// Who asks: the agent, the task, the device it runs on.
-    pub origin: ApprovalOrigin,
+    /// Who asks: the agent, the device it runs on, and the runtime's task as it is at each call
+    /// (a send-back is a new task in the same session).
+    pub agent: String,
+    pub device: Option<String>,
+    pub task: Arc<std::sync::Mutex<Option<crate::ledger::TaskId>>>,
     pub home: std::path::PathBuf,
     pub log: FabricCallLog,
 }
@@ -76,11 +79,15 @@ pub struct FabricSession {
     devices: bool,
     place: Arc<Place>,
     inspector: Arc<Inspector>,
-    origin: ApprovalOrigin,
+    agent: String,
+    device: Option<String>,
+    task: Arc<std::sync::Mutex<Option<crate::ledger::TaskId>>>,
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     log: FabricCallLog,
-    /// Cancelled with the session: calls still under way on any device are withdrawn.
-    cancel: CancellationToken,
+    /// The agent's turn under way: cancelled when the turn is stopped or a call interrupted, so
+    /// calls still waiting for an answer or under way on any device are withdrawn. Each turn has
+    /// its own; the session outlives them (decision D111).
+    turn_cancel: Mutex<CancellationToken>,
 }
 
 impl FabricSession {
@@ -113,11 +120,30 @@ impl FabricSession {
             devices,
             place: setup.place,
             inspector: setup.inspector,
-            origin: setup.origin,
+            agent: setup.agent,
+            device: setup.device,
+            task: setup.task,
             scrubber: Arc::new(nypi_vault::secrets::LiveScrubber::new(&setup.home)),
             log: setup.log,
-            cancel: CancellationToken::new(),
+            turn_cancel: Mutex::new(CancellationToken::new()),
         }
+    }
+
+    /// Who asks, now: the task is the runtime's current one.
+    fn origin(&self) -> ApprovalOrigin {
+        let task_id = self.task.lock().unwrap().as_ref().map(|task| task.0.clone()).unwrap_or_default();
+        ApprovalOrigin::Acp { agent: self.agent.clone(), task_id, device: self.device.clone() }
+    }
+
+    /// A turn of the agent begins: its calls are withdrawn by `cancel_turn`.
+    pub fn begin_turn(&self) {
+        *self.turn_cancel.lock().unwrap() = CancellationToken::new();
+    }
+
+    /// The turn was stopped or a call interrupted: what its calls wait for, and what they run on
+    /// any device, is withdrawn.
+    pub fn cancel_turn(&self) {
+        self.turn_cancel.lock().unwrap().cancel();
     }
 
     /// Whether it offers anything at all.
@@ -134,24 +160,25 @@ impl FabricSession {
         names
     }
 
-    /// Answer the session's requests until it ends.
+    /// Answer one connection's requests until it ends (`conn` is cancelled when it does): a
+    /// session may be served again on a later connection, after the agent reconnected.
     pub fn serve(
         self: Arc<Self>,
         mut requests: mpsc::UnboundedReceiver<FabricIncoming>,
         replies: mpsc::UnboundedSender<FabricReply>,
+        conn: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let cancel = self.cancel.clone();
             loop {
                 let request = tokio::select! {
                     request = requests.recv() => match request { Some(request) => request, None => break },
-                    _ = cancel.cancelled() => break,
+                    _ = conn.cancelled() => break,
                 };
                 // Calls run side by side: one waiting on an approval holds up no other.
-                let (session, replies) = (self.clone(), replies.clone());
+                let (session, replies, conn) = (self.clone(), replies.clone(), conn.clone());
                 tokio::spawn(async move {
                     let FabricIncoming { req_id, method, params } = request;
-                    let answer = session.answer(&method, &params).await;
+                    let answer = session.answer(&method, &params, &conn).await;
                     let (result, error) = match answer {
                         Ok(result) => (Some(result), None),
                         Err(error) => (None, Some(error)),
@@ -159,16 +186,12 @@ impl FabricSession {
                     let _ = replies.send((req_id, result, error));
                 });
             }
-            self.cancel.cancel();
+            // The connection is over: its calls still under way are withdrawn.
+            conn.cancel();
         })
     }
 
-    /// End the session: calls under way on any device are withdrawn.
-    pub fn close(&self) {
-        self.cancel.cancel();
-    }
-
-    pub async fn answer(&self, method: &str, params: &Value) -> Result<Value, FabricError> {
+    pub async fn answer(&self, method: &str, params: &Value, conn: &CancellationToken) -> Result<Value, FabricError> {
         match method {
             "tools/list" => Ok(json!({ "tools": self.list() })),
             "tools/call" => {
@@ -177,7 +200,7 @@ impl FabricSession {
                     Some(Value::Object(map)) => Value::Object(map.clone()),
                     _ => json!({}),
                 };
-                Ok(self.call(name, arguments).await)
+                Ok(self.call(name, arguments, conn).await)
             }
             other => Err(FabricError { code: -32601, message: format!("Method not found: {other}") }),
         }
@@ -199,6 +222,15 @@ impl FabricSession {
             let mut schema = definition.parameters.clone();
             if *takes_device {
                 require_device(&mut schema);
+                // `nypi_on_device` declares its folder already.
+                if name != &format!("{PREFIX}{}", crate::place::ON_DEVICE)
+                    && let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut)
+                {
+                    properties.insert(
+                        "folder".into(),
+                        json!({ "type": "string", "description": "Working folder on that device (default: the user's home there)." }),
+                    );
+                }
             }
             let description = if *takes_device {
                 format!(
@@ -216,7 +248,7 @@ impl FabricSession {
 
     /// Carry out one call through the hub's gate: an MCP tool result, an error the agent reads
     /// when it is refused or fails.
-    async fn call(&self, name: &str, mut arguments: Value) -> Value {
+    async fn call(&self, name: &str, mut arguments: Value, conn: &CancellationToken) -> Value {
         let started = Instant::now();
         if self.devices && name == format!("{PREFIX}devices") {
             let text = self.devices_text();
@@ -240,16 +272,47 @@ impl FabricSession {
         let prepared = tool.prepare_arguments(arguments.clone());
         let call =
             ToolCall { id: id.clone(), name: underlying.clone(), arguments: prepared.clone(), arguments_error: None };
+        let origin = self.origin();
         self.inspector.record(
             "fabric",
-            json!({ "call": { "id": id, "tool": name, "device": device, "origin": self.origin, "summary": crate::inspector::call_summary(&underlying, &prepared) } }),
+            json!({ "call": { "id": id, "tool": name, "device": device, "origin": origin, "summary": crate::inspector::call_summary(&underlying, &prepared) } }),
         );
-        let (text, is_error) = match self.inspector.before_tool_call_as(&self.origin, &call, &prepared).await {
-            Some(block) => (block.reason, true),
-            None => {
+        // Withdrawn when its connection ends or its turn is stopped.
+        let turn = self.turn_cancel.lock().unwrap().clone();
+        let stopped = || {
+            let (conn, turn) = (conn.clone(), turn.clone());
+            async move {
+                tokio::select! {
+                    _ = conn.cancelled() => {}
+                    _ = turn.cancelled() => {}
+                }
+            }
+        };
+        // Stopped while it waits for an answer: the question is closed everywhere (dropping the
+        // wait closes it), and the call does not run.
+        let judged = tokio::select! {
+            block = self.inspector.before_tool_call_as(&origin, &call, &prepared) => Some(block),
+            _ = stopped() => None,
+        };
+        let (text, is_error) = match judged {
+            None => ("Operation aborted".to_string(), true),
+            Some(Some(block)) => (block.reason, true),
+            Some(None) => {
                 let (sink, _updates) = mpsc::unbounded_channel();
-                let context = ToolContext::new(id.clone(), underlying.clone(), self.cancel.child_token(), sink);
-                match tool.execute(prepared, context).await {
+                let cancel = CancellationToken::new();
+                let context = ToolContext::new(id.clone(), underlying.clone(), cancel.clone(), sink);
+                let running = tool.execute(prepared, context);
+                tokio::pin!(running);
+                // Stopped while it runs: the tool is told, and withdraws the call on its device;
+                // its end is still awaited, so the device's word on it is not lost.
+                let output = tokio::select! {
+                    output = &mut running => output,
+                    _ = stopped() => {
+                        cancel.cancel();
+                        running.await
+                    }
+                };
+                match output {
                     Ok(output) => (text_of(&output.content), output.is_error),
                     Err(error) => (format!("{error:#}"), true),
                 }
@@ -311,12 +374,6 @@ impl FabricSession {
             lines.push(format!("- {} ({}, {}): {state}{home}{hosts}{own}", device.name, device.kind, device.system));
         }
         lines.join("\n")
-    }
-}
-
-impl Drop for FabricSession {
-    fn drop(&mut self) {
-        self.cancel.cancel();
     }
 }
 

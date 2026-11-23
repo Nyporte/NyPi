@@ -521,7 +521,6 @@ impl TaskPool {
         )
     }
 
-    /// A runtime of the task's own whose turns run in the ACP agent `agent`, its session open.
     /// A runtime of the task's own whose turns run in the ACP agent `agent`, its session open on
     /// the device the brief names; and what its brief says of the task's fabric.
     async fn beside_acp(
@@ -535,14 +534,16 @@ impl TaskPool {
         let acp = runtime.use_acp_agent(agent, Some(task))?;
         acp.connect().await?;
         let note = acp.fabric_note().map(str::to_string);
-        Ok((self.spawn_beside(runtime, task), note))
+        // The agent uses its own tools and NyPi's fabric, never the hub's MCP servers: none is
+        // started for it (decision D111).
+        Ok((self.spawn_beside(runtime, task, false), note))
     }
 
     /// A worker of the task's own: a runtime like the conversation's, asking the same approver
     /// and raising its alerts in the same place, its events passed on marked with the task.
     async fn beside(&self, task: &TaskId) -> Result<WorkerHandle, String> {
         let runtime = self.runtime_for(task)?;
-        Ok(self.spawn_beside(runtime, task))
+        Ok(self.spawn_beside(runtime, task, true))
     }
 
     fn runtime_for(&self, task: &TaskId) -> Result<Runtime, String> {
@@ -558,7 +559,7 @@ impl TaskPool {
         Ok(runtime)
     }
 
-    fn spawn_beside(&self, mut runtime: Runtime, task: &TaskId) -> WorkerHandle {
+    fn spawn_beside(&self, mut runtime: Runtime, task: &TaskId, connect_mcp: bool) -> WorkerHandle {
         let own = &self.0.own;
         if let Some(mut alerts) = runtime.take_alerts() {
             // What was raised while it was made is not this task's news.
@@ -573,13 +574,17 @@ impl TaskPool {
         // Its MCP servers are connected in its own task: a slow or unreachable server delays this
         // task's start, never the conversation that started it.
         let alerts = own.inspector().clone();
-        let (worker, mut events) = crate::worker::spawn_then(runtime, move |runtime| {
-            Box::pin(async move {
-                for error in runtime.connect_mcp().await {
-                    alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, error));
-                }
+        let (worker, mut events) = if connect_mcp {
+            crate::worker::spawn_then(runtime, move |runtime| {
+                Box::pin(async move {
+                    for error in runtime.connect_mcp().await {
+                        alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, error));
+                    }
+                })
             })
-        });
+        } else {
+            crate::worker::spawn(runtime)
+        };
         let (out, key) = (own.events().clone(), task.0.clone());
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {

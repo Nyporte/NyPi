@@ -121,8 +121,9 @@ pub enum ToNode {
         task: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fabric_server_name: Option<String>,
-        #[serde(default)]
-        fabric_transport: FabricTransport,
+        /// How the harness reaches the endpoint; None: as the device's own profile says (D111).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fabric_transport: Option<FabricTransport>,
     },
     /// One line of ACP JSON-RPC for the harness's stdin.
     AcpSend {
@@ -155,6 +156,9 @@ pub struct HarnessDeclaration {
     /// It is turned on and its program is found on the device.
     #[serde(default)]
     pub available: bool,
+    /// How it reaches a Fabric endpoint, as the device's own profile says (decision D111).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_transport: Option<FabricTransport>,
 }
 
 /// How a harness on a node reaches the task's Fabric MCP endpoint on that node's loopback.
@@ -464,7 +468,7 @@ mod tests {
             cwd: "/srv/app".into(),
             task: Some("t-1".into()),
             fabric_server_name: Some("nypi_0a1b2c3d".into()),
-            fabric_transport: FabricTransport::Http,
+            fabric_transport: Some(FabricTransport::Http),
         };
         let wire = serde_json::to_value(&open).unwrap();
         assert_eq!(
@@ -476,10 +480,7 @@ mod tests {
         // An older hub's open, without the fabric, reads with its defaults.
         let bare: ToNode =
             serde_json::from_value(json!({ "type": "acp_open", "id": "a-2", "agent": "agy", "cwd": "/" })).unwrap();
-        assert!(matches!(
-            bare,
-            ToNode::AcpOpen { fabric_server_name: None, fabric_transport: FabricTransport::Http, .. }
-        ));
+        assert!(matches!(bare, ToNode::AcpOpen { fabric_server_name: None, fabric_transport: None, .. }));
         for message in [
             ToNode::AcpSend { id: "a-1".into(), line: "{}".into() },
             ToNode::AcpClose { id: "a-1".into() },
@@ -531,7 +532,8 @@ mod tests {
         });
         let report: Report = serde_json::from_value(older).unwrap();
         assert!(report.harnesses.is_empty());
-        let declared = HarnessDeclaration { name: "agy".into(), protocol: "acp".into(), available: true };
+        let declared =
+            HarnessDeclaration { name: "agy".into(), protocol: "acp".into(), available: true, mcp_transport: None };
         let report = Report { harnesses: vec![declared.clone()], ..report };
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(wire["harnesses"], json!([{ "name": "agy", "protocol": "acp", "available": true }]));

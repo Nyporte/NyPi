@@ -35,8 +35,5 @@ tokio-util.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
 
-[features]
-local-embeddings = ["nypi-core/local-embeddings"]
-
 [dev-dependencies]
 tempfile.workspace = true

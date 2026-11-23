@@ -1,5 +1,6 @@
 //! Embedding sources in order, against local mock servers: a failing endpoint falls through to the
-//! next source and is skipped for a while, so a gateway without embeddings costs one request.
+//! next source and is skipped for a while, so a gateway without embeddings costs one request; and
+//! the Gemini API's request shape (decision D112).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,4 +72,112 @@ async fn a_failing_source_falls_through_and_is_skipped() {
     let error = only_failing.embed_one("x", EmbedKind::Query).await.unwrap_err();
     assert!(format!("{error:#}").contains("not supported for this platform"), "{error:#}");
     assert!(Embeddings::new(Vec::new()).is_none());
+}
+
+/// Answer every request with one Gemini vector per text, and keep what was asked.
+async fn gemini_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head, body) = loop {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                buffer.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buffer).to_string();
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0usize);
+                    if rest.len() >= length || n == 0 {
+                        break (head.to_string(), rest.to_string());
+                    }
+                } else if n == 0 {
+                    break (text, String::new());
+                }
+            };
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            kept.lock().unwrap().push(format!("{head}\r\n\r\n{body}"));
+            // A vector from the text, so the centroid differs from what is asked.
+            let embeddings: Vec<_> = request["requests"]
+                .as_array()
+                .map(|requests| {
+                    requests
+                        .iter()
+                        .map(|r| {
+                            let text = r["content"]["parts"][0]["text"].as_str().unwrap_or_default();
+                            let sum = text.bytes().map(u64::from).sum::<u64>() % 13;
+                            serde_json::json!({ "values": [text.len() as f64, sum as f64 + 1.0, 1.0] })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let body = serde_json::json!({ "embeddings": embeddings }).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (format!("http://{address}/v1beta"), seen)
+}
+
+/// Gemini (decision D112): one `batchEmbedContents` per batch, the key in a header and never the
+/// URL, the retrieval task as a prefix for `gemini-embedding-2` and as `taskType` for the older
+/// model, the size asked for, the generic memories asked once for the centroid, and unit vectors
+/// back.
+#[tokio::test]
+async fn gemini_embeds_queries_and_documents_for_retrieval() {
+    use nypi_ai::embeddings::GeminiEmbedder;
+    let (base_url, seen) = gemini_server().await;
+    let gemini = |model: &str| {
+        let mut embedder = GeminiEmbedder::new(model, 768, Some("test-gemini-key".into()));
+        embedder.base_url = base_url.clone();
+        Embedder::Gemini(embedder)
+    };
+    let current = Embeddings::new(vec![gemini("gemini-embedding-2")]).unwrap();
+    let (reference, vector) = current.embed_one("where do I keep receipts", EmbedKind::Query).await.unwrap();
+    assert_eq!(reference, "gemini/gemini-embedding-2/768/centered");
+    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "unit length: {norm}");
+    let (_, vectors) = current.embed(&["a".into(), "b".into()], EmbedKind::Document).await.unwrap();
+    assert_eq!(vectors.len(), 2);
+
+    let older = Embeddings::new(vec![gemini("gemini-embedding-001")]).unwrap();
+    older.embed_one("receipts", EmbedKind::Query).await.unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5, "the centroid once per source, then each call");
+    let centering: serde_json::Value = serde_json::from_str(seen[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(centering["requests"].as_array().unwrap().len(), 24);
+    assert!(
+        centering["requests"][0]["content"]["parts"][0]["text"].as_str().unwrap().starts_with("title: none | text: ")
+    );
+    let (head, body) = seen[1].split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /v1beta/models/gemini-embedding-2:batchEmbedContents HTTP/1.1"), "{head}");
+    assert!(head.to_lowercase().contains("x-goog-api-key: test-gemini-key"), "{head}");
+    assert!(!head.lines().next().unwrap().contains("test-gemini-key"), "never in the URL");
+    let query: serde_json::Value = serde_json::from_str(body).unwrap();
+    let first = &query["requests"][0];
+    assert_eq!(first["model"], "models/gemini-embedding-2");
+    assert_eq!(first["outputDimensionality"], 768);
+    assert_eq!(first["content"]["parts"][0]["text"], "task: search result | query: where do I keep receipts");
+    assert!(first.get("taskType").is_none(), "gemini-embedding-2 takes no taskType");
+    let documents: serde_json::Value = serde_json::from_str(seen[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(documents["requests"][1]["content"]["parts"][0]["text"], "title: none | text: b");
+    let older: serde_json::Value = serde_json::from_str(seen[4].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(older["requests"][0]["taskType"], "RETRIEVAL_QUERY");
+    assert_eq!(older["requests"][0]["content"]["parts"][0]["text"], "receipts");
+
+    let keyless = GeminiEmbedder::new("gemini-embedding-2", 768, None);
+    assert!(!format!("{:?}", gemini("gemini-embedding-2")).contains("test-gemini-key"), "Debug hides the key");
+    let error = Embeddings::new(vec![Embedder::Gemini(keyless)]).unwrap().embed_one("x", EmbedKind::Query).await;
+    assert!(format!("{:#}", error.unwrap_err()).contains("no Gemini key"));
 }

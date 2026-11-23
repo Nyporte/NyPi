@@ -17,7 +17,7 @@ per-user name (the default is **Lucia**). It started as a reimplementation of [P
 
 - **Never silent**: every run is a task in a durable ledger, with a status (Done, Blocked, Failed, Continuing); a
   watchdog takes up interrupted work again, and every notice goes through an outbox until it reaches you.
-- **Memory and notes**: episodic memory with local embeddings, a Markdown vault of notes and project plans, a portrait
+- **Memory and notes**: episodic memory with semantic recall (Gemini embeddings), a Markdown vault of notes and project plans, a portrait
   of you learned from your own words, and reflections after tasks.
 - **Goals and schedules**: goals with campaigns and reviews, reminders, recurring tasks, condition triggers, and idle
   time spent on what is due.

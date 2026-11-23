@@ -858,8 +858,7 @@ question, anything that clearly matches; in casual chat, only a strong match. Se
 conflict, or anything remembered as painful) never come up unasked while you are joking around. A memory she brought
 up once in a conversation is not repeated. To see why something came up, look for `memoryValve` in `nypi trace` or the
 TUI's activity panel. In the TUI she recalls while you type: pause for a moment and the input box's bottom border shows
-what she remembers about it ("remembers: ..."), before you send. The first message after a start waits for the local
-embedding model to load (a few seconds at most), so memories in another language are found from the start. What you type and delete is never recorded. To tune
+what she remembers about it ("remembers: ..."), before you send. What you type and delete is never recorded. To tune
 or turn it off:
 
 ```json
@@ -870,29 +869,29 @@ Unset weights keep their defaults (relevance 0.55, importance 0.2, emotion 0.1, 
 sum to 1).
 
 Search matches by meaning, not just words: "when is my teeth checkup?" finds the dentist, and a question in Chinese
-finds a memory written in English. This uses a small local embedding model that runs inside NyPi, so nothing leaves
-your machine. Install it once (about 400 MB):
+finds a memory written in English. This uses Gemini's embedding API (`gemini-embedding-2`) with the Google key your
+models use (`GEMINI_API_KEY`, or `google` in `auth.json`), so the text of what is remembered and of the vault's
+notes is sent to Google to be embedded. Nothing is downloaded or run on your machine.
 
 | Command | What it does |
 |---|---|
-| `nypi memory model download` | fetch the model and verify its checksum |
-| `nypi memory model` | which embedding sources are set and whether each is ready |
-| `nypi memory reembed` | give every memory a vector from the current model (also done in the background, 200 at a time, when Lucia starts) |
+| `nypi memory model` | which embedding sources are set and whether each can be used |
+| `nypi memory reembed` | give every memory a vector from the current source (also done in the background, 200 at a time, when Lucia starts) |
 
-Without the model, search falls back to keywords and tags (Chinese and Japanese work without spaces; English plurals
+Without a key, search falls back to keywords and tags (Chinese and Japanese work without spaces; English plurals
 and verb forms match, so "bikes" finds "bike"). Exact names and numbers count in both modes.
 
-To use an embeddings endpoint instead, list it first; the local model stays as the fallback:
+To choose the model, its size, or another key, or to use an OpenAI-compatible endpoint first:
 
 ```json
 { "memory": { "embeddings": [
   { "baseUrl": "https://api.openai.com/v1", "model": "text-embedding-3-small", "apiKeyEnv": "OPENAI_API_KEY" },
-  { "local": "qwen3-embedding-0.6b-q4" }
+  { "provider": "gemini", "model": "gemini-embedding-2", "dimensions": 768 }
 ] } }
 ```
 
-An endpoint that fails is skipped for 10 minutes. After switching models, run `nypi memory reembed`. `"embeddings": []`
-turns semantic search off.
+A source that fails is skipped for 10 minutes. After switching models or sizes, run `nypi memory reembed`.
+`"embeddings": []` turns semantic search off and keeps everything on your machine.
 
 ### Vault
 

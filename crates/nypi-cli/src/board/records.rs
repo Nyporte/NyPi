@@ -335,6 +335,15 @@ pub fn devices(
             tools: known.report.tools.iter().map(|tool| tool.name.clone()).collect(),
             paired: Vec::new(),
             running: known.report.running.len() as u32,
+            harnesses: known
+                .report
+                .harnesses
+                .iter()
+                .map(|harness| nypi_board_proto::HarnessBadge {
+                    name: harness.name.clone(),
+                    available: harness.available,
+                })
+                .collect(),
         })
         .collect();
     for peer in peers.values() {
@@ -1129,7 +1138,20 @@ mod tests {
             },
             tools: vec![],
             running: vec!["c-1".into()],
-            harnesses: vec![],
+            harnesses: vec![
+                nypi_node::proto::HarnessDeclaration {
+                    name: "agy".into(),
+                    protocol: "acp".into(),
+                    available: true,
+                    mcp_transport: None,
+                },
+                nypi_node::proto::HarnessDeclaration {
+                    name: "codex".into(),
+                    protocol: "acp".into(),
+                    available: false,
+                    mcp_transport: None,
+                },
+            ],
         };
         let register =
             BTreeMap::from([("mini".to_string(), nypi_hub::nodes::Known { report, connected: true, since: at(3) })]);
@@ -1145,6 +1167,12 @@ mod tests {
         assert_eq!((cards[0].name.as_str(), cards[0].connected, cards[0].running), ("mini", true, 1));
         assert_eq!((cards[0].kind.as_str(), cards[0].paired.as_slice()), ("computer", &["personal".to_string()][..]));
         assert_eq!((cards[1].name.as_str(), cards[1].paired.as_slice()), ("phone", &["browser".to_string()][..]));
+        // The coding agents it hosts, and which can start (decision D111).
+        let badges: Vec<(&str, bool)> = cards[0].harnesses.iter().map(|h| (h.name.as_str(), h.available)).collect();
+        assert_eq!(badges, [("agy", true), ("codex", false)]);
+        let wire = serde_json::to_value(&cards[0]).unwrap();
+        assert_eq!(wire["harnesses"][0], serde_json::json!({ "name": "agy", "available": true }));
+        assert!(cards[1].harnesses.is_empty());
         assert!(!devices(&register, &peers, false)[0].connected, "a register nobody keeps is not believed");
 
         let vault = tempfile::tempdir().unwrap();

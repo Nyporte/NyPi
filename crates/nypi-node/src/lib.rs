@@ -124,12 +124,26 @@ impl NodeLink for Node {
     }
 }
 
-/// An ACP session a link carries, as the node keeps it.
-pub(crate) struct ActiveAcp {
-    pub(crate) tx_lines: mpsc::UnboundedSender<String>,
-    pub(crate) tx_fabric: mpsc::UnboundedSender<FabricReply>,
+/// An ACP session a link carries, as the node keeps it: from before its harness starts, so a
+/// close that comes meanwhile is not lost (decision D111).
+pub(crate) enum ActiveAcp {
+    Opening {
+        stop: CancellationToken,
+    },
+    Running {
+        tx_lines: mpsc::UnboundedSender<String>,
+        tx_fabric: mpsc::UnboundedSender<FabricReply>,
+        stop: CancellationToken,
+    },
+}
+
+impl ActiveAcp {
     /// Ends the session: its harness is stopped.
-    pub(crate) stop: CancellationToken,
+    pub(crate) fn stop(&self) -> &CancellationToken {
+        match self {
+            ActiveAcp::Opening { stop } | ActiveAcp::Running { stop, .. } => stop,
+        }
+    }
 }
 
 /// The device's own last word on a call: Some(why) refuses it. The hub asks the owner; a node
@@ -360,7 +374,7 @@ impl Node {
         }
         // A harness nobody can reach is stopped, so none outlives its hub on a lost link.
         for session in self.acp_sessions.lock().unwrap().values() {
-            session.stop.cancel();
+            session.stop().cancel();
         }
     }
 

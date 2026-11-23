@@ -198,10 +198,6 @@ impl Paths {
     pub fn portrait(&self) -> PathBuf {
         self.home.join("portrait").join("portrait.jsonl")
     }
-    /// Local embedding models, one directory each.
-    pub fn embedding_models(&self) -> PathBuf {
-        self.home.join("models").join("embeddings")
-    }
     /// The user's goals; the agent changes it only through the `goals` tool.
     pub fn goals(&self) -> PathBuf {
         crate::goals::goals_path(&self.home)
@@ -608,9 +604,8 @@ fn addresses<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<St
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MemorySettings {
-    /// Embedding sources in order of preference (decision D33): an endpoint first when one is
-    /// named, the local model as the fallback. A single object is accepted too; `[]` turns
-    /// embeddings off, leaving keyword search.
+    /// Embedding sources in order of preference (decisions D33, D112): the Gemini API by default.
+    /// A single object is accepted too; `[]` turns embeddings off, leaving keyword search.
     #[serde(deserialize_with = "one_or_many")]
     pub embeddings: Vec<EmbeddingSource>,
     /// How recall weighs relevance, importance, emotion, and activation (decision D31).
@@ -622,67 +617,88 @@ pub struct MemorySettings {
 impl Default for MemorySettings {
     fn default() -> Self {
         MemorySettings {
-            embeddings: vec![EmbeddingSource::default_local()],
+            embeddings: vec![EmbeddingSource::default_gemini()],
             weights: Default::default(),
             valve: Default::default(),
         }
     }
 }
 
-/// An OpenAI-compatible endpoint (`baseUrl`, `model`, `apiKeyEnv`), or a local model (`local`).
+/// The Gemini API (`provider: "gemini"`, a `model`, `dimensions`), or an OpenAI-compatible endpoint
+/// (`baseUrl`, `model`). Either may name the variable holding its key (`apiKeyEnv`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EmbeddingSource {
-    /// A local model by name, for example `qwen3-embedding-0.6b-q4`.
+    /// `gemini`; none for an OpenAI-compatible endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub local: Option<String>,
+    pub provider: Option<String>,
     /// For example `https://api.openai.com/v1`, or Ollama's `http://localhost:11434/v1`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base_url: String,
+    /// For Gemini, `gemini-embedding-2` when none is named.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// Variable holding the key (read through the private lookup); none for local servers.
+    /// The vector's size, for Gemini (768 when none is named).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    /// Variable holding the key (read through the private lookup). For Gemini, when none is named,
+    /// the Google key NyPi's models use (`GEMINI_API_KEY`, or `auth.json`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
 }
 
-const DEFAULT_LOCAL_EMBEDDINGS: &str = "qwen3-embedding-0.6b-q4";
-
 impl EmbeddingSource {
-    pub fn default_local() -> Self {
-        EmbeddingSource { local: Some(DEFAULT_LOCAL_EMBEDDINGS.into()), ..Default::default() }
+    pub fn default_gemini() -> Self {
+        EmbeddingSource {
+            provider: Some("gemini".into()),
+            model: nypi_ai::embeddings::DEFAULT_GEMINI_MODEL.into(),
+            ..Default::default()
+        }
+    }
+
+    /// What `nypi memory model` calls it.
+    pub fn name(&self) -> String {
+        match self.provider.as_deref() {
+            Some(provider) => format!("{provider} {}", self.model),
+            None => format!("{} at {}", self.model, self.base_url),
+        }
     }
 
     /// The embedder this source names, or why there is none.
     pub fn embedder(&self, paths: &Paths) -> Result<nypi_ai::embeddings::Embedder, String> {
-        match &self.local {
-            Some(name) => local_embedder(name, paths),
-            None if self.base_url.is_empty() || self.model.is_empty() => {
-                Err("an embeddings endpoint needs baseUrl and model".into())
+        use nypi_ai::embeddings::{DEFAULT_GEMINI_DIMENSIONS, DEFAULT_GEMINI_MODEL, Embedder, GeminiEmbedder};
+        let named_key = || self.api_key_env.as_deref().and_then(nypi_ai::auth::lookup_env);
+        match self.provider.as_deref() {
+            Some("gemini") => {
+                let key = match &self.api_key_env {
+                    Some(_) => named_key(),
+                    None => nypi_ai::auth::resolve_api_key("google", &paths.auth()),
+                };
+                let Some(key) = key else {
+                    return Err(format!(
+                        "no Gemini key ({})",
+                        self.api_key_env.as_deref().unwrap_or("GEMINI_API_KEY, or auth.json")
+                    ));
+                };
+                let model = if self.model.is_empty() { DEFAULT_GEMINI_MODEL } else { &self.model };
+                let mut gemini =
+                    GeminiEmbedder::new(model, self.dimensions.unwrap_or(DEFAULT_GEMINI_DIMENSIONS), Some(key));
+                if !self.base_url.is_empty() {
+                    gemini.base_url = self.base_url.clone();
+                }
+                Ok(Embedder::Gemini(gemini))
             }
-            None => Ok(nypi_ai::embeddings::Embedder::Remote(nypi_ai::embeddings::RemoteEmbedder {
+            Some(other) => Err(format!("unknown embeddings provider {other} (only gemini is built in)")),
+            None if self.base_url.is_empty() || self.model.is_empty() => {
+                Err("an embeddings source needs provider \"gemini\", or baseUrl and model".into())
+            }
+            None => Ok(Embedder::Remote(nypi_ai::embeddings::RemoteEmbedder {
                 base_url: self.base_url.clone(),
                 model: self.model.clone(),
-                api_key: self.api_key_env.as_deref().and_then(nypi_ai::auth::lookup_env),
+                api_key: named_key(),
             })),
         }
     }
-}
-
-#[cfg(feature = "local-embeddings")]
-fn local_embedder(name: &str, paths: &Paths) -> Result<nypi_ai::embeddings::Embedder, String> {
-    use nypi_ai::embeddings::local;
-    let model = local::find(name).ok_or_else(|| format!("unknown local embedding model {name}"))?;
-    let models_dir = paths.embedding_models();
-    if !model.is_installed(&models_dir) {
-        return Err(format!("{name} is not installed (nypi memory model download)"));
-    }
-    Ok(nypi_ai::embeddings::Embedder::Local(local::LocalEmbedder { model, models_dir }))
-}
-
-#[cfg(not(feature = "local-embeddings"))]
-fn local_embedder(name: &str, _paths: &Paths) -> Result<nypi_ai::embeddings::Embedder, String> {
-    Err(format!("{name}: this build has no local embeddings (the local-embeddings feature)"))
 }
 
 impl MemorySettings {
@@ -1266,23 +1282,41 @@ mod embedding_source_tests {
     #[test]
     fn embedding_sources_accept_one_many_or_none() {
         let parse = |json: &str| serde_json::from_str::<MemorySettings>(json).unwrap().embeddings;
-        assert_eq!(parse("{}"), [EmbeddingSource::default_local()], "the local model by default");
+        assert_eq!(parse("{}"), [EmbeddingSource::default_gemini()], "the Gemini API by default");
         let one = parse(r#"{"embeddings": {"baseUrl": "http://localhost:11434/v1", "model": "bge-m3"}}"#);
         assert_eq!((one.len(), one[0].model.as_str()), (1, "bge-m3"), "the old single-object form");
         let many = parse(
-            r#"{"embeddings": [{"baseUrl": "https://g/v1", "model": "e"}, {"local": "qwen3-embedding-0.6b-q4"}]}"#,
+            r#"{"embeddings": [{"baseUrl": "https://g/v1", "model": "e"}, {"provider": "gemini", "dimensions": 1536}]}"#,
         );
         assert_eq!(
-            (many[0].base_url.as_str(), many[1].local.as_deref()),
-            ("https://g/v1", Some("qwen3-embedding-0.6b-q4"))
+            (many[0].base_url.as_str(), many[1].provider.as_deref(), many[1].dimensions),
+            ("https://g/v1", Some("gemini"), Some(1536))
         );
         assert!(parse(r#"{"embeddings": []}"#).is_empty());
         assert!(parse(r#"{"embeddings": null}"#).is_empty());
+    }
 
+    #[test]
+    fn a_source_without_its_key_or_its_parts_is_skipped() {
+        use nypi_ai::embeddings::Embedder;
         let paths = Paths { home: std::path::PathBuf::from("/nonexistent") };
-        let (embeddings, skipped) = MemorySettings::default().embeddings(&paths);
-        assert!(embeddings.is_none(), "an uninstalled model is skipped");
-        assert!(skipped[0].contains("not installed") || skipped[0].contains("no local"), "{skipped:?}");
+        let unset = Some("NYPI_TEST_EMBEDDINGS_KEY_THAT_IS_NOT_SET".to_string());
+        let keyless = EmbeddingSource { api_key_env: unset.clone(), ..EmbeddingSource::default_gemini() };
+        let settings = MemorySettings {
+            embeddings: vec![
+                keyless,
+                EmbeddingSource { provider: Some("other".into()), ..Default::default() },
+                EmbeddingSource { model: "e".into(), ..Default::default() },
+                EmbeddingSource { base_url: "https://g/v1".into(), model: "e".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let (embeddings, skipped) = settings.embeddings(&paths);
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped[0].contains("no Gemini key"), "{skipped:?}");
+        assert!(skipped[1].contains("unknown embeddings provider"), "{skipped:?}");
+        let embeddings = embeddings.expect("the endpoint is used");
+        assert!(matches!(embeddings.sources(), [Embedder::Remote(_)]));
     }
 }
 
