@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ActivationStep, BriefingItemView, ChatToolCall, PinnedNote, SignalPill, StimulusView, StoryStep};
 
 /// `/api/traces`: the newest first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TraceList {
@@ -18,6 +19,7 @@ pub struct TraceList {
 }
 
 /// The tokens a span or a trace spent, split the way the provider bills them.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Usage {
@@ -49,6 +51,7 @@ impl Usage {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TraceSummary {
@@ -89,6 +92,7 @@ pub struct TraceSummary {
 
 /// `/api/trace/:id`: the summary and every span, the tree flattened in pre-order (a span comes
 /// right before its children).
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TraceDetail {
@@ -96,6 +100,7 @@ pub struct TraceDetail {
     pub spans: Vec<TraceSpan>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TraceSpan {
@@ -130,6 +135,7 @@ pub struct TraceSpan {
 }
 
 /// What the inspector shows of a span. Every text in it went through the board's scrubber.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum SpanPayload {

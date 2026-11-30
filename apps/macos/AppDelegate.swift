@@ -138,11 +138,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
 
     private func live(_ name: String, _ json: [String: Any]) {
         switch name {
-        case "now":
-            if let now = json["now"] as? [String: Any] { waiting = notifier.now(now) }
+        case LiveEventName.now:
+            if let now = liveBody(name, json) { waiting = notifier.now(now) }
             updateStatus()
-        case "chat":
-            if let chat = json["chat"] as? [String: Any] { notifier.chat(chat) }
+        case LiveEventName.chat:
+            if let chat = liveBody(name, json) { notifier.chat(chat) }
         default:
             break
         }

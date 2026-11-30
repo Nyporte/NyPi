@@ -1,21 +1,26 @@
 //! The board's wire types (decision D56): what the board service sends its page, and the
-//! actions the page sends back. The service (nypi-cli) and the page (nypi-board-ui, compiled to
-//! WebAssembly) both use these, so they agree by construction. Times are RFC 3339 strings.
+//! actions the page sends back. The service (nypi-board) uses these; the page (nypi-board-ui) and
+//! NyPi.app are held to them by the contract test (`contract.rs`, decision D123), which renders the
+//! page's TypeScript from them and checks the golden fixture all three read. Times are RFC 3339
+//! strings.
 
 use serde::{Deserialize, Serialize};
 
 mod brain;
+mod inbox;
 mod planes;
 mod settings;
 mod telemetry;
 mod traces;
 pub use brain::*;
+pub use inbox::*;
 pub use planes::*;
 pub use settings::*;
 pub use telemetry::*;
 pub use traces::*;
 
 /// The home screen: what needs the owner, what runs, and the day so far.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Now {
@@ -41,6 +46,7 @@ pub struct Now {
 }
 
 /// One task in the tree of what is being worked on.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskNode {
@@ -53,21 +59,27 @@ pub struct TaskNode {
     /// Where it works: a folder's name, and the device when it is another.
     pub place: String,
     /// What a waiting task waits on, in a few words.
+    #[cfg_attr(test, ts(optional))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waits: Option<String>,
     /// Its workspace in the vault.
+    #[cfg_attr(test, ts(optional))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// The card of the process working on it now.
+    #[cfg_attr(test, ts(optional))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
     /// The goal it serves, and the Principal's activation that started it (decision D85).
+    #[cfg_attr(test, ts(optional))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[cfg_attr(test, ts(optional))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activation: Option<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DeviceCard {
@@ -91,6 +103,7 @@ pub struct DeviceCard {
 }
 
 /// A coding agent a device hosts, and whether it can start there now (decision D111).
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HarnessBadge {
@@ -98,6 +111,7 @@ pub struct HarnessBadge {
     pub available: bool,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultNote {
@@ -106,48 +120,7 @@ pub struct VaultNote {
     pub modified: String,
 }
 
-/// Something that waits on the owner.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum InboxItem {
-    /// A tool call waits for a yes or no.
-    Approval {
-        id: String,
-        process: String,
-        agent: String,
-        tool: String,
-        summary: String,
-        reason: String,
-        task: Option<TaskRef>,
-        since: String,
-    },
-    /// A task ended asking the owner something.
-    Blocked { task: TaskRef, question: String, since: String },
-    /// A task stopped making progress, or its process died before it finished.
-    Stuck { task: TaskRef, state: String, note: String, since: String },
-    /// An alert the owner has not acknowledged.
-    Alert { key: String, level: String, message: String, since: String },
-    /// A machine or browser asks to join the hub (decision D93): admit it if its code is the one
-    /// on its screen.
-    /// `asker` is `machine` or `browser`.
-    Join { id: String, asker: String, name: String, system: String, from: String, code: String, expires: String },
-}
-
-impl InboxItem {
-    /// What identifies the item across refreshes.
-    pub fn key(&self) -> String {
-        match self {
-            InboxItem::Approval { id, .. } => format!("approval:{id}"),
-            // With when it began: a task that is answered and blocks again asks anew, even after
-            // the user dismissed its last question.
-            InboxItem::Blocked { task, since, .. } => format!("blocked:{}@{since}", task.id),
-            InboxItem::Stuck { task, since, .. } => format!("stuck:{}@{since}", task.id),
-            InboxItem::Alert { key, .. } => format!("alert:{key}"),
-            InboxItem::Join { id, .. } => format!("join:{id}"),
-        }
-    }
-}
-
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRef {
@@ -156,6 +129,7 @@ pub struct TaskRef {
 }
 
 /// A NyPi process connected to the board.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Process {
@@ -183,6 +157,7 @@ pub struct Process {
 }
 
 /// What a process is doing at this moment.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Step {
@@ -225,6 +200,7 @@ pub enum Step {
 
 /// The day so far, across all three planes (decision D107): the workers' audit logs, chat's
 /// turns, and the Principal's decisions.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Today {
@@ -253,6 +229,7 @@ pub struct Today {
     pub cost_week_average: f64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Upcoming {
@@ -261,6 +238,7 @@ pub struct Upcoming {
 }
 
 /// One task as a story: its header and its steps, oldest first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskDetail {
@@ -325,6 +303,7 @@ pub struct TaskDetail {
 }
 
 /// One step of a task's story.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum StoryStep {
@@ -368,6 +347,7 @@ pub enum StoryStep {
     Ended { at: String, status: String, text: String, answer: String },
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Tone {
@@ -379,6 +359,7 @@ pub enum Tone {
 }
 
 /// A row of the activity list: a task or a notable event, newest first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityRow {
@@ -396,6 +377,7 @@ pub struct ActivityRow {
 /// The whole program as a map (decision D65): every module, how they connect, and what each
 /// one is doing now. The service says what exists and its state; the page decides where to draw
 /// it.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Topology {
@@ -405,6 +387,7 @@ pub struct Topology {
 }
 
 /// A region of the map: modules that belong together.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopoGroup {
@@ -413,6 +396,7 @@ pub struct TopoGroup {
     pub note: String,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopoNode {
@@ -432,6 +416,7 @@ pub struct TopoNode {
     pub link: Option<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Fact {
@@ -440,6 +425,7 @@ pub struct Fact {
 }
 
 /// How a module is right now.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NodeState {
@@ -457,6 +443,7 @@ pub enum NodeState {
 }
 
 /// A connection: `from` acts on `to`.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopoEdge {
@@ -468,6 +455,7 @@ pub struct TopoEdge {
     pub active: bool,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EdgeKind {
@@ -484,6 +472,7 @@ pub enum EdgeKind {
 }
 
 /// What the owner asks the board to do.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Action {
@@ -516,8 +505,10 @@ pub enum Action {
     /// optionally from a place (decision D102): a folder on the hub, or on a connected device.
     Say {
         text: String,
+        #[cfg_attr(test, ts(optional))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
+        #[cfg_attr(test, ts(optional))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
     },
@@ -556,6 +547,7 @@ pub enum Action {
     },
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionResult {
@@ -568,6 +560,7 @@ pub struct ActionResult {
 // An event is made, serialized, and sent (or read and taken apart) at once; none is kept in a
 // collection, where the size of the largest variant would cost.
 #[allow(clippy::large_enum_variant)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum LiveEvent {
@@ -705,3 +698,6 @@ mod tests {
         assert_eq!(Usage::default().cache_hit_pct(), None);
     }
 }
+
+#[cfg(test)]
+mod contract;

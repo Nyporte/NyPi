@@ -58,7 +58,7 @@ pub(crate) async fn print_run(
                     }
                     None => break,
                 },
-                Some(alert) = crate::rpc::recv_alert(&mut alerts) => {
+                Some(alert) = nypi_hub::shell::recv_alert(&mut alerts) => {
                     if json {
                         println!("{}", serde_json::to_string(&RuntimeEvent::Alert { alert }).unwrap_or_default());
                     } else {

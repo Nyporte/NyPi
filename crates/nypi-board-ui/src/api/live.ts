@@ -5,7 +5,9 @@ import { useBoard } from "@/store";
 import { get, hello } from "./client";
 import type { LiveEvent, Now } from "./types";
 
-const EVENTS = ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd", "traces"] as const;
+/** Every server-sent event name the board uses, one per `LiveEvent` (src/api/contract.test.ts
+ * holds the two together). */
+export const EVENTS = ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd", "traces"] as const satisfies readonly LiveEvent["event"][];
 
 /** The conversation's length as the stream sends it (`CHAT_TURNS` on the board): one length
  * everywhere, so a read and the stream never swap 120 turns for 200 and back. */

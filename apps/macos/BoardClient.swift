@@ -1,27 +1,9 @@
 // NyPi.app's link to the local board (decision D103): the board's CSRF value (`/api/hello`), the
-// actions a notification's buttons send (`POST /api/action`, as `nypi_board_proto::Action`
-// serializes them), and the live stream (`/api/live?chat=1`, server-sent events) that tells the app
-// what waits on the user. The app authenticates as the board's own page does after its link was
+// actions a notification's buttons send (`POST /api/action`, `BoardAction` in BoardWire.swift),
+// and the live stream (`/api/live?chat=1`, server-sent events) that tells the app what waits on
+// the user. The app authenticates as the board's own page does after its link was
 // opened: with the `nypi_board` cookie, whose value is the token in `run/board.token`.
 import Foundation
-
-/// What the user answers from a notification. The JSON is exactly what the board's `Action` reads
-/// (`#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]`).
-enum BoardAction {
-    case approve(id: String)
-    case deny(id: String)
-    case admit(code: String, execOnly: Bool)
-    case refuse(code: String)
-
-    var json: [String: Any] {
-        switch self {
-        case .approve(let id): return ["action": "approve", "id": id]
-        case .deny(let id): return ["action": "deny", "id": id, "reason": NSNull()]
-        case .admit(let code, let execOnly): return ["action": "admit", "code": code, "execOnly": execOnly]
-        case .refuse(let code): return ["action": "refuse", "code": code]
-        }
-    }
-}
 
 final class BoardClient {
     let address: BoardAddress

@@ -52,7 +52,8 @@ what only the program knows (the page's files, embedded by `nypi-cli/build.rs`, 
 handed as a `Host`. `nypi-hub-proto` is used by `nypi-hub`, `nypi-board`, and `nypi-cli` and depends on nothing of
 NyPi.
 `nypi-vault` knows nothing of the runtime. `nypi-node` and `nypi-node-proto` depend on no model, session, or provider
-code, so they build for a phone. The board's page mirrors `nypi-board-proto` in TypeScript (`src/api/types.ts`)
+code, so they build for a phone. The board's page reads `nypi-board-proto` through TypeScript declarations generated from it (`src/api/generated.ts`,
+re-exported by `src/api/types.ts`; decision D123)
 and reaches the board only through its API.
 
 Notable module folders:
@@ -64,6 +65,7 @@ Notable module folders:
 | `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `traces.rs` (the causal graph across the planes), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
+| `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `worker_only.rs` (the worker alone), `three_planes.rs` (chat, the Principal, and the workers); `rpc.rs` is its stdio |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, how machines reach the hub), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `peer.rs`, `heartbeat.rs` |
 | `nypi-hub/src/` (devices) | `instance.rs` (what this machine is), `pairing.rs` (the register, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`) |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
@@ -449,7 +451,7 @@ the conversation's pump (§4.8).
   (`run_once.rs`, which the commands run by name also use: `nypi tasks resume`, `nypi dmn run`, `nypi specialists run`,
   `nypi goals review` without a hub).
 - **RPC**: `nypi rpc` (or `--mode rpc`) reads JSONL commands on stdin and writes responses and events on stdout
-  (`nypi-hub/src/rpc.rs`), following Pi's RPC mode command for command (prompting with `streamingBehavior`, steering,
+  (`nypi-hub/src/rpc.rs`, the stdio of the hub's protocol shell), following Pi's RPC mode command for command (prompting with `streamingBehavior`, steering,
   queues, models and thinking levels, compaction, retries, session stats and switching, the session tree, the user's
   `bash`, `export_html`; decisions D16, D48 to D53). Events are NyPi's `AgentEvent`s as JSON plus `alert`, compaction
   and retry events, `approval_request` (answered with `approval_response`), and `agent_settled` with the status,
@@ -465,8 +467,15 @@ a model, thinking level, tool set, or session given on the command line, and `--
 else goes through the hub. `--on <device> --at <folder>` works through the hub only.
 
 **One command language** (decision D72, `nypi-hub/src/protocol.rs`). A command record becomes a typed `HubCommand`
-once, where it arrives, and both conversation loops (`rpc.rs`, the worker alone, and `chat_loop.rs`, with chat in
-front) match on it, so a command cannot go missing from one. The runtime's own commands (models, thinking levels,
+once, where it arrives, and one protocol shell handles it (`nypi-hub/src/shell/`, decision D123), whatever runs
+behind it: parsing a line and the response envelope (`data` only when there is some), the approvals waiting on the
+user (shown and resolved under the Inspector's id), alerts and memory hints, drafts (`typing`, published as the
+thread's front end), join answers (`/admit`, `/refuse`, acted on at once), what a slash or `!` command came to, what
+reflections said, and the queue of prompts that are not the user's words. What differs is behind a `Planes` trait with
+two kinds: the worker alone (`worker_only.rs`: between runs the runtime is the shell's; a job or the user's `bash`
+owns it while it runs and hands it back, and the commands a run cannot take are refused in the run's words) and chat,
+the Principal, and the workers (`three_planes.rs`: nothing waits, the runtime's commands and `bash` run on the worker
+once it is idle). One test sends both kinds the shell's commands and requires the same answers. The runtime's own commands (models, thinking levels,
 compaction, the session tree, statistics, export, queue modes) are one `RuntimeCommand::run`. What an interface says
 beyond Pi's records is in `nypi-hub-proto` (decision D79): the `attach` line with its `AmbientFocus` (and, since
 decision D122, `follows: false` for a connection that only speaks, the board's: it gets no records and no approvals
@@ -571,8 +580,9 @@ whichever folder or device it was opened at, and every record reaches every inte
   so a resume or a fired schedule goes back there.
 - **Threads.** A `Thread` (`daemon/threads.rs`) is one runtime put to work with its record stream and command stream,
   in one of three roles: the conversation (`Role::Conversation`), the one thread of a terminal's own hub
-  (`Role::Local`), or a job nobody is talking to (`Role::Job`, §4.7). A conversation or local thread runs the chat
-  loop when a known chat model is set, and the worker-only loop otherwise; a job always runs the worker alone.
+  (`Role::Local`), or a job nobody is talking to (`Role::Job`, §4.7). Every thread runs the protocol shell; behind it
+  a conversation or local thread has the three planes when a known chat model is set, and the worker alone
+  otherwise; a job always has the worker alone.
 - **What else is going on.** `<active_tasks>` (`active_tasks.rs`) lists, from the ledger, what is worked on besides
   this run (a task beside it, a job a schedule started, a run in another program) with where each works, what it waits
   on, and its workspace, and what ended in the last six hours: eight lines at most.
@@ -975,8 +985,8 @@ or `dailyTokens` (300,000) tokens a day. Idle is read from the ledger, so it hol
 
 #### 4.2.7 Without a chat model
 
-Without `chat.model` (or with `--no-chat`), one agent does everything: the conversation's thread runs the worker-only
-protocol loop of `rpc.rs` on its runtime, messages go straight to it, schedules and goal reviews run as tasks, and
+Without `chat.model` (or with `--no-chat`), one agent does everything: the conversation's thread runs the protocol
+shell with the worker alone behind it (`shell/worker_only.rs`), messages go straight to it, schedules and goal reviews run as tasks, and
 delegation, approvals, notices, and the ledger work as described here. A job is always this way.
 
 <a id="self-modifying-prompt"></a>
@@ -1827,7 +1837,17 @@ supervisor is installed and alive; the hub's heartbeat it reads itself.
   so `nypi devices remove` ends it at once.
 - **The page** (decision D107) is a React + TypeScript app in `crates/nypi-board-ui` (Vite, Tailwind, zustand,
   react-markdown without raw HTML, motion in CSS only, charts drawn as SVG by the page, fonts bundled), built by `scripts/build-board.sh` into
-  flat files that `nypi` embeds at compile time. Its types mirror `nypi-board-proto` (`src/api/types.ts`). The
+  flat files that `nypi` embeds at compile time. Its types are generated from `nypi-board-proto` (decision D123): the
+  crate derives `ts-rs` only in its tests (its dependencies stay serde and serde_json), and
+  `cargo test -p nypi-board-proto` renders every wire type into `src/api/generated.ts` and fails when the checked-in
+  file differs (`NYPI_BLESS_CONTRACT=1` writes it again); a second check fails when a public type of the crate is
+  reached by none of the roots. A golden fixture (`crates/nypi-board-proto/contract/golden.json`) holds examples of
+  `Now` with every inbox kind, every `LiveEvent`, `Action`, `Step`, and `StoryStep`, traces, chat turns, and
+  settings: Rust reads and writes each back unchanged and requires every tag of each enum to appear; its mirror
+  `src/api/golden.ts` (`satisfies` the generated types) makes `tsc` check it; vitest runs it through the page's own
+  code; and `scripts/check-macos-contract.sh` runs NyPi.app's Foundation-only reading and writing
+  (`apps/macos/BoardWire.swift`) against it. An inbox item carries its key (`key`, from `InboxItem::key`, read back
+  without it), so the page acknowledges and NyPi.app notifies by the one key; an alert names its record `record`. The
   policy allows only the page's own scripts, styles, and fonts (`font-src 'self'`), so nothing it uses may inject a
   `<style>` element or evaluate code.
 
@@ -2054,3 +2074,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D120 | Lighter everywhere work runs: chat's first reply records its recalls after it, as one write; the model client keeps connections ten minutes and opens them while the user types (`nypi_ai::warm`, the board's `typing` action); a task's start is one ledger write; runtimes share one open vault and one parsed model catalog; the audit log keeps each message once; the board's snapshot names flights without their words, its chat view and stories are built once per state of their files and shared, sessions are parsed once per state, audit windows seek by marks, raw events parse only their sources, and the day and the week's cost hold only what they count; the task, activation, and waterfall views draw again only what changed | A review of the page, the board, and the hub, checked against the code: fsyncs (2–6 ms each on this Mac) before chat's first request; a new TLS handshake after 90 s idle; up to five synced ledger writes and a fresh vault index read per task; each tool result written four or five times (a 103 MB day); every snapshot carrying the reply so far, sent up to five times a second; the chat view (25–46 ms) and running stories rebuilt per page; whole day files (43–103 MB) read for each window; nine files parsed under a lock each hour; the task page drawn again at each word; principles A1, A5 | A writer task for every log with one sync per batch (most writes are now batched or off the reply's path); an Aho-Corasick scrubber (secrets are few); per-subscriber streams computed by a shared publisher task (the shared caches give the same result with less change) |
 | D121 | One read model for everything that reports on the planes (`nypi-core/src/read_model/`): every plane writes the causal trace a record belongs to (`trace_id` on chat turns, triggers, activations' `created` events, index lines, and decisions, task briefs and the ledger's `campaign`, and stimuli, all `serde(default)`), and a direct task's answer is marked with its delivery's id (`Stimulus::direct`); one causal graph, built from the explicit links and, where those are gone, the written trace, read by the board, `inspect_system`, and `nypi trace <c-…|a-…|t-…>`, with the time-and-headline match of direct deliveries kept only for logs written before; one economics (chat's turns, the Principal's journal, the workers' audit calls) and one cache hit rate, `cache_read / (input + cache_read + cache_write)`, in the core, the wire type, and the page; and one `ReadCache`, owned by the reader (the board, the conversation, a command, a test), bounded, and dropped with it, in place of the process-wide caches of the audit files, their marks, the model costs, the board's views, and the sessions | Principles A1, A4, and A2: three trace builders (the board's, `inspect_system`'s, the pulse chain) and four economics (the board's day, telemetry, `inspect_system`, the scorecard's audit read) had drifted: Lucia's own `inspect_system` gave a different cache hit rate from the board's for the same hours (it counted cache writes, the board did not), `inspect_system` and the scorecard parsed whole days of the audit log at every call, a direct task's answer was found by a five-second window and a substring of its headline, and caches held by the process outlived the board or test that filled them and were kept apart by path checks | A trace store written beside the logs (D107's reasons stand: a second record to keep in step); one trace id per pulse instead (pulses already chain; the planes' records are what the user's question follows); making the core depend on the board's wire crate for one formula (it would invert the layering); keeping the caches process-wide with a reset for tests (state outliving its owner is the defect) |
 | D122 | The board is a crate of its own, `nypi-board` (`nypi-hub` <- `nypi-board` <- `nypi-cli`), handed a `Host` (the page's files, still embedded by `nypi-cli/build.rs`, and the supervisor's liveness); the owner-only sockets are bound by `nypi_hub::owner_socket`. A plane that writes a record the board shows sends a hint over its process's board link (`LinkUp::LogCommitted`, through the bounded queue, dropped when full); the board's streams read what a hint names at once and look at the logs themselves only every five seconds, and one trace feed sends the summaries that changed (`LiveEvent::Traces`, scrubbed), which the page puts in place in its trace index instead of reading up to 400 traces again whenever a plane moved. The user's messages and drafts go over one connection to the hub the board keeps, attached as a speaker (`follows: false`: no records back, not counted as somebody reading), moved between places with the `focus` line, opened again after the hub restarts | Principles A1 and A5: the board's 10,700 lines were compiled into the program's crate with the terminal, the supervisor, and the updater; every open stream stat-polled the planes' logs every 0.9 s; the Live view turned the snapshot's counters into a key (`tracePace`) so that each plane's step re-read up to 400 traces and compared them as JSON in the browser; and each message and each pause in typing opened, greeted, and closed a connection to the hub. Holding one ordinary interface open would have muted the notices nobody saw (the hub counts attached interfaces as someone reading), hence the speaker | The board needs its own process boundary from the hub (a remote board), or hints prove unreliable enough that the look must be fast again; the page needs traces the feed's window does not hold |
+| D123 | One protocol shell for every thread of the hub (`nypi-hub/src/shell/`): it parses lines, answers in Pi's envelope (`data` only when there is some), shows and resolves approvals under the Inspector's id, sends alerts, memory hints, and reflections, publishes drafts as the thread's front end, answers join requests at once, turns a slash or `!` command's outcome into its response, and queues prompts that are not the user's words; what depends on the planes is behind a `Planes` trait with two kinds, the worker alone (the runtime owned by the run while it runs, the run's refusals kept word for word) and chat with the Principal and the workers. `rpc.rs` is the shell's stdio; `chat_loop.rs` is gone. The board's wire types are the page's types by construction: `ts-rs`, derived only in `nypi-board-proto`'s tests, renders them into `nypi-board-ui/src/api/generated.ts`, which `cargo test` keeps current; a golden fixture is read back unchanged by Rust, type-checked by `tsc`, run through the page's code by vitest, and read by NyPi.app's `BoardWire.swift` in `scripts/check-macos-contract.sh`; an inbox item carries its `key`, and an alert's own id is `record` | Principles A1 and A5: two loops of about 600 lines each held the same mechanics (envelopes, approvals, hints, drafts, joins, sourced prompts), so every protocol change was made twice and had already drifted (envelope `data: null` against none, a draft published as `rpc` from the hub, three answers to an admin line); the page's 1,000-line hand mirror and NyPi.app's own key derivation let `cargo test` and `tsc` pass while a renamed field or a new variant broke at run time, and did (NyPi.app keyed blocked tasks without their start, the page dismissed alerts under a key the board did not check) | A second codegen at build time (a build script and a dependency in the shipped binary for what only tests need); JSON Schema with a validator in the page (a runtime cost and a third description of the same types); keeping the two loops and testing them for parity only (the parity test is kept, but it cannot make one change reach both) |

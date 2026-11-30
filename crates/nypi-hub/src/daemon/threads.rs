@@ -130,11 +130,11 @@ impl Thread {
         let serving = match chat {
             Some(_) => tokio::spawn(async move {
                 let options = nypi_core::chat::ChatOptions::default();
-                crate::chat_loop::serve(runtime, inbox, out, channel, interrupted, options).await
+                crate::shell::three_planes::serve(runtime, inbox, out, channel, interrupted, options).await
             }),
             None => tokio::spawn(async move {
                 let first: Vec<Job> = interrupted.into_iter().map(|task| Job::Resume(task.id)).collect();
-                crate::rpc::serve_as(runtime, inbox, out, channel, first).await
+                crate::shell::worker_only::serve(runtime, inbox, out, channel, first).await
             }),
         };
         Thread {

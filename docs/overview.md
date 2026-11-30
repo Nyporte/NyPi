@@ -60,9 +60,9 @@ flowchart LR
 | **nypi-vault** | 持久化存储层：追加写 JSONL 增量折叠器 `Folded<S>`、情景记忆库、自带 Markdown 金库与双向链接检索索引、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber` | `crates/nypi-vault/src/lib.rs` |
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
 | **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector.rs` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
-| **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、前后端协议循环 `chat_loop.rs` / `rpc.rs`、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度 | `crates/nypi-hub/src/lib.rs` |
+| **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度 | `crates/nypi-hub/src/lib.rs` |
 | **nypi-board** | Web 看板服务（D122，自 `nypi-cli` 拆出的独立库）：HTTP 接口、实时流（SSE）、用户操作、读取各平面落盘记录、变化轨迹推送 `feed.rs`、与 Hub 的复用对话连接 `talk.rs`；页面静态文件与 supervisor 存活探测由 `nypi-cli` 以 `Host` 注入 | `crates/nypi-board/src/lib.rs` |
-| **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/types.ts` 镜像通信结构） | `crates/nypi-board-ui/src/main.tsx` |
+| **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/generated.ts` 由 `cargo test -p nypi-board-proto` 从 Rust 类型生成并检查漂移，黄金样例 `contract/golden.json` 由 Rust、`tsc`/vitest 与 NyPi.app 的 Swift 检查共同校验，D123） | `crates/nypi-board-ui/src/main.tsx` |
 | **nypi-eval** | 离线沙盒评测框架：内置本地故障注入 HTTP 服务器 `FaultServer`，客观检查磁盘与请求结果，支持单层 Worker 与 `--three-planes` 三层全链路评测 | `crates/nypi-eval/src/lib.rs` |
 | **nypi-cli** | 最终生成单一 `nypi` 二进制文件：包含行终端、Ratatui 全屏 `--tui`、后台守护 `supervisor` 及全部管理子命令；`nypi board` 运行 `nypi-board`，并通过 `build.rs` 内嵌页面文件交给它 | `crates/nypi-cli/src/main.rs` |
 
@@ -365,6 +365,12 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **增量轨迹推送**：带 `traces=1` 的实时流会收到 `traces` 事件，只含变化的轨迹摘要（完整、经 `Board::scrub` 脱敏），以及已消失但未过期的轨迹 ID（如在飞的轮次变成正式记录）。看板为所有页面只读取一次（168 小时窗口，提示、Chat 轮次起止或文件变化后 250 毫秒），与上次比较后只发差异；流落后时发 `resync`。
 - **页面不再整表重取**：Live 视图去掉 `tracePace`，打开时读取一次轨迹列表，此后在页面的轨迹索引（`lib/traceIndex.ts`）中按 ID 与轮次原地更新，未变的摘要保持同一对象；仅在实时流重连或 `resync` 时重读。Traces 页把同样的变化叠加到按筛选读到的列表上（不再满足筛选的移出、新的按时间插入），只有在搜索词可能匹配新轨迹时才重读。
 - **复用的 Hub 对话连接**：看板的 `say` 与 `typing` 不再每次新建、握手、关闭一条连接，而是走看板持有的一条连接（`talk.rs`）：首次需要时以发言者身份接入（`follows: false`：不回传对话记录与审批，不算作“有人在看”，因此无人看到的结果仍会通过通知箱送达），Hub 重启后下次写入发现断开即自动重连；带地点的消息先用协议原有的 `focus` 行切换焦点（Hub 照常校验），无地点的消息切回 Hub 自己的目录。
+
+### 2o. 统一协议外壳与看板契约校验（D123）
+- **一个协议外壳**：`nypi-hub/src/shell/` 取代原来各约 600 行、彼此重复的 `rpc.rs` 与 `chat_loop.rs` 两个循环。命令解析与响应格式（仅在有数据时带 `data`）、审批的显示与关闭、提醒与记忆提示、草稿（按线程的前端发布）、加入应答、斜杠与 `!` 命令的结果、反思与非用户提示的排队，都只在 `shell/mod.rs` 实现一次；随平面而异的部分在 `Planes` 之后：单 worker（`worker_only.rs`，运行期间由运行持有 runtime，结束后交回，运行中拒绝的命令沿用原话）与三平面（`three_planes.rs`）。`rpc.rs` 只剩 stdio。一个测试把外壳的命令同时发给两种平面，要求回答完全一致。
+- **生成的看板类型**：`nypi-board-proto` 只在测试中派生 `ts-rs`（发布依赖仍只有 serde 与 serde_json），`cargo test` 生成 `nypi-board-ui/src/api/generated.ts` 并在其过期时失败（`NYPI_BLESS_CONTRACT=1` 重新写出）；`types.ts` 只做转出口，不再手写镜像。
+- **黄金样例**：`contract/golden.json` 覆盖 `Now`（全部收件箱类型）、全部 `LiveEvent`、`Action`、`Step`、`StoryStep`、轨迹与聊天轮次等；Rust 必须原样读写并覆盖每个枚举标签，`golden.ts` 经 `satisfies` 交给 `tsc` 检查，vitest 用页面自己的代码处理它，`scripts/check-macos-contract.sh` 让 NyPi.app 的 `BoardWire.swift`（仅 Foundation）读写它。
+- **收件箱键由 Rust 给出**：每个收件箱项携带 `key`（来自 `InboxItem::key`，缺失时仍可读取），页面确认与 NyPi.app 通知都用它；告警自身的记录号改名为 `record`。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

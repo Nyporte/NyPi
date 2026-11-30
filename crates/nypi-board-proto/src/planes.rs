@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::TaskNode;
 
 /// The chat module and the Principal, as the home screen shows them.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Planes {
@@ -14,6 +15,7 @@ pub struct Planes {
     pub principal: PrincipalCard,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatCard {
@@ -34,6 +36,7 @@ pub struct ChatCard {
 }
 
 /// What a plane is doing this moment, as its process reports it to the board (decision D88).
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlaneLive {
@@ -63,6 +66,7 @@ pub struct PlaneLive {
 }
 
 /// One tool call of a plane's or a task's reply under way (decision D101).
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ToolLive {
@@ -137,6 +141,7 @@ impl PlaneLive {
 /// How much of the reply's end `tail` keeps.
 pub const TAIL_CHARS: usize = 600;
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrincipalCard {
@@ -155,6 +160,7 @@ pub struct PrincipalCard {
 }
 
 /// One activation, in brief.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivationCard {
@@ -170,6 +176,7 @@ pub struct ActivationCard {
 }
 
 /// A goal with the tasks that serve it, for the home screen's tree (decision D85).
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GoalGroup {
@@ -178,6 +185,7 @@ pub struct GoalGroup {
     pub tasks: Vec<TaskNode>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GoalCard {
@@ -198,6 +206,7 @@ pub struct GoalCard {
 }
 
 /// `/api/chat`: the conversation as chat's turns, oldest first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatView {
@@ -208,6 +217,7 @@ pub struct ChatView {
 }
 
 /// One turn of chat's, step by step.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatTurn {
@@ -250,6 +260,7 @@ pub struct ChatTurn {
 }
 
 /// One thing beneath a chat reply that opens in the inspector (decision D114).
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TurnAttachment {
@@ -266,6 +277,7 @@ pub enum TurnAttachment {
 }
 
 /// What the Principal asked chat to tell the owner.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StimulusView {
@@ -281,6 +293,7 @@ pub struct StimulusView {
 }
 
 /// A note, file, or link the Principal attached to what chat tells the user.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ArtifactView {
@@ -290,6 +303,7 @@ pub struct ArtifactView {
     pub target: String,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatToolCall {
@@ -303,6 +317,7 @@ pub struct ChatToolCall {
 }
 
 /// What chat handed up, and the activation it became.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SignalPill {
@@ -312,6 +327,7 @@ pub struct SignalPill {
 }
 
 /// `/api/principal`: the stack and queue now, and every activation, newest first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrincipalView {
@@ -319,6 +335,7 @@ pub struct PrincipalView {
     pub activations: Vec<ActivationRow>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivationRow {
@@ -343,6 +360,7 @@ pub struct ActivationRow {
 }
 
 /// `/api/activation/:id`: one activation, step by step.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivationDetail {
@@ -357,6 +375,7 @@ pub struct ActivationDetail {
 }
 
 /// An activation's briefing pack: the plans, notes, memories, and assets put before it.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BriefingView {
@@ -364,6 +383,7 @@ pub struct BriefingView {
     pub items: Vec<BriefingItemView>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BriefingItemView {
@@ -378,6 +398,7 @@ pub struct BriefingItemView {
 }
 
 /// One step of an activation's story.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ActivationStep {
@@ -442,6 +463,7 @@ pub enum ActivationStep {
 }
 
 /// `/api/vault`: the goals, and the notes of the vault by folder.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultView {
@@ -449,6 +471,7 @@ pub struct VaultView {
     pub folders: Vec<VaultFolder>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultFolder {
@@ -457,6 +480,7 @@ pub struct VaultFolder {
 }
 
 /// `/api/vault?path=…`: one note.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultNoteText {
@@ -466,6 +490,7 @@ pub struct VaultNoteText {
 }
 
 /// A note a task works under, as it reads now.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PinnedNote {

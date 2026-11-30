@@ -7,7 +7,7 @@ import { ArrowUpRight, Check, Globe, Laptop, MessageSquareReply, ShieldAlert, Tr
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { act } from "@/api/client";
-import { inboxKey, type InboxItem } from "@/api/types";
+import type { InboxItem } from "@/api/types";
 import { ago, until } from "@/lib/format";
 import { isComposing } from "@/lib/keys";
 import { useNowTick } from "@/lib/useApi";
@@ -223,7 +223,7 @@ function Join({ item, highlight }: { item: Extract<InboxItem, { kind: "join" }>;
 function TaskAsk({ item, onAnswer, onDismiss }: { item: Extract<InboxItem, { kind: "blocked" | "stuck" }>; onAnswer?: (text: string) => void; onDismiss: () => void }) {
   const blocked = item.kind === "blocked";
   const dismiss = async () => {
-    const result = await act({ action: "acknowledge", key: inboxKey(item) }, { quiet: true });
+    const result = await act({ action: "acknowledge", key: item.key }, { quiet: true });
     if (result.ok) onDismiss();
     else toastError(result.message || "That did not work");
   };
@@ -293,7 +293,7 @@ export function NeedsYou({ items: all, onAnswer }: { items: InboxItem[]; onAnswe
   const [params] = useSearchParams();
   // A dismissed task goes at once, not with the next snapshot.
   const [gone, setGone] = useState<string[]>([]);
-  const items = all.filter((item) => !gone.includes(inboxKey(item)));
+  const items = all.filter((item) => !gone.includes(item.key));
   if (!items.length) return null;
   // Answers first; what can wait for a glance after.
   const order = { approval: 0, join: 1, blocked: 2, stuck: 3, alert: 4 } as const;
@@ -308,7 +308,7 @@ export function NeedsYou({ items: all, onAnswer }: { items: InboxItem[]; onAnswe
       </div>
       <div className="space-y-3">
           {sorted.map((item) => {
-            const key = inboxKey(item);
+            const key = item.key;
             const hl = marked(item, params);
             switch (item.kind) {
               case "approval":

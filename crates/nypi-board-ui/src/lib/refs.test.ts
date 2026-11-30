@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { StoryStep } from "@/api/types";
 import { citedStep, citeOf, citedRefs, linkCitations, pickCitedTask, splitRefs, stepRefs, taskIdsIn } from "./refs";
 
-const tool = (output: string | null): StoryStep => ({ kind: "tool", at: "", callId: "", name: "read", summary: "", arguments: "", output, truncated: false, isError: false, durationMs: null });
+const tool = (output: string | null): StoryStep => ({ kind: "tool", at: "", callId: "", name: "read", summary: "", arguments: "", output, truncated: false, isError: false, durationMs: null, device: null });
 
 describe("refs", () => {
   it("cites a tool step by its mark, else by its place", () => {

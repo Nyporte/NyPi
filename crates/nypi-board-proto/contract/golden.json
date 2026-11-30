@@ -1,0 +1,1347 @@
+{
+  "Now": [
+    {
+      "inbox": [
+        {
+          "key": "approval:ap-1",
+          "kind": "approval",
+          "id": "ap-1",
+          "process": "p1",
+          "agent": "lucia",
+          "tool": "bash",
+          "summary": "rm -rf build/",
+          "reason": "deletes files",
+          "task": {
+            "id": "t1",
+            "goal": "Clean the build"
+          },
+          "since": "2026-11-30T09:00:00Z"
+        },
+        {
+          "key": "blocked:t2@2026-11-30T09:01:00Z",
+          "kind": "blocked",
+          "task": {
+            "id": "t2",
+            "goal": "Book the venue"
+          },
+          "question": "Which date?",
+          "since": "2026-11-30T09:01:00Z"
+        },
+        {
+          "key": "stuck:t3@2026-11-30T09:02:00Z",
+          "kind": "stuck",
+          "task": {
+            "id": "t3",
+            "goal": "Index the vault"
+          },
+          "state": "interrupted",
+          "note": "Its process ended before the task did.",
+          "since": "2026-11-30T09:02:00Z"
+        },
+        {
+          "key": "alert:s1:3",
+          "kind": "alert",
+          "record": "s1:3",
+          "level": "warning",
+          "message": "The disk is nearly full.",
+          "since": "2026-11-30T09:03:00Z"
+        },
+        {
+          "key": "join:j1",
+          "kind": "join",
+          "id": "j1",
+          "asker": "machine",
+          "name": "studio",
+          "system": "macOS 15",
+          "from": "192.0.2.10",
+          "code": "482913",
+          "expires": "2026-11-30T09:14:00Z"
+        }
+      ],
+      "processes": [
+        {
+          "id": "p1",
+          "pid": 4242,
+          "frontEnd": "telegram",
+          "agent": "lucia",
+          "model": "provider/model-a",
+          "cwd": "~/site",
+          "sessionId": "s-1",
+          "connectedAt": "2026-11-30T08:00:00Z",
+          "task": {
+            "id": "t1",
+            "goal": "Clean the build"
+          },
+          "step": {
+            "kind": "tool",
+            "since": "2026-11-30T09:00:03Z",
+            "name": "bash",
+            "summary": "cargo build"
+          },
+          "contextTokens": 18000,
+          "contextWindow": 200000,
+          "runCost": 0.02,
+          "runStarted": "2026-11-30T09:00:00Z",
+          "dropped": 0
+        },
+        {
+          "id": "p2",
+          "pid": 4243,
+          "frontEnd": "cli",
+          "agent": "lucia",
+          "model": "provider/model-a",
+          "cwd": "~",
+          "sessionId": "s-2",
+          "connectedAt": "2026-11-30T08:30:00Z",
+          "task": null,
+          "step": {
+            "kind": "idle"
+          },
+          "contextTokens": 0,
+          "contextWindow": 200000,
+          "runCost": 0.0,
+          "runStarted": null,
+          "dropped": 2
+        }
+      ],
+      "today": {
+        "done": 4,
+        "blocked": 1,
+        "failed": 0,
+        "continuing": 1,
+        "toolCalls": 52,
+        "toolFailures": 2,
+        "retries": 1,
+        "retriesRecovered": 1,
+        "tokensIn": 40000,
+        "tokensOut": 3000,
+        "cacheReadTokens": 120000,
+        "cacheWriteTokens": 8000,
+        "cost": 0.42,
+        "chatCost": 0.05,
+        "principalCost": 0.12,
+        "workerCost": 0.25,
+        "cacheHitPct": 71.42857142857143,
+        "errors": 2,
+        "costWeekAverage": 0.38
+      },
+      "upcoming": [
+        {
+          "at": "2026-11-30T18:00:00Z",
+          "label": "Daily review"
+        }
+      ],
+      "graph": [
+        {
+          "id": "t1",
+          "goal": "Clean the build",
+          "state": "running",
+          "depth": 0,
+          "place": "~/site",
+          "workspace": "20-tasks/t1",
+          "process": "p1",
+          "goalId": "g1",
+          "activation": "a-7"
+        },
+        {
+          "id": "t4",
+          "goal": "Check the cache",
+          "state": "waiting",
+          "depth": 1,
+          "place": "laptop ~/site",
+          "waits": "a schedule"
+        }
+      ],
+      "devices": [
+        {
+          "name": "laptop",
+          "kind": "computer",
+          "system": "macOS 15",
+          "version": "0.4.0",
+          "connected": true,
+          "since": "2026-11-30T08:00:00Z",
+          "tools": [
+            "bash",
+            "read"
+          ],
+          "paired": [
+            "node"
+          ],
+          "running": 1,
+          "harnesses": [
+            {
+              "name": "agy",
+              "available": true
+            }
+          ]
+        }
+      ],
+      "vault": [
+        {
+          "path": "00-inbox/idea.md",
+          "modified": "2026-11-30T08:55:00Z"
+        }
+      ],
+      "planes": {
+        "chat": {
+          "on": true,
+          "model": "provider/model-a",
+          "lastAt": "2026-11-30T09:00:00Z",
+          "lastSaid": "clean the build",
+          "lastReply": "On it.",
+          "turnsToday": 6,
+          "readsToday": 3,
+          "timeoutsToday": 0,
+          "signalsToday": 1,
+          "live": null
+        },
+        "principal": {
+          "on": true,
+          "model": "provider/model-b",
+          "active": {
+            "id": "a-7",
+            "priority": "P0 User",
+            "kind": "userSignal",
+            "topic": "clean the build",
+            "steps": 2,
+            "created": "2026-11-30T09:00:00Z"
+          },
+          "suspended": [],
+          "queued": [],
+          "decisionsToday": 3,
+          "costToday": 0.12,
+          "live": {
+            "plane": "principal",
+            "id": "a-7",
+            "step": "Calling start_task",
+            "tail": "",
+            "at": "",
+            "origin": "",
+            "model": "",
+            "startedAt": "",
+            "thinking": "",
+            "thinkingNow": false,
+            "text": "",
+            "tools": [],
+            "seq": 0
+          }
+        }
+      },
+      "campaigns": [
+        {
+          "goal": {
+            "id": "g1",
+            "term": "short",
+            "text": "Ship the site",
+            "done": false,
+            "due": "2026-12-05",
+            "next": "Clean the build",
+            "project": "10-projects/site",
+            "plan": "10-projects/site/plan.md",
+            "tasks": 3,
+            "lastTask": "t1"
+          },
+          "tasks": [
+            {
+              "id": "t1",
+              "goal": "Clean the build",
+              "state": "running",
+              "depth": 0,
+              "place": "~/site"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "InboxItem": [
+    {
+      "key": "approval:ap-1",
+      "kind": "approval",
+      "id": "ap-1",
+      "process": "p1",
+      "agent": "lucia",
+      "tool": "bash",
+      "summary": "rm -rf build/",
+      "reason": "deletes files",
+      "task": {
+        "id": "t1",
+        "goal": "Clean the build"
+      },
+      "since": "2026-11-30T09:00:00Z"
+    },
+    {
+      "key": "blocked:t2@2026-11-30T09:01:00Z",
+      "kind": "blocked",
+      "task": {
+        "id": "t2",
+        "goal": "Book the venue"
+      },
+      "question": "Which date?",
+      "since": "2026-11-30T09:01:00Z"
+    },
+    {
+      "key": "stuck:t3@2026-11-30T09:02:00Z",
+      "kind": "stuck",
+      "task": {
+        "id": "t3",
+        "goal": "Index the vault"
+      },
+      "state": "interrupted",
+      "note": "Its process ended before the task did.",
+      "since": "2026-11-30T09:02:00Z"
+    },
+    {
+      "key": "alert:s1:3",
+      "kind": "alert",
+      "record": "s1:3",
+      "level": "warning",
+      "message": "The disk is nearly full.",
+      "since": "2026-11-30T09:03:00Z"
+    },
+    {
+      "key": "join:j1",
+      "kind": "join",
+      "id": "j1",
+      "asker": "machine",
+      "name": "studio",
+      "system": "macOS 15",
+      "from": "192.0.2.10",
+      "code": "482913",
+      "expires": "2026-11-30T09:14:00Z"
+    }
+  ],
+  "Step": [
+    {
+      "kind": "idle"
+    },
+    {
+      "kind": "waiting",
+      "since": "2026-11-30T09:00:00Z"
+    },
+    {
+      "kind": "thinking",
+      "since": "2026-11-30T09:00:01Z"
+    },
+    {
+      "kind": "writing",
+      "since": "2026-11-30T09:00:02Z",
+      "tail": "Done: the build"
+    },
+    {
+      "kind": "tool",
+      "since": "2026-11-30T09:00:03Z",
+      "name": "bash",
+      "summary": "cargo build"
+    },
+    {
+      "kind": "retrying",
+      "since": "2026-11-30T09:00:04Z",
+      "attempt": 1,
+      "maxAttempts": 3,
+      "delayMs": 2000,
+      "error": "overloaded"
+    },
+    {
+      "kind": "compacting",
+      "since": "2026-11-30T09:00:05Z",
+      "reason": "the context is full"
+    },
+    {
+      "kind": "approval",
+      "since": "2026-11-30T09:00:06Z",
+      "id": "ap-1",
+      "tool": "bash"
+    }
+  ],
+  "StoryStep": [
+    {
+      "kind": "prompt",
+      "at": "2026-11-30T09:00:00Z",
+      "text": "Clean the build",
+      "from": "principal"
+    },
+    {
+      "kind": "said",
+      "at": "2026-11-30T09:00:10Z",
+      "model": "provider/model-a",
+      "text": "Cleaning.",
+      "thinking": "Check first.",
+      "tokensIn": 1200,
+      "tokensOut": 40,
+      "cost": 0.0021,
+      "error": null
+    },
+    {
+      "kind": "said",
+      "at": "2026-11-30T09:00:11Z",
+      "model": "provider/model-a",
+      "text": "",
+      "thinking": "",
+      "tokensIn": 0,
+      "tokensOut": 0,
+      "cost": 0.0,
+      "error": "overloaded"
+    },
+    {
+      "kind": "tool",
+      "at": "2026-11-30T09:00:12Z",
+      "callId": "c1",
+      "name": "bash",
+      "summary": "ls build",
+      "arguments": "{\n  \"command\": \"ls build\"\n}",
+      "output": "a.o\nb.o",
+      "truncated": false,
+      "isError": false,
+      "durationMs": 35,
+      "device": null
+    },
+    {
+      "kind": "tool",
+      "at": "2026-11-30T09:00:13Z",
+      "callId": "c2",
+      "name": "read",
+      "summary": "notes.md",
+      "arguments": "{}",
+      "output": null,
+      "truncated": false,
+      "isError": false,
+      "durationMs": null,
+      "device": "laptop"
+    },
+    {
+      "kind": "steer",
+      "at": "2026-11-30T09:00:14Z",
+      "text": "Keep the cache."
+    },
+    {
+      "kind": "review",
+      "at": "2026-11-30T09:00:15Z",
+      "activation": "a-7",
+      "accepted": true,
+      "summary": "The build folder is clean."
+    },
+    {
+      "kind": "note",
+      "at": "2026-11-30T09:00:16Z",
+      "tone": "warning",
+      "title": "Retried",
+      "detail": "The provider was overloaded."
+    },
+    {
+      "kind": "child",
+      "at": "2026-11-30T09:00:17Z",
+      "task": {
+        "id": "t4",
+        "goal": "Check the cache"
+      },
+      "state": "done"
+    },
+    {
+      "kind": "ended",
+      "at": "2026-11-30T09:00:18Z",
+      "status": "done",
+      "text": "Done.",
+      "answer": "The build folder is clean [t1]."
+    }
+  ],
+  "Tone": [
+    "plain",
+    "good",
+    "warning",
+    "bad"
+  ],
+  "NodeState": [
+    "active",
+    "ready",
+    "absent",
+    "off",
+    "down"
+  ],
+  "EdgeKind": [
+    "message",
+    "work",
+    "watch",
+    "record",
+    "notice"
+  ],
+  "LiveEvent": [
+    {
+      "event": "now",
+      "now": {
+        "inbox": [],
+        "processes": [],
+        "today": {
+          "done": 0,
+          "blocked": 0,
+          "failed": 0,
+          "continuing": 0,
+          "toolCalls": 0,
+          "toolFailures": 0,
+          "retries": 0,
+          "retriesRecovered": 0,
+          "tokensIn": 0,
+          "tokensOut": 0,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "cost": 0.0,
+          "chatCost": 0.0,
+          "principalCost": 0.0,
+          "workerCost": 0.0,
+          "cacheHitPct": null,
+          "errors": 0,
+          "costWeekAverage": 0.0
+        },
+        "upcoming": [],
+        "graph": [],
+        "devices": [],
+        "vault": [],
+        "planes": {
+          "chat": {
+            "on": false,
+            "model": "",
+            "lastAt": null,
+            "lastSaid": "",
+            "lastReply": "",
+            "turnsToday": 0,
+            "readsToday": 0,
+            "timeoutsToday": 0,
+            "signalsToday": 0,
+            "live": null
+          },
+          "principal": {
+            "on": false,
+            "model": "",
+            "active": null,
+            "suspended": [],
+            "queued": [],
+            "decisionsToday": 0,
+            "costToday": 0.0,
+            "live": null
+          }
+        },
+        "campaigns": []
+      }
+    },
+    {
+      "event": "task",
+      "task": {
+        "id": "t1",
+        "goal": "Clean the build",
+        "prompt": "Clean the build folder.",
+        "state": "running",
+        "note": "",
+        "owner": "lucia",
+        "origin": "principal",
+        "created": "2026-11-30T09:00:00Z",
+        "updated": "2026-11-30T09:00:18Z",
+        "attempts": 1,
+        "parent": null,
+        "children": [
+          {
+            "id": "t4",
+            "goal": "Check the cache"
+          }
+        ],
+        "tokensIn": 1200,
+        "tokensOut": 40,
+        "cost": 0.0021,
+        "steps": [
+          {
+            "kind": "prompt",
+            "at": "2026-11-30T09:00:00Z",
+            "text": "Clean the build",
+            "from": "principal"
+          }
+        ],
+        "live": "p1",
+        "flight": null,
+        "goalId": "g1",
+        "activation": "a-7",
+        "place": "~/site",
+        "plan": null,
+        "workspace": "20-tasks/t1",
+        "brief": null,
+        "findings": null,
+        "rounds": 1,
+        "report": null,
+        "manifest": null,
+        "verifiedRefs": [
+          "t1"
+        ],
+        "unknownRefs": [],
+        "uncheckedChange": false
+      }
+    },
+    {
+      "event": "delta",
+      "process": "p1",
+      "text": "Removing build/"
+    },
+    {
+      "event": "chat",
+      "chat": {
+        "model": "provider/model-a",
+        "turns": [
+          {
+            "turnId": "turn-1",
+            "at": "2026-11-30T09:00:00Z",
+            "origin": "userSay",
+            "parentTurnId": null,
+            "ttftMs": 0,
+            "focus": null,
+            "userText": "clean the build",
+            "stimulus": null,
+            "recalledMemories": [],
+            "thinking": "",
+            "toolCalls": [],
+            "signals": [],
+            "replyText": "On it.",
+            "skipped": false,
+            "tokens": 0,
+            "cost": 0.0,
+            "model": "",
+            "durationMs": 0,
+            "inputTokens": 0,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "outputTokens": 0,
+            "traceId": "tr-1",
+            "attachments": []
+          }
+        ],
+        "live": null
+      }
+    },
+    {
+      "event": "activation",
+      "activation": {
+        "row": {
+          "id": "a-7",
+          "priority": "P0 User",
+          "kind": "userSignal",
+          "topic": "clean the build",
+          "state": "active",
+          "created": "2026-11-30T09:00:00Z",
+          "finished": null,
+          "summary": "",
+          "tokens": 0,
+          "cost": 0.0,
+          "tasks": [],
+          "goals": [],
+          "stimulatedChat": false,
+          "disposition": ""
+        },
+        "trigger": "{}",
+        "started": "2026-11-30T09:00:00Z",
+        "steps": [
+          {
+            "kind": "nudged",
+            "at": "2026-11-30T09:00:06Z",
+            "text": "Dispose of what started you."
+          }
+        ],
+        "briefing": {
+          "tookMs": 14,
+          "items": []
+        }
+      },
+      "principal": {
+        "on": true,
+        "model": "provider/model-b",
+        "active": null,
+        "suspended": [],
+        "queued": [],
+        "decisionsToday": 0,
+        "costToday": 0.0,
+        "live": null
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "plane": "chat",
+        "id": "c-1",
+        "step": "Writing",
+        "tail": "On",
+        "at": "2026-11-30T09:00:00Z",
+        "origin": "clean the build",
+        "model": "provider/model-a",
+        "startedAt": "2026-11-30T09:00:00Z",
+        "thinking": "",
+        "thinkingNow": false,
+        "text": "On",
+        "tools": [],
+        "seq": 3
+      }
+    },
+    {
+      "event": "planeDelta",
+      "plane": "chat",
+      "id": "c-1",
+      "seq": 4,
+      "thinking": false,
+      "text": " it."
+    },
+    {
+      "event": "planeTool",
+      "plane": "chat",
+      "id": "c-1",
+      "seq": 5,
+      "tool": {
+        "callId": "c9",
+        "name": "vault_search",
+        "summary": "build",
+        "status": "ok",
+        "durationMs": 40,
+        "outputTail": "2 notes"
+      }
+    },
+    {
+      "event": "planeEnd",
+      "plane": "chat",
+      "id": "c-1",
+      "cancelled": false
+    },
+    {
+      "event": "traces",
+      "traces": [
+        {
+          "id": "tr-1",
+          "title": "clean the build",
+          "origin": "user",
+          "status": "ok",
+          "startedAt": "2026-11-30T09:00:00Z",
+          "endedAt": "2026-11-30T09:01:00Z",
+          "durationMs": 60000,
+          "planes": [
+            "chat",
+            "principal",
+            "worker"
+          ],
+          "totalCost": 0.0123,
+          "inputTokens": 2100,
+          "cacheReadTokens": 6000,
+          "cacheWriteTokens": 900,
+          "outputTokens": 300,
+          "cacheHitPct": 66.66666666666667,
+          "hasError": false,
+          "hasRetry": true,
+          "uncheckedChange": false,
+          "slow": true,
+          "rounds": 1,
+          "spanCount": 9,
+          "rootTurnId": "turn-1",
+          "turnIds": [
+            "turn-1",
+            "turn-2"
+          ],
+          "tasksCount": 1,
+          "activationsCount": 1
+        }
+      ],
+      "removed": [
+        "live-c1"
+      ],
+      "resync": false
+    },
+    {
+      "event": "traces",
+      "traces": [],
+      "removed": [],
+      "resync": true
+    }
+  ],
+  "Action": [
+    {
+      "action": "approve",
+      "id": "ap-1"
+    },
+    {
+      "action": "deny",
+      "id": "ap-1",
+      "reason": null
+    },
+    {
+      "action": "deny",
+      "id": "ap-2",
+      "reason": "not now"
+    },
+    {
+      "action": "stop",
+      "process": "p1"
+    },
+    {
+      "action": "interruptTool",
+      "process": "p1"
+    },
+    {
+      "action": "message",
+      "process": "p1",
+      "text": "use the staging database"
+    },
+    {
+      "action": "acknowledge",
+      "key": "alert:s1:3"
+    },
+    {
+      "action": "say",
+      "text": "what is left today?"
+    },
+    {
+      "action": "say",
+      "text": "build it here",
+      "device": "laptop",
+      "folder": "~/site"
+    },
+    {
+      "action": "typing",
+      "text": "what is le"
+    },
+    {
+      "action": "admit",
+      "code": "482913",
+      "execOnly": false
+    },
+    {
+      "action": "admit",
+      "code": "482913",
+      "execOnly": true
+    },
+    {
+      "action": "refuse",
+      "code": "482913"
+    },
+    {
+      "action": "setModel",
+      "key": "chat.model",
+      "model": "provider/model-a"
+    },
+    {
+      "action": "setModel",
+      "key": "chat.model",
+      "model": null
+    },
+    {
+      "action": "setThinking",
+      "key": "chat.thinking",
+      "level": "low"
+    },
+    {
+      "action": "savePrompt",
+      "name": "chat",
+      "text": "Be brief."
+    },
+    {
+      "action": "resetPrompt",
+      "name": "chat"
+    }
+  ],
+  "ActionResult": [
+    {
+      "ok": true,
+      "message": "Cleared."
+    }
+  ],
+  "TraceSummary": [
+    {
+      "id": "tr-1",
+      "title": "clean the build",
+      "origin": "user",
+      "status": "ok",
+      "startedAt": "2026-11-30T09:00:00Z",
+      "endedAt": "2026-11-30T09:01:00Z",
+      "durationMs": 60000,
+      "planes": [
+        "chat",
+        "principal",
+        "worker"
+      ],
+      "totalCost": 0.0123,
+      "inputTokens": 2100,
+      "cacheReadTokens": 6000,
+      "cacheWriteTokens": 900,
+      "outputTokens": 300,
+      "cacheHitPct": 66.66666666666667,
+      "hasError": false,
+      "hasRetry": true,
+      "uncheckedChange": false,
+      "slow": true,
+      "rounds": 1,
+      "spanCount": 9,
+      "rootTurnId": "turn-1",
+      "turnIds": [
+        "turn-1",
+        "turn-2"
+      ],
+      "tasksCount": 1,
+      "activationsCount": 1
+    },
+    {
+      "id": "tr-2",
+      "title": "daily review",
+      "origin": "schedule",
+      "status": "running",
+      "startedAt": "2026-11-30T09:05:00Z",
+      "endedAt": null,
+      "durationMs": 0,
+      "planes": [],
+      "totalCost": 0.0,
+      "inputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 0,
+      "cacheHitPct": null,
+      "hasError": false,
+      "hasRetry": false,
+      "uncheckedChange": false,
+      "slow": false,
+      "rounds": 0,
+      "spanCount": 0,
+      "rootTurnId": null,
+      "turnIds": [],
+      "tasksCount": 0,
+      "activationsCount": 0
+    }
+  ],
+  "ChatTurn": [
+    {
+      "turnId": "turn-1",
+      "at": "2026-11-30T09:00:00Z",
+      "origin": "userSay",
+      "parentTurnId": null,
+      "ttftMs": 420,
+      "focus": "laptop ~/site",
+      "userText": "clean the build",
+      "stimulus": null,
+      "recalledMemories": [
+        "prefers short replies"
+      ],
+      "thinking": "",
+      "toolCalls": [],
+      "signals": [
+        {
+          "topic": "clean the build",
+          "urgency": "normal",
+          "activation": "a-7"
+        }
+      ],
+      "replyText": "On it.",
+      "skipped": false,
+      "tokens": 1500,
+      "cost": 0.001,
+      "model": "provider/model-a",
+      "durationMs": 900,
+      "inputTokens": 300,
+      "cacheReadTokens": 1100,
+      "cacheWriteTokens": 0,
+      "outputTokens": 100,
+      "traceId": "tr-1",
+      "attachments": []
+    },
+    {
+      "turnId": "turn-1-lookup",
+      "at": "2026-11-30T09:00:02Z",
+      "origin": "chatLookup",
+      "parentTurnId": "turn-1",
+      "ttftMs": 0,
+      "focus": null,
+      "userText": null,
+      "stimulus": null,
+      "recalledMemories": [],
+      "thinking": "",
+      "toolCalls": [
+        {
+          "name": "inspect_task",
+          "arguments": "{\n  \"id\": \"t1\"\n}",
+          "durationMs": 30,
+          "output": "running",
+          "timedOut": false,
+          "isError": false
+        }
+      ],
+      "signals": [],
+      "replyText": "It is running.",
+      "skipped": false,
+      "tokens": 0,
+      "cost": 0.0,
+      "model": "",
+      "durationMs": 0,
+      "inputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 0,
+      "traceId": null,
+      "attachments": [
+        {
+          "kind": "lookups",
+          "count": 1,
+          "tools": [
+            "inspect_task"
+          ],
+          "errors": 0,
+          "timedOut": 0
+        }
+      ]
+    },
+    {
+      "turnId": "turn-2",
+      "at": "2026-11-30T09:01:00Z",
+      "origin": "principalStimulus",
+      "parentTurnId": null,
+      "ttftMs": 0,
+      "focus": null,
+      "userText": null,
+      "stimulus": {
+        "activation": "a-7",
+        "kind": "taskSettled",
+        "headline": "The build is clean",
+        "mustConvey": [
+          "It took a minute."
+        ],
+        "askUser": null,
+        "vaultRef": null,
+        "taskIds": [
+          "t1"
+        ],
+        "artifacts": []
+      },
+      "recalledMemories": [],
+      "thinking": "",
+      "toolCalls": [],
+      "signals": [],
+      "replyText": "The build folder is clean.",
+      "skipped": false,
+      "tokens": 0,
+      "cost": 0.0,
+      "model": "",
+      "durationMs": 0,
+      "inputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 0,
+      "traceId": "tr-1",
+      "attachments": [
+        {
+          "kind": "report",
+          "taskId": "t1",
+          "title": "Clean the build",
+          "hasReportMd": true,
+          "chars": 812
+        },
+        {
+          "kind": "evidence",
+          "taskId": "t1",
+          "verified": 3,
+          "unknown": 0,
+          "changes": 1,
+          "uncheckedChange": false
+        }
+      ]
+    }
+  ],
+  "TurnAttachment": [
+    {
+      "kind": "report",
+      "taskId": "t1",
+      "title": "Clean the build",
+      "hasReportMd": true,
+      "chars": 812
+    },
+    {
+      "kind": "evidence",
+      "taskId": "t1",
+      "verified": 3,
+      "unknown": 0,
+      "changes": 1,
+      "uncheckedChange": false
+    },
+    {
+      "kind": "vaultNote",
+      "path": "10-projects/site/plan.md",
+      "label": "plan.md"
+    },
+    {
+      "kind": "artifact",
+      "artifactKind": "url",
+      "label": "Preview",
+      "target": "https://nypi.example.com/preview"
+    },
+    {
+      "kind": "lookups",
+      "count": 2,
+      "tools": [
+        "vault_search",
+        "web_fetch"
+      ],
+      "errors": 0,
+      "timedOut": 1
+    }
+  ],
+  "ActivationStep": [
+    {
+      "kind": "said",
+      "at": "2026-11-30T09:00:00Z",
+      "thinking": "The user wants it today.",
+      "text": "Starting a task.",
+      "calls": [
+        "start_task"
+      ],
+      "stopped": false,
+      "model": "provider/model-b",
+      "durationMs": 1800,
+      "usage": {
+        "inputTokens": 900,
+        "cacheReadTokens": 3000,
+        "cacheWriteTokens": 0,
+        "outputTokens": 60,
+        "cost": 0.004
+      }
+    },
+    {
+      "kind": "tool",
+      "at": "2026-11-30T09:00:02Z",
+      "name": "start_task",
+      "arguments": "{}",
+      "output": "started t1",
+      "durationMs": 12,
+      "isError": false,
+      "task": "t1"
+    },
+    {
+      "kind": "stimulus",
+      "at": "2026-11-30T09:00:03Z",
+      "stimulus": {
+        "activation": "a-7",
+        "kind": "taskSettled",
+        "headline": "The build is clean",
+        "mustConvey": [
+          "It took a minute."
+        ],
+        "askUser": null,
+        "vaultRef": null,
+        "taskIds": [
+          "t1"
+        ],
+        "artifacts": [
+          {
+            "kind": "vault",
+            "label": "report",
+            "target": "20-tasks/t1/report.md"
+          }
+        ]
+      }
+    },
+    {
+      "kind": "suspended",
+      "at": "2026-11-30T09:00:04Z",
+      "by": "a-8",
+      "stepCount": 3
+    },
+    {
+      "kind": "resumed",
+      "at": "2026-11-30T09:00:05Z",
+      "delta": "a-8 started t5."
+    },
+    {
+      "kind": "nudged",
+      "at": "2026-11-30T09:00:06Z",
+      "text": "Dispose of what started you."
+    },
+    {
+      "kind": "joined",
+      "at": "2026-11-30T09:00:07Z",
+      "activation": "a-9",
+      "topic": "and the tests too"
+    },
+    {
+      "kind": "finished",
+      "at": "2026-11-30T09:00:08Z",
+      "summary": "Started t1.",
+      "tokens": 3960,
+      "cost": 0.004
+    }
+  ],
+  "SpanPayload": [
+    {
+      "kind": "none"
+    },
+    {
+      "kind": "chat",
+      "origin": "userSay",
+      "focus": "laptop ~/site",
+      "userText": "clean the build",
+      "stimulus": null,
+      "recalledMemories": [
+        "prefers short replies"
+      ],
+      "thinking": "",
+      "toolCalls": [
+        {
+          "name": "vault_search",
+          "arguments": "{}",
+          "durationMs": 40,
+          "output": "2 notes",
+          "timedOut": false,
+          "isError": false
+        }
+      ],
+      "signals": [
+        {
+          "topic": "clean the build",
+          "urgency": "normal",
+          "activation": "a-7"
+        }
+      ],
+      "replyText": "On it.",
+      "skipped": false
+    },
+    {
+      "kind": "principal",
+      "priority": "P0 User",
+      "triggerKind": "userSignal",
+      "topic": "clean the build",
+      "trigger": "{}",
+      "summary": "Started t1.",
+      "disposition": "tasks_touched",
+      "steps": []
+    },
+    {
+      "kind": "briefing",
+      "tookMs": 14,
+      "items": [
+        {
+          "kind": "plan",
+          "title": "site",
+          "path": "10-projects/site/plan.md",
+          "text": "Ship by Friday.",
+          "links": [
+            "[[site]]"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "worker",
+      "taskId": "t1",
+      "goal": "Clean the build",
+      "state": "done",
+      "prompt": "Clean the build folder.",
+      "place": "~/site",
+      "brief": null,
+      "findings": "Nothing else uses it.",
+      "plan": {
+        "path": "10-projects/site/plan.md",
+        "text": "Ship by Friday."
+      },
+      "rounds": 1,
+      "steps": []
+    },
+    {
+      "kind": "evidence",
+      "report": "Removed build/.",
+      "manifest": "t1 bash rm -rf build/",
+      "verifiedRefs": [
+        "t1"
+      ],
+      "unknownRefs": [],
+      "uncheckedChange": false
+    },
+    {
+      "kind": "tool",
+      "name": "bash",
+      "arguments": "{}",
+      "output": "",
+      "isError": false,
+      "timedOut": false,
+      "device": null
+    },
+    {
+      "kind": "review",
+      "accepted": false,
+      "summary": "Show the folder is gone."
+    },
+    {
+      "kind": "delivery",
+      "headline": "The build is clean",
+      "mustConvey": [
+        "It took a minute."
+      ]
+    },
+    {
+      "kind": "retry",
+      "attempt": 2,
+      "maxAttempts": 3,
+      "delayMs": 4000,
+      "error": "overloaded"
+    },
+    {
+      "kind": "compaction",
+      "reason": "the context is full",
+      "detail": "kept the last 20 messages"
+    },
+    {
+      "kind": "approval",
+      "tool": "bash",
+      "summary": "rm -rf build/",
+      "decision": "approved"
+    }
+  ],
+  "SettingsView": [
+    {
+      "models": [
+        {
+          "key": "chat.model",
+          "title": "Chat",
+          "about": "Answers the user.",
+          "model": "provider/model-a",
+          "thinkingKey": "chat.thinking",
+          "thinking": "low"
+        },
+        {
+          "key": "principal.model",
+          "title": "Principal",
+          "about": "Decides.",
+          "fallback": "the Work model"
+        }
+      ],
+      "catalog": [
+        {
+          "reference": "provider/model-a",
+          "name": "Model A",
+          "provider": "provider",
+          "ready": true,
+          "reasoning": true,
+          "contextWindow": 200000
+        }
+      ],
+      "levels": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "prompts": [
+        {
+          "name": "chat",
+          "title": "Chat",
+          "reads": "Every chat turn",
+          "text": "Be brief, {{user_ref}}.",
+          "builtin": "Be brief.",
+          "edited": true,
+          "placeholders": [
+            "{{user_ref}}"
+          ]
+        },
+        {
+          "name": "worker",
+          "title": "Worker",
+          "reads": "Every task",
+          "text": "Work.",
+          "builtin": "Work.",
+          "edited": false
+        }
+      ]
+    }
+  ]
+}

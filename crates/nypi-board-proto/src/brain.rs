@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// `/api/brain/summary`: how much each store holds, and when it last changed.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrainSummary {
@@ -31,6 +32,7 @@ pub struct BrainSummary {
 }
 
 /// `/api/brain/memories?q=&sort=recent|importance|recalls&limit=`.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MemoryList {
@@ -39,6 +41,7 @@ pub struct MemoryList {
     pub total: u32,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MemoryItem {
@@ -59,6 +62,7 @@ pub struct MemoryItem {
 }
 
 /// `/api/brain/portrait`.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PortraitView {
@@ -66,6 +70,7 @@ pub struct PortraitView {
     pub updated: Option<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PortraitTrait {
@@ -80,6 +85,7 @@ pub struct PortraitTrait {
     pub evidence: Vec<EvidenceQuote>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EvidenceQuote {
@@ -88,6 +94,7 @@ pub struct EvidenceQuote {
 }
 
 /// `/api/brain/self`: the agent's Self prompt and the Reflections that propose changes to it.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SelfView {
@@ -98,6 +105,7 @@ pub struct SelfView {
     pub reflections: Vec<ReflectionItem>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReflectionItem {
@@ -111,6 +119,7 @@ pub struct ReflectionItem {
 }
 
 /// `/api/brain/dmn`: idle time's daily budget and its passes, newest first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DmnView {
@@ -121,6 +130,7 @@ pub struct DmnView {
     pub passes: Vec<DmnPass>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DmnPass {
@@ -136,6 +146,7 @@ pub struct DmnPass {
 }
 
 /// `/api/brain/assets`: Assets, the Outbox, and the Specialists.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AssetsView {
@@ -144,6 +155,7 @@ pub struct AssetsView {
     pub specialists: Vec<SpecialistItem>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AssetItem {
@@ -160,6 +172,7 @@ pub struct AssetItem {
     pub updated_at: String,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OutboxItem {
@@ -177,6 +190,7 @@ pub struct OutboxItem {
     pub last_attempt: Option<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SpecialistItem {
@@ -190,12 +204,14 @@ pub struct SpecialistItem {
 }
 
 /// `/api/schedules`: every schedule, the active ones first.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SchedulesView {
     pub schedules: Vec<ScheduleItem>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScheduleItem {

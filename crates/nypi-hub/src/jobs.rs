@@ -276,7 +276,7 @@ impl Jobs {
         let paths = &self.0.paths;
         // With chat in front of the conversation, idle time is the Principal's (decision D85):
         // it gets the two clocks of the goals and the state, and decides; its activation is
-        // recorded as the pass when it finishes (chat_loop.rs).
+        // recorded as the pass when it finishes (shell/three_planes.rs).
         if let Some(primary) = &self.0.threads
             && primary.thread().has_chat()
         {

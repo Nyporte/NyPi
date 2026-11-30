@@ -38,7 +38,12 @@ never edit that tree.
   `~/.nypi/run` are bound through `nypi_hub::owner_socket`. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
   model, session, or provider code, so they build for a phone: keep it that way. The board's wire types
   (`nypi-board-proto`, serde only) sit beside them; the board's page (`crates/nypi-board-ui`, React + TypeScript,
-  decision D107) mirrors those types in `src/api/types.ts` and changes with them. It talks to the board only through
+  decision D107) reads them through `src/api/generated.ts`, which `cargo test -p nypi-board-proto` renders from the
+  Rust types with `ts-rs` (a dev-dependency only) and fails on when it is stale (decision D123): after changing a
+  wire type run `NYPI_BLESS_CONTRACT=1 cargo test -p nypi-board-proto`, extend `contract/golden.json` until every
+  variant is covered, and fix what `npm run typecheck` then shows. Never hand-mirror a wire type or recompute a value
+  the wire carries (an inbox item's `key`); NyPi.app reads the board's JSON only in `apps/macos/BoardWire.swift`,
+  checked against the fixture by `scripts/check-macos-contract.sh`. The page talks to the board only through
   its HTTP API and live stream, and nothing it uses may inject `<style>` or need `eval`: the page's
   Content-Security-Policy allows only its own scripts, styles, and fonts.
 - A tool that touches the device (files, the shell) is the node's: the agent calls it through the thread's `Place`
@@ -152,6 +157,11 @@ never edit that tree.
   `Runtime::apply_trusted_settings`): the thinking level, compaction, retries, and tools added to the approval list.
   Never read the approval mode, env files, MCP servers, the sandbox, channels, the hub, the board, or command tools
   from a device, and put the hub's own values back when the run works elsewhere.
+- Every thread of the hub speaks the protocol through one shell (`nypi-hub/src/shell/`, decision D123): parsing,
+  response envelopes, approvals, alerts and hints, drafts, join answers, slash commands' outcome, reflections, and
+  the queue of sourced prompts are handled in `shell/mod.rs` once. What depends on the planes goes behind the
+  `Planes` trait (`worker_only.rs`, `three_planes.rs`); never give one kind of planes a loop of its own again, and
+  keep `shell::tests` sending both kinds the shell's commands.
 - The hub holds one conversation (`PrimaryStream`, nypi-hub/src/daemon/primary.rs, decision D79). Do not key
   conversations by folder again: where work is done is the focus of the message (`Focus`), and a call that goes to
   another folder or device is judged for where it goes (`Place::judged`, the Inspector's router) and carried out
@@ -261,5 +271,6 @@ cargo clippy --workspace --all-targets
   cannot hold `NyPi` beside `nypi`. NyPi.app's folders are in `Protected`; nothing the agent can call writes there.
 - Commit only when asked. Stage explicit paths.
 - The pre-commit hook (`scripts/githooks/pre-commit`) runs fmt, clippy with `-D warnings`, and the tests when Rust
-  files are staged. Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript
+  files are staged (the board's contract tests among them; `npm test` and `scripts/check-macos-contract.sh` are run
+  by hand when the page or NyPi.app changes). Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript
   checks no longer run.

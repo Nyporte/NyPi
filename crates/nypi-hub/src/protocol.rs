@@ -1,11 +1,10 @@
 //! The commands a thread of the hub takes, typed once where they arrive (decision D72). An
 //! interface sends one JSON object per line (Pi's RPC command records, plus NyPi's own); `parse`
-//! turns it into a `HubCommand`, and both conversation loops (`rpc`, worker only, and
-//! `chat_loop`, with the chat module in front) match on the same enum, so a command one of them
-//! takes cannot silently go missing from the other. The runtime's own commands (models, the
-//! session tree, compaction, statistics) are carried out by one function, `RuntimeCommand::run`,
-//! on whichever runtime the loop holds: directly between runs, or on the worker once it is idle.
-//! JSON stays at the edge: records going out are still built where they are emitted.
+//! turns it into a `HubCommand`, and the hub's one protocol shell (`shell`, decision D123)
+//! handles it, whatever planes are behind it. The runtime's own commands (models, the session
+//! tree, compaction, statistics) are carried out by one function, `RuntimeCommand::run`, on
+//! whichever runtime the planes hold: directly between runs, or on the worker once it is idle.
+//! JSON stays at the edge: records going out are built in `shell`.
 
 use std::path::Path;
 
@@ -16,8 +15,6 @@ use nypi_core::place::Focus;
 use nypi_core::runtime::Runtime;
 use serde_json::{Value, json};
 
-use crate::rpc::Sourced;
-
 /// How a prompt sent while a run is under way joins it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Behavior {
@@ -27,7 +24,45 @@ pub(crate) enum Behavior {
     FollowUp,
 }
 
-/// One command, as the loops handle it.
+/// A prompt that is not the user's own words: a fired schedule, a goal review, a module's
+/// (`"source"` on a `prompt` command). It runs as a task of its own, named for where it came
+/// from, after whatever is running.
+#[derive(Debug)]
+pub(crate) struct Sourced {
+    pub(crate) text: String,
+    pub(crate) source: nypi_core::pulse::PulseSource,
+    /// The task's origin in the ledger (`timer`, `goals`), when it differs from the front end's.
+    pub(crate) origin: Option<String>,
+    /// The pulse that led to it (`"cause"`): the timer firing in the hub, for the causal chain.
+    pub(crate) cause: Option<nypi_core::pulse::PulseId>,
+    /// Where it works (`"focus"`): the place its schedule or task recorded.
+    pub(crate) focus: Option<Focus>,
+}
+
+impl Sourced {
+    pub(crate) fn read(command: &Value) -> Result<Self, String> {
+        use nypi_core::pulse::PulseSource;
+        let source = serde_json::from_value::<PulseSource>(command["source"].clone())
+            .map_err(|error| format!("source is not a pulse source: {error}"))?;
+        if matches!(source, PulseSource::UserInput { .. } | PulseSource::UserTyping { .. }) {
+            return Err("a sourced prompt cannot claim to be the user's".into());
+        }
+        let text = command["message"].as_str().unwrap_or_default().to_string();
+        if text.trim().is_empty() {
+            return Err("message is required".into());
+        }
+        let cause = command["cause"].as_str().map(|id| nypi_core::pulse::PulseId(id.to_string()));
+        Ok(Sourced {
+            text,
+            source,
+            origin: command["origin"].as_str().map(str::to_string),
+            cause,
+            focus: focus_of(command),
+        })
+    }
+}
+
+/// One command, as the shell handles it.
 #[derive(Debug)]
 pub(crate) enum HubCommand {
     /// The owner's words, and where they were when they said them (decision D79).

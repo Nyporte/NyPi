@@ -85,37 +85,30 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// counts for the menu.
     func now(_ now: [String: Any]) -> Waiting {
         var waiting = Waiting()
-        let devices = now["devices"] as? [[String: Any]] ?? []
-        waiting.devicesLinked = devices.filter { $0["connected"] as? Bool ?? false }.count
+        waiting.devicesLinked = devicesLinked(now)
         var current = Set<String>()
         let looking = userIsLooking()
-        for item in now["inbox"] as? [[String: Any]] ?? [] {
-            guard let kind = item["kind"] as? String else { continue }
-            switch kind {
-            case "approval":
+        for entry in inboxEntries(now) {
+            let key = entry.key
+            switch entry.need {
+            case .approval(let id, let tool, let summary, let reason, let task):
                 waiting.approvals += 1
-                guard let id = item["id"] as? String else { continue }
-                let key = "approval:\(id)"
-                current.insert(key)
-                if notified.insert(key).inserted && !looking { postApproval(item, id: id, key: key) }
-            case "join":
-                waiting.joins += 1
-                guard let id = item["id"] as? String, let code = item["code"] as? String else { continue }
-                let key = "join:\(id)"
-                current.insert(key)
-                if notified.insert(key).inserted && !looking { postJoin(item, code: code, key: key) }
-            case "blocked":
-                waiting.blocked += 1
-                let task = item["task"] as? [String: Any] ?? [:]
-                guard let id = task["id"] as? String else { continue }
-                let key = "blocked:\(id)"
                 current.insert(key)
                 if notified.insert(key).inserted && !looking {
-                    post(key: key, title: "A task asks you something",
-                         body: item["question"] as? String ?? task["goal"] as? String ?? "",
-                         info: ["path": "/task/\(pathPart(id))"])
+                    postApproval(id: id, tool: tool, summary: summary, reason: reason, task: task, key: key)
                 }
-            default:
+            case .join(_, let code, let name, let asker, let from):
+                waiting.joins += 1
+                current.insert(key)
+                if notified.insert(key).inserted && !looking { postJoin(code: code, name: name, asker: asker, from: from, key: key) }
+            case .blocked(let task, let goal, let question):
+                waiting.blocked += 1
+                current.insert(key)
+                if notified.insert(key).inserted && !looking {
+                    post(key: key, title: "A task asks you something", body: question.isEmpty ? goal : question,
+                         info: ["path": "/task/\(pathPart(task))"])
+                }
+            case .other:
                 continue
             }
         }
@@ -132,41 +125,33 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// The conversation (`chat` event): a banner for each new reply Lucia gave on her own (a
     /// stimulus from the Principal: a settled task's report, a reminder, an alert).
     func chat(_ view: [String: Any]) {
-        let turns = view["turns"] as? [[String: Any]] ?? []
-        let ids = turns.compactMap { $0["turnId"] as? String }
+        let turns = chatTurns(view)
         guard var seen = seenTurns else {
-            seenTurns = Set(ids)
+            seenTurns = Set(turns.map(\.id))
             return
         }
         let looking = userIsLooking()
         for turn in turns {
-            guard let id = turn["turnId"] as? String, seen.insert(id).inserted else { continue }
-            let reply = (turn["replyText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let proactive = (turn["origin"] as? String) == "principalStimulus"
-            if looking || !proactive || (turn["skipped"] as? Bool ?? false) || reply.isEmpty { continue }
-            post(key: "turn:\(id)", title: "Lucia", body: reply, info: ["path": "/?turn=\(queryPart(id))"])
+            guard seen.insert(turn.id).inserted else { continue }
+            let reply = turn.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            if looking || !turn.proactive || turn.skipped || reply.isEmpty { continue }
+            post(key: "turn:\(turn.id)", title: "Lucia", body: reply, info: ["path": "/?turn=\(queryPart(turn.id))"])
         }
         seenTurns = seen
     }
 
-    private func postApproval(_ item: [String: Any], id: String, key: String) {
-        let tool = item["tool"] as? String ?? "A tool"
-        let summary = item["summary"] as? String ?? ""
-        let task = (item["task"] as? [String: Any])?["id"] as? String
+    private func postApproval(id: String, tool: String, summary: String, reason: String, task: String?, key: String) {
         var info: [String: Any] = ["kind": "approval", "id": id, "path": "/?approval=\(queryPart(id))"]
         if let task { info["task"] = task }
-        let reason = item["reason"] as? String ?? ""
-        post(key: key, title: "Approve \(tool)?", body: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n"),
-             info: info, category: Category.approval)
+        post(key: key, title: "Approve \(tool.isEmpty ? "A tool" : tool)?",
+             body: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n"), info: info, category: Category.approval)
     }
 
-    private func postJoin(_ item: [String: Any], code: String, key: String) {
-        let name = item["name"] as? String ?? "A machine"
-        let asker = (item["asker"] as? String) == "browser" ? "A browser" : name
-        let from = item["from"] as? String ?? ""
+    private func postJoin(code: String, name: String, asker: String, from: String, key: String) {
+        let who = asker == "browser" ? "A browser" : (name.isEmpty ? "A machine" : name)
         let shown = code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code
         let body = "Code \(shown)" + (from.isEmpty ? "" : " — from \(from)") + ". Admit it only if its screen shows this code."
-        post(key: key, title: "\(asker) asks to join", body: body,
+        post(key: key, title: "\(who) asks to join", body: body,
              info: ["kind": "join", "code": code, "path": "/?join=\(queryPart(code))"], category: Category.join)
     }
 

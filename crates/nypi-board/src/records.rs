@@ -159,7 +159,7 @@ pub fn inbox(
             continue;
         }
         let key = record_key(record);
-        let item = InboxItem::Alert { key, level, message: message.into(), since: at.into() };
+        let item = InboxItem::Alert { record: key, level, message: message.into(), since: at.into() };
         if !acknowledged.contains(&item.key()) {
             items.push(item);
         }

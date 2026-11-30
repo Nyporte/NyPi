@@ -231,7 +231,7 @@ impl Teller {
             if let Some(commands) = commands.upgrade() {
                 let _ = commands.send(answer.to_string());
             }
-            let said = crate::rpc::alert_record(&Alert::new(AlertLevel::Notice, note));
+            let said = crate::shell::records::alert_record(&Alert::new(AlertLevel::Notice, note));
             let _ = hub.lines.send(said.to_string().into());
         }))
     }
@@ -452,7 +452,7 @@ pub(super) async fn watch(hub: &Arc<Hub>, teller: &Teller, run: Option<&mut Run>
     if let Some(run) = run
         && let Some(text) = run.progress.stall(Duration::from_secs(teller.notify.stall_seconds))
     {
-        let said = crate::rpc::alert_record(&Alert::new(AlertLevel::Warning, text.clone()));
+        let said = crate::shell::records::alert_record(&Alert::new(AlertLevel::Warning, text.clone()));
         let _ = hub.lines.send(said.to_string().into());
         match hub.attached() {
             0 => teller.tell(AlertLevel::Warning, &text, None).await,
@@ -480,7 +480,7 @@ pub(super) async fn watch(hub: &Arc<Hub>, teller: &Teller, run: Option<&mut Run>
             waiting.asking = Some(asking);
         }
         let note = Alert::new(AlertLevel::Notice, "Also asked in Telegram; answer here or there.");
-        let _ = hub.lines.send(crate::rpc::alert_record(&note).to_string().into());
+        let _ = hub.lines.send(crate::shell::records::alert_record(&note).to_string().into());
     } else {
         teller
             .nudge(&format!(

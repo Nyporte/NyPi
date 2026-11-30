@@ -294,8 +294,8 @@ works in temporary homes of its own and never shows on the board.
 ## 6. Decisions the user made
 
 - **Front end**: a React + TypeScript app built with Vite (`crates/nypi-board-ui`, decision D107; at first Rust
-  compiled to WebAssembly with Leptos), whose `src/api/types.ts` mirrors the service's wire types
-  (`crates/nypi-board-proto`); built by `scripts/build-board.sh` and embedded in `nypi`.
+  compiled to WebAssembly with Leptos), whose types are generated from the service's wire types
+  (`crates/nypi-board-proto`, decision D123: `src/api/generated.ts`, drift-checked by `cargo test`); built by `scripts/build-board.sh` and embedded in `nypi`.
 - **Actions in phase 1**: approve, deny, stop, and message (steering a running task), plus clearing inbox items.
 - **Reply streaming**: yes, while a viewer watches; the Now screen watches every process while open, a task view
   watches the process running it.

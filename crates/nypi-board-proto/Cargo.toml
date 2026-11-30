@@ -8,3 +8,8 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+# Test-only: the contract tests render the page's TypeScript declarations from these types
+# (decision D123). Nothing of it reaches the shipped binary.
+[dev-dependencies]
+ts-rs = { version = "12", default-features = false, features = ["serde-compat", "no-serde-warnings"] }

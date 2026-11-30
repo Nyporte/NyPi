@@ -1,6 +1,6 @@
 //! The daemon (decisions D64, D66, and D79): Lucia as one process that is always there, the hub.
 //! It holds her one conversation (primary.rs), open for as long as it runs. Interfaces reach it
-//! over a Unix socket in NyPi's run folder, speaking the RPC protocol (rpc.rs) and saying where
+//! over a Unix socket in NyPi's run folder, speaking the RPC protocol (the shell, shell/) and saying where
 //! their owner is (a folder, and the device it is on): what they ask for is done there. Every
 //! interface sees every record of the conversation, and one that leaves does not stop its work.
 //! The supervisor starts the daemon and starts it again when it stops or hangs; the heartbeat
