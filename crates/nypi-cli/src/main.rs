@@ -1039,18 +1039,19 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             println!("{help}");
             return Ok(0);
         }
-        Some(Command::Board { link: true, .. }) => return board::print_link(&Paths::discover()),
+        Some(Command::Board { link: true, .. }) => return nypi_board::print_link(&Paths::discover()),
         Some(Command::Board { local, port, new_token, .. }) => {
             let paths = Paths::discover();
             // Asked plainly while one runs: open it, rather than fail to take its port (D102).
             if port.is_none()
                 && !*new_token
                 && !*local
-                && let Some(serving) = board::running(&paths)
+                && let Some(serving) = nypi_board::running(&paths)
             {
-                return board::open_running(&paths, &serving);
+                return nypi_board::open_running(&paths, &serving);
             }
-            return board::run(&paths, *local, port.unwrap_or(board::DEFAULT_PORT), *new_token).await;
+            let port = port.unwrap_or(nypi_board::DEFAULT_PORT);
+            return nypi_board::run(&paths, board::host(), *local, port, *new_token).await;
         }
         Some(Command::Eval { scenarios, as_json, three_planes, principal_model, suite, .. }) => {
             let options = eval::Options {

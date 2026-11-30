@@ -10,8 +10,11 @@
 //! through the relay behind the entry (decision D94); `state` and `standby` are the hub's state
 //! as it is copied to personal machines and moves to one of them (decision D95).
 //!
+//! `owner_socket` binds the owner-only sockets in `~/.nypi/run/` that the hub, the bridge, and the
+//! board listen on.
+//!
 //! This crate holds no command line and draws nothing: `nypi-cli` is the program, its terminal
-//! and full-screen interfaces, the supervisor, and the board.
+//! and full-screen interfaces, and the supervisor; `nypi-board` is the board (decision D122).
 
 pub mod bridge;
 pub mod channels;
@@ -27,6 +30,7 @@ pub mod mdns;
 pub mod nodes;
 pub mod notify;
 pub mod output;
+pub mod owner_socket;
 pub mod pairing;
 pub mod protocol;
 pub mod rating;

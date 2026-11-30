@@ -38,7 +38,7 @@ flowchart LR
     end
 
     subgraph Stack["核心运行时栈 (严格自左向右依赖)"]
-        AI["nypi-ai"] --> AG["nypi-agent"] --> VT["nypi-vault"] --> CR["nypi-core"] --> HB["nypi-hub"] --> CLI["nypi-cli"]
+        AI["nypi-ai"] --> AG["nypi-agent"] --> VT["nypi-vault"] --> CR["nypi-core"] --> HB["nypi-hub"] --> BD["nypi-board"] --> CLI["nypi-cli"]
         CR --> EV["nypi-eval"]
         EV --> CLI
     end
@@ -46,8 +46,9 @@ flowchart LR
     NP --> NODE
     NODE --> CR
     HP --> HB
+    HP --> BD
     HP --> CLI
-    BP --> CLI
+    BP --> BD
     BP --> BUI
     BUI -. "build-board.sh 静态内嵌" .-> CLI
 ```
@@ -60,9 +61,10 @@ flowchart LR
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
 | **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector.rs` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
 | **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、前后端协议循环 `chat_loop.rs` / `rpc.rs`、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度 | `crates/nypi-hub/src/lib.rs` |
+| **nypi-board** | Web 看板服务（D122，自 `nypi-cli` 拆出的独立库）：HTTP 接口、实时流（SSE）、用户操作、读取各平面落盘记录、变化轨迹推送 `feed.rs`、与 Hub 的复用对话连接 `talk.rs`；页面静态文件与 supervisor 存活探测由 `nypi-cli` 以 `Host` 注入 | `crates/nypi-board/src/lib.rs` |
 | **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/types.ts` 镜像通信结构） | `crates/nypi-board-ui/src/main.tsx` |
 | **nypi-eval** | 离线沙盒评测框架：内置本地故障注入 HTTP 服务器 `FaultServer`，客观检查磁盘与请求结果，支持单层 Worker 与 `--three-planes` 三层全链路评测 | `crates/nypi-eval/src/lib.rs` |
-| **nypi-cli** | 最终生成单一 `nypi` 二进制文件：包含行终端、Ratatui 全屏 `--tui`、后台守护 `supervisor`、Web 看板服务端 `board/` 及全部管理子命令 | `crates/nypi-cli/src/main.rs` |
+| **nypi-cli** | 最终生成单一 `nypi` 二进制文件：包含行终端、Ratatui 全屏 `--tui`、后台守护 `supervisor` 及全部管理子命令；`nypi board` 运行 `nypi-board`，并通过 `build.rs` 内嵌页面文件交给它 | `crates/nypi-cli/src/main.rs` |
 
 ---
 
@@ -319,7 +321,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **清爽气泡与附件条**：`Stimulus` 新增 `taskIds`（宿主自动填入本次激活审阅、启动或退回的账本任务 ID，直达交付同样填入）与 `artifacts`（`vault` / `file` / `url`）；直达交付以 `report.md` 为 `vaultRef`，不再在要点里塞 `nypi tasks show`。交给 Chat 的要点会去掉 `[tN]`（Worker 与 `Principal` 之间的 `[tN]` 与证据清单核验不变）。看板在气泡下方显示可点开的附件（报告、证据、笔记、链接、查询次数），在检视抽屉中打开；第二个气泡紧贴在第一个下方，同一轨迹只显示一次轨迹卡；`board/traces.rs` 把第一段、查询、`Principal` 激活、任务与最终转述串成一条因果链。
 
 ### 2g. 看板流畅与清晰（D115）
-- **审计日志缓存**：看板持有的 `ReadCache`（`nypi-core/src/read_model/`，D121）把审计日志按文件裁剪为轨迹与遥测扫描所需的部分并常驻内存，之后只读新追加的行；在 117 MB 的真实日志上，Live 视图 30 天的 `/api/traces` 从 11 秒降到首次 1.5 秒、之后 0.6 秒，`/api/chat` 不再被它拖住。Live 只请求屏幕上最早一轮以来的时间窗，并在各平面安静片刻后才重新请求。任务标题取简报的主题，而非编码代理固定的开场白。
+- **审计日志缓存**：看板持有的 `ReadCache`（`nypi-core/src/read_model/`，D121）把审计日志按文件裁剪为轨迹与遥测扫描所需的部分并常驻内存，之后只读新追加的行；在 117 MB 的真实日志上，Live 视图 30 天的 `/api/traces` 从 11 秒降到首次 1.5 秒、之后 0.6 秒，`/api/chat` 不再被它拖住。Live 只请求屏幕上最早一轮以来的时间窗，此后跟随实时流推送的变化轨迹（D122）。任务标题取简报的主题，而非编码代理固定的开场白。
 - **页面数据层**：直播流事件按动画帧合批，回复逐字流出时不再重绘整段对话；未变的轮次保持同一对象；飞行状态只由自身事件改变（`now` 快照不能清掉或复活回复），丢片时重新读取而非拼接；回复结束后保留到对应轮次到达，不再闪没或跳动；轮询不会中断尚未返回的请求，标签页隐藏时暂停，刷新失败时保留已显示的内容。
 - **交互**：抽屉只在 1280px 以上自动打开，运行结束后自动收起；手机上是可从把手拖动的模态面板；发送的消息依次显示“发送中”“已发送”（或“没有聊天模型”），失败的回复显示为简短说明而不是原始 JSON；已批准的卡片立即显示结果、不能重复点击，加入请求倒计时并在过期后禁用；草稿与地点在切换视图后保留；窄屏与宽屏共用一棵布局树，跨 900px 调整窗口不丢视图与草稿。
 - **各视图**：系统图状态点恢复颜色；有数据时出错只显示“未能刷新”而不覆盖内容；轨迹筛选可组合且保存在地址里；时长、Token、费用格式统一；Vault 按工作区分组；仅悬停可见的操作在触屏上常显；暗色下的低对比文字改为可读。
@@ -356,6 +358,13 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **一个读取模型**（`nypi-core/src/read_model/`）：看板、`inspect_system`、记分卡与 `nypi trace` 共用同一套因果图（`traces.rs`：先按记录写明的链接，链接缺失时按记录自己的 `trace_id` 归链）、同一套费用统计（`economics.rs`：Chat 取轮次日志，`Principal` 取决策日志，Worker 取审计日志中 `agent` 来源的模型调用）与同一个缓存命中率定义：`cache_read / (input + cache_read + cache_write)`（`usage.rs`；`nypi-board-proto` 与页面的 `cacheHit` 写法相同，并有测试保证一致）。`nypi trace c-…|a-…|t-…` 打印该轮、激活或任务所在的整条链。
 - **`ReadCache` 由调用者持有**：审计文件的裁剪记录、时间窗标记、各文件的模型调用、已解析的会话与看板共享视图不再是进程级全局缓存，而是看板、对话（Chat 的查询与 `Principal` 的复核）或命令各自持有的实例，随其释放；按主目录、类型与名称隔离，文件消失或两小时未用即释放，每类最多 96 个文件或 64 个视图（最久未用先出），会话缓存以 48 MB 源文件为上限。
 - **页面**：任务与激活页只有运行卡片跟随实时流，故事中未变的步骤保持同一对象；瀑布图的提示框随鼠标移动时不重绘各行；Live 的轨迹刷新键改用最新轮次的编号（原先在满 200 轮后不再变化）。
+
+### 2n. 独立看板包与事件驱动同步（D122）
+- **独立的 `nypi-board` 包**：看板服务（约 1 万行）从 `nypi-cli` 移入独立库，依赖顺序为 `nypi-hub` <- `nypi-board` <- `nypi-cli`。`nypi-cli` 只负责运行它：页面文件仍由 `nypi-cli/build.rs` 从 `crates/nypi-cli/assets/board/` 内嵌，连同 supervisor 是否安装与存活的探测，以 `Host` 交给看板；Hub 心跳由看板直接从 `nypi-hub` 读取。各常驻进程的属主专用套接字统一由 `nypi_hub::owner_socket::bind` 绑定。构建脚本无需改动。
+- **写入提示代替轮询**：各平面写下看板展示的记录（Chat 轮次、激活步骤与索引、`principal/status.json`、决策、账本事件）后调用 `board_link::committed`，经本进程看板连接的有界队列发出 `LinkUp::LogCommitted { log, ids }`；队列满即丢弃，绝不阻塞运行。看板据此立刻刷新相关的实时流（聊天、该激活、该任务的故事）与首页；实时流自己的文件检查从每 0.9 秒放宽到每 5 秒，只为没有连接或提示丢失时兜底。
+- **增量轨迹推送**：带 `traces=1` 的实时流会收到 `traces` 事件，只含变化的轨迹摘要（完整、经 `Board::scrub` 脱敏），以及已消失但未过期的轨迹 ID（如在飞的轮次变成正式记录）。看板为所有页面只读取一次（168 小时窗口，提示、Chat 轮次起止或文件变化后 250 毫秒），与上次比较后只发差异；流落后时发 `resync`。
+- **页面不再整表重取**：Live 视图去掉 `tracePace`，打开时读取一次轨迹列表，此后在页面的轨迹索引（`lib/traceIndex.ts`）中按 ID 与轮次原地更新，未变的摘要保持同一对象；仅在实时流重连或 `resync` 时重读。Traces 页把同样的变化叠加到按筛选读到的列表上（不再满足筛选的移出、新的按时间插入），只有在搜索词可能匹配新轨迹时才重读。
+- **复用的 Hub 对话连接**：看板的 `say` 与 `typing` 不再每次新建、握手、关闭一条连接，而是走看板持有的一条连接（`talk.rs`）：首次需要时以发言者身份接入（`follows: false`：不回传对话记录与审批，不算作“有人在看”，因此无人看到的结果仍会通过通知箱送达），Hub 重启后下次写入发现断开即自动重连；带地点的消息先用协议原有的 `focus` 行切换焦点（Hub 照常校验），无地点的消息切回 Hub 自己的目录。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

@@ -1,7 +1,8 @@
 //! A link to one thread of the hub: the connection an interface holds, speaking the RPC
 //! protocol over it. It goes to the daemon's socket when the daemon runs, and otherwise to a hub
 //! the same process runs for itself (`daemon::Local`), so there is one way of talking to Lucia.
-//! What an interface draws and how it reads its keys is not here (nypi-cli/src/client.rs).
+//! What an interface draws and how it reads its keys is not here (nypi-cli/src/client.rs). A
+//! `speaker` link only speaks for the user and reads nothing back (the board's, decision D122).
 //! `deliver` and `thread_session` are for a process that is not an interface: it hands the
 //! daemon a prompt that is nobody's words, or asks which conversation a folder's thread holds.
 
@@ -10,6 +11,7 @@ use std::path::Path;
 use nypi_core::config::Paths;
 use nypi_core::place::DeviceFolder;
 use nypi_core::runtime::Runtime;
+use nypi_hub_proto::AmbientFocus;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -49,6 +51,40 @@ impl Link {
     /// conversation is the hub's, and its files and shell are that device's.
     pub async fn at_device(paths: &Paths, device: &str, folder: &str, answers: bool) -> anyhow::Result<Option<Link>> {
         Link::attach(paths, json!({ "type": "attach", "cwd": folder, "node": device, "answers": answers })).await
+    }
+
+    /// Attach to the daemon's conversation as a speaker (decision D122): what this link sends is
+    /// the user's, as from any interface, but nothing of the conversation comes back on it but the
+    /// hub's answers to its own lines, and it is never counted as somebody reading (so the
+    /// notices nobody would see are still posted). The board holds one for as long as it runs.
+    /// None when no daemon listens.
+    pub async fn speaker(paths: &Paths) -> anyhow::Result<Option<Link>> {
+        Link::attach(paths, serde_json::to_value(nypi_hub_proto::ToHub::speaker())?).await
+    }
+
+    /// Where this link's work is done, as the hub said when it attached.
+    pub fn focus(&self) -> Option<AmbientFocus> {
+        serde_json::from_value(self.hello.get("focus")?.clone()).ok()
+    }
+
+    /// Move this link's focus to `focus`, which the hub checks as it checks an attach line's: a
+    /// folder that exists on the hub, or a folder on a device whose node is connected. The focus
+    /// the hub took, or the hub's reason when it refused (the link is then where it was); an
+    /// error when the connection is gone.
+    pub async fn refocus(&mut self, focus: &AmbientFocus) -> anyhow::Result<Result<AmbientFocus, String>> {
+        let line = nypi_hub_proto::ToHub::Focus { device: focus.device.clone(), cwd: focus.cwd.clone() };
+        self.send(serde_json::to_value(line)?).await?;
+        while let Some(record) = self.next().await? {
+            match record["type"].as_str() {
+                Some("focused") => return Ok(Ok(serde_json::from_value(record["focus"].clone())?)),
+                Some("hub_refused") => {
+                    return Ok(Err(record["reason"].as_str().unwrap_or("the hub refused that place").to_string()));
+                }
+                // A record of the conversation, on a link that follows it.
+                _ => {}
+            }
+        }
+        anyhow::bail!("the hub closed the connection")
     }
 
     /// Attach to the hub this machine is a personal node of (decision D93), the way a node links

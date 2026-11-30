@@ -26,7 +26,10 @@ NyPi/
     nypi-vault/           what NyPi keeps: episodic memory, the Markdown vault and its index, assets, secrets
     nypi-core/            tools, sessions, compaction, prompts, skills, settings, the Inspector, the runtime, the planes
     nypi-hub/             the hub: the one conversation, jobs, channels, the protocol, notices, the register of nodes
-    nypi-cli/             the `nypi` binary: command line, terminal and full-screen interfaces, supervisor, board
+    nypi-board/           the board service (decision D122): its HTTP API, live stream, actions, and the reads
+                          of what the planes keep
+    nypi-cli/             the `nypi` binary: command line, terminal and full-screen interfaces, supervisor; it runs
+                          the board, handing it the page's files
     nypi-eval/            the offline benchmark: sixteen scenarios, on a worker alone or through the three planes
     nypi-hub-proto/       what an interface and the hub say to each other (serde only)
     nypi-node/            what carries out a hub's calls on one device; no model, session, or provider code
@@ -42,9 +45,12 @@ NyPi/
 ../Pi/                    sibling checkout of upstream Pi (TypeScript): a read-only reference, not built (D18)
 ```
 
-**Layering.** `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-cli`. A crate never
-depends on one to its right. `nypi-eval` sits beside `nypi-hub`: it depends on `nypi-core` and below, and only
-`nypi-cli` depends on it. `nypi-hub-proto` is used by `nypi-hub` and `nypi-cli` and depends on nothing of NyPi.
+**Layering.** `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-board` <- `nypi-cli`. A
+crate never depends on one to its right. `nypi-eval` sits beside `nypi-hub`: it depends on `nypi-core` and below, and
+only `nypi-cli` depends on it. `nypi-board` (decision D122) depends on `nypi-hub` and below and on `nypi-board-proto`;
+what only the program knows (the page's files, embedded by `nypi-cli/build.rs`, and the supervisor's liveness) it is
+handed as a `Host`. `nypi-hub-proto` is used by `nypi-hub`, `nypi-board`, and `nypi-cli` and depends on nothing of
+NyPi.
 `nypi-vault` knows nothing of the runtime. `nypi-node` and `nypi-node-proto` depend on no model, session, or provider
 code, so they build for a phone. The board's page mirrors `nypi-board-proto` in TypeScript (`src/api/types.ts`)
 and reaches the board only through its API.
@@ -61,7 +67,7 @@ Notable module folders:
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, how machines reach the hub), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `peer.rs`, `heartbeat.rs` |
 | `nypi-hub/src/` (devices) | `instance.rs` (what this machine is), `pairing.rs` (the register, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`) |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
-| `nypi-cli/src/board/` | The board service: `hub.rs` (the live picture), `planes.rs`, `records.rs`, `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `topology.rs` (the System map), `web.rs`, `public.rs` (browsers through the entry) |
+| `nypi-board/src/` | The board service (decision D122): `lib.rs` (the service, its links, `Host`), `hub.rs` (the live picture), `web.rs` (the API and the live stream), `feed.rs` (the traces that changed), `talk.rs` (the one connection to the hub for what the user says), `planes.rs`, `records.rs`, `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `topology.rs` (the System map), `public.rs` (browsers through the entry) |
 | `nypi-cli/src/tui/` | The full-screen interface: `app.rs` (state from records), `view.rs` (drawing), `input.rs` |
 
 ## 3. Kernel and coding layer
@@ -462,8 +468,9 @@ else goes through the hub. `--on <device> --at <folder>` works through the hub o
 once, where it arrives, and both conversation loops (`rpc.rs`, the worker alone, and `chat_loop.rs`, with chat in
 front) match on it, so a command cannot go missing from one. The runtime's own commands (models, thinking levels,
 compaction, the session tree, statistics, export, queue modes) are one `RuntimeCommand::run`. What an interface says
-beyond Pi's records is in `nypi-hub-proto` (decision D79): the `attach` line with its `AmbientFocus`, a `focus` line
-that changes it, the greeting `daemon_hello` (agent, model, focus, session, busy, clients, open tasks as
+beyond Pi's records is in `nypi-hub-proto` (decision D79): the `attach` line with its `AmbientFocus` (and, since
+decision D122, `follows: false` for a connection that only speaks, the board's: it gets no records and no approvals
+back and is not counted as somebody reading), a `focus` line that changes it, the greeting `daemon_hello` (agent, model, focus, session, busy, clients, open tasks as
 `TaskSummary`), and the records a module adds (`"module": "chat"` or `"worker"`, `chat_settled`, `task_started`,
 `user_said`, `task_reviewed`, `activation_queued`).
 
@@ -558,7 +565,9 @@ whichever folder or device it was opened at, and every record reaches every inte
   (`nypi-hub-proto`): the `attach` line names it (without one, the hub's own folder), the greeting repeats it, a
   `focus` line changes it, and the hub puts it on every command that asks for work (`prompt`, `steer`, `follow_up`,
   `bash`). A folder that does not exist, a device that is not connected, and a connection that says it is a node are
-  refused. The run works at the focus of the message that started it (§3.7), and the task's ledger record says where,
+  refused. An interface that attaches with `follows: false` (decision D122, the board's one connection for what the
+  user says on it) is heard like any, but nothing of the conversation comes back on it but the answers to its own
+  lines, and it does not count as an interface attached: what nobody reads still goes through the outbox. The run works at the focus of the message that started it (§3.7), and the task's ledger record says where,
   so a resume or a fired schedule goes back there.
 - **Threads.** A `Thread` (`daemon/threads.rs`) is one runtime put to work with its record stream and command stream,
   in one of three roles: the conversation (`Role::Conversation`), the one thread of a terminal's own hub
@@ -1614,8 +1623,10 @@ that device's own rules, and **interfaces** only talk and watch.
 ### 4.10 The board
 
 The board (`nypi board`, decision D56; product design in [board.md](board.md)) is the user's web page for what needs
-them, what runs now, and what happened, with approve, deny, stop, and message. It is a long-lived service in
-`nypi-cli/src/board/`, kept running by the supervisor.
+them, what runs now, and what happened, with approve, deny, stop, and message. It is a long-lived service, the crate
+`nypi-board` (decision D122) that `nypi board` runs, kept running by the supervisor. The program hands it a `Host`:
+the page's files (embedded from `crates/nypi-cli/assets/board/` by `nypi-cli/build.rs`) and how to tell whether the
+supervisor is installed and alive; the hub's heartbeat it reads itself.
 
 - **Two sources.** What NyPi stores it reads from disk: the ledger, the audit log (followed with `AuditTail`, the last
   24 hours in memory), the schedules, the goals file, the vault, and the planes' logs (`chat/turns.jsonl`, the
@@ -1625,6 +1636,21 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   connection, on which each of its runtimes (the conversation, a task beside it, a job) has a channel of its own.
   Watching never slows a run: the link sends only while connected, through a bounded queue that drops and counts what
   a slow board cannot take, and sends reply text only while someone watches.
+- **Hints of what was written** (decision D122). When a plane writes a record the board shows (a chat turn, an
+  activation's step, its index line, `principal/status.json`, a decision, a ledger event), the writer calls
+  `board_link::committed`, which puts `LinkUp::LogCommitted { log, ids }` (the activation or the tasks) on the
+  bounded queue of the board link of that NyPi home, if the process has one and it is connected; a full queue drops
+  it, and nothing waits. The record is on disk already; the hint only says to read it now. The board turns it into a
+  change for its streams and its trace feed. A live stream reads the logs it shows (`chat=1`, `activation=<id>`) at
+  once when a hint names them, a task's story when a ledger hint names its task, and the home snapshot is computed
+  again; besides, each stream looks at the files' stamps itself every five seconds (`FALLBACK_LOOK`), for what was
+  written with no link to this board or a hint that was dropped.
+- **The traces that changed** (decision D122, `feed.rs`). A stream with `traces=1` gets `traces` events: the
+  summaries that changed since it last said, each whole as `/api/traces` lists it, and `removed` for a trace gone
+  though not old (chat's turn in flight that became its record). The board reads the traces once for every stream,
+  over the Traces page's window (168 hours), a quarter of a second after a hint, the start or end of chat's turn for
+  the user, or a change of the logs' stamps, and only while a stream follows; it compares the summaries with the
+  last read and sends the difference, scrubbed like every event. A stream that falls behind is sent `resync`.
 - **The planes live** (decision D88). Chat and the Principal report their step while a turn or activation is in
   flight (`LinkUp::Plane`: `Thinking`, `Writing`, `Reading <tool>`, or `Calling <tool>`, with the last 600 characters
   being written), a change of step at once and growing text at most four times a second, and `idle` at the end.
@@ -1666,8 +1692,14 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   (`/health`): cost and cache by plane and model, tool health, reliability, devices, and the system map (decision
   D65). Deep links (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/notes?path=`) open one thing,
   and every older address (`/chat`, `/vault`, `/notes`, `/principal`, `/activity`, `/devices`, `/system`) leads to
-  its place. The page is one live stream at its root (`/api/live?chat=1&watch=*`), kept across views; the stream
-  opens with the home screen, the flights, and the conversation, so nothing is read beside it (decision D115). How
+  its place. The page is one live stream at its root (`/api/live?chat=1&watch=*&traces=1`), kept across views; the
+  stream opens with the home screen, the flights, and the conversation, so nothing is read beside it (decision D115).
+  The traces are read once, as a view that shows them opens and again when the stream reconnects or says `resync`;
+  the stream's `traces` events change them one by one in the page's trace index (`lib/traceIndex.ts`, decision D122),
+  by trace and by turn, in place, so a summary that did not change keeps its object and only what shows a changed
+  trace draws again. The Traces page lays the same changes over the list it read for its filters (a trace that no
+  longer answers leaves, a new one comes in by time) and reads the list again only when a new trace may match the
+  words searched for, which only the board can tell. How
   the page keeps up (decision D115): the stream's events are taken in once per animation frame, so a reply's pieces
   draw once a frame and never re-draw the settled conversation (its turns keep their identity while unchanged); a
   flight changes only by its own events (a `now` snapshot may start one the page has not heard of, end one silent for
@@ -1705,7 +1737,7 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   (`lib/presence.ts` keeps a closing element for its way out; no animation library, nothing that measures the page
   each frame); the conversation draws its newest turns first and older ones above while the page is idle, keeping the
   reader's place; the live stream's events are taken in on the next frame or, if frames do not come, a timer; trace
-  summaries that did not change keep their objects, so a refreshed list draws only the turns whose trace moved; every
+  summaries that did not change keep their objects, so a changed trace draws only the turns it is of; every
   clock on the page shares one tick per pace (`lib/clock.ts`), which runs only while something reads it; a list drawn
   whole that grows by a few draws them at once (`useProgressive`), and a row that starts closed sets no timer; and
   nothing re-blurs what scrolls beneath it (no backdrop filters).
@@ -1737,8 +1769,8 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   their time on one clock and their tokens and cost; what is in flight is laid over them. Prompts are not kept for
   this: a span shows what the logs hold. The list and telemetry read the audit log through the board's `ReadCache`
   (decisions D115, D121): each file trimmed to what a scan reads, kept in the board's memory, and read again only from
-  where it was left; the Live view asks only for the window back to its oldest turn, once the planes have held still
-  a moment. What needs whole records reads only its window through `ReadCache::load_window` (decision D117), which
+  where it was left; the Live view asks once for the window back to its oldest turn and follows the stream's changed
+  traces after that (decision D122). What needs whole records reads only its window through `ReadCache::load_window` (decision D117), which
   tells a line's time and cause from its raw text (the log's keys are sorted: `cause` first, `ts` last) and parses
   only the lines its reader keeps: a task's story the lines of its own chain of pulses, a trace's detail and the raw
   events those from their start on. A task page no longer parses every day of the log since the task began, at each
@@ -1761,7 +1793,13 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   `--port`, `--local`, or `--new-token` start a board as before, and `--link` only prints.
 - **Actions** travel back over the link or the hub's socket and use what already exists (the approval desk, the
   abort handle, steering, the agent's `interrupt_tool` for `interruptTool`, which cuts short only the call under way;
-  `say` reaches the conversation as `nypi send` does), each recorded in the audit log as `board`. Approvals: the Inspector waits for the board only while one is connected.
+  `say` reaches the conversation as `nypi send` does), each recorded in the audit log as `board`. What the user says
+  on the board (`say`, and the drafts passed on as `typing`) goes over one connection to the hub's socket that the
+  board keeps (`talk.rs`, decision D122): opened when first needed as a speaker (`follows: false`), opened again by
+  itself when the hub restarted (the next write finds the old one closed), and moved to the place a message is said
+  from with the protocol's `focus` line, which the hub checks as it checks any interface's, and back to the hub's
+  own folder for a message with none. With no hub, `say` says so; nothing else of the board depends on the hub
+  (decision D86). Approvals: the Inspector waits for the board only while one is connected.
 - **Settings** (decision D106, `board/settings.rs`). `/api/settings` serves every model slot with its value and
   thinking level, the models there are (whether NyPi has a key for each, never the key), and every prompt with its
   built-in text. `setModel` and `setThinking` write one key of the global `settings.json` (a model only when the
@@ -2015,3 +2053,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D119 | A lighter page: framer-motion replaced by CSS motion (115 KB less to load and parse at every start, and no animation measuring the page), the conversation drawn newest first and older turns while idle, a frame-or-timer intake for the live stream, shared trace summaries and clocks, no backdrop filters or `transition: all`, off-screen waterfall rows not laid out | The user: the page still ran slowly at times. Measured on a production build: the script was 609 KB; opening Live drew every turn in one 115 ms frame followed by a 59 ms one; a refreshed trace list redrew all 200 turns every few seconds while anything ran; in a background or covered window the stream's frame-batched intake could stall. After: 495 KB, one 52 ms frame (1 ms blocking) on opening Live, no long frame switching views; principles A1, A5 | Virtualizing the conversation (WebKit does not anchor the scroll, and the turns now draw progressively); code-splitting the Markdown stack (Live, the first view, needs it) |
 | D120 | Lighter everywhere work runs: chat's first reply records its recalls after it, as one write; the model client keeps connections ten minutes and opens them while the user types (`nypi_ai::warm`, the board's `typing` action); a task's start is one ledger write; runtimes share one open vault and one parsed model catalog; the audit log keeps each message once; the board's snapshot names flights without their words, its chat view and stories are built once per state of their files and shared, sessions are parsed once per state, audit windows seek by marks, raw events parse only their sources, and the day and the week's cost hold only what they count; the task, activation, and waterfall views draw again only what changed | A review of the page, the board, and the hub, checked against the code: fsyncs (2–6 ms each on this Mac) before chat's first request; a new TLS handshake after 90 s idle; up to five synced ledger writes and a fresh vault index read per task; each tool result written four or five times (a 103 MB day); every snapshot carrying the reply so far, sent up to five times a second; the chat view (25–46 ms) and running stories rebuilt per page; whole day files (43–103 MB) read for each window; nine files parsed under a lock each hour; the task page drawn again at each word; principles A1, A5 | A writer task for every log with one sync per batch (most writes are now batched or off the reply's path); an Aho-Corasick scrubber (secrets are few); per-subscriber streams computed by a shared publisher task (the shared caches give the same result with less change) |
 | D121 | One read model for everything that reports on the planes (`nypi-core/src/read_model/`): every plane writes the causal trace a record belongs to (`trace_id` on chat turns, triggers, activations' `created` events, index lines, and decisions, task briefs and the ledger's `campaign`, and stimuli, all `serde(default)`), and a direct task's answer is marked with its delivery's id (`Stimulus::direct`); one causal graph, built from the explicit links and, where those are gone, the written trace, read by the board, `inspect_system`, and `nypi trace <c-…|a-…|t-…>`, with the time-and-headline match of direct deliveries kept only for logs written before; one economics (chat's turns, the Principal's journal, the workers' audit calls) and one cache hit rate, `cache_read / (input + cache_read + cache_write)`, in the core, the wire type, and the page; and one `ReadCache`, owned by the reader (the board, the conversation, a command, a test), bounded, and dropped with it, in place of the process-wide caches of the audit files, their marks, the model costs, the board's views, and the sessions | Principles A1, A4, and A2: three trace builders (the board's, `inspect_system`'s, the pulse chain) and four economics (the board's day, telemetry, `inspect_system`, the scorecard's audit read) had drifted: Lucia's own `inspect_system` gave a different cache hit rate from the board's for the same hours (it counted cache writes, the board did not), `inspect_system` and the scorecard parsed whole days of the audit log at every call, a direct task's answer was found by a five-second window and a substring of its headline, and caches held by the process outlived the board or test that filled them and were kept apart by path checks | A trace store written beside the logs (D107's reasons stand: a second record to keep in step); one trace id per pulse instead (pulses already chain; the planes' records are what the user's question follows); making the core depend on the board's wire crate for one formula (it would invert the layering); keeping the caches process-wide with a reset for tests (state outliving its owner is the defect) |
+| D122 | The board is a crate of its own, `nypi-board` (`nypi-hub` <- `nypi-board` <- `nypi-cli`), handed a `Host` (the page's files, still embedded by `nypi-cli/build.rs`, and the supervisor's liveness); the owner-only sockets are bound by `nypi_hub::owner_socket`. A plane that writes a record the board shows sends a hint over its process's board link (`LinkUp::LogCommitted`, through the bounded queue, dropped when full); the board's streams read what a hint names at once and look at the logs themselves only every five seconds, and one trace feed sends the summaries that changed (`LiveEvent::Traces`, scrubbed), which the page puts in place in its trace index instead of reading up to 400 traces again whenever a plane moved. The user's messages and drafts go over one connection to the hub the board keeps, attached as a speaker (`follows: false`: no records back, not counted as somebody reading), moved between places with the `focus` line, opened again after the hub restarts | Principles A1 and A5: the board's 10,700 lines were compiled into the program's crate with the terminal, the supervisor, and the updater; every open stream stat-polled the planes' logs every 0.9 s; the Live view turned the snapshot's counters into a key (`tracePace`) so that each plane's step re-read up to 400 traces and compared them as JSON in the browser; and each message and each pause in typing opened, greeted, and closed a connection to the hub. Holding one ordinary interface open would have muted the notices nobody saw (the hub counts attached interfaces as someone reading), hence the speaker | The board needs its own process boundary from the hub (a remote board), or hints prove unreliable enough that the look must be fast again; the page needs traces the feed's window does not hold |

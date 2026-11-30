@@ -19,6 +19,7 @@ use hyper_util::rt::TokioIo;
 use nypi_board_proto::{Action, ActionResult, ChatView, LiveEvent};
 
 use nypi_core::audit_log;
+use nypi_core::board_link::CommittedLog;
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
 use nypi_core::read_model::audit;
@@ -32,6 +33,7 @@ use super::hub::{Change, FlightChange, Reach};
 use super::planes;
 use super::public;
 use super::records::{self, ActivityFilter};
+use super::talk::{Place, Said};
 
 pub(super) type Body = BoxBody<Bytes, Infallible>;
 
@@ -41,18 +43,13 @@ const CSRF_HEADER: &str = "x-board-csrf";
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// A task's story is rebuilt at most this often while it runs.
 const STORY_EVERY: Duration = Duration::from_millis(900);
+/// How long a plane's hints gather before a stream reads what they name (decision D122): an
+/// activation writes its step and its status within moments.
+const HINT_SETTLE: Duration = Duration::from_millis(50);
 // A prompt saved from the Settings page is the largest action (decision D106).
 const MAX_ACTION: usize = 3 * nypi_core::prompt_book::MAX_PROMPT_BYTES;
 /// How often a live stream through the entry checks that its browser is still admitted.
 const SESSION_LOOK: Duration = Duration::from_secs(2);
-
-mod assets {
-    include!(concat!(env!("OUT_DIR"), "/board_assets.rs"));
-}
-
-pub fn ui_built() -> bool {
-    assets::ASSETS.iter().any(|(name, _)| *name == "index.html")
-}
 
 /// Serve the browsers that came through the entry, which the hub hands over on `listener`
 /// (`run/board-public.sock`, decision D94). The local token is never taken there: a request
@@ -272,8 +269,8 @@ fn content_type(name: &str) -> &'static str {
 
 /// A file of the page, compressed when the browser takes gzip and a compressed copy exists.
 /// `asked` is the request's `If-None-Match`.
-fn asset(name: &str, gzip: bool, asked: Option<&str>) -> Option<Response<Body>> {
-    let find = |wanted: &str| assets::ASSETS.iter().find(|(n, _)| *n == wanted).map(|(_, bytes)| *bytes);
+fn asset(board: &Board, name: &str, gzip: bool, asked: Option<&str>) -> Option<Response<Body>> {
+    let find = |wanted: &str| board.host.assets.iter().find(|(n, _)| *n == wanted).map(|(_, bytes)| *bytes);
     let compressed = gzip.then(|| find(&format!("{name}.gz"))).flatten();
     let bytes = compressed.or_else(|| find(name))?;
     Some(file_response(name, bytes, compressed.is_some(), asked))
@@ -479,12 +476,14 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (_, _) if path.starts_with("/api/") => {
             json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" }))
         }
-        (&Method::GET, _) => match path.strip_prefix("/assets/").and_then(|name| asset(name, gzip, asked.as_deref())) {
-            Some(response) => response,
-            // Any other address is a screen of the page, which routes it.
-            None => asset("index.html", false, asked.as_deref())
-                .unwrap_or_else(|| respond(StatusCode::OK, "text/html; charset=utf-8", NOT_BUILT)),
-        },
+        (&Method::GET, _) => {
+            match path.strip_prefix("/assets/").and_then(|name| asset(&board, name, gzip, asked.as_deref())) {
+                Some(response) => response,
+                // Any other address is a screen of the page, which routes it.
+                None => asset(&board, "index.html", false, asked.as_deref())
+                    .unwrap_or_else(|| respond(StatusCode::OK, "text/html; charset=utf-8", NOT_BUILT)),
+            }
+        }
         _ => respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", ""),
     }
 }
@@ -512,7 +511,7 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
 }
 
 /// What every plane and task's run is writing now, for the traces still in flight.
-fn flights(board: &Board) -> Vec<nypi_board_proto::PlaneLive> {
+pub(super) fn flights(board: &Board) -> Vec<nypi_board_proto::PlaneLive> {
     ["chat", "principal"]
         .into_iter()
         .filter_map(|plane| board.hub.plane(plane))
@@ -712,19 +711,17 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         Action::Say { text, .. } if text.trim().is_empty() => {
             ActionResult { ok: false, message: "Write a message first.".into() }
         }
-        Action::Say { text, device, folder } => say(&board.paths, &text, device.as_deref(), folder.as_deref()).await,
+        Action::Say { text, device, folder } => say(board, &text, device.as_deref(), folder.as_deref()).await,
         Action::Typing { text } => {
             // Passed on without waiting: the page sends it on a pause in typing, and nothing
             // it shows depends on the hub's answer. A burst is passed on once, a long draft cut.
             let Some(text) = super::typing_due(&board.typing, &text, std::time::Instant::now()) else {
                 return json(board, StatusCode::OK, &ActionResult { ok: true, message: String::new() });
             };
-            let paths = board.paths.clone();
+            let board = board.clone();
             tokio::spawn(async move {
-                if let Ok(Some(mut link)) = nypi_hub::link::Link::hub(&paths, None, false).await {
-                    let _ = link.send(serde_json::json!({ "type": "typing", "text": text })).await;
-                    let _ = link.leave().await;
-                }
+                // Over the board's one connection (decision D122), from wherever it is.
+                let _ = board.talk.say(None, serde_json::json!({ "type": "typing", "text": text })).await;
             });
             ActionResult { ok: true, message: String::new() }
         }
@@ -749,30 +746,22 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
     json(board, StatusCode::OK, &outcome)
 }
 
-/// Say `text` to Lucia as the owner, in the hub's conversation (decision D86): the board is
+/// Say `text` to Lucia as the user, in the hub's conversation (decision D86): the board is
 /// one more interface, so chat answers it as it answers any. Said from a place (decision D102),
-/// a folder on the hub or on a device, the message carries that focus, which the hub checks as
-/// it checks any interface's.
-async fn say(paths: &Paths, text: &str, device: Option<&str>, folder: Option<&str>) -> ActionResult {
-    let folder = folder.map(str::trim).filter(|folder| !folder.is_empty());
-    let sent = async {
-        let link = match (device.map(str::trim).filter(|device| !device.is_empty()), folder) {
-            (Some(device), folder) => {
-                nypi_hub::link::Link::at_device(paths, device, folder.unwrap_or("~"), false).await?
-            }
-            (None, folder) => nypi_hub::link::Link::hub(paths, folder.map(std::path::Path::new), false).await?,
-        };
-        let Some(mut link) = link else {
-            return Ok(false);
-        };
-        link.send(nypi_hub::link::message(&nypi_hub::link::new_id(), text)).await?;
-        let _ = link.leave().await;
-        anyhow::Ok(true)
-    }
-    .await;
-    match sent {
-        Ok(true) => ActionResult { ok: true, message: "Sent.".into() },
-        Ok(false) => ActionResult { ok: false, message: "The hub is not running: start it with nypi hub up.".into() },
+/// a folder on the hub or on a device, the board's connection moves its focus there first, and
+/// the hub checks it as it checks any interface's. One connection carries every message
+/// (decision D122).
+async fn say(board: &Board, text: &str, device: Option<&str>, folder: Option<&str>) -> ActionResult {
+    let place = Place::of(device, folder);
+    let message = nypi_hub::link::message(&nypi_hub::link::new_id(), text);
+    match board.talk.say(Some(&place), message).await {
+        Ok(Said::Sent) => ActionResult { ok: true, message: "Sent.".into() },
+        Ok(Said::NoHub) => {
+            ActionResult { ok: false, message: "The hub is not running: start it with nypi hub up.".into() }
+        }
+        Ok(Said::Refused(why)) => {
+            ActionResult { ok: false, message: format!("Not sent: the hub refused that place: {why}") }
+        }
         Err(error) => ActionResult { ok: false, message: format!("Not sent: {error:#}") },
     }
 }
@@ -806,6 +795,7 @@ fn event(board: &Board, event: &LiveEvent) -> Bytes {
         LiveEvent::PlaneDelta { .. } => "planeDelta",
         LiveEvent::PlaneTool { .. } => "planeTool",
         LiveEvent::PlaneEnd { .. } => "planeEnd",
+        LiveEvent::Traces { .. } => "traces",
     };
     let data = board.scrub(&serde_json::to_string(event).unwrap_or_default());
     Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
@@ -831,13 +821,16 @@ fn join_answer(board: &Board, code: &str, answer: nypi_hub::pairing::JoinAnswer)
 /// The live stream: the home screen whenever it changes; with `watch=<process>` (or `*`, every
 /// process) the reply text as it is written; with `task=<id>` that task's story as it grows;
 /// with `chat=1` the conversation's turns when one is added; with `activation=<id>` that
-/// activation's story as it grows, with the Principal's stack (decision D86). While it is open,
-/// it is one of the board's viewers (decision D104).
+/// activation's story as it grows, with the Principal's stack (decision D86); with `traces=1`
+/// the traces that changed (decision D122). What a plane writes reaches it at once, by the hint
+/// its process sends (`Change::Committed`); a look at the logs every `Board::look` finds what
+/// was written without one. While it is open, it is one of the board's viewers (decision D104).
 fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Body> {
     let watch = param(query, "watch");
     let task = param(query, "task");
     let chat = param(query, "chat").is_some();
     let activation = param(query, "activation");
+    let follows_traces = param(query, "traces").is_some();
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     let board = board.clone();
     tokio::spawn(async move {
@@ -849,6 +842,15 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             board.hub.watch(process.as_deref(), true);
             Watching { board: board.clone(), process: process.clone() }
         });
+        // Followed before anything is sent, so a trace that changes while the page reads the
+        // list is told too.
+        let (mut traces, _following) = match follows_traces {
+            true => {
+                let (updates, following) = board.feed.follow();
+                (Some(updates), Some(following))
+            }
+            false => (None, None),
+        };
         let mut now = board.now.subscribe();
         let mut changes = board.hub.subscribe();
         let current = LiveEvent::Now { now: (**now.borrow_and_update()).clone() };
@@ -872,8 +874,10 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         let mut story_due: Option<tokio::time::Instant> = None;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.tick().await;
-        // The planes' logs are files another process writes: looked at now and then.
-        let mut planes_look = tokio::time::interval(STORY_EVERY);
+        // The planes' logs are files another process writes: read when its hint names them
+        // (`planes_due`), and looked at now and then for what came without one.
+        let mut planes_look = tokio::time::interval(board.look);
+        let mut planes_due: Option<tokio::time::Instant> = None;
         let watched: Vec<std::path::PathBuf> = {
             let paths = &board.paths;
             let mut files = Vec::new();
@@ -887,11 +891,36 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         };
         let mut seen: Vec<Option<(u64, std::time::SystemTime)>> = vec![None; watched.len()];
         let follows = |plane: &str, id: &str| plane != "worker" || everyone || process.as_deref() == Some(id);
+        // Whether a plane's record is one this stream shows.
+        let shows = |log: CommittedLog, ids: &[String]| match log {
+            CommittedLog::ChatTurn => chat,
+            CommittedLog::Activation | CommittedLog::Activations => {
+                activation.as_ref().is_some_and(|id| ids.contains(id))
+            }
+            CommittedLog::PrincipalStatus => activation.is_some(),
+            CommittedLog::Decision | CommittedLog::Ledger => false,
+        };
+        let soon = |due: Option<tokio::time::Instant>| {
+            let at = tokio::time::Instant::now() + HINT_SETTLE;
+            Some(due.map_or(at, |due| due.min(at)))
+        };
         let mut session_look = tokio::time::interval(SESSION_LOOK);
         loop {
             let story_wait = async {
                 match story_due {
                     Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let planes_wait = async {
+                match planes_due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let traced = async {
+                match traces.as_mut() {
+                    Some(updates) => updates.recv().await,
                     None => std::future::pending().await,
                 }
             };
@@ -919,6 +948,16 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             story_due = Some(tokio::time::Instant::now() + STORY_EVERY);
                             None
                         }
+                        // A record this stream shows was written (decision D122): read it now.
+                        Ok(Change::Committed { log, ids }) => {
+                            if shows(log, &ids) && !watched.is_empty() {
+                                planes_due = soon(planes_due);
+                            }
+                            if log == CommittedLog::Ledger && task.as_ref().is_some_and(|id| ids.contains(id)) {
+                                story_due = soon(story_due);
+                            }
+                            None
+                        }
                         // What a plane is doing goes to every viewer: the home screen's cards,
                         // the chat page, and the activation being written (decision D88); a
                         // task's run only to a stream that watches its process (decision D101).
@@ -928,15 +967,45 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                         Ok(Change::Flight(change)) if follows(change.of().0, change.of().1) => {
                             Some(event(&board, &flight_event(change)))
                         }
+                        // Hints may be among what was missed: look at the logs.
+                        Err(broadcast::error::RecvError::Lagged(_)) if !watched.is_empty() => {
+                            planes_due = soon(planes_due);
+                            None
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                         _ => None,
                     }
                 }
+                update = traced => match update {
+                    Ok(update) => Some(event(&board, &LiveEvent::Traces {
+                        traces: update.traces.clone(),
+                        removed: update.removed.clone(),
+                        resync: false,
+                    })),
+                    // Some went by unsent: the page reads the list again.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        Some(event(&board, &LiveEvent::Traces { traces: Vec::new(), removed: Vec::new(), resync: true }))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        traces = None;
+                        None
+                    }
+                },
                 _ = story_wait => {
                     story_due = None;
                     match task.clone() {
                         Some(id) => story(&board, id).await.map(|task| event(&board, &LiveEvent::Task { task: Box::new(task) })),
                         None => None,
+                    }
+                }
+                _ = planes_wait => {
+                    planes_due = None;
+                    let now: Vec<_> = watched.iter().map(|file| fingerprint(file)).collect();
+                    if now == seen {
+                        None
+                    } else {
+                        seen = now;
+                        planes_event(&board, chat, activation.clone()).await
                     }
                 }
                 _ = planes_look.tick(), if !watched.is_empty() => {

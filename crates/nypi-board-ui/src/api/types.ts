@@ -310,7 +310,10 @@ export type LiveEvent =
   | { event: "plane"; live: PlaneLive }
   | { event: "planeDelta"; plane: string; id: string; seq: number; thinking: boolean; text: string }
   | { event: "planeTool"; plane: string; id: string; seq: number; tool: ToolLive }
-  | { event: "planeEnd"; plane: string; id: string; cancelled: boolean };
+  | { event: "planeEnd"; plane: string; id: string; cancelled: boolean }
+  /** The traces that changed (`traces=1`, decision D122), each whole; `removed` gone though not
+   * old; `resync` when the stream missed some and the list must be read again. */
+  | { event: "traces"; traces: TraceSummary[]; removed: string[]; resync: boolean };
 
 // ---- planes.rs -------------------------------------------------------------------------------
 

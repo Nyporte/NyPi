@@ -25,14 +25,17 @@ never edit that tree.
 
 ## Code
 
-- Layering: `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-cli`. Never depend
-  rightward. `nypi-eval` (the offline benchmark, decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
+- Layering: `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-board` <- `nypi-cli`.
+  Never depend rightward. `nypi-eval` (the offline benchmark, decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
   and below, and only `nypi-cli` depends on it. `nypi-hub-proto` (what an interface and the hub exchange: the
-  ambient focus, roles, task summaries; serde only, decision D79) is used by `nypi-hub` and `nypi-cli` and depends
-  on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
+  ambient focus, roles, task summaries; serde only, decision D79) is used by `nypi-hub`, `nypi-board`, and
+  `nypi-cli` and depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
   registry, the secret store, and the append-only logs they are built on); it knows nothing of the runtime. The hub
-  (threads, jobs, channels, the protocol) is `nypi-hub`; `nypi-cli` is the program, its interfaces, the supervisor,
-  and the board. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
+  (threads, jobs, channels, the protocol) is `nypi-hub`; `nypi-board` is the board service (decision D122): its API,
+  live stream, actions, and reads of what the planes keep, with nothing of `nypi-cli`; `nypi-cli` is the program, its
+  interfaces, and the supervisor, and it runs the board, handing it a `Host` (the page's files, embedded by
+  `nypi-cli/build.rs` from `crates/nypi-cli/assets/board/`, and the supervisor's liveness). The owner-only sockets in
+  `~/.nypi/run` are bound through `nypi_hub::owner_socket`. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
   model, session, or provider code, so they build for a phone: keep it that way. The board's wire types
   (`nypi-board-proto`, serde only) sit beside them; the board's page (`crates/nypi-board-ui`, React + TypeScript,
   decision D107) mirrors those types in `src/api/types.ts` and changes with them. It talks to the board only through
@@ -104,7 +107,13 @@ never edit that tree.
   decision D121): one causal graph keyed by the `trace_id` every plane writes (a new record that continues a piece of
   work carries it on), one economics, and one cache hit rate, `cache_read / (input + cache_read + cache_write)`, which
   `nypi-board-proto` and the page repeat. What is kept between reads is a `ReadCache` its reader owns; never add a
-  process-wide cache. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
+  process-wide cache. A plane that writes a record the board shows calls `board_link::committed` after the write
+  (decision D122): the hint rides the link's bounded queue and is dropped when full, never waited on, and the board's
+  streams read what it names at once, keeping only a slow look (`FALLBACK_LOOK`) for what came without one. Traces
+  reach a page as the summaries that changed (`LiveEvent::Traces`, scrubbed like every event); a view applies them in
+  place (`lib/traceIndex.ts`) and reads the list again only on reconnect or `resync`, never on a key built from the
+  planes' counters. What the user says on the board goes over the one connection the board keeps (`talk.rs`),
+  attached with `follows: false`, so it never counts as somebody reading. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
   chat's bubbles.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a

@@ -48,6 +48,10 @@ fn yes() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// A line of NyPi's own that an interface sends.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -64,6 +68,13 @@ pub enum ToHub {
         answers: bool,
         #[serde(default)]
         role: ClientRole,
+        /// Whether this interface reads the conversation (decision D122): its records come back
+        /// on the connection, and it counts as somebody there to see what happens, so no notice
+        /// is posted. False for one that only speaks for the user (the board's reused
+        /// connection, whose replies are read on the board's own stream). Left out when true, so
+        /// an older hub reads the line as before.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        follows: bool,
     },
     /// The owner moved: what this connection sends from now on is asked from here.
     Focus {
@@ -84,7 +95,15 @@ impl ToHub {
             node: focus.and_then(|focus| focus.device.clone()),
             answers,
             role: ClientRole::Interface,
+            follows: true,
         }
+    }
+
+    /// The first line of a connection that only speaks for the user and reads nothing back but
+    /// the hub's answers to it (decision D122): never counted as somebody reading, never asked an
+    /// approval.
+    pub fn speaker() -> ToHub {
+        ToHub::Attach { cwd: None, node: None, answers: false, role: ClientRole::Interface, follows: false }
     }
 
     /// The focus an attach line names, when it names a folder.
@@ -186,12 +205,24 @@ mod tests {
         let attach = ToHub::read(&old).unwrap();
         assert_eq!(
             attach,
-            ToHub::Attach { cwd: Some("/code/site".into()), node: None, answers: false, role: ClientRole::Interface }
+            ToHub::Attach {
+                cwd: Some("/code/site".into()),
+                node: None,
+                answers: false,
+                role: ClientRole::Interface,
+                follows: true
+            }
         );
         assert_eq!(attach.focus(), Some(AmbientFocus { device: None, cwd: "/code/site".into() }));
         let remote = ToHub::read(&json!({ "type": "attach", "cwd": "/srv/app", "node": "mini" })).unwrap();
         assert_eq!(remote.focus().unwrap().to_string(), "mini:/srv/app");
         assert!(matches!(remote, ToHub::Attach { answers: true, .. }), "somebody can answer unless it says not");
+        assert!(matches!(remote, ToHub::Attach { follows: true, .. }), "an interface reads unless it says not");
+        // A speaker says so, and nothing else changes on the wire.
+        assert_eq!(
+            serde_json::to_value(ToHub::speaker()).unwrap(),
+            json!({ "type": "attach", "answers": false, "role": "interface", "follows": false })
+        );
         assert_eq!(ToHub::read(&json!({ "type": "attach" })).unwrap().focus(), None);
         // What we send is what an older hub reads.
         let focus = AmbientFocus { device: Some("mini".into()), cwd: "/srv/app".into() };

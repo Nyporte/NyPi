@@ -7,12 +7,20 @@ use futures::StreamExt;
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
 use nypi_board_proto::{InboxItem, Now, Step, StoryStep, TaskDetail};
+use nypi_core::board_link::CommittedLog;
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::{Value, json};
 
 use super::*;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+/// A page of one file, so what the board does with the page's files is tested without a build.
+static PAGE: &[(&str, &[u8])] = &[("index.html", b"<!doctype html><title>NyPi board</title>")];
+
+fn test_host() -> Host {
+    Host { assets: PAGE, ..Host::bare() }
+}
 
 struct Client {
     http: reqwest::Client,
@@ -49,10 +57,10 @@ impl Client {
 
 async fn start_board(home: &std::path::Path) -> Client {
     let paths = Paths { home: home.to_path_buf() };
-    let links = crate::bridge::bind_owner_socket(&paths.board_socket(), "board").unwrap();
+    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(start(Board::new(paths, TOKEN.into()), links, listener));
+    tokio::spawn(start(Board::new(paths, test_host(), TOKEN.into()), links, listener));
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     Client { http, address }
 }
@@ -571,10 +579,10 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
     store.set(&nypi_vault::secrets::Handle::parse("cred://shop/key").unwrap(), SECRET).unwrap();
 
     // The board, on its local port and on the public socket.
-    let board = Board::new(paths.clone(), TOKEN.into());
-    let public = crate::bridge::bind_owner_socket(&paths.board_public_socket(), "board for browsers").unwrap();
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into());
+    let public = nypi_hub::owner_socket::bind(&paths.board_public_socket(), "board for browsers").unwrap();
     tokio::spawn(web::serve_public(public, board.clone()));
-    let links = crate::bridge::bind_owner_socket(&paths.board_socket(), "board").unwrap();
+    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board").unwrap();
     tokio::spawn(start(board, links, TcpListener::bind("127.0.0.1:0").await.unwrap()));
 
     // The relay, and the hub registered at it.
@@ -723,7 +731,7 @@ async fn the_pages_files_are_revalidated_and_the_api_is_never_stored() {
     let client = start_board(home.path()).await;
     let api = client.get("/api/now").send().await.unwrap();
     assert_eq!(api.headers().get("cache-control").unwrap(), "no-store");
-    if web::ui_built() {
+    {
         let page = client.get("/").send().await.unwrap();
         let tag = page.headers().get("etag").expect("the page is tagged").clone();
         assert_eq!(page.headers().get("cache-control").unwrap(), "private, no-cache");
@@ -770,9 +778,9 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     use nypi_hub::pairing::{self, JoinAnswer, Trust};
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
-    let board = Board::new(paths.clone(), TOKEN.into());
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into());
     let socket = paths.board_public_socket();
-    let public = crate::bridge::bind_owner_socket(&socket, "board for browsers").unwrap();
+    let public = nypi_hub::owner_socket::bind(&socket, "board for browsers").unwrap();
     tokio::spawn(web::serve_public(public, board.clone()));
 
     for _ in 0..50 {
@@ -1052,4 +1060,156 @@ fn the_weeks_cost_counts_only_its_days_and_follows_appends() {
     assert_eq!(week(&reads), 0.75);
     let appended = reads.stats().audit_bytes_read - read;
     assert!(appended > 0 && appended < 300, "only the appended line was read: {appended} bytes");
+}
+
+/// A board on a home with one secret in its store, looking at the planes' logs itself every
+/// `look`, and how to reach it.
+async fn board_looking_every(home: &std::path::Path, look: Duration) -> (Arc<Board>, Client) {
+    let paths = Paths { home: home.to_path_buf() };
+    let store = nypi_vault::secrets::SecretStore::open(home).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://deploy/key").unwrap(), DEPLOY_SECRET).unwrap();
+    let board = Board::with_look(paths.clone(), test_host(), TOKEN.into(), look);
+    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(start(board.clone(), links, listener));
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    (board, Client { http, address })
+}
+
+const DEPLOY_SECRET: &str = "sk-deploy-9f8e7d6c5b4a39281706";
+
+/// A live stream read event by event.
+struct Events<S> {
+    stream: S,
+    buffer: String,
+}
+
+impl<S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin> Events<S> {
+    /// Events (name, data) as they come, until `done` is satisfied with all read so far; None
+    /// when `within` passes first.
+    async fn until(
+        &mut self,
+        within: Duration,
+        done: impl Fn(&[(String, Value)]) -> bool,
+    ) -> Option<Vec<(String, Value)>> {
+        let mut read = Vec::new();
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            while let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                let name = block.lines().find_map(|line| line.strip_prefix("event: ")).map(str::to_string);
+                let data = block.lines().find_map(|line| line.strip_prefix("data: "));
+                if let (Some(name), Some(data)) = (name, data) {
+                    read.push((name, serde_json::from_str(data).unwrap()));
+                }
+            }
+            if done(&read) {
+                return Some(read);
+            }
+            let chunk = tokio::time::timeout_at(deadline, self.stream.next()).await.ok()??.ok()?;
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+}
+
+/// Whether a stream's events hold chat's view with turn `id`, and a trace of that turn.
+fn told_of_turn(read: &[(String, Value)], id: &str) -> bool {
+    let chat = read.iter().any(|(name, data)| {
+        name == "chat" && data["chat"]["turns"].as_array().is_some_and(|turns| turns.iter().any(|t| t["turnId"] == id))
+    });
+    let traced = read.iter().any(|(name, data)| {
+        name == "traces"
+            && data["traces"].as_array().is_some_and(|traces| {
+                traces.iter().any(|t| t["turnIds"].as_array().is_some_and(|turns| turns.iter().any(|t| t == id)))
+            })
+    });
+    chat && traced
+}
+
+/// A user turn of chat's as its log keeps it, ended now, with the deploy key in its words.
+fn user_turn(id: &str) -> Value {
+    json!({ "turnId": id, "at": chrono::Utc::now().to_rfc3339(), "origin": "userSay",
+        "userText": format!("Deploy it, the key is {DEPLOY_SECRET}"), "replyText": "On it.",
+        "tokens": 10, "cost": 0.0001, "model": "faux/chat-1", "durationMs": 800 })
+}
+
+fn append_line(path: &std::path::Path, line: &Value) {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+/// Wait for the trace feed's first read, which only keeps what a page reads as it opens.
+async fn feed_read(board: &Board) {
+    for _ in 0..250 {
+        if board.feed.reads() > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the trace feed never read the traces");
+}
+
+/// Decision D122: a plane's hint, sent over the process's link to `board.sock` when it writes a
+/// record, wakes the streams that show that log at once (their own look is ten minutes away
+/// here), and the trace it changed goes out to the streams that follow traces, whole and
+/// scrubbed of the secret store's values.
+#[tokio::test]
+async fn a_planes_hint_wakes_its_streams_at_once_and_the_changed_trace_goes_out_scrubbed() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (board, client) = board_looking_every(home.path(), Duration::from_secs(600)).await;
+    // A process with a runtime links to the board: its link is what carries the hint.
+    let faux = FauxProvider::new(vec![]);
+    let _runtime = runtime(home.path(), work.path(), &faux);
+    client.now_until("the process", |now| now.processes.len() == 1).await;
+
+    let live = client.get("/api/live?chat=1&traces=1").send().await.unwrap();
+    let mut events = Events { stream: live.bytes_stream(), buffer: String::new() };
+    let opened = events.until(Duration::from_secs(5), |read| read.iter().any(|(name, _)| name == "now")).await;
+    assert!(opened.is_some(), "the home screen comes first");
+    feed_read(&board).await;
+
+    let written = std::time::Instant::now();
+    append_line(&paths.chat_turns(), &user_turn("c-9"));
+    nypi_core::board_link::committed(&paths.chat_turns(), CommittedLog::ChatTurn, Vec::new());
+    let read = events.until(Duration::from_secs(3), |read| told_of_turn(read, "c-9")).await;
+    let read = read.expect("the turn and its trace, at the hint");
+    assert!(written.elapsed() < Duration::from_secs(3), "long before the stream's own look");
+    let trace = read
+        .iter()
+        .find(|(name, data)| name == "traces" && data["traces"][0]["turnIds"][0] == "c-9")
+        .map(|(_, data)| data["traces"][0].clone())
+        .unwrap();
+    assert_eq!(trace["origin"], "user");
+    let title = trace["title"].as_str().unwrap();
+    assert!(title.starts_with("Deploy it, the key is") && !title.contains(DEPLOY_SECRET), "{title}");
+    let everything = serde_json::to_string(&read).unwrap();
+    assert!(!everything.contains(DEPLOY_SECRET), "no event carries the secret");
+
+    // A hint for a log this stream does not show wakes nothing of it.
+    nypi_core::board_link::committed(&paths.ledger(), CommittedLog::Ledger, vec!["t-1".into()]);
+    let quiet = events.until(Duration::from_millis(600), |read| read.iter().any(|(name, _)| name == "chat")).await;
+    assert!(quiet.is_none(), "no chat event for a task's record");
+}
+
+/// Decision D122: with no hint (no process links to this board, or a hint was lost), a stream
+/// and the trace feed still find what was written, at their own look.
+#[tokio::test]
+async fn without_a_hint_the_streams_find_what_was_written_at_their_own_look() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (board, client) = board_looking_every(home.path(), Duration::from_millis(300)).await;
+    let live = client.get("/api/live?chat=1&traces=1").send().await.unwrap();
+    let mut events = Events { stream: live.bytes_stream(), buffer: String::new() };
+    assert!(events.until(Duration::from_secs(5), |read| read.iter().any(|(name, _)| name == "now")).await.is_some());
+    feed_read(&board).await;
+    assert!(board.hub.processes().is_empty(), "nothing links to this board");
+
+    append_line(&paths.chat_turns(), &user_turn("c-10"));
+    let read = events.until(Duration::from_secs(5), |read| told_of_turn(read, "c-10")).await;
+    let read = read.expect("the turn and its trace, at the look");
+    assert!(!serde_json::to_string(&read).unwrap().contains(DEPLOY_SECRET));
 }

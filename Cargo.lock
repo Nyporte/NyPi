@@ -1479,6 +1479,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "nypi-board"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "dirs",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "nypi-ai",
+ "nypi-board-proto",
+ "nypi-core",
+ "nypi-hub",
+ "nypi-hub-proto",
+ "nypi-node",
+ "nypi-vault",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "nypi-board-proto"
 version = "0.4.0"
 dependencies = [
@@ -1492,20 +1522,16 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "bytes",
  "chrono",
  "clap",
  "crossterm",
  "dirs",
  "flate2",
  "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
  "libc",
  "nypi-agent",
  "nypi-ai",
- "nypi-board-proto",
+ "nypi-board",
  "nypi-core",
  "nypi-eval",
  "nypi-hub",

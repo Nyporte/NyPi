@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::Arc;
 
 use nypi_board_proto::{PlaneLive, Process, Step, TaskRef, ToolLive};
-use nypi_core::board_link::{Flight, FlightTool, LinkDown, LinkTask, LinkUp};
+use nypi_core::board_link::{CommittedLog, Flight, FlightTool, LinkDown, LinkTask, LinkUp};
 use nypi_vault::secrets::{LiveScrubber, SecretScrubber, StreamScrub};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
@@ -36,6 +36,9 @@ pub enum Change {
     Plane(PlaneLive),
     /// A piece of what one of them is writing, scrubbed (decision D101).
     Flight(FlightChange),
+    /// A plane wrote a record to one of its logs, as its process said (decision D122): the
+    /// streams that show that log read it now.
+    Committed { log: CommittedLog, ids: Vec<String> },
 }
 
 /// What changed in a reply under way (decision D101).
@@ -209,6 +212,11 @@ impl Hub {
     /// Stored state changed outside any link (the owner acknowledged an item).
     pub fn nudge(&self) {
         self.changed(Change::Stored);
+    }
+
+    /// A process said a plane wrote a record to `log` (decision D122).
+    pub fn committed(&self, log: CommittedLog, ids: Vec<String>) {
+        self.changed(Change::Committed { log, ids });
     }
 
     fn changed(&self, change: Change) {
@@ -386,8 +394,9 @@ impl Hub {
                     link.process.dropped = count;
                     changes.push(Change::Now);
                 }
-                // The link's reader takes the card away (`board::link`).
-                LinkUp::Bye => {}
+                // The link's reader takes the card away, and takes the process's hints of what
+                // its planes wrote (`link` in lib.rs).
+                LinkUp::Bye | LinkUp::LogCommitted { .. } => {}
                 LinkUp::Plane { .. }
                 | LinkUp::Flight { .. }
                 | LinkUp::FlightDelta { .. }

@@ -116,8 +116,50 @@ pub enum LinkUp {
     Dropped {
         count: u64,
     },
+    /// A plane just wrote a record to one of its logs (decision D122), so the board reads it now
+    /// rather than at its next look. Only a hint: the record is on disk, and a board that misses
+    /// the hint still finds it at its next look. The whole process's, on no channel.
+    LogCommitted {
+        log: CommittedLog,
+        /// What the record is about: the activation, or the tasks; empty when it is the log's as a
+        /// whole (a chat turn, a decision).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+    },
     /// The runtime on this channel is gone; the process, and its other channels, go on.
     Bye,
+}
+
+/// The logs a plane writes that the board shows (decision D122).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommittedLog {
+    /// `chat/turns.jsonl`: a turn of chat's ended.
+    ChatTurn,
+    /// `principal/activations/<id>.jsonl`: a step of an activation's story.
+    Activation,
+    /// `stores/activations.jsonl`: an activation began, waited, or finished.
+    Activations,
+    /// `principal/status.json`: what the Principal is doing.
+    PrincipalStatus,
+    /// `stores/decisions.jsonl`: something the Principal decided.
+    Decision,
+    /// `tasks/ledger.jsonl`: a task began or changed.
+    Ledger,
+}
+
+/// Tell the board this process links to that a plane wrote a record to `written` (decision
+/// D122): the board of the NyPi home `written` is in, when a runtime of this process links to it
+/// and it is connected now. Never waits: the hint goes through the link's bounded queue, and is
+/// dropped when the queue is full (the board's next look finds the record anyway). Nothing
+/// without a link, or outside a Tokio runtime.
+pub fn committed(written: &std::path::Path, log: CommittedLog, ids: Vec<String>) {
+    let mux = {
+        let Ok(all) = muxes().lock() else { return };
+        all.values().find(|mux| mux.home().is_some_and(|home| written.starts_with(home))).cloned()
+    };
+    let Some(mux) = mux.filter(|mux| mux.connected.load(Ordering::Relaxed)) else { return };
+    let _ = mux.out.try_send((String::new(), LinkUp::LogCommitted { log, ids }));
 }
 
 /// A frame on the connection: a message, and the channel (one runtime of the process) it is
@@ -170,6 +212,11 @@ impl Mux {
         all.insert(socket.clone(), mux.clone());
         runtime.spawn(keep_linked(mux.clone(), queue));
         mux
+    }
+
+    /// The NyPi home whose board this connects to (`<home>/run/board.sock`).
+    fn home(&self) -> Option<&std::path::Path> {
+        self.socket.parent()?.parent()
     }
 
     fn live(&self) -> Vec<(String, Arc<BoardLink>)> {

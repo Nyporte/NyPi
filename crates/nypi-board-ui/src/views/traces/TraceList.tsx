@@ -1,12 +1,17 @@
 // The list of traces with its search, its window, and two rows of chips (what happened, and what
-// began it) that combine; the newest first. Everything it is asked lives in the address.
+// began it) that combine; the newest first. Everything it is asked lives in the address. It is read
+// for each question and kept current by the live stream's changed traces (decision D122): a trace
+// shown takes its new summary in place, one that no longer answers leaves, and a new one comes in
+// by time; it is read again only when the stream reconnected or missed some, or when a new trace
+// may match the words searched for, which only the board can tell.
 import clsx from "clsx";
 import { CircleAlert, RotateCw, Search, TriangleAlert, Waypoints } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { TraceList as TraceListData } from "@/api/types";
 import { ago, cost, duration, pct } from "@/lib/format";
 import { traceListQuery, withoutKeys } from "@/lib/routes";
+import { applyToList, type ListFilter } from "@/lib/traceIndex";
 import { useApi } from "@/lib/useApi";
 import { useBoard } from "@/store";
 import { Button, Empty, ErrorNote, PlaneDot, Skeleton, Spinner } from "@/components/ui";
@@ -32,6 +37,8 @@ export const ORIGINS: { id: string; label: string }[] = [
 const ORIGIN: Record<string, string> = { user: "User", schedule: "Schedule", webhook: "Webhook", dmn: "DMN", direct: "Direct" };
 
 const PAGE = 200;
+/** A new trace the search may match is asked for at most this often. */
+const REREAD_MS = 1500;
 
 // Where the list was scrolled, kept while the page lives, so a phone coming back from a trace
 // finds its place again.
@@ -47,7 +54,6 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
   const q = params.get("q") ?? "";
   const [typed, setTyped] = useState(q);
   const [limit, setLimit] = useState(PAGE);
-  const [running, setRunning] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
 
   const set = (key: string, value: string) => {
@@ -77,12 +83,9 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
   const filterKey = `${anomaly}|${origin}|${hours}|${q}`;
   useEffect(() => setLimit(PAGE), [filterKey]);
 
-  // New turns and settled runs bring new traces: listen to the day's counters.
-  const pace = useBoard((s) => `${s.chat?.turns.at(-1)?.turnId ?? ""}:${s.now?.today.done ?? 0}:${s.now?.today.failed ?? 0}:${s.now?.planes?.principal.decisionsToday ?? 0}`);
-  const query = `/api/traces?${traceListQuery(params, limit)}&p=${encodeURIComponent(pace)}`;
-  // While anything listed runs, the list reads itself again every ten seconds.
-  const { data, error, loading, reload } = useApi<TraceListData>(query, running ? 10_000 : undefined, { keep: true });
-  useEffect(() => setRunning(!!data?.traces.some((t) => t.status === "running")), [data]);
+  const query = `/api/traces?${traceListQuery(params, limit)}`;
+  const { data: read, error, loading, reload } = useApi<TraceListData>(query, undefined, { keep: true });
+  const data = useFollowed(read, query, { anomaly, origin, q, hours }, reload);
   // What is shown answers these filters; while another answer is on its way, it is dimmed.
   const [shownFor, setShownFor] = useState(`${filterKey}|${limit}`);
   useEffect(() => setShownFor(`${filterKey}|${limit}`), [data]);
@@ -192,6 +195,56 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
       </div>
     </div>
   );
+}
+
+/** `read`, the board's answer, with the stream's changed traces laid over it as they come (decision
+ * D122); the list is read again (`reload`) when that cannot be done from the summaries alone. */
+function useFollowed(read: TraceListData | null, query: string, filter: ListFilter, reload: () => void): TraceListData | null {
+  const rev = useBoard((s) => s.traceRev);
+  const sync = useBoard((s) => s.traceSync);
+  const [shown, setShown] = useState<TraceListData | null>(read);
+  // The index's count when the answer shown was asked for: what changed after it is laid over.
+  const since = useRef(useBoard.getState().traceIndex.rev);
+  const base = useRef<TraceListData | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  const again = useCallback(() => {
+    if (timer.current !== undefined) return;
+    timer.current = window.setTimeout(() => {
+      timer.current = undefined;
+      since.current = useBoard.getState().traceIndex.rev;
+      reload();
+    }, REREAD_MS);
+  }, [reload]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  // A new question is asked from the index as it stands now.
+  useEffect(() => {
+    since.current = useBoard.getState().traceIndex.rev;
+  }, [query]);
+  // The stream reconnected or missed some: read the list again.
+  const firstSync = useRef(sync);
+  useEffect(() => {
+    if (sync === firstSync.current) return;
+    since.current = useBoard.getState().traceIndex.rev;
+    reload();
+  }, [sync, reload]);
+  useEffect(() => {
+    if (!read) {
+      setShown(null);
+      return;
+    }
+    // A new answer is laid over from when it was asked; one shown already, from the last change.
+    const from = read !== base.current ? read : (shown ?? read);
+    base.current = read;
+    const index = useBoard.getState().traceIndex;
+    const { list, refetch } = applyToList(from, index, since.current, filterRef.current, Date.now());
+    since.current = index.rev;
+    if (list !== shown) setShown(list);
+    if (refetch) again();
+    // `shown` is what this effect itself sets.
+  }, [read, rev, again]);
+  return shown;
 }
 
 function ChipRow({ label, options, value, onChange, aside }: { label: string; options: { id: string; label: string; title?: string }[]; value: string; onChange: (id: string) => void; aside?: ReactNode }) {

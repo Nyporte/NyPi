@@ -1590,7 +1590,10 @@ impl Module {
         record.thinking = thinking.join("\n\n");
         let line = serde_json::to_string(&record).unwrap_or_default();
         let clean: Value = serde_json::from_str(&self.scrubber.scrub(&line)).unwrap_or(Value::Null);
-        let _ = crate::jsonl::append(&self.paths.chat_turns(), &clean);
+        let turns = self.paths.chat_turns();
+        if crate::jsonl::append(&turns, &clean).is_ok() {
+            crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, Vec::new());
+        }
     }
 }
 

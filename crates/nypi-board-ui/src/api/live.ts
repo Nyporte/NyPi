@@ -5,7 +5,7 @@ import { useBoard } from "@/store";
 import { get, hello } from "./client";
 import type { LiveEvent, Now } from "./types";
 
-const EVENTS = ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd"] as const;
+const EVENTS = ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd", "traces"] as const;
 
 /** The conversation's length as the stream sends it (`CHAT_TURNS` on the board): one length
  * everywhere, so a read and the stream never swap 120 turns for 200 and back. */
@@ -87,6 +87,9 @@ export function takeLive(event: LiveEvent): void {
     case "planeEnd":
       board.endPlane(event.plane, event.id);
       break;
+    case "traces":
+      board.takeTraces(event.traces, event.removed ?? [], event.resync ?? false);
+      break;
     default:
       break;
   }
@@ -101,7 +104,8 @@ export function openRootStream(): () => void {
 
   const connect = () => {
     if (closed) return;
-    source = new EventSource("/api/live?chat=1&watch=*");
+    // `traces=1`: the traces that changed, so no view reads the list again to follow them (D122).
+    source = new EventSource("/api/live?chat=1&watch=*&traces=1");
     for (const name of EVENTS) {
       source.addEventListener(name, (e) => {
         const event = parse((e as MessageEvent).data);
@@ -112,7 +116,9 @@ export function openRootStream(): () => void {
       backoff = 1000;
       useBoard.getState().setConn("live");
       // The stream sends the home screen, the flights, and the conversation as it opens: a
-      // reconnect needs no second read racing it.
+      // reconnect needs no second read racing it. The traces it does not send whole: what shows
+      // them reads them once more, since changes may have gone by while it was away.
+      useBoard.getState().resyncTraces();
     };
     source.onerror = () => {
       useBoard.getState().setConn("down");

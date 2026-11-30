@@ -47,7 +47,16 @@ impl Local {
         let (read, write) = tokio::io::split(near);
         // Subscribed before the records are let go, so the interface sees the thread from its start.
         let records = thread.hub.lines.subscribe();
-        tokio::spawn(converse(thread.clone(), records, BufReader::new(read).lines(), write, answers, None, None, None));
+        tokio::spawn(converse(
+            thread.clone(),
+            records,
+            BufReader::new(read).lines(),
+            write,
+            super::Seat::reading(answers),
+            None,
+            None,
+            None,
+        ));
         thread.release();
         (Local { thread, jobs }, far)
     }

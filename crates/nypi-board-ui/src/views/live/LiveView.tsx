@@ -10,10 +10,11 @@ import { ArrowDown, ArrowUpRight } from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { ChatTurn, InboxItem, TraceList, TraceSummary } from "@/api/types";
+import { hoursBack } from "@/lib/traceIndex";
 import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
 import { isFlying } from "@/lib/flight";
 import { dayLabel, priorityCode } from "@/lib/format";
-import { useApi, useSettled } from "@/lib/useApi";
+import { useApi } from "@/lib/useApi";
 import { useProgressive } from "@/lib/useProgressive";
 import { useBoard } from "@/store";
 import { NeedsYou } from "@/components/needs/NeedsYou";
@@ -52,10 +53,12 @@ function PlanningLine() {
   );
 }
 
-/** The settled conversation: drawn again only when a turn, its trace, or the highlight changes. */
-const TurnList = memo(function TurnList({ turns, byTurn, lit }: { turns: ChatTurn[]; byTurn: Map<string, TraceSummary>; lit: string | null }) {
+/** The settled conversation: drawn again only when a turn, the traces (`rev`), or the highlight
+ * changes, and then each turn only when its own trace's summary is another object. */
+const TurnList = memo(function TurnList({ turns, byTurn, rev, lit }: { turns: ChatTurn[]; byTurn: Map<string, TraceSummary>; rev: number; lit: string | null }) {
   // A reply and the lookup that follows it are one exchange: one trace card, on the lookup.
-  const traceHidden = useMemo(() => tracesShownOnce(turns, (id) => byTurn.get(id)?.id), [turns, byTurn]);
+  // `byTurn` changes in place; `rev` counts its changes.
+  const traceHidden = useMemo(() => tracesShownOnce(turns, (id) => byTurn.get(id)?.id), [turns, byTurn, rev]);
   const days = useMemo(() => {
     const now = Date.now();
     return turns.map((turn) => dayLabel(turn.at, now));
@@ -149,40 +152,26 @@ export function LiveView() {
     });
   }, [turns, pending.length]);
 
-  const tracePace = useBoard((s) => {
-    const p = s.now?.planes?.principal;
-    const t = s.now?.today;
-    const activeWorkers = s.now?.processes.filter((proc) => proc.task && proc.step.kind !== "idle").length ?? 0;
-    // The newest turn by id, not by count: the conversation shown stops growing at 200 turns.
-    const newest = turns.length ? turns[turns.length - 1].turnId : "";
-    return `${newest}:${p?.active?.id ?? ""}:${p?.decisionsToday ?? 0}:${activeWorkers}:${t?.done ?? 0}:${t?.failed ?? 0}:${t?.blocked ?? 0}`;
-  });
-  // The traces of the turns on screen only, back to the oldest of them, and asked again once the
-  // planes have held still a moment: a request cut short here still runs to its end on the board.
-  const oldestAt = turns.length ? turns[0].at : null;
-  const hours = oldestAt ? Math.min(720, Math.max(1, Math.ceil((Date.now() - Date.parse(oldestAt)) / 3_600_000) + 1)) : 24;
-  const pace = useSettled(tracePace, 1500, !!chat);
-  const traces = useApi<TraceList>(chat ? `/api/traces?hours=${hours}&limit=400&p=${encodeURIComponent(pace)}` : null, undefined, { keep: true });
-  // A trace that did not change keeps its object, so only the turns whose trace moved draw again
-  // when the list is read anew (every few seconds while anything runs).
-  const lastByTurn = useRef(new Map<string, TraceSummary>());
-  const byTurn = useMemo(() => {
-    const before = new Map<string, { summary: TraceSummary; text: string }>();
-    for (const t of lastByTurn.current.values()) before.set(t.id, { summary: t, text: JSON.stringify(t) });
-    const map = new Map<string, TraceSummary>();
-    let changed = false;
-    for (const t of traces.data?.traces ?? []) {
-      const was = before.get(t.id);
-      const kept = was && was.text === JSON.stringify(t) ? was.summary : t;
-      for (const id of t.turnIds) {
-        map.set(id, kept);
-        if (lastByTurn.current.get(id) !== kept) changed = true;
-      }
-    }
-    if (!changed && map.size === lastByTurn.current.size) return lastByTurn.current;
-    lastByTurn.current = map;
-    return map;
-  }, [traces.data]);
+  // The traces of the turns on screen (decision D122): read once, back to the oldest of them, when
+  // the conversation first shows, and again only when the stream reconnected or missed some;
+  // between, the stream's `traces` events change the one each changed trace in the store.
+  const traceIndex = useBoard((s) => s.traceIndex);
+  const traceRev = useBoard((s) => s.traceRev);
+  const traceSync = useBoard((s) => s.traceSync);
+  const loadTraces = useBoard((s) => s.loadTraces);
+  const [traceQuery, setTraceQuery] = useState<string | null>(null);
+  const hasChat = !!chat;
+  useEffect(() => {
+    if (!hasChat) return;
+    const oldestAt = useBoard.getState().chat?.turns[0]?.at ?? null;
+    // `sync` makes each read its own address, so a read again is not taken for the one before.
+    setTraceQuery(`/api/traces?hours=${hoursBack(oldestAt, Date.now())}&limit=400&sync=${traceSync}`);
+  }, [hasChat, traceSync]);
+  const traces = useApi<TraceList>(traceQuery, undefined, { keep: true });
+  useEffect(() => {
+    if (traces.data) loadTraces(traces.data.traces);
+  }, [traces.data, loadTraces]);
+  const byTurn = traceIndex.byTurn;
 
   const toBottom = useCallback((smooth = false) => {
     const el = scroller.current;
@@ -328,7 +317,7 @@ export function LiveView() {
             // others (older turns filling in) restyle all of them, some 25 ms each time.
             <div className="mt-auto flex flex-col gap-9">
               {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">Older turns are in Traces.</p>}
-              <TurnList turns={shownTurns} byTurn={byTurn} lit={lit} />
+              <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} />
               <Tail pending={pending} />
             </div>
           )}

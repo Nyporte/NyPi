@@ -1,8 +1,9 @@
 // The board's one store (spec §4.1): what the live stream and the reads bring in, the drawer, the
 // inspector's target, and the toasts. Every view reads from here; nothing keeps a second copy.
 import { create } from "zustand";
-import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TurnAttachment } from "@/api/types";
+import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
 import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
+import { applyTraces, emptyIndex, loadTraces, type TraceIndex } from "@/lib/traceIndex";
 import { drawerReduce, initialDrawer, type DrawerEvent, type DrawerState } from "./drawer";
 
 export type Conn = "connecting" | "live" | "down";
@@ -41,8 +42,20 @@ interface BoardState {
   toasts: Toast[];
   /** Whether a new run opens the drawer by itself: on a wide screen, not on a phone. */
   autoDrawer: boolean;
+  /** The traces the page knows, by id and by turn (decision D122): changed in place, and
+   * `traceRev` counts the changes, so what draws from it depends on `traceRev`. */
+  traceIndex: TraceIndex;
+  traceRev: number;
+  /** Counts the times a list of traces must be read again: the stream (re)opened, or said it
+   * missed some. */
+  traceSync: number;
 
   setAutoDrawer(auto: boolean): void;
+  /** The list `/api/traces` answered, put in whole. */
+  loadTraces(traces: TraceSummary[]): void;
+  /** The stream's changed traces, put in one by one; `resync` asks for the list again. */
+  takeTraces(traces: TraceSummary[], removed: string[], resync: boolean): void;
+  resyncTraces(): void;
   setNow(now: Now): void;
   setChat(chat: ChatView): void;
   takePlane(live: PlaneLive): void;
@@ -135,10 +148,28 @@ export const useBoard = create<BoardState>((set, get) => ({
   inspectSeq: 0,
   toasts: [],
   autoDrawer: true,
+  traceIndex: emptyIndex(),
+  traceRev: 0,
+  traceSync: 0,
   onGap: () => {},
 
   setAutoDrawer(auto) {
     if (get().autoDrawer !== auto) set({ autoDrawer: auto });
+  },
+  loadTraces(traces) {
+    const index = get().traceIndex;
+    if (loadTraces(index, traces)) set({ traceRev: index.rev });
+  },
+  takeTraces(traces, removed, resync) {
+    if (resync) {
+      set((state) => ({ traceSync: state.traceSync + 1 }));
+      return;
+    }
+    const index = get().traceIndex;
+    if (applyTraces(index, traces, removed)) set({ traceRev: index.rev });
+  },
+  resyncTraces() {
+    set((state) => ({ traceSync: state.traceSync + 1 }));
   },
   setNow(now) {
     const s = get();

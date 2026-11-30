@@ -212,7 +212,7 @@ name the goal they serve and the activation that started them (`goalId`, `spawne
 its project folder (`vault`), which is what ties goals to tasks on the board. The screens that show them are D86's.
 
 **What the program is made of** (the System screen) is written out in the board service
-(`crates/nypi-cli/src/board/topology.rs`): the modules, their regions, and their connections. That structure lives
+(`crates/nypi-board/src/topology.rs`): the modules, their regions, and their connections. That structure lives
 in the code, so it is kept honest by a test, not by discovery: every module names a source file that must exist,
 every file of the core crate must be a module or be listed as part of one, and every connection must join two
 modules. The state of each module is read fresh from the linked processes, the supervisor's and the hub's
@@ -247,8 +247,11 @@ verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vaul
 are, and every prompt; decision D106, changed by the `setModel`, `setThinking`, `savePrompt`, and `resetPrompt`
 actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
-besides `task=` and `watch=`; the planes' logs are files another process writes, so the stream looks at them every
-0.9 s. The `say` action sends the user's words to the hub's conversation as an interface does. Since D88 every
+besides `task=` and `watch=`; the planes' logs are files another process writes, so the stream reads them when the
+writer's board link says it wrote one (`LinkUp::LogCommitted`, decision D122) and looks at them itself every five
+seconds for what came without a word. `traces=1` adds `traces` events, the trace summaries that changed (D122). The
+`say` action sends the user's words to the hub's conversation as an interface does, over one connection the board
+keeps (D122). Since D88 every
 stream also carries `plane` events (what chat or the Principal is doing, from the hub's board link, `idle` when
 it ends), `/api/now` and `/api/principal` put the current one on the planes' cards (`live`), `/api/task/:id` adds
 `report`, `manifest`, `verifiedRefs`, `unknownRefs`, and `uncheckedChange`, and `/api/activation/:id` adds

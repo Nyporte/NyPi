@@ -10,6 +10,7 @@ members = [
     "crates/nypi-eval",
     "crates/nypi-hub-proto",
     "crates/nypi-hub",
+    "crates/nypi-board",
     "crates/nypi-cli",
     "crates/nypi-board-proto",
 ]
@@ -25,6 +26,7 @@ default-members = [
     "crates/nypi-eval",
     "crates/nypi-hub-proto",
     "crates/nypi-hub",
+    "crates/nypi-board",
     "crates/nypi-cli",
     "crates/nypi-board-proto",
 ]
@@ -48,6 +50,7 @@ nypi-hub = { path = "crates/nypi-hub" }
 nypi-hub-proto = { path = "crates/nypi-hub-proto" }
 nypi-node = { path = "crates/nypi-node" }
 nypi-node-proto = { path = "crates/nypi-node-proto" }
+nypi-board = { path = "crates/nypi-board" }
 nypi-board-proto = { path = "crates/nypi-board-proto" }
 
 anyhow = "1"

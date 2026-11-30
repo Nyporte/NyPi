@@ -247,7 +247,7 @@ fn start_service(arguments: &[String], cwd: &Path, log_file: &Path) -> anyhow::R
 /// The board is there when the process that said it serves is alive, whoever started it. Its
 /// socket file says nothing: a killed board leaves it behind.
 fn board_health(paths: &Paths) -> Health {
-    if crate::board::running(paths).is_some() { Health::Alive } else { Health::Down }
+    if nypi_board::running(paths).is_some() { Health::Alive } else { Health::Down }
 }
 
 pub fn board_log(paths: &Paths) -> PathBuf {
@@ -321,7 +321,7 @@ fn recorded_pids(paths: &Paths) -> [Option<u32>; 4] {
     [
         // A hub of before decision D100 recorded itself in `run/daemon.json`.
         daemon::running_pid(paths),
-        crate::board::running(paths).map(|serving| serving.pid),
+        nypi_board::running(paths).map(|serving| serving.pid),
         crate::node::read_status(paths).map(|status| status.pid).filter(|pid| process_alive(*pid)),
         nypi_hub::relay::running(paths),
     ]
@@ -398,7 +398,7 @@ async fn stop_others(paths: &Paths, wanted: Services, state: &mut State) {
         if state.daemon.child.is_some() || daemon_pid.is_some_and(process_alive) {
             stop(DAEMON, &mut state.daemon, daemon_pid, MODE_CHANGED).await;
         }
-        let board_pid = crate::board::running(paths).map(|serving| serving.pid);
+        let board_pid = nypi_board::running(paths).map(|serving| serving.pid);
         if state.board.child.is_some() || board_pid.is_some() {
             stop(BOARD, &mut state.board, board_pid, MODE_CHANGED).await;
         }

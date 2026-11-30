@@ -618,11 +618,38 @@ pub enum LiveEvent {
         id: String,
         cancelled: bool,
     },
+    /// The traces that changed since the stream last said (`traces=1`, decision D122), each
+    /// whole as `/api/traces` lists it, so a page that read the list once keeps it current
+    /// without reading it again. `removed` names traces that are gone though not old (a chat turn
+    /// in flight that became its record). `resync` when the stream missed some: the page reads
+    /// the list again.
+    Traces {
+        traces: Vec<TraceSummary>,
+        #[serde(default)]
+        removed: Vec<String>,
+        #[serde(default)]
+        resync: bool,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_traces_go_out_as_the_page_reads_them() {
+        let summary = TraceSummary { id: "tr-1".into(), status: "running".into(), ..Default::default() };
+        let event = LiveEvent::Traces { traces: vec![summary], removed: vec!["live-c1".into()], resync: false };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["event"], "traces");
+        assert_eq!(
+            (wire["traces"][0]["id"].as_str(), wire["traces"][0]["status"].as_str()),
+            (Some("tr-1"), Some("running"))
+        );
+        assert_eq!(wire["removed"], serde_json::json!(["live-c1"]));
+        let bare: LiveEvent = serde_json::from_str(r#"{"event":"traces","traces":[]}"#).unwrap();
+        assert_eq!(bare, LiveEvent::Traces { traces: Vec::new(), removed: Vec::new(), resync: false });
+    }
 
     #[test]
     fn actions_and_steps_keep_their_wire_shape() {

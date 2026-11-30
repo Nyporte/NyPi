@@ -16,7 +16,7 @@ export interface Loaded<T> {
 }
 
 export interface ApiOptions {
-  /** Keep what is shown while another address loads (a filter or a pace that changed), instead of
+  /** Keep what is shown while another address loads (a filter that changed, a read again), instead of
    * clearing it: for lists that should not flash empty. Off: a new subject starts blank. */
   keep?: boolean;
 }
@@ -103,26 +103,6 @@ export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOpti
   }, [refreshMs, path, poll]);
 
   return { data, error, loading, reload, set: setData };
-}
-
-/** `value`, once it has held still for `ms`: a key that changes in bursts asks the server once.
- * Until `ready`, and on the first render it is, the value is taken as it is: the first real key
- * should not wait, nor be asked for twice. */
-export function useSettled<T>(value: T, ms: number, ready = true): T {
-  const [settled, setSettled] = useState(value);
-  const wasReady = useRef(ready);
-  const prompt = !ready || !wasReady.current;
-  wasReady.current = ready;
-  useEffect(() => {
-    if (Object.is(value, settled)) return;
-    if (prompt) {
-      setSettled(value);
-      return;
-    }
-    const timer = window.setTimeout(() => setSettled(value), ms);
-    return () => window.clearTimeout(timer);
-  }, [value, settled, ms, prompt]);
-  return prompt ? value : settled;
 }
 
 /** The current time, ticking every `ms` on the page's one clock of that pace (`lib/clock`), for

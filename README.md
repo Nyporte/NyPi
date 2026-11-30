@@ -102,7 +102,8 @@ crates/nypi-agent       the turn loop, the tool trait, hooks, queues
 crates/nypi-vault       memory, the vault and its index, assets, the secret store
 crates/nypi-core        tools, sessions, prompts, settings, the Inspector, the runtime, the three planes
 crates/nypi-hub         the hub: the conversation, jobs, channels, devices, the relay
-crates/nypi-cli         the `nypi` binary: interfaces, the supervisor, the board's service
+crates/nypi-board       the board's service: its API, live stream, and actions
+crates/nypi-cli         the `nypi` binary: interfaces, the supervisor; it runs the board
 crates/nypi-node        what carries out calls on a device (nypi-node-proto: its wire types)
 crates/nypi-eval        the offline benchmark
 crates/nypi-board-ui    the board's page (React + TypeScript, built with Vite)

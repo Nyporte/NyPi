@@ -4,20 +4,16 @@
 //! `~/.nypi/run/` with owner-only permissions; a connecting process can ask, but only a paired
 //! chat can answer.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, bail};
 use nypi_core::inspector::ApprovalRequest;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 /// Requests are one JSON line; anything longer is refused.
 const MAX_LINE: u64 = 64 * 1024;
-/// `sun_path` is 104 bytes on macOS (108 on Linux), including the terminating NUL.
-const MAX_SOCKET_PATH: usize = 103;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -53,34 +49,9 @@ impl RemoteApproval {
     }
 }
 
-/// Bind an owner-only Unix socket in `~/.nypi/run/`, for `what`. Fails when one is already
-/// listening there; a stale file is replaced.
-pub fn bind_owner_socket(path: &Path, what: &str) -> anyhow::Result<UnixListener> {
-    let length = path.as_os_str().len();
-    if length > MAX_SOCKET_PATH {
-        bail!(
-            "the {what} socket path {} is {length} bytes; Unix sockets allow {MAX_SOCKET_PATH}. Use a shorter NYPI_HOME.",
-            path.display()
-        );
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if path.exists() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            bail!("another {what} is already running ({} is in use)", path.display());
-        }
-        std::fs::remove_file(path).with_context(|| format!("cannot remove stale socket {}", path.display()))?;
-    }
-    let listener = UnixListener::bind(path).with_context(|| format!("cannot listen on {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
 /// Bind the bridge's socket and take approval requests from it.
 pub fn listen(path: &Path) -> anyhow::Result<mpsc::UnboundedReceiver<RemoteApproval>> {
-    let listener = bind_owner_socket(path, "Telegram bridge")?;
+    let listener = crate::owner_socket::bind(path, "Telegram bridge")?;
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {

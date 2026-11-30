@@ -157,9 +157,11 @@ async fn attach_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             _ => None,
         }
     });
-    let (cwd, device, answers, role) = match &attach {
-        Some(ToHub::Attach { cwd, node, answers, role }) => (cwd.clone(), node.clone(), *answers, *role),
-        _ => (None, None, true, nypi_hub_proto::ClientRole::Interface),
+    let (cwd, device, answers, role, follows) = match &attach {
+        Some(ToHub::Attach { cwd, node, answers, role, follows }) => {
+            (cwd.clone(), node.clone(), *answers, *role, *follows)
+        }
+        _ => (None, None, true, nypi_hub_proto::ClientRole::Interface, true),
     };
     // A folder an interface on another device names is on that device. Where that device has
     // no node, there is no such folder to work in, and the interface is at the hub's own.
@@ -191,27 +193,47 @@ async fn attach_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // A connection that began with a command and no attach line: that command is its first.
     let carried = if attach.is_none() { first } else { None };
     let place = Some((primary, focus));
-    converse(thread, records, lines, write, answers, carried, place, stop).await;
+    let seat = Seat { answers, follows };
+    converse(thread, records, lines, write, seat, carried, place, stop).await;
+}
+
+/// What an interface said it is when it attached: whether somebody there can answer an approval,
+/// and whether it reads the conversation (decision D122).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Seat {
+    pub(super) answers: bool,
+    pub(super) follows: bool,
+}
+
+impl Seat {
+    /// An interface someone reads and answers at, as before decision D122.
+    pub(super) fn reading(answers: bool) -> Seat {
+        Seat { answers, follows: true }
+    }
 }
 
 /// One interface on the conversation, until it leaves: its lines go to the runtime as commands,
 /// each marked with where the interface is, and every record of the conversation comes back.
 /// The same for a socket and for a pipe inside one process (which has one place, and no focus
-/// to name). `answers` says whether somebody there can answer an approval.
+/// to name). An interface that does not follow (the board's reused connection, decision D122)
+/// gets only the answers to its own lines: no records, no approvals, and it is not counted as
+/// somebody there to see what happens, so the notices nobody would see are still posted.
 #[allow(clippy::too_many_arguments)]
 async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     thread: Arc<Thread>,
     mut records: broadcast::Receiver<Arc<str>>,
     mut lines: tokio::io::Lines<BufReader<R>>,
     mut write: W,
-    answers: bool,
+    seat: Seat,
     mut carried: Option<String>,
     place: Option<(Arc<PrimaryStream>, AmbientFocus)>,
     stop: Option<CancellationToken>,
 ) {
     let stop = stop.unwrap_or_default();
     let hub = &thread.hub;
-    let count = hub.clients.fetch_add(1, Ordering::SeqCst) + 1;
+    let Seat { answers, follows } = seat;
+    let answers = answers && follows;
+    let count = if follows { hub.clients.fetch_add(1, Ordering::SeqCst) + 1 } else { hub.attached() };
     if answers {
         hub.answering.fetch_add(1, Ordering::SeqCst);
     }
@@ -223,7 +245,10 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         focus.as_ref().map_or_else(|| thread.cwd.display().to_string(), |f| f.to_string())
     };
     log(&format!("interface attached at {} ({count} there now)", at(&focus)));
-    let waiting: Vec<Value> = hub.approvals.lock().unwrap().values().map(|waiting| waiting.record.clone()).collect();
+    let waiting: Vec<Value> = match follows {
+        true => hub.approvals.lock().unwrap().values().map(|waiting| waiting.record.clone()).collect(),
+        false => Vec::new(),
+    };
     let mut hello = hub.hello();
     if let Some(focus) = &focus {
         // The greeting names where this interface is, which is where its work is done.
@@ -244,7 +269,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             None => tokio::select! {
                 _ = stop.cancelled() => break,
                 line = lines.next_line() => line,
-                record = records.recv() => {
+                record = records.recv(), if follows => {
                     open = match record {
                         Ok(record) => write_record(&mut write, &record).await.is_ok(),
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -287,7 +312,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             _ => open = false,
         }
     }
-    let count = hub.clients.fetch_sub(1, Ordering::SeqCst) - 1;
+    let count = if follows { hub.clients.fetch_sub(1, Ordering::SeqCst) - 1 } else { hub.attached() };
     if answers {
         hub.answering.fetch_sub(1, Ordering::SeqCst);
     }
@@ -622,12 +647,12 @@ pub async fn serve_hub(
 pub async fn run(runtime: Runtime, telegram: bool, nodes: Arc<crate::nodes::Nodes>) -> anyhow::Result<i32> {
     let paths = runtime.paths.clone();
     let socket = paths.hub_socket();
-    let listener = crate::bridge::bind_owner_socket(&socket, "hub")?;
+    let listener = crate::owner_socket::bind(&socket, "hub")?;
     LOGGING.store(true, Ordering::Relaxed);
     // Nodes that are processes of their own reach the hub on a socket of their own, which
     // carries the node's protocol only.
     nodes.started();
-    let node_listener = crate::bridge::bind_owner_socket(&paths.nodes_socket(), "hub for nodes")?;
+    let node_listener = crate::owner_socket::bind(&paths.nodes_socket(), "hub for nodes")?;
     let registering = tokio::spawn(nodes.clone().serve(node_listener));
     log(&format!(
         "hub started (pid {}), model {}, working in {}",
@@ -975,6 +1000,53 @@ pub(crate) mod tests {
         let mut node = Client::attach_with(&socket, json!({ "type": "attach", "role": "node" })).await;
         let refused = node.next_of("hub_refused").await;
         assert!(refused["reason"].as_str().unwrap().contains("a node does not attach"), "{refused}");
+        shutdown.cancel();
+        daemon.await.unwrap();
+    }
+
+    /// Decision D122: the board's connection only speaks. What it says is the user's, its place
+    /// is checked like any interface's, nothing of the conversation comes back on it, and it is
+    /// never counted as somebody reading, so a result nobody saw still reaches the user.
+    #[tokio::test]
+    async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let faux = FauxProvider::new(vec![FauxResponse::text("Noted.\n\nDone: noted the deploy.")]);
+        let paths = Paths { home: home.path().to_path_buf() };
+        std::fs::create_dir_all(paths.hub_socket().parent().unwrap()).unwrap();
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(serve(
+            runtime(home.path(), work.path(), &faux),
+            UnixListener::bind(paths.hub_socket()).unwrap(),
+            shutdown.clone(),
+            None,
+        ));
+
+        let mut speaker = crate::link::Link::speaker(&paths).await.unwrap().expect("a hub listens");
+        assert_eq!(speaker.hello["clients"], 0, "a speaker is nobody reading");
+        let hub_folder = speaker.focus().expect("the hub says where its folder is");
+        // Its place is checked as any interface's, and it hears the answer.
+        let refused = speaker.refocus(&AmbientFocus { device: None, cwd: home.path().join("gone") }).await.unwrap();
+        assert!(refused.unwrap_err().contains("is not a folder"));
+        let moved = speaker.refocus(&AmbientFocus { device: None, cwd: work.path().to_path_buf() }).await.unwrap();
+        assert_eq!(moved.unwrap().cwd, nypi_core::protected::real_path(work.path()));
+        assert_eq!(speaker.refocus(&hub_folder).await.unwrap().unwrap(), hub_folder);
+
+        speaker.send(crate::link::message("c-1", "note the deploy")).await.unwrap();
+        // Nobody reads the conversation: the result is posted for the user.
+        let mut told = Vec::new();
+        for _ in 0..100 {
+            told = Outbox::new(paths.outbox()).load();
+            if !told.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(told.len(), 1, "a result nobody saw reaches the user");
+        let quiet = tokio::time::timeout(Duration::from_millis(300), speaker.next()).await;
+        assert!(quiet.is_err(), "nothing of the conversation comes back to a speaker: {quiet:?}");
+
+        let mut terminal = Client::attach_with(&paths.hub_socket(), json!({ "type": "attach" })).await;
+        assert_eq!(terminal.next_of("daemon_hello").await["clients"], 1, "the terminal is the one reader");
         shutdown.cancel();
         daemon.await.unwrap();
     }

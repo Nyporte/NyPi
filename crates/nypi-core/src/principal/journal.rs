@@ -89,6 +89,7 @@ impl DecisionJournal {
         let _held = self.write.lock().unwrap();
         decision.seq = self.last_seq() + 1;
         crate::jsonl::append(&self.path, &decision)?;
+        crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Decision, Vec::new());
         Ok(decision.seq)
     }
 }
@@ -255,13 +256,19 @@ impl Logs {
     pub(super) fn event(&self, id: &str, event: &ActivationEvent) {
         let line = serde_json::to_string(event).unwrap_or_default();
         let clean: Value = serde_json::from_str(&self.scrubber.scrub(&line)).unwrap_or(Value::Null);
-        let _ = crate::jsonl::append(&self.paths.activation_log(id), &clean);
+        let log = self.paths.activation_log(id);
+        if crate::jsonl::append(&log, &clean).is_ok() {
+            crate::board_link::committed(&log, crate::board_link::CommittedLog::Activation, vec![id.to_string()]);
+        }
     }
 
     pub(super) fn line(&self, line: ActivationLine) {
         let text = serde_json::to_string(&line).unwrap_or_default();
         let clean: Value = serde_json::from_str(&self.scrubber.scrub(&text)).unwrap_or(Value::Null);
-        let _ = crate::jsonl::append(&self.paths.activations_index(), &clean);
+        let index = self.paths.activations_index();
+        if crate::jsonl::append(&index, &clean).is_ok() {
+            crate::board_link::committed(&index, crate::board_link::CommittedLog::Activations, vec![line.id]);
+        }
     }
 
     /// Write what the Principal is doing, whole, so a reader never sees half of it.
@@ -273,8 +280,8 @@ impl Logs {
             let _ = std::fs::create_dir_all(dir);
         }
         let partial = path.with_extension("json.part");
-        if std::fs::write(&partial, text).is_ok() {
-            let _ = std::fs::rename(&partial, &path);
+        if std::fs::write(&partial, text).is_ok() && std::fs::rename(&partial, &path).is_ok() {
+            crate::board_link::committed(&path, crate::board_link::CommittedLog::PrincipalStatus, Vec::new());
         }
     }
 }

@@ -59,7 +59,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "you",
         "Board",
         "This page: watch, approve, stop, and message from a browser.",
-        "crates/nypi-cli/src/board/mod.rs",
+        "crates/nypi-board/src/lib.rs",
     ),
     (
         "programs",
@@ -453,7 +453,7 @@ pub struct Inputs {
     pub approvals: usize,
     pub supervisor_installed: bool,
     pub supervisor_alive: bool,
-    pub daemon: Option<crate::daemon::Heartbeat>,
+    pub daemon: Option<nypi_hub::daemon::Heartbeat>,
     pub daemon_alive: bool,
     pub telegram_chats: usize,
     pub tasks: usize,
@@ -1053,10 +1053,10 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
         processes: board.hub.processes(),
         waiting: current.inbox.len(),
         approvals: board.hub.approvals().len(),
-        supervisor_installed: crate::supervisor::installed(),
-        supervisor_alive: crate::supervisor::alive(paths, now),
-        daemon: crate::daemon::heartbeat(paths),
-        daemon_alive: crate::daemon::alive(paths, now),
+        supervisor_installed: (board.host.supervisor_installed)(),
+        supervisor_alive: (board.host.supervisor_alive)(paths, now),
+        daemon: nypi_hub::daemon::heartbeat(paths),
+        daemon_alive: nypi_hub::daemon::alive(paths, now),
         telegram_chats: nypi_hub::channels::telegram::api::Access::load(&paths.telegram_access())
             .allowed_chat_ids
             .len(),
@@ -1086,7 +1086,7 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
             .unwrap_or(0),
         devices: nypi_hub::nodes::read_register(paths)
             .into_iter()
-            .map(|(name, known)| (name, known.connected && crate::daemon::alive(paths, now)))
+            .map(|(name, known)| (name, known.connected && nypi_hub::daemon::alive(paths, now)))
             .collect(),
         settings,
         day,
@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn a_working_machine_lights_the_path_the_work_takes() {
-        let beat = crate::daemon::Heartbeat {
+        let beat = nypi_hub::daemon::Heartbeat {
             pid: 42,
             started: "t".into(),
             beat: "t".into(),

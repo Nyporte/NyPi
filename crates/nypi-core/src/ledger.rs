@@ -676,7 +676,16 @@ impl Ledger {
             }
         }
         file.write_all(&line)?;
-        file.sync_data()
+        file.sync_data()?;
+        // The board reads the tasks now rather than at its next look (decision D122).
+        let mut ids: Vec<String> = Vec::new();
+        for event in events {
+            if !ids.contains(&event.task().0) {
+                ids.push(event.task().0.clone());
+            }
+        }
+        crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, ids);
+        Ok(())
     }
 
     /// Look at every task, by id, without copying them. Only what was appended to the log since

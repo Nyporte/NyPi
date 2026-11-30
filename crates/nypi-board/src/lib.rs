@@ -1,15 +1,20 @@
-//! `nypi board`: the owner's board (decision D56, design in docs/board.md). A long-lived
-//! service: every NyPi runtime links to it over `~/.nypi/run/board.sock` and reports what it
-//! does; the board joins that with what NyPi stores (ledger, audit log, schedules) and serves it
-//! to a page compiled from Rust to WebAssembly (`crates/nypi-board-ui`), live, with the owner's
-//! actions (approve, deny, stop, message) going back the same way.
+//! `nypi board`: the user's board (decision D56, design in docs/board.md), a crate of its own
+//! between the hub and the program (decision D122). A long-lived service: every NyPi runtime
+//! links to it over `~/.nypi/run/board.sock` and reports what it does, and tells it when a plane
+//! wrote a record (`LinkUp::LogCommitted`); the board joins that with what NyPi stores (ledger,
+//! audit log, the planes' logs, schedules) and serves it to the page built from
+//! `crates/nypi-board-ui`, live, with the user's actions (approve, deny, stop, message) going
+//! back the same way. What the program that runs it knows (the page's files, the supervisor) it
+//! hands in as a `Host`.
 
 mod brain;
+mod feed;
 mod hub;
 mod planes;
 mod public;
 mod records;
 mod settings;
+mod talk;
 mod telemetry;
 mod topology;
 mod traces;
@@ -39,9 +44,39 @@ const SETTLE: Duration = Duration::from_millis(200);
 const LOOK: Duration = Duration::from_secs(2);
 /// Inbox items the owner took out, remembered across restarts.
 const ACKNOWLEDGED_KEPT: usize = 500;
+/// How often a live stream, and the trace feed, look at the planes' logs themselves (decision
+/// D122): what a plane writes reaches them at once by its hint over `board.sock`; this look is
+/// for what was written without one (a process with no link to this board, a hint dropped).
+const FALLBACK_LOOK: Duration = Duration::from_secs(5);
+
+/// What the program running the board knows and the board does not (decision D122): the page's
+/// files, embedded into the program at build time (`nypi-cli/build.rs`, from
+/// `crates/nypi-cli/assets/board/`), and whether the supervisor that keeps NyPi's services running
+/// is installed and alive, for the System screen. The hub's own heartbeat the board reads from
+/// `nypi-hub`, which it depends on.
+#[derive(Clone, Copy)]
+pub struct Host {
+    /// The page's files by name (`index.html`, `board.js`, `board.js.gz`, ...).
+    pub assets: &'static [(&'static str, &'static [u8])],
+    pub supervisor_installed: fn() -> bool,
+    pub supervisor_alive: fn(&Paths, chrono::DateTime<chrono::Utc>) -> bool,
+}
+
+impl Host {
+    /// No page and no supervisor: the API alone, as a test or a bare program serves it.
+    pub fn bare() -> Host {
+        Host { assets: &[], supervisor_installed: || false, supervisor_alive: |_, _| false }
+    }
+
+    /// Whether the page was built into the program.
+    pub fn ui_built(&self) -> bool {
+        self.assets.iter().any(|(name, _)| *name == "index.html")
+    }
+}
 
 pub struct Board {
     paths: Paths,
+    host: Host,
     token: String,
     /// Required on every action, so only the board's own page can act.
     csrf: String,
@@ -56,6 +91,13 @@ pub struct Board {
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     /// When a draft was last passed to the hub (`typing_due`).
     typing: Mutex<Option<Instant>>,
+    /// The one connection to the hub the user's messages and drafts go over (decision D122),
+    /// opened when first needed and again after the hub restarts.
+    talk: talk::Talk,
+    /// The traces that changed, for the live streams that follow them (decision D122).
+    feed: feed::TraceFeed,
+    /// How often streams and the feed look at the logs without a hint (`FALLBACK_LOOK`).
+    look: Duration,
     /// What the read model keeps between the board's reads (decision D121): the audit log's
     /// records, window marks, and model calls, parsed sessions, and the views pages share. The
     /// board's own; it goes with the board.
@@ -63,7 +105,7 @@ pub struct Board {
 }
 
 /// The least time between two drafts passed to the hub: the page sends one on a pause in typing
-/// (700 ms), so only a page gone wrong, or a script, sends faster, and each opens a link to the hub.
+/// (700 ms), so only a page gone wrong, or a script, sends faster.
 const TYPING_GAP: Duration = Duration::from_millis(250);
 /// A draft's characters passed to the hub: enough to recall by and to tell a message is coming.
 const TYPING_CHARS: usize = 2000;
@@ -172,14 +214,20 @@ impl Day {
 }
 
 impl Board {
-    fn new(paths: Paths, token: String) -> Arc<Self> {
+    fn new(paths: Paths, host: Host, token: String) -> Arc<Self> {
+        Board::with_look(paths, host, token, FALLBACK_LOOK)
+    }
+
+    fn with_look(paths: Paths, host: Host, token: String, look: Duration) -> Arc<Self> {
         let acknowledged = std::fs::read_to_string(acknowledged_file(&paths))
             .ok()
             .and_then(|text| serde_json::from_str::<VecDeque<String>>(&text).ok())
             .unwrap_or_default();
         let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
         Arc::new(Board {
+            talk: talk::Talk::new(paths.clone()),
             paths,
+            host,
             token,
             csrf: uuid::Uuid::new_v4().simple().to_string(),
             hub: Hub::new(scrubber.clone()),
@@ -189,6 +237,8 @@ impl Board {
             slow: Mutex::new(None),
             scrubber,
             typing: Mutex::new(None),
+            feed: feed::TraceFeed::new(),
+            look,
             reads: Arc::default(),
         })
     }
@@ -283,19 +333,19 @@ fn acknowledged_file(paths: &Paths) -> std::path::PathBuf {
 }
 
 /// Serve until interrupted. `local` keeps the page on this machine.
-pub async fn run(paths: &Paths, local: bool, port: u16, new_token: bool) -> anyhow::Result<i32> {
-    let host: IpAddr = if local { [127, 0, 0, 1].into() } else { [0, 0, 0, 0].into() };
+pub async fn run(paths: &Paths, host: Host, local: bool, port: u16, new_token: bool) -> anyhow::Result<i32> {
+    let address: IpAddr = if local { [127, 0, 0, 1].into() } else { [0, 0, 0, 0].into() };
     // The port first: a board that cannot serve must not take the socket runtimes link to.
-    let listener = TcpListener::bind(SocketAddr::new(host, port)).await.map_err(|error| {
+    let listener = TcpListener::bind(SocketAddr::new(address, port)).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
             anyhow::anyhow!("port {port} is in use (another board, or an old `nypi observe`?); stop it or pass --port")
         } else {
             error.into()
         }
     })?;
-    let links = crate::bridge::bind_owner_socket(&paths.board_socket(), "board")?;
+    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board")?;
     // Browsers that came through the entry, handed over by the hub (decision D94).
-    let public = crate::bridge::bind_owner_socket(&paths.board_public_socket(), "board for browsers")?;
+    let public = nypi_hub::owner_socket::bind(&paths.board_public_socket(), "board for browsers")?;
     // Only a board that will run may replace the token.
     let token = web::token(paths, new_token)?;
     let port = listener.local_addr()?.port();
@@ -307,10 +357,10 @@ pub async fn run(paths: &Paths, local: bool, port: u16, new_token: bool) -> anyh
         }
         println!("The board can approve and stop work. Plain HTTP: use it on networks you trust.");
     }
-    if !web::ui_built() {
+    if !host.ui_built() {
         println!("The page is not built yet: run scripts/build-board.sh, then rebuild nypi.");
     }
-    let board = Board::new(paths.clone(), token);
+    let board = Board::new(paths.clone(), host, token);
     // Where this board serves, for `nypi board --link` and the supervisor's status.
     let serving = Serving { pid: std::process::id(), port, local };
     let _ = std::fs::write(serving_file(paths), serde_json::to_vec(&serving).unwrap_or_default());
@@ -423,6 +473,7 @@ async fn start(board: Arc<Board>, links: UnixListener, listener: TcpListener) {
     }
     tokio::spawn(accept_links(board.clone(), links));
     tokio::spawn(publish_now(board.clone()));
+    tokio::spawn(feed::follow(board.clone()));
     web::serve(listener, board).await;
 }
 
@@ -446,6 +497,12 @@ async fn link(board: Arc<Board>, stream: UnixStream) {
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
                 let Ok(framed) = serde_json::from_str::<Framed<LinkUp>>(&line) else { continue };
+                // A record a plane wrote (decision D122): the process's, not a runtime's, so it
+                // makes no card.
+                if let LinkUp::LogCommitted { log, ids } = framed.message {
+                    board.hub.committed(log, ids);
+                    continue;
+                }
                 if matches!(framed.message, LinkUp::Bye) {
                     if let Some(id) = channels.remove(&framed.ch) {
                         board.hub.disconnect(&id);
@@ -484,7 +541,7 @@ async fn link(board: Arc<Board>, stream: UnixStream) {
 
 /// A flight as the home snapshot names it: its identity and step, without its words, tools, or
 /// sequence (`/api/now` fills the whole flights back in for a page that lost some, D120).
-pub(super) fn flight_in_brief(live: nypi_board_proto::PlaneLive) -> nypi_board_proto::PlaneLive {
+fn flight_in_brief(live: nypi_board_proto::PlaneLive) -> nypi_board_proto::PlaneLive {
     nypi_board_proto::PlaneLive {
         tail: String::new(),
         at: String::new(),
@@ -506,7 +563,8 @@ async fn publish_now(board: Arc<Board>) {
         loop {
             tokio::select! {
                 change = changes.recv() => match change {
-                    Ok(Change::Now | Change::Stored) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Ok(Change::Now | Change::Stored | Change::Committed { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },

@@ -281,3 +281,38 @@ async fn the_board_sees_a_commands_output_and_can_interrupt_only_that_call() {
     assert_eq!(outcome.status.kind, nypi_core::status::StatusKind::Done);
     assert_eq!(faux.requests().len(), 2, "the run went on to its next turn");
 }
+
+/// Decision D122: a plane's record is hinted to the board of the home it was written in, on the
+/// process's one connection and on no runtime's channel, and the hint is the only thing sent: the
+/// record itself stays on disk. A record of another home is not hinted to this board.
+#[tokio::test]
+async fn a_written_record_is_hinted_to_its_homes_board_only() {
+    use nypi_core::board_link::{CommittedLog, committed};
+    let (home, other, work) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.board_socket().parent().unwrap()).unwrap();
+    let board = tokio::net::UnixListener::bind(paths.board_socket()).unwrap();
+    // Before anything links, a hint has nowhere to go and costs nothing.
+    committed(&paths.chat_turns(), CommittedLog::ChatTurn, Vec::new());
+
+    let faux = FauxProvider::new(Vec::new());
+    let _runtime = runtime(home.path(), work.path(), &faux);
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), board.accept()).await.unwrap().unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    let mut next = async || -> Framed<LinkUp> {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    assert!(matches!(next().await.message, LinkUp::Hello { .. }));
+
+    let elsewhere = Paths { home: other.path().to_path_buf() };
+    committed(&elsewhere.ledger(), CommittedLog::Ledger, vec!["t-other".into()]);
+    committed(&paths.activation_log("a-1"), CommittedLog::Activation, vec!["a-1".into()]);
+    let hint = next().await;
+    assert_eq!(hint.ch, "", "the process's, not a runtime's");
+    let LinkUp::LogCommitted { log, ids } = &hint.message else { panic!("the hint: {hint:?}") };
+    assert_eq!((*log, ids.as_slice()), (CommittedLog::Activation, ["a-1".to_string()].as_slice()));
+    let wire = serde_json::to_value(&hint).unwrap();
+    assert_eq!(wire, json!({ "op": "logCommitted", "log": "activation", "ids": ["a-1"] }));
+}
