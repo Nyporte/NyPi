@@ -1,0 +1,250 @@
+//! What chat's model reads, put into words (decisions D104, D113, D114): its system prompt, the
+//! same from turn to turn (the charter, `<self>`, the portrait), and what changes, carried on each
+//! turn's message instead (`<runtime_status>`: the date, where the user is, the devices, the
+//! tasks, the Principal, the approvals waiting, recent alerts); a stimulus as chat is asked to
+//! tell it, `[tN]` citations taken out; and a settled task's result as chat's context holds it.
+
+use nypi_agent::AgentEvent;
+use nypi_ai::{ContentBlock, Message};
+
+use crate::config::Settings;
+use crate::principal::Stimulus;
+use crate::pulse::PulsePayload;
+
+/// A long worker report is cut to this many characters in chat's context; the user saw all of it.
+const RESULT_CONTEXT_CHARS: usize = 4000;
+const GATHERED_CHARS: usize = 600;
+
+/// A system prompt of chat's (`chat` for its replies, `chat-lookup` for its lookups) from its
+/// charter (with `<self>`) and the portrait: the same from turn to turn until the user edits the
+/// prompt or the portrait changes.
+pub(super) fn stable_prompt(
+    base: &BasePrompt,
+    name: &str,
+    portrait: Option<&crate::portrait::Portrait>,
+) -> (String, Option<String>) {
+    let portrait = portrait
+        .and_then(crate::portrait::Portrait::prompt_section)
+        .map(|p| {
+            let body = base.book.render("portrait-intro", &[("portrait", &p)]);
+            format!("\n\n<portrait>\n{body}\n</portrait>")
+        })
+        .unwrap_or_default();
+    let (prompt, warning) = base.render_checked(name);
+    (format!("{prompt}{portrait}"), warning)
+}
+
+/// What changes from turn to turn, as a turn's message carries it.
+pub(super) struct RuntimeStatus {
+    pub(super) today: String,
+    pub(super) focus: Option<String>,
+    pub(super) devices: Option<String>,
+    pub(super) tasks: String,
+    pub(super) principal: String,
+    /// Questions waiting for the user's answer, a line each (decision D114).
+    pub(super) approvals: Option<String>,
+    /// Warnings and errors of the last hour, a line each.
+    pub(super) alerts: Option<String>,
+}
+
+pub(super) fn render_runtime_status(status: &RuntimeStatus) -> String {
+    let at = status
+        .focus
+        .as_ref()
+        .map(|focus| format!("\n\n## Where\nThe user is at {focus}: relative paths you read start there."))
+        .unwrap_or_default();
+    let devices =
+        status.devices.as_ref().map(|devices| format!("\n\n<devices>\n{devices}\n</devices>")).unwrap_or_default();
+    let section = |title: &str, body: &Option<String>| {
+        body.as_ref().map(|body| format!("\n\n## {title}\n{body}")).unwrap_or_default()
+    };
+    let approvals = section("Waiting for the user's approval", &status.approvals);
+    let alerts = section("Recent alerts", &status.alerts);
+    format!(
+        "<runtime_status>\nToday is {}.{at}{devices}\n\n## Tasks\n{}\n\n## Principal\n{}{approvals}{alerts}\n</runtime_status>",
+        status.today, status.tasks, status.principal
+    )
+}
+
+/// Put the turn's status after what the message says (and any memories the valve recalled),
+/// so `conversation_slice`, which reads a message's first block, leaves it out.
+pub(super) fn attach_status(message: &mut Message, status: String) {
+    if let Message::User(user) = message {
+        user.content.push(ContentBlock::text(status));
+    }
+}
+
+/// What chat is asked to tell the user, as its turn begins.
+/// `[tN]` citations are for the Principal's review of a worker's report (decision D87); the
+/// user opens the report and its evidence beneath the bubble instead (decision D114), so chat
+/// is never shown them.
+pub(super) fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, stimulus: &Stimulus) -> String {
+    let facts: String =
+        stimulus.must_convey.iter().map(|fact| format!("- {}", without_citations(fact))).collect::<Vec<_>>().join("\n");
+    let headline = without_citations(&stimulus.headline);
+    let ask =
+        stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {}", without_citations(ask))).unwrap_or_default();
+    let attached = !stimulus.task_ids.is_empty() || !stimulus.artifacts.is_empty() || stimulus.vault_ref.is_some();
+    let vault_note = if attached {
+        "\nThe full report, notes, and evidence are attached beneath your message for the user to open.".to_string()
+    } else {
+        String::new()
+    };
+    prompts.render(
+        "chat-stimulus",
+        &[
+            ("kind", stimulus.kind.as_str()),
+            ("activation", stimulus.activation.as_str()),
+            ("headline", headline.as_str()),
+            ("facts", &facts),
+            ("ask", &ask),
+            ("vault_note", &vault_note),
+            ("agent_name", agent_name),
+        ],
+    )
+}
+
+/// What chat read in a turn, in brief, for the Principal.
+pub(super) fn gathered(seen: &[AgentEvent]) -> String {
+    let lines: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolExecutionEnd { tool_name, output, .. } => {
+                Some(format!("- {tool_name}: {}", clip(&nypi_ai::text_of(&output.content), GATHERED_CHARS)))
+            }
+            _ => None,
+        })
+        .collect();
+    lines.join("\n")
+}
+
+pub(super) fn clip(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    format!("{}… [cut]", text.chars().take(chars).collect::<String>())
+}
+
+/// How the prompts name the user: "Ana's", or "the user's" without a name.
+pub(super) fn user_ref(settings: &Settings) -> String {
+    match &settings.user_name {
+        Some(name) => format!("{name}'s"),
+        None => "the user's".to_string(),
+    }
+}
+
+/// Chat's charter and who Lucia is: the head of its system prompt.
+pub(super) struct BasePrompt {
+    pub(super) book: crate::prompt_book::PromptBook,
+    pub(super) agent_name: String,
+    pub(super) user_ref: String,
+    pub(super) self_prompt: String,
+}
+
+impl BasePrompt {
+    pub(super) fn render_checked(&self, name: &str) -> (String, Option<String>) {
+        let (rendered, warning) = self
+            .book
+            .render_checked(name, &[("agent_name", self.agent_name.as_str()), ("user_ref", self.user_ref.as_str())]);
+        let mut prompt = rendered.trim().to_string();
+        if !self.self_prompt.trim().is_empty() {
+            prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self.self_prompt.trim()));
+        }
+        (prompt, warning)
+    }
+}
+
+pub(super) fn result_note(pulse: crate::pulse::Pulse) -> Option<Message> {
+    let PulsePayload::RunSettled { status, answer } = pulse.payload else { return None };
+    Some(settled_note(&status, &answer))
+}
+
+/// A task's result as chat's context holds it: the user has seen the report already.
+pub(super) fn settled_note(status: &crate::status::RunStatus, answer: &str) -> Message {
+    let mut answer: String = answer.trim().to_string();
+    if answer.chars().count() > RESULT_CONTEXT_CHARS {
+        answer =
+            format!("{}… [cut; the user saw all of it]", answer.chars().take(RESULT_CONTEXT_CHARS).collect::<String>());
+    }
+    Message::user_text(format!(
+        "[task result, already shown to the user · {}: {}]\n{answer}",
+        status.kind.label(),
+        status.text
+    ))
+}
+
+/// Text with its `[tN]` citations taken out, and the space before each.
+pub(super) fn without_citations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[t") {
+        let after = &rest[at + 2..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(']') {
+            out.push_str(rest[..at].trim_end_matches(' '));
+            rest = &after[digits + 1..];
+        } else {
+            out.push_str(&rest[..at + 2]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(tasks: &str, principal: &str) -> String {
+        render_runtime_status(&RuntimeStatus {
+            today: "2026-11-23 Monday".into(),
+            focus: Some("/work/site".into()),
+            devices: None,
+            tasks: tasks.into(),
+            principal: principal.into(),
+            approvals: None,
+            alerts: None,
+        })
+    }
+
+    /// The system prompt holds nothing that changes from turn to turn (decision D113): tasks
+    /// starting and the Principal waking change only the status a turn's message carries.
+    #[test]
+    fn the_system_prompt_stays_the_same_while_the_work_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let base = BasePrompt {
+            book: crate::prompt_book::PromptBook::new(&crate::config::Paths { home: home.path().to_path_buf() }),
+            agent_name: "Lucia".into(),
+            user_ref: "the user's".into(),
+            self_prompt: "I keep things short.".into(),
+        };
+        let (before, warning) = stable_prompt(&base, "chat", None);
+        assert!(warning.is_none());
+        let idle = status("Idle.", "idle");
+        let busy = status("- t-1 working: count the files", "active: a-1 (user signal)");
+        let (after, _) = stable_prompt(&base, "chat", None);
+        assert_eq!(before, after);
+        assert!(before.contains("<self>\nI keep things short.\n</self>"), "{before}");
+        // The charter names the status's parts; their contents are never in it.
+        for volatile in ["Today is", "## Where\n", "<devices>\n", "## Tasks\n", "## Principal\n", "</runtime_status>"] {
+            assert!(!before.contains(volatile), "{volatile} in {before}");
+        }
+        assert_ne!(idle, busy);
+        assert!(
+            busy.starts_with("<runtime_status>\nToday is 2026-11-23 Monday.\n\n## Where\nThe user is at /work/site")
+        );
+        assert!(
+            busy.contains("## Tasks\n- t-1 working") && busy.ends_with("active: a-1 (user signal)\n</runtime_status>")
+        );
+    }
+
+    #[test]
+    fn citations_never_reach_chat() {
+        assert_eq!(
+            without_citations("The tests pass [t3] and the build too [t12]."),
+            "The tests pass and the build too."
+        );
+        assert_eq!(without_citations("arr[t] and [tx] stay"), "arr[t] and [tx] stay");
+    }
+}

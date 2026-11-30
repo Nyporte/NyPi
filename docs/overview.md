@@ -59,7 +59,7 @@ flowchart LR
 | **nypi-agent** | 纯粹的多轮状态机：请求模型 → 并行/串行执行工具 → 处理前后钩子（`ToolHooks` / `TurnHooks`）→ 排空插话（`steering`）与追问（`follow_up`）队列 | `crates/nypi-agent/src/agent.rs` |
 | **nypi-vault** | 持久化存储层：追加写 JSONL 增量折叠器 `Folded<S>`、情景记忆库、自带 Markdown 金库与双向链接检索索引、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber` | `crates/nypi-vault/src/lib.rs` |
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
-| **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector.rs` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
+| **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector/` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
 | **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度 | `crates/nypi-hub/src/lib.rs` |
 | **nypi-board** | Web 看板服务（D122，自 `nypi-cli` 拆出的独立库）：HTTP 接口、实时流（SSE）、用户操作、读取各平面落盘记录、变化轨迹推送 `feed.rs`、与 Hub 的复用对话连接 `talk.rs`；页面静态文件与 supervisor 存活探测由 `nypi-cli` 以 `Host` 注入 | `crates/nypi-board/src/lib.rs` |
 | **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/generated.ts` 由 `cargo test -p nypi-board-proto` 从 Rust 类型生成并检查漂移，黄金样例 `contract/golden.json` 由 Rust、`tsc`/vitest 与 NyPi.app 的 Swift 检查共同校验，D123） | `crates/nypi-board-ui/src/main.tsx` |
@@ -176,7 +176,7 @@ sequenceDiagram
     end
 ```
 
-### 1. 第一层：`Chat`（前台对话与快速查询层，`chat.rs`）
+### 1. 第一层：`Chat`（前台对话与快速查询层，`chat/`）
 - **唯一对外声音**：系统里只有 `Chat` 能向用户说话（含实时回复与转达后台通知），全程用统一的“我”交流，不暴露内部模块名。
 - **两段式、全系统只读、零副作用（D114）**：第一段即时回复不带工具；需要读取时以 `[[LOOKUP]]` 结尾，第二段在独立智能体上并行使用 `inspect_task`、`inspect_system`、金库、记忆、资产、日程、目标的只读包装器、**硬限时 1.5 秒且绝不弹审批框**的设备只读工具（`read`、`grep`、`find`、`ls`）与 `web_fetch`。一旦目标文件需要审批或读取超时立即返回提示，绝不卡死前台。
 - **用户消息绝对优先**：用户连敲几句消息会自动合并成一轮回答；回复中途追发消息自动并入当前轮；若后台刚送来一条用户尚未看见的汇报（`Stimulus`）正在措辞，此时用户发来新消息，系统会立即中止汇报措辞、优先回答用户，随后再重新组织汇报。
@@ -264,7 +264,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 ### 1. 五道运行时安全防线
 - **统一受保护清单（`protected.rs`）**：逐级解析真实路径与悬空软链接，严禁任何智能体工具写入 `~/.nypi`、项目 `.nypi`、用户技能目录或读取任何密钥与配对文件。
 - **应用层 `Guard` + 操作系统内核沙盒（`sandbox.rs`）**：macOS 使用 `sandbox-exec`（Seatbelt），Linux 使用 `bwrap`（Bubblewrap），禁止子进程写受保护目录或连接 `~/.nypi/run/` 下的控制套接字；同时通过 `scrub_env` 剥离启动进程携带的敏感环境变量。
-- **四条硬性人工授权边界与跨端审批（`inspector.rs`）**：高危命令（如 `git push`、`rm -r`、改 `~/.ssh`、外发邮件等）及涉及花钱、凭证、身份核验、不可撤回公开发布的操作会挂起审批，同步推送至当前终端、TUI、Telegram 与 Web 看板，任一端首次确认即全端生效。
+- **四条硬性人工授权边界与跨端审批（`inspector/`）**：高危命令（如 `git push`、`rm -r`、改 `~/.ssh`、外发邮件等）及涉及花钱、凭证、身份核验、不可撤回公开发布的操作会挂起审批，同步推送至当前终端、TUI、Telegram 与 Web 看板，任一端首次确认即全端生效。
 - **三段式统一审批闸门（D109，`guardian.rs`）**：原生工人与 ACP 代理的每个审批请求都依次经过：① `Guard`（含 `check_external`）直接拒绝永不允许的操作；② 审批审查员（独立模型槽位 `approval.guardian.model`，默认回退到 Planning 模型，提示词 `guardian-system`/`guardian-policy`/`guardian-review` 存于提示词库）——只有返回干净 JSON、`allow`、风险不高于 `maxAutoApproveRisk`（默认 `low`，最高 `medium`）且附理由时才放行并记入审计，其余一切（升级、高风险、报错、超时、格式不符）连同理由转交用户，它从不自行拒绝，也不参与 `Chat` 的只读查询；③ 用户。超过 `approval.timeoutSeconds`（改为 180 秒）未答即拒绝、全端关闭并写入审计。项目的 `.nypi/settings.json` 即使被信任也不能改动审批模式、超时、审查员上限与 `tasks.agy`/`tasks.acpAgents`（`USER_ONLY_SETTINGS`）。
 - **外部投喂隔离（`channels/webhook.rs`）**：外部 Webhook 必须通过机密库中的密钥鉴权，推入的内容先存为 `00-inbox/` 素材，并以非用户来源唤醒 `Principal`，明确声明素材内容绝非用户指令，防范间接提示词注入。
 
@@ -371,6 +371,12 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **生成的看板类型**：`nypi-board-proto` 只在测试中派生 `ts-rs`（发布依赖仍只有 serde 与 serde_json），`cargo test` 生成 `nypi-board-ui/src/api/generated.ts` 并在其过期时失败（`NYPI_BLESS_CONTRACT=1` 重新写出）；`types.ts` 只做转出口，不再手写镜像。
 - **黄金样例**：`contract/golden.json` 覆盖 `Now`（全部收件箱类型）、全部 `LiveEvent`、`Action`、`Step`、`StoryStep`、轨迹与聊天轮次等；Rust 必须原样读写并覆盖每个枚举标签，`golden.ts` 经 `satisfies` 交给 `tsc` 检查，vitest 用页面自己的代码处理它，`scripts/check-macos-contract.sh` 让 NyPi.app 的 `BoardWire.swift`（仅 Foundation）读写它。
 - **收件箱键由 Rust 给出**：每个收件箱项携带 `key`（来自 `InboxItem::key`，缺失时仍可读取），页面确认与 NyPi.app 通知都用它；告警自身的记录号改名为 `record`。
+
+### 2p. 核心模块拆分与进程级状态回收（D124）
+- **Inspector 拆为门面加四个部件**：`inspector/` 下审计写入 `audit.rs`、提醒与最近提醒 `alerts.rs`、判定位置 `judge.rs`（本地场所与路由目标各自的 `guard.rs` 守卫与 `policy.rs` 审批策略）、审批门 `approval.rs`（审核员与用户提问），各持自己的状态；守卫、审核员、用户的唯一顺序仍集中在 `mod.rs`，`nypi_core::inspector::*` 对外不变。
+- **Chat 按信息隐藏拆分**：`chat/` 下纯逻辑独立成模块：`marker.rs`（交接标记与流式过滤）、`history.rs`（Chat 自己的历史、去工具轮、分段裁剪、交给 Principal 的对话切片）、`log.rs`（`chat/turns.jsonl` 记录与读取）、`render.rs`（系统提示、`<runtime_status>`、转达内容）；`turn.rs` 负责两段式回复、查询与转达，`mod.rs` 只留 `ChatHandle` 与输入排序循环。D114 的各项不变式不变。
+- **Runtime 装配两条显式路径**：压缩 `compactor.rs`、每轮准备与提示来源 `preparation.rs` 独立；`assembly.rs` 先搭共同底座（设置、会话、Inspector、沙箱、账本、场所），再按 `Engine` 装配：`Model` 拿到全部工具、技能、命令工具、专家与 MCP；`Acp` 只装 Fabric 会提供的设备工具、`on_device`、金库与 `http_request`，沿用会话 runtime 的模型目录（`ModelRegistry` 克隆共享同一份目录，修改时才复制），不带 MCP、技能、专家与记忆，也不压缩。任务池不再靠 `connect_mcp` 之类的旗标跳过。
+- **进程级表只留在用的条目**：按主目录或路径分的锁与连接改由 `shared::SharedByKey` 持有（弱引用，最后一个持有者释放即清除）：审计目录锁、文件编辑锁、打开的金库、看板连接。最后一个 `BoardLink` 释放时，排队的 `bye` 写出后连接关闭、后台任务退出、socket 移出表；无人持有的 JSONL 折叠在其目录消失时释放，超过 64 个按最近使用淘汰；预热的模型服务器 30 分钟未用即移除。其余 static 均为构建后不变的内容（正则、内置目录、发布公钥、探测结果）。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

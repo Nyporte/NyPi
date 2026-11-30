@@ -564,27 +564,28 @@ impl TaskPool {
         agent: &str,
         brief: &TaskBrief,
     ) -> Result<(WorkerHandle, Option<String>), String> {
-        let mut runtime = self.runtime_for(task)?;
+        // Its runtime is fitted for the agent (decision D124): what the task's fabric offers,
+        // the conversation's model catalog, and none of the hub's MCP servers (decision D111).
+        let mut runtime = self.runtime_for(task, crate::runtime::Engine::Acp)?;
         runtime.set_focus(brief.place.clone());
         let acp = runtime.use_acp_agent(agent, Some(task))?;
         acp.connect().await?;
         let note = acp.fabric_note().map(str::to_string);
-        // The agent uses its own tools and NyPi's fabric, never the hub's MCP servers: none is
-        // started for it (decision D111).
-        Ok((self.spawn_beside(runtime, task, false), note))
+        Ok((self.spawn_beside(runtime, task), note))
     }
 
     /// A worker of the task's own: a runtime like the conversation's, asking the same approver
     /// and raising its alerts in the same place, its events passed on marked with the task.
     async fn beside(&self, task: &TaskId) -> Result<WorkerHandle, String> {
-        let runtime = self.runtime_for(task)?;
-        Ok(self.spawn_beside(runtime, task, true))
+        let runtime = self.runtime_for(task, crate::runtime::Engine::Model)?;
+        Ok(self.spawn_beside(runtime, task))
     }
 
-    fn runtime_for(&self, task: &TaskId) -> Result<Runtime, String> {
+    fn runtime_for(&self, task: &TaskId, engine: crate::runtime::Engine) -> Result<Runtime, String> {
         let own = &self.0.own;
-        let mut runtime = Runtime::new(own.beside(&format!("task:{task}")))
-            .map_err(|error| format!("a runtime for the task could not be made: {error:#}"))?;
+        let options = crate::runtime::RuntimeOptions { engine, ..own.beside(&format!("task:{task}")) };
+        let mut runtime =
+            Runtime::new(options).map_err(|error| format!("a runtime for the task could not be made: {error:#}"))?;
         runtime.set_task_owner("worker");
         // Its runs come from where the conversation's do (the ledger's origin).
         runtime.set_origin(own.origin());
@@ -594,7 +595,7 @@ impl TaskPool {
         Ok(runtime)
     }
 
-    fn spawn_beside(&self, mut runtime: Runtime, task: &TaskId, connect_mcp: bool) -> WorkerHandle {
+    fn spawn_beside(&self, mut runtime: Runtime, task: &TaskId) -> WorkerHandle {
         let own = &self.0.own;
         if let Some(mut alerts) = runtime.take_alerts() {
             // What was raised while it was made is not this task's news.
@@ -609,17 +610,13 @@ impl TaskPool {
         // Its MCP servers are connected in its own task: a slow or unreachable server delays this
         // task's start, never the conversation that started it.
         let alerts = own.inspector().clone();
-        let (worker, mut events) = if connect_mcp {
-            crate::worker::spawn_then(runtime, move |runtime| {
-                Box::pin(async move {
-                    for error in runtime.connect_mcp().await {
-                        alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, error));
-                    }
-                })
+        let (worker, mut events) = crate::worker::spawn_then(runtime, move |runtime| {
+            Box::pin(async move {
+                for error in runtime.connect_mcp().await {
+                    alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, error));
+                }
             })
-        } else {
-            crate::worker::spawn(runtime)
-        };
+        });
         let (out, key) = (own.events().clone(), task.0.clone());
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {

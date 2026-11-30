@@ -4,7 +4,8 @@ use super::*;
 
 impl Runtime {
     /// Start configured MCP servers and add their tools. Returns one message per failed server
-    /// (also raised as alerts), so a broken server never prevents the agent from starting.
+    /// (also raised as alerts), so a broken server never prevents the agent from starting. An
+    /// ACP agent's runtime has none to start: its settings carry no servers (decision D124).
     pub async fn connect_mcp(&mut self) -> Vec<String> {
         if self.settings.mcp_servers.is_empty() {
             return Vec::new();

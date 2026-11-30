@@ -16,9 +16,8 @@ pub mod truncate;
 pub mod web_fetch;
 mod write;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use nypi_agent::Tool;
 
@@ -210,16 +209,44 @@ pub(crate) fn writable(protected: &crate::protected::Protected, path: &Path) -> 
     }
 }
 
-/// Per-file lock so parallel edit/write calls to the same file cannot interleave.
+/// The files being changed in this process, each with its lock while anyone holds it.
+static FILE_LOCKS: crate::shared::SharedByKey<PathBuf, tokio::sync::Mutex<()>> = crate::shared::SharedByKey::new();
+
+/// Per-file lock so parallel edit/write calls to the same file cannot interleave. Held for the
+/// change; a file nobody is changing keeps no entry (decision D124).
 pub(crate) fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    LOCKS.get_or_init(Default::default).lock().unwrap().entry(key).or_default().clone()
+    FILE_LOCKS.get_or_insert_with(key, tokio::sync::Mutex::default)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Changes to one file wait for each other; a file nobody changes keeps no lock.
+    #[tokio::test]
+    async fn a_files_lock_lasts_as_long_as_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "x").unwrap();
+        let first = file_lock(&path);
+        let held = first.lock().await;
+        let second = file_lock(&path);
+        assert!(Arc::ptr_eq(&first, &second), "one lock per file");
+        assert!(second.try_lock().is_err(), "the second change waits for the first");
+        drop(held);
+        drop((first, second));
+        let key = std::fs::canonicalize(&path).unwrap();
+        assert!(!FILE_LOCKS.holds(&key), "nobody changes it any more");
+        for n in 0..50 {
+            let other = dir.path().join(format!("f{n}"));
+            drop(file_lock(&other));
+        }
+        let _last = file_lock(&dir.path().join("last"));
+        for n in 0..50 {
+            assert!(!FILE_LOCKS.holds(&dir.path().join(format!("f{n}"))));
+        }
+    }
 
     #[test]
     fn paths_lose_mentions_and_unicode_spaces() {

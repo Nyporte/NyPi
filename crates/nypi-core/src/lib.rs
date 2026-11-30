@@ -48,6 +48,7 @@ pub mod sandbox;
 pub mod schedule;
 pub mod scorecard;
 pub mod session;
+pub mod shared;
 pub mod skills;
 pub mod specialist;
 pub mod status;

@@ -6,12 +6,14 @@
 //! full queue drops and counts them, and reply text is sent only while someone watches.
 //! Without a board the link costs one look for the socket every 30 seconds. The board also says
 //! whether anyone has its live stream open (`LinkDown::Viewers`), so the hub does not send a
-//! notice of a reply the user is reading there (decision D104).
+//! notice of a reply the user is reading there (decision D104). The connection lasts as long as
+//! a runtime of the process links to that board: when the last link goes, the connection is
+//! closed, its task ends, and nothing of it is kept (decision D124).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use nypi_agent::{AgentEvent, AgentHandle};
@@ -21,6 +23,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::inspector::{ApprovalEvent, Inspector};
 use crate::pulse::{Pulse, PulseTap};
@@ -154,12 +157,9 @@ pub enum CommittedLog {
 /// dropped when the queue is full (the board's next look finds the record anyway). Nothing
 /// without a link, or outside a Tokio runtime.
 pub fn committed(written: &std::path::Path, log: CommittedLog, ids: Vec<String>) {
-    let mux = {
-        let Ok(all) = muxes().lock() else { return };
-        all.values().find(|mux| mux.home().is_some_and(|home| written.starts_with(home))).cloned()
-    };
-    let Some(mux) = mux.filter(|mux| mux.connected.load(Ordering::Relaxed)) else { return };
-    let _ = mux.out.try_send((String::new(), LinkUp::LogCommitted { log, ids }));
+    let lease = MUXES.find(|socket| board_home(socket).is_some_and(|home| written.starts_with(home)));
+    let Some(lease) = lease.filter(|lease| lease.connected.load(Ordering::Relaxed)) else { return };
+    let _ = lease.out.try_send((String::new(), LinkUp::LogCommitted { log, ids }));
 }
 
 /// A frame on the connection: a message, and the channel (one runtime of the process) it is
@@ -174,6 +174,7 @@ pub struct Framed<T> {
 
 /// The process's one connection to a board, shared by its runtimes.
 struct Mux {
+    /// `<home>/run/board.sock`.
     socket: PathBuf,
     links: Mutex<HashMap<String, Weak<BoardLink>>>,
     out: mpsc::Sender<(String, LinkUp)>,
@@ -186,37 +187,56 @@ struct Mux {
     generation: AtomicU64,
 }
 
-/// The connection for each board socket this process reports to (one, outside tests).
-fn muxes() -> &'static Mutex<HashMap<PathBuf, Arc<Mux>>> {
-    static MUXES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mux>>>> = OnceLock::new();
-    MUXES.get_or_init(Mutex::default)
+/// The connection for each board socket this process reports to (one, outside tests), while
+/// a runtime links to it.
+static MUXES: crate::shared::SharedByKey<PathBuf, Lease> = crate::shared::SharedByKey::new();
+
+/// The NyPi home whose board listens at `socket` (`<home>/run/board.sock`).
+fn board_home(socket: &std::path::Path) -> Option<&std::path::Path> {
+    socket.parent()?.parent()
+}
+
+/// The runtimes' hold on the process's connection to one board (decision D124). Each link
+/// holds it; when the last lets go, the connection's task is told to end (after writing what
+/// is queued, the last link's `bye` among it) and the socket leaves the table.
+struct Lease {
+    mux: Arc<Mux>,
+    retire: CancellationToken,
+}
+
+impl std::ops::Deref for Lease {
+    type Target = Mux;
+
+    fn deref(&self) -> &Mux {
+        &self.mux
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.retire.cancel();
+        MUXES.sweep();
+    }
 }
 
 impl Mux {
     /// The connection to the board at `socket`, started when the first runtime asks for it.
-    fn of(socket: &PathBuf, runtime: &tokio::runtime::Handle) -> Arc<Mux> {
-        let mut all = muxes().lock().unwrap();
-        if let Some(mux) = all.get(socket) {
-            return mux.clone();
-        }
-        let (out, queue) = mpsc::channel(QUEUE);
-        let mux = Arc::new(Mux {
-            socket: socket.clone(),
-            links: Mutex::default(),
-            out,
-            connected: AtomicBool::new(false),
-            viewed: Arc::default(),
-            next: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
-        });
-        all.insert(socket.clone(), mux.clone());
-        runtime.spawn(keep_linked(mux.clone(), queue));
-        mux
-    }
-
-    /// The NyPi home whose board this connects to (`<home>/run/board.sock`).
-    fn home(&self) -> Option<&std::path::Path> {
-        self.socket.parent()?.parent()
+    fn lease(socket: &std::path::Path, runtime: &tokio::runtime::Handle) -> Arc<Lease> {
+        MUXES.get_or_insert_with(socket.to_path_buf(), || {
+            let (out, queue) = mpsc::channel(QUEUE);
+            let mux = Arc::new(Mux {
+                socket: socket.to_path_buf(),
+                links: Mutex::default(),
+                out,
+                connected: AtomicBool::new(false),
+                viewed: Arc::default(),
+                next: AtomicU64::new(0),
+                generation: AtomicU64::new(0),
+            });
+            let retire = CancellationToken::new();
+            runtime.spawn(keep_linked(mux.clone(), queue, retire.clone()));
+            Lease { mux, retire }
+        })
     }
 
     fn live(&self) -> Vec<(String, Arc<BoardLink>)> {
@@ -326,7 +346,7 @@ struct Identity {
 
 pub struct BoardLink {
     /// The process's connection, and this runtime's channel on it. None outside a Tokio runtime.
-    mux: Option<Arc<Mux>>,
+    mux: Option<Arc<Lease>>,
     channel: String,
     watching: AtomicBool,
     dropped: AtomicU64,
@@ -356,7 +376,7 @@ pub struct LinkParts {
 impl BoardLink {
     /// Start looking for the board in the background. Outside a Tokio runtime the link stays idle.
     pub fn start(parts: LinkParts) -> Arc<BoardLink> {
-        let mux = tokio::runtime::Handle::try_current().ok().map(|runtime| Mux::of(&parts.socket, &runtime));
+        let mux = tokio::runtime::Handle::try_current().ok().map(|runtime| Mux::lease(&parts.socket, &runtime));
         let channel = mux.as_ref().map(|mux| mux.next.fetch_add(1, Ordering::Relaxed) + 1).unwrap_or_default();
         let link = Arc::new(BoardLink {
             mux,
@@ -421,7 +441,8 @@ impl BoardLink {
     /// connect, and when a runtime starts while a board is connected. Approvals wait for the
     /// board only while it is connected, so a run with no one to ask is not kept waiting.
     fn announce(self: &Arc<Self>) {
-        let Some(mux) = self.mux.clone() else { return };
+        // The connection, not the hold on it: a forwarder must not keep the board linked.
+        let Some(mux) = self.mux.as_ref().map(|lease| lease.mux.clone()) else { return };
         let (approvals, mut events) = mpsc::unbounded_channel();
         self.inspector.set_approval_listener(Some(approvals));
         self.send(self.hello());
@@ -622,25 +643,31 @@ fn approval_message(event: ApprovalEvent) -> LinkUp {
     }
 }
 
-/// Connect whenever a board listens, for as long as the process has a runtime to report.
-async fn keep_linked(mux: Arc<Mux>, mut queue: mpsc::Receiver<(String, LinkUp)>) {
-    loop {
-        if mux.live().is_empty() {
-            // Nothing left to report: the connection is given up, and made again on demand.
-            let mut all = muxes().lock().unwrap();
-            if mux.links.lock().unwrap().values().all(|link| link.strong_count() == 0) {
-                all.remove(&mux.socket);
-                return;
-            }
+/// Connect whenever a board listens, until the last runtime that links to it lets go (`retire`):
+/// the connection is then closed, and made again on demand.
+async fn keep_linked(mux: Arc<Mux>, mut queue: mpsc::Receiver<(String, LinkUp)>, retire: CancellationToken) {
+    while !retire.is_cancelled() {
+        let stream = tokio::select! {
+            biased;
+            () = retire.cancelled() => break,
+            stream = UnixStream::connect(&mux.socket) => stream,
+        };
+        if let Ok(stream) = stream {
+            linked(&mux, stream, &mut queue, &retire).await;
         }
-        if let Ok(stream) = UnixStream::connect(&mux.socket).await {
-            linked(&mux, stream, &mut queue).await;
+        tokio::select! {
+            () = retire.cancelled() => break,
+            () = tokio::time::sleep(RECONNECT) => {}
         }
-        tokio::time::sleep(RECONNECT).await;
     }
 }
 
-async fn linked(mux: &Arc<Mux>, stream: UnixStream, queue: &mut mpsc::Receiver<(String, LinkUp)>) {
+async fn linked(
+    mux: &Arc<Mux>,
+    stream: UnixStream,
+    queue: &mut mpsc::Receiver<(String, LinkUp)>,
+    retire: &CancellationToken,
+) {
     let (read, mut write) = stream.into_split();
     // Whatever waited from an earlier connection is stale: each hello carries the current state.
     while queue.try_recv().is_ok() {}
@@ -665,6 +692,16 @@ async fn linked(mux: &Arc<Mux>, stream: UnixStream, queue: &mut mpsc::Receiver<(
                     reported_drops.insert(ch.clone(), dropped);
                     let _ = write_line(&mut write, &Framed { ch, message: LinkUp::Dropped { count: dropped } }).await;
                 }
+            }
+            // Nobody links to this board any more: what is queued (the last `bye`) goes, then
+            // the connection closes.
+            () = retire.cancelled() => {
+                while let Ok((ch, message)) = queue.try_recv() {
+                    if write_line(&mut write, &Framed { ch, message }).await.is_err() {
+                        break;
+                    }
+                }
+                break;
             }
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
@@ -917,4 +954,83 @@ pub fn argument_summary(arguments: &Value) -> String {
         short.push('…');
     }
     short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+    use crate::runtime::{Runtime, RuntimeOptions, SessionMode};
+
+    fn runtime(home: &std::path::Path) -> Runtime {
+        Runtime::new(RuntimeOptions {
+            cwd: home.to_path_buf(),
+            paths: Some(Paths { home: home.to_path_buf() }),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(nypi_ai::providers::faux::faux_model()),
+            session: SessionMode::Ephemeral,
+            tools: Some(Vec::new()),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// Wait until `gone` says so, or fail after two seconds.
+    async fn until(what: &str, gone: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if gone() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+
+    /// Runtimes of one home share one connection while any of them lives; when the last goes,
+    /// the connection's task ends and the socket leaves the table (decision D124), even while
+    /// the task waits to look for the board again.
+    #[tokio::test]
+    async fn the_last_link_retires_the_connection_and_its_task() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = Paths { home: home.path().to_path_buf() }.board_socket();
+        let (first, second) = (runtime(home.path()), runtime(home.path()));
+        let (a, b) = (first.board_link().unwrap(), second.board_link().unwrap());
+        let (lease_a, lease_b) = (a.mux.as_ref().unwrap(), b.mux.as_ref().unwrap());
+        assert!(Arc::ptr_eq(lease_a, lease_b), "one connection for the process");
+        let task = Arc::downgrade(&lease_a.mux);
+        assert!(MUXES.holds(&socket));
+        drop((a, first));
+        assert!(MUXES.holds(&socket), "the second runtime still reports");
+        drop((b, second));
+        assert!(!MUXES.holds(&socket), "nobody reports to that board any more");
+        until("the connection's task ended", || task.upgrade().is_none()).await;
+    }
+
+    /// With a board listening, the last link's `bye` still goes out before the connection
+    /// closes, and a hint for that home finds no link once it is gone.
+    #[tokio::test]
+    async fn a_connected_board_hears_the_last_bye_then_the_connection_closes() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = Paths { home: home.path().to_path_buf() }.board_socket();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let board = tokio::net::UnixListener::bind(&socket).unwrap();
+        let only = runtime(home.path());
+        let link = only.board_link().unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), board.accept()).await.unwrap().unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let hello = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.unwrap().unwrap().unwrap();
+        assert!(hello.contains("\"op\":\"hello\""), "{hello}");
+        until("the link is connected", || link.connected()).await;
+        let task = Arc::downgrade(&link.mux.as_ref().unwrap().mux);
+        drop((link, only));
+        let mut heard = Vec::new();
+        let next = Duration::from_secs(5);
+        while let Ok(Some(line)) = tokio::time::timeout(next, lines.next_line()).await.expect("the connection closes") {
+            heard.push(line);
+        }
+        assert!(heard.iter().any(|line| line.contains("\"op\":\"bye\"")), "{heard:?}");
+        assert!(!MUXES.holds(&socket));
+        until("the connection's task ended", || task.upgrade().is_none()).await;
+        committed(&home.path().join("chat/turns.jsonl"), CommittedLog::ChatTurn, Vec::new());
+    }
 }

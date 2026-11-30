@@ -1,0 +1,191 @@
+//! Chat's turn log, `chat/turns.jsonl` (decision D84): one record per turn, its steps read
+//! from the turn's events (each read with its arguments and time, the reasoning, the tokens as
+//! billed), scrubbed of secrets before it is written, and read back by the read model and the
+//! board.
+
+use std::collections::HashMap;
+
+use nypi_agent::AgentEvent;
+use nypi_ai::{ContentBlock, Message};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::render::clip;
+use crate::principal::Stimulus;
+
+/// A read's output, as the turn log and a signal's digest keep it.
+const LOGGED_OUTPUT_CHARS: usize = 2000;
+
+/// One turn of chat's, as `chat/turns.jsonl` keeps it (decision D84).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TurnRecord {
+    pub turn_id: String,
+    pub at: String,
+    /// `userSay`, `chatLookup` (decision D114), or `principalStimulus`.
+    pub origin: String,
+    /// A `chatLookup` turn's `userSay` turn, whose reply it follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
+    pub focus: Option<crate::place::Focus>,
+    pub user_text: Option<String>,
+    pub stimulus: Option<Stimulus>,
+    pub recalled_memories: Vec<String>,
+    pub thinking: String,
+    pub tool_calls: Vec<ToolStep>,
+    pub signals_fired: Vec<SignalFired>,
+    pub reply_text: String,
+    pub skipped: bool,
+    pub tokens: u64,
+    pub cost: f64,
+    /// How the turn's model calls were spent (decision D107): the model, the turn's time from
+    /// its first message to its log line, and the tokens as the provider bills them (`input`
+    /// is what was not read from its cache). Zero in turns logged before D107.
+    pub model: String,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    /// From the turn's start to the first character the user saw (decision D114); the whole
+    /// turn when none was shown. Zero in turns logged before.
+    pub ttft_ms: u64,
+    /// The causal trace it belongs to (decision D121): a user's turn begins one under its own
+    /// id, a lookup is of its turn's, and a stimulus turn of the trace the Principal's work was
+    /// of. None in turns logged before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+/// When a message was made, in milliseconds since the epoch.
+fn message_time(message: &Message) -> i64 {
+    match message {
+        Message::System(m) => m.timestamp,
+        Message::User(m) => m.timestamp,
+        Message::Assistant(m) => m.timestamp,
+        Message::ToolResult(m) => m.timestamp,
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolStep {
+    pub name: String,
+    pub arguments: Value,
+    pub duration_ms: u64,
+    pub output_excerpt: String,
+    pub timed_out: bool,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SignalFired {
+    pub topic: String,
+    pub urgency: String,
+    pub activation_id: String,
+}
+
+/// Every turn of the log, oldest first.
+pub fn read_turns(paths: &crate::config::Paths) -> Vec<TurnRecord> {
+    std::fs::read_to_string(paths.chat_turns())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// A new chat turn's id.
+pub(super) fn new_turn_id() -> String {
+    format!("c-{}", &uuid::Uuid::now_v7().simple().to_string()[16..])
+}
+
+impl TurnRecord {
+    /// Fill in what the turn's events and messages say: each read with its arguments and time,
+    /// the reasoning, the model, the time the turn took, and the tokens as billed.
+    pub(super) fn take_steps(&mut self, added: &[Message], seen: &[AgentEvent]) {
+        let mut started: HashMap<String, Value> = HashMap::new();
+        for event in seen {
+            match event {
+                AgentEvent::ToolExecutionStart { call_id, arguments, .. } => {
+                    started.insert(call_id.clone(), arguments.clone());
+                }
+                AgentEvent::ToolExecutionEnd { call_id, tool_name, output, duration_ms } => {
+                    let text = nypi_ai::text_of(&output.content);
+                    self.tool_calls.push(ToolStep {
+                        name: tool_name.clone(),
+                        arguments: started.remove(call_id).unwrap_or(Value::Null),
+                        duration_ms: duration_ms.unwrap_or(0),
+                        timed_out: text.contains("Read timed out"),
+                        output_excerpt: clip(&text, LOGGED_OUTPUT_CHARS),
+                        is_error: output.is_error,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut thinking = Vec::new();
+        let began = added.iter().map(message_time).filter(|at| *at > 0).min();
+        if let Some(began) = began {
+            self.duration_ms = u64::try_from(nypi_ai::now_ms() - began).unwrap_or(0);
+        }
+        for message in added {
+            if let Message::Assistant(reply) = message {
+                self.tokens += reply.usage.input + reply.usage.output;
+                self.cost += reply.usage.cost.total;
+                self.input_tokens += reply.usage.input;
+                self.cache_read_tokens += reply.usage.cache_read;
+                self.cache_write_tokens += reply.usage.cache_write;
+                self.output_tokens += reply.usage.output;
+                if !reply.model.is_empty() {
+                    self.model = format!("{}/{}", reply.provider, reply.model);
+                }
+                thinking.extend(reply.content.iter().filter_map(|block| match block {
+                    ContentBlock::Thinking { thinking, .. } => Some(thinking.clone()),
+                    _ => None,
+                }));
+            }
+        }
+        self.thinking = thinking.join("\n\n");
+    }
+}
+
+/// Append `record` to the turn log of `paths`, scrubbed, and tell the board it is there.
+pub(super) fn append(paths: &crate::config::Paths, scrubber: &nypi_vault::secrets::LiveScrubber, record: &TurnRecord) {
+    let line = serde_json::to_string(record).unwrap_or_default();
+    let clean: Value = serde_json::from_str(&scrubber.scrub(&line)).unwrap_or(Value::Null);
+    let turns = paths.chat_turns();
+    if crate::jsonl::append(&turns, &clean).is_ok() {
+        crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A turn logged before decision D107 reads with its spending at zero; a new one keeps
+    /// the model, the time, and the tokens as the provider billed them.
+    #[test]
+    fn turns_from_before_the_spending_fields_still_read() {
+        let old: TurnRecord =
+            serde_json::from_str(r#"{"turnId":"c-1","origin":"userSay","replyText":"hi","tokens":40,"cost":0.1}"#)
+                .unwrap();
+        assert_eq!((old.tokens, old.input_tokens, old.duration_ms, old.model.as_str()), (40, 0, 0, ""));
+        let new = TurnRecord {
+            model: "faux/faux-1".into(),
+            duration_ms: 950,
+            input_tokens: 12,
+            cache_read_tokens: 3000,
+            cache_write_tokens: 100,
+            output_tokens: 28,
+            ..old
+        };
+        let line = serde_json::to_string(&new).unwrap();
+        let back: TurnRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (back.model.as_str(), back.duration_ms, back.input_tokens, back.cache_read_tokens, back.output_tokens),
+            ("faux/faux-1", 950, 12, 3000, 28)
+        );
+    }
+}

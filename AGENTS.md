@@ -48,7 +48,7 @@ never edit that tree.
   Content-Security-Policy allows only its own scripts, styles, and fonts.
 - A tool that touches the device (files, the shell) is the node's: the agent calls it through the thread's `Place`
   (nypi-core/src/place.rs). A tool that is Lucia's own (memory, schedules, goals, delegation) stays with the runtime.
-- Three planes, kept apart (decision D84). Chat (`nypi-core/src/chat.rs`) is the only module that speaks to the
+- Three planes, kept apart (decision D84). Chat (`nypi-core/src/chat/`) is the only module that speaks to the
   user; it reads everything and changes nothing. It answers in two stages, inside the one plane (decision D114): a
   first reply with no tools that never waits (recall by words through `MemoryValve::consider_now`, no embedding), and,
   when that reply ends `[[LOOKUP]]`, a lookup on an agent of its own whose tools are the read-only wrappers and the
@@ -230,6 +230,9 @@ never edit that tree.
   until nothing of the old binary runs: the supervisor stops every service once, by the pids their files record, not
   only its own children (decision D99). The guard refuses `nypi update` from the agent, by any path and after any
   global flags. The user's service folders (`~/Library/LaunchAgents`, `~/.config/systemd/user`) are in `Protected`.
+- What the runtimes of one process share by a home or a path (a lock, an open store, a connection) is held through
+  `nypi_core::shared::SharedByKey` and goes with its last holder (decision D124); never add a process-wide table that
+  keeps an entry for every home or file it ever saw. A static is for what never changes once made.
 - A lock that keeps two processes from doing the same round is a `round_lock::RoundLock` (decision D83), never
   `flock`: a child forked while an `flock` is held keeps it until it execs.
 - No secrets in logs, prompts, or URLs. Env files are loaded into a private lookup, never exported to tool

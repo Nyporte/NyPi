@@ -116,8 +116,12 @@ fn client() -> &'static reqwest::Client {
 }
 
 /// The servers this process asked for a model lately: when each was last used, and when a
-/// connection to it was last opened ahead of a request (decision D120).
+/// connection to it was last opened ahead of a request (decision D120). A server unused for
+/// `WARM_FOR` is warmed no more and let go (decision D124).
 type Origins = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Option<std::time::Instant>)>>;
+
+/// How long after its last request a server is kept warm.
+const WARM_FOR: Duration = Duration::from_secs(1800);
 
 fn origins() -> &'static Origins {
     static ORIGINS: OnceLock<Origins> = OnceLock::new();
@@ -143,10 +147,9 @@ pub fn warm() {
     let mut due = Vec::new();
     {
         let mut origins = origins().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (origin, (used, warmed)) in origins.iter_mut() {
-            if now.duration_since(*used) < Duration::from_secs(1800)
-                && warmed.is_none_or(|at| now.duration_since(at) > Duration::from_secs(20))
-            {
+        origins.retain(|_, (used, _)| now.duration_since(*used) < WARM_FOR);
+        for (origin, (_, warmed)) in origins.iter_mut() {
+            if warmed.is_none_or(|at| now.duration_since(at) > Duration::from_secs(20)) {
                 *warmed = Some(now);
                 due.push(origin.clone());
             }
@@ -189,8 +192,10 @@ pub(crate) async fn post_json(
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, RequestFailure> {
     if let Some(origin) = origin_of(url) {
+        let now = std::time::Instant::now();
         let mut origins = origins().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        origins.entry(origin).or_insert((std::time::Instant::now(), None)).0 = std::time::Instant::now();
+        origins.retain(|_, (used, _)| now.duration_since(*used) < WARM_FOR);
+        origins.entry(origin).or_insert((now, None)).0 = now;
     }
     let mut attempt = 0;
     loop {

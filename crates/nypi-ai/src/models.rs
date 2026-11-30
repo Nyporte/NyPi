@@ -229,9 +229,11 @@ impl Model {
 const BUILTIN_MODELS: &str = include_str!("../data/models.json");
 
 /// Built-in catalog plus user models. User models with the same reference replace built-ins.
+/// Clones share one catalog until one of them adds a model (decision D124): a task's runtime
+/// is handed the conversation's, and reads and copies no catalog of its own.
 #[derive(Clone, Debug)]
 pub struct ModelRegistry {
-    models: Vec<Model>,
+    models: std::sync::Arc<Vec<Model>>,
 }
 
 impl ModelRegistry {
@@ -239,8 +241,8 @@ impl ModelRegistry {
     pub fn builtin() -> Self {
         // Parsed once for the process (decision D120): every runtime, a task's too, starts from
         // this catalog, over half a megabyte of JSON.
-        static BUILTIN: std::sync::LazyLock<Vec<Model>> = std::sync::LazyLock::new(|| {
-            serde_json::from_str(BUILTIN_MODELS).expect("built-in model catalog is valid JSON")
+        static BUILTIN: std::sync::LazyLock<std::sync::Arc<Vec<Model>>> = std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(serde_json::from_str(BUILTIN_MODELS).expect("built-in model catalog is valid JSON"))
         });
         ModelRegistry { models: BUILTIN.clone() }
     }
@@ -260,12 +262,26 @@ impl ModelRegistry {
     }
 
     pub fn add(&mut self, model: Model) {
-        self.models.retain(|m| !(m.provider == model.provider && m.id == model.id));
-        self.models.push(model);
+        let models = std::sync::Arc::make_mut(&mut self.models);
+        models.retain(|m| !(m.provider == model.provider && m.id == model.id));
+        models.push(model);
+    }
+
+    /// `add`, unless the catalog holds `model` already as it is: a catalog shared with another
+    /// registry is copied only when it really changes.
+    pub fn ensure(&mut self, model: Model) {
+        if !self.models.contains(&model) {
+            self.add(model);
+        }
     }
 
     pub fn all(&self) -> &[Model] {
-        &self.models
+        self.models.as_slice()
+    }
+
+    /// Whether this registry and `other` read one catalog, not two copies of it.
+    pub fn shares_catalog(&self, other: &ModelRegistry) -> bool {
+        std::sync::Arc::ptr_eq(&self.models, &other.models)
     }
 
     /// Resolve `provider/id`, or a bare `id` (preferring first-party providers).
@@ -306,6 +322,20 @@ mod tests {
         assert_eq!(always_on.supported_thinking_levels(), [Low, Medium, High, Xhigh]);
         assert_eq!(always_on.clamp_thinking(Off), Low, "the next higher level first");
         assert_eq!(always_on.clamp_thinking(Max), Xhigh, "then the next lower");
+    }
+
+    #[test]
+    fn clones_share_one_catalog_until_one_changes() {
+        let builtin = ModelRegistry::builtin();
+        let mut copy = builtin.clone();
+        assert!(copy.shares_catalog(&builtin) && copy.shares_catalog(&ModelRegistry::builtin()));
+        let faux = crate::providers::faux::faux_model();
+        copy.ensure(faux.clone());
+        assert!(!copy.shares_catalog(&builtin), "adding a model copies the catalog");
+        assert!(copy.find(&faux.reference()).is_some() && builtin.find(&faux.reference()).is_none());
+        let again = copy.clone();
+        copy.ensure(faux);
+        assert!(copy.shares_catalog(&again), "a model it holds already changes nothing");
     }
 
     #[test]

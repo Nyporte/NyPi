@@ -122,7 +122,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "lucia",
         "Chat",
         "The one voice: a fast model that answers at once, reads everything, changes nothing, and signals the Principal.",
-        "crates/nypi-core/src/chat.rs",
+        "crates/nypi-core/src/chat/mod.rs",
     ),
     (
         "principal",
@@ -199,7 +199,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "lucia",
         "Inspector",
         "Guards every tool call, asks you before risky ones, and writes the audit log.",
-        "crates/nypi-core/src/inspector.rs",
+        "crates/nypi-core/src/inspector/mod.rs",
     ),
     (
         "models",
@@ -1201,6 +1201,9 @@ mod tests {
             // system prompt and of each plane, set on the Settings page (D106).
             "prompt_book.rs",
             "live_settings.rs",
+            // What runtimes of one process share by a home or a path while they hold it (D124):
+            // part of the Worker, the Inspector, the vault, and the board link that use it.
+            "shared.rs",
         ];
         let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
         for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {

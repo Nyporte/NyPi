@@ -1,0 +1,568 @@
+//! The Inspector: an append-only audit log of every agent event, a guard that blocks
+//! catastrophic tool calls, and an approval gate that asks the user before risky ones. It lives
+//! in the harness; no tool exposes it, and the guard denies tool writes to its own files, so the
+//! agent cannot modify it (docs/architecture.md §3.5).
+//!
+//! It is one facade over parts that each keep their own state (decision D124): the audit
+//! writer (`audit`), the alerts it raises (`alerts`), where a call is judged (`judge`, over the
+//! `guard` and the approval `policy`), and the questions to the reviewer and the user
+//! (`approval`). Every call, a worker's or an external agent's, passes the one gate here, in one
+//! order: the guard, then the approval reviewer, then the user (decision D109).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nypi_agent::{AgentEvent, Block, ToolHooks};
+use nypi_ai::ToolCall;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::config::Paths;
+use crate::guardian::{ApprovalOrigin, ExternalApprovalRequest, Guardian};
+use crate::pulse::{Pulse, PulseId, PulseTap};
+
+mod alerts;
+mod approval;
+mod audit;
+mod guard;
+mod judge;
+mod policy;
+
+pub use alerts::{Alert, AlertLevel};
+pub use approval::{Approval, ApprovalEvent, ApprovalRequest, ExternalDecision, call_summary};
+pub use guard::Guard;
+pub use judge::CallRouter;
+pub use policy::{ApprovalMode, ApprovalSettings, Policy};
+
+use alerts::AlertRing;
+use approval::{ApprovalGate, Decision, Review};
+use audit::{AuditWriter, audited};
+use judge::Judge;
+
+/// What the Inspector writes and raises: the audit log, and the alerts, each of which is also a
+/// record of it.
+struct Trail {
+    audit: AuditWriter,
+    alerts: AlertRing,
+}
+
+impl Trail {
+    fn new(dir: PathBuf, session_id: &str, alerts: mpsc::UnboundedSender<Alert>) -> Trail {
+        Trail { audit: AuditWriter::new(dir, session_id, alerts.clone()), alerts: AlertRing::new(alerts) }
+    }
+
+    fn record(&self, source: &str, payload: Value) {
+        self.audit.record(source, payload);
+    }
+
+    /// Raise an alert: recorded, then delivered to the front end.
+    fn alert(&self, alert: Alert) {
+        self.record("alert", serde_json::to_value(&alert).unwrap_or(Value::Null));
+        self.alerts.raise(alert);
+    }
+}
+
+pub struct Inspector {
+    trail: Trail,
+    judge: Judge,
+    gate: ApprovalGate,
+}
+
+impl Inspector {
+    /// Create an Inspector writing under `paths.audit()`; alerts go to `alerts`.
+    pub fn new(
+        paths: &Paths,
+        session_id: &str,
+        approval: &ApprovalSettings,
+        alerts: mpsc::UnboundedSender<Alert>,
+        guard: Guard,
+    ) -> Self {
+        let trail = Trail::new(paths.audit(), session_id, alerts);
+        let (judge, invalid) = Judge::new(paths, approval, guard);
+        for pattern in invalid {
+            trail.alerts.deliver(Alert::new(AlertLevel::Warning, format!("Ignoring invalid approval rule: {pattern}")));
+        }
+        let gate = ApprovalGate::new(Duration::from_secs(approval.timeout_seconds.max(1)));
+        Inspector { trail, judge, gate }
+    }
+
+    /// Have `guardian` answer approval requests before the user is asked (decision D109).
+    pub fn set_guardian(&self, guardian: Arc<Guardian>) {
+        self.gate.set_guardian(guardian);
+    }
+
+    /// The task the reviewer is shown with each request, until the next run sets another.
+    pub fn set_task_context(&self, task: &str) {
+        self.gate.set_task_context(task);
+    }
+
+    pub fn approval_timeout(&self) -> Duration {
+        self.gate.timeout()
+    }
+
+    /// Ask approval for these tool globs too, until the next call replaces them (an empty list
+    /// takes them away). Globs that do not parse are left out.
+    pub fn set_added_approval_tools(&self, globs: &[String]) {
+        self.judge.set_added_tools(globs);
+    }
+
+    /// Have calls that are carried out elsewhere judged against where they go: the folder
+    /// there, and that device's home and disk instead of this computer's.
+    pub fn set_router(&self, router: CallRouter) {
+        self.judge.set_router(router);
+    }
+
+    /// Route approval requests to a front end. Without one, calls that need approval are denied.
+    pub fn set_approver(&self, approver: mpsc::UnboundedSender<Approval>) {
+        self.gate.set_approver(approver);
+    }
+
+    /// Where approval requests go, so a nested runtime (a delegated specialist) can ask the same person.
+    pub fn approver(&self) -> Option<mpsc::UnboundedSender<Approval>> {
+        self.gate.approver()
+    }
+
+    /// Tell `listener` about every approval request, waiting and closed. A listener can answer
+    /// with `answer`; while one is connected, requests wait for it even without a front end.
+    pub fn set_approval_listener(&self, listener: Option<mpsc::UnboundedSender<ApprovalEvent>>) {
+        self.gate.set_listener(listener);
+    }
+
+    /// Answer the waiting request `id`, as its front end would; false when it is no longer waiting.
+    pub fn answer(&self, id: &str, approved: bool, reason: Option<String>) -> bool {
+        self.gate.answer(id, approved, reason)
+    }
+
+    /// Whether a call is waiting for the user's answer: a run that waits for a person is not stuck.
+    pub fn is_asking(&self) -> bool {
+        self.gate.is_asking()
+    }
+
+    /// The requests waiting now, as `Waiting` events (for a listener that just arrived).
+    pub fn waiting_approvals(&self) -> Vec<ApprovalEvent> {
+        self.gate.waiting()
+    }
+
+    pub fn set_session(&self, session_id: &str) {
+        self.trail.audit.set_session(session_id);
+    }
+
+    /// Link the records that follow to `cause` (principle A4), until set to None.
+    pub fn set_cause(&self, cause: Option<PulseId>) {
+        self.trail.audit.set_cause(cause);
+    }
+
+    pub fn cause(&self) -> Option<PulseId> {
+        self.trail.audit.cause()
+    }
+
+    /// Append one agent event. Streaming deltas and a tool's partial output are skipped: the
+    /// final message and the tool's end carry the same content (a progress bar's partial output
+    /// grows with every redraw, and each would be written whole).
+    pub fn record_event(&self, event: &AgentEvent) {
+        self.gate.remember_step(event);
+        if let Some(payload) = audited(event) {
+            self.record("agent", payload);
+        }
+    }
+
+    /// Append an agent event of another module (the chat agent), linked to that module's own cause:
+    /// it runs concurrently with the worker, whose cause is the shared one.
+    pub fn record_module_event(&self, source: &str, event: &AgentEvent, cause: Option<&PulseId>) {
+        if let Some(payload) = audited(event) {
+            self.trail.audit.write(source, payload, cause);
+        }
+    }
+
+    /// Append an arbitrary harness record (alerts, compactions, model changes, front-end input).
+    pub fn record(&self, source: &str, payload: Value) {
+        self.trail.record(source, payload);
+    }
+
+    /// Raise an alert: recorded, then delivered to the front end.
+    pub fn alert(&self, alert: Alert) {
+        self.trail.alert(alert);
+    }
+
+    /// Up to `limit` of the newest alerts raised here, newest first.
+    pub fn recent_alerts(&self, limit: usize) -> Vec<Alert> {
+        self.trail.alerts.recent(limit)
+    }
+
+    /// Whether a call may run with nobody asked (decision D84): `Err` with a reason the model
+    /// reads when the guard refuses it or when the approval policy would ask the owner. For the
+    /// chat module's reads, which must never wait on a person.
+    pub fn allowed_unasked(&self, tool: &str, arguments: &Value) -> Result<(), String> {
+        let routed = self.judge.route(tool, arguments);
+        let judges = self.judge.at(routed.as_ref().and_then(|judged| judged.target.as_ref()));
+        let (guard, policy) = (&judges.0, &judges.1);
+        if let Some(reason) = guard.check(tool, arguments) {
+            return Err(format!("{tool} is not permitted: {reason}"));
+        }
+        if policy.check(tool, arguments).or_else(|| self.judge.added_reason(tool)).is_some() {
+            return Err("Reading this path requires approval; escalate to the Principal (end your reply with [[PRINCIPAL]]) to inspect it in a task".into());
+        }
+        Ok(())
+    }
+
+    /// `before_tool_call`, for a call made on behalf of `origin`: a call an ACP agent makes
+    /// through the task's Fabric MCP server (decision D110) is judged exactly as a worker's, and
+    /// its question says who asks.
+    pub async fn before_tool_call_as(
+        &self,
+        origin: &ApprovalOrigin,
+        call: &ToolCall,
+        arguments: &Value,
+    ) -> Option<Block> {
+        // A call that is carried out elsewhere is judged for where it goes: the same rules,
+        // seated at that folder and that device. `on_device` is judged as the call it carries.
+        let routed = self.judge.route(&call.name, arguments);
+        let elsewhere = routed.as_ref().and_then(|judged| judged.target.as_ref());
+        let judges = self.judge.at(elsewhere);
+        let (guard, policy) = (&judges.0, &judges.1);
+        let carried = routed.as_ref().and_then(|judged| judged.inner.as_ref());
+        let (tool, judged_arguments) = match carried {
+            Some((tool, inner)) => (tool.as_str(), inner),
+            None => (call.name.as_str(), arguments),
+        };
+        let on = elsewhere.and_then(|target| target.device.as_ref()).map(|device| format!(" on {device}"));
+        let on = on.unwrap_or_default();
+        if let Some(reason) = guard.check(tool, judged_arguments) {
+            let message = format!("Inspector blocked {tool} call{on}: {reason}");
+            self.alert(Alert::new(AlertLevel::Warning, message.clone()));
+            return Some(Block {
+                reason: format!(
+                    "{message}. This action is not permitted. If it is truly required, explain why to the user and ask them to run it themselves."
+                ),
+                terminate: false,
+            });
+        }
+        let reason = policy.check(tool, judged_arguments).or_else(|| self.judge.added_reason(tool))?;
+        let summary = format!("{}{on}", call_summary(tool, judged_arguments));
+        self.record(
+            "approval",
+            json!({ "request": { "callId": call.id, "tool": call.name, "summary": summary, "reason": reason } }),
+        );
+        let cwd = elsewhere.map(|target| target.folder.clone()).unwrap_or_else(|| guard.cwd.clone());
+        let decision = self
+            .gate
+            .review_and_ask(
+                &self.trail,
+                Review {
+                    origin,
+                    call_id: &call.id,
+                    tool: &call.name,
+                    kind: "",
+                    summary,
+                    arguments: judged_arguments,
+                    locations: &[],
+                    reason: reason.clone(),
+                    cwd: &cwd,
+                },
+            )
+            .await;
+        let (approved, note) = match &decision {
+            Decision::Approve => (true, None),
+            Decision::Deny(note) => (false, note.clone()),
+        };
+        self.record("approval", json!({ "decision": { "callId": call.id, "approved": approved, "note": note } }));
+        if approved {
+            return None;
+        }
+        let note = note.map(|n| format!(" Reason: {n}.")).unwrap_or_default();
+        Some(Block {
+            reason: format!(
+                "The user did not approve this {} call ({reason}).{note} Do not retry it unchanged; tell the user what you \
+                 wanted to do and ask how to proceed.",
+                call.name
+            ),
+            terminate: false,
+        })
+    }
+
+    /// Judge an approval request from an agent NyPi does not run itself: an ACP agent's
+    /// `session/request_permission` (decision D109). The guard first, which refuses at once
+    /// what never runs, then the same reviewer and question as for NyPi's own calls.
+    pub async fn approve_external(&self, request: ExternalApprovalRequest) -> ExternalDecision {
+        let kind = request.kind.clone().unwrap_or_default();
+        self.record(
+            "approval",
+            json!({ "request": {
+                "origin": request.origin,
+                "callId": request.call_id,
+                "tool": request.tool,
+                "kind": kind,
+                "summary": request.summary,
+                "reason": request.policy_reason,
+            } }),
+        );
+        // An agent on another device is judged against that device: its home, its folder.
+        let judges = self.judge.at_device(request.target.as_ref());
+        let (guard, policy) = (&judges.0, &judges.1);
+        if let Some(why) = guard.check_external(&kind, &request.arguments, &request.locations) {
+            let message = format!("Inspector blocked {} {} call: {why}", request.origin.tag(), request.tool);
+            self.record(
+                "approval",
+                json!({ "decision": { "callId": request.call_id, "approved": false, "stage": "guard", "note": why } }),
+            );
+            self.alert(Alert::new(AlertLevel::Warning, message.clone()));
+            return ExternalDecision::Deny(format!("{message}. This action is not permitted."));
+        }
+        // What NyPi's own rules say of it, judged where it runs, goes with the agent's reason.
+        let reason = match policy::external_policy_reason(policy, &kind, &request.arguments, &request.locations) {
+            Some(ours) => format!("{ours}; {}", request.policy_reason),
+            None => request.policy_reason.clone(),
+        };
+        let cwd = request.target.as_ref().map(|target| target.folder.clone()).unwrap_or_else(|| request.cwd.clone());
+        let decision = self
+            .gate
+            .review_and_ask(
+                &self.trail,
+                Review {
+                    origin: &request.origin,
+                    call_id: &request.call_id,
+                    tool: &request.tool,
+                    kind: &kind,
+                    summary: request.summary.clone(),
+                    arguments: &request.arguments,
+                    locations: &request.locations,
+                    reason,
+                    cwd: &cwd,
+                },
+            )
+            .await;
+        let (approved, note) = match &decision {
+            Decision::Approve => (true, None),
+            Decision::Deny(note) => (false, note.clone()),
+        };
+        self.record(
+            "approval",
+            json!({ "decision": { "callId": request.call_id, "approved": approved, "note": note } }),
+        );
+        match decision {
+            Decision::Approve => ExternalDecision::Approve,
+            Decision::Deny(note) => ExternalDecision::Deny(
+                note.map(|note| format!("The user did not approve this ({note})."))
+                    .unwrap_or_else(|| "The user did not approve this.".into()),
+            ),
+        }
+    }
+
+    /// Why a call an external agent carried out without asking (it judged it safe itself) is one
+    /// the guard refuses: the caller stops the agent's work and the user is told. The system
+    /// sandbox around the agent has already kept it from what `Protected` names.
+    pub fn refused_unasked(&self, kind: &str, arguments: &Value, locations: &[String]) -> Option<String> {
+        self.judge.home().0.check_external(kind, arguments, locations)
+    }
+
+    /// `refused_unasked`, for an agent that runs at `target` (another device): judged there.
+    pub fn refused_unasked_at(
+        &self,
+        target: Option<&crate::place::CallTarget>,
+        kind: &str,
+        arguments: &Value,
+        locations: &[String],
+    ) -> Option<String> {
+        self.judge.at_device(target).0.check_external(kind, arguments, locations)
+    }
+}
+
+/// The Inspector sees every pulse, synchronously and in publish order (decision D17).
+impl PulseTap for Inspector {
+    fn observe(&self, pulse: &Pulse) {
+        self.record("pulse", serde_json::to_value(pulse).unwrap_or(Value::Null));
+    }
+}
+
+#[async_trait]
+impl ToolHooks for Inspector {
+    async fn before_tool_call(&self, call: &ToolCall, arguments: &Value) -> Option<Block> {
+        self.before_tool_call_as(&ApprovalOrigin::Nypi, call, arguments).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guard::guard_in;
+
+    #[tokio::test]
+    async fn approval_requests_reach_the_approver_and_decisions_are_enforced() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (alerts, _alerts_rx) = mpsc::unbounded_channel();
+        let guard = guard_in(home.path(), home.path(), false);
+        let inspector = Inspector::new(&paths, "s", &ApprovalSettings::default(), alerts, guard);
+        let call = |command: &str| ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": command }),
+            arguments_error: None,
+        };
+        let push = call("git push");
+        let args = push.arguments.clone();
+
+        let denied = inspector.before_tool_call(&push, &args).await.expect("no approver means denied");
+        assert!(denied.reason.contains("no one can answer"), "{}", denied.reason);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Approval>();
+        inspector.set_approver(tx);
+        let asked = |approval: Option<Approval>| match approval {
+            Some(Approval::Asked(request)) => request,
+            other => panic!("expected a request: {other:?}"),
+        };
+        let answers = tokio::spawn(async move {
+            let first = asked(rx.recv().await);
+            assert_eq!(first.summary, "git push");
+            let id = first.id.clone();
+            first.approve();
+            assert!(matches!(rx.recv().await, Some(Approval::Closed { id: closed, approved: true }) if closed == id));
+            asked(rx.recv().await).deny(Some("not today".into()));
+            assert!(matches!(rx.recv().await, Some(Approval::Closed { approved: false, .. })));
+            rx
+        });
+        assert!(inspector.before_tool_call(&push, &args).await.is_none(), "approved");
+        let block = inspector.before_tool_call(&push, &args).await.expect("denied");
+        assert!(block.reason.contains("not today"), "{}", block.reason);
+        let mut rx = answers.await.unwrap();
+
+        // Answered on the board (a listener), the approver learns the question is gone, under
+        // the same id it was asked with.
+        let (board, mut shown) = mpsc::unbounded_channel();
+        inspector.set_approval_listener(Some(board));
+        let inspector = Arc::new(inspector);
+        let board_answer = {
+            let inspector = inspector.clone();
+            tokio::spawn(async move {
+                let Some(ApprovalEvent::Waiting { id, .. }) = shown.recv().await else { panic!("not shown") };
+                assert!(inspector.answer(&id, true, None));
+                id
+            })
+        };
+        assert!(inspector.before_tool_call(&push, &args).await.is_none(), "approved on the board");
+        let id = board_answer.await.unwrap();
+        let request = asked(rx.recv().await);
+        assert!(request.listened && request.id == id, "one id everywhere: {request:?}");
+        assert!(matches!(rx.recv().await, Some(Approval::Closed { id: closed, approved: true }) if closed == id));
+
+        let routine = call("cargo test");
+        assert!(inspector.before_tool_call(&routine, &routine.arguments.clone()).await.is_none());
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read_to_string(audit).unwrap().matches("\"approved\":").count(), 4);
+    }
+
+    /// Two Inspectors of one audit folder (the conversation's, and a task's beside it) write
+    /// whole lines, however large and however many at once (decision D104).
+    #[test]
+    fn inspectors_of_one_audit_folder_never_mix_their_lines() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let make = |session: &str| {
+            let (alerts, _rx) = mpsc::unbounded_channel();
+            Arc::new(Inspector::new(
+                &paths,
+                session,
+                &ApprovalSettings::default(),
+                alerts,
+                guard_in(home.path(), home.path(), false),
+            ))
+        };
+        let (a, b) = (make("a"), make("b"));
+        let writers: Vec<_> = [(a, 'a'), (b, 'b')]
+            .into_iter()
+            .flat_map(|(inspector, mark)| {
+                (0..4).map(move |n| {
+                    let inspector = inspector.clone();
+                    std::thread::spawn(move || {
+                        for i in 0..25 {
+                            let size = 1000 + (n * 25 + i) * 700;
+                            inspector.record("test", json!({ "mark": mark.to_string().repeat(size) }));
+                        }
+                    })
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(audit).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let record: Value = serde_json::from_str(line).expect("a whole JSON line");
+            let mark = record["payload"]["mark"].as_str().unwrap();
+            let first = mark.chars().next().unwrap();
+            assert!(mark.chars().all(|c| c == first) && record["session"] == first.to_string());
+        }
+        // Once both are gone, the folder's lock goes with them (decision D124).
+        assert!(!audit::locked(&paths.audit()));
+    }
+
+    #[test]
+    fn a_tools_partial_output_is_not_written_but_its_start_and_end_are() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (alerts, _rx) = mpsc::unbounded_channel();
+        let inspector = Inspector::new(
+            &paths,
+            "s",
+            &ApprovalSettings::default(),
+            alerts,
+            guard_in(home.path(), home.path(), false),
+        );
+        let (call_id, tool_name) = ("c1".to_string(), "bash".to_string());
+        inspector.record_event(&AgentEvent::ToolExecutionStart {
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: json!({ "command": "make" }),
+        });
+        for percent in [10, 50, 90] {
+            let partial = nypi_agent::ToolOutput::text(format!("building {percent}%\r"));
+            inspector.record_event(&AgentEvent::ToolExecutionUpdate {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                partial: partial.clone(),
+            });
+            let event =
+                AgentEvent::ToolExecutionUpdate { call_id: call_id.clone(), tool_name: tool_name.clone(), partial };
+            inspector.record_module_event("chat", &event, None);
+        }
+        inspector.record_event(&AgentEvent::ToolExecutionEnd {
+            call_id,
+            tool_name,
+            output: nypi_agent::ToolOutput::text("built"),
+            duration_ms: Some(5),
+        });
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(audit).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["payload"]["type"].as_str().unwrap_or("").to_string()
+            })
+            .collect();
+        assert_eq!(kinds, ["tool_execution_start", "tool_execution_end"]);
+    }
+
+    /// An alert is a record and a delivery, and the newest are kept for chat's status; a rule
+    /// of the user's that did not parse is told, not recorded.
+    #[test]
+    fn an_alert_is_recorded_delivered_and_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (alerts, mut raised) = mpsc::unbounded_channel();
+        let settings = ApprovalSettings { commands: vec!["(".into()], ..Default::default() };
+        let inspector = Inspector::new(&paths, "s", &settings, alerts, guard_in(home.path(), home.path(), false));
+        assert!(raised.try_recv().unwrap().message.contains("Ignoring invalid approval rule"));
+        assert!(inspector.recent_alerts(5).is_empty(), "a broken rule is not news of the run");
+        inspector.alert(Alert::new(AlertLevel::Error, "the disk is full"));
+        assert_eq!(raised.try_recv().unwrap().message, "the disk is full");
+        assert_eq!(inspector.recent_alerts(5)[0].message, "the disk is full");
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(audit).unwrap();
+        assert!(text.contains("\"source\":\"alert\"") && text.contains("the disk is full"));
+    }
+}

@@ -1,0 +1,363 @@
+//! Chat's own history (decisions D82, D113, D114): kept beside the worker's session so a
+//! restart costs the user nothing, read back with tool turns taken out (Stage 1 has no tools),
+//! trimmed in cuts so the provider's cache of its head holds, and handed to the Principal or a
+//! lookup as the plain exchange of messages it is, markers, notes, and status left out.
+
+use nypi_ai::{ContentBlock, Message, StopReason};
+
+use super::marker::strip_trailing_marker;
+use super::render::clip;
+
+/// The recent conversation a signal is handed with: this many messages, the newest last.
+const CONVERSATION_MESSAGES: usize = 12;
+/// One message of it is cut past this many characters (a long stack trace fits), and all of
+/// it past `CONVERSATION_CHARS`, the oldest first.
+const CONVERSATION_MESSAGE_CHARS: usize = 4000;
+const CONVERSATION_CHARS: usize = 12_000;
+
+/// The conversation as the Principal is handed it (decisions D82 and D84): the last messages
+/// the user and chat exchanged, verbatim, newest last. Notes of the harness's (a task result,
+/// a stimulus) and chat's `SKIP` are left out; so are memories recalled for a message.
+pub(super) fn conversation_slice(messages: &[Message]) -> Option<String> {
+    let said: Vec<String> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => {
+                // The first block is what was said; the valve adds recalled memories after it.
+                let text = user.content.iter().find_map(|block| match block {
+                    ContentBlock::Text { text, .. } => Some(text.trim().to_string()),
+                    _ => None,
+                })?;
+                let note = ["[task result", "[A task settled", "[The Principal asks you"]
+                    .iter()
+                    .any(|prefix| text.starts_with(prefix));
+                (!note && !text.is_empty()).then(|| format!("User: {}", clip(&text, CONVERSATION_MESSAGE_CHARS)))
+            }
+            Message::Assistant(reply) => {
+                let raw = reply.text();
+                let (text, _) = strip_trailing_marker(&raw);
+                let text = text.trim();
+                let skip = text.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
+                (!text.is_empty() && !skip).then(|| format!("You: {}", clip(text, CONVERSATION_MESSAGE_CHARS)))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut size = 0;
+    for line in said.iter().rev().take(CONVERSATION_MESSAGES) {
+        if size + line.len() > CONVERSATION_CHARS && !kept.is_empty() {
+            break;
+        }
+        size += line.len();
+        kept.push(line.clone());
+    }
+    kept.reverse();
+    (!kept.is_empty()).then(|| kept.join("\n\n"))
+}
+
+/// The file chat's history for `session` is kept in. A session id is NyPi's own, but only
+/// letters, digits, and `-` are let through to a file name all the same.
+pub(super) fn history_file(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
+    let name: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    dir.join(format!("{name}.json"))
+}
+
+/// What chat said in `session` before, when it was kept; nothing when there is none or it does
+/// not read. Tool calls and results from older versions (or a hallucinated call) are taken out
+/// so Stage 1 sees only plain conversation turns (decision D114).
+pub(super) fn load_history(dir: &std::path::Path, session: &str) -> Vec<Message> {
+    let mut messages: Vec<Message> = std::fs::read(history_file(dir, session))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    strip_tool_turns(&mut messages);
+    messages
+}
+
+/// Take tool calls and tool results out of chat's Stage 1 history (decision D114). Stage 1
+/// has no tools; keeping legacy pre-D114 `signal_principal` calls or a hallucinated call in
+/// the transcript teaches models to keep calling removed tools. A legacy `signal_principal`
+/// call becomes the canonical trailing marker on that turn's reply so old sessions keep
+/// positive examples of the marker format.
+pub(super) fn strip_tool_turns(messages: &mut Vec<Message>) {
+    let mut clean: Vec<Message> = Vec::with_capacity(messages.len());
+    let mut legacy_marker: Option<&'static str> = None;
+    for message in messages.drain(..) {
+        match message {
+            Message::ToolResult(result) => {
+                if result.is_error && result.tool_name == "signal_principal" {
+                    legacy_marker = None;
+                }
+            }
+            Message::Assistant(mut reply) => {
+                let mut had_tool_call = false;
+                for block in &reply.content {
+                    if let ContentBlock::ToolCall { name, arguments, .. } = block {
+                        had_tool_call = true;
+                        if name == "signal_principal" {
+                            legacy_marker = Some(if arguments["urgency"].as_str() == Some("interrupt") {
+                                "[[INTERRUPT]]"
+                            } else {
+                                "[[PRINCIPAL]]"
+                            });
+                        }
+                    }
+                }
+                if had_tool_call {
+                    reply.content.retain(|b| matches!(b, ContentBlock::Text { text, .. } if !text.trim().is_empty()));
+                    if reply.content.is_empty() {
+                        continue;
+                    }
+                    reply.stop_reason = StopReason::Stop;
+                }
+                if let Some(Message::Assistant(prev)) = clean.last_mut() {
+                    let extra = reply.text();
+                    if !extra.trim().is_empty() {
+                        match prev.content.iter_mut().rev().find(|b| matches!(b, ContentBlock::Text { .. })) {
+                            Some(ContentBlock::Text { text, .. }) => {
+                                text.push_str("\n\n");
+                                text.push_str(extra.trim());
+                            }
+                            _ => prev.content.push(ContentBlock::text(extra.trim())),
+                        }
+                    }
+                } else {
+                    clean.push(Message::Assistant(reply));
+                }
+                if !had_tool_call && let Some(marker) = legacy_marker.take() {
+                    append_marker(&mut clean, marker);
+                }
+            }
+            other => {
+                if let Some(marker) = legacy_marker.take() {
+                    append_marker(&mut clean, marker);
+                }
+                clean.push(other);
+            }
+        }
+    }
+    if let Some(marker) = legacy_marker.take() {
+        append_marker(&mut clean, marker);
+    }
+    *messages = clean;
+}
+
+/// Put `text` as the last reply's text, when it has none.
+pub(super) fn set_last_reply(messages: &mut [Message], text: &str) {
+    if let Some(Message::Assistant(reply)) = messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_))) {
+        reply.content.retain(|block| !matches!(block, ContentBlock::Text { text, .. } if text.trim().is_empty()));
+        reply.content.push(ContentBlock::text(text));
+    }
+}
+
+/// Add a lookup's answer to the reply it follows (decision D114), so chat's history keeps one
+/// reply for each message and none of the lookup's own steps.
+pub(super) fn append_to_last_reply(messages: &mut [Message], text: &str) {
+    let Some(Message::Assistant(reply)) = messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_))) else {
+        return;
+    };
+    match reply.content.iter_mut().rev().find(|block| matches!(block, ContentBlock::Text { .. })) {
+        Some(ContentBlock::Text { text: before, .. }) => {
+            before.push_str("\n\n");
+            before.push_str(text);
+        }
+        _ => reply.content.push(ContentBlock::text(text)),
+    }
+}
+
+/// Put a Principal handoff marker back on the last reply in Stage 1's own transcript.
+pub(super) fn append_marker(messages: &mut [Message], marker: &str) {
+    let Some(Message::Assistant(reply)) = messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_))) else {
+        return;
+    };
+    match reply.content.iter_mut().rev().find(|block| matches!(block, ContentBlock::Text { .. })) {
+        Some(ContentBlock::Text { text, .. }) => {
+            let trimmed = text.trim_end();
+            if !trimmed.to_ascii_uppercase().ends_with(marker) {
+                *text = if trimmed.is_empty() { marker.to_string() } else { format!("{trimmed}\n{marker}") };
+            }
+        }
+        _ => reply.content.push(ContentBlock::text(marker)),
+    }
+}
+
+/// Take a reply that failed (`StopReason::Error`) off the end of the transcript. True when
+/// there was one.
+pub(super) fn drop_failed_turn(messages: &mut Vec<Message>) -> bool {
+    let failed = matches!(messages.last(), Some(Message::Assistant(reply)) if reply.stop_reason == StopReason::Error);
+    if failed {
+        messages.pop();
+    }
+    failed
+}
+
+/// Keep the history within `limit` messages, starting at a user message so tool calls keep their
+/// results. Past `limit`, it is cut down to two thirds of it at once (decision D113): what is
+/// left stays the same from its first message for the next `limit / 3` messages, so the
+/// provider's cache of it holds, instead of the start moving on every turn.
+pub(super) fn trim_history(messages: &mut Vec<Message>, limit: usize) {
+    if messages.len() <= limit {
+        return;
+    }
+    let target = (limit * 2 / 3).max(1);
+    let mut start = messages.len() - target;
+    while start < messages.len() && !matches!(messages[start], Message::User(_)) {
+        start += 1;
+    }
+    messages.drain(..start);
+}
+
+/// Write chat's history for `session` into `dir`. It is bounded by `historyMessages`, so the
+/// whole file is written each time, through a draft, never half.
+pub(super) fn write_history(dir: &std::path::Path, session: &str, messages: &[Message]) -> std::io::Result<()> {
+    let path = history_file(dir, session);
+    let draft = path.with_extension("json.tmp");
+    std::fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec(messages).map_err(std::io::Error::other)?;
+    std::fs::write(&draft, bytes)?;
+    std::fs::rename(&draft, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The Principal is handed what was said: neither the memories recalled for a message nor
+    /// the status it carried (decision D113).
+    #[test]
+    fn the_conversation_handed_up_leaves_out_the_status() {
+        let mut message = Message::user_text("Is the backup done?");
+        if let Message::User(user) = &mut message {
+            user.content
+                .push(ContentBlock::text("<recalled-memories>\n- m-1: backups run at 03:00\n</recalled-memories>"));
+        }
+        super::super::render::attach_status(
+            &mut message,
+            "<runtime_status>\nToday is 2026-11-23 Monday.\n</runtime_status>".into(),
+        );
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("Yes, at 03:00.")];
+        let slice = conversation_slice(&[message, Message::Assistant(reply)]).unwrap();
+        assert_eq!(slice, "User: Is the backup done?\n\nYou: Yes, at 03:00.");
+    }
+
+    /// Past the limit the history is cut to two thirds of it at once, so its first message stays
+    /// the same for the turns that follow (decision D113).
+    #[test]
+    fn trimming_leaves_the_start_alone_between_cuts() {
+        let reply = || {
+            let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+            reply.content = vec![ContentBlock::text("ok")];
+            Message::Assistant(reply)
+        };
+        let first = |messages: &[Message]| match &messages[0] {
+            Message::User(user) => nypi_ai::text_of(&user.content),
+            other => panic!("{other:?}"),
+        };
+        let mut messages = Vec::new();
+        let mut starts = Vec::new();
+        for turn in 0..30 {
+            messages.push(Message::user_text(format!("u{turn}")));
+            messages.push(reply());
+            trim_history(&mut messages, 12);
+            assert!(messages.len() <= 12, "{}", messages.len());
+            starts.push(first(&messages));
+        }
+        // A cut brings it to 8; the start then holds for two turns (four messages) before the next.
+        let cuts = starts.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert!(cuts <= 30 / 2 - 2, "the start moved {cuts} times: {starts:?}");
+        let after_first_cut = starts.iter().position(|start| start != "u0").unwrap();
+        assert_eq!(starts[after_first_cut], starts[after_first_cut + 1], "{starts:?}");
+        assert_eq!(starts[after_first_cut + 1], starts[after_first_cut + 2], "{starts:?}");
+    }
+
+    /// A lookup's answer joins the reply it follows, so the history stays one reply per message.
+    #[test]
+    fn a_lookup_answer_joins_the_reply_it_follows() {
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("Let me check.")];
+        let mut messages = vec![Message::user_text("Is it done?"), Message::Assistant(reply)];
+        append_to_last_reply(&mut messages, "Yes: it finished at 03:00.");
+        assert_eq!(messages.len(), 2);
+        let Message::Assistant(reply) = &messages[1] else { panic!() };
+        assert_eq!(reply.text(), "Let me check.\n\nYes: it finished at 03:00.");
+    }
+
+    #[test]
+    fn trimming_keeps_tool_calls_with_their_results() {
+        let mut messages = vec![
+            Message::user_text("a"),
+            Message::user_text("b"),
+            Message::Assistant(nypi_ai::AssistantMessage::empty("api", "p", "m")),
+            Message::user_text("c"),
+        ];
+        trim_history(&mut messages, 2);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], Message::User(u) if nypi_ai::text_of(&u.content) == "c"));
+    }
+
+    /// Legacy pre-D114 `signal_principal` calls and hallucinated tool turns are stripped from
+    /// chat's Stage 1 history without losing any user or assistant prose.
+    #[test]
+    fn strip_tool_turns_removes_legacy_calls_and_merges_replies() {
+        let mut call_only = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        call_only.stop_reason = StopReason::ToolUse;
+        call_only.content = vec![ContentBlock::ToolCall {
+            id: "c1".into(),
+            name: "signal_principal".into(),
+            arguments: json!({ "topic": "old" }),
+            thought_signature: None,
+            arguments_error: None,
+        }];
+        let result = Message::ToolResult(nypi_ai::ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "signal_principal".into(),
+            content: vec![ContentBlock::text("Handed to the Principal.")],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            timestamp: 2,
+        });
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("On it.")];
+        let mut mixed = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        mixed.stop_reason = StopReason::ToolUse;
+        mixed.content = vec![
+            ContentBlock::text("Checking."),
+            ContentBlock::ToolCall {
+                id: "c2".into(),
+                name: "tasks_inspect".into(),
+                arguments: json!({}),
+                thought_signature: None,
+                arguments_error: None,
+            },
+        ];
+        let mut follow = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        follow.content = vec![ContentBlock::text("All clear.")];
+
+        let mut messages = vec![
+            Message::user_text("first"),
+            Message::Assistant(call_only),
+            result.clone(),
+            Message::Assistant(reply),
+            Message::user_text("second"),
+            Message::Assistant(mixed),
+            result,
+            Message::Assistant(follow),
+        ];
+        strip_tool_turns(&mut messages);
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert!(matches!(&messages[0], Message::User(_)));
+        let Message::Assistant(a1) = &messages[1] else { panic!("{messages:?}") };
+        assert_eq!(a1.text(), "On it.\n[[PRINCIPAL]]");
+        assert!(matches!(&messages[2], Message::User(_)));
+        let Message::Assistant(a2) = &messages[3] else { panic!("{messages:?}") };
+        assert_eq!(a2.text(), "Checking.\n\nAll clear.");
+        assert!(!format!("{messages:?}").contains("signal_principal"));
+        // The conversation handed to the Principal or a lookup strips the marker back off.
+        let slice = conversation_slice(&messages).unwrap();
+        assert!(slice.contains("You: On it.") && !slice.contains("[[PRINCIPAL]]"), "{slice}");
+    }
+}

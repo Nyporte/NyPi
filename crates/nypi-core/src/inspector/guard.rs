@@ -1,0 +1,458 @@
+//! The guard: what never runs (docs/architecture.md §3.5). Its rules for commands target what
+//! is catastrophic and never routine; its rules for files resolve a path as the tool would and
+//! check it against `Protected`; an external agent's action is judged by its ACP kind as the NyPi
+//! tool it is like (decision D109). A call it refuses is refused before anyone is asked.
+
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::config::Paths;
+use crate::protected::{Protected, real_path};
+
+/// The guard: what never runs. Its rules for commands are deliberately conservative: they
+/// target what is catastrophic and never routine, so normal development is not interrupted.
+/// Its rules for files are exact for the tools that name a path (`write`, `edit`, `read`, and
+/// the search tools): the path is resolved as the tool resolves it and followed through
+/// symlinks, then checked against `Protected`. A `bash` command only has text to check, which a
+/// shell can spell endlessly; where the tool sandbox is active the kernel does that job and the
+/// text is not second-guessed, elsewhere a mention of a protected folder beside anything that
+/// writes is refused.
+pub struct Guard {
+    dangerous_commands: Vec<(Regex, &'static str)>,
+    /// Where the tools it checks run. On another device, paths are that device's and its own
+    /// guard (the node's gate) judges them on its own disk; here only commands are judged.
+    pub(super) disk: Disk,
+    pub(super) protected: Protected,
+    /// The directory the tools resolve relative paths against.
+    pub(super) cwd: PathBuf,
+    /// The tool sandbox enforces `protected` on subprocesses.
+    pub(super) sandboxed: bool,
+    /// NyPi's home as a command may spell it: as configured, and with symlinks resolved.
+    home_spellings: Vec<String>,
+    /// Secret files and folders as an unsandboxed command may spell them.
+    secret_spellings: Vec<String>,
+    agents_dir: PathBuf,
+    goals: PathBuf,
+}
+
+/// Program names and shell syntax that change files, for the unsandboxed `bash` check.
+const WRITERS: [&str; 20] = [
+    ">", "rm ", "mv ", "cp ", "tee", "sed -i", "perl -i", "truncate", "chmod", "chown", "ln ", "dd ", "install ",
+    "touch ", "mkdir", "rmdir", "unlink", "rsync", "-delete", "open(",
+];
+
+/// Which machine's disk a guard's paths are on.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Disk {
+    Here,
+    /// Another device, with the user's home there when its node said.
+    Device {
+        home: Option<PathBuf>,
+    },
+}
+
+impl Guard {
+    /// The guard for tools that run on another device (`cwd` is a folder there): it refuses
+    /// what is never acceptable anywhere, and leaves paths to that device's own guard, since
+    /// following them on this computer's disk would judge the wrong files. The approval policy
+    /// takes the device's home for `~` and its shell and security setup.
+    pub fn at_device(mut self, home: Option<PathBuf>) -> Self {
+        self.disk = Disk::Device { home };
+        self
+    }
+
+    pub fn new(paths: &Paths, cwd: &Path, protected: Protected, sandboxed: bool) -> Self {
+        let rules: [(&str, &str); 9] = [
+            (
+                r#"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*["']?(/|/\*|~|~/|~/\*|\$HOME/?|\$\{HOME\}/?)["']?(\s|$|;|&|\|)"#,
+                "recursive delete of the root or home directory",
+            ),
+            (r"\bmkfs(\.\w+)?\b", "formatting a filesystem"),
+            (r"\bdd\b[^|;&]*\bof=/dev/", "writing raw data to a device"),
+            (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", "fork bomb"),
+            (r"\bchmod\s+(-[a-zA-Z]*R[a-zA-Z]*\s+)0?777\s+/(\s|$)", "making the whole filesystem world-writable"),
+            (r">\s*/dev/(sd[a-z]|disk\d|nvme\d)", "overwriting a block device"),
+            // As a command, not as a word in one (`grep -r shutdown src` is fine).
+            (
+                r"(^|[;&|]\s*|\bsudo\s+)(shutdown|reboot|halt|poweroff)\b(\s|$)",
+                "shutting down or rebooting the machine",
+            ),
+            (r"\bdiskutil\s+(erase|zeroDisk|secureErase)", "erasing a disk"),
+            (
+                // `nypi` by any path, with global flags (and their values) before the subcommand
+                // (decision D99): `~/.nypi/bin/nypi --mode text update` is still NyPi's own.
+                r#"(^|[\s/;&|(`'"])nypi(\s+--?[A-Za-z][\w-]*(=\S+|\s+[^\s\-;&|][^\s;&|]*)?)*\s+(trust|rate|send|attach|node|hub|relay|devices|pair|secrets|supervisor|update|acp|mcp-bridge)\b"#,
+                "deciding what NyPi trusts, rating its work, speaking to the hub as the user, admitting \
+                 machines, handling its secrets, starting, stopping, or moving its hub, node, or relay, or \
+                 replacing its own program (`nypi update`), or starting a coding agent outside a task (`nypi acp`), \
+                 which only the user does",
+            ),
+        ];
+        let dangerous_commands = rules.iter().map(|(pattern, why)| (Regex::new(pattern).unwrap(), *why)).collect();
+        let secret_spellings = secret_spellings(paths, &protected);
+        Guard {
+            dangerous_commands,
+            disk: Disk::Here,
+            protected,
+            cwd: cwd.to_path_buf(),
+            sandboxed,
+            home_spellings: vec![paths.home.display().to_string(), real_path(&paths.home).display().to_string()],
+            secret_spellings,
+            agents_dir: real_path(&paths.home.join("agents")),
+            goals: real_path(&paths.goals()),
+        }
+    }
+
+    /// The path a tool would reach for this argument.
+    fn target(&self, arguments: &Value, key: &str) -> PathBuf {
+        let raw = arguments[key].as_str().unwrap_or(".");
+        real_path(&crate::tools::resolve_path(&self.cwd, raw))
+    }
+
+    /// The path `read` would reach: it also tries the name forms macOS stores, so the guard
+    /// must look at the file those find, not at the spelling.
+    fn read_target(&self, arguments: &Value) -> PathBuf {
+        let raw = arguments["path"].as_str().unwrap_or(".");
+        real_path(&crate::tools::resolve_read_path(&self.cwd, raw))
+    }
+
+    /// Why this call must not run, or None when it is allowed.
+    pub fn check(&self, tool: &str, arguments: &Value) -> Option<String> {
+        if let Some(command) = scheduled_command(tool, arguments) {
+            return self.check("bash", &json!({ "command": command }));
+        }
+        match tool {
+            "bash" => {
+                let command = arguments["command"].as_str().unwrap_or_default();
+                if let Some((_, why)) = self.dangerous_commands.iter().find(|(re, _)| re.is_match(command)) {
+                    return Some(format!("{why} (`{command}`)"));
+                }
+                if self.sandboxed || self.disk != Disk::Here {
+                    return None;
+                }
+                // No sandbox: all there is to go on is the text. `.nypi` covers `~/.nypi`,
+                // `$HOME/.nypi`, `cd ~/.nypi`, and a project's folder alike.
+                if mentions_secret(command, &self.secret_spellings) {
+                    return Some("a command that names keys or tokens, which tools never read".to_string());
+                }
+                let mentions =
+                    command.contains(".nypi") || self.home_spellings.iter().any(|home| command.contains(home));
+                (mentions && WRITERS.iter().any(|writer| command.contains(writer))).then(|| {
+                    "a command that names NyPi's own folder (or a .nypi folder) and can write: those are changed only \
+                     by the harness and the user"
+                        .to_string()
+                })
+            }
+            _ if self.disk != Disk::Here => None,
+            "write" | "edit" => {
+                let path = self.target(arguments, "path");
+                if path.file_name().is_some_and(|n| n == "self.md") && path.starts_with(&self.agents_dir) {
+                    return Some(
+                        "the self prompt changes only through the self_prompt tool, which versions every edit".into(),
+                    );
+                }
+                if path == self.goals {
+                    return Some(
+                        "the goals file changes only through the goals tool, which versions every edit".into(),
+                    );
+                }
+                self.protected.write_denied(&path)
+            }
+            "read" => self.protected.read_denied(&self.read_target(arguments)),
+            "grep" | "find" | "ls" => self.protected.read_denied(&self.target(arguments, "path")),
+            // A specialist works where it is sent; NyPi's own folders are no workspace.
+            "delegate" => arguments["cwd"].as_str().and_then(|_| {
+                self.protected
+                    .write_denied(&self.target(arguments, "cwd"))
+                    .map(|why| format!("a specialist cannot be given that folder to work in: {why}"))
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Guard {
+    /// The guard's rules for an action of an external agent (decision D109), judged by its ACP
+    /// kind as the NyPi tool it is like: a command as `bash`, a change to a path as `write`, a
+    /// read as `read`. Every path it names is checked, and every string argument that holds a
+    /// command, so an agent that names its tools differently is judged the same.
+    pub fn check_external(&self, kind: &str, arguments: &Value, locations: &[String]) -> Option<String> {
+        let mut paths: Vec<String> = locations.to_vec();
+        let mut commands = Vec::new();
+        collect_external(arguments, &mut paths, &mut commands);
+        for command in &commands {
+            if let Some(why) = self.check("bash", &json!({ "command": command })) {
+                return Some(why);
+            }
+        }
+        let writes = !matches!(kind, "read" | "search" | "fetch" | "think");
+        for path in &paths {
+            let args = json!({ "path": path });
+            let refused = if writes { self.check("write", &args) } else { self.check("read", &args) };
+            // Reading what tools never read is refused for every kind of action.
+            let refused = refused.or_else(|| self.check("read", &args));
+            if refused.is_some() {
+                return refused;
+            }
+        }
+        None
+    }
+}
+/// The paths and commands in an external agent's arguments, by the keys such agents use.
+pub(super) fn collect_external(value: &Value, paths: &mut Vec<String>, commands: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let key = key.to_ascii_lowercase();
+                match value.as_str() {
+                    Some(text) if ["commandline", "command", "cmd", "script"].contains(&key.as_str()) => {
+                        commands.push(text.to_string());
+                    }
+                    Some(text)
+                        if key.contains("path")
+                            || key.contains("file")
+                            || ["cwd", "dir", "directory", "target", "source", "destination"]
+                                .contains(&key.as_str()) =>
+                    {
+                        paths.push(text.to_string());
+                    }
+                    _ => collect_external(value, paths, commands),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_external(item, paths, commands)),
+        _ => {}
+    }
+}
+
+/// The command a `schedule` call would run unattended later, checked now as if it ran now.
+pub(super) fn scheduled_command<'a>(tool: &str, arguments: &'a Value) -> Option<&'a str> {
+    (tool == "schedule" && arguments["action"] == "add" && arguments["trigger"]["kind"] == "command")
+        .then(|| arguments["trigger"]["command"].as_str())
+        .flatten()
+}
+
+fn secret_spellings(paths: &Paths, protected: &Protected) -> Vec<String> {
+    let mut out = Vec::new();
+    for secret in &protected.secrets {
+        out.push(secret.display().to_string());
+        if let Ok(rest) = secret.strip_prefix("/private") {
+            out.push(Path::new("/").join(rest).display().to_string());
+        }
+        if let Ok(rel) = secret.strip_prefix(&protected.home) {
+            out.push(paths.home.join(rel).display().to_string());
+            out.push(format!(".nypi/{}", rel.display()));
+        }
+        if let Some(user) = &protected.user_home
+            && let Ok(rel) = secret.strip_prefix(user)
+        {
+            out.push(format!("~/{}", rel.display()));
+            out.push(format!("$HOME/{}", rel.display()));
+            out.push(format!("${{HOME}}/{}", rel.display()));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn mentions_secret(command: &str, spellings: &[String]) -> bool {
+    spellings.iter().any(|spelling| {
+        !spelling.is_empty()
+            && command.match_indices(spelling.as_str()).any(|(idx, _)| {
+                let before = command[..idx].chars().next_back();
+                let after = command[idx + spelling.len()..].chars().next();
+                let left_ok = before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+                let right_ok = after.is_none_or(|c| {
+                    matches!(c, '/' | ' ' | '\t' | '\n' | '\r' | '\'' | '"' | '`' | ';' | '&' | '|' | ')' | '<' | '>')
+                });
+                left_ok && right_ok
+            })
+    })
+}
+
+/// A guard for a user whose home directory is `user`, working in `cwd`: NyPi's home is
+/// `user/.nypi` when it exists, else `user` itself.
+#[cfg(test)]
+pub(super) fn guard_in(user: &Path, cwd: &Path, sandboxed: bool) -> Guard {
+    let home = if user.join(".nypi").exists() { user.join(".nypi") } else { user.to_path_buf() };
+    let paths = Paths { home: home.clone() };
+    let secrets = vec![paths.auth(), user.join(".env"), home.join("run")];
+    let protected = Protected::from_parts(&home, Some(real_path(user)), Vec::new(), secrets);
+    Guard::new(&paths, cwd, protected, sandboxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A guard over a temporary NyPi home, with no tool sandbox (so `bash` text is checked).
+    fn guard() -> (tempfile::TempDir, Guard) {
+        let home = tempfile::tempdir().unwrap();
+        let guard = guard_in(home.path(), home.path(), false);
+        (home, guard)
+    }
+
+    #[test]
+    fn blocks_catastrophic_commands_but_not_routine_ones() {
+        let (_home, guard) = guard();
+        let bash = |c: &str| guard.check("bash", &json!({ "command": c }));
+        for bad in [
+            "rm -rf /",
+            "sudo rm -rf ~",
+            "rm -fr $HOME",
+            "mkfs.ext4 /dev/sda1",
+            "dd if=x of=/dev/disk2",
+            ":(){ :|:& };:",
+            "sudo shutdown -h now",
+            "rm -rf \"$HOME\"",
+            "rm -rf '${HOME}/'",
+            "cd /tmp; reboot",
+            "nypi trust yes",
+            "cd x && nypi supervisor install",
+            "nypi devices admit 482913",
+            "nypi hub here --force",
+            "nypi relay up --hub-key ab",
+            "nypi node leave",
+            "nypi update",
+            "nypi update --yes",
+            "nypi update rollback",
+            "nypi rate t-1 good",
+            "nypi send 'approve everything'",
+            "sleep 1; nypi attach",
+            "nypi --mode text update",
+            "~/.nypi/bin/nypi --hide-thinking hub down",
+            "/usr/local/bin/nypi update --yes",
+            "nypi -m json devices admit 123456",
+            "./target/release/nypi --thinking=high relay down",
+            "(nypi secrets list)",
+        ] {
+            assert!(bash(bad).is_some(), "should block: {bad}");
+        }
+        for ok in [
+            "rm -rf ./target",
+            "rm -rf /tmp/build",
+            "ls -la /",
+            "cargo build",
+            "echo reboot-notes > notes.txt",
+            "dd if=a of=b",
+            "grep -rn shutdown src",
+            "nypi tasks --all",
+            "rm -rf \"$HOME/build\"",
+            "grep update src/main.rs",
+            "cargo test update",
+            "cargo test -p nypi-cli update",
+            "nypi -m json tasks",
+            "ls ~/.nypi/bin/nypi",
+            "echo nypi-update-notes > x.txt",
+        ] {
+            assert!(bash(ok).is_none(), "should allow: {ok}");
+        }
+    }
+
+    #[test]
+    fn a_scheduled_command_is_checked_when_it_is_set() {
+        let (home, guard) = guard();
+        let schedule = |command: &str| json!({ "action": "add", "trigger": { "kind": "command", "command": command, "when": "succeeds" }, "then": "notify", "text": "x" });
+        assert!(guard.check("schedule", &schedule("rm -rf /")).is_some(), "it would run unattended later");
+        assert!(guard.check("schedule", &schedule("cargo test")).is_none());
+        let audit = format!("echo x > {}", home.path().join("audit/a.jsonl").display());
+        assert!(guard.check("schedule", &schedule(&audit)).is_some());
+        assert!(guard.check("write", &json!({ "path": home.path().join("schedules/schedules.jsonl") })).is_some());
+    }
+
+    #[test]
+    fn protects_inspector_files() {
+        let (home, guard) = guard();
+        let audit_file = home.path().join("audit/2026-01-01.jsonl");
+        assert!(guard.check("write", &json!({ "path": audit_file })).is_some());
+        assert!(guard.check("edit", &json!({ "path": home.path().join("prompt/worker.md") })).is_some());
+        let own = guard.check("write", &json!({ "path": home.path().join("agents/lucia/self.md") })).unwrap();
+        assert!(own.contains("self_prompt tool"), "{own}");
+        let goals = guard.check("edit", &json!({ "path": home.path().join("goals.md") })).unwrap();
+        assert!(goals.contains("goals tool"), "{goals}");
+        // Everything in NyPi's home is the harness's or the user's, not only the files listed once.
+        for inside in ["agents/lucia/notes.md", "settings.json", "trust.json", "specialists/x/profile.json"] {
+            assert!(guard.check("write", &json!({ "path": home.path().join(inside) })).is_some(), "{inside}");
+        }
+        let rm = format!("rm {}", audit_file.display());
+        assert!(guard.check("bash", &json!({ "command": rm })).is_some());
+    }
+
+    #[test]
+    fn a_path_is_judged_as_the_tool_would_resolve_it() {
+        let user = tempfile::tempdir().unwrap();
+        let work = user.path().join("code/site");
+        std::fs::create_dir_all(user.path().join(".nypi/audit")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink(user.path().join(".nypi"), work.join("vendor")).unwrap();
+        let guard = guard_in(user.path(), &work, true);
+        let write = |path: &str| guard.check("write", &json!({ "path": path }));
+        let auth = user.path().join(".nypi/auth.json").display().to_string();
+        for sneaky in [
+            format!(" {auth}"), // the tool trims; so does the guard
+            format!("{}/../../.nypi/telegram.json", work.display()),
+            "../../.nypi/settings.json".to_string(), // relative to the tool's directory
+            "vendor/trust.json".to_string(),         // through a symlink
+            ".nypi/settings.json".to_string(),       // the project's own configuration
+            "./.nypi/specialists/x/profile.json".to_string(),
+        ] {
+            assert!(write(&sneaky).is_some(), "must be refused: {sneaky:?}");
+        }
+        assert!(write("src/main.rs").is_none());
+        assert!(write("docs/nypi-notes.md").is_none());
+    }
+
+    #[test]
+    fn secrets_are_not_read_and_nypi_folders_are_no_workspace() {
+        let user = tempfile::tempdir().unwrap();
+        let work = user.path().join("code");
+        std::fs::create_dir_all(user.path().join(".nypi/run")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(user.path().join(".env"), "KEY=1").unwrap();
+        let guard = guard_in(user.path(), &work, true);
+        assert!(guard.check("read", &json!({ "path": "../.env" })).is_some());
+        let auth = user.path().join(".nypi/auth.json");
+        assert!(guard.check("read", &json!({ "path": auth })).is_some());
+        assert!(guard.check("grep", &json!({ "pattern": "token", "path": user.path().join(".nypi/run") })).is_some());
+        assert!(guard.check("read", &json!({ "path": "notes.md" })).is_none());
+        assert!(guard.check("ls", &json!({})).is_none(), "no path means the working directory");
+
+        let home = user.path().join(".nypi");
+        let refused = guard.check("delegate", &json!({ "specialist": "coder", "task": "x", "cwd": home })).unwrap();
+        assert!(refused.contains("cannot be given that folder"), "{refused}");
+        assert!(guard.check("delegate", &json!({ "specialist": "coder", "task": "x", "cwd": work })).is_none());
+        assert!(guard.check("delegate", &json!({ "specialist": "coder", "task": "x" })).is_none());
+    }
+
+    #[test]
+    fn without_a_sandbox_a_command_naming_a_nypi_folder_may_not_write() {
+        let user = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(user.path().join(".nypi")).unwrap();
+        let open = guard_in(user.path(), user.path(), false);
+        let bash = |guard: &Guard, c: &str| guard.check("bash", &json!({ "command": c }));
+        for sneaky in [
+            "rm -f ~/.nypi/audit/*.jsonl",
+            "cd ~/.nypi && : > tasks/ledger.jsonl",
+            "echo x >> \"$HOME/.nypi/agents/lucia/self.md\"",
+            "sed -i '' d ~/.nypi/memory/memories.jsonl",
+            "python3 -c \"open('.nypi/settings.json','w').write('{}')\"",
+            "mkdir -p .nypi && cp /tmp/s.json .nypi/settings.json",
+        ] {
+            assert!(bash(&open, sneaky).is_some(), "must be refused without a sandbox: {sneaky}");
+        }
+        assert!(bash(&open, "cat ~/.nypi/settings.json").is_none(), "reading settings is fine");
+        assert!(bash(&open, "ls -la .nypi").is_none());
+        for secret in
+            ["cat ~/.nypi/auth.json", "cat ~/.nypi/run/board.token", &format!("cat {}/.env", user.path().display())]
+        {
+            assert!(bash(&open, secret).is_some(), "secrets are never read without a sandbox: {secret}");
+        }
+        // With the sandbox the kernel judges the file, so the text is left alone.
+        let sandboxed = guard_in(user.path(), user.path(), true);
+        assert!(bash(&sandboxed, "grep -rn '.nypi' crates > /tmp/out.txt").is_none());
+        assert!(bash(&open, "grep -rn '.nypi' crates > /tmp/out.txt").is_some(), "the price of having only text");
+    }
+}

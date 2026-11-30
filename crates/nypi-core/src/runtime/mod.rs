@@ -1,5 +1,9 @@
 //! The runtime every front end drives: agent + session persistence + compaction + Inspector,
 //! publishing what happens as pulses (docs/architecture.md §4.1).
+//!
+//! How one is put together is `assembly` (the harness every runtime stands on, then NyPi's own
+//! model or an ACP agent fitted on it); what its model is told each turn is `preparation`;
+//! compaction is `compactor`; a prompt becomes a run in `run`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -31,11 +35,19 @@ use crate::status::{self, RunStatus};
 use crate::tools::command::create_command_tools;
 use crate::tools::create_tools;
 
+mod assembly;
+mod compactor;
 mod controls;
 mod mcp;
+mod preparation;
 mod run;
 mod sessions;
 mod tasks;
+
+pub use assembly::Engine;
+use assembly::{folder_fingerprint, resolve_model_scope};
+use compactor::report_retry;
+use preparation::{TurnPreparation, TurnSettings};
 
 /// NyPi homes whose hub is handing over to another machine (decision D95).
 static HANDING_OVER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -95,9 +107,6 @@ pub enum SessionMode {
     Primary,
 }
 
-/// Memories embedded in the background when a runtime starts; `nypi memory reembed` does the rest.
-const BACKFILL_PER_START: usize = 200;
-
 #[derive(Clone, Default)]
 pub struct RuntimeOptions {
     pub cwd: PathBuf,
@@ -142,6 +151,12 @@ pub struct RuntimeOptions {
     /// How this computer's node starts coding harnesses (decision D110): this machine's own
     /// settings when None (`LocalHarnessHost`), a harness played in memory in the tests.
     pub harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
+    /// What the runtime's turns run on (decision D124): NyPi's own model, or an ACP agent,
+    /// whose runtime is fitted only with what the task's fabric offers.
+    pub engine: Engine,
+    /// The model catalog of the runtime this one is made beside (`beside`), read instead of
+    /// loading one; loaded from the built-in catalog and `models.json` when None.
+    pub registry: Option<ModelRegistry>,
 }
 
 /// How a prompt ended, for front ends that report status.
@@ -194,40 +209,6 @@ pub enum Job {
 /// (streaming, a long tool, waiting for approval). The watchdog treats silence as a hang.
 pub const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The models `patterns` name, in order, each once, with the patterns that name none (Pi's
-/// `resolveModelScopeFromModels`). A glob matches `provider/id` or the bare id, ignoring case;
-/// a pattern without one names a model as `--model` does. A `:level` suffix sets the model's
-/// thinking level.
-fn resolve_model_scope(
-    patterns: &[String],
-    registry: &ModelRegistry,
-) -> (Vec<(Model, Option<ThinkingLevel>)>, Vec<String>) {
-    let mut scope: Vec<(Model, Option<ThinkingLevel>)> = Vec::new();
-    let mut unmatched = Vec::new();
-    for pattern in patterns {
-        let (base, level) = match pattern.rsplit_once(':') {
-            Some((base, suffix)) if ThinkingLevel::parse(suffix).is_some() => (base, ThinkingLevel::parse(suffix)),
-            _ => (pattern.as_str(), None),
-        };
-        let matches: Vec<Model> = if base.contains(['*', '?', '[']) && registry.find(base).is_none() {
-            let Ok(glob) = globset::GlobBuilder::new(base).case_insensitive(true).build() else { continue };
-            let glob = glob.compile_matcher();
-            registry.all().iter().filter(|m| glob.is_match(m.reference()) || glob.is_match(&m.id)).cloned().collect()
-        } else {
-            registry.find(base).cloned().into_iter().collect()
-        };
-        if matches.is_empty() {
-            unmatched.push(pattern.clone());
-        }
-        for model in matches {
-            if !scope.iter().any(|(m, _)| m.provider == model.provider && m.id == model.id) {
-                scope.push((model, level));
-            }
-        }
-    }
-    (scope, unmatched)
-}
-
 /// Pi's session statistics, for front ends (RPC `get_session_stats`).
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,68 +250,6 @@ struct Recovery {
     failed: nypi_ai::AssistantMessage,
     /// An overflow, rather than a reply cut off by the length limit.
     overflow: bool,
-}
-
-/// Gives every finished tool result its reference (`[t7]`), which the model cites.
-struct CitationHooks {
-    index: Arc<Mutex<crate::citations::CitationIndex>>,
-}
-
-#[async_trait]
-impl ToolHooks for CitationHooks {
-    async fn after_tool_call(
-        &self,
-        call: &ToolCall,
-        arguments: &serde_json::Value,
-        mut output: ToolOutput,
-    ) -> ToolOutput {
-        let summary = call_summary(&call.name, arguments);
-        let reference = self.index.lock().unwrap().assign(&call.id, &call.name, summary, output.is_error);
-        crate::citations::mark(&mut output.content, &reference);
-        output
-    }
-}
-
-/// Writes tool intents to the ledger after the Inspector allowed them and before they run, and
-/// their completion after (decision D22).
-struct TaskHooks {
-    ledger: Arc<Ledger>,
-    task: Arc<Mutex<Option<TaskId>>>,
-    inspector: Arc<Inspector>,
-}
-
-impl TaskHooks {
-    fn write(&self, event: impl FnOnce(TaskId) -> LedgerEvent) {
-        let Some(task) = self.task.lock().unwrap().clone() else { return };
-        if let Err(error) = self.ledger.append(&event(task)) {
-            self.inspector.alert(Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
-        }
-    }
-}
-
-#[async_trait]
-impl ToolHooks for TaskHooks {
-    async fn before_tool_call(&self, call: &ToolCall, arguments: &serde_json::Value) -> Option<Block> {
-        let summary: String = call_summary(&call.name, arguments).chars().take(200).collect();
-        self.write(|task| LedgerEvent::ToolStarted {
-            task,
-            at: ledger::now(),
-            call_id: call.id.clone(),
-            tool: call.name.clone(),
-            summary,
-        });
-        None
-    }
-
-    async fn after_tool_call(&self, call: &ToolCall, _arguments: &serde_json::Value, output: ToolOutput) -> ToolOutput {
-        self.write(|task| LedgerEvent::ToolFinished {
-            task,
-            at: ledger::now(),
-            call_id: call.id.clone(),
-            is_error: output.is_error,
-        });
-        output
-    }
 }
 
 /// The module name on pulses the runtime publishes about its runs.
@@ -469,553 +388,11 @@ pub struct Runtime {
     stuck: Arc<Mutex<Option<std::time::Duration>>>,
     /// The link to the board service, which reports this runtime while a board runs (D56).
     board: Option<Arc<crate::board_link::BoardLink>>,
+    /// What its turns run on (decision D124).
+    engine: Engine,
 }
 
 impl Runtime {
-    pub fn new(options: RuntimeOptions) -> anyhow::Result<Self> {
-        let made_from = options.clone();
-        let paths = options.paths.clone().unwrap_or_else(Paths::discover);
-        let cwd = options.cwd.clone();
-        let mut settings = Settings::load(&paths, &cwd)?;
-        let live_settings = options
-            .live_settings
-            .clone()
-            .unwrap_or_else(|| Arc::new(crate::live_settings::LiveSettings::new(&paths, &cwd, &settings)));
-        if let Some(name) = &options.agent_name {
-            settings.agent_name = name.clone();
-        }
-        if let Some(models) = &options.models {
-            settings.enabled_models = models.clone();
-        }
-        if let Some(extra) = options.append_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-            let joined = match settings.append_system_prompt.take() {
-                Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{extra}"),
-                _ => extra.to_string(),
-            };
-            settings.append_system_prompt = Some(joined);
-        }
-        load_env_file(&paths.env_file());
-        for file in &settings.env_files {
-            load_env_file(&expand_home(file));
-        }
-        let mut registry = ModelRegistry::load(&paths.models())?;
-        if let Some(model) = options.extra_model.clone() {
-            registry.add(model);
-        }
-
-        let session = match &options.session {
-            SessionMode::New => SessionStore::create(&paths.sessions(), &cwd),
-            SessionMode::Ephemeral => SessionStore::ephemeral(&cwd),
-            SessionMode::Open(path) => SessionStore::open(path)?,
-            SessionMode::Primary => SessionStore::primary(&paths.sessions(), &cwd)?,
-            SessionMode::Continue => match SessionStore::most_recent(&paths.sessions(), &cwd) {
-                Some(path) => SessionStore::open(&path)?,
-                None => SessionStore::create(&paths.sessions(), &cwd),
-            },
-        };
-        let restored = session.context();
-
-        // As in Pi, the user's new session without a chosen model starts in the scope: on the
-        // default model when the scope holds it, else on the scope's first usable model. A
-        // specialist or delegated runtime keeps the default model; the scope is for cycling.
-        let own = options.agent_name.is_none() && options.parent_task.is_none();
-        let scope_start = if own && options.model.is_none() && restored.model.is_none() {
-            let auth = paths.auth();
-            let (scope, _) = resolve_model_scope(&settings.enabled_models, &registry);
-            let usable: Vec<_> = scope.into_iter().filter(|(m, _)| resolve_model_key(m, &auth).is_some()).collect();
-            let default = settings.default_model.as_deref().and_then(|r| registry.find(r));
-            let in_scope = |m: &Model| default.is_some_and(|d| d.provider == m.provider && d.id == m.id);
-            usable.iter().find(|(m, _)| in_scope(m)).or(usable.first()).cloned()
-        } else {
-            None
-        };
-        let model_ref = options
-            .model
-            .clone()
-            .or(restored.model.clone())
-            .or(scope_start.as_ref().map(|(m, _)| m.reference()))
-            .or(settings.default_model.clone())
-            .ok_or_else(|| {
-                anyhow!(
-                    "No model selected. Pass --model provider/id or set \"defaultModel\" in {}",
-                    paths.settings().display()
-                )
-            })?;
-        let model = registry.find(&model_ref).cloned().ok_or_else(|| anyhow!("Unknown model: {model_ref}"))?;
-        let thinking = options
-            .thinking
-            .or_else(|| restored.thinking_level.as_deref().and_then(ThinkingLevel::parse))
-            .or_else(|| scope_start.as_ref().and_then(|(_, level)| *level))
-            .or_else(|| ThinkingLevel::parse(&settings.default_thinking))
-            .map(|level| model.clamp_thinking(level))
-            .unwrap_or_default();
-
-        let extra_skill_dirs: Vec<PathBuf> = settings.skill_paths.iter().map(|p| expand_home(p)).collect();
-        // A folder's own skills, like its settings, load only when the user trusts it (D61).
-        let project = settings.untrusted_project.is_empty().then_some(cwd.as_path());
-        let project = project.filter(|cwd| crate::trust::TrustStore::new(&paths).resolve(cwd).is_trusted());
-        // A skill is read with `read`, which at another device runs there, where this computer's
-        // skill files are not: the index is offered only where the tools can open it.
-        let skills = match &options.place {
-            None => load_skills(&default_skill_dirs(&paths.skills(), project, &extra_skill_dirs)),
-            Some(_) => Vec::new(),
-        };
-        // What tools are kept away from, enforced twice: by the guard on tool arguments, and by
-        // the operating system on every subprocess a tool starts (decision D62).
-        let protected = Arc::new(crate::protected::Protected::new(&paths, &settings.env_files));
-        let (sandbox, sandbox_problem) = crate::sandbox::Sandbox::detect(&settings.sandbox, &protected);
-        // Where the sandbox mounts over what exists (Linux), this folder's own `.nypi` is covered too.
-        let sandbox = sandbox.in_folder(&cwd);
-        let mut tool_names = options.tools.clone().unwrap_or_else(|| settings.tools.clone());
-        // On another device, that device's node offers the device tools; none are made here.
-        let wanted = tool_names.clone();
-        if options.place.is_some() {
-            tool_names.retain(|name| !crate::place::DEVICE_TOOLS.contains(&name.as_str()));
-        }
-        // Chat reads files on the devices whatever the worker is given (decision D84): the read
-        // tools are always made for the node, and those the worker was not given are kept apart.
-        let quiet_reads: Vec<String> = match &options.place {
-            None => crate::introspect::DEVICE_READS
-                .iter()
-                .filter(|name| !tool_names.iter().any(|wanted| wanted == *name))
-                .map(|name| name.to_string())
-                .collect(),
-            Some(_) => Vec::new(),
-        };
-        let mut tools = create_tools(
-            &[tool_names.clone(), quiet_reads.clone()].concat(),
-            &cwd,
-            &paths.self_prompt(&settings.agent_name),
-            &paths.goals(),
-            &sandbox,
-            &protected,
-        );
-        // An explicit --tools list restricts command tools too (read-only runs stay read-only).
-        // Command tools are this machine's settings: they are not offered at another device.
-        let (command_tools, command_errors) = match &options.place {
-            None => create_command_tools(&settings.command_tools, &cwd, &sandbox),
-            Some(_) => (Vec::new(), Vec::new()),
-        };
-        let mut command_names = std::collections::HashSet::new();
-        for tool in command_tools {
-            let name = tool.definition().name;
-            if options.tools.as_ref().is_none_or(|only| only.contains(&name)) {
-                if !tool_names.contains(&name) {
-                    tool_names.push(name.clone());
-                }
-                command_names.insert(name);
-                tools.push(tool);
-            }
-        }
-
-        let (alert_tx, alert_rx) = mpsc::unbounded_channel();
-        // The guard resolves a tool's paths against the folder the tools work in. At another
-        // device that folder is the device's, and what is protected there is the device's own
-        // guard's to say (its node's gate); this one still refuses what is never acceptable.
-        let guarded = options.place.as_ref().map_or_else(|| cwd.clone(), |place| PathBuf::from(&place.folder));
-        let mut guard =
-            crate::inspector::Guard::new(&paths, &guarded, (*protected).clone(), sandbox.judges_every_path());
-        if let Some(place) = &options.place {
-            guard = guard.at_device(place.node.report().identity.home.map(PathBuf::from));
-        }
-        let inspector = Arc::new(Inspector::new(&paths, &session.header.id, &settings.approval, alert_tx, guard));
-        if let Some(why) = sandbox_problem {
-            let message = format!(
-                "The tool sandbox is not available ({why}), so NyPi's own folders are protected only by checks on \
-                 what commands say, which a shell can get around. Set \"sandbox\": \"off\" to silence this."
-            );
-            inspector.alert(Alert::new(AlertLevel::Warning, message));
-        }
-        if !settings.untrusted_project.is_empty() {
-            let message = format!(
-                "This folder's own NyPi configuration ({}) was not loaded, because you have not trusted the folder. \
-                 It can add programs as tools and start MCP servers. To load it: nypi trust yes",
-                settings.untrusted_project.join(", ")
-            );
-            inspector.alert(Alert::new(AlertLevel::Warning, message));
-        }
-        for pattern in resolve_model_scope(&settings.enabled_models, &registry).1 {
-            inspector.alert(Alert::new(AlertLevel::Warning, format!("No models match pattern \"{pattern}\"")));
-        }
-        // One bus per hub, each thread on a handle of its own; a runtime nobody gave a handle
-        // is a hub of one thread.
-        // A root handle is the hub's, never a thread's: this runtime's end must not end the bus.
-        let scope = options.cwd.display().to_string();
-        let bus = match options.pulses.clone() {
-            Some(bus) if bus.thread().is_some() => bus,
-            Some(bus) => bus.scoped(&scope),
-            None => PulseBus::new().scoped(&scope),
-        };
-        bus.tap(inspector.clone());
-        let ledger = Arc::new(Ledger::new(paths.ledger()));
-        let task = Arc::new(Mutex::new(None));
-        let task_hooks =
-            Arc::new(TaskHooks { ledger: ledger.clone(), task: task.clone(), inspector: inspector.clone() });
-        let citations = Arc::new(Mutex::new(crate::citations::CitationIndex::from_messages(&restored.messages)));
-        // The tools made so far are this device's (files, the shell, its command tools). They
-        // belong to this computer's node; the agent calls them through the place (D67, part 5).
-        // What is added from here on is Lucia's own.
-        let device = options.place.as_ref().map(|place| place.node.report().identity.name);
-        let place = match options.place.clone() {
-            None => {
-                // This computer's node hosts its coding harnesses, as `nypi node` does elsewhere.
-                let host = options.harness_host.clone().unwrap_or_else(|| {
-                    Arc::new(crate::device::LocalHarnessHost::new(paths.clone())) as Arc<dyn nypi_node::HarnessHost>
-                });
-                crate::place::Place::local_hosting(&cwd, &mut tools, &command_names, task.clone(), Some(host))
-            }
-            Some(remote) => {
-                let (place, declared) = crate::place::Place::remote(remote.node, &remote.folder, task.clone());
-                for tool in declared {
-                    // A computer's tools are offered as this machine's would be (settings,
-                    // `--tools`); what only that device has (a phone's) is offered as declared.
-                    let name = tool.definition().name;
-                    let known = crate::place::DEVICE_TOOLS.contains(&name.as_str());
-                    if !known || wanted.contains(&name) {
-                        tool_names.push(name);
-                        tools.push(tool);
-                    } else if crate::introspect::DEVICE_READS.contains(&name.as_str()) {
-                        // Kept for chat's reads, like a local node's.
-                        tools.push(tool);
-                    }
-                }
-                place
-            }
-        };
-        // With the hub's devices the place is routed (decision D79): it follows the focus of
-        // each run, and a call may name another device. This computer is then a node for any
-        // folder, under this machine's own rules; without it only the place's own folder is here.
-        let place = match options.devices.clone() {
-            None => place,
-            Some(devices) => {
-                let here = match crate::device::this_computer(&paths, None) {
-                    Ok(node) => {
-                        let node = match options.harness_host.clone() {
-                            Some(host) => node.with_harnesses(host),
-                            None => node,
-                        };
-                        Some(Arc::new(node) as Arc<dyn nypi_node::NodeLink>)
-                    }
-                    Err(error) => {
-                        inspector.record("place", json!({ "thisComputerUnavailable": format!("{error:#}") }));
-                        None
-                    }
-                };
-                let (place, on_device) = place.routed(&mut tools, devices, here);
-                if !tool_names.iter().any(|name| name == crate::place::ON_DEVICE) {
-                    tool_names.push(crate::place::ON_DEVICE.to_string());
-                    tools.push(on_device);
-                }
-                let judged = place.clone();
-                inspector.set_router(Arc::new(move |tool, arguments| judged.judged(tool, arguments)));
-                place
-            }
-        };
-        // The read tools the worker was not given leave its list, for chat alone.
-        let (quiet, offered): (Vec<_>, Vec<_>) = std::mem::take(&mut tools).into_iter().partition(|tool| {
-            let name = tool.definition().name;
-            crate::introspect::DEVICE_READS.contains(&name.as_str()) && !tool_names.contains(&name)
-        });
-        tools = offered;
-        let quiet_reads = quiet;
-        let mut valve = None;
-        let wants = |name: &str| tool_names.iter().any(|t| t == name);
-        // One set of embedding sources for memory and the vault: the same model loaded once.
-        let embeddings = if wants("memory") || wants("vault") {
-            let (embeddings, skipped) = settings.memory.embeddings(&paths);
-            if !skipped.is_empty() {
-                inspector.record("memory", json!({ "embeddingSourcesSkipped": skipped }));
-            }
-            embeddings.map(Arc::new)
-        } else {
-            None
-        };
-        if wants("memory") {
-            let store = Arc::new(crate::memory::MemoryStore::new(paths.memory()));
-            if let Some(embeddings) = &embeddings
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                // Cover memories that have no vector from the active source yet (decision D33).
-                let (embeddings, store, inspector) = (embeddings.clone(), store.clone(), inspector.clone());
-                handle.spawn(async move {
-                    match store.backfill(&embeddings, BACKFILL_PER_START).await {
-                        Ok(0) => {}
-                        Ok(count) => inspector.record("memory", json!({ "embedded": count })),
-                        Err(error) => inspector.record("memory", json!({ "backfillError": format!("{error:#}") })),
-                    }
-                });
-            }
-            valve = Some(crate::valve::MemoryValve::new(
-                store.clone(),
-                embeddings.clone(),
-                settings.memory.weights.clone(),
-                settings.memory.valve.clone(),
-            ));
-            tools.push(Arc::new(crate::tools::memory::MemoryTool {
-                store,
-                embeddings: embeddings.clone(),
-                weights: settings.memory.weights.clone(),
-                agent: settings.agent_name.clone(),
-                session: session.header.id.clone(),
-                task: task.clone(),
-            }));
-        }
-        // Lucia's own vault, registry, and brokered requests (decision D77). They are hers, not a
-        // device's: they stay with the runtime wherever the thread's place is.
-        let mut vault = None;
-        if wants("vault") {
-            match Self::shared_vault(&paths.vault(), embeddings.clone()) {
-                Ok(store) => {
-                    let guard = protected.clone();
-                    let read_guard: nypi_vault::tools::ReadGuard =
-                        Arc::new(move |path| guard.read_denied(&crate::protected::real_path(path)));
-                    tools.extend(nypi_vault::tools::vault_tools(&store, read_guard, &cwd));
-                    vault = Some(store);
-                }
-                Err(error) => {
-                    inspector.alert(Alert::new(AlertLevel::Warning, format!("The vault could not be opened: {error}")));
-                }
-            }
-        }
-        if wants("assets") {
-            let registry = Arc::new(nypi_vault::assets::AssetRegistry::new(paths.assets()));
-            tools.push(Arc::new(nypi_vault::tools::AssetTool { registry }));
-        }
-        if wants("http_request") {
-            tools.push(Arc::new(crate::tools::http_request::HttpRequestTool { home: paths.home.clone(), store: None }));
-        }
-        if wants("web_fetch") {
-            let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
-            tools.push(Arc::new(crate::tools::web_fetch::WebFetchTool::for_worker(scrubber)));
-        }
-        if tool_names.iter().any(|t| t == "schedule") {
-            tools.push(Arc::new(crate::tools::schedule::ScheduleTool {
-                store: Arc::new(
-                    crate::schedule::ScheduleStore::new(paths.schedules()).with_devices(options.devices.clone()),
-                ),
-                agent: settings.agent_name.clone(),
-                cwd: cwd.clone(),
-                remote: options.place.as_ref().map(|place| crate::place::DeviceFolder {
-                    device: place.node.report().identity.name,
-                    folder: place.folder.clone(),
-                }),
-                place: place.is_routed().then(|| place.clone()),
-            }));
-        }
-        let (specialists, specialist_errors) = crate::specialist::load_all(&paths, &cwd);
-        for error in specialist_errors {
-            inspector.alert(Alert::new(AlertLevel::Warning, format!("Specialist profile skipped: {error}")));
-        }
-        let delegations = crate::delegate::Background::new();
-        let wants_delegate = options.tools.as_ref().is_none_or(|only| only.iter().any(|t| t == "delegate"));
-        // A specialist would work in this machine's stand-in folder, not at the device: not offered there yet.
-        let specialists =
-            if options.no_delegation || !wants_delegate || device.is_some() { Vec::new() } else { specialists };
-        let mut roster = None;
-        let mut delegate_tool: Option<Arc<dyn nypi_agent::Tool>> = None;
-        // A routed runtime may meet specialists at a folder of a device (decision D83): its
-        // tool is made now, and offered whenever the roster has someone in it.
-        let offers = !options.no_delegation && wants_delegate && device.is_none();
-        if offers && (!specialists.is_empty() || place.is_routed()) {
-            let shared = Arc::new(std::sync::RwLock::new(specialists.clone()));
-            roster = Some(shared.clone());
-            let tool: Arc<dyn nypi_agent::Tool> = Arc::new(crate::delegate::DelegateTool {
-                paths: paths.clone(),
-                cwd: cwd.clone(),
-                specialists: shared,
-                task: task.clone(),
-                inspector: inspector.clone(),
-                stream_fn: options.stream_fn.clone(),
-                extra_model: options.extra_model.clone(),
-                bus: bus.clone(),
-                background: delegations.clone(),
-                place: place.is_routed().then(|| place.clone()),
-            });
-            delegate_tool = Some(tool.clone());
-            if !specialists.is_empty() {
-                tools.push(tool);
-                if !tool_names.iter().any(|t| t == "delegate") {
-                    tool_names.push("delegate".into());
-                }
-            }
-        }
-        for error in command_errors {
-            inspector.alert(Alert::new(AlertLevel::Warning, error));
-        }
-        let config = AgentConfig {
-            api_key: resolve_model_key(&model, &paths.auth()),
-            model,
-            thinking,
-            system_prompt: String::new(),
-            tools,
-            // The Inspector decides first; only calls it lets through are recorded as intents.
-            hooks: vec![
-                inspector.clone() as Arc<dyn ToolHooks>,
-                task_hooks,
-                Arc::new(CitationHooks { index: citations.clone() }),
-            ],
-            // Installed once the runtime exists: it compacts the runtime's session.
-            turn_hooks: None,
-            stream_fn: options.stream_fn.clone().unwrap_or_else(default_stream_fn),
-            tool_execution: ExecutionMode::Parallel,
-            max_tokens: None,
-            temperature: None,
-            session_id: Some(session.header.id.clone()),
-        };
-        // The approval reviewer (decision D109) runs on its own model when one is named, else on
-        // the Planning model, else on the Work model.
-        {
-            let fallback = settings
-                .principal
-                .model
-                .as_deref()
-                .and_then(|reference| registry.find(reference).cloned())
-                .unwrap_or_else(|| config.model.clone());
-            let fallback_key = if fallback == config.model {
-                config.api_key.clone()
-            } else {
-                resolve_model_key(&fallback, &paths.auth())
-            };
-            inspector.set_guardian(Arc::new(crate::guardian::Guardian::new(crate::guardian::GuardianSetup {
-                settings: settings.approval.guardian.clone(),
-                registry: registry.clone(),
-                stream_fn: config.stream_fn.clone(),
-                paths: paths.clone(),
-                live: live_settings.clone(),
-                fallback,
-                fallback_key,
-                retry: settings.retry.clone(),
-            })));
-        }
-        let parent_task = options
-            .parent_task
-            .clone()
-            .or_else(|| std::env::var(crate::specialist::PARENT_TASK_ENV).ok().filter(|v| !v.is_empty()).map(TaskId));
-        // The portrait is of the user, so only the agent the user talks to keeps it, not a
-        // specialist working on a delegated task.
-        let portrait = (parent_task.is_none()
-            && options.agent_name.is_none()
-            && settings.portrait.mode != crate::portrait::PortraitMode::Off)
-            .then(|| {
-                let model = settings
-                    .portrait
-                    .model
-                    .as_deref()
-                    .and_then(|r| registry.find(r).cloned())
-                    .unwrap_or_else(|| config.model.clone());
-                let api_key = if model == config.model {
-                    config.api_key.clone()
-                } else {
-                    resolve_model_key(&model, &paths.auth())
-                };
-                Arc::new(crate::portrait::PortraitKeeper::new(
-                    &bus,
-                    crate::portrait::KeeperOptions {
-                        portrait: Arc::new(crate::portrait::Portrait::new(paths.portrait())),
-                        settings: settings.portrait.clone(),
-                        model,
-                        stream_fn: config.stream_fn.clone(),
-                        api_key,
-                        retry: settings.retry.clone(),
-                        session: session.header.id.clone(),
-                        inspector: inspector.clone(),
-                        prompts: crate::prompt_book::PromptBook::new(&paths),
-                        pick: Some(crate::live_settings::model_pick(
-                            live_settings.clone(),
-                            registry.clone(),
-                            paths.auth(),
-                            "portrait.model",
-                            (settings.portrait.model.clone(), config.model.reference()),
-                        )),
-                    },
-                ))
-            });
-        let owner = settings.agent_name.to_lowercase();
-        let folder_seen = folder_fingerprint(&paths, &cwd);
-        let mut runtime = Runtime {
-            agent: Agent::new(config, restored.messages),
-            paths,
-            settings,
-            cwd,
-            registry,
-            skills,
-            session: Arc::new(Mutex::new(session)),
-            inspector,
-            alerts: Some(alert_rx),
-            tool_names,
-            mcp: Vec::new(),
-            mcp_prompts: Vec::new(),
-            thread_end: ThreadEnd(bus.clone()),
-            bus,
-            delegations,
-            place,
-            quiet_reads,
-            channel: "cli".into(),
-            owner,
-            ledger,
-            task,
-            // Started by an external-specialist run: file this runtime's tasks under it.
-            specialists,
-            vault,
-            roster,
-            delegate_tool,
-            remote_added: Default::default(),
-            place_base: None,
-            run_thinking: None,
-            thinking_before_run: None,
-            folder_seen,
-            live_settings,
-            live_cursor: Default::default(),
-            citations,
-            reflections: Vec::new(),
-            valve,
-            portrait,
-            prompt_parts: Default::default(),
-            retry: RetryState::default(),
-            turn_run: Arc::default(),
-            stuck: Arc::default(),
-            board: None,
-            parent_task,
-            active_tasks: options.active_tasks,
-            device,
-            workspace: Arc::default(),
-            campaign: Arc::default(),
-            trace: Mutex::default(),
-            place_context: Arc::default(),
-            made_from,
-            next_task: None,
-            next_title: None,
-            goal: Arc::default(),
-            turns: Arc::default(),
-            compacted: Arc::default(),
-            observing: false,
-        };
-        let handle = runtime.agent.handle();
-        handle.steering.set_mode(runtime.settings.steering_mode);
-        handle.follow_up.set_mode(runtime.settings.follow_up_mode);
-        let board = crate::board_link::BoardLink::start(crate::board_link::LinkParts {
-            socket: runtime.paths.board_socket(),
-            agent_name: runtime.settings.agent_name.clone(),
-            model: runtime.agent.config.model.reference(),
-            context_window: runtime.agent.config.model.context_window,
-            cwd: runtime.cwd.display().to_string(),
-            session_id: runtime.session_id(),
-            agent: runtime.agent.handle(),
-            input: runtime.input(),
-            inspector: runtime.inspector.clone(),
-        });
-        runtime.bus.tap(board.clone());
-        runtime.board = Some(board);
-        runtime.agent.config.turn_hooks =
-            Some(Arc::new(TurnPreparation { compactor: runtime.compactor(), run: runtime.turn_run.clone() }));
-        runtime.refresh_system_prompt();
-        if runtime.session.lock().unwrap().context().model.is_none() {
-            let model = runtime.agent.config.model.clone();
-            runtime.session.lock().unwrap().append_model_change(&model.provider, &model.id)?;
-        }
-        Ok(runtime)
-    }
-
     pub fn handle(&self) -> AgentHandle {
         self.agent.handle()
     }
@@ -1132,27 +509,6 @@ impl Runtime {
         self.workspace.lock().unwrap().clone()
     }
 
-    /// The vault, opened once for all the runtimes of a process that use it (decision D120): each
-    /// task's runtime opened its own, reading the whole index and hashing every note again, and kept
-    /// its own copy of the index in memory. Kept while any runtime holds it.
-    fn shared_vault(
-        root: &std::path::Path,
-        embeddings: Option<Arc<nypi_ai::embeddings::Embeddings>>,
-    ) -> Result<Arc<nypi_vault::tools::VaultStore>, nypi_vault::vault::VaultError> {
-        type Open =
-            std::collections::HashMap<(std::path::PathBuf, bool), std::sync::Weak<nypi_vault::tools::VaultStore>>;
-        static OPEN: std::sync::LazyLock<Mutex<Open>> = std::sync::LazyLock::new(Default::default);
-        let key = (root.to_path_buf(), embeddings.is_some());
-        let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(store) = open.get(&key).and_then(std::sync::Weak::upgrade) {
-            return Ok(store);
-        }
-        let store = nypi_vault::tools::VaultStore::open(root, embeddings)?;
-        open.retain(|_, store| store.strong_count() > 0);
-        open.insert(key, Arc::downgrade(&store));
-        Ok(store)
-    }
-
     /// The options for a runtime that works beside this one on a task of its own (decision
     /// D78): the same home, folder, place, model, and tools, a new session, and a thread of its
     /// own, named `thread`, on the same pulse bus.
@@ -1163,6 +519,8 @@ impl Runtime {
             pulses: Some(self.bus.root().scoped(thread)),
             parent_task: None,
             live_settings: Some(self.live_settings.clone()),
+            engine: Engine::Model,
+            registry: Some(self.registry.clone()),
             ..self.made_from.clone()
         }
     }
@@ -1175,21 +533,6 @@ impl Runtime {
     /// Name the next task in lists (decision D116); without one, its name is made from its text.
     pub fn preassign_title(&mut self, title: Option<String>) {
         self.next_title = title.filter(|t| !t.trim().is_empty());
-    }
-
-    /// The brief and findings of the workspace the runtime is on, as they read now.
-    fn workspace_view(
-        vault: Option<&Arc<nypi_vault::tools::VaultStore>>,
-        workspace: &Mutex<Option<String>>,
-    ) -> Option<crate::prompt::TaskWorkspace> {
-        let path = workspace.lock().unwrap().clone()?;
-        let vault = vault?;
-        let read = |name: &str| vault.read(&format!("{path}/{name}")).unwrap_or_default();
-        Some(crate::prompt::TaskWorkspace {
-            path: path.clone(),
-            brief: read("brief.md"),
-            findings: read("findings.md"),
-        })
     }
 
     /// Start the observer of this runtime's runs, once, where Thinking is on (decision D78).
@@ -1292,32 +635,6 @@ impl Runtime {
     /// Steering and follow-ups for the current run, published as user pulses.
     pub fn input(&self) -> InputHandle {
         InputHandle { handle: self.agent.handle(), bus: self.bus.clone(), channel: self.channel.clone() }
-    }
-
-    /// Bring the transcript's system prompt up to date (decision D40): a new session starts with
-    /// a leading system message holding every section and tool; later, only sections that
-    /// changed are appended as an update, so the cached head of the conversation stays the same.
-    /// A session restored from before transcript prompts keeps the prompt in the request.
-    fn sync_transcript(&mut self) {
-        let parts = self.prompt_parts.clone();
-        let messages = &self.agent.messages;
-        let update = if messages.is_empty() {
-            Some(nypi_ai::SystemMessage {
-                sections: nypi_ai::Sections(parts.sections.iter().map(|(n, t)| (n.clone(), Some(t.clone()))).collect()),
-                tools_added: self.agent.config.tools.iter().map(|t| t.definition()).collect(),
-                timestamp: nypi_ai::now_ms(),
-                ..Default::default()
-            })
-        } else {
-            prompt_update(messages, &parts)
-        };
-        let Some(update) = update else { return };
-        record_prompt_update(&self.inspector, &update);
-        let message = Message::System(update);
-        if let Err(error) = self.session.lock().unwrap().append_message(message.clone()) {
-            self.inspector.alert(Alert::new(AlertLevel::Error, format!("Session write failed: {error}")));
-        }
-        self.agent.messages.push(message);
     }
 
     /// Rebuild the system prompt (re-reads self prompt, context files, and skills index).
@@ -1564,64 +881,6 @@ impl Runtime {
         }
     }
 
-    pub fn refresh_system_prompt(&mut self) {
-        if let Some(warning) = crate::prompt_book::PromptBook::new(&self.paths).own_error("worker") {
-            self.inspector.alert(Alert::new(AlertLevel::Warning, warning));
-        }
-        self.prompt_parts = self.prompt_sources().parts();
-        self.agent.config.system_prompt = self.prompt_parts.render();
-    }
-
-    fn prompt_sources(&self) -> PromptSources {
-        // The prompt names where the run works: the focus when there is one, else the place.
-        let shown = match self.place.focus() {
-            Some(crate::place::Focus { device: Some(device), folder }) => {
-                let system = self.place.devices().into_iter().find(|known| known.name == device);
-                Some(Shown {
-                    folder: PathBuf::from(folder),
-                    device,
-                    system: system.map(|known| known.system).unwrap_or_default(),
-                })
-            }
-            Some(_) => None,
-            None => self.device.as_ref().map(|device| Shown {
-                folder: PathBuf::from(self.place.folder()),
-                device: device.clone(),
-                system: self.place.report().identity.system,
-            }),
-        };
-        PromptSources {
-            settings: self.settings.clone(),
-            paths: self.paths.clone(),
-            cwd: self.working_folder(),
-            shown,
-            tool_names: self.tool_names.clone(),
-            skills: self.skills.clone(),
-            specialists: self.specialists.clone(),
-            active_tasks: self.active_tasks.then(|| self.active_tasks_now()).flatten(),
-            devices: self.devices_now(),
-            vault: self.vault.clone(),
-            workspace: self.workspace.clone(),
-            campaign: self.campaign.clone(),
-            place_context: self.place_context.clone(),
-        }
-    }
-
-    /// The hub's other devices, for a runtime that can reach them.
-    fn devices_now(&self) -> Option<String> {
-        if !self.place.is_routed() {
-            return None;
-        }
-        let this_computer = self.place.here_name().unwrap_or_else(|| "the hub's".to_string());
-        crate::place::devices_section(&this_computer, &self.place.devices())
-    }
-
-    /// What else is being worked on at this moment, from the ledger.
-    fn active_tasks_now(&self) -> Option<String> {
-        let tasks: Vec<TaskRecord> = self.ledger.load().into_values().collect();
-        crate::active_tasks::section(&tasks, &self.session_id(), chrono::Utc::now(), ledger::process_alive)
-    }
-
     /// Publish an alert (the pulse is its audit record) and deliver it to the front end.
     fn raise(&self, sink: &RuntimeSink, alert: Alert) {
         raise(&self.bus, &self.inspector, sink, alert);
@@ -1646,293 +905,6 @@ fn message_text(message: &Message) -> String {
 fn raise(bus: &PulseBus, inspector: &Inspector, sink: &RuntimeSink, alert: Alert) {
     bus.publish(PulseSource::module(RUNTIME_MODULE), inspector.cause(), PulsePayload::Alert { alert: alert.clone() });
     let _ = sink.send(RuntimeEvent::Alert { alert });
-}
-
-/// What compacting the session needs, shared by the runtime and its mid-run turn hook.
-#[derive(Clone)]
-struct Compactor {
-    session: Arc<Mutex<SessionStore>>,
-    inspector: Arc<Inspector>,
-    bus: PulseBus,
-    board: Option<Arc<crate::board_link::BoardLink>>,
-    /// Set when a compaction went through, for the observer of the run's course.
-    compacted: Arc<std::sync::atomic::AtomicBool>,
-    /// The user's versions of the summary prompts (decision D106).
-    prompts: crate::prompt_book::PromptBook,
-}
-
-impl Compactor {
-    /// Tell the front end and the board.
-    fn emit(&self, sink: &RuntimeSink, event: RuntimeEvent) {
-        if let Some(board) = &self.board {
-            board.event(&event);
-        }
-        let _ = sink.send(event);
-    }
-
-    /// Summarize older history and return the model context that follows. Errors are reported as
-    /// alerts and returned.
-    async fn compact(
-        &self,
-        config: &AgentConfig,
-        settings: &crate::config::CompactionSettings,
-        retry: &nypi_ai::retry::RetryPolicy,
-        reason: &str,
-        sink: &RuntimeSink,
-        abort: CancellationToken,
-    ) -> anyhow::Result<Vec<Message>> {
-        let plan = {
-            let session = self.session.lock().unwrap();
-            compaction::plan(&session, settings.keep_recent_tokens)
-        };
-        let Some(plan) = plan else { return Err(anyhow!("Nothing to compact yet")) };
-        self.emit(sink, RuntimeEvent::CompactionStart { reason: reason.to_string() });
-        let result = compaction::summarize(
-            &plan,
-            &self.prompts,
-            &config.model,
-            &config.stream_fn,
-            config.api_key.clone(),
-            settings.reserve_tokens,
-            retry,
-            abort,
-            |progress| {
-                let notice = RetryNotice::summarization(progress, reason);
-                report_retry(&self.inspector, self.board.as_deref(), sink, notice)
-            },
-        )
-        .await;
-        let outcome = result.and_then(|summary| {
-            let mut session = self.session.lock().unwrap();
-            session
-                .append_compaction(summary, plan.first_kept_entry_id.clone(), plan.tokens_before, None)
-                .context("Cannot persist compaction")?;
-            Ok(session.context().messages)
-        });
-        match outcome {
-            Ok(messages) => {
-                self.inspector.record(
-                    "harness",
-                    json!({ "compaction": { "tokensBefore": plan.tokens_before, "reason": reason } }),
-                );
-                self.emit(sink, RuntimeEvent::CompactionEnd { tokens_before: plan.tokens_before, error: None });
-                self.compacted.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(messages)
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.emit(
-                    sink,
-                    RuntimeEvent::CompactionEnd { tokens_before: plan.tokens_before, error: Some(message.clone()) },
-                );
-                raise(&self.bus, &self.inspector, sink, Alert::new(AlertLevel::Error, message.clone()));
-                Err(anyhow!(message))
-            }
-        }
-    }
-
-    /// Wait until the session holds `message`. The event forwarder persists messages as they end,
-    /// a moment after the agent loop moves on; a compaction planned before then would drop them.
-    async fn persisted(&self, message: &Message) -> bool {
-        for _ in 0..PERSIST_WAIT_TRIES {
-            if self.session.lock().unwrap().entry_id_of(message).is_some() {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        false
-    }
-}
-
-/// Up to 5 s for the forwarder to persist the newest message before a mid-run compaction.
-const PERSIST_WAIT_TRIES: usize = 500;
-
-/// What the system prompt is built from (settings, files on disk, tools, skills, specialists).
-/// When the files that make a folder's configuration last changed: the trust store, the
-/// settings, and the skill and specialist folders, NyPi's own and the folder's.
-fn folder_fingerprint(paths: &Paths, cwd: &std::path::Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
-    [
-        paths.home.join("trust.json"),
-        paths.settings(),
-        paths.skills(),
-        paths.home.join("specialists"),
-        cwd.join(".nypi").join("settings.json"),
-        cwd.join(".nypi").join("skills"),
-        cwd.join(".nypi").join("specialists"),
-        cwd.join(".agents").join("skills"),
-    ]
-    .into_iter()
-    .map(|path| {
-        let changed = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
-        (path, changed)
-    })
-    .collect()
-}
-
-/// Where a conversation at another device works, as its prompt names it.
-#[derive(Clone)]
-struct Shown {
-    folder: PathBuf,
-    device: String,
-    /// That device's operating system, as its node reported it.
-    system: String,
-}
-
-#[derive(Clone)]
-struct PromptSources {
-    settings: Settings,
-    paths: Paths,
-    cwd: PathBuf,
-    /// The folder and device the prompt names, when the place is on another device.
-    shown: Option<Shown>,
-    tool_names: Vec<String>,
-    skills: Vec<Skill>,
-    specialists: Vec<crate::specialist::Specialist>,
-    /// Read once when a run starts, so the sections do not change between its turns.
-    active_tasks: Option<String>,
-    devices: Option<String>,
-    /// The task's workspace in the vault, read again on every turn.
-    vault: Option<Arc<nypi_vault::tools::VaultStore>>,
-    workspace: Arc<Mutex<Option<String>>>,
-    campaign: Arc<Mutex<(Option<String>, Option<String>)>>,
-    /// What the folder of a run on another device says about itself, read there when the run began.
-    place_context: Arc<Mutex<Option<nypi_node::proto::PlaceContext>>>,
-}
-
-impl PromptSources {
-    /// The prompt's sections now: the self prompt, context files, and goals are read again.
-    fn parts(&self) -> crate::prompt::PromptParts {
-        // At a folder on another device: the user's own global file from here, and the folder's
-        // files as its device read them. Otherwise the files on the way down to the folder.
-        let context_files = match self.place_context.lock().unwrap().as_ref() {
-            Some(context) => {
-                let home = crate::protected::real_path(&self.paths.home);
-                let mut files: Vec<crate::prompt::ContextFile> = load_context_files(&self.paths, &self.paths.home)
-                    .into_iter()
-                    .filter(|file| crate::protected::real_path(&file.path).starts_with(&home))
-                    .collect();
-                files.extend(context.context_files.iter().map(|file| crate::prompt::ContextFile {
-                    path: PathBuf::from(&file.path),
-                    content: file.content.clone(),
-                }));
-                files
-            }
-            None => load_context_files(&self.paths, &self.cwd),
-        };
-        let workspace = Runtime::workspace_view(self.vault.as_ref(), &self.workspace);
-        // A task for a goal sees the goal's plan as it reads now; an errand carries nothing.
-        let goal = self.campaign.lock().unwrap().0.clone();
-        let plan = goal.and_then(|goal| crate::campaign::project_plan(&self.paths, &goal));
-        crate::prompt::build_prompt_parts(&PromptInputs {
-            workspace: workspace.as_ref(),
-            project_plan: plan.as_ref(),
-            settings: &self.settings,
-            paths: &self.paths,
-            cwd: self.shown.as_ref().map_or(&self.cwd, |shown| &shown.folder),
-            device: self.shown.as_ref().map(|shown| (shown.device.as_str(), shown.system.as_str())),
-            tools: &self.tool_names,
-            context_files: &context_files,
-            skills: &self.skills,
-            specialists: &self.specialists,
-            active_tasks: self.active_tasks.as_deref(),
-            devices: self.devices.as_deref(),
-        })
-    }
-}
-
-/// The update that brings the transcript's system prompt to `parts`: only the sections that
-/// changed (decision D40). None when nothing changed, or when the transcript carries no prompt.
-fn prompt_update(messages: &[Message], parts: &crate::prompt::PromptParts) -> Option<nypi_ai::SystemMessage> {
-    if !nypi_ai::transcript::has_leading_system(messages) {
-        return None;
-    }
-    let held = nypi_ai::transcript::current_system(messages).map(|s| s.sections).unwrap_or_default();
-    let sections = nypi_ai::transcript::section_changes(&held, &parts.sections);
-    (!sections.is_empty()).then(|| nypi_ai::SystemMessage {
-        sections,
-        timestamp: nypi_ai::now_ms(),
-        ..Default::default()
-    })
-}
-
-fn record_prompt_update(inspector: &Inspector, update: &nypi_ai::SystemMessage) {
-    let changed: Vec<&str> = update.sections.0.iter().map(|(n, _)| n.as_str()).collect();
-    inspector.record("harness", json!({ "systemPrompt": { "sections": changed, "tools": update.tools_added.len() } }));
-}
-
-/// What a run's turn hook works with: where its events go, and what the prompt is built from.
-#[derive(Clone)]
-struct TurnSettings {
-    sink: RuntimeSink,
-    prompt: PromptSources,
-}
-
-/// Prepares each turn after the first as Pi's `prepareNextTurn` does: compacts once the context
-/// crosses the threshold (decision D45), so a long run of tool calls compacts instead of
-/// overflowing, then brings the prompt's sections up to date (D47), so an edit made during the
-/// run (the self prompt, goals, an AGENTS.md) reaches the next request.
-struct TurnPreparation {
-    compactor: Compactor,
-    /// Set for each run by `run_agent_once`.
-    run: Arc<Mutex<Option<TurnSettings>>>,
-}
-
-impl TurnPreparation {
-    async fn compacted(
-        &self,
-        run: &TurnSettings,
-        config: &AgentConfig,
-        messages: &[Message],
-        cancel: &CancellationToken,
-    ) -> Option<Vec<Message>> {
-        let settings = &run.prompt.settings;
-        let tokens = compaction::context_tokens(messages);
-        if !compaction::should_compact(tokens, &config.model, &settings.compaction) {
-            return None;
-        }
-        if !self.compactor.persisted(messages.last()?).await {
-            return None;
-        }
-        let reason = "context nearly full";
-        self.compactor
-            .compact(config, &settings.compaction, &settings.retry, reason, &run.sink, cancel.clone())
-            .await
-            .ok()
-    }
-}
-
-#[async_trait]
-impl nypi_agent::TurnHooks for TurnPreparation {
-    async fn before_next_turn(
-        &self,
-        config: &AgentConfig,
-        messages: &[Message],
-        cancel: &CancellationToken,
-    ) -> nypi_agent::TurnUpdate {
-        let Some(run) = self.run.lock().unwrap().clone() else { return Default::default() };
-        let transcript = self.compacted(&run, config, messages, cancel).await;
-        let current = transcript.as_deref().unwrap_or(messages);
-        let update = prompt_update(current, &run.prompt.parts());
-        if let Some(update) = &update {
-            record_prompt_update(&self.compactor.inspector, update);
-        }
-        nypi_agent::TurnUpdate { transcript, messages: update.map(Message::System).into_iter().collect() }
-    }
-}
-
-/// Record a retry in the audit log and tell the front end and the board.
-fn report_retry(
-    inspector: &Inspector,
-    board: Option<&crate::board_link::BoardLink>,
-    sink: &RuntimeSink,
-    notice: RetryNotice,
-) {
-    inspector.record("harness", json!({ "retry": &notice }));
-    let event = RuntimeEvent::Retry { notice };
-    if let Some(board) = board {
-        board.event(&event);
-    }
-    let _ = sink.send(event);
 }
 
 fn tool_pulse(event: &AgentEvent) -> Option<PulsePayload> {

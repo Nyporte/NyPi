@@ -1,0 +1,777 @@
+//! How chat runs a turn (decisions D82, D101, D104, D114): the first reply to the user's
+//! message, at once, with no tools; the read-only lookup a reply promised, on an agent of its
+//! own, whose answer alone joins chat's history; and a stimulus of the Principal's, told in
+//! chat's words and held while it may still be `SKIP`. Each turn streams through the marker
+//! filter, retries a transient failure, hands a request up when its marker says so, keeps chat's
+//! history, and is written down in the turn log.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use nypi_agent::{Agent, AgentConfig, AgentEvent, EventSink, ExecutionMode};
+use nypi_ai::{ContentBlock, Message, StopReason, ThinkingLevel};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use super::history::*;
+use super::log::{SignalFired, TurnRecord, new_turn_id};
+use super::marker::{HandoffAction, MarkerFilter, strip_reply};
+use super::render::*;
+use super::{CHAT_MODULE, Module, ModuleEvent};
+use crate::principal::{Stimulus, Trigger};
+use crate::pulse::{Delivery, PulseId, PulsePayload, PulseSource};
+use crate::retry::{Next, RetryNotice, RetryState};
+
+/// A lookup the first reply promised (decision D114): run right after it, unless the user
+/// says something first.
+pub(super) struct LookupRequest {
+    /// The turn whose reply it follows.
+    pub(super) parent_turn_id: String,
+    pub(super) user_text: String,
+    /// What chat already told the user.
+    pub(super) opening: String,
+    pub(super) focus: Option<crate::place::Focus>,
+    pub(super) pulse: PulseId,
+}
+
+/// How a turn's events reach the user.
+#[derive(Clone)]
+pub(super) struct Shown {
+    /// Who or what the turn answers, for the board.
+    origin: String,
+    /// None: as they happen, since the user asked. Some: held while the reply could still be
+    /// `SKIP`, then as they happen; the flag says whether they began to go out (decision D101).
+    gate: Option<Arc<AtomicBool>>,
+    /// When the first character of the reply went out (decision D114).
+    first_text: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Shown {
+    fn new(origin: impl Into<String>, gate: Option<Arc<AtomicBool>>) -> Shown {
+        Shown { origin: origin.into(), gate, first_text: Arc::default() }
+    }
+
+    fn open(&self) -> bool {
+        self.gate.as_ref().is_none_or(|gate| gate.load(Ordering::SeqCst))
+    }
+
+    /// Whether any of the reply went out.
+    fn showed_text(&self) -> bool {
+        self.first_text.lock().unwrap().is_some()
+    }
+
+    /// From `began` to the first character shown, or to now when none was.
+    fn ttft_ms(&self, began: Instant) -> u64 {
+        let at = self.first_text.lock().unwrap().unwrap_or_else(Instant::now);
+        u64::try_from(at.saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Whether a reply that begins with `text` may still be `SKIP`: nothing yet but spaces and
+/// punctuation, or a short beginning of the word, in any case.
+fn may_be_skip(text: &str) -> bool {
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let word = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    text.chars().count() <= 6
+        && word.chars().all(|c| c.is_ascii_alphabetic())
+        && "SKIP".starts_with(&word.to_ascii_uppercase())
+}
+
+async fn run_agent(agent: &mut Agent, prompts: Option<Vec<Message>>, tx: &EventSink) -> Vec<Message> {
+    match prompts {
+        Some(prompts) => agent.prompt(prompts, tx).await,
+        None => agent.continue_run(tx).await,
+    }
+}
+
+impl Module {
+    /// Run a chat turn, retrying a reply that failed with a transient error as worker runs do
+    /// (decision D43). Its events and retry notices go out as they happen once `shown` lets
+    /// them (decision D101). Every event is returned, for the turn log and to show a turn the
+    /// gate held whole after all.
+    async fn run_turn(
+        &self,
+        agent: &mut Agent,
+        prompts: Vec<Message>,
+        cause: &PulseId,
+        shown: &Shown,
+    ) -> (Vec<Message>, Vec<AgentEvent>) {
+        let retry = RetryState::default();
+        let mut seen = Vec::new();
+        let mut added = self.run_once(agent, Some(prompts), cause, shown, &mut seen).await;
+        let mut batch = 0;
+        loop {
+            let live = shown.open();
+            let notify = |notice| {
+                if live {
+                    self.retry_notice(notice, cause);
+                }
+            };
+            let Next::Retry { delay_ms } = retry.after_run(&self.retry, &added[batch..], notify) else { break };
+            if !nypi_ai::retry::back_off(delay_ms, &agent.abort_signal()).await {
+                if let Some(notice) = retry.cancelled().filter(|_| shown.open()) {
+                    self.retry_notice(notice, cause);
+                }
+                break;
+            }
+            crate::retry::drop_failed_reply(agent);
+            batch = added.len();
+            added.extend(self.run_once(agent, None, cause, shown, &mut seen).await);
+        }
+        (added, seen)
+    }
+
+    /// One agent run: from `prompts`, or continued from the transcript when there are none.
+    /// Its events go out as `shown` says; a gated turn's are held until its reply is clearly
+    /// not `SKIP`, then the held ones go out together and the rest as they come (decision D101).
+    async fn run_once(
+        &self,
+        agent: &mut Agent,
+        prompts: Option<Vec<Message>>,
+        cause: &PulseId,
+        shown: &Shown,
+        seen: &mut Vec<AgentEvent>,
+    ) -> Vec<Message> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let (out, inspector, cause) = (self.out.clone(), self.inspector.clone(), cause.clone());
+        let (shown, preempted) = (shown.clone(), self.preempted.clone());
+        let mut plane = crate::board_link::PlaneReporter::new(self.board.clone(), "chat", cause.0.clone())
+            .describe(shown.origin.clone(), agent.config.model.id.clone());
+        let forwarder = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            let mut held = Vec::new();
+            let mut text = String::new();
+            // Markers are taken off as the reply streams (decision D114): nothing of them is
+            // kept, logged, shown, or sent to the board.
+            let mut markers = MarkerFilter::default();
+            let first_text = shown.first_text.clone();
+            let mut emit = |event: AgentEvent| {
+                if let AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } = &event
+                    && !delta.is_empty()
+                {
+                    first_text.lock().unwrap().get_or_insert_with(Instant::now);
+                }
+                inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
+                plane.observe(&event);
+                let _ = out.send(ModuleEvent::Chat { event });
+            };
+            while let Some(raw) = rx.recv().await {
+                for event in markers.filter(raw) {
+                    kept.push(event.clone());
+                    if let Some(gate) = shown.gate.as_ref().filter(|gate| !gate.load(Ordering::SeqCst)) {
+                        if let AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } =
+                            &event
+                        {
+                            text.push_str(delta);
+                        }
+                        held.push(event);
+                        if may_be_skip(&text) || preempted.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        gate.store(true, Ordering::SeqCst);
+                        held.drain(..).for_each(&mut emit);
+                        continue;
+                    }
+                    emit(event);
+                }
+            }
+            // Nothing of a turn still held went out, so there is nothing to end.
+            if shown.open() {
+                let aborted = kept.iter().rev().any(|event| {
+                    matches!(event, AgentEvent::TurnEnd { message, .. } if message.stop_reason == StopReason::Aborted)
+                });
+                match preempted.load(Ordering::SeqCst) || aborted {
+                    true => plane.cancel(),
+                    false => plane.finish(),
+                }
+            }
+            kept
+        });
+        let added = run_agent(agent, prompts, &tx).await;
+        drop(tx);
+        seen.extend(forwarder.await.unwrap_or_default());
+        added
+    }
+
+    fn retry_notice(&self, notice: RetryNotice, cause: &PulseId) {
+        self.inspector.record(CHAT_MODULE, json!({ "retry": &notice, "cause": cause }));
+        let _ = self.out.send(ModuleEvent::Retry { notice });
+    }
+
+    /// Before a turn: the system prompt as it reads now, and the model and thinking level the
+    /// settings chose since the last turn (decision D106). Turning chat on or off still takes
+    /// a restart: a `chat.model` taken out keeps the model chat has.
+    fn prepare(&mut self, agent: &mut Agent) {
+        if let Some(warning) = crate::live_settings::follow(
+            &mut agent.config,
+            &self.live_settings,
+            &mut self.live_cursor,
+            &self.models,
+            &self.paths.auth(),
+            ("chat.model", "chat.thinking"),
+        ) {
+            self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
+        }
+        agent.config.system_prompt = self.system_prompt();
+    }
+
+    /// The system prompt: who chat is, `<self>`, and the portrait, and nothing that changes
+    /// from turn to turn, so the provider's cache of the conversation holds (decisions D104,
+    /// D113). What does change goes with each turn's message (`runtime_status`).
+    fn system_prompt(&self) -> String {
+        self.stable_prompt("chat")
+    }
+
+    /// `name`'s charter with `<self>` and the portrait, warning when a version of the user's had
+    /// to be set aside.
+    fn stable_prompt(&self, name: &str) -> String {
+        let (prompt, warning) = stable_prompt(&self.base_prompt, name, self.portrait_file.as_ref());
+        if let Some(warning) = warning {
+            self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
+        }
+        prompt
+    }
+
+    /// What changes from turn to turn, attached to the turn's message (decision D113): the date,
+    /// where the user is, the devices, the tasks, and what the Principal is doing.
+    fn runtime_status(&self) -> String {
+        let focus = self.focus.lock().unwrap().clone();
+        let here = self.place.here_name().unwrap_or_else(|| "this computer".into());
+        let devices = crate::place::devices_section(&here, &self.place.devices());
+        let approvals: Vec<String> = self
+            .pool
+            .waiting_approvals()
+            .into_iter()
+            .filter_map(|(task, event)| match event {
+                crate::inspector::ApprovalEvent::Waiting { tool, summary, .. } => {
+                    let task = task.map(|task| format!(" (task {task})")).unwrap_or_default();
+                    Some(format!("- {tool}: {}{task}", clip(&summary, 160)))
+                }
+                crate::inspector::ApprovalEvent::Closed { .. } => None,
+            })
+            .take(STATUS_APPROVALS)
+            .collect();
+        let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+        let alerts: Vec<String> = self
+            .inspector
+            .recent_alerts(20)
+            .into_iter()
+            .filter(|alert| alert.level != crate::inspector::AlertLevel::Notice)
+            .filter(|alert| {
+                chrono::DateTime::parse_from_rfc3339(&alert.at)
+                    .is_ok_and(|at| at.with_timezone(&chrono::Utc) > hour_ago)
+            })
+            .take(STATUS_ALERTS)
+            .map(|alert| {
+                let level = if alert.level == crate::inspector::AlertLevel::Error { "error" } else { "warning" };
+                format!("- {level}: {}", clip(&self.scrubber.scrub(&alert.message), 200))
+            })
+            .collect();
+        render_runtime_status(&RuntimeStatus {
+            today: chrono::Local::now().format("%Y-%m-%d %A").to_string(),
+            focus: focus.map(|focus| focus.to_string()),
+            devices,
+            tasks: self.pool.describe(None),
+            principal: self.principal.status().describe(),
+            approvals: (!approvals.is_empty()).then(|| approvals.join("\n")),
+            alerts: (!alerts.is_empty()).then(|| alerts.join("\n")),
+        })
+    }
+
+    /// The agent a lookup runs on (decision D114): chat's own, with every read side by side, its
+    /// own charter, and `chat.lookupModel` / `chat.lookupThinking` as the settings say now (chat's
+    /// model and level without them). Its transcript is its own: only its reply joins chat's.
+    pub(super) fn lookup_agent(&self, chat: &Agent) -> Agent {
+        let mut config = AgentConfig {
+            tools: self.lookup_tools.clone(),
+            tool_execution: ExecutionMode::Parallel,
+            system_prompt: self.stable_prompt("chat-lookup"),
+            hooks: Vec::new(),
+            turn_hooks: None,
+            session_id: None,
+            ..chat.config.clone()
+        };
+        let model = self.live_settings.model("chat.lookupModel").unwrap_or_else(|| self.lookup_started.0.clone());
+        if let Some(reference) = model
+            && let Err(error) = crate::live_settings::switch(&mut config, &self.models, &self.paths.auth(), &reference)
+        {
+            self.inspector.alert(crate::inspector::Alert::new(
+                crate::inspector::AlertLevel::Warning,
+                format!("chat.lookupModel: {error}"),
+            ));
+        }
+        let thinking = match self.live_settings.changed("chat.lookupThinking") {
+            Some(value) => value.as_str().map(str::to_string),
+            None => self.lookup_started.1.clone(),
+        };
+        if let Some(level) = thinking.as_deref().and_then(ThinkingLevel::parse) {
+            config.thinking = config.model.clamp_thinking(level);
+        }
+        Agent::new(config, Vec::new())
+    }
+
+    /// A turn the user sees. Messages that arrive meanwhile join it; what arrived too late for
+    /// it is returned, to be the next turn.
+    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str) -> Vec<String> {
+        {
+            let mut running = self.live.running.lock().unwrap();
+            let mut conversation = agent.messages.clone();
+            conversation.push(Message::user_text(text));
+            *self.live.conversation.lock().unwrap() = conversation;
+            *running = true;
+        }
+        self.answer(agent, text).await;
+        let mut running = self.live.running.lock().unwrap();
+        *running = false;
+        agent
+            .handle()
+            .steering
+            .take_all()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) => Some(nypi_ai::text_of(&user.content)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The first reply to the user's message (decision D114): at once, with no tools and
+    /// memories by words only. Its marker says what follows: nothing, a lookup, or the
+    /// Principal.
+    async fn answer(&mut self, agent: &mut Agent, text: &str) {
+        let began = Instant::now();
+        let pulse = self.bus.publish(
+            PulseSource::user(&self.channel),
+            None,
+            PulsePayload::UserMessage { delivery: Delivery::Prompt, text: text.to_string() },
+        );
+        *self.cause.lock().unwrap() = Some(pulse.clone());
+        // A settlement the Principal reviews comes to the user through its stimulus.
+        let reviewed = |pulse: &crate::pulse::Pulse| {
+            self.reviews && pulse.causation.as_ref().is_some_and(|cause| self.started.lock().unwrap().contains(cause))
+        };
+        let mut prompts: Vec<Message> = std::iter::from_fn(|| self.settled.try_recv())
+            .filter(|pulse| !reviewed(pulse))
+            .filter_map(result_note)
+            .collect();
+        let mut message = Message::user_text(text);
+        let mut recalled = Vec::new();
+        if let Some(valve) = &self.valve
+            && let Some(decision) = valve.consider_now(text, &agent.messages)
+        {
+            recalled = decision.surfaced.iter().map(|memory| format!("{}: {}", memory.id, memory.text)).collect();
+            crate::valve::attach(&mut message, &decision);
+            self.bus.publish(
+                PulseSource::module("memory"),
+                Some(pulse.clone()),
+                PulsePayload::MemoryValve { decision },
+            );
+        }
+        self.prepare(agent);
+        attach_status(&mut message, self.runtime_status());
+        prompts.push(message);
+
+        let shown = Shown::new("the user", None);
+        let (mut added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
+        let ttft_ms = shown.ttft_ms(began);
+        let action = strip_reply(&mut added);
+        strip_reply(&mut agent.messages);
+        // A reply that failed is never kept or sent again (decision D104): in its place, a plain
+        // note of where the message went, so the history reads as it happened.
+        if drop_failed_turn(&mut agent.messages) {
+            let model = &agent.config.model;
+            let mut note = nypi_ai::AssistantMessage::empty(model.api.as_str(), &model.provider, &model.id);
+            note.content = vec![ContentBlock::text(
+                "(My reply failed; the message went to the Principal as it was said, which takes it from here.)",
+            )];
+            note.stop_reason = StopReason::Stop;
+            note.timestamp = nypi_ai::now_ms();
+            agent.messages.push(Message::Assistant(note));
+        }
+        let last = added.iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => Some(a),
+            _ => None,
+        });
+        let focus = self.focus.lock().unwrap().clone();
+        // The user's turn begins a causal trace under its own id (decision D121): whatever it
+        // hands up, and whatever that starts, carries it.
+        let turn_id = new_turn_id();
+        if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
+            strip_tool_turns(&mut agent.messages);
+            trim_history(&mut agent.messages, self.history);
+            self.keep(&agent.messages);
+            // The chat model being down must not cost the user their request (principle B6):
+            // it goes up to the Principal as it was said.
+            let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
+            let conversation = conversation_slice(&self.live.conversation.lock().unwrap()).unwrap_or_default();
+            let activation = crate::principal::new_activation_id();
+            let trigger =
+                Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone()).with_trace(&turn_id);
+            let topic = trigger.topic();
+            self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
+            self.log_turn(
+                TurnRecord {
+                    trace_id: Some(turn_id.clone()),
+                    turn_id,
+                    origin: "userSay".into(),
+                    focus,
+                    user_text: Some(text.to_string()),
+                    recalled_memories: recalled,
+                    signals_fired: vec![SignalFired { topic, urgency: "normal".into(), activation_id: activation }],
+                    reply_text: format!("(the chat model failed: {error})"),
+                    ttft_ms,
+                    ..Default::default()
+                },
+                &added,
+                &seen,
+            );
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true });
+            return;
+        }
+        if let Some(portrait) = &self.portrait {
+            portrait.after_turn();
+        }
+        let reply = last.map(|a| a.text()).unwrap_or_default();
+        // A reply that was nothing but its marker still leaves a line in the history, so every
+        // provider reads one reply for each message.
+        if reply.trim().is_empty() && action != HandoffAction::None {
+            let placeholder = match action {
+                HandoffAction::Lookup => "(Looking it up.)",
+                _ => "(Handed to the Principal.)",
+            };
+            set_last_reply(&mut agent.messages, placeholder);
+        }
+        // Keep `[[PRINCIPAL]]` / `[[INTERRUPT]]` in Stage 1's own transcript so past handoffs
+        // stay positive examples for the model (decision D114). `MarkerFilter` already kept them
+        // off the stream, `turns.jsonl`, and `PulsePayload::Reply`, and `conversation_slice`
+        // strips them before the Principal or a lookup reads the transcript.
+        if let Some(marker) = action.principal_marker() {
+            append_marker(&mut agent.messages, marker);
+        }
+        strip_tool_turns(&mut agent.messages);
+        trim_history(&mut agent.messages, self.history);
+        self.keep(&agent.messages);
+        self.bus.publish(
+            PulseSource::module(CHAT_MODULE),
+            Some(pulse.clone()),
+            PulsePayload::Reply { text: reply.clone() },
+        );
+        let lookup = action == HandoffAction::Lookup;
+        if lookup {
+            self.live.lookup_aborted.store(false, Ordering::SeqCst);
+            self.live.lookup.store(true, Ordering::SeqCst);
+            self.pending_lookup = Some(LookupRequest {
+                parent_turn_id: turn_id.clone(),
+                user_text: text.to_string(),
+                opening: reply.clone(),
+                focus: focus.clone(),
+                pulse: pulse.clone(),
+            });
+        }
+        let urgency = match action {
+            HandoffAction::Principal { interrupt: true } => Some("interrupt"),
+            HandoffAction::Principal { interrupt: false } => Some("normal"),
+            _ => None,
+        };
+        let _ = self.out.send(ModuleEvent::Replied {
+            text: reply.clone(),
+            pulse: pulse.clone(),
+            signalled: urgency.is_some(),
+            lookup,
+            stimulus: false,
+        });
+        // The reply is out: now the Principal gets the request, with everything the user was
+        // told, chat's reply included. Its topic is the user's own words (decision D114).
+        let mut fired = Vec::new();
+        if let Some(urgency) = urgency {
+            let conversation = conversation_slice(&agent.messages).unwrap_or_default();
+            let trigger = Trigger::user_signal(text, urgency, conversation, gathered(&seen), focus.clone());
+            fired.push(self.signal(trigger.with_trace(&turn_id), &pulse));
+        }
+        self.log_turn(
+            TurnRecord {
+                trace_id: Some(turn_id.clone()),
+                turn_id,
+                origin: "userSay".into(),
+                focus,
+                user_text: Some(text.to_string()),
+                recalled_memories: recalled,
+                signals_fired: fired,
+                reply_text: reply,
+                ttft_ms,
+                ..Default::default()
+            },
+            &added,
+            &seen,
+        );
+    }
+
+    /// Hand the user's request to the Principal as a new activation of its own.
+    fn signal(&self, trigger: Trigger, pulse: &PulseId) -> SignalFired {
+        let activation = crate::principal::new_activation_id();
+        let topic = trigger.topic();
+        let urgency = match &trigger {
+            Trigger::UserSignal { urgency, .. } => urgency.clone(),
+            _ => "normal".into(),
+        };
+        self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
+        SignalFired { topic, urgency, activation_id: activation }
+    }
+
+    /// The lookup the first reply promised (decision D114): an agent of its own with every
+    /// read side by side, told what chat already said, whose reply goes out as a second one and
+    /// joins chat's history after the first. Its own steps never do. Ending with
+    /// `[[PRINCIPAL]]`, it hands the request up with what it read.
+    pub(super) async fn investigate(&mut self, chat: &mut Agent, lookup: &mut Agent, request: LookupRequest) {
+        let began = Instant::now();
+        *self.cause.lock().unwrap() = Some(request.pulse.clone());
+        let conversation = conversation_slice(&chat.messages).unwrap_or_default();
+        let status = self.runtime_status();
+        let opening = self.base_prompt.book.render(
+            "chat-lookup-opening",
+            &[("conversation", conversation.as_str()), ("status", &status), ("opening", request.opening.trim())],
+        );
+        let shown = Shown::new(format!("a lookup for the user: {}", clip(&request.user_text, 80)), None);
+        let (mut added, seen) = self.run_turn(lookup, vec![Message::user_text(opening)], &request.pulse, &shown).await;
+        self.live.lookup.store(false, Ordering::SeqCst);
+        let user_aborted = self.live.lookup_aborted.swap(false, Ordering::SeqCst);
+        if self.preempted.load(Ordering::SeqCst) {
+            // What had begun to show is not the answer: interfaces take it away (decision D101).
+            if shown.showed_text() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
+            return;
+        }
+        let ttft_ms = shown.ttft_ms(began);
+        // A lookup asks for no second one.
+        let action = match strip_reply(&mut added) {
+            HandoffAction::Lookup => HandoffAction::None,
+            other => other,
+        };
+        let last = added.iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => Some(a),
+            _ => None,
+        });
+        if user_aborted || last.is_some_and(|a| a.stop_reason == StopReason::Aborted) {
+            if shown.showed_text() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
+            let _ = self.out.send(ModuleEvent::Replied {
+                text: String::new(),
+                pulse: request.pulse.clone(),
+                signalled: false,
+                lookup: false,
+                stimulus: false,
+            });
+            return;
+        }
+        let record = |reply_text: String, signals_fired: Vec<SignalFired>| TurnRecord {
+            origin: "chatLookup".into(),
+            parent_turn_id: Some(request.parent_turn_id.clone()),
+            // A lookup is of the trace its turn began.
+            trace_id: Some(request.parent_turn_id.clone()),
+            focus: request.focus.clone(),
+            signals_fired,
+            reply_text,
+            ttft_ms,
+            ..Default::default()
+        };
+        if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
+            // The user was promised an answer (principle B6): the request goes up as it was said,
+            // with what the lookup read before it failed.
+            let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
+            let conversation = conversation_slice(&chat.messages).unwrap_or_default();
+            let trigger = Trigger::user_signal(
+                &request.user_text,
+                "normal",
+                conversation,
+                gathered(&seen),
+                request.focus.clone(),
+            );
+            let fired = self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse);
+            self.log_turn(record(format!("(the lookup failed: {error})"), vec![fired]), &added, &seen);
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true });
+            return;
+        }
+        let reply = last.map(|a| a.text()).unwrap_or_default();
+        let mut changed = false;
+        if !reply.trim().is_empty() {
+            append_to_last_reply(&mut chat.messages, reply.trim());
+            changed = true;
+        }
+        if let Some(marker) = action.principal_marker() {
+            append_marker(&mut chat.messages, marker);
+            changed = true;
+        }
+        if changed {
+            self.keep(&chat.messages);
+        }
+        self.bus.publish(
+            PulseSource::module(CHAT_MODULE),
+            Some(request.pulse.clone()),
+            PulsePayload::Reply { text: reply.clone() },
+        );
+        let urgency = match action {
+            HandoffAction::Principal { interrupt: true } => Some("interrupt"),
+            HandoffAction::Principal { interrupt: false } => Some("normal"),
+            _ => None,
+        };
+        let _ = self.out.send(ModuleEvent::Replied {
+            text: reply.clone(),
+            pulse: request.pulse.clone(),
+            signalled: urgency.is_some(),
+            lookup: false,
+            stimulus: false,
+        });
+        // What the lookup read goes up with the request, so the Principal never reads it again.
+        let mut fired = Vec::new();
+        if let Some(urgency) = urgency {
+            let conversation = conversation_slice(&chat.messages).unwrap_or_default();
+            let trigger =
+                Trigger::user_signal(&request.user_text, urgency, conversation, gathered(&seen), request.focus.clone());
+            fired.push(self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse));
+        }
+        self.log_turn(record(reply, fired), &added, &seen);
+    }
+
+    /// Tell the user what the Principal asked (decision D84), in chat's own words. The reply
+    /// streams as it is written once it is clearly not `SKIP` (decision D101); a `SKIP` shows
+    /// nothing. Returns the stimulus when a message of the user's stopped the turn.
+    pub(super) async fn convey(&mut self, agent: &mut Agent, stimulus: Stimulus) -> Option<Stimulus> {
+        let cause = self.bus.publish(
+            PulseSource::module(crate::principal::PRINCIPAL_MODULE),
+            None,
+            PulsePayload::Delegated { delivery: Delivery::Prompt, text: stimulus.headline.clone() },
+        );
+        *self.cause.lock().unwrap() = Some(cause.clone());
+        self.prepare(agent);
+        let before = agent.messages.clone();
+        let mut note =
+            Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
+        attach_status(&mut note, self.runtime_status());
+        let shown = Shown::new(format!("the Principal: {}", stimulus.headline), Some(Arc::default()));
+        let (mut added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
+        // A marker means nothing here: what the Principal sent is the Principal's already.
+        strip_reply(&mut added);
+        strip_reply(&mut agent.messages);
+        if self.preempted.load(Ordering::SeqCst) {
+            agent.messages = before;
+            // What had begun to show is not the reply: interfaces take it away (decision D101).
+            if shown.open() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
+            return Some(stimulus);
+        }
+        // A phrasing that failed leaves nothing behind, its note included (decision D104): a
+        // failed reply is never kept or sent again.
+        let failed = drop_failed_turn(&mut agent.messages);
+        if failed {
+            agent.messages = before;
+        }
+        strip_tool_turns(&mut agent.messages);
+        trim_history(&mut agent.messages, self.history);
+        self.keep(&agent.messages);
+        if failed {
+            let error = added
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::Assistant(a) => a.error_message.clone(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "unknown error".into());
+            self.log_turn(
+                TurnRecord {
+                    origin: "principalStimulus".into(),
+                    trace_id: stimulus.trace_id.clone(),
+                    stimulus: Some(stimulus),
+                    reply_text: format!("(the chat model failed: {error})"),
+                    ..Default::default()
+                },
+                &added,
+                &seen,
+            );
+            return None;
+        }
+        let reply = added
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::Assistant(a) if a.stop_reason != StopReason::Error => Some(a.text()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let skipped = reply.trim().is_empty()
+            || reply.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
+        self.log_turn(
+            TurnRecord {
+                origin: "principalStimulus".into(),
+                trace_id: stimulus.trace_id.clone(),
+                stimulus: Some(stimulus.clone()),
+                reply_text: reply.clone(),
+                skipped,
+                ..Default::default()
+            },
+            &added,
+            &seen,
+        );
+        if skipped {
+            return None;
+        }
+        // A short reply the gate held to the end (it might have been `SKIP`) goes out now.
+        if !shown.open() {
+            for event in seen {
+                self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
+                let _ = self.out.send(ModuleEvent::Chat { event });
+            }
+        }
+        let pulse = self.bus.publish(
+            PulseSource::module(CHAT_MODULE),
+            Some(cause),
+            PulsePayload::Reply { text: reply.clone() },
+        );
+        let _ =
+            self.out.send(ModuleEvent::Replied { text: reply, pulse, signalled: false, lookup: false, stimulus: true });
+        None
+    }
+
+    /// Append a turn's record to `chat/turns.jsonl`, its steps read from `seen`, scrubbed.
+    fn log_turn(&self, mut record: TurnRecord, added: &[Message], seen: &[AgentEvent]) {
+        if record.turn_id.is_empty() {
+            record.turn_id = new_turn_id();
+        }
+        record.at = chrono::Utc::now().to_rfc3339();
+        record.take_steps(added, seen);
+        super::log::append(&self.paths, &self.scrubber, &record);
+    }
+}
+
+/// Approvals and alerts the status shows, at most.
+const STATUS_APPROVALS: usize = 5;
+const STATUS_ALERTS: usize = 3;
+
+impl Module {
+    /// Write chat's history for the worker's current session; a failure is recorded, not raised.
+    fn keep(&self, messages: &[Message]) {
+        if let Err(error) = write_history(&self.history_dir, &self.worker.session_id(), messages) {
+            self.inspector.record(CHAT_MODULE, json!({ "historyNotKept": error.to_string() }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stimulus's reply is held only while it could still be `SKIP` (decision D101).
+    #[test]
+    fn a_reply_is_held_only_while_it_may_be_skip() {
+        for held in ["", "  ", "\n", "S", "sk", "SKI", "SKIP", "SKIP.", " (skip)"] {
+            assert!(may_be_skip(held), "{held:?}");
+        }
+        for shown in ["T", "The", "Sure", "Skipping the", "SKIP but", "skip it now", "Hi", "SKIPPED"] {
+            assert!(!may_be_skip(shown), "{shown:?}");
+        }
+    }
+}

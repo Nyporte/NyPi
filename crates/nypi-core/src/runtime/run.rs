@@ -634,36 +634,4 @@ impl Runtime {
         }
         added
     }
-
-    /// Compact when the context is nearly full. True when an abort stopped it.
-    async fn compact_if_needed(&mut self, reason: &str, sink: &RuntimeSink) -> bool {
-        let tokens = compaction::context_tokens(&self.agent.messages);
-        if !compaction::should_compact(tokens, &self.agent.config.model, &self.settings.compaction) {
-            return false;
-        }
-        // `compact` opens its abort scope first, so this is its own, never a stale one.
-        self.compact(reason, sink).await.is_err() && self.agent.abort_signal().is_cancelled()
-    }
-
-    /// Summarize older history now. Errors are reported as alerts and returned.
-    pub async fn compact(&mut self, reason: &str, sink: &RuntimeSink) -> anyhow::Result<()> {
-        let abort = self.agent.new_abort_scope();
-        let messages = self
-            .compactor()
-            .compact(&self.agent.config, &self.settings.compaction, &self.settings.retry, reason, sink, abort)
-            .await?;
-        self.agent.messages = messages;
-        Ok(())
-    }
-
-    pub(super) fn compactor(&self) -> Compactor {
-        Compactor {
-            session: self.session.clone(),
-            inspector: self.inspector.clone(),
-            bus: self.bus.clone(),
-            board: self.board.clone(),
-            compacted: self.compacted.clone(),
-            prompts: crate::prompt_book::PromptBook::new(&self.paths),
-        }
-    }
 }

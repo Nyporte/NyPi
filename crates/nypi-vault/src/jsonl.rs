@@ -7,6 +7,11 @@
 //! what was appended to the file since the last one. It follows the file, not this process's
 //! own writes, so it stays right when another process appends too (a terminal with a session of
 //! its own, `nypi rate`), and it starts over when the file is not the one it was reading.
+//!
+//! A fold outlives the handles on it, since stores are made anew where they are used and the
+//! next one should not read the log from the start again; but a process keeps no fold for good
+//! (decision D124). One nobody holds is let go when its log's folder is gone (a home that was
+//! removed, a test's temporary one), and beyond `IDLE_FOLDS` of them the least recently used go.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -14,7 +19,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub fn append(path: &Path, event: &impl serde::Serialize) -> std::io::Result<()> {
     append_all(path, std::slice::from_ref(event))
@@ -123,8 +128,39 @@ impl<S: Default> Fold<S> {
     }
 }
 
-/// Every fold of this process, by the state it folds to and the file it follows.
-type Folds = HashMap<(TypeId, PathBuf), Arc<dyn Any + Send + Sync>>;
+/// Folds nobody holds that a process keeps for the next reader of their logs, at most.
+const IDLE_FOLDS: usize = 64;
+
+/// Every fold of this process, by the state it folds to and the file it follows, with when it
+/// was last asked for.
+#[derive(Default)]
+struct Folds {
+    entries: HashMap<(TypeId, PathBuf), (Arc<dyn Any + Send + Sync>, u64)>,
+    clock: u64,
+}
+
+static FOLDS: Mutex<Option<Folds>> = Mutex::new(None);
+
+impl Folds {
+    /// Let go of the folds nobody holds whose log's folder is gone, then of the least recently
+    /// used beyond `IDLE_FOLDS`. A fold someone holds is kept whatever happened to its file.
+    fn reclaim(&mut self) {
+        let idle = |fold: &Arc<dyn Any + Send + Sync>| Arc::strong_count(fold) == 1;
+        self.entries.retain(|(_, path), (fold, _)| !idle(fold) || path.parent().is_some_and(Path::exists));
+        let mut unheld: Vec<(u64, (TypeId, PathBuf))> = self
+            .entries
+            .iter()
+            .filter(|(_, (fold, _))| idle(fold))
+            .map(|(key, (_, used))| (*used, key.clone()))
+            .collect();
+        if unheld.len() > IDLE_FOLDS {
+            unheld.sort();
+            for (_, key) in unheld.into_iter().rev().skip(IDLE_FOLDS) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
 
 /// A handle on the fold of one log. Every handle of the same state type on the same path in this
 /// process shares one fold, so a store made anew at each call site still reads only what is new.
@@ -135,12 +171,21 @@ pub struct Folded<S> {
 
 impl<S: Default + Send + 'static> Folded<S> {
     pub fn shared(path: &Path) -> Self {
-        static FOLDS: OnceLock<Mutex<Folds>> = OnceLock::new();
-        let mut folds = FOLDS.get_or_init(Default::default).lock().unwrap();
-        let entry = folds
-            .entry((TypeId::of::<S>(), path.to_path_buf()))
-            .or_insert_with(|| Arc::new(Mutex::new(Fold::<S>::new())) as Arc<dyn Any + Send + Sync>);
+        let mut table = FOLDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let folds = table.get_or_insert_with(Folds::default);
+        folds.clock += 1;
+        let (clock, key) = (folds.clock, (TypeId::of::<S>(), path.to_path_buf()));
+        let made = !folds.entries.contains_key(&key);
+        let (entry, used) = folds
+            .entries
+            .entry(key)
+            .or_insert_with(|| (Arc::new(Mutex::new(Fold::<S>::new())) as Arc<dyn Any + Send + Sync>, clock));
+        *used = clock;
         let fold = entry.clone().downcast::<Mutex<Fold<S>>>().expect("one state type per key");
+        // Only a new fold grows the table, so only then is what it no longer needs let go.
+        if made {
+            folds.reclaim();
+        }
         Folded { path: path.to_path_buf(), fold }
     }
 
@@ -156,6 +201,54 @@ impl<S: Default + Send + 'static> Folded<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether this process keeps a fold of `S` for the log at `path`.
+    fn kept<S: 'static>(path: &Path) -> bool {
+        let table = FOLDS.lock().unwrap();
+        table.as_ref().is_some_and(|folds| folds.entries.contains_key(&(TypeId::of::<S>(), path.to_path_buf())))
+    }
+
+    /// A fold outlives its handles, so the next store reads only what is new; it is let go
+    /// once its log's folder is gone, or when too many nobody holds pile up (decision D124).
+    #[test]
+    fn a_fold_outlives_its_handles_but_not_its_home() {
+        type Count = Vec<(u64, String)>;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        write(&path, b"one\ntwo\n");
+        let taken = std::sync::atomic::AtomicUsize::new(0);
+        let read = |folded: &Folded<Count>| {
+            folded.read(
+                |state, line, order| {
+                    taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    state.push((order, line.to_string()))
+                },
+                |state| state.len(),
+            )
+        };
+        assert_eq!(read(&Folded::shared(&path)), 2);
+        assert_eq!(read(&Folded::shared(&path)), 2, "a new handle after the last one went");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2, "nothing was read twice");
+
+        // A home removed takes its idle folds with it; one still held stays.
+        let gone = tempfile::tempdir().unwrap();
+        let (idle, held_path) = (gone.path().join("idle.jsonl"), gone.path().join("held.jsonl"));
+        drop(Folded::<Count>::shared(&idle));
+        let held = Folded::<Count>::shared(&held_path);
+        drop(gone);
+        drop(Folded::<Count>::shared(&dir.path().join("another.jsonl")));
+        assert!(!kept::<Count>(&idle), "its folder is gone and nobody holds it");
+        assert!(kept::<Count>(&held_path), "held, whatever happened to its file");
+        drop(held);
+
+        // Too many idle folds: the least recently used go first.
+        let first = dir.path().join("first.jsonl");
+        drop(Folded::<Count>::shared(&first));
+        for n in 0..IDLE_FOLDS + 8 {
+            drop(Folded::<Count>::shared(&dir.path().join(format!("f{n}.jsonl"))));
+        }
+        assert!(!kept::<Count>(&first), "the oldest idle fold went");
+    }
 
     /// The lines of a log, with the place each had.
     fn lines(folded: &Folded<Vec<(u64, String)>>) -> Vec<(u64, String)> {
