@@ -3,9 +3,58 @@
 import { useEffect, useRef } from "react";
 import { useBoard } from "@/store";
 import { get, hello } from "./client";
-import type { ChatView, LiveEvent, Now } from "./types";
+import type { LiveEvent, Now } from "./types";
 
 const EVENTS = ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd"] as const;
+
+/** The conversation's length as the stream sends it (`CHAT_TURNS` on the board): one length
+ * everywhere, so a read and the stream never swap 120 turns for 200 and back. */
+export const CHAT_TURNS = 200;
+
+/** Events that arrived since the last frame, taken in together: React draws once per frame, not
+ * once per piece of a reply. */
+let queued: LiveEvent[] = [];
+let waiting = false;
+
+function enqueue(event: LiveEvent): void {
+  queued.push(event);
+  if (waiting) return;
+  waiting = true;
+  let frame = 0;
+  let timer = 0;
+  const flush = () => {
+    if (!waiting) return;
+    waiting = false;
+    cancelAnimationFrame(frame);
+    window.clearTimeout(timer);
+    const events = queued;
+    queued = [];
+    for (const e of events) takeLive(e);
+  };
+  // The next frame, or a timer if frames do not come: a hidden tab gets none, and a window that
+  // is covered may get them only now and then while the page still counts as visible.
+  if (!document.hidden) frame = requestAnimationFrame(flush);
+  timer = window.setTimeout(flush, document.hidden ? 250 : 100);
+}
+
+/** Read the flights again after a piece went missing, at most once a second. */
+let resyncing = false;
+function resync(): void {
+  if (resyncing) return;
+  resyncing = true;
+  window.setTimeout(() => {
+    void get<Now>("/api/now")
+      .then((now) => {
+        const board = useBoard.getState();
+        for (const live of [now.planes?.chat.live, now.planes?.principal.live]) if (live) board.takePlane(live);
+      })
+      .catch(() => {})
+      .finally(() => {
+        resyncing = false;
+      });
+  }, 300);
+}
+useBoard.setState({ onGap: resync });
 
 function parse(data: unknown): LiveEvent | null {
   if (typeof data !== "string") return null;
@@ -43,19 +92,11 @@ export function takeLive(event: LiveEvent): void {
   }
 }
 
-export async function refresh(): Promise<void> {
-  const board = useBoard.getState();
-  const [now, chat] = await Promise.allSettled([get<Now>("/api/now"), get<ChatView>("/api/chat?limit=120")]);
-  if (now.status === "fulfilled") board.setNow(now.value);
-  if (chat.status === "fulfilled") board.setChat(chat.value);
-}
-
 /** The app's one stream. Returns how to close it (only when the page itself goes). */
 export function openRootStream(): () => void {
   let source: EventSource | null = null;
   let retry: number | undefined;
   let closed = false;
-  let opened = false;
   let backoff = 1000;
 
   const connect = () => {
@@ -64,15 +105,14 @@ export function openRootStream(): () => void {
     for (const name of EVENTS) {
       source.addEventListener(name, (e) => {
         const event = parse((e as MessageEvent).data);
-        if (event) takeLive(event);
+        if (event) enqueue(event);
       });
     }
     source.onopen = () => {
       backoff = 1000;
       useBoard.getState().setConn("live");
-      // A reconnect may have missed turns and steps: read them again.
-      if (opened) void refresh();
-      opened = true;
+      // The stream sends the home screen, the flights, and the conversation as it opens: a
+      // reconnect needs no second read racing it.
     };
     source.onerror = () => {
       useBoard.getState().setConn("down");

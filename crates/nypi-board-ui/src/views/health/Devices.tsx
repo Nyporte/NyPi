@@ -5,7 +5,7 @@ import { Laptop, MonitorSmartphone, Server, Smartphone } from "lucide-react";
 import { useBoard } from "@/store";
 import { ago, shortModel } from "@/lib/format";
 import { NeedsYou } from "@/components/needs/NeedsYou";
-import { Empty, SectionTitle } from "@/components/ui";
+import { Empty, SectionTitle, Skeleton } from "@/components/ui";
 import { stepWords } from "@/lib/derive";
 
 function DeviceIcon({ kind, system }: { kind: string; system: string }) {
@@ -21,6 +21,9 @@ export function Devices() {
   const inbox = useBoard((s) => s.now?.inbox);
   const processes = useBoard((s) => s.now?.processes);
   const joins = (inbox ?? []).filter((i) => i.kind === "join");
+  // Before the live stream's first word, nothing is known: not "only this computer".
+  const known = useBoard((s) => s.now !== null);
+  if (!known) return <Skeleton lines={8} />;
   return (
     <div className="space-y-10">
       {joins.length > 0 && (
@@ -37,13 +40,13 @@ export function Devices() {
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {devices.map((d) => (
-              <article key={d.name} className="rounded-[16px] border bg-raised p-5 shadow-soft">
+              <article key={d.name} className="rounded-lg border bg-raised p-5 shadow-soft">
                 <div className="flex items-start gap-3">
-                  <span className="grid h-10 w-10 shrink-0 place-items-center rounded-[12px] bg-sunken text-ink-2">
+                  <span className="grid h-10 w-10 shrink-0 place-items-center rounded-md bg-sunken text-ink-2">
                     <DeviceIcon kind={d.kind} system={d.system} />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[15px] font-medium text-ink">{d.name}</p>
+                    <p className="truncate text-md font-medium text-ink">{d.name}</p>
                     <p className="truncate text-xs text-ink-3">{[d.system, d.version && `NyPi ${d.version}`].filter(Boolean).join(" · ") || "A browser"}</p>
                   </div>
                   <span className={clsx("inline-flex items-center gap-1.5 text-2xs font-medium", d.connected ? "text-ok" : "text-ink-3")}>
@@ -89,7 +92,7 @@ export function Devices() {
         {!processes?.length ? (
           <Empty compact title="No NyPi process is connected" />
         ) : (
-          <div className="overflow-x-auto rounded-[14px] border bg-raised shadow-soft">
+          <div className="overflow-x-auto rounded-lg border bg-raised shadow-soft">
             <table className="num w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b text-left text-2xs text-ink-3">
@@ -104,11 +107,11 @@ export function Devices() {
                 {processes.map((p) => (
                   <tr key={p.id}>
                     <td className="px-5 py-2.5">
-                      <span className="font-mono text-[12.5px] text-ink">{p.id}</span>
+                      <span className="font-mono text-xs text-ink">{p.id}</span>
                       <span className="ml-2 text-2xs text-ink-3">pid {p.pid}</span>
                     </td>
                     <td className="px-3 py-2.5 text-ink-2">{p.frontEnd}</td>
-                    <td className="px-3 py-2.5 font-mono text-[12px] text-ink-2">{shortModel(p.model)}</td>
+                    <td className="px-3 py-2.5 font-mono text-xs text-ink-2">{shortModel(p.model)}</td>
                     <td className="max-w-[280px] truncate px-3 py-2.5 text-ink-2">{p.task ? `${stepWords(p.step)} · ${p.task.goal}` : stepWords(p.step)}</td>
                     <td className="px-5 py-2.5 text-right text-ink-3">{ago(p.connectedAt)}</td>
                   </tr>

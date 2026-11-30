@@ -139,6 +139,7 @@ impl Runtime {
     /// Record intent before the run starts (principle B6): the task exists before its effects.
     pub(super) fn begin_task(&mut self, text: &str, pulse: &PulseId, sink: &RuntimeSink) -> Option<TaskId> {
         let id = self.next_task.take().unwrap_or_else(ledger::new_task_id);
+        let title = ledger::short_title(self.next_title.take().as_deref().unwrap_or(text));
         *self.goal.lock().unwrap() = text.to_string();
         self.turns.store(0, std::sync::atomic::Ordering::SeqCst);
         self.compacted.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -161,26 +162,27 @@ impl Runtime {
         drop(session);
         let running =
             LedgerEvent::State { task: id.clone(), at: ledger::now(), state: TaskState::Running, note: String::new() };
-        if let Err(error) = self.ledger.append(&created).and_then(|_| self.ledger.append(&running)) {
-            self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
-            return None;
-        }
+        let mut events =
+            vec![created, running, LedgerEvent::Titled { task: id.clone(), at: ledger::now(), title: title.clone() }];
         // The task's notes are found from its record (decision D79).
         if let Some(workspace) = self.workspace() {
-            let linked = LedgerEvent::Workspace { task: id.clone(), at: ledger::now(), workspace };
-            let _ = self.ledger.append(&linked);
+            events.push(LedgerEvent::Workspace { task: id.clone(), at: ledger::now(), workspace });
         }
         // And the goal it serves, with the activation that started it (decision D85).
         if let (goal, activation) = self.campaign()
             && (goal.is_some() || activation.is_some())
         {
-            let _ =
-                self.ledger.append(&LedgerEvent::Campaign { task: id.clone(), at: ledger::now(), goal, activation });
+            events.push(LedgerEvent::Campaign { task: id.clone(), at: ledger::now(), goal, activation });
+        }
+        // One write and one sync for the task's start, before its first model call (D120).
+        if let Err(error) = self.ledger.append_all(&events) {
+            self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
+            return None;
         }
         *self.task.lock().unwrap() = Some(id.clone());
         self.report_task(Some(crate::board_link::LinkTask {
             id: id.0.clone(),
-            goal: ledger::excerpt(text),
+            goal: title,
             pulse: Some(pulse.0.clone()),
         }));
         Some(id)
@@ -275,7 +277,7 @@ impl Runtime {
         *self.task.lock().unwrap() = Some(id.clone());
         self.report_task(Some(crate::board_link::LinkTask {
             id: id.0.clone(),
-            goal: record.goal.clone(),
+            goal: record.title(),
             pulse: Some(pulse.0.clone()),
         }));
         self.inspector.set_cause(Some(pulse.clone()));

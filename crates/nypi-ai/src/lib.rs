@@ -16,5 +16,5 @@ pub mod types;
 
 pub use event::{EventReceiver, EventSender, MessageBuilder, StreamEvent};
 pub use models::{Api, Model, ModelRegistry, ThinkingLevel};
-pub use provider::{StreamFn, StreamOptions, complete, default_stream_fn, requested_max_tokens, stream};
+pub use provider::{StreamFn, StreamOptions, complete, default_stream_fn, requested_max_tokens, stream, warm};
 pub use types::*;

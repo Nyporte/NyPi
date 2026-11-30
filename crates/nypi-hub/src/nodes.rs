@@ -238,6 +238,21 @@ impl Nodes {
         ACP_RECONNECT_GRACE.min(self.lease)
     }
 
+    /// Returns once `device` has been off every link for longer than the grace period: a link
+    /// replaced by another, or back within the grace, keeps it waiting.
+    async fn away_past_grace(&self, device: &str) {
+        loop {
+            match self.get(device).filter(|node| !node.gone.is_cancelled()) {
+                Some(link) => link.gone.cancelled().await,
+                None => {
+                    if self.link_within(device, self.grace()).await.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Say `message` to `device` over the link it is on now, waiting a little for one.
     async fn tell(&self, device: &str, message: ToNode) -> bool {
         match self.link_within(device, self.grace()).await {
@@ -277,16 +292,25 @@ impl Nodes {
             self.acp.lock().unwrap().remove(&id);
             return Err(format!("{device} is not connected"));
         }
-        let started = match tokio::time::timeout(ACP_OPEN_WAIT, answer).await {
-            Ok(Ok(started)) => started,
-            Ok(Err(_)) => Err("the node did not say whether the harness started".to_string()),
-            Err(_) => Err(format!("the harness did not start within {} s", ACP_OPEN_WAIT.as_secs())),
+        // A device that stays away while its harness starts will not say so: no waiting out the
+        // whole start time for it.
+        let started = tokio::select! {
+            answer = tokio::time::timeout(ACP_OPEN_WAIT, answer) => match answer {
+                Ok(Ok(started)) => started,
+                Ok(Err(_)) => Err("the node did not say whether the harness started".to_string()),
+                Err(_) => Err(format!("the harness did not start within {} s", ACP_OPEN_WAIT.as_secs())),
+            },
+            _ = self.away_past_grace(device) => Err(format!("{device} disconnected while the harness was starting")),
         };
         let mcp_server = match started {
             Ok(server) => server,
             Err(why) => {
                 self.acp.lock().unwrap().remove(&id);
-                self.tell(device, ToNode::AcpClose { id }).await;
+                // Only over a link it is on now: one that comes back later has its harness closed
+                // when the unknown session speaks (`deliver_acp`).
+                if let Some(node) = self.get(device) {
+                    let _ = node.to_node.send(ToNode::AcpClose { id });
+                }
                 return Err(why);
             }
         };
@@ -1024,6 +1048,66 @@ mod tests {
                 killer: None,
             })
         }
+    }
+
+    /// A harness that never says it started.
+    struct SilentHost;
+
+    #[async_trait]
+    impl nypi_node::HarnessHost for SilentHost {
+        fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+            EchoHost.declarations()
+        }
+
+        async fn spawn(
+            &self,
+            _agent: &str,
+            _cwd: &str,
+            _task: Option<&str>,
+        ) -> Result<nypi_node::HarnessProcess, String> {
+            std::future::pending().await
+        }
+    }
+
+    /// A device that goes away for good while its harness starts ends the open once the grace
+    /// period is over, not when the whole start time (`ACP_OPEN_WAIT`) runs out (decision D111).
+    #[tokio::test]
+    async fn opening_a_session_fails_soon_when_its_device_goes_away_for_good() {
+        use nypi_core::place::DeviceLookup;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let socket = home.path().join("n.sock");
+        let nodes = Nodes::open_with(&paths, Duration::from_millis(300));
+        assert_eq!(nodes.grace(), Duration::from_millis(300));
+        tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+        let device = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let at = socket.clone();
+        device.spawn(async move {
+            let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(SilentHost)));
+            let (read, write) = dial(&at).await.unwrap().into_split();
+            nypi_node::link::serve(node, read, write).await
+        });
+        until("the node is registered", || nodes.get("vps").is_some()).await;
+        let link = nodes.node("vps").unwrap();
+        let request = nypi_node::AcpOpenRequest {
+            session_id: "a-2".into(),
+            agent: "agy".into(),
+            cwd: "/srv/app".into(),
+            task: None,
+            fabric_server_name: None,
+            fabric_transport: None,
+        };
+        let opening = tokio::spawn(async move { link.open_acp(request).await.map(|_| ()) });
+        until("the session is registered", || nodes.acp.lock().unwrap().contains_key("a-2")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = tokio::time::Instant::now();
+        device.shutdown_background();
+        let refused = tokio::time::timeout(Duration::from_secs(10), opening).await.expect("well under 90 s").unwrap();
+        let why = refused.unwrap_err();
+        assert!(why.contains("vps disconnected while the harness was starting"), "{why}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!nodes.acp.lock().unwrap().contains_key("a-2"), "the session is let go");
     }
 
     /// A harness on another device (decision D110): the node says it hosts one, a session's lines

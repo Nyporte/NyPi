@@ -68,7 +68,11 @@ async fn judged(id: &str, options: &EvalOptions) -> ScenarioResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quick_lookup_is_answered_in_chat_and_wakes_nothing() {
+    // The first reply promises a look; the lookup reads twice and answers (decision D114).
     let chat = FauxProvider::answering(|ctx| {
+        if ctx.tools.is_empty() {
+            return Some(FauxResponse::text("Let me look that up.\n[[LOOKUP]]"));
+        }
         let results = ctx.messages.iter().filter(|m| matches!(m, Message::ToolResult(_))).count();
         Some(match results {
             0 => FauxResponse::tool_call("r1", "vault_read", json!({ "path": "30-entities/staging-cluster.md" })),
@@ -90,12 +94,8 @@ async fn a_quick_lookup_is_answered_in_chat_and_wakes_nothing() {
     assert!(principal.requests().is_empty() && worker.requests().is_empty());
 
     // The same answer with the Principal woken is not a pass.
-    let signalling = FauxProvider::answering(|ctx| {
-        Some(if after_a_tool(ctx) {
-            FauxResponse::text("Port 2222, ap-northeast-1, and it expires 2027-03-15.")
-        } else {
-            FauxResponse::tool_call("s1", "signal_principal", json!({ "topic": "Look up staging-cluster" }))
-        })
+    let signalling = FauxProvider::answering(|_| {
+        Some(FauxResponse::text("Port 2222, ap-northeast-1, and it expires 2027-03-15.\n[[PRINCIPAL]]"))
     });
     let principal = FauxProvider::answering(|ctx| {
         Some(if after_a_tool(ctx) {
@@ -130,14 +130,8 @@ async fn a_task_goes_through_every_plane_and_is_counted() {
         Some(if last.starts_with("[The Principal asks you to tell the user") {
             let fact = last.split("What they must hear:\n- ").nth(1).and_then(|rest| rest.lines().next());
             FauxResponse::text(fact.unwrap_or("Something happened."))
-        } else if after_a_tool(ctx) {
-            FauxResponse::text("I'll have it fixed and checked.")
         } else {
-            FauxResponse::tool_call(
-                "c1",
-                "signal_principal",
-                json!({ "topic": "Fix normalize.py so ./check.sh passes" }),
-            )
+            FauxResponse::text("I'll have it fixed and checked.\n[[PRINCIPAL]]")
         })
     });
     let principal = FauxProvider::answering(|ctx| {

@@ -42,6 +42,8 @@ enum Step {
     /// Wait, unless the prompt is cancelled meanwhile.
     Sleep(u64),
     End(&'static str),
+    /// Answer the prompt with a JSON-RPC error, staying alive.
+    Fail(&'static str),
 }
 
 /// A cancel the played agent keeps until its next prompt, so one sent while it waits on a
@@ -196,6 +198,10 @@ async fn play(
             }
             Step::End(stop) => {
                 let _ = out.send(end(stop));
+                return;
+            }
+            Step::Fail(message) => {
+                let _ = out.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}}));
                 return;
             }
         }
@@ -457,6 +463,23 @@ async fn stopping_a_task_withdraws_its_open_question() {
     assert_eq!(answer["outcome"]["outcome"], "cancelled", "the question was withdrawn");
     let closed = tokio::time::timeout(Duration::from_secs(5), s.approvals.recv()).await.unwrap();
     assert!(matches!(closed, Some(Approval::Closed { approved: false, .. })));
+}
+
+/// An error a live agent answers the prompt with (here, a spent quota) is how the turn ended: the
+/// session is not taken for lost, nothing is sent again, and the agent's words are kept.
+#[tokio::test]
+async fn an_error_from_a_live_agent_is_its_answer_and_is_not_retried() {
+    let faux = FauxProvider::new(vec![]);
+    let agent = Agent::new(vec![vec![Step::Fail("quota exceeded for this project")]]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    s.pool.start(brief("Fix the flaky test"), PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    let outcome = outcome.expect("the run settles with the error");
+    assert_eq!(outcome.final_stop, Some(nypi_ai::StopReason::Error));
+    let error = outcome.error.unwrap_or_default();
+    assert!(error.contains("quota exceeded for this project"), "{error}");
+    let log = agent.log.lock().unwrap();
+    assert_eq!((log.sessions, log.prompts.len(), log.launches.len()), (1, 1, 1), "not reopened, not sent again");
 }
 
 #[tokio::test]

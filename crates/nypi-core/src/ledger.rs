@@ -194,6 +194,12 @@ pub enum LedgerEvent {
         at: String,
         workspace: String,
     },
+    /// The task's name in lists: a few words, the Principal's when it gave one (decision D116).
+    Titled {
+        task: TaskId,
+        at: String,
+        title: String,
+    },
     /// The goal the task serves and the Principal's activation that started it (decision D85).
     Campaign {
         task: TaskId,
@@ -238,6 +244,7 @@ impl LedgerEvent {
             | LedgerEvent::State { task, .. }
             | LedgerEvent::Waiting { task, .. }
             | LedgerEvent::Workspace { task, .. }
+            | LedgerEvent::Titled { task, .. }
             | LedgerEvent::Campaign { task, .. }
             | LedgerEvent::Heartbeat { task, .. }
             | LedgerEvent::ToolStarted { task, .. }
@@ -434,9 +441,19 @@ pub struct TaskRecord {
     pub goal_id: Option<String>,
     /// The Principal's activation (`a-…`) that started it.
     pub spawned_by_activation: Option<String>,
+    /// Its name in lists, when one was recorded; `title()` makes one from the goal otherwise.
+    pub title: Option<String>,
 }
 
 impl TaskRecord {
+    /// The task's name in lists: its recorded title, else a few words of its goal (older tasks).
+    pub fn title(&self) -> String {
+        match &self.title {
+            Some(title) if !title.trim().is_empty() => title.clone(),
+            _ => short_title(&self.goal),
+        }
+    }
+
     /// Not finished, and its process is gone: the task was cut off. A task that waits for the
     /// user or for a schedule has no process by design.
     pub fn is_interrupted(&self) -> bool {
@@ -483,6 +500,132 @@ pub fn excerpt(text: &str) -> String {
     format!("{}…", text.chars().take(EXCERPT_CHARS).collect::<String>())
 }
 
+/// How wide a task's name may be, a CJK character counting two: one line of a list.
+const TITLE_WIDTH: usize = 48;
+
+/// The first words of paragraphs the harness puts before a task's own text: a coding agent's
+/// envelope (`worker-agy-envelope`) and a fired schedule's note (nypi-hub's scheduler).
+const STANDING_OPENINGS: &[&str] = &["You are carrying out a task for the user", "This task was scheduled ("];
+
+/// Words in a task's text that say how it is to be done, not what it is: left out of its name.
+const HOW_WORDS: &[&str] =
+    &["fast", "quick", "quickly", "strictly", "single-step", "comprehensive", "proactively", "thoroughly", "precise"];
+
+/// A task's name for lists, made from its text (decision D116): the task's first paragraph (past
+/// a coding agent's standing preamble and a `Topic:` label), its first sentence, at most one
+/// line wide, cut at a word, with no "please" and no closing full stop. The Principal's own title
+/// goes through it too, so a long one is cut the same way.
+pub fn short_title(text: &str) -> String {
+    let paragraph = text
+        .trim()
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty() && !STANDING_OPENINGS.iter().any(|opening| p.starts_with(opening)))
+        .unwrap_or_default();
+    let paragraph = paragraph.strip_prefix("Topic:").unwrap_or(paragraph).trim();
+    let first_line = paragraph.lines().next().unwrap_or_default();
+    // A path or an aside in brackets is detail, not the name.
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for ch in first_line.chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' if depth > 0 => depth -= 1,
+            _ if depth == 0 => plain.push(ch),
+            _ => {}
+        }
+    }
+    // `/a/long/path` names its last part; words that say how, not what, go.
+    let words: Vec<String> = plain
+        .split_whitespace()
+        .filter_map(|word| {
+            let bare = word.trim_matches('`');
+            let path = (word.starts_with('`') && bare.contains('/')) || bare.starts_with('/') || bare.starts_with("~/");
+            let named = if path && bare.len() > 1 {
+                let tail = bare.trim_end_matches('/').rsplit('/').next().unwrap_or(bare);
+                word.replace(bare, tail).replace('`', "")
+            } else {
+                word.replace('`', "")
+            };
+            let key = named.trim_end_matches(',').to_lowercase();
+            (!HOW_WORDS.contains(&key.as_str())).then_some(named)
+        })
+        .collect();
+    let mut line = words.join(" ").replace(" ,", ",").replace(" :", ":").replace(",,", ",");
+    line = line.trim_start_matches(['#', '-', '*', '>', '[', ' ']).to_string();
+    for filler in ["Please ", "please ", "Can you ", "Could you ", "请帮我", "帮我", "请"] {
+        if let Some(rest) = line.strip_prefix(filler) {
+            line = rest.to_string();
+            break;
+        }
+    }
+    // The first sentence: a full stop followed by a space (not one inside `1.5` or `a.rs`), or
+    // a CJK one anywhere.
+    let mut end = line.len();
+    for (at, ch) in line.char_indices() {
+        let next = line[at + ch.len_utf8()..].chars().next();
+        let ends = match ch {
+            '。' | '？' | '！' | '；' | '\n' => true,
+            '.' | '?' | '!' | ';' => next.is_none_or(char::is_whitespace),
+            _ => false,
+        };
+        if ends && at > 0 {
+            end = at;
+            break;
+        }
+    }
+    let sentence = line[..end].trim().trim_end_matches([':', ',', '，', '：', ' ']);
+    let mut title = fit(sentence, TITLE_WIDTH);
+    if let Some(first) = title.chars().next()
+        && first.is_lowercase()
+    {
+        title = first.to_uppercase().chain(title.chars().skip(1)).collect();
+    }
+    title
+}
+
+/// `text` cut to `width` (a wide character counting two): at the last clause that fits when
+/// that keeps most of it, else at the last word, with `…`.
+fn fit(text: &str, width: usize) -> String {
+    let wide = |c: char| if c as u32 >= 0x2E80 { 2 } else { 1 };
+    let measure = |s: &str| s.chars().map(wide).sum::<usize>();
+    if measure(text) <= width {
+        return text.to_string();
+    }
+    let clause = text
+        .char_indices()
+        .filter(|(at, ch)| {
+            matches!(ch, '，' | '、' | '：') || (matches!(ch, ',' | ':') && text[at + 1..].starts_with(' '))
+        })
+        .map(|(at, _)| at)
+        .take_while(|at| measure(&text[..*at]) <= width)
+        .last();
+    if let Some(at) = clause
+        && measure(&text[..at]) * 2 >= width
+    {
+        return text[..at].trim_end().to_string();
+    }
+    let mut used = 0;
+    let mut cut = 0;
+    let mut last_space = None;
+    for (at, ch) in text.char_indices() {
+        used += wide(ch);
+        if used > width - 1 {
+            break;
+        }
+        if ch == ' ' {
+            last_space = Some(at);
+        }
+        cut = at + ch.len_utf8();
+    }
+    // At a word, unless that would leave too little (CJK has no spaces).
+    let cut = match last_space {
+        Some(space) if space * 2 >= cut => space,
+        _ => cut,
+    };
+    format!("{}…", text[..cut].trim_end_matches([' ', ',', '，', ':', '：', '-']))
+}
+
 impl Ledger {
     pub fn new(path: PathBuf) -> Self {
         let tasks = crate::jsonl::Folded::shared(&path);
@@ -496,8 +639,20 @@ impl Ledger {
     /// Append one event and sync it to disk before returning. Each event is a single write of
     /// one line, so processes sharing the file (bridge and terminal) do not interleave lines.
     pub fn append(&self, event: &LedgerEvent) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(event).map_err(std::io::Error::other)?;
-        line.push(b'\n');
+        self.append_all(std::slice::from_ref(event))
+    }
+
+    /// Append several events as one write and one sync (decision D120): a task's start is up to
+    /// five events, and a sync on this Mac costs milliseconds each.
+    pub fn append_all(&self, events: &[LedgerEvent]) -> std::io::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut line = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut line, event).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+        }
         let _guard = self.write.lock().unwrap();
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -604,6 +759,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 waits: None,
                 goal_id: None,
                 spawned_by_activation: None,
+                title: None,
             },
         );
         return;
@@ -634,6 +790,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.waits = on;
         }
         LedgerEvent::Workspace { workspace, .. } => record.workspace = Some(workspace),
+        LedgerEvent::Titled { title, .. } => record.title = Some(title),
         LedgerEvent::Campaign { goal, activation, .. } => {
             record.goal_id = goal.or(record.goal_id.take());
             record.spawned_by_activation = activation.or(record.spawned_by_activation.take());
@@ -664,6 +821,39 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task's name is one line: its first sentence, cut at a word, CJK counting double.
+    #[test]
+    fn a_short_title_is_the_first_sentence_on_one_line() {
+        assert_eq!(short_title("Count the files in ~/src. Then list the biggest ones."), "Count the files in src");
+        assert_eq!(
+            short_title("You are carrying out a task for the user.\n\nTopic: please check whether v1.5 shipped"),
+            "Check whether v1.5 shipped"
+        );
+        let long = short_title(
+            "Research the current state of the art in retrieval augmented generation for long codebases and compare",
+        );
+        assert!(long.ends_with('…') && long.chars().count() <= 48, "{long}");
+        assert!(!long.contains("compar"), "cut at a word: {long}");
+        let cjk = short_title("帮我调查一下最近三个月里所有开源的代码智能体框架的发展情况并写一份详细的报告。另外还有");
+        assert!(cjk.ends_with('…') && cjk.chars().count() <= 25, "{cjk}");
+        assert_eq!(short_title("Fix the importer"), "Fix the importer");
+        assert_eq!(
+            short_title(
+                "This task was scheduled (every day at 09:00), set by lucia. Nobody is watching.\n\nrun the backup"
+            ),
+            "Run the backup"
+        );
+        assert_eq!(
+            short_title("Audit the paper workspace (`/work/paper`):\n1. Inspect `main.tex`"),
+            "Audit the paper workspace"
+        );
+        assert_eq!(short_title("对项目做一次快速盘点（只读），回答问题。\n\n请合并"), "对项目做一次快速盘点，回答问题");
+        assert_eq!(
+            short_title("Run a fast, strictly read-only check on `/home/me/src/NyPi`"),
+            "Run a read-only check on NyPi"
+        );
+    }
 
     fn created(ledger: &Ledger, pid: u32) -> TaskId {
         let task = new_task_id();

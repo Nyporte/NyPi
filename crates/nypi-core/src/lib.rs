@@ -30,6 +30,7 @@ pub mod live_settings;
 pub mod mcp;
 /// Episodic memory, kept in `nypi-vault` with the other stores (decision D77).
 pub use nypi_vault::episodic as memory;
+pub mod observe;
 pub mod oneshot;
 pub mod outbox;
 pub mod place;

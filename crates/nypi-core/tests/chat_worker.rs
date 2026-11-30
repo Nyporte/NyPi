@@ -42,15 +42,9 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
         FauxResponse::tool_call("w1", "ls", json!({})),
         FauxResponse::text("There are no files.\n\nDone: counted the files."),
     ]);
-    let chat_model = FauxProvider::new(vec![
-        FauxResponse::tool_call(
-            "c1",
-            "signal_principal",
-            json!({ "topic": "Count the files in the working directory" }),
-        ),
-        FauxResponse::text("On it."),
-        FauxResponse::text("You're welcome."),
-    ]);
+    // The request goes up with the marker on the reply's last line (decision D114).
+    let chat_model =
+        FauxProvider::new(vec![FauxResponse::text("On it.\n[[PRINCIPAL]]"), FauxResponse::text("You're welcome.")]);
     let principal_model = FauxProvider::new(vec![
         FauxResponse::tool_call(
             "p1",
@@ -127,13 +121,23 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
             break;
         }
     }
-    let third = &chat_model.requests()[2];
+    let third = &chat_model.requests()[1];
     let note = third.messages.iter().rev().nth(1).unwrap();
     assert!(
         matches!(note, Message::User(u) if text_of(&u.content).starts_with("[task result, already shown to the user · Done")),
         "{note:?}"
     );
-    assert!(third.system_prompt.contains("## Tasks\nIdle."));
+    // The work under way rides on each message, so the system prompt never changes between
+    // turns and the provider's cache of the conversation holds (decision D113).
+    let requests = chat_model.requests();
+    assert!(requests.iter().all(|request| request.system_prompt == requests[0].system_prompt));
+    assert!(!third.system_prompt.contains("## Tasks") && !third.system_prompt.contains("Today is"));
+    let status = match third.messages.last().unwrap() {
+        Message::User(u) => text_of(&u.content),
+        other => panic!("{other:?}"),
+    };
+    assert!(status.starts_with("Thanks!") && status.contains("<runtime_status>\nToday is "), "{status}");
+    assert!(status.contains("## Tasks\nIdle.") && status.trim_end().ends_with("</runtime_status>"), "{status}");
     assert!(
         third.tools.iter().all(|tool| !["start_task", "bash", "write"].contains(&tool.name.as_str())),
         "chat acts on nothing"
@@ -176,7 +180,7 @@ async fn a_failing_chat_model_hands_the_message_to_the_principal() {
     }
     assert!(failed);
     let handed = format!("{:?}", principal_model.requests()[0].messages);
-    assert!(handed.contains("Topic: Rename the report."), "{handed}");
+    assert!(handed.contains("User: Rename the report.") && !handed.contains("Topic:"), "{handed}");
 }
 
 #[tokio::test]

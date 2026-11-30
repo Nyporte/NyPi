@@ -9,18 +9,18 @@ import { Empty, ErrorNote, Meter, Skeleton } from "@/components/ui";
 
 export function Dmn({ summary }: { summary: BrainSummary | null }) {
   const { data, error, reload } = useApi<DmnView>("/api/brain/dmn", 60_000);
-  if (error) return <ErrorNote error={error} onRetry={reload} />;
-  if (!data) return <Skeleton lines={8} />;
+  if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />;
   const budget = data.budgetPerDay ?? summary?.dmnBudget ?? null;
   return (
-    <div className="mx-auto max-w-[860px] space-y-8">
-      <section className="rounded-[16px] border bg-raised p-6 shadow-soft">
+    <div className="max-w-[860px] space-y-8">
+      {error && <ErrorNote stale error={error} onRetry={reload} />}
+      <section className="rounded-lg border bg-raised p-5 shadow-soft">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <p className="label">Idle passes today</p>
-            <p className="display num mt-1 text-[40px] leading-none">
+            <p className="figure mt-1">
               {data.usedToday}
-              <span className="text-[22px] text-ink-3"> / {budget ?? "∞"}</span>
+              <span className="text-2xl text-ink-3"> / {budget ?? "∞"}</span>
             </p>
           </div>
           <div className="text-right text-sm">
@@ -38,7 +38,7 @@ export function Dmn({ summary }: { summary: BrainSummary | null }) {
       ) : (
         <ol className="relative space-y-3">
           {data.passes.map((p, i) => (
-            <li key={i} className="rounded-[14px] border bg-raised px-5 py-4 shadow-soft">
+            <li key={i} className="rounded-lg border bg-raised px-5 py-4 shadow-soft">
               <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-3">
                 <span className="num">{stamp(p.at)}</span>
                 <span className="tag">{p.outcome}</span>

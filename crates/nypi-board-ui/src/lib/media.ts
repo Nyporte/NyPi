@@ -14,7 +14,6 @@ export function useMedia(query: string): boolean {
 }
 
 export const useWide = () => useMedia("(min-width: 900px)");
-export const useReducedMotion = () => useMedia("(prefers-reduced-motion: reduce)");
 
 /** NyPi.app's window (decision D103): its user agent names `NyPiApp`. */
 export const inApp = typeof navigator !== "undefined" && navigator.userAgent.includes("NyPiApp");

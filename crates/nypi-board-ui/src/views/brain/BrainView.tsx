@@ -2,7 +2,8 @@
 // and Reflections, the DMN's idle passes, and Assets with the Outbox and Specialists.
 import type { BrainSummary } from "@/api/types";
 import { useApi } from "@/lib/useApi";
-import { PageHead, Tabs, useTab, type TabDef } from "@/components/ui";
+import { useRememberedTab } from "@/lib/routes";
+import { PageHead, Tabs, type TabDef } from "@/components/ui";
 import { Assets } from "./Assets";
 import { Dmn } from "./Dmn";
 import { Memory } from "./Memory";
@@ -20,12 +21,22 @@ export function BrainView() {
     { id: "dmn", label: "DMN" },
     { id: "assets", label: "Assets & Outbox", count: sum?.assets },
   ];
-  const [tab, setTab] = useTab(tabs);
+  // Each tab keeps its own address (the note open in the Vault) for when it is opened again.
+  const [tab, setTab] = useRememberedTab("brain", tabs.map((t) => t.id));
   const vault = tab === "vault";
   return (
     <div className={vault ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto"}>
       <PageHead title="Brain" lede={`What ${sum?.agent || "Lucia"} knows and believes, about the world and about you.`}>
-        <Tabs tabs={tabs} current={tab} onChange={setTab} />
+        <Tabs tabs={tabs} current={tab} onChange={setTab} className="hidden sm:flex" />
+        {/* Six tabs do not fit a phone's width: there they are one picker. */}
+        <select className="field touch:text-base sm:hidden" value={tab} onChange={(e) => setTab(e.target.value)} aria-label="Part of the Brain">
+          {tabs.map((t) => (
+            <option key={t.id} value={t.id}>
+              {typeof t.label === "string" ? t.label : t.id}
+              {t.count ? ` (${t.count})` : ""}
+            </option>
+          ))}
+        </select>
       </PageHead>
       {vault ? (
         <Vault />

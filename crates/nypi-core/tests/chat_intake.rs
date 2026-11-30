@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
-use nypi_ai::{Context, Message, StopReason, text_of};
+use nypi_ai::{ContentBlock, Context, Message, StopReason, text_of};
 use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
 use nypi_core::config::Paths;
 use nypi_core::place::Focus;
@@ -57,9 +57,14 @@ fn seen(ctx: &Context) -> String {
     format!("{}\n{:?}", ctx.system_prompt, ctx.messages)
 }
 
+/// What a message says: its first block. The memories recalled for it and the status a chat
+/// turn carries (decision D113) follow in blocks of their own.
 fn said(message: &Message) -> Option<String> {
     match message {
-        Message::User(user) => Some(text_of(&user.content)),
+        Message::User(user) => user.content.iter().find_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        }),
         _ => None,
     }
 }
@@ -82,17 +87,37 @@ fn after_a_tool(ctx: &Context) -> bool {
     matches!(ctx.messages.last(), Some(Message::ToolResult(_)))
 }
 
+/// A request of chat's lookup (decision D114): the first reply has no tools, a lookup has them.
+fn in_lookup(ctx: &Context) -> bool {
+    !ctx.tools.is_empty()
+}
+
+/// The result of tool call `id` in what the model was sent.
+fn result_of(ctx: &Context, id: &str) -> (String, bool) {
+    ctx.messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(result) if result.tool_call_id == id => {
+                Some((text_of(&result.content), result.is_error))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no result for {id}"))
+}
+
+/// Several tool calls in one reply.
+fn calls(steps: Vec<(&str, &str, serde_json::Value)>) -> FauxResponse {
+    let steps = steps
+        .into_iter()
+        .map(|(id, name, arguments)| FauxStep::ToolCall { id: id.into(), name: name.into(), arguments })
+        .collect();
+    FauxResponse { steps, stop_reason: StopReason::ToolUse, error: None }
+}
+
 fn workspace_in(text: &str) -> Option<String> {
     let at = text.find("10-workspaces/")?;
     let path: String = text[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/')).collect();
     Some(path.trim_end_matches('/').to_string())
-}
-
-fn last_result(ctx: &Context) -> (String, bool) {
-    match ctx.messages.last() {
-        Some(Message::ToolResult(result)) => (text_of(&result.content), result.is_error),
-        other => panic!("not after a tool: {other:?}"),
-    }
 }
 
 fn chat_with(
@@ -131,8 +156,9 @@ fn principal_that_delegates() -> FauxProvider {
                 json!({ "kind": "result", "headline": "The task is done", "must_convey": [report] }),
             )
         } else {
+            // Chat drafts no topic (decision D114): the user's last words are the task's.
             let topic =
-                opened.lines().find_map(|line| line.strip_prefix("Topic: ")).unwrap_or("the request").to_string();
+                opened.lines().rev().find_map(|line| line.strip_prefix("User: ")).unwrap_or("the request").to_string();
             // A workspace is asked for by name (decision D105): a topic alone no longer makes one.
             FauxResponse::tool_call("p1", "start_task", json!({ "topic": topic, "workspace": true }))
         })
@@ -167,10 +193,9 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
         let said = last_said(ctx);
         Some(if said.starts_with("[The Principal asks you") {
             FauxResponse::text("The importer is fixed: importing the same file twice passes now.")
-        } else if after_a_tool(ctx) {
-            FauxResponse::text("On it.")
         } else if said == "fix it" {
-            FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Fix the importer panic shown above" }))
+            // One call hands the request up (decision D114): the marker, no tool and no topic.
+            FauxResponse::text("On it.\n[[PRINCIPAL]]")
         } else {
             FauxResponse::text("That trace points at the importer's merge.")
         })
@@ -194,11 +219,12 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
 
     // The Principal was handed the conversation after chat's reply, chat's reply included.
     let handed = first_said(&principal_model.requests()[0]);
-    assert!(handed.contains("Topic: Fix the importer panic shown above") && handed.contains("You: On it."), "{handed}");
+    assert!(handed.contains("User: fix it") && handed.contains("You: On it."), "{handed}");
+    assert!(!handed.contains("Topic:") && !handed.contains("[[PRINCIPAL]]"), "{handed}");
     // The worker got the user's own words, the whole trace, under the Principal's one-line topic.
     let first = &worker_model.requests()[0];
     let given = last_said(first);
-    assert!(given.starts_with("Topic: Fix the importer panic shown above"), "{given}");
+    assert!(given.starts_with("Topic: fix it"), "{given}");
     assert!(given.contains("<conversation_context>") && given.contains(&trace), "{given}");
     assert!(given.contains("You: That trace points at the importer's merge.") && given.contains("User: fix it"));
     assert!(!given.contains("append a `## Done when` section"), "the worker is not told to (D105): {given}");
@@ -218,22 +244,44 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
     // Chat phrased the result from what the Principal said must be conveyed.
     let phrased =
         chat_model.requests().into_iter().find(|ctx| last_said(ctx).starts_with("[The Principal asks you")).unwrap();
-    assert!(last_said(&phrased).contains("Rows are keyed by source id now [t1]."), "{}", last_said(&phrased));
-    assert_eq!(chat_model.requests().len(), 4, "the trace, the signal, its reply, the result");
+    // `[tN]` is for the Principal's review; the user opens the evidence beneath the bubble.
+    let note = last_said(&phrased);
+    assert!(note.contains("Rows are keyed by source id now.") && !note.contains("[t1]"), "{note}");
+    assert!(note.contains("attached beneath your message"), "{note}");
+    let requests = chat_model.requests();
+    assert_eq!(requests.len(), 3, "the trace, the request handed up in one call, the result");
+    assert!(requests.iter().all(|request| request.tools.is_empty()), "chat's replies carry no tools");
+    let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
+    let handed_up = turns.iter().find(|turn| turn.user_text.as_deref() == Some("fix it")).unwrap();
+    assert_eq!(handed_up.reply_text, "On it.");
+    assert_eq!(handed_up.signals_fired[0].topic, "fix it", "the topic is the user's words");
     // The review's story says what it had chat tell the owner.
     let paths = Paths { home: home.path().to_path_buf() };
     let decisions = nypi_core::principal::DecisionJournal::new(&paths).load();
     let review = decisions.iter().find(|decision| decision.trigger_kind == "taskSettled").unwrap();
     assert!(review.stimulated_chat && !review.tasks_touched.is_empty());
     let story = nypi_core::principal::read_activation(&paths, &review.activation_id);
-    assert!(story.iter().any(|event| matches!(
-        event,
-        nypi_core::principal::ActivationEvent::StimulatedChat { stimulus, .. } if stimulus.kind == "result"
-    )));
+    let told = story
+        .iter()
+        .find_map(|event| match event {
+            nypi_core::principal::ActivationEvent::StimulatedChat { stimulus, .. } if stimulus.kind == "result" => {
+                Some(stimulus.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    // The ledger task it reviewed is named, so its report and evidence open beneath the bubble.
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).load();
+    assert_eq!(told.task_ids.len(), 1, "{told:?}");
+    assert!(ledger.contains_key(&nypi_core::ledger::TaskId(told.task_ids[0].clone())), "{told:?}");
 }
 
+/// Chat's lookup (decision D114): the first reply promises it with no tools; the lookup reads
+/// side by side (memory too), refuses what would change something, answers in a second reply,
+/// and hands the request up with what it read. Chat's history keeps the two replies as one and
+/// none of the lookup's steps.
 #[tokio::test]
-async fn chat_reads_everything_changes_nothing_and_hands_up_what_it_found() {
+async fn chat_looks_up_side_by_side_changes_nothing_and_hands_up_what_it_found() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     settings(home.path(), json!({ "sandbox": "off", "memory": { "embeddings": [] } }));
     // A secret in the store: its value must not reach any log of the planes.
@@ -245,63 +293,105 @@ async fn chat_reads_everything_changes_nothing_and_hands_up_what_it_found() {
     let runtime = runtime(home.path(), work.path(), &worker_model);
     let long = format!("# Atlas\n\nRenews on 2027-03-01.\n\n{}", "Notes on the account. ".repeat(300));
     runtime.vault().unwrap().write("30-entities/atlas.md", &long, nypi_vault::vault::WriteMode::Replace).unwrap();
-    let chat_model = FauxProvider::new(vec![
-        FauxResponse::tool_call("r1", "vault_read", json!({ "path": "30-entities/atlas.md" })),
-        FauxResponse::tool_call("r2", "memory", json!({ "action": "remember", "text": "Atlas renews in March" })),
-        FauxResponse::tool_call("r3", "schedule", json!({ "action": "add", "text": "renew Atlas" })),
-        FauxResponse::tool_call("r4", "asset_manage", json!({ "action": "expiring_within_days", "days": 120 })),
-        FauxResponse::tool_call("r5", "read", json!({ "path": "contract.txt" })),
-        FauxResponse::tool_call("r6", "signal_principal", json!({ "topic": "Set a reminder to renew Atlas" })),
-        FauxResponse::text("Atlas renews on 1 March 2027; I'll have a reminder set."),
-    ]);
+    let chat_model = FauxProvider::answering(|ctx| {
+        Some(if !in_lookup(ctx) {
+            FauxResponse::text("Let me check the Atlas notes.\n[[LOOKUP]]")
+        } else if tool_results(ctx) == 0 {
+            calls(vec![
+                ("r1", "vault_read", json!({ "path": "30-entities/atlas.md" })),
+                ("r2", "memory", json!({ "action": "remember", "text": "Atlas renews in March" })),
+                ("r3", "memory", json!({ "action": "recall", "query": "Atlas" })),
+                ("r4", "schedule", json!({ "action": "add", "text": "renew Atlas" })),
+                ("r5", "asset_manage", json!({ "action": "expiring_within_days", "days": 120 })),
+                ("r6", "read", json!({ "path": "contract.txt" })),
+                ("r7", "inspect_task", json!({})),
+            ])
+        } else {
+            FauxResponse::text("Atlas renews on 1 March 2027; I'll have a reminder set.\n\n[[PRINCIPAL]]")
+        })
+    });
     let principal_model = FauxProvider::new(vec![FauxResponse::text("Nothing to start yet: noted the renewal.")]);
     let (chat, mut events) = chat_with(runtime, &chat_model, &principal_model);
     chat.say("when does atlas renew?");
-    assert_eq!(replied(&mut events).await, "Atlas renews on 1 March 2027; I'll have a reminder set.");
+    let mut replies = Vec::new();
+    let mut steps = Vec::new();
+    while replies.len() < 2 {
+        match next(&mut events).await {
+            ModuleEvent::Replied { text, lookup, signalled, .. } => replies.push((text, lookup, signalled)),
+            ModuleEvent::Chat { event } => match event {
+                nypi_agent::AgentEvent::ToolExecutionStart { .. } => steps.push("start"),
+                nypi_agent::AgentEvent::ToolExecutionEnd { .. } => steps.push("end"),
+                nypi_agent::AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } => {
+                    assert!(!delta.contains("[["), "a marker went out: {delta}");
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert_eq!(
+        replies,
+        [
+            ("Let me check the Atlas notes.".to_string(), true, false),
+            ("Atlas renews on 1 March 2027; I'll have a reminder set.".to_string(), false, true),
+        ]
+    );
+    // Every read started before any ended: side by side, memory's recall included.
+    assert_eq!(steps.iter().filter(|step| **step == "start").count(), 7);
+    let last_start = steps.iter().rposition(|step| *step == "start").unwrap();
+    let first_end = steps.iter().position(|step| *step == "end").unwrap();
+    assert!(last_start < first_end, "{steps:?}");
 
     let requests = chat_model.requests();
-    let mut tools: Vec<String> = requests[0].tools.iter().map(|tool| tool.name.clone()).collect();
+    assert!(requests[0].tools.is_empty(), "the first reply has no tools");
+    let mut tools: Vec<String> = requests[1].tools.iter().map(|tool| tool.name.clone()).collect();
     tools.sort();
     let mut expected = vec![
         "asset_manage",
         "find",
         "goals",
         "grep",
+        "inspect_system",
+        "inspect_task",
         "ls",
         "memory",
         "read",
         "schedule",
-        "signal_principal",
-        "tasks_inspect",
         "vault_list",
         "vault_read",
         "vault_search",
         "web_fetch",
     ];
     expected.sort();
-    assert_eq!(tools, expected, "lookups and one way up, and nothing that acts");
-    let memory = requests[0].tools.iter().find(|tool| tool.name == "memory").unwrap();
+    assert_eq!(tools, expected, "reads only, and nothing that acts");
+    let memory = requests[1].tools.iter().find(|tool| tool.name == "memory").unwrap();
     assert_eq!(memory.parameters["properties"]["action"]["enum"], json!(["recall"]));
+    let opening = last_said(&requests[1]);
+    assert!(opening.contains("You already told the user: \"Let me check the Atlas notes.\""), "{opening}");
+    assert!(opening.contains("<runtime_status>"), "{opening}");
 
     // An excerpt of the note, saying so.
-    let (read, failed) = last_result(&requests[1]);
+    let results = &requests[2];
+    let (read, failed) = result_of(results, "r1");
     assert!(!failed && read.contains("Renews on 2027-03-01."));
     assert!(read.contains("[excerpt: 2000 of") && read.chars().count() < 2200, "{}", read.chars().count());
     // Changes are refused, as results the model reads, and nothing was changed.
-    let (remember, failed) = last_result(&requests[2]);
+    let (remember, failed) = result_of(results, "r2");
     assert!(failed && remember.contains(r#"must be one of ["recall"]"#), "{remember}");
-    let (schedule, failed) = last_result(&requests[3]);
+    assert!(!result_of(results, "r3").1);
+    let (schedule, failed) = result_of(results, "r4");
     assert!(failed && schedule.contains(r#"must be one of ["list"]"#), "{schedule}");
-    let (expiring, failed) = last_result(&requests[4]);
-    assert!(!failed, "{expiring}");
+    assert!(!result_of(results, "r5").1);
     // A file in the folder, read on the device.
-    let (contract, failed) = last_result(&requests[5]);
+    let (contract, failed) = result_of(results, "r6");
     assert!(!failed && contract.contains("renews 2027-03-01"), "{contract}");
+    let (work_now, failed) = result_of(results, "r7");
+    assert!(!failed && work_now.contains("## Task pool"), "{work_now}");
     let paths = Paths { home: home.path().to_path_buf() };
     assert!(std::fs::read_to_string(paths.memory()).unwrap_or_default().is_empty());
     assert!(nypi_core::schedule::ScheduleStore::new(paths.schedules()).active().is_empty());
 
-    // After the reply, the Principal got the signal with what chat had looked up.
+    // After the lookup's reply, the Principal got the request with what the lookup read.
     let started = Instant::now();
     while nypi_core::principal::DecisionJournal::new(&paths).load().is_empty() {
         assert!(started.elapsed() < Duration::from_secs(20), "the Principal never decided");
@@ -309,15 +399,33 @@ async fn chat_reads_everything_changes_nothing_and_hands_up_what_it_found() {
     }
     let handed = first_said(&principal_model.requests()[0]);
     assert!(handed.contains("What chat looked up in that turn") && handed.contains("- vault_read:"), "{handed}");
-    assert!(handed.contains("You: Atlas renews on 1 March 2027"), "{handed}");
+    assert!(handed.contains("You: Let me check the Atlas notes.\n\nAtlas renews on 1 March 2027"), "{handed}");
 
-    // Every plane kept its record, and no secret is in any of them.
+    // Chat's history holds one reply for the message, the two joined, with the trailing
+    // `[[PRINCIPAL]]` marker kept only in Stage 1's own transcript as a positive example (never
+    // in what the Principal, the user, or the turn log sees), and no step of the lookup.
+    let history = home.path().join("chat").join(format!("{}.json", chat.worker().session_id()));
+    let kept: Vec<Message> = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(matches!(&kept[0], Message::User(_)));
+    let Message::Assistant(reply) = &kept[1] else { panic!("{kept:?}") };
+    assert_eq!(
+        reply.text(),
+        "Let me check the Atlas notes.\n\nAtlas renews on 1 March 2027; I'll have a reminder set.\n[[PRINCIPAL]]"
+    );
+    assert!(!handed.contains("[[PRINCIPAL]]") && !handed.contains("[[LOOKUP]]"), "{handed}");
+
+    // Both turns kept their record, the lookup naming the reply it follows; no secret in any.
     let turns = chat::read_turns(&paths);
-    let turn = turns.last().unwrap();
-    assert_eq!(turn.origin, "userSay");
-    let names: Vec<&str> = turn.tool_calls.iter().map(|step| step.name.as_str()).collect();
-    assert_eq!(names, ["vault_read", "memory", "schedule", "asset_manage", "read", "signal_principal"]);
-    let activation = &turn.signals_fired[0].activation_id;
+    let (first, lookup) = (&turns[turns.len() - 2], &turns[turns.len() - 1]);
+    assert_eq!((first.origin.as_str(), lookup.origin.as_str()), ("userSay", "chatLookup"));
+    assert_eq!(lookup.parent_turn_id.as_deref(), Some(first.turn_id.as_str()));
+    assert!(first.tool_calls.is_empty() && first.signals_fired.is_empty());
+    assert_eq!(first.reply_text, "Let me check the Atlas notes.");
+    let mut names: Vec<&str> = lookup.tool_calls.iter().map(|step| step.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["asset_manage", "inspect_task", "memory", "memory", "read", "schedule", "vault_read"]);
+    let activation = &lookup.signals_fired[0].activation_id;
     assert!(activation.starts_with("a-"));
     let decisions = nypi_core::principal::DecisionJournal::new(&paths).load();
     assert_eq!(&decisions[0].activation_id, activation);
@@ -325,6 +433,7 @@ async fn chat_reads_everything_changes_nothing_and_hands_up_what_it_found() {
     for file in [paths.chat_turns(), paths.decisions(), paths.activations_index(), paths.activation_log(activation)] {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("sk-atlas-7731-value"), "{} holds the secret", file.display());
+        assert!(!text.contains("[[LOOKUP]]") && !text.contains("[[PRINCIPAL]]"), "{} holds a marker", file.display());
     }
     assert!(std::fs::read_to_string(paths.chat_turns()).unwrap().contains("Atlas contract"));
 }
@@ -340,6 +449,7 @@ async fn a_secret_set_after_the_planes_began_is_scrubbed_from_their_logs() {
     let runtime = runtime(home.path(), work.path(), &worker_model);
     let chat_model = FauxProvider::new(vec![
         FauxResponse::text("Hello."),
+        FauxResponse::text("Let me look.\n[[LOOKUP]]"),
         FauxResponse::tool_call("r1", "read", json!({ "path": "token.txt" })),
         FauxResponse::text("The file names the shop's token."),
     ]);
@@ -353,6 +463,7 @@ async fn a_secret_set_after_the_planes_began_is_scrubbed_from_their_logs() {
     let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
     store.set(&nypi_vault::secrets::Handle::parse("cred://shop/token").unwrap(), "tok-shop-5521-live").unwrap();
     chat.say("what is in token.txt?");
+    assert_eq!(replied(&mut events).await, "Let me look.");
     assert_eq!(replied(&mut events).await, "The file names the shop's token.");
     let turns = std::fs::read_to_string(paths.chat_turns()).unwrap();
     assert!(turns.contains("the shop token is"), "the read was logged");
@@ -366,20 +477,24 @@ async fn a_device_read_never_waits_on_an_approval_and_never_reads_a_secret() {
     settings(home.path(), json!({ "sandbox": "off", "approval": { "tools": ["grep"] } }));
     std::fs::write(home.path().join("auth.json"), r#"{ "key": "sk-live-0000" }"#).unwrap();
     let chat_model = FauxProvider::new(vec![
-        FauxResponse::tool_call("r1", "grep", json!({ "pattern": "Atlas", "path": "." })),
-        FauxResponse::tool_call("r2", "read", json!({ "path": home.path().join("auth.json").display().to_string() })),
+        FauxResponse::text("I'll look.\n[[LOOKUP]]"),
+        calls(vec![
+            ("r1", "grep", json!({ "pattern": "Atlas", "path": "." })),
+            ("r2", "read", json!({ "path": home.path().join("auth.json").display().to_string() })),
+        ]),
         FauxResponse::text("I can't look at those myself."),
     ]);
     let runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
     let (chat, mut events) = chat_with(runtime, &chat_model, &FauxProvider::new(vec![]));
     let started = Instant::now();
     chat.say("grep for Atlas, and show me the auth file");
+    assert_eq!(replied(&mut events).await, "I'll look.");
     assert_eq!(replied(&mut events).await, "I can't look at those myself.");
     assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
     let requests = chat_model.requests();
-    let (grep, failed) = last_result(&requests[1]);
-    assert!(failed && grep.contains("requires approval; signal the Principal"), "{grep}");
-    let (auth, failed) = last_result(&requests[2]);
+    let (grep, failed) = result_of(&requests[2], "r1");
+    assert!(failed && grep.contains("requires approval; escalate to the Principal"), "{grep}");
+    let (auth, failed) = result_of(&requests[2], "r2");
     assert!(failed && auth.contains("not permitted") && !auth.contains("sk-live-0000"), "{auth}");
 }
 
@@ -403,10 +518,8 @@ async fn the_user_stops_a_stimulus_being_phrased_and_messages_in_a_row_are_one_t
                     },
                     _ => FauxResponse::text("The thing is done, and checked."),
                 }
-            } else if after_a_tool(ctx) {
-                FauxResponse::text("Started.")
             } else if said == "do the thing" {
-                FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Do the thing" }))
+                FauxResponse::text("Started.\n[[PRINCIPAL]]")
             } else {
                 FauxResponse::text(&format!("Heard: {}", said.replace('\n', " / ")))
             })
@@ -454,12 +567,12 @@ async fn a_message_sent_while_chat_answers_joins_the_answer_and_the_signal() {
     let chat_model = FauxProvider::answering({
         let handle = handle.clone();
         move |ctx| {
-            Some(if !after_a_tool(ctx) && last_said(ctx) == "buy a flight" {
-                // The second half arrives while chat is still on the first.
+            Some(if last_said(ctx) == "buy a flight" {
+                // The second half arrives while chat is still writing its reply to the first.
                 handle.get().unwrap().say("next Wednesday, to Tokyo");
-                FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Buy a flight" }))
+                FauxResponse::text("Booking the flight.")
             } else {
-                FauxResponse::text("Booking the flight to Tokyo for next Wednesday.")
+                FauxResponse::text("Booking the flight to Tokyo for next Wednesday.\n[[PRINCIPAL]]")
             })
         }
     });
@@ -469,8 +582,8 @@ async fn a_message_sent_while_chat_answers_joins_the_answer_and_the_signal() {
     chat.say("buy a flight");
     assert_eq!(replied(&mut events).await, "Booking the flight to Tokyo for next Wednesday.");
     let requests = chat_model.requests();
-    assert_eq!(requests.len(), 2, "one turn: the signal and the answer");
-    assert_eq!(last_said(&requests[1]), "next Wednesday, to Tokyo", "joined after the tool's result");
+    assert_eq!(requests.len(), 2, "one turn: the first reply, and the answer to both");
+    assert_eq!(last_said(&requests[1]), "next Wednesday, to Tokyo", "joined after the first reply");
     // The Principal, and through it the task (in a runtime of its own, decision D104), was
     // handed the second half too.
     loop {
@@ -593,10 +706,8 @@ async fn a_stimulus_streams_as_it_is_phrased_and_a_skip_shows_nothing() {
                         stop_reason: StopReason::Stop,
                         error: None,
                     }
-                } else if after_a_tool(ctx) {
-                    FauxResponse::text("Started.")
                 } else {
-                    FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Do the thing" }))
+                    FauxResponse::text("Started.\n[[PRINCIPAL]]")
                 })
             }
         });
@@ -660,10 +771,8 @@ async fn a_stimulus_that_had_begun_to_show_is_cancelled_when_the_user_speaks() {
                     },
                     _ => FauxResponse::text("The thing is done."),
                 }
-            } else if after_a_tool(ctx) {
-                FauxResponse::text("Started.")
             } else if said == "do the thing" {
-                FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Do the thing" }))
+                FauxResponse::text("Started.\n[[PRINCIPAL]]")
             } else {
                 FauxResponse::text("Yes?")
             })
@@ -722,4 +831,155 @@ async fn a_failed_reply_is_never_kept_or_sent_again() {
     let history = home.path().join("chat").join(format!("{}.json", chat.worker().session_id()));
     let kept: Vec<Message> = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
     assert!(!failed(&kept) && kept.len() == 4, "{kept:?}");
+}
+
+/// A message of the user's stops a lookup under way (decisions D82, D114): what it had begun
+/// to show is taken back, the new message is answered at once, and the stale lookup is not run
+/// again. Each reply records the time to its first character.
+#[tokio::test]
+async fn a_message_stops_a_lookup_and_is_answered_instead() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let chat_model = FauxProvider::answering({
+        let held = held.clone();
+        move |ctx| {
+            Some(if in_lookup(ctx) {
+                FauxResponse {
+                    steps: vec![FauxStep::Text("The logs show ".into()), FauxStep::Hold(held.clone())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else if last_said(ctx) == "check the logs" {
+                FauxResponse::text("Checking the logs.\n[[LOOKUP]]")
+            } else {
+                FauxResponse::text("Okay, leaving them.")
+            })
+        }
+    });
+    let (chat, mut events) = chat_with(
+        runtime(home.path(), work.path(), &FauxProvider::new(vec![])),
+        &chat_model,
+        &FauxProvider::new(vec![]),
+    );
+    chat.say("check the logs");
+    assert_eq!(replied(&mut events).await, "Checking the logs.");
+    loop {
+        if piece(&next(&mut events).await).as_deref() == Some("The logs show ") {
+            break;
+        }
+    }
+    assert!(chat.is_answering(), "a lookup under way is part of the answer");
+    chat.say("never mind");
+    loop {
+        match next(&mut events).await {
+            ModuleEvent::ChatCancelled => break,
+            ModuleEvent::Replied { text, .. } => panic!("answered before the lookup was taken back: {text}"),
+            _ => {}
+        }
+    }
+    assert_eq!(replied(&mut events).await, "Okay, leaving them.");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = chat_model.requests();
+    assert_eq!(requests.iter().filter(|ctx| in_lookup(ctx)).count(), 1, "the stale lookup is not run again");
+    let last = requests.last().unwrap();
+    assert!(!in_lookup(last) && last_said(last) == "never mind");
+    assert!(!format!("{:?}", last.messages).contains("The logs show"), "nothing of the lookup stays");
+    let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
+    assert!(turns.iter().all(|turn| turn.origin == "userSay"), "no lookup turn was logged");
+    let line = std::fs::read_to_string(Paths { home: home.path().to_path_buf() }.chat_turns()).unwrap();
+    assert!(line.contains("\"ttftMs\""), "{line}");
+}
+
+/// The first reply answers what it can at once (decision D114): one model call with no tools,
+/// and no lookup and no Principal for a plain exchange.
+#[tokio::test]
+async fn a_plain_message_is_answered_in_one_call_without_tools() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let chat_model = FauxProvider::new(vec![FauxResponse::text("Good morning! Nothing is running right now.")]);
+    let (chat, mut events) = chat_with(
+        runtime(home.path(), work.path(), &FauxProvider::new(vec![])),
+        &chat_model,
+        &FauxProvider::new(vec![]),
+    );
+    chat.say("morning! anything running?");
+    match next_replied(&mut events).await {
+        ModuleEvent::Replied { text, lookup, signalled, .. } => {
+            assert_eq!(text, "Good morning! Nothing is running right now.");
+            assert!(!lookup && !signalled);
+        }
+        _ => unreachable!(),
+    }
+    let requests = chat_model.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].tools.is_empty());
+    let status = format!("{:?}", requests[0].messages.last().unwrap());
+    assert!(status.contains("<runtime_status>") && status.contains("## Tasks"), "{status}");
+    assert!(!chat.is_answering());
+}
+
+async fn next_replied(events: &mut mpsc::UnboundedReceiver<ModuleEvent>) -> ModuleEvent {
+    loop {
+        let event = next(events).await;
+        if matches!(event, ModuleEvent::Replied { .. }) {
+            return event;
+        }
+    }
+}
+
+/// `ChatHandle::abort()` stops a Stage 2 lookup under way (decision D114): what had begun to
+/// stream is taken back, the turn settles cleanly, and nothing of the aborted lookup joins
+/// chat's history or turn log.
+#[tokio::test]
+async fn abort_stops_a_lookup_under_way() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let chat_model = FauxProvider::answering({
+        let held = held.clone();
+        move |ctx| {
+            Some(if in_lookup(ctx) {
+                FauxResponse {
+                    steps: vec![FauxStep::Text("Reading the logs ".into()), FauxStep::Hold(held.clone())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else {
+                FauxResponse::text("Checking the logs.\n[[LOOKUP]]")
+            })
+        }
+    });
+    let (chat, mut events) = chat_with(
+        runtime(home.path(), work.path(), &FauxProvider::new(vec![])),
+        &chat_model,
+        &FauxProvider::new(vec![]),
+    );
+    chat.say("check the logs");
+    assert_eq!(replied(&mut events).await, "Checking the logs.");
+    loop {
+        if piece(&next(&mut events).await).as_deref() == Some("Reading the logs ") {
+            break;
+        }
+    }
+    assert!(chat.is_answering());
+    chat.abort();
+    let mut cancelled = false;
+    loop {
+        match next(&mut events).await {
+            ModuleEvent::ChatCancelled => cancelled = true,
+            ModuleEvent::Replied { text, lookup, signalled, .. } => {
+                assert!(text.is_empty() && !lookup && !signalled, "{text:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(cancelled, "what had begun to show was taken back");
+    assert!(!chat.is_answering());
+    let history = home.path().join("chat").join(format!("{}.json", chat.worker().session_id()));
+    let kept: Vec<Message> = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+    assert!(!format!("{kept:?}").contains("Reading the logs"), "{kept:?}");
+    let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
+    assert!(turns.iter().all(|turn| turn.origin == "userSay"), "{turns:?}");
 }

@@ -40,6 +40,16 @@ describe("drawer", () => {
     const s = run([{ type: "inspect" }, { type: "escape" }]);
     expect(s.open).toBe(false);
   });
+  it("Esc closes Live Flight, for the rest of the run", () => {
+    const s = drawerReduce(run([{ type: "activity", running: true }]), { type: "escape" });
+    expect(s).toMatchObject({ open: false, dismissedForRun: true });
+  });
+  it("closes by itself when the run that opened it is over, not when the user opened it", () => {
+    const opened = run([{ type: "activity", running: true }]);
+    expect(drawerReduce(opened, { type: "activity", running: false }).open).toBe(false);
+    const mine = run([{ type: "showFlight" }, { type: "activity", running: true }, { type: "activity", running: false }]);
+    expect(mine.open).toBe(true);
+  });
   it("returns the same state for an unchanged activity", () => {
     const s = run([{ type: "activity", running: true }]);
     expect(drawerReduce(s, { type: "activity", running: true })).toBe(s);

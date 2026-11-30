@@ -1,7 +1,13 @@
-// What the Plane Pulse Strip says, derived once for the wide strip and the phone's compact one.
+// What the Plane Pulse Strip says, derived once for the wide strip and the phone's compact one. It
+// is worked out inside the store's selector and compared as text, so the strip draws again only
+// when what it says changes, not with every snapshot or every word of a reply.
+import { useMemo } from "react";
 import { isFlying } from "@/lib/flight";
 import { cost, pct, priorityCode, shortModel } from "@/lib/format";
+import type { Now, PlaneLive } from "@/api/types";
 import { useBoard } from "@/store";
+
+type BoardNow = Now | null;
 
 export interface Pulse {
   chat: { on: boolean; busy: boolean; step: string; model: string };
@@ -12,9 +18,11 @@ export interface Pulse {
 }
 
 export function usePulse(): Pulse {
-  const now = useBoard((s) => s.now);
-  const chatLive = useBoard((s) => s.chatLive);
-  const principalLive = useBoard((s) => s.principalLive);
+  const key = useBoard((s) => JSON.stringify(pulseOf(s.now, s.chatLive, s.principalLive)));
+  return useMemo(() => JSON.parse(key) as Pulse, [key]);
+}
+
+function pulseOf(now: BoardNow, chatLive: PlaneLive | null, principalLive: PlaneLive | null): Pulse {
   const chat = now?.planes?.chat;
   const principal = now?.planes?.principal;
   const runs = now?.processes.filter((p) => p.task) ?? [];

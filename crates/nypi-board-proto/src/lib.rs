@@ -138,8 +138,10 @@ impl InboxItem {
     pub fn key(&self) -> String {
         match self {
             InboxItem::Approval { id, .. } => format!("approval:{id}"),
-            InboxItem::Blocked { task, .. } => format!("blocked:{}", task.id),
-            InboxItem::Stuck { task, .. } => format!("stuck:{}", task.id),
+            // With when it began: a task that is answered and blocks again asks anew, even after
+            // the user dismissed its last question.
+            InboxItem::Blocked { task, since, .. } => format!("blocked:{}@{since}", task.id),
+            InboxItem::Stuck { task, since, .. } => format!("stuck:{}@{since}", task.id),
             InboxItem::Alert { key, .. } => format!("alert:{key}"),
             InboxItem::Join { id, .. } => format!("join:{id}"),
         }
@@ -518,6 +520,11 @@ pub enum Action {
         device: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
+    },
+    /// The user is writing a message (decision D120): the draft so far, so the hub can have the
+    /// model's connection ready and recall memories for it before it is sent. Answered at once.
+    Typing {
+        text: String,
     },
     /// Answer a join request (decision D93): admit as the user's own, as exec-only, or refuse.
     Admit {

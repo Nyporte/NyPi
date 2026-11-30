@@ -160,6 +160,25 @@
     line-height: 1.12;
   }
 
+  /* Serif display by role: a page's title, a pane's or a detail's, a card's, and a figure. */
+  .h-page {
+    @apply display text-3xl text-ink md:text-4xl;
+  }
+  .h-pane {
+    @apply display text-2xl text-ink;
+  }
+  .h-card {
+    @apply display text-xl text-ink;
+  }
+  .figure {
+    @apply display num text-3xl leading-none text-ink;
+  }
+
+  /* A section's heading inside a page: one look everywhere. */
+  .section-title {
+    @apply text-sm font-semibold text-ink;
+  }
+
   .eyebrow {
     @apply text-2xs font-medium text-ink-3;
     letter-spacing: 0.04em;
@@ -180,16 +199,16 @@
   }
 
   .card {
-    @apply rounded-[14px] border bg-raised shadow-soft;
+    @apply rounded-lg border bg-raised shadow-soft;
   }
 
   .well {
-    @apply rounded-[12px] bg-sunken;
+    @apply rounded-md bg-sunken;
   }
 
   /* Buttons */
   .btn {
-    @apply inline-flex h-8 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] border bg-raised px-3 text-sm font-medium text-ink shadow-soft;
+    @apply inline-flex h-8 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md border bg-raised px-3 text-sm font-medium text-ink shadow-soft;
     transition:
       background-color 160ms var(--ease),
       border-color 160ms var(--ease),
@@ -241,11 +260,33 @@
   .btn-armed {
     @apply border-err/40 bg-err text-white;
   }
+  @media (prefers-color-scheme: dark) {
+    .btn-armed {
+      @apply text-canvas;
+    }
+  }
+  /* Text on a filled accent, spark, or error shape: white in light, the page's own dark in dark,
+     where the fills are light enough that white would not read. */
+  .on-fill {
+    color: #fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    .on-fill {
+      color: rgb(var(--canvas));
+    }
+  }
+  /* A finger's fields at 16px: iOS zooms the page into anything smaller. */
+  @media (pointer: coarse) {
+    .field,
+    textarea {
+      font-size: 16px;
+    }
+  }
   .btn-armed:hover:not(:disabled) {
     @apply bg-err/90;
   }
   .btn-sm {
-    @apply h-7 gap-1 rounded-[8px] px-2.5 text-xs;
+    @apply h-7 gap-1 rounded-md px-2.5 text-xs;
   }
   .btn-icon {
     @apply h-8 w-8 px-0;
@@ -256,7 +297,7 @@
 
   /* Inputs */
   .field {
-    @apply h-9 w-full rounded-[10px] border bg-raised px-3 text-base text-ink shadow-soft placeholder:text-ink-3;
+    @apply h-9 w-full rounded-md border bg-raised px-3 text-base text-ink shadow-soft placeholder:text-ink-3;
     transition:
       border-color 160ms var(--ease),
       box-shadow 160ms var(--ease);
@@ -276,17 +317,20 @@
   /* Chips */
   .chip {
     @apply inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border bg-raised px-2.5 text-xs font-medium text-ink-2;
-    transition: all 160ms var(--ease);
+    transition: background-color 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease), box-shadow 160ms var(--ease);
   }
   .chip:hover {
     @apply text-ink;
+  }
+  .chip-sm {
+    @apply h-6 px-2 text-2xs;
   }
   .chip[data-on="true"] {
     @apply border-transparent bg-ink text-canvas;
   }
 
   .tag {
-    @apply inline-flex h-[20px] items-center gap-1 whitespace-nowrap rounded-[6px] bg-ink/[0.055] px-1.5 text-2xs font-medium text-ink-2;
+    @apply inline-flex h-[20px] items-center gap-1 whitespace-nowrap rounded-sm bg-ink/[0.055] px-1.5 text-2xs font-medium text-ink-2;
   }
   .tag-ok {
     @apply bg-ok/10 text-ok;
@@ -305,7 +349,7 @@
   }
 
   .kbd {
-    @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border bg-raised px-1 font-sans text-2xs font-medium text-ink-3;
+    @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-sm border bg-raised px-1 font-sans text-2xs font-medium text-ink-3;
   }
 
   /* Underlined tabs under a page title. */
@@ -317,7 +361,7 @@
     display: none;
   }
   .tab {
-    @apply relative -mb-px shrink-0 whitespace-nowrap border-b-[1.5px] border-transparent pb-2.5 pt-1 text-[13.5px] font-medium text-ink-3;
+    @apply relative -mb-px shrink-0 whitespace-nowrap border-b-[1.5px] border-transparent pb-2.5 pt-1 text-sm font-medium text-ink-3;
     transition: color 160ms var(--ease);
   }
   .tab:hover {
@@ -330,18 +374,18 @@
 
   /* A segmented control. */
   .segmented {
-    @apply inline-flex rounded-[10px] bg-ink/[0.05] p-[3px];
+    @apply inline-flex rounded-md bg-ink/[0.05] p-[3px];
   }
   .segmented > button {
-    @apply h-7 rounded-[7px] px-3 text-xs font-medium text-ink-2;
-    transition: all 160ms var(--ease);
+    @apply h-7 rounded-sm px-3 text-xs font-medium text-ink-2;
+    transition: background-color 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease), box-shadow 160ms var(--ease);
   }
   .segmented > button[aria-pressed="true"] {
     @apply bg-raised text-ink shadow-soft;
   }
 
   .code-surface {
-    @apply rounded-[10px] border bg-code font-mono text-[12px] leading-[1.6] text-ink-2;
+    @apply rounded-md border bg-code font-mono text-xs leading-[1.6] text-ink-2;
   }
 
   .dot {
@@ -361,13 +405,15 @@
 
   /* Skeleton shimmer while something is read. */
   .skeleton {
-    @apply rounded-[6px] bg-ink/[0.06];
+    @apply rounded-sm bg-ink/[0.06];
     animation: pulse-soft 1.6s ease-in-out infinite;
   }
 
-  /* A live dot that breathes while something runs. */
+  /* A live dot that breathes while something runs: opacity and scale only, which the compositor
+     draws without painting the page again (a box-shadow pulse repainted every frame). */
   .breathe {
     animation: breathe 2.4s ease-in-out infinite;
+    will-change: opacity, transform;
   }
 
   .caret::after {
@@ -380,11 +426,14 @@
     background: rgb(var(--accent));
     border-radius: 1px;
     animation: blink 1.1s steps(2, start) infinite;
+    will-change: opacity;
   }
 
-  /* Reading text: Lucia's words. */
+  /* Reading text: Lucia's words. A long path or address breaks where it must rather than widen the
+     conversation past the screen. */
   .prose-lucia {
     @apply prose max-w-none;
+    overflow-wrap: anywhere;
     font-family: theme("fontFamily.serif");
     font-optical-sizing: auto;
     font-size: 17px;
@@ -487,11 +536,23 @@
   .no-scrollbar::-webkit-scrollbar {
     display: none;
   }
-  .fade-bottom {
-    mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent);
+  /* The top of a scrolling box of code fades under a veil of its own colour that stays put while
+     it scrolls; a mask would make each new line repaint the whole box. */
+  .fade-top::before {
+    content: "";
+    display: block;
+    position: sticky;
+    top: -0.625rem;
+    height: 22px;
+    margin: -0.625rem 0 -22px;
+    background: linear-gradient(to bottom, rgb(var(--veil, var(--code))), rgb(var(--veil, var(--code)) / 0));
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 200ms var(--ease);
   }
-  .fade-top {
-    mask-image: linear-gradient(to bottom, transparent, black 22px);
+  /* Only once something is cut off above (Activity marks it). */
+  .fade-top[data-over="true"]::before {
+    opacity: 1;
   }
   .hatched {
     background-image: repeating-linear-gradient(
@@ -500,10 +561,18 @@
       rgb(var(--warn) / 0.18) 3px 6px
     );
   }
+  /* A bar still running: a sheen that slides across it, moved (not repainted) each frame. */
   .running-stripes {
+    overflow: hidden;
+  }
+  .running-stripes::after {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 50%;
     background-image: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.35), transparent);
-    background-size: 200% 100%;
     animation: sweep 2.2s linear infinite;
+    will-change: transform;
   }
   .drag-band {
     height: var(--titlebar-h);
@@ -525,25 +594,25 @@
 @keyframes breathe {
   0%,
   100% {
-    box-shadow: 0 0 0 0 currentColor;
     opacity: 1;
+    transform: scale(1);
   }
   50% {
-    box-shadow: 0 0 0 3px transparent;
-    opacity: 0.55;
+    opacity: 0.45;
+    transform: scale(0.8);
   }
 }
 @keyframes blink {
   to {
-    visibility: hidden;
+    opacity: 0;
   }
 }
 @keyframes sweep {
   from {
-    background-position: 200% 0;
+    transform: translateX(-100%);
   }
   to {
-    background-position: -200% 0;
+    transform: translateX(200%);
   }
 }
 @keyframes spin {
@@ -551,8 +620,110 @@
     transform: rotate(360deg);
   }
 }
-.spin {
+/* Work under way: a ring of HTML, not SVG. Turning an SVG root made WebKit lay the SVG out again
+   at every frame; a turning box is moved by the compositor alone. */
+.spinner {
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  border: 1.75px solid rgb(var(--line) / 0.14);
+  border-top-color: currentColor;
   animation: spin 0.9s linear infinite;
+  will-change: transform;
+}
+
+/* Coming and going (lib/presence.ts): opacity and transform only, run by the compositor. */
+.in-up {
+  animation: in-up 200ms var(--ease) backwards;
+}
+.out-down {
+  animation: out-down 150ms var(--ease) both;
+}
+.in-fade {
+  animation: in-fade 180ms var(--ease) backwards;
+}
+.out-fade {
+  animation: out-fade 150ms var(--ease) both;
+}
+.in-sheet {
+  animation: in-sheet 320ms var(--ease) backwards;
+}
+.out-sheet {
+  animation: out-sheet 220ms var(--ease) both;
+}
+.in-side {
+  animation: in-side 240ms var(--ease) backwards;
+}
+/* A revealed block grows to its height: its rows go from nothing to its content. */
+.reveal {
+  display: grid;
+  grid-template-rows: 1fr;
+  animation: reveal-in 260ms var(--ease) both;
+}
+.reveal.leaving {
+  animation: reveal-out 200ms var(--ease) both;
+}
+.reveal > * {
+  min-height: 0;
+  overflow: hidden;
+}
+@keyframes in-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+@keyframes out-down {
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+@keyframes in-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes out-fade {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes in-sheet {
+  from {
+    transform: translateY(100%);
+  }
+}
+@keyframes out-sheet {
+  to {
+    transform: translateY(100%);
+  }
+}
+@keyframes in-side {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+}
+@keyframes reveal-in {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+@keyframes reveal-out {
+  to {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+/* A page out of sight draws nothing (main.tsx marks it): NyPi.app keeps its window's page alive
+   while hidden, and an animation there would still cost the machine. */
+html[data-hidden] *,
+html[data-hidden] *::before,
+html[data-hidden] *::after {
+  animation-play-state: paused !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -563,6 +734,28 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* An item of a long list (a story's steps, raw events, memories): below the screen it is not laid
+   out or painted until it comes near, keeping the size it last had. */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 88px;
+}
+/* A row of a long one-line list (a waterfall's spans, the trace list). */
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 30px;
+}
+
+/* A word of a reply being written fades in once, as it is added (Markdown.tsx, StreamingMarkdown). */
+.prose-lucia .word {
+  animation: word-in 0.6s ease-out both;
+}
+@keyframes word-in {
+  from {
+    opacity: 0;
   }
 }
 
@@ -577,6 +770,7 @@
   background: rgb(var(--accent));
   border-radius: 1px;
   animation: blink 1.1s steps(2, start) infinite;
+  will-change: opacity;
 }
 
 .ring-spark {
@@ -604,11 +798,3 @@
   }
 }
 
-/* The end of text being written: the newest lines stay in view, the oldest fade out at the top. */
-.tail-clamp {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  overflow: hidden;
-  mask-image: linear-gradient(to bottom, transparent, black 1.5em);
-}

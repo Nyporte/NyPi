@@ -123,14 +123,6 @@ pub fn today_across(paths: &nypi_core::config::Paths, day: &[&Value], week_cost:
     today
 }
 
-/// The model cost of these records.
-pub fn cost(records: impl Iterator<Item = impl std::ops::Deref<Target = Value>>) -> f64 {
-    records
-        .filter(|r| r["payload"]["type"] == "message_end" && r["payload"]["message"]["role"] == "assistant")
-        .filter_map(|r| r["payload"]["message"]["usage"]["cost"]["total"].as_f64())
-        .sum()
-}
-
 /// What waits on the owner: approvals first, then blocked and stuck tasks, then alerts.
 pub fn inbox(
     approvals: &[Approval],
@@ -155,7 +147,7 @@ pub fn inbox(
     let mut tasks: Vec<&TaskRecord> = tasks.values().collect();
     tasks.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
     for task in tasks {
-        let task_ref = TaskRef { id: task.id.0.clone(), goal: headline(&task.goal) };
+        let task_ref = TaskRef { id: task.id.0.clone(), goal: task.title() };
         let item = match task.state {
             TaskState::BlockedOnUser => Some(InboxItem::Blocked {
                 task: task_ref,
@@ -268,7 +260,7 @@ pub fn graph(
     };
     let node = |task: &TaskRecord, depth: u32| TaskNode {
         id: task.id.0.clone(),
-        goal: headline(&task.goal),
+        goal: task.title(),
         state: task.state.label().to_string(),
         depth,
         place: match &task.remote {
@@ -458,7 +450,7 @@ pub fn activity(
             kind: "task".into(),
             title: task.goal.clone(),
             detail: task.note.clone(),
-            task: Some(TaskRef { id: task.id.0.clone(), goal: headline(&task.goal) }),
+            task: Some(TaskRef { id: task.id.0.clone(), goal: task.title() }),
             state: Some(task_state(task, &alive)),
             agent: task.owner.clone(),
             origin: task.origin.clone(),
@@ -471,7 +463,7 @@ pub fn activity(
         let task = record["cause"]
             .as_str()
             .and_then(|c| by_pulse.get(c))
-            .map(|t| TaskRef { id: t.id.0.clone(), goal: headline(&t.goal) });
+            .map(|t| TaskRef { id: t.id.0.clone(), goal: t.title() });
         let row = |kind: &str, title: String, detail: String, origin: &str| ActivityRow {
             at: at.clone(),
             kind: kind.into(),
@@ -580,14 +572,14 @@ pub fn task_detail(
     alive: impl Fn(u32) -> bool,
 ) -> Option<TaskDetail> {
     let task = tasks.get(&TaskId(id.to_string()))?;
-    let reference = |t: &TaskRecord| TaskRef { id: t.id.0.clone(), goal: headline(&t.goal) };
+    let reference = |t: &TaskRecord| TaskRef { id: t.id.0.clone(), goal: t.title() };
     let children: Vec<&TaskRecord> = tasks.values().filter(|t| t.parent.as_ref() == Some(&task.id)).collect();
     // A delegated child keeps its own story; its records stay out of this one.
     let child_sessions: HashSet<&str> =
         children.iter().map(|c| c.session_id.as_str()).filter(|s| *s != task.session_id).collect();
     let mut detail = TaskDetail {
         id: task.id.0.clone(),
-        goal: headline(&task.goal),
+        goal: task.title(),
         prompt: task.prompt.clone(),
         state: task_state(task, &alive),
         note: task.note.clone(),
@@ -631,16 +623,6 @@ pub fn task_detail(
     }
     detail.steps = steps;
     Some(detail)
-}
-
-/// A task's name as the board shows it: its first paragraph, on one line. A task started for
-/// the owner's conversation carries that conversation after its topic (decision D82); the
-/// story shows it whole, a title does not.
-pub fn headline(goal: &str) -> String {
-    const LONGEST: usize = 200;
-    let first = goal.trim().split("\n\n").next().unwrap_or_default();
-    let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > LONGEST { format!("{}…", line.chars().take(LONGEST).collect::<String>()) } else { line }
 }
 
 fn step_at(step: &StoryStep) -> &str {
@@ -927,6 +909,16 @@ mod tests {
 
     use super::*;
 
+    /// A task is named by what it asks, not by a coding agent's standing first sentence.
+    #[test]
+    fn a_task_title_skips_the_agents_preamble_and_the_topic_label() {
+        use nypi_core::ledger::short_title as headline;
+        let agent = "You are carrying out a task for the user on behalf of NyPi, the user's own agent. NyPi handed this \
+                     task to you.\n\nTopic: Fix the importer\n\nThe rows repeat.";
+        assert_eq!(headline(agent), "Fix the importer");
+        assert_eq!(headline("Count the files.\n\nDone when: listed"), "Count the files");
+    }
+
     fn record(seq: u64, ts: &str, source: &str, payload: Value, cause: Option<&str>) -> Value {
         let mut record = json!({ "ts": ts, "session": "s1", "seq": seq, "source": source, "payload": payload });
         if let Some(cause) = cause {
@@ -967,6 +959,7 @@ mod tests {
             waits: None,
             goal_id: None,
             spawned_by_activation: None,
+            title: None,
         }
     }
 
@@ -1086,8 +1079,12 @@ mod tests {
         let day: Vec<&Value> = records.iter().collect();
         let items = inbox(&[], &tasks, &day, &HashSet::new(), |_| false);
         let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
-        assert_eq!(keys, ["blocked:t1", "stuck:t2", "alert:s1:3", "alert:s1:2"]);
-        let acknowledged = HashSet::from(["alert:s1:2".to_string(), "stuck:t2".to_string()]);
+        let (t1, t2) = (&tasks[&TaskId("t1".into())].heartbeat_at, &tasks[&TaskId("t2".into())].heartbeat_at);
+        assert_eq!(
+            keys,
+            [format!("blocked:t1@{t1}"), format!("stuck:t2@{t2}"), "alert:s1:3".into(), "alert:s1:2".into()]
+        );
+        let acknowledged = HashSet::from(["alert:s1:2".to_string(), format!("stuck:t2@{t2}")]);
         assert_eq!(inbox(&[], &tasks, &day, &acknowledged, |_| false).len(), 2);
 
         let today = today(&day, 7.0);

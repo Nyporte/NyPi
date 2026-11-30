@@ -80,7 +80,7 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
           <span className="flex-1" />
           <StatusTag status={span.status} />
         </div>
-        <h2 className="display mt-2 text-[21px] text-ink">{span.label}</h2>
+        <h2 className="h-pane mt-2">{span.label}</h2>
         <p className="num mt-1 text-xs text-ink-3">
           {stamp(span.at)} · {duration(span.durationMs)}
           {span.cost > 0 && ` · ${cost(span.cost)}`}

@@ -7,11 +7,12 @@ export interface WorkerRun {
   flight: PlaneLive | null;
 }
 
-/** The processes working on a task now, with what they are writing, the newest first. */
+/** The processes working on a task now, with what they are writing, the newest first. A process
+ * that holds a task but is idle is not working (the pulse strip counts it out the same way). */
 export function workerRuns(now: Now | null, flights: Record<string, PlaneLive>): WorkerRun[] {
   if (!now) return [];
   return now.processes
-    .filter((p) => p.task)
+    .filter((p) => p.task && p.step.kind !== "idle")
     .map((process) => ({ process, flight: flights[process.id] ?? null }))
     .sort((a, b) => (b.process.runStarted ?? "").localeCompare(a.process.runStarted ?? ""));
 }

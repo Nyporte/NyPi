@@ -400,6 +400,7 @@ mod tests {
             waits: None,
             goal_id: None,
             spawned_by_activation: None,
+            title: None,
         }
     }
 

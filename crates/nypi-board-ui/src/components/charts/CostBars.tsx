@@ -1,9 +1,10 @@
-// Daily cost by plane as stacked bars (SVG): one axis, a 2px surface gap between segments, rounded
-// tops, a legend with the three planes, and a tooltip per day.
-import { useMemo, useState } from "react";
+// Daily cost by plane as stacked bars (SVG): one axis at round steps (its labels' decimals follow
+// the step, its gutter as wide as they are), a 2px surface gap between segments, rounded tops, a
+// legend with the three planes, and a day's tooltip by pointing, tapping, or the arrow keys.
+import { useMemo, useState, type KeyboardEvent } from "react";
 import { useWidth } from "@/lib/media";
 import type { DailyBucket } from "@/api/types";
-import { cost } from "@/lib/format";
+import { cost, moneyTick } from "@/lib/format";
 
 const SERIES = [
   { key: "chatCost", label: "Chat", color: "rgb(var(--chat))" },
@@ -11,11 +12,24 @@ const SERIES = [
   { key: "workerCost", label: "Worker", color: "rgb(var(--worker))" },
 ] as const;
 
-function niceMax(v: number): number {
-  if (v <= 0) return 0.01;
-  const p = Math.pow(10, Math.floor(Math.log10(v)));
-  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+/** A round step (1, 2, 2.5, or 5 times a power of ten) that covers `v` in four. */
+export function niceStep(v: number, count = 4): number {
+  if (v <= 0) return 0.0025;
+  const raw = v / count;
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw - 1e-12) return m * p;
   return 10 * p;
+}
+
+/** The keys that move a chart's chosen day: arrows, Home, End; Escape lets go. */
+export function dayKeys(e: KeyboardEvent, at: number | null, n: number, set: (i: number | null) => void) {
+  const from = at ?? n - 1;
+  const to = e.key === "ArrowLeft" ? from - 1 : e.key === "ArrowRight" ? from + 1 : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : null;
+  if (e.key === "Escape") set(null);
+  else if (to !== null) {
+    e.preventDefault();
+    set(Math.max(0, Math.min(n - 1, at === null ? from : to)));
+  }
 }
 
 export function dayShort(day: string, many: boolean): string {
@@ -27,13 +41,19 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
   const [hover, setHover] = useState<number | null>(null);
   const [box, W] = useWidth<HTMLDivElement>(720);
   const H = height;
-  const pad = { l: 44, r: 8, t: 10, b: 26 };
-  const max = useMemo(() => niceMax(Math.max(...daily.map((d) => d.chatCost + d.principalCost + d.workerCost), 0)), [daily]);
+  const { step, max } = useMemo(() => {
+    const top = Math.max(...daily.map((d) => d.chatCost + d.principalCost + d.workerCost), 0);
+    const step = niceStep(top);
+    return { step, max: step * Math.max(1, Math.ceil(top / step - 1e-9)) };
+  }, [daily]);
+  const grid = Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step);
+  const labels = grid.map((g) => moneyTick(g, step));
+  // The gutter fits the longest label (about 6.3px a character at 10.5px) and its gap.
+  const pad = { l: Math.max(34, Math.ceil(Math.max(...labels.map((l) => l.length)) * 6.3) + 14), r: 8, t: 10, b: 26 };
   const n = daily.length || 1;
   const slot = (W - pad.l - pad.r) / n;
   const bw = Math.min(36, slot * 0.58);
   const y = (v: number) => pad.t + (H - pad.t - pad.b) * (1 - v / max);
-  const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => f * max);
   const every = n > 14 ? Math.ceil(n / 8) : 1;
   return (
     <div className="relative" ref={box}>
@@ -45,12 +65,23 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
           </span>
         ))}
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} className="block" role="img" aria-label="Daily cost by plane" onMouseLeave={() => setHover(null)}>
-        {grid.map((g) => (
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        width={W}
+        height={H}
+        className="block rounded-md outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
+        role="group"
+        aria-label="Daily cost by plane. Left and right arrows move between days."
+        tabIndex={0}
+        onMouseLeave={() => setHover(null)}
+        onBlur={() => setHover(null)}
+        onKeyDown={(e) => dayKeys(e, hover, daily.length, setHover)}
+      >
+        {grid.map((g, i) => (
           <g key={g}>
             <line x1={pad.l} x2={W - pad.r} y1={y(g)} y2={y(g)} stroke="rgb(var(--line) / 0.07)" />
-            <text x={pad.l - 8} y={y(g) + 3.5} textAnchor="end" className="num fill-ink-3 text-[10.5px]">
-              {cost(g)}
+            <text x={pad.l - 8} y={y(g) + 3.5} textAnchor="end" className="num fill-ink-3 text-2xs">
+              {labels[i]}
             </text>
           </g>
         ))}
@@ -65,7 +96,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
             return { s, top, h: Math.max(0, bottom - top), v };
           }).filter((x) => x.v > 0);
           return (
-            <g key={d.day} onMouseEnter={() => setHover(i)}>
+            <g key={d.day} onMouseEnter={() => setHover(i)} onPointerDown={() => setHover(i)}>
               <rect x={pad.l + slot * i} y={pad.t} width={slot} height={H - pad.t - pad.b} fill={hover === i ? "rgb(var(--ink) / 0.035)" : "transparent"} rx={6} />
               {segs.map(({ s, top, h }, j) => {
                 const last = j === segs.length - 1;
@@ -82,7 +113,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
                 );
               })}
               {i % every === 0 && (
-                <text x={cx} y={H - 8} textAnchor="middle" className="num fill-ink-3 text-[10.5px]">
+                <text x={cx} y={H - 8} textAnchor="middle" className="num fill-ink-3 text-2xs">
                   {dayShort(d.day, n > 10)}
                 </text>
               )}
@@ -92,7 +123,8 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
       </svg>
       {hover != null && daily[hover] && (
         <div
-          className="pointer-events-none absolute top-8 z-10 w-[188px] rounded-[12px] border bg-raised p-3 text-xs shadow-float"
+          aria-live="polite"
+          className="pointer-events-none absolute top-8 z-10 w-[188px] rounded-md border bg-raised p-3 text-xs shadow-float"
           style={{ left: Math.min(Math.max(0, pad.l + slot * (hover + 0.5) + 14), W - 188) }}
         >
           <p className="font-medium text-ink">{dayShort(daily[hover].day, false)}</p>

@@ -213,8 +213,14 @@ pub struct ChatView {
 pub struct ChatTurn {
     pub turn_id: String,
     pub at: String,
-    /// `userSay` or `principalStimulus`.
+    /// `userSay`, `chatLookup` (decision D114: the read-only lookup that follows a reply), or
+    /// `principalStimulus`.
     pub origin: String,
+    /// A `chatLookup` turn's `userSay` turn, whose reply it follows.
+    pub parent_turn_id: Option<String>,
+    /// From the turn's start to the first character the user saw, in milliseconds (decision
+    /// D114); zero in turns logged before.
+    pub ttft_ms: u64,
     /// Where the owner was: the device and folder.
     pub focus: Option<String>,
     pub user_text: Option<String>,
@@ -237,6 +243,26 @@ pub struct ChatTurn {
     pub output_tokens: u64,
     /// The causal trace the turn is part of (`/api/trace/<id>`).
     pub trace_id: Option<String>,
+    /// What can be opened beneath the reply (decision D114): the reports and evidence of the
+    /// tasks it tells of, notes, artifacts, and the lookups it made. Drawn from what the planes
+    /// keep, never stored.
+    pub attachments: Vec<TurnAttachment>,
+}
+
+/// One thing beneath a chat reply that opens in the inspector (decision D114).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TurnAttachment {
+    /// A task's report: its `report.md`, or its final reply.
+    Report { task_id: String, title: String, has_report_md: bool, chars: u32 },
+    /// The evidence manifest the harness drew from a task's session.
+    Evidence { task_id: String, verified: u32, unknown: u32, changes: u32, unchecked_change: bool },
+    /// A note in the vault.
+    VaultNote { path: String, label: String },
+    /// A file or a link the Principal named (`artifact_kind`: `file` or `url`).
+    Artifact { artifact_kind: String, label: String, target: String },
+    /// The read-only lookups the turn made.
+    Lookups { count: u32, tools: Vec<String>, errors: u32, timed_out: u32 },
 }
 
 /// What the Principal asked chat to tell the owner.
@@ -249,6 +275,19 @@ pub struct StimulusView {
     pub must_convey: Vec<String>,
     pub ask_user: Option<String>,
     pub vault_ref: Option<String>,
+    /// The ledger tasks it tells of (decision D114).
+    pub task_ids: Vec<String>,
+    pub artifacts: Vec<ArtifactView>,
+}
+
+/// A note, file, or link the Principal attached to what chat tells the user.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArtifactView {
+    /// `vault`, `file`, or `url`.
+    pub kind: String,
+    pub label: String,
+    pub target: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

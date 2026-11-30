@@ -41,8 +41,17 @@ never edit that tree.
 - A tool that touches the device (files, the shell) is the node's: the agent calls it through the thread's `Place`
   (nypi-core/src/place.rs). A tool that is Lucia's own (memory, schedules, goals, delegation) stays with the runtime.
 - Three planes, kept apart (decision D84). Chat (`nypi-core/src/chat.rs`) is the only module that speaks to the
-  user; it reads everything and changes nothing: its tools are the read-only wrappers and the time-boxed device
-  reads in `nypi-core/src/introspect.rs`, `tasks_inspect`, `web_fetch`, and `signal_principal`. The Principal
+  user; it reads everything and changes nothing. It answers in two stages, inside the one plane (decision D114): a
+  first reply with no tools that never waits (recall by words through `MemoryValve::consider_now`, no embedding), and,
+  when that reply ends `[[LOOKUP]]`, a lookup on an agent of its own whose tools are the read-only wrappers and the
+  time-boxed device reads in `nypi-core/src/introspect.rs`, `inspect_task` and `inspect_system`
+  (`nypi-core/src/observe.rs`), and `web_fetch`, called side by side. A request goes up when a reply ends
+  `[[PRINCIPAL]]` or `[[INTERRUPT]]`, with the user's own words; there is no tool for it, and chat drafts no topic.
+  Markers are taken off by code (`MarkerFilter`) before anything is shown, logged, or sent: never let one reach
+  a bubble, `chat/turns.jsonl`, or `conversation_slice` handed to the Principal or a lookup. Stage 1's own private
+  history (`agent.messages`) strips legacy/stray tool calls and keeps only a Principal handoff's trailing
+  `[[PRINCIPAL]]` / `[[INTERRUPT]]` marker so the model sees positive examples of its own format. Only a lookup's
+  reply joins chat's history, as text appended to the reply it follows, never its tool calls or results. The Principal
   (`nypi-core/src/principal/`) decides: it holds the stores' tools, the task pool's, and `stimulate_chat`, its
   only way to the user, and no shell, device, network, or MCP tool. The task pool's workers act. A tool that
   changes a store is the Principal's or a worker's; one that touches a device or the network is a worker's, with one
@@ -86,10 +95,13 @@ never edit that tree.
   control for the three planes: it names them as they are (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Evidence
   Manifest, Cache Hit, Vault, Memory, Portrait, DMN), keeps one live stream at its root, and keeps its deep links
   (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/trace/`) and every older address working. Traces,
-  Brain, and telemetry are read from what the planes already log (`board/traces.rs`, `brain.rs`, `telemetry.rs`):
-  no store of their own, no full prompts kept, and secrets as `cred://` handles only, never the secret store's values.
+  Brain, and telemetry are read from what the planes already log (`board/traces.rs`, `brain.rs`, `telemetry.rs`),
+  and so are the attachments beneath a chat reply (`planes::attachments`: a task's report and evidence by the ledger
+  ids a `Stimulus` names in `task_ids`, its notes and `artifacts`, and the lookups a turn made; decision D114): no
+  store of their own, no full prompts kept, and secrets as `cred://` handles only, never the secret store's values.
   Usage is logged split by cache (uncached input, cache reads, cache writes, output) with `#[serde(default)]`, so
-  older lines still read.
+  older lines still read. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
+  chat's bubbles.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
   `Port`. What a channel takes from outside the user (the inbound webhook) is saved as material and given to the

@@ -240,7 +240,8 @@ pub fn build(paths: &Paths, _settings: &Settings, days: u32, dropped: u64, now: 
     }
 
     // The workers, and what the harness did for every plane, from the audit log.
-    let audit = scan(&nypi_core::audit_log::load(&paths.audit(), window.count as usize + 1), window.start_ms);
+    let files = super::audit_cache::load(&paths.audit(), window.count as usize + 1);
+    let audit = scan(files.iter().flat_map(|file| file.iter()), window.start_ms);
     for call in &audit.calls {
         let Some(day) = window.of(call.at) else { continue };
         let bucket = &mut daily[day];

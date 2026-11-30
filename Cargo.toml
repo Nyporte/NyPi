@@ -91,6 +91,22 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v7"] }
 webpki-roots = "1"
 
+# Fast debug/test builds: line numbers for stack traces without full DWARF bloat.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+# Fast local installs (scripts/dev-install-macos.sh): incremental, no ThinLTO.
+[profile.local]
+inherits = "dev"
+opt-level = 1
+debug = 0
+lto = false
+incremental = true
+codegen-units = 16
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

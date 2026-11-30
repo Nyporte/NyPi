@@ -476,9 +476,11 @@ impl MemoryStore {
 
     /// Note that these memories were used, which keeps their activation up.
     pub fn record_recalls<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
-        for id in ids {
-            let _ = self.append(&MemoryEvent::Recalled { id: id.to_string(), at: now() });
-        }
+        let at = now();
+        let events: Vec<MemoryEvent> =
+            ids.into_iter().map(|id| MemoryEvent::Recalled { id: id.to_string(), at: at.clone() }).collect();
+        let _guard = self.write.lock().unwrap();
+        let _ = crate::jsonl::append_all(&self.path, &events);
     }
 }
 

@@ -39,8 +39,8 @@ export function MobileTopBar() {
       style={{ height: inApp ? "var(--titlebar-h)" : 52, paddingLeft: inApp ? 78 : 16 }}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        {!inApp && <img src="/assets/icon.svg" alt="" className="h-5 w-5 rounded-[5px]" />}
-        <span className="display truncate text-[18px] leading-none">{title}</span>
+        {!inApp && <img src="/assets/icon.svg" alt="" className="h-5 w-5 rounded-sm" />}
+        <span className="display truncate text-xl leading-none">{title}</span>
         <ConnState compact />
       </div>
       {/* In NyPi.app the strip swallows clicks here, so the pulse is only shown. */}
@@ -78,7 +78,7 @@ export function BottomTabs() {
     { to: "/health", label: "Health", icon: Activity, also: [] },
   ];
   return (
-    <nav className="safe-bottom shrink-0 border-t bg-canvas/90 backdrop-blur-xl" aria-label="Views">
+    <nav className="safe-bottom shrink-0 border-t bg-canvas" aria-label="Views">
       <div className="grid h-[56px] grid-cols-5">
         {tabs.map(({ to, label, icon: Icon, also }) => (
           <NavLink
@@ -87,7 +87,7 @@ export function BottomTabs() {
             end={to === "/"}
             className={({ isActive }) =>
               clsx(
-                "relative flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium transition-colors",
+                "relative flex flex-col items-center justify-center gap-1 text-2xs font-medium transition-colors",
                 isActive || also.some((a) => location.pathname.startsWith(a)) ? "text-ink" : "text-ink-3",
               )
             }
@@ -95,7 +95,7 @@ export function BottomTabs() {
             <Icon className="h-[21px] w-[21px] stroke-[1.6]" />
             {label}
             {to === "/" && needs > 0 && (
-              <span className="num absolute left-1/2 top-1.5 ml-2 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[9.5px] font-semibold text-white" style={{ background: "rgb(var(--spark-fill))" }}>
+              <span className="num absolute left-1/2 top-1.5 ml-2 grid h-4 min-w-4 place-items-center rounded-full px-1 text-2xs font-semibold on-fill" style={{ background: "rgb(var(--spark-fill))" }}>
                 {needs}
               </span>
             )}

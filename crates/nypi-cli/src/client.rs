@@ -507,11 +507,11 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                             prompt(&renderer);
                         }
                     }
-                    // A reply that had begun was set aside to answer the user first (D101).
+                    // A reply that had begun was set aside to answer the user first (D101, D114).
                     "chat_cancelled" => {
                         replying = false;
                         renderer.end_block();
-                        renderer.note("2", "[set aside to answer you first; it follows after]");
+                        renderer.note("2", "[set aside to answer you first]");
                     }
                     "chat_failed" => {
                         replying = false;

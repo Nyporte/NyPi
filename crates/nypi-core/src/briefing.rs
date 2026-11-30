@@ -104,8 +104,10 @@ pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: Dat
     let started = Instant::now();
     let mut items = Vec::new();
     match trigger {
-        Trigger::UserSignal { topic, conversation, .. } => {
-            let query = format!("{topic}\n{}", tail_chars(conversation, 800));
+        Trigger::UserSignal { topic, user_text, conversation, .. } => {
+            // The user's own words, whole (decision D114); the topic in activations logged before.
+            let head = if user_text.trim().is_empty() { topic } else { user_text };
+            let query = format!("{head}\n{}", tail_chars(conversation, 800));
             let hits = search(sources, &query);
             items.extend(plans_for(sources, &query, &hits, &[]));
             items.extend(notes_of(&hits, &[nypi_vault::vault::ENTITIES, nypi_vault::vault::PLAYBOOKS]));

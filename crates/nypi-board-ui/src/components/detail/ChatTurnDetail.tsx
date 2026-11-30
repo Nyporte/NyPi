@@ -21,7 +21,7 @@ export interface ChatTurnParts {
 
 export function StimulusCard({ stimulus }: { stimulus: StimulusView }) {
   return (
-    <div className="rounded-[12px] border bg-principal/[0.035] p-3.5">
+    <div className="rounded-md border bg-principal/[0.035] p-3.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-principal">From the Principal · {stimulus.kind}</span>
         <Link to={`/activation/${encodeURIComponent(stimulus.activation)}`} className="inline-flex items-center gap-0.5 text-2xs font-medium text-ink-3 hover:text-ink">
@@ -53,7 +53,7 @@ export function SignalList({ signals }: { signals: SignalPill[] }) {
           key={i}
           to={`/activation/${encodeURIComponent(s.activation)}`}
           title={s.topic}
-          className="group flex items-start gap-2.5 rounded-[10px] border bg-raised px-3 py-2 text-sm transition-colors hover:bg-sunken"
+          className="group flex items-start gap-2.5 rounded-md border bg-raised px-3 py-2 text-sm transition-colors hover:bg-sunken"
         >
           <span className="dot mt-[7px] shrink-0 bg-principal" />
           <span className="min-w-0 flex-1 break-words leading-[1.5] text-ink line-clamp-3">{s.topic}</span>
@@ -88,7 +88,7 @@ export function ChatTurnDetail({ turn, showReply = true }: { turn: ChatTurnParts
         <Block title="Recalled Memory" aside={turn.recalledMemories.length}>
           <ul className="space-y-1.5">
             {turn.recalledMemories.map((m, i) => (
-              <li key={i} className="rounded-[9px] bg-sunken px-3 py-2 text-sm text-ink-2">
+              <li key={i} className="rounded-md bg-sunken px-3 py-2 text-sm text-ink-2">
                 {m}
               </li>
             ))}

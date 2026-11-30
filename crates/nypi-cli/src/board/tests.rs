@@ -261,10 +261,8 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let chat_model = FauxProvider::answering(move |ctx| {
         Some(if last_said(ctx).starts_with("[The Principal asks you") {
             FauxResponse::text("The price list is done.")
-        } else if mid_turn(ctx) {
-            FauxResponse::text("On it.")
         } else {
-            FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Write the price list" }))
+            FauxResponse::text("On it.\n[[PRINCIPAL]]")
         })
     });
     let goal_id = goal.clone();
@@ -326,11 +324,22 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let view: ChatView = serde_json::from_str(&fetch("/api/chat").await).unwrap();
     assert_eq!(view.model.as_deref(), Some("faux/faux-1"));
     let owners = view.turns.iter().find(|turn| turn.origin == "userSay").unwrap();
-    assert_eq!(owners.tool_calls[0].name, "signal_principal");
+    // Handed up by the reply's marker (decision D114): no tool, nothing of the marker shown.
+    assert!(owners.tool_calls.is_empty() && owners.reply_text == "On it.", "{owners:?}");
     let signalled = owners.signals[0].activation.clone();
     let told = view.turns.iter().find(|turn| turn.origin == "principalStimulus").unwrap();
     assert_eq!(told.stimulus.as_ref().unwrap().must_convey, ["The price list is done."]);
     assert_eq!(told.reply_text, "The price list is done.");
+    // The task the review told of opens beneath the bubble, by its ledger id.
+    let task_ids = told.stimulus.as_ref().unwrap().task_ids.clone();
+    assert_eq!(task_ids.len(), 1, "{told:?}");
+    assert!(
+        told.attachments
+            .iter()
+            .any(|a| matches!(a, nypi_board_proto::TurnAttachment::Report { task_id, .. } if *task_id == task_ids[0])),
+        "{:?}",
+        told.attachments
+    );
 
     // The Principal: two activations, the owner's and the review, both finished.
     let principal: PrincipalView = serde_json::from_str(&fetch("/api/principal").await).unwrap();
@@ -348,7 +357,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
 
     // The owner's activation, step by step: its model turn, the start_task linking the task.
     let detail: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{signalled}")).await).unwrap();
-    assert!(detail.trigger.contains("Write the price list") && detail.started.is_some());
+    assert!(detail.trigger.contains("Please write the price list") && detail.started.is_some());
     assert!(detail.steps.iter().any(|step| matches!(
         step,
         ActivationStep::Tool { name, task: Some(task), .. } if name == "start_task" && *task == task_id
@@ -987,4 +996,57 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     for answer in &answers {
         assert!(!answer.contains(SECRET), "a secret reached the board: {answer}");
     }
+}
+
+/// A draft the page says the user is writing (decision D120) is passed to the hub once per burst,
+/// cut to a bound, and never when blank: each one opens a link to the hub.
+#[test]
+fn typing_is_passed_on_once_per_burst_and_cut_to_a_bound() {
+    let last = Mutex::new(None);
+    let start = Instant::now();
+    assert_eq!(typing_due(&last, "   ", start), None, "a blank draft is not passed on");
+    assert_eq!(typing_due(&last, " Book the ", start).as_deref(), Some("Book the"));
+    assert_eq!(typing_due(&last, "Book the train", start + Duration::from_millis(100)), None, "within the gap");
+    assert_eq!(typing_due(&last, "Book the train", start + TYPING_GAP).as_deref(), Some("Book the train"));
+    let long = "é".repeat(TYPING_CHARS + 50);
+    let cut = typing_due(&last, &long, start + TYPING_GAP * 2).unwrap();
+    assert_eq!(cut.chars().count(), TYPING_CHARS, "cut by characters, not bytes");
+    // A poisoned lock does not stop the board.
+    let poisoned = std::sync::Arc::new(Mutex::new(None));
+    let held = poisoned.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        panic!("poison it");
+    })
+    .join();
+    assert!(typing_due(&poisoned, "Still here", start).is_some());
+}
+
+/// The week's cost sums the calls in its days from each file's kept costs, read once per length
+/// of the file, and counts a call appended since.
+#[test]
+fn the_weeks_cost_counts_only_its_days_and_follows_appends() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("2026-11-20.jsonl");
+    let call = |ts: &str, cost: f64| {
+        json!({ "ts": ts, "source": "agent", "payload": { "type": "message_end",
+            "message": { "role": "assistant", "usage": { "cost": { "total": cost } } } } })
+        .to_string()
+    };
+    std::fs::write(
+        &file,
+        format!("{}\n{}\n", call("2026-11-20T10:00:00+00:00", 0.5), call("2026-11-28T10:00:00+00:00", 9.0)),
+    )
+    .unwrap();
+    let files = vec![file.clone()];
+    let (start, end) = ("2026-11-20T00:00:00+00:00", "2026-11-27T00:00:00+00:00");
+    assert_eq!(week_cost(&files, start, end), 0.5);
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap(),
+        "{}",
+        call("2026-11-21T10:00:00+00:00", 0.25)
+    )
+    .unwrap();
+    assert_eq!(week_cost(&files, start, end), 0.75);
 }

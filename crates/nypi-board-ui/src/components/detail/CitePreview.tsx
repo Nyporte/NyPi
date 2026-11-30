@@ -10,7 +10,7 @@ import type { ActivationDetail, ChatTurn, TaskDetail } from "@/api/types";
 import { clock } from "@/lib/format";
 import { citedRefs, citedStep, pickCitedTask, taskIdsIn } from "@/lib/refs";
 import { useBoard } from "@/store";
-import { Skeleton } from "../ui";
+import { ErrorNote, Skeleton } from "../ui";
 import { parseManifest } from "./Evidence";
 import { ToolRow } from "./parts";
 
@@ -26,8 +26,9 @@ function useTurnTasks(turn: ChatTurn): Found {
       let ids: string[] = [];
       const activation = turn.stimulus?.activation ?? null;
       if (activation) {
-        const detail = await get<ActivationDetail>(`/api/activation/${encodeURIComponent(activation)}`, abort.signal);
-        ids = detail.row.tasks;
+        // An activation gone from the logs is no dead end: the reply's own lookups still name tasks.
+        const detail = await get<ActivationDetail>(`/api/activation/${encodeURIComponent(activation)}`, abort.signal).catch(() => null);
+        ids = detail?.row.tasks ?? [];
       }
       if (!ids.length) ids = taskIdsIn(turn.toolCalls.map((t) => t.arguments).join("\n"));
       const tasks = await Promise.all(ids.slice(0, 6).map((id) => get<TaskDetail>(`/api/task/${encodeURIComponent(id)}`, abort.signal).catch(() => null)));
@@ -58,8 +59,8 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
   return (
     <div>
       <p className="label">Evidence · cited by Lucia's reply</p>
-      <h2 className="display mt-1.5 text-[21px]">
-        <span className="font-mono text-[19px]">{refId}</span>
+      <h2 className="h-pane mt-1.5">
+        <span className="font-mono text-xl">{refId}</span>
         {step && <span className="text-ink-2"> · {step.name}</span>}
       </h2>
       {cited.length > 1 && (
@@ -72,8 +73,8 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
               aria-selected={r === refId}
               onClick={() => inspect({ kind: "cite", ref: r, turn })}
               className={clsx(
-                "rounded-[6px] px-2 py-0.5 font-mono text-[11.5px] font-medium transition-colors",
-                r === refId ? "bg-accent text-white" : "bg-ink/[0.06] text-ink-2 hover:bg-ink/[0.1] hover:text-ink",
+                "rounded-sm px-2 py-0.5 font-mono text-xs font-medium transition-colors",
+                r === refId ? "on-fill bg-accent" : "bg-ink/[0.06] text-ink-2 hover:bg-ink/[0.1] hover:text-ink",
               )}
             >
               {r}
@@ -84,7 +85,7 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
 
       <div className="mt-4 space-y-4">
         {found.state === "loading" && <Skeleton lines={4} />}
-        {found.state === "error" && <p className="text-sm text-err">{found.error}</p>}
+        {found.state === "error" && <ErrorNote compact error={found.error} />}
         {found.state === "none" && (
           <p className="text-sm text-ink-3">
             No task could be found behind this reply, so the citation has nothing to point at.
@@ -100,7 +101,7 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
         )}
         {task && (
           <>
-            <div className="flex items-start justify-between gap-3 rounded-[12px] border bg-sunken/50 px-3.5 py-2.5">
+            <div className="flex items-start justify-between gap-3 rounded-md border bg-sunken/50 px-3.5 py-2.5">
               <div className="min-w-0">
                 <p className="text-2xs font-medium text-ink-3">From the task</p>
                 <p className="mt-0.5 line-clamp-2 text-sm text-ink">{task.goal || task.prompt}</p>
@@ -112,13 +113,13 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
             </div>
 
             {(entry || verified || unknown) && (
-              <div className={clsx("rounded-[12px] border px-3.5 py-2.5", unknown ? "border-warn/25 bg-warn/[0.07]" : "bg-raised")}>
+              <div className={clsx("rounded-md border px-3.5 py-2.5", unknown ? "border-warn/25 bg-warn/[0.07]" : "bg-raised")}>
                 <p className={clsx("inline-flex items-center gap-1.5 text-2xs font-medium", unknown ? "text-warn" : "text-ok")}>
                   {unknown ? <TriangleAlert className="h-3 w-3" /> : <ShieldCheck className="h-3 w-3" />}
                   {unknown ? "Matches no tool call" : "Evidence Manifest"}
                 </p>
-                {entry && <p className="mt-1 break-words font-mono text-[11.5px] leading-[1.55] text-ink-2">{entry.text}</p>}
-                {entry && entry.quote.length > 0 && <p className="mt-1 line-clamp-4 font-serif text-[13px] italic text-ink-3 [overflow-wrap:anywhere]">{entry.quote.join(" ")}</p>}
+                {entry && <p className="mt-1 break-words font-mono text-xs leading-[1.55] text-ink-2">{entry.text}</p>}
+                {entry && entry.quote.length > 0 && <p className="mt-1 line-clamp-4 font-serif text-sm italic text-ink-3 [overflow-wrap:anywhere]">{entry.quote.join(" ")}</p>}
               </div>
             )}
 

@@ -42,6 +42,14 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: None,
     },
     ModelSlot {
+        key: "chat.lookupModel",
+        thinking: Some("chat.lookupThinking"),
+        title: "Looking things up",
+        about: "Lucia's quick read-only lookups after a first reply: tasks, NyPi's own state, notes, files, and web \
+                pages. Applies from the next lookup.",
+        fallback: Some("the Conversation model"),
+    },
+    ModelSlot {
         key: "principal.model",
         thinking: Some("principal.thinking"),
         title: "Planning",

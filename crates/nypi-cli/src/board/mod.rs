@@ -4,8 +4,10 @@
 //! to a page compiled from Rust to WebAssembly (`crates/nypi-board-ui`), live, with the owner's
 //! actions (approve, deny, stop, message) going back the same way.
 
+mod audit_cache;
 mod brain;
 mod hub;
+mod kept;
 mod planes;
 mod public;
 mod records;
@@ -15,7 +17,7 @@ mod topology;
 mod traces;
 mod web;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +56,29 @@ pub struct Board {
     /// Every secret's value, to take out of whatever the board sends (decision D86), current
     /// with the store (decision D87).
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+    /// When a draft was last passed to the hub (`typing_due`).
+    typing: Mutex<Option<Instant>>,
+}
+
+/// The least time between two drafts passed to the hub: the page sends one on a pause in typing
+/// (700 ms), so only a page gone wrong, or a script, sends faster, and each opens a link to the hub.
+const TYPING_GAP: Duration = Duration::from_millis(250);
+/// A draft's characters passed to the hub: enough to recall by and to tell a message is coming.
+const TYPING_CHARS: usize = 2000;
+
+/// What to pass on of a draft the page says the user is writing (decision D120): its first
+/// `TYPING_CHARS` characters, or nothing when it is blank or comes within `TYPING_GAP` of the last.
+fn typing_due(last: &Mutex<Option<Instant>>, text: &str, now: Instant) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.is_some_and(|at| now.saturating_duration_since(at) < TYPING_GAP) {
+        return None;
+    }
+    *last = Some(now);
+    Some(text.chars().take(TYPING_CHARS).collect())
 }
 
 /// The last 24 hours of audit records, kept current by following the log.
@@ -64,6 +89,78 @@ struct Day {
     /// The model cost of the seven days before, and when it was counted.
     week_cost: f64,
     week_at: Option<Instant>,
+}
+
+/// A day's record as far as the home snapshot reads it (today's counts, the inbox's alerts, the
+/// map's counts): its tool outputs and file bodies were held in memory for a day (D120).
+fn day_slim(record: Value) -> Value {
+    let payload = &record["payload"];
+    let kept = match record["source"].as_str().unwrap_or_default() {
+        "agent" if payload["type"] == "message_end" => {
+            let message = &payload["message"];
+            serde_json::json!({ "type": "message_end", "message": { "role": message["role"], "usage": message["usage"], "stopReason": message["stopReason"] } })
+        }
+        "agent" => serde_json::json!({ "type": payload["type"] }),
+        "harness" => {
+            let mut kept = serde_json::Map::new();
+            for field in ["retry", "compaction"] {
+                if let Some(value) = payload.get(field) {
+                    kept.insert(field.into(), value.clone());
+                }
+            }
+            Value::Object(kept)
+        }
+        "pulse" => {
+            let inner = &payload["payload"];
+            serde_json::json!({ "id": payload["id"], "causation": payload["causation"], "source": payload["source"],
+                "payload": { "kind": inner["kind"], "isError": inner["isError"], "status": { "kind": inner["status"]["kind"] }, "alert": inner["alert"] } })
+        }
+        "alert" => payload.clone(),
+        _ => Value::Null,
+    };
+    serde_json::json!({ "ts": record["ts"], "session": record["session"], "seq": record["seq"], "cause": record["cause"],
+        "source": record["source"], "payload": kept })
+}
+
+/// The model calls' costs in an audit file, with when each was made: read once for each length of
+/// the file (a past day's never changes), from the lines that can hold one, for the week's cost
+/// that was a parse of nine whole files every hour (D120).
+fn model_costs(file: &std::path::Path) -> Arc<Vec<(String, f64)>> {
+    type Kept = HashMap<std::path::PathBuf, (u64, Arc<Vec<(String, f64)>>)>;
+    static COSTS: std::sync::LazyLock<Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    let length = std::fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
+    if let Some((kept, costs)) = COSTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(file)
+        && *kept == length
+    {
+        return costs.clone();
+    }
+    let text = std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+    let costs: Vec<(String, f64)> = text
+        .lines()
+        .filter(|line| line.contains("\"message_end\"") && line.contains("\"assistant\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|r| r["payload"]["type"] == "message_end" && r["payload"]["message"]["role"] == "assistant")
+        .filter_map(|r| {
+            Some((r["ts"].as_str()?.to_string(), r["payload"]["message"]["usage"]["cost"]["total"].as_f64()?))
+        })
+        .collect();
+    let costs = Arc::new(costs);
+    let mut kept = COSTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    kept.retain(|path, _| path.exists());
+    kept.insert(file.to_path_buf(), (length, costs.clone()));
+    costs
+}
+
+/// The model cost of the calls in `files` made from `start` to before `end`, read from each file's
+/// kept costs where they are, not from a copy of them.
+fn week_cost(files: &[std::path::PathBuf], start: &str, end: &str) -> f64 {
+    files
+        .iter()
+        .map(|file| {
+            let costs = model_costs(file);
+            costs.iter().filter(|(ts, _)| ts.as_str() >= start && ts.as_str() < end).map(|(_, cost)| cost).sum::<f64>()
+        })
+        .sum()
 }
 
 fn key(record: &Value) -> String {
@@ -91,7 +188,7 @@ impl Day {
         };
         for record in fresh {
             if self.keys.insert(key(&record)) {
-                self.records.push_back(record);
+                self.records.push_back(day_slim(record));
             }
         }
         let oldest = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
@@ -104,9 +201,7 @@ impl Day {
             let now = chrono::Utc::now();
             let start = (now - chrono::Duration::days(8)).to_rfc3339();
             let end = (now - chrono::Duration::days(1)).to_rfc3339();
-            let week = audit_log::load(dir, 9);
-            self.week_cost =
-                records::cost(records::since(&week, &start).filter(|r| r["ts"].as_str() < Some(end.as_str())));
+            self.week_cost = week_cost(&audit_log::audit_files(dir, 9), &start, &end);
             self.week_at = Some(Instant::now());
         }
     }
@@ -129,6 +224,7 @@ impl Board {
             now: watch::Sender::new(Arc::new(Now::default())),
             slow: Mutex::new(None),
             scrubber,
+            typing: Mutex::new(None),
         })
     }
 
@@ -145,10 +241,11 @@ impl Board {
     /// The home screen as it is now.
     fn compute_now(&self) -> Now {
         let tasks = Ledger::new(self.paths.ledger()).load();
-        let mut day = self.day.lock().unwrap();
+        let mut day = self.day.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         day.refresh(&self.paths.audit());
         let records: Vec<&Value> = day.records.iter().collect();
-        let acknowledged: HashSet<String> = self.acknowledged.lock().unwrap().iter().cloned().collect();
+        let acknowledged: HashSet<String> =
+            self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect();
         let mut processes = self.hub.processes();
         processes.sort_by(|a, b| b.run_started.is_some().cmp(&a.run_started.is_some()).then(a.id.cmp(&b.id)));
         let schedules = ScheduleStore::new(self.paths.schedules()).active();
@@ -184,8 +281,11 @@ impl Board {
             campaigns: planes::campaigns(&self.paths, &graph, &tasks),
             planes: {
                 let mut planes = planes::planes(&self.paths, &settings, now);
-                planes.chat.live = self.hub.plane("chat");
-                planes.principal.live = self.hub.plane("principal");
+                // Which flight runs and at what step, not what it wrote (decision D120): the
+                // words go out as the flight's own events, and a snapshot that carried them
+                // changed at every word, so it was sent again (whole) every 200 ms.
+                planes.chat.live = self.hub.plane("chat").map(flight_in_brief);
+                planes.principal.live = self.hub.plane("principal").map(flight_in_brief);
                 planes
             },
             graph,
@@ -199,7 +299,7 @@ impl Board {
     }
 
     fn acknowledge(&self, key: String) {
-        let mut acknowledged = self.acknowledged.lock().unwrap();
+        let mut acknowledged = self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !acknowledged.contains(&key) {
             acknowledged.push_back(key);
         }
@@ -414,6 +514,20 @@ async fn link(board: Arc<Board>, stream: UnixStream) {
     }
     for id in channels.values() {
         board.hub.disconnect(id);
+    }
+}
+
+/// A flight as the home snapshot names it: its identity and step, without its words, tools, or
+/// sequence (`/api/now` fills the whole flights back in for a page that lost some, D120).
+pub(super) fn flight_in_brief(live: nypi_board_proto::PlaneLive) -> nypi_board_proto::PlaneLive {
+    nypi_board_proto::PlaneLive {
+        tail: String::new(),
+        at: String::new(),
+        thinking: String::new(),
+        text: String::new(),
+        tools: Vec::new(),
+        seq: 0,
+        ..live
     }
 }
 

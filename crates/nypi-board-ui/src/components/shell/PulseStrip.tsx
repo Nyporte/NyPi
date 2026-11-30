@@ -8,13 +8,14 @@ import { useBoard } from "@/store";
 import { ConnState } from "./ConnState";
 import { usePulse } from "./pulse";
 
-function Capsule({ dot, label, children, onClick, title }: { dot?: ReactNode; label: string; children: ReactNode; onClick?: () => void; title?: string }) {
+function Capsule({ dot, label, children, onClick, title, disabled }: { dot?: ReactNode; label: string; children: ReactNode; onClick?: () => void; title?: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
       title={title}
-      className="group flex h-8 shrink-0 items-center gap-2 rounded-[9px] px-2.5 text-[12.5px] transition-colors hover:bg-ink/[0.045]"
+      disabled={disabled}
+      className="group flex h-8 shrink-0 items-center gap-2 rounded-md px-2.5 text-xs transition-colors enabled:hover:bg-ink/[0.045] disabled:cursor-default"
     >
       {dot}
       <span className="text-ink-3">{label}</span>
@@ -23,8 +24,11 @@ function Capsule({ dot, label, children, onClick, title }: { dot?: ReactNode; la
   );
 }
 
+/** The breathing ring takes the dot's colour as text colour: written out, so Tailwind keeps them. */
+const RING: Record<string, string> = { "bg-chat": "text-chat", "bg-principal": "text-principal", "bg-worker": "text-worker" };
+
 function Dot({ tone, busy }: { tone: string; busy?: boolean }) {
-  return <span className={clsx("dot", tone, busy && "breathe", busy && tone.replace("bg-", "text-"))} />;
+  return <span className={clsx("dot", tone, busy && "breathe", busy && RING[tone])} />;
 }
 
 const Sep = () => <span className="mx-0.5 h-4 w-px shrink-0 bg-ink/[0.08]" aria-hidden />;
@@ -46,8 +50,9 @@ export function PulseStrip() {
           dot={<Dot tone="bg-principal" busy={pulse.principal.busy} />}
           label="Principal"
           onClick={() => {
-            navigate("/");
-            send({ type: "showFlight" });
+            // The Principal's card heads the Active Pool, above the Workers', in the same shape.
+            navigate("/work");
+            window.setTimeout(() => document.getElementById("principal")?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
           }}
           title="Principal: the plane that decides"
         >
@@ -64,6 +69,8 @@ export function PulseStrip() {
         <Capsule
           dot={<span className="dot" style={{ background: pulse.needs ? "rgb(var(--spark-fill))" : "rgb(var(--ink) / 0.18)" }} />}
           label="Needs You"
+          disabled={!pulse.needs}
+          title={pulse.needs ? "What waits on you" : "Nothing waits on you"}
           onClick={() => {
             navigate("/");
             window.setTimeout(() => document.getElementById("needs-you")?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);

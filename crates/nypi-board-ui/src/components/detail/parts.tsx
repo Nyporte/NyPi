@@ -1,10 +1,10 @@
 // Pieces the inspectors share: a titled block, a tool call that opens to its input and output, a
 // reasoning block, and the usage of a model call.
 import clsx from "clsx";
-import { AnimatePresence, motion } from "framer-motion";
 import { ChevronRight, CircleAlert, Clock } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { cacheHit, cost, duration, pct, tokens } from "@/lib/format";
+import { usePresence } from "@/lib/presence";
 import { CodeBlock } from "../ui";
 
 export function Block({ title, aside, children, className }: { title: ReactNode; aside?: ReactNode; children: ReactNode; className?: string }) {
@@ -19,21 +19,14 @@ export function Block({ title, aside, children, className }: { title: ReactNode;
   );
 }
 
+/** A block that opens to its height and closes again (index.css `.reveal`). */
 export function Reveal({ open, children }: { open: boolean; children: ReactNode }) {
+  const { mounted, leaving } = usePresence(open, 200);
+  if (!mounted) return null;
   return (
-    <AnimatePresence initial={false}>
-      {open && (
-        <motion.div
-          initial={{ height: 0, opacity: 0 }}
-          animate={{ height: "auto", opacity: 1 }}
-          exit={{ height: 0, opacity: 0 }}
-          transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
-          className="overflow-hidden"
-        >
-          {children}
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div className={clsx("reveal", leaving && "leaving")}>
+      <div>{children}</div>
+    </div>
   );
 }
 
@@ -55,12 +48,14 @@ export function ToolRow({ name, summary, args, output, ms, error, timedOut, devi
   return (
     <div
       id={refId ? `step-${refId}` : undefined}
-      className={clsx("rounded-[10px] border transition-colors", highlight ? "border-accent/40 bg-accent/[0.05]" : "bg-raised", open && "shadow-soft")}
+      className={clsx("rounded-md border transition-colors", highlight ? "border-accent/40 bg-accent/[0.05]" : "bg-raised", open && "shadow-soft")}
     >
-      <button type="button" onClick={() => setOpen((o) => !o)} className="flex w-full items-center gap-2 px-3 py-2 text-left">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left">
         <ChevronRight className={clsx("h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-200", open && "rotate-90")} />
         {refId && <span className="num shrink-0 font-mono text-2xs text-ink-3">{refId}</span>}
-        <span className="shrink-0 font-mono text-[12px] font-medium text-ink">{name}</span>
+        <span className="max-w-[55%] shrink-0 truncate font-mono text-xs font-medium text-ink" title={name}>
+          {name}
+        </span>
         {summary && <span className="truncate text-xs text-ink-3">{summary}</span>}
         <span className="flex-1" />
         {device && <span className="tag shrink-0">{device}</span>}
@@ -101,7 +96,7 @@ export function Thinking({ text, live }: { text: string; live?: boolean }) {
     <div className="relative">
       <p
         className={clsx(
-          "whitespace-pre-wrap font-serif text-[15px] italic leading-[1.6] text-ink-2",
+          "whitespace-pre-wrap font-serif text-md italic leading-[1.6] text-ink-2",
           long && !open && "line-clamp-4",
           live && "caret",
         )}
@@ -144,7 +139,7 @@ export function UsageGrid({ model, ms, input, cacheRead, cacheWrite, output, dol
           {ms ? <span className="num">· {duration(ms)}</span> : null}
         </div>
       )}
-      <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-[10px] border bg-ink/[0.06]">
+      <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-md border bg-ink/[0.06]">
         {cells.map(([k, v, tone]) => (
           <div key={k} className="bg-raised px-3 py-2">
             <dt className="text-2xs text-ink-3">{k}</dt>

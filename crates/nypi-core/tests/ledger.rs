@@ -46,7 +46,8 @@ async fn a_run_is_a_task_with_its_tool_calls_recorded() {
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(kinds, ["created", "state", "toolStarted", "toolFinished", "state"]);
+    assert_eq!(kinds, ["created", "state", "titled", "toolStarted", "toolFinished", "state"]);
+    assert_eq!(task.title(), "Run echo");
     assert!(runtime.interrupted_tasks().is_empty());
 }
 

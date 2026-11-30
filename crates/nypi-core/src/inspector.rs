@@ -215,7 +215,13 @@ pub struct Inspector {
     recent: Mutex<VecDeque<String>>,
     /// Reviews under way: a run waiting on the reviewer is not stuck either.
     reviewing: AtomicUsize,
+    /// The newest alerts raised here, oldest first, at most `RECENT_ALERTS` (decision D114):
+    /// chat's status and `inspect_system` read them without a tool of their own.
+    recent_alerts: Mutex<VecDeque<Alert>>,
 }
+
+/// Alerts an Inspector keeps for reading back.
+const RECENT_ALERTS: usize = 20;
 
 /// Where a call of a tool with these arguments is carried out, when not at the runtime's own
 /// place (`Place::judged`).
@@ -271,6 +277,7 @@ impl Inspector {
             task_context: Mutex::new(String::new()),
             recent: Mutex::new(VecDeque::new()),
             reviewing: AtomicUsize::new(0),
+            recent_alerts: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -460,19 +467,17 @@ impl Inspector {
     /// grows with every redraw, and each would be written whole).
     pub fn record_event(&self, event: &AgentEvent) {
         self.remember_step(event);
-        if streaming(event) {
-            return;
+        if let Some(payload) = audited(event) {
+            self.record("agent", payload);
         }
-        self.record("agent", serde_json::to_value(event).unwrap_or(Value::Null));
     }
 
     /// Append an agent event of another module (the chat agent), linked to that module's own cause:
     /// it runs concurrently with the worker, whose cause is the shared one.
     pub fn record_module_event(&self, source: &str, event: &AgentEvent, cause: Option<&PulseId>) {
-        if streaming(event) {
-            return;
+        if let Some(payload) = audited(event) {
+            self.write(source, payload, cause);
         }
-        self.write(source, serde_json::to_value(event).unwrap_or(Value::Null), cause);
     }
 
     /// Append an arbitrary harness record (alerts, compactions, model changes, front-end input).
@@ -510,13 +515,45 @@ impl Inspector {
     /// Raise an alert: recorded, then delivered to the front end.
     pub fn alert(&self, alert: Alert) {
         self.record("alert", serde_json::to_value(&alert).unwrap_or(Value::Null));
+        {
+            let mut recent = self.recent_alerts.lock().unwrap();
+            recent.push_back(alert.clone());
+            while recent.len() > RECENT_ALERTS {
+                recent.pop_front();
+            }
+        }
         let _ = self.alerts.send(alert);
+    }
+
+    /// Up to `limit` of the newest alerts raised here, newest first.
+    pub fn recent_alerts(&self, limit: usize) -> Vec<Alert> {
+        self.recent_alerts.lock().unwrap().iter().rev().take(limit).cloned().collect()
     }
 }
 
-/// Events not written to the audit log: what a later event holds whole.
-fn streaming(event: &AgentEvent) -> bool {
-    matches!(event, AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. })
+/// An agent event as the audit log keeps it, or None when another record holds it whole
+/// (decision D120). Every message is kept once, as it ends (`message_end`: a model call with its
+/// tool calls, a tool's result with its output); the other events keep what they alone say. A tool
+/// result was written four or five times before (its end, its message's start and end, the turn's
+/// end, the run's end), and a day's log grew to a hundred megabytes for sixteen of sessions.
+fn audited(event: &AgentEvent) -> Option<Value> {
+    match event {
+        AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. } | AgentEvent::MessageStart { .. } => {
+            None
+        }
+        AgentEvent::ToolExecutionStart { call_id, tool_name, .. } => {
+            Some(json!({ "type": "tool_execution_start", "call_id": call_id, "tool_name": tool_name }))
+        }
+        AgentEvent::ToolExecutionEnd { call_id, tool_name, output, duration_ms } => Some(json!({
+            "type": "tool_execution_end", "call_id": call_id, "tool_name": tool_name, "duration_ms": duration_ms,
+            "output": { "isError": output.is_error },
+        })),
+        AgentEvent::TurnEnd { tool_results, .. } => {
+            Some(json!({ "type": "turn_end", "tool_results": tool_results.len() }))
+        }
+        AgentEvent::AgentEnd { new_messages } => Some(json!({ "type": "agent_end", "messages": new_messages.len() })),
+        other => serde_json::to_value(other).ok(),
+    }
 }
 
 /// The lock of the audit folder `dir`, one per folder in the process.
@@ -550,7 +587,7 @@ impl Inspector {
             return Err(format!("{tool} is not permitted: {reason}"));
         }
         if policy.check(tool, arguments).or_else(|| self.added_reason(tool)).is_some() {
-            return Err("Reading this path requires approval; signal the Principal to inspect it in a task".into());
+            return Err("Reading this path requires approval; escalate to the Principal (end your reply with [[PRINCIPAL]]) to inspect it in a task".into());
         }
         Ok(())
     }

@@ -12,13 +12,16 @@ use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     ActivationCard, ActivationDetail, ActivationRow, ActivationStep, BriefingItemView, BriefingView, ChatCard,
     ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, PinnedNote, Planes, PrincipalCard, PrincipalView,
-    SignalPill, StimulusView, StoryStep, TaskDetail, TaskNode, VaultFolder, VaultNote, VaultNoteText, VaultView,
+    SignalPill, StimulusView, StoryStep, TaskDetail, TaskNode, TurnAttachment, VaultFolder, VaultNote, VaultNoteText,
+    VaultView,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::goals::{Goal, GoalsFile};
-use nypi_core::ledger::{TaskId, TaskRecord};
+use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
 use nypi_core::principal::{self, ActivationEvent, Decision, DecisionJournal};
 use nypi_vault::secrets::SecretScrubber;
+
+use super::kept::{Inputs, Kept};
 
 /// Turns `/api/chat` sends at most.
 pub const CHAT_TURNS: usize = 200;
@@ -52,8 +55,7 @@ fn chat_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> ChatCard
     };
     for turn in turns.iter().filter(|turn| since_midnight(&turn.at, start)) {
         card.turns_today += 1;
-        let reads = turn.tool_calls.iter().filter(|call| call.name != "signal_principal");
-        for call in reads {
+        for call in &turn.tool_calls {
             card.reads_today += 1;
             card.timeouts_today += u32::from(call.timed_out);
         }
@@ -99,11 +101,162 @@ fn principal_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Pri
     }
 }
 
-/// `/api/chat`: the newest `limit` turns, oldest first.
+/// The newest `limit` turns, oldest first, each with what opens beneath it, built afresh: what
+/// `/api/chat` serves, kept, through `chat_view_shared`.
+#[cfg(test)]
 pub fn chat_view(paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
+    chat_view_reading(paths, settings, limit, &mut Inputs::default())
+}
+
+/// `/api/chat`'s turns, recording every file it reads.
+fn chat_view_reading(paths: &Paths, settings: &Settings, limit: usize, inputs: &mut Inputs) -> ChatView {
+    inputs.read(paths.chat_turns());
     let turns = nypi_core::chat::read_turns(paths);
     let from = turns.len().saturating_sub(limit);
-    ChatView { model: settings.chat.model.clone(), turns: turns[from..].iter().map(chat_turn).collect(), live: None }
+    inputs.read(paths.ledger());
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).load();
+    // Read only: a board with no vault yet does not make one.
+    inputs.read(paths.vault().join(".index.jsonl"));
+    let vault = paths.vault().is_dir().then(|| nypi_vault::vault::Vault::open(&paths.vault()).ok()).flatten();
+    let turns = turns[from..]
+        .iter()
+        .map(|turn| ChatTurn {
+            attachments: attachments(paths, turn, &ledger, vault.as_ref(), inputs),
+            ..chat_turn(turn)
+        })
+        .collect();
+    ChatView { model: settings.chat.model.clone(), turns, live: None }
+}
+
+/// The conversation with its attachments and its turns' traces (`chat_view`, then
+/// `traces::attach`), built once for each state of the files it is made from and shared by every
+/// page of the same home (decision D120): each open page rebuilt it on every turn, and on every
+/// connect. Those files are the conversation's, the ledger, the Principal's index, journal, and
+/// status (which the traces read), and each attached task's `report.md` and session, which a
+/// worker writes without the vault's index knowing.
+pub fn chat_view_shared(paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
+    static VIEWS: std::sync::LazyLock<Kept<ChatView>> = std::sync::LazyLock::new(|| Kept::new(8));
+    // Whether the Principal's process lives decides what its saved status says, file unchanged.
+    let alive = principal::saved_status(paths).is_some();
+    let salt = format!("{limit}|{:?}|{alive}", settings.chat.model);
+    VIEWS
+        .get_or_build(&paths.home, "chat", &salt, |inputs| {
+            for file in [paths.activations_index(), paths.decisions(), paths.principal_status()] {
+                inputs.read(file);
+            }
+            let mut view = chat_view_reading(paths, settings, limit, inputs);
+            super::traces::attach(paths, settings, &mut view.turns);
+            Some(view)
+        })
+        .unwrap_or_default()
+}
+
+/// What opens beneath a turn's reply (decision D114), drawn from what the planes keep: the
+/// report and evidence of each task a stimulus tells of (for turns logged before D114, the
+/// tasks its activation started), its notes and artifacts, and the lookups the turn made.
+pub(super) fn attachments(
+    paths: &Paths,
+    turn: &nypi_core::chat::TurnRecord,
+    ledger: &BTreeMap<TaskId, TaskRecord>,
+    vault: Option<&nypi_vault::vault::Vault>,
+    inputs: &mut Inputs,
+) -> Vec<TurnAttachment> {
+    let mut out = Vec::new();
+    if let Some(stimulus) = &turn.stimulus {
+        let mut tasks: Vec<TaskId> = stimulus.task_ids.iter().map(|id| TaskId(id.clone())).collect();
+        if tasks.is_empty() && !stimulus.activation.is_empty() {
+            tasks = ledger
+                .values()
+                .filter(|task| task.spawned_by_activation.as_deref() == Some(stimulus.activation.as_str()))
+                .map(|task| task.id.clone())
+                .collect();
+        }
+        let mut reported_notes: Vec<String> = Vec::new();
+        for id in tasks {
+            let Some(record) = ledger.get(&id) else { continue };
+            let report_path = record
+                .workspace
+                .as_deref()
+                .map(|workspace| format!("{workspace}/{}", nypi_core::evidence::REPORT_FILE));
+            if let Some(path) = &report_path {
+                inputs.read(paths.vault().join(path));
+            }
+            if let Some(session) = &record.session_path {
+                inputs.read(session);
+            }
+            let report = report_path
+                .as_deref()
+                .zip(vault)
+                .and_then(|(path, vault)| vault.read(path).ok())
+                .filter(|text| !text.trim().is_empty());
+            let active = matches!(record.state, TaskState::Planned | TaskState::Running);
+            if report.is_some() || (record.workspace.is_some() && !active) || record.note.chars().count() >= 120 {
+                if report.is_some()
+                    && let Some(path) = &report_path
+                {
+                    reported_notes.push(path.clone());
+                }
+                let chars = report.as_deref().unwrap_or(&record.note).chars().count();
+                out.push(TurnAttachment::Report {
+                    task_id: id.0.clone(),
+                    title: record.goal.lines().next().unwrap_or_default().chars().take(80).collect(),
+                    has_report_md: report.is_some(),
+                    chars: u32::try_from(chars).unwrap_or(u32::MAX),
+                });
+            }
+            if let Some(steps) = nypi_core::evidence::task_steps(paths, &id).filter(|steps| !steps.steps.is_empty()) {
+                let cited_in = format!("{}\n{}", report.as_deref().unwrap_or_default(), record.note);
+                let manifest = nypi_core::evidence::manifest(&steps, &cited_in);
+                let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                out.push(TurnAttachment::Evidence {
+                    task_id: id.0.clone(),
+                    verified: count(manifest.cited.len()),
+                    unknown: count(manifest.unknown.len()),
+                    changes: count(manifest.changes.len()),
+                    unchecked_change: manifest.unchecked_change(),
+                });
+            }
+        }
+        let named = |target: &str| {
+            stimulus.artifacts.iter().any(|artifact| artifact.target == target)
+                || reported_notes.iter().any(|path| path == target)
+        };
+        if let Some(note) = stimulus.vault_ref.as_ref().filter(|note| !named(note)) {
+            out.push(TurnAttachment::VaultNote { path: note.clone(), label: note_label(note) });
+        }
+        for artifact in &stimulus.artifacts {
+            out.push(match artifact.kind.as_str() {
+                "vault" => TurnAttachment::VaultNote { path: artifact.target.clone(), label: artifact.label.clone() },
+                kind => TurnAttachment::Artifact {
+                    artifact_kind: kind.to_string(),
+                    label: artifact.label.clone(),
+                    target: artifact.target.clone(),
+                },
+            });
+        }
+    }
+    if !turn.tool_calls.is_empty() {
+        let mut tools: Vec<String> = Vec::new();
+        for call in &turn.tool_calls {
+            if !tools.contains(&call.name) {
+                tools.push(call.name.clone());
+            }
+        }
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        out.push(TurnAttachment::Lookups {
+            count: count(turn.tool_calls.len()),
+            tools,
+            errors: count(turn.tool_calls.iter().filter(|call| call.is_error).count()),
+            timed_out: count(turn.tool_calls.iter().filter(|call| call.timed_out).count()),
+        });
+    }
+    out
+}
+
+/// A note's name as a chip shows it: its file name without `.md`.
+fn note_label(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.strip_suffix(".md").unwrap_or(name).to_string()
 }
 
 fn stimulus_view(stimulus: &principal::Stimulus) -> StimulusView {
@@ -114,6 +267,16 @@ fn stimulus_view(stimulus: &principal::Stimulus) -> StimulusView {
         must_convey: stimulus.must_convey.clone(),
         ask_user: stimulus.ask_user.clone(),
         vault_ref: stimulus.vault_ref.clone(),
+        task_ids: stimulus.task_ids.clone(),
+        artifacts: stimulus
+            .artifacts
+            .iter()
+            .map(|artifact| nypi_board_proto::ArtifactView {
+                kind: artifact.kind.clone(),
+                label: artifact.label.clone(),
+                target: artifact.target.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -122,6 +285,8 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
         turn_id: turn.turn_id.clone(),
         at: turn.at.clone(),
         origin: turn.origin.clone(),
+        parent_turn_id: turn.parent_turn_id.clone(),
+        ttft_ms: turn.ttft_ms,
         focus: turn.focus.as_ref().map(|focus| focus.to_string()),
         user_text: turn.user_text.clone(),
         stimulus: turn.stimulus.as_ref().map(stimulus_view),
@@ -159,6 +324,7 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
         cache_write_tokens: turn.cache_write_tokens,
         output_tokens: turn.output_tokens,
         trace_id: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -437,8 +603,15 @@ pub fn vault_note(paths: &Paths, relative: &str, scrubber: &SecretScrubber) -> O
 
 /// What a task's story adds since the planes (decisions D85, D86): the goal and activation it
 /// is for, where it works, the plan and workspace it works under, and the Principal's
-/// verdicts on its reports, each where it fell in the story.
-pub fn task_extras(paths: &Paths, task: &TaskRecord, detail: &mut TaskDetail, scrubber: &SecretScrubber) {
+/// verdicts on its reports, each where it fell in the story. Every file it reads is recorded in
+/// `inputs` first, so a story kept for later (`web.rs`) is built again when one changes.
+pub fn task_extras(
+    paths: &Paths,
+    task: &TaskRecord,
+    detail: &mut TaskDetail,
+    scrubber: &SecretScrubber,
+    inputs: &mut Inputs,
+) {
     detail.goal_id = task.goal_id.clone();
     detail.activation = task.spawned_by_activation.clone();
     let folder = |path: &str| {
@@ -448,6 +621,10 @@ pub fn task_extras(paths: &Paths, task: &TaskRecord, detail: &mut TaskDetail, sc
         Some(remote) => format!("{} on {}", folder(&remote.folder), remote.device),
         None => task.cwd.display().to_string(),
     };
+    inputs.read(paths.goals());
+    if let Some(plan) = task.goal_id.as_deref().and_then(|goal| nypi_core::campaign::plan_path(paths, goal)) {
+        inputs.read(paths.vault().join(plan));
+    }
     detail.plan = task
         .goal_id
         .as_deref()
@@ -455,14 +632,21 @@ pub fn task_extras(paths: &Paths, task: &TaskRecord, detail: &mut TaskDetail, sc
         .map(|plan| PinnedNote { path: plan.path, text: scrubber.scrub(&plan.text) });
     detail.workspace = task.workspace.clone();
     if let Some(workspace) = &task.workspace {
-        let read = |name: &str| {
-            std::fs::read_to_string(paths.vault().join(workspace).join(name)).ok().map(|text| scrubber.scrub(&text))
+        // Read from disk, not through the vault's index: a worker writes these as it goes.
+        let mut read = |name: &str| {
+            let file = paths.vault().join(workspace).join(name);
+            inputs.read(&file);
+            std::fs::read_to_string(file).ok().map(|text| scrubber.scrub(&text))
         };
         detail.brief = read("brief.md");
         detail.findings = read("findings.md");
         detail.report = read(nypi_core::evidence::REPORT_FILE);
     }
     // What the Principal reviews it by: the manifest the harness draws from its session (D87).
+    inputs.read(paths.ledger());
+    if let Some(session) = &task.session_path {
+        inputs.read(session);
+    }
     if let Some(steps) = nypi_core::evidence::task_steps(paths, &task.id) {
         let answer = detail
             .steps
@@ -482,12 +666,14 @@ pub fn task_extras(paths: &Paths, task: &TaskRecord, detail: &mut TaskDetail, sc
         detail.manifest = Some(scrubber.scrub(&manifest.render(done)));
     }
     // Reviews: the Principal's activations on this task's settlement, alone or with others.
+    inputs.read(paths.decisions());
     for decision in DecisionJournal::new(paths).load() {
         if !matches!(decision.trigger_kind.as_str(), "taskSettled" | "taskSettledBatch")
             || !decision.tasks_touched.contains(&task.id.0)
         {
             continue;
         }
+        inputs.read(paths.activation_log(&decision.activation_id));
         let sent_back = principal::read_activation(paths, &decision.activation_id).iter().any(|event| {
             matches!(event, ActivationEvent::ToolResult { tool, is_error: false, .. } if tool == "continue_task")
         });
@@ -520,4 +706,210 @@ fn at_of(step: &StoryStep) -> &str {
 pub fn steer_step(at: &str, thought: &serde_json::Value) -> Option<StoryStep> {
     let text = thought["say"].as_str().filter(|say| !say.trim().is_empty())?;
     Some(StoryStep::Steer { at: at.to_string(), text: text.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use nypi_board_proto::TurnAttachment;
+    use serde_json::json;
+
+    use super::super::traces::fixture::Home;
+    use super::*;
+
+    /// A task's session with one command and its check, for the evidence manifest.
+    fn session(home: &Home) -> std::path::PathBuf {
+        let dir = home.paths.home.join("sessions");
+        let mut store = nypi_core::session::SessionStore::create(&dir, std::path::Path::new("/work"));
+        let message = |value: serde_json::Value| serde_json::from_value::<nypi_ai::Message>(value).unwrap();
+        store.append_message(nypi_ai::Message::user_text("Run the tests")).unwrap();
+        store
+            .append_message(message(json!({ "role": "assistant", "api": "faux", "provider": "faux", "model": "m",
+                "content": [ { "type": "toolCall", "id": "w1", "name": "bash", "arguments": { "command": "cargo test" } } ],
+                "stopReason": "toolUse", "timestamp": 1 })))
+            .unwrap();
+        store
+            .append_message(message(json!({ "role": "toolResult", "toolCallId": "w1", "toolName": "bash",
+                "content": [ { "type": "text", "text": "[t1] test result: ok" } ], "isError": false, "timestamp": 2 })))
+            .unwrap();
+        let mut files: Vec<std::path::PathBuf> = walk(&dir);
+        files.retain(|path| path.extension().is_some_and(|x| x == "jsonl"));
+        files.pop().expect("the session was written")
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { out.extend(walk(&path)) } else { out.push(path) }
+        }
+        out
+    }
+
+    /// What opens beneath a reply (decision D114): a stimulus's tasks give their report and
+    /// evidence, its note and artifacts are listed once each, a lookup's reads are summed up,
+    /// and a stimulus logged before D114 finds its tasks through its activation.
+    #[test]
+    fn a_reply_carries_what_can_be_opened_beneath_it() {
+        let home = Home::new();
+        let session = session(&home);
+        let ledger = home.paths.ledger();
+        for event in [
+            json!({ "event": "created", "task": "t-1", "at": home.ago(100), "goal": "Run the tests",
+                "prompt": "Run the tests", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1",
+                "sessionPath": session, "cwd": "/work", "pid": 0, "pulse": "p-1" }),
+            json!({ "event": "campaign", "task": "t-1", "at": home.ago(100), "activation": "a-1" }),
+            json!({ "event": "workspace", "task": "t-1", "at": home.ago(90), "workspace": "10-workspaces/tests" }),
+            json!({ "event": "state", "task": "t-1", "at": home.ago(50), "state": "done", "note": "" }),
+        ] {
+            home.append(&ledger, &event.to_string());
+        }
+        std::fs::create_dir_all(home.paths.vault().join("10-workspaces/tests")).unwrap();
+        std::fs::write(home.paths.vault().join("10-workspaces/tests/report.md"), "The tests pass [t1].\n").unwrap();
+        home.turn(json!({ "turnId": "c-1", "at": home.ago(30), "origin": "principalStimulus", "replyText": "The tests pass.",
+            "stimulus": { "activation": "a-1", "kind": "result", "headline": "Tests", "mustConvey": ["They pass."],
+                "vaultRef": "10-workspaces/tests/report.md", "taskIds": ["t-1"],
+                "artifacts": [ { "kind": "url", "label": "The CI run", "target": "https://ci.example.com/run/7" },
+                               { "kind": "vault", "label": "The report", "target": "10-workspaces/tests/report.md" } ] } }));
+        home.turn(json!({ "turnId": "c-2", "at": home.ago(20), "origin": "principalStimulus", "replyText": "Done.",
+            "stimulus": { "activation": "a-1", "kind": "result", "headline": "Tests", "mustConvey": ["Done."] } }));
+        home.turn(json!({ "turnId": "c-3", "at": home.ago(10), "origin": "chatLookup", "parentTurnId": "c-0", "replyText": "Nothing runs.",
+            "toolCalls": [
+                { "name": "inspect_task", "arguments": {}, "durationMs": 5, "outputExcerpt": "", "timedOut": false, "isError": false },
+                { "name": "read", "arguments": {}, "durationMs": 1500, "outputExcerpt": "", "timedOut": true, "isError": true },
+                { "name": "inspect_task", "arguments": {}, "durationMs": 5, "outputExcerpt": "", "timedOut": false, "isError": false } ] }));
+        let view = chat_view(&home.paths, &Settings::default(), 50);
+        let of = |id: &str| view.turns.iter().find(|turn| turn.turn_id == id).unwrap().attachments.clone();
+        let told = of("c-1");
+        assert_eq!(
+            told,
+            [
+                TurnAttachment::Report {
+                    task_id: "t-1".into(),
+                    title: "Run the tests".into(),
+                    has_report_md: true,
+                    chars: 21
+                },
+                TurnAttachment::Evidence {
+                    task_id: "t-1".into(),
+                    verified: 1,
+                    unknown: 0,
+                    changes: 1,
+                    unchecked_change: false
+                },
+                TurnAttachment::Artifact {
+                    artifact_kind: "url".into(),
+                    label: "The CI run".into(),
+                    target: "https://ci.example.com/run/7".into()
+                },
+                TurnAttachment::VaultNote { path: "10-workspaces/tests/report.md".into(), label: "The report".into() },
+            ]
+        );
+        // Logged before D114: the activation's tasks.
+        assert!(matches!(&of("c-2")[0], TurnAttachment::Report { task_id, .. } if task_id == "t-1"), "{:?}", of("c-2"));
+        assert_eq!(
+            of("c-3"),
+            [TurnAttachment::Lookups {
+                count: 3,
+                tools: vec!["inspect_task".into(), "read".into()],
+                errors: 1,
+                timed_out: 1
+            }]
+        );
+        let lookup = view.turns.iter().find(|turn| turn.turn_id == "c-3").unwrap();
+        assert_eq!(lookup.parent_turn_id.as_deref(), Some("c-0"));
+    }
+
+    /// The shared chat view (decision D120) is its own home's, and is built again when what its
+    /// attachments read changes out of the vault's index: a `report.md` the worker writes straight
+    /// to its workspace, and a task's session appearing.
+    #[test]
+    fn the_shared_chat_view_is_per_home_and_follows_reports_and_sessions() {
+        let (one, two) = (Home::new(), Home::new());
+        let written = session(&one);
+        let later = |home: &Home| home.paths.home.join("sessions").join("later.jsonl");
+        for (home, reply) in [(&one, "Here is the report."), (&two, "Another home.")] {
+            let later = later(home);
+            for event in [
+                json!({ "event": "created", "task": "t-1", "at": home.ago(100), "goal": "Run the tests",
+                    "prompt": "Run the tests", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1",
+                    "sessionPath": later, "cwd": "/work", "pid": 0, "pulse": "p-1" }),
+                json!({ "event": "workspace", "task": "t-1", "at": home.ago(90), "workspace": "10-workspaces/tests" }),
+                json!({ "event": "state", "task": "t-1", "at": home.ago(50), "state": "done", "note": "" }),
+            ] {
+                home.append(&home.paths.ledger(), &event.to_string());
+            }
+            home.turn(json!({ "turnId": "c-1", "at": home.ago(30), "origin": "principalStimulus", "replyText": reply,
+                "stimulus": { "activation": "a-1", "kind": "result", "headline": "Tests", "mustConvey": [], "taskIds": ["t-1"] } }));
+        }
+        let settings = Settings::default();
+        let report = |view: &ChatView| {
+            view.turns[0].attachments.iter().find_map(|attachment| match attachment {
+                TurnAttachment::Report { has_report_md, .. } => Some(*has_report_md),
+                _ => None,
+            })
+        };
+        let evidence = |view: &ChatView| {
+            view.turns[0].attachments.iter().any(|attachment| matches!(attachment, TurnAttachment::Evidence { .. }))
+        };
+        let first = chat_view_shared(&one.paths, &settings, 50);
+        assert_eq!(first.turns[0].reply_text, "Here is the report.");
+        assert_eq!((report(&first), evidence(&first)), (Some(false), false));
+        assert_eq!(chat_view_shared(&two.paths, &settings, 50).turns[0].reply_text, "Another home.");
+        std::fs::create_dir_all(one.paths.vault().join("10-workspaces/tests")).unwrap();
+        std::fs::write(one.paths.vault().join("10-workspaces/tests/report.md"), "The tests pass [t1].\n").unwrap();
+        let reported = chat_view_shared(&one.paths, &settings, 50);
+        assert_eq!((report(&reported), evidence(&reported)), (Some(true), false));
+        std::fs::copy(&written, later(&one)).unwrap();
+        let evidenced = chat_view_shared(&one.paths, &settings, 50);
+        assert_eq!((report(&evidenced), evidence(&evidenced)), (Some(true), true));
+        let theirs = chat_view_shared(&two.paths, &settings, 50);
+        assert_eq!((report(&theirs), evidence(&theirs)), (Some(false), false), "the other home's view is its own");
+    }
+
+    /// A direct-delivery stimulus whose `vault_ref` is already the task's `report.md` does not
+    /// duplicate it as a second note chip, and a running task with no report yet does not show a
+    /// premature `Report` chip.
+    #[test]
+    fn attachments_skip_duplicate_report_note_and_unwritten_running_task() {
+        let home = Home::new();
+        let ledger = home.paths.ledger();
+        for event in [
+            json!({ "event": "created", "task": "t-done", "at": home.ago(100), "goal": "Write report",
+                "prompt": "Write report", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1",
+                "sessionPath": null, "cwd": "/work", "pid": 0, "pulse": "p-1" }),
+            json!({ "event": "workspace", "task": "t-done", "at": home.ago(90), "workspace": "10-workspaces/done" }),
+            json!({ "event": "state", "task": "t-done", "at": home.ago(50), "state": "done", "note": "" }),
+            json!({ "event": "created", "task": "t-run", "at": home.ago(40), "goal": "Still running",
+                "prompt": "Still running", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s2",
+                "sessionPath": null, "cwd": "/work", "pid": 0, "pulse": "p-2" }),
+            json!({ "event": "workspace", "task": "t-run", "at": home.ago(35), "workspace": "10-workspaces/run" }),
+            json!({ "event": "state", "task": "t-run", "at": home.ago(30), "state": "running", "note": "" }),
+        ] {
+            home.append(&ledger, &event.to_string());
+        }
+        std::fs::create_dir_all(home.paths.vault().join("10-workspaces/done")).unwrap();
+        std::fs::write(home.paths.vault().join("10-workspaces/done/report.md"), "Finished cleanly.\n").unwrap();
+        home.turn(
+            json!({ "turnId": "c-direct", "at": home.ago(20), "origin": "principalStimulus", "replyText": "Done.",
+            "stimulus": { "activation": "a-direct", "kind": "result", "headline": "Done", "mustConvey": ["Done."],
+                "vaultRef": "10-workspaces/done/report.md", "taskIds": ["t-done"] } }),
+        );
+        home.turn(
+            json!({ "turnId": "c-started", "at": home.ago(10), "origin": "principalStimulus", "replyText": "Started.",
+            "stimulus": { "activation": "a-run", "kind": "update", "headline": "Started", "mustConvey": ["Started."],
+                "taskIds": ["t-run"] } }),
+        );
+        let view = chat_view(&home.paths, &Settings::default(), 50);
+        let of = |id: &str| view.turns.iter().find(|turn| turn.turn_id == id).unwrap().attachments.clone();
+        assert_eq!(
+            of("c-direct"),
+            [TurnAttachment::Report {
+                task_id: "t-done".into(),
+                title: "Write report".into(),
+                has_report_md: true,
+                chars: 18
+            }]
+        );
+        assert!(of("c-started").is_empty(), "{:?}", of("c-started"));
+    }
 }

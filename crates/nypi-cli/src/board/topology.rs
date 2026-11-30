@@ -1178,6 +1178,8 @@ mod tests {
             // The tasks of one conversation, several at a time: part of the Worker.
             "task_pool.rs",
             "introspect.rs",
+            // What chat's lookups read of NyPi itself (D114): part of Chat.
+            "observe.rs",
             // Goals' project plans and the two clocks of idle time: part of Goals (D85).
             "campaign.rs",
             // A settled task's report and the manifest the harness draws: part of the Principal (D87).

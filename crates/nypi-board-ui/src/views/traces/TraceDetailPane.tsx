@@ -1,12 +1,14 @@
 // One trace: its summary, its waterfall, and the span inspector under it. The chosen span is in
-// the address (`?span=`), so a link opens on it; a running trace re-reads itself.
+// the address (`?span=`), so a link opens on it; a running trace re-reads itself. On a phone its
+// back link returns to the list as it was (filters and all).
 import clsx from "clsx";
 import { ArrowLeft, ArrowUpRight, CircleAlert, RotateCw, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import type { TraceDetail } from "@/api/types";
 import { cost, duration, pct, stamp, tokens } from "@/lib/format";
-import { useWide } from "@/lib/media";
+import { useBackLink, withoutKeys } from "@/lib/routes";
+import { useWide, useWidth } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
 import { SpanDetail } from "@/components/detail/SpanDetail";
 import { ErrorNote, PLANE_NAME, PlaneDot, Skeleton, StatusTag } from "@/components/ui";
@@ -18,7 +20,7 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: str
   return (
     <div>
       <dt className="text-2xs text-ink-3">{label}</dt>
-      <dd className={clsx("num mt-0.5 text-[15px] font-medium", tone ?? "text-ink")}>{value}</dd>
+      <dd className={clsx("num mt-0.5 text-md font-medium", tone ?? "text-ink")}>{value}</dd>
     </div>
   );
 }
@@ -26,28 +28,27 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: str
 export function TraceDetailPane({ id }: { id: string }) {
   const [params, setParams] = useSearchParams();
   const wide = useWide();
-  const { data, error, reload } = useApi<TraceDetail>(`/api/trace/${encodeURIComponent(id)}`);
-  const running = data?.summary.status === "running";
-  useEffect(() => {
-    if (!running) return;
-    const t = window.setInterval(reload, 4000);
-    return () => window.clearInterval(t);
-  }, [running, reload]);
+  // Labels take two fifths of the pane: a wide screen reads whole commands, not their first word.
+  const [box, boxWidth] = useWidth<HTMLDivElement>(640);
+  const location = useLocation();
+  const back = useBackLink(`/traces${withoutKeys(location.search, ["span"])}`, "Traces");
+  const [running, setRunning] = useState(false);
+  const { data, error, reload } = useApi<TraceDetail>(`/api/trace/${encodeURIComponent(id)}`, running ? 4000 : undefined);
+  useEffect(() => setRunning(data?.summary.status === "running"), [data]);
 
   const spanId = params.get("span");
   const span = useMemo(() => data?.spans.find((s) => s.id === spanId) ?? data?.spans[0] ?? null, [data, spanId]);
 
-  if (error) return <ErrorNote error={error} onRetry={reload} />;
-  if (!data) return <Skeleton lines={10} className="p-8" />;
+  if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={10} className="p-8" />;
   const s = data.summary;
   const lowCache = s.cacheHitPct != null && s.cacheHitPct < 50;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <header className="px-6 pb-5 pt-6 md:px-8">
         {!wide && (
-          <Link to="/traces" className="mb-3 inline-flex items-center gap-1 text-xs font-medium text-ink-3">
+          <Link to={back.to} onClick={back.onClick} className="mb-3 inline-flex items-center gap-1 text-xs font-medium text-ink-3 hover:text-ink">
             <ArrowLeft className="h-3.5 w-3.5" />
-            Traces
+            {back.label}
           </Link>
         )}
         <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
@@ -62,7 +63,7 @@ export function TraceDetailPane({ id }: { id: string }) {
             </Link>
           )}
         </div>
-        <h2 className="display mt-2.5 text-[24px] text-ink md:text-[26px]">{s.title}</h2>
+        <h2 className="h-pane mt-2.5">{s.title}</h2>
         <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-ink-2">
           {s.planes.map((p, i) => (
             <span key={p} className="inline-flex items-center gap-1.5">
@@ -91,22 +92,27 @@ export function TraceDetailPane({ id }: { id: string }) {
           )}
           {s.rounds > 1 && <span className="tag">{s.rounds} rounds</span>}
         </div>
+        {error && (
+          <div className="mt-3">
+            <ErrorNote stale error={error} onRetry={reload} />
+          </div>
+        )}
         <dl className="mt-5 grid grid-cols-3 gap-4 sm:grid-cols-6">
           <Stat label="Duration" value={duration(s.durationMs)} tone={s.slow ? "text-warn" : undefined} />
           <Stat label="Cost" value={cost(s.totalCost)} />
           <Stat label="Cache Hit" value={pct(s.cacheHitPct)} tone={lowCache ? "text-warn" : undefined} />
-          <Stat label="Input" value={tokens(s.inputTokens)} />
+          <Stat label="Uncached input" value={tokens(s.inputTokens)} />
           <Stat label="Output" value={tokens(s.outputTokens)} />
           <Stat label="Spans" value={`${s.spanCount}`} />
         </dl>
       </header>
       <div className="px-4 md:px-6">
-        <div className="max-h-[46vh] overflow-y-auto rounded-[14px] border bg-raised shadow-soft">
+        <div ref={box} className="max-h-[46vh] overflow-y-auto rounded-lg border bg-raised shadow-soft">
           <Waterfall
             spans={data.spans}
             totalMs={s.durationMs}
             selected={span?.id ?? null}
-            labelWidth={wide ? 300 : 150}
+            labelWidth={Math.round(Math.min(420, Math.max(150, boxWidth * 0.4)))}
             onSelect={(x) => {
               const next = new URLSearchParams(params);
               next.set("span", x.id);

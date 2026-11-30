@@ -653,7 +653,7 @@ const PLANE_TAIL: usize = 600;
 /// How often a plane's growing text is reported, at most.
 const PLANE_EVERY: Duration = Duration::from_millis(250);
 /// Tools that only look: a plane "reads" with them and "calls" the rest.
-const LOOKS: [&str; 12] = [
+const LOOKS: [&str; 13] = [
     "read",
     "grep",
     "find",
@@ -661,7 +661,8 @@ const LOOKS: [&str; 12] = [
     "vault_read",
     "vault_search",
     "vault_list",
-    "tasks_inspect",
+    "inspect_task",
+    "inspect_system",
     "task_status",
     "inspect_task_evidence",
     "memory",
@@ -832,9 +833,34 @@ fn looking(name: &str) -> String {
 
 /// A tool call's arguments in one line: the argument that says what it does.
 pub fn argument_summary(arguments: &Value) -> String {
-    const KEYS: [&str; 10] =
-        ["command", "path", "file_path", "pattern", "query", "url", "task", "goal", "text", "name"];
-    let text = KEYS.iter().find_map(|k| arguments[*k].as_str()).map(str::to_string).unwrap_or_else(|| {
+    // A coding agent names its arguments its own way (`CommandLine`, `AbsolutePath`): a key is
+    // matched without case or underscores.
+    const KEYS: [&str; 16] = [
+        "command",
+        "commandline",
+        "cmd",
+        "path",
+        "filepath",
+        "absolutepath",
+        "targetfile",
+        "directorypath",
+        "pattern",
+        "query",
+        "url",
+        "uri",
+        "task",
+        "goal",
+        "text",
+        "name",
+    ];
+    let fields = arguments.as_object();
+    let named = |key: &str| {
+        fields?.iter().find_map(|(name, value)| {
+            let plain: String = name.chars().filter(|c| *c != '_').collect::<String>().to_lowercase();
+            (plain == key).then(|| value.as_str()).flatten()
+        })
+    };
+    let text = KEYS.iter().find_map(|key| named(key)).map(str::to_string).unwrap_or_else(|| {
         let compact = arguments.to_string();
         if compact == "{}" || compact == "null" { String::new() } else { compact }
     });

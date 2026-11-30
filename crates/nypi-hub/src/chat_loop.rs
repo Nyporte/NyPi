@@ -423,6 +423,8 @@ pub async fn serve(
                         }
                     }
                     HubCommand::Typing(draft) => {
+                        // A message is coming: have the connection to the model ready (D120).
+                        nypi_ai::warm();
                         let chars = draft.chars().count();
                         let source = PulseSource::UserTyping { channel: channel.to_string() };
                         bus.publish(source, None, PulsePayload::Typing { draft, chars });
@@ -481,10 +483,11 @@ pub async fn serve(
                     ModuleEvent::Chat { event } => {
                         let _ = out.send(from_module(serde_json::to_value(&event).unwrap_or(Value::Null), "chat"));
                     }
-                    // `working`: more is to come (a task runs, or the Principal was handed
-                    // something). `stimulus`: the Principal had chat tell the owner this.
-                    ModuleEvent::Replied { text, pulse, signalled, stimulus } => {
-                        let working = signalled || chat.pool().running() > 0;
+                    // `working`: more is to come (a task runs, the Principal was handed
+                    // something, or a lookup's reply follows this one, decision D114).
+                    // `stimulus`: the Principal had chat tell the owner this.
+                    ModuleEvent::Replied { text, pulse, signalled, lookup, stimulus } => {
+                        let working = signalled || lookup || chat.pool().running() > 0;
                         let _ = out.send(json!({
                             "type": "chat_settled", "reply": text, "pulse": pulse, "working": working,
                             "stimulus": stimulus,
@@ -651,13 +654,44 @@ mod tests {
         ChatOptions { principal_stream_fn: Some(principal.stream_fn()), ..options(chat) }
     }
 
+    /// A first reply that promises a lookup settles as `working` (decision D114), so every
+    /// interface waits for the second reply; the lookup's answer settles the turn.
+    #[tokio::test]
+    async fn a_lookup_settles_twice_the_first_still_working() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let chat = FauxProvider::answering(|ctx| {
+            Some(if ctx.tools.is_empty() {
+                FauxResponse::text("Let me check the task list.\n[[LOOKUP]]")
+            } else if matches!(ctx.messages.last(), Some(nypi_ai::Message::ToolResult(_))) {
+                FauxResponse::text("Nothing is running.")
+            } else {
+                FauxResponse::tool_call("l1", "inspect_task", json!({}))
+            })
+        });
+        let worker = FauxProvider::new(vec![]);
+        let runtime = thread(home.path(), work.path(), &worker);
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let (out, mut records) = mpsc::unbounded_channel();
+        let chat_options = with_principal(&chat, &FauxProvider::new(vec![]));
+        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        commands.send(json!({ "id": 1, "type": "prompt", "message": "is anything running?" }).to_string()).unwrap();
+        let first = next_of(&mut records, "chat_settled").await;
+        assert_eq!(
+            (first["reply"].clone(), first["working"].clone()),
+            (json!("Let me check the task list."), json!(true))
+        );
+        let second = next_of(&mut records, "chat_settled").await;
+        assert_eq!((second["reply"].clone(), second["working"].clone()), (json!("Nothing is running."), json!(false)));
+        drop(commands);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn chat_answers_at_once_hands_work_over_and_answers_again_while_it_runs() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let chat = FauxProvider::new(vec![
             FauxResponse::text("Hello! What shall we do?"),
-            FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Push the release branch" })),
-            FauxResponse::text("On it; I'll tell you when it is pushed."),
+            FauxResponse::text("On it; I'll tell you when it is pushed.\n[[PRINCIPAL]]"),
             FauxResponse::text("It is waiting for your approval to push."),
         ]);
         // The Principal starts the task chat signalled.
@@ -1031,13 +1065,10 @@ mod tests {
         };
         let chat = FauxProvider::answering(move |ctx| {
             let last = said(ctx);
-            let mid_turn = matches!(ctx.messages.last(), Some(nypi_ai::Message::ToolResult(_)));
             Some(if last.starts_with("[The Principal asks you") {
                 FauxResponse::text("There are no files in the folder.")
-            } else if mid_turn {
-                FauxResponse::text("On it.")
             } else {
-                FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": last }))
+                FauxResponse::text("On it.\n[[PRINCIPAL]]")
             })
         });
         let opened = |ctx: &nypi_ai::Context| {
@@ -1067,7 +1098,9 @@ mod tests {
                     false => FauxResponse::text("Accepted as reported."),
                 }
             } else {
-                let topic = first.lines().find_map(|line| line.strip_prefix("Topic: ")).unwrap_or_default().to_string();
+                // Chat drafts no topic (decision D114): the user's words are in the conversation.
+                let topic =
+                    first.lines().rev().find_map(|line| line.strip_prefix("User: ")).unwrap_or_default().to_string();
                 FauxResponse::tool_call("p1", "start_task", json!({ "instruction": topic, "done_when": "it is shown" }))
             })
         });

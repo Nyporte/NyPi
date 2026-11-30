@@ -70,6 +70,10 @@ pub struct TaskBrief {
     /// leaves it to `tasks.defaultRunner`.
     #[serde(skip_serializing_if = "WorkerRunner::is_auto")]
     pub runner: WorkerRunner,
+    /// The thinking level the Principal chose for a NyPi worker's run of it (decision D113);
+    /// the settings' level without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<nypi_ai::ThinkingLevel>,
 }
 
 /// When a settled task is reviewed (decision D87).
@@ -113,14 +117,35 @@ pub fn done_when_in(brief: &str) -> Option<String> {
 }
 
 impl TaskBrief {
-    /// A short name for lists and for the workspace's folder.
+    /// A quick lookup (decision D113): no workspace, and its Done answer goes to the user with
+    /// no review.
+    pub fn is_lean(&self) -> bool {
+        self.review_policy == ReviewPolicy::Direct && self.workspace == Some(false)
+    }
+
+    /// What a run of this task starts with besides its text.
+    fn run_setup(&self, id: TaskId, workspace: Option<String>) -> RunSetup {
+        RunSetup {
+            id: Some(id),
+            workspace,
+            focus: self.place.clone(),
+            fresh_session: false,
+            goal: self.goal.clone(),
+            activation: self.spawned_by_activation.clone(),
+            thinking: self.thinking,
+            lean: self.is_lean(),
+            title: Some(self.name()),
+        }
+    }
+
+    /// The task's name in lists and its workspace's folder (decision D116): the Principal's
+    /// title, else the first sentence of its topic or instruction, one line at most.
     pub fn name(&self) -> String {
         let source = [&self.title, &self.topic, &self.instruction]
             .into_iter()
             .find(|text| !text.trim().is_empty())
             .unwrap_or(&self.instruction);
-        let words: Vec<&str> = source.split_whitespace().take(8).collect();
-        words.join(" ")
+        ledger::short_title(source)
     }
 
     /// What the task is, in the principal's words: the instruction, else the topic.
@@ -304,6 +329,19 @@ impl TaskPool {
     }
 
     /// Tasks working now.
+    /// The approvals waiting for the user now (decision D114): the conversation's own worker's
+    /// (no task) and each task's beside it, by the task's key.
+    pub fn waiting_approvals(&self) -> Vec<(Option<String>, crate::inspector::ApprovalEvent)> {
+        let mut waiting: Vec<_> = self.0.own.inspector().waiting_approvals().into_iter().map(|a| (None, a)).collect();
+        let runs = self.0.runs.lock().unwrap();
+        for (key, run) in runs.iter() {
+            if let Lane::Beside(worker) = &run.lane {
+                waiting.extend(worker.inspector().waiting_approvals().into_iter().map(|a| (Some(key.clone()), a)));
+            }
+        }
+        waiting
+    }
+
     pub fn running(&self) -> usize {
         let runs = self.0.runs.lock().unwrap();
         let tracked = runs.values().filter(|run| run.settled.is_none()).count();
@@ -387,14 +425,7 @@ impl TaskPool {
             WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
             _ => brief.for_worker_with(workspace.as_deref(), &prompts),
         };
-        let mut setup = RunSetup {
-            id: Some(task.clone()),
-            workspace: workspace.clone(),
-            focus: brief.place.clone(),
-            fresh_session: false,
-            goal: brief.goal.clone(),
-            activation: brief.spawned_by_activation.clone(),
-        };
+        let mut setup = brief.run_setup(task.clone(), workspace.clone());
         // The Principal's tasks are unrelated to one another and to the conversation: each starts
         // afresh beside it (decision D104), never inheriting another task's transcript.
         let own_free = brief.spawned_by_activation.is_none() && self.0.own.current().is_none();
@@ -721,6 +752,12 @@ impl TaskPool {
     }
 
     /// The task whose run was recorded in the ledger as `ledger_task`, when the pool started it.
+    /// The ledger task of `task`'s run under way or last ended (a round sent back is a ledger
+    /// task of its own).
+    pub fn ledger_task(&self, task: &str) -> Option<TaskId> {
+        self.0.runs.lock().unwrap().get(task).map(|run| run.current.clone())
+    }
+
     pub fn key_of(&self, ledger_task: &TaskId) -> Option<String> {
         let runs = self.0.runs.lock().unwrap();
         runs.iter().find(|(_, run)| run.current == *ledger_task).map(|(key, _)| key.clone())
@@ -799,14 +836,7 @@ impl TaskPool {
                 ("brief_ref", &brief_ref),
             ],
         );
-        let setup = RunSetup {
-            id: Some(next.clone()),
-            workspace: run.workspace.clone(),
-            focus: run.brief.place.clone(),
-            fresh_session: false,
-            goal: run.brief.goal.clone(),
-            activation: run.brief.spawned_by_activation.clone(),
-        };
+        let setup = run.brief.run_setup(next.clone(), run.workspace.clone());
         let worker = match &run.lane {
             Lane::Own => &self.0.own,
             Lane::Beside(worker) => worker,

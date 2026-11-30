@@ -1,6 +1,8 @@
 //! Thinking levels follow what the model accepts, as in Pi: setting one clamps it, a model switch
 //! starts from the default level, and only a change is recorded. Faux provider only.
 
+use std::sync::Arc;
+
 use nypi_ai::providers::faux::{FauxProvider, faux_model};
 use nypi_ai::{Model, ThinkingLevel};
 use nypi_core::config::Paths;
@@ -116,4 +118,57 @@ async fn a_new_session_starts_in_the_model_scope_as_in_pi() {
     );
     assert_eq!(start(Some("faux/plain-2"), None).0, "plain-2", "the default model when the scope holds it");
     assert_eq!(start(Some("faux/other-1"), Some("helper")).0, "other-1", "a specialist keeps the default model");
+}
+
+/// A task's run may think at a level of its own (decision D113): the one the Principal chose,
+/// or at most low for a quick lookup that named none (never raising a lower level). The
+/// runtime's own level is back once the run settles.
+#[tokio::test]
+async fn a_run_thinks_at_its_tasks_level_and_the_runtimes_comes_back() {
+    use nypi_core::runtime::RunThinking;
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faux = FauxProvider::answering(|_| Some(nypi_ai::providers::faux::FauxResponse::text("Done: ok.")));
+    let asked: Asked = Arc::default();
+    let stream_fn: nypi_ai::StreamFn = {
+        let (inner, asked) = (faux.stream_fn(), asked.clone());
+        Arc::new(move |model, ctx, opts| {
+            asked.lock().unwrap().push(opts.thinking);
+            inner(model, ctx, opts)
+        })
+    };
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: work.path().to_path_buf(),
+        paths: Some(Paths { home: home.path().to_path_buf() }),
+        model: Some("faux/thinker-1".into()),
+        extra_model: Some(model("thinker-1", true)),
+        stream_fn: Some(stream_fn),
+        session: SessionMode::Ephemeral,
+        ..Default::default()
+    })
+    .unwrap();
+    runtime.set_thinking(ThinkingLevel::High).unwrap();
+    let minimal = run_at(&mut runtime, &asked, Some(RunThinking::Set(ThinkingLevel::Minimal))).await;
+    assert_eq!(minimal, ThinkingLevel::Minimal);
+    assert_eq!(runtime.thinking(), ThinkingLevel::High, "the runtime's level is back");
+    let capped = run_at(&mut runtime, &asked, Some(RunThinking::AtMost(ThinkingLevel::Low))).await;
+    assert_eq!(capped, ThinkingLevel::Low);
+    assert_eq!(run_at(&mut runtime, &asked, None).await, ThinkingLevel::High);
+    runtime.set_thinking(ThinkingLevel::Minimal).unwrap();
+    let kept = run_at(&mut runtime, &asked, Some(RunThinking::AtMost(ThinkingLevel::Low))).await;
+    assert_eq!(kept, ThinkingLevel::Minimal, "a cap never raises a lower level");
+}
+
+type Asked = Arc<std::sync::Mutex<Vec<ThinkingLevel>>>;
+
+/// Run one prompt with `thinking` as its task's level; the level the model was asked at.
+async fn run_at(
+    runtime: &mut Runtime,
+    asked: &Asked,
+    thinking: Option<nypi_core::runtime::RunThinking>,
+) -> ThinkingLevel {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    runtime.set_run_thinking(thinking);
+    runtime.prompt("look it up", &tx).await.unwrap();
+    runtime.set_run_thinking(None);
+    asked.lock().unwrap().pop().unwrap()
 }

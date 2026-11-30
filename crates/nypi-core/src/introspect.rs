@@ -7,6 +7,10 @@
 //! read; anything else is refused with a result that says the Principal does it. No tool here
 //! changes a store, so the chat module still holds nothing that acts.
 //!
+//! Since decision D114 these are the tools of chat's lookups, which call them side by side, and
+//! a search here waits for its query's embedding at most `QUICK_QUERY_WAIT` before it ranks by
+//! words.
+//!
 //! Since decision D84 chat also reads files on the devices (`read`, `grep`, `find`, `ls`),
 //! through the conversation's place and at the owner's focus, under three guards that keep a
 //! read from ever holding the owner up: the Inspector's guard and approval policy are judged
@@ -23,6 +27,10 @@ use async_trait::async_trait;
 use nypi_agent::{ExecutionMode, Tool, ToolContext, ToolOutput};
 use nypi_ai::{ContentBlock, ToolDefinition};
 use serde_json::Value;
+
+/// How long a search of chat's waits for its query's embedding before ranking by words
+/// (decision D114): a slow embedding source never holds a lookup up.
+pub const QUICK_QUERY_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// The longest excerpt of a vault note chat is shown; the worker reads whole notes.
 pub const VAULT_EXCERPT_CHARS: usize = 2000;
@@ -85,7 +93,8 @@ impl Tool for Unasked {
         match self.inspector.allowed_unasked(&name, &arguments) {
             Ok(()) => self.inner.execute(arguments, ctx).await,
             Err(why) if why.contains("requires approval") => Ok(ToolOutput::error(format!(
-                "{name} would need the user's approval here; signal the Principal to have a worker do it"
+                "{name} would need the user's approval here; to have a worker do it, escalate to the Principal (end \
+                 your reply with [[PRINCIPAL]])"
             ))),
             Err(why) => Ok(ToolOutput::error(why)),
         }
@@ -156,7 +165,8 @@ impl Tool for TimeBoxed {
         definition.description = format!(
             "{} Read only, and quick: relative paths start at the folder the user is at; a read that takes over 1.5 \
              seconds is stopped, one that would need the user's approval is refused, and you are shown at most \
-             {DEVICE_READ_CHARS} characters. For a longer search, signal the Principal.",
+             {DEVICE_READ_CHARS} characters. For a longer search, escalate to the Principal (end your reply with \
+             [[PRINCIPAL]]).",
             definition.description
         );
         definition
@@ -191,8 +201,8 @@ impl Tool for TimeBoxed {
                 cancel.cancel();
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut run).await;
                 Ok(ToolOutput::error(
-                    "Read timed out (>1.5s); manage the user's expectation and signal the Principal for background \
-                     scanning",
+                    "Read timed out (>1.5s); tell the user, and escalate to the Principal (end your reply with \
+                     [[PRINCIPAL]]) for a background scan",
                 ))
             }
         }
@@ -232,7 +242,7 @@ impl Tool for ReadOnly {
                 action["enum"] = Value::from(self.actions.to_vec());
             }
             definition.description = format!(
-                "Read only here ({}): changes go to a worker with start_task. {}",
+                "Read only here ({}): for changes, escalate to the Principal with [[PRINCIPAL]]. {}",
                 self.actions.join(", "),
                 definition.description
             );
@@ -246,8 +256,10 @@ impl Tool for ReadOnly {
         definition
     }
 
+    // What only reads runs beside other reads (decision D114): the memory tool asks for calls
+    // in turn for its writes, which never get through here.
     fn execution_mode(&self) -> ExecutionMode {
-        self.inner.execution_mode()
+        ExecutionMode::Parallel
     }
 
     async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
@@ -256,11 +268,19 @@ impl Tool for ReadOnly {
             let action = arguments["action"].as_str().unwrap_or_default();
             if !self.actions.contains(&action) {
                 return Ok(ToolOutput::error(format!(
-                    "{name} only reads here ({}). To {} anything, start a task: a worker has the tool in full.",
+                    "{name} only reads here ({}). To {} anything, escalate to the Principal (end your reply with \
+                     [[PRINCIPAL]]).",
                     self.actions.join(", "),
                     if action.is_empty() { "change" } else { action }
                 )));
             }
+        }
+        let mut arguments = arguments;
+        if ["vault_search", "memory"].contains(&name.as_str())
+            && let Some(object) = arguments.as_object_mut()
+        {
+            let wait = u64::try_from(QUICK_QUERY_WAIT.as_millis()).unwrap_or(u64::MAX);
+            object.insert(nypi_vault::tools::QUERY_WAIT_ARG.into(), Value::from(wait));
         }
         let mut output = self.inner.execute(arguments, ctx).await?;
         if let Some(cap) = self.cap {
@@ -387,6 +407,6 @@ mod tests {
         let output = asked.execute(json!({ "url": "https://api.example.com/" }), ctx()).await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500), "nothing waited for an answer");
         let text = nypi_ai::text_of(&output.content);
-        assert!(output.is_error && text.contains("signal the Principal"), "{text}");
+        assert!(output.is_error && text.contains("[[PRINCIPAL]]"), "{text}");
     }
 }

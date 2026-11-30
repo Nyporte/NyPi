@@ -692,11 +692,11 @@ impl EmbeddingSource {
             None if self.base_url.is_empty() || self.model.is_empty() => {
                 Err("an embeddings source needs provider \"gemini\", or baseUrl and model".into())
             }
-            None => Ok(Embedder::Remote(nypi_ai::embeddings::RemoteEmbedder {
-                base_url: self.base_url.clone(),
-                model: self.model.clone(),
-                api_key: named_key(),
-            })),
+            None => Ok(Embedder::Remote(nypi_ai::embeddings::RemoteEmbedder::new(
+                self.base_url.clone(),
+                self.model.clone(),
+                named_key(),
+            ))),
         }
     }
 }
@@ -756,6 +756,10 @@ pub struct ChatSettings {
     /// hears of it (decisions D78, D84): `auto` (scripted test models only with `always`),
     /// `always`, or `off`.
     pub review: ReviewMode,
+    /// The model of chat's read-only lookups (decision D114); chat's own without one.
+    pub lookup_model: Option<String>,
+    /// Their thinking level; chat's without one.
+    pub lookup_thinking: Option<String>,
 }
 
 /// The Principal (decision D84): the singleton executive behind the chat module, on the
@@ -1020,7 +1024,14 @@ impl ReviewMode {
 
 impl Default for ChatSettings {
     fn default() -> Self {
-        ChatSettings { model: None, thinking: "off".into(), history_messages: 80, review: ReviewMode::Auto }
+        ChatSettings {
+            model: None,
+            thinking: "off".into(),
+            history_messages: 80,
+            review: ReviewMode::Auto,
+            lookup_model: None,
+            lookup_thinking: None,
+        }
     }
 }
 

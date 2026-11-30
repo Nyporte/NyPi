@@ -237,8 +237,12 @@ pub struct ModelRegistry {
 impl ModelRegistry {
     /// Built-in catalog only.
     pub fn builtin() -> Self {
-        let models: Vec<Model> = serde_json::from_str(BUILTIN_MODELS).expect("built-in model catalog is valid JSON");
-        ModelRegistry { models }
+        // Parsed once for the process (decision D120): every runtime, a task's too, starts from
+        // this catalog, over half a megabyte of JSON.
+        static BUILTIN: std::sync::LazyLock<Vec<Model>> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(BUILTIN_MODELS).expect("built-in model catalog is valid JSON")
+        });
+        ModelRegistry { models: BUILTIN.clone() }
     }
 
     /// Built-in catalog plus the models in `path` (a JSON array of models), if it exists.

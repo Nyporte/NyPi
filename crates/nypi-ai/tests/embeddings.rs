@@ -49,7 +49,7 @@ async fn server(status: &'static str, body: &'static str) -> (String, Arc<Atomic
 }
 
 fn remote(base_url: String) -> Embedder {
-    Embedder::Remote(RemoteEmbedder { base_url, model: "embed-1".into(), api_key: None })
+    Embedder::Remote(RemoteEmbedder::new(base_url, "embed-1", None))
 }
 
 #[tokio::test]
@@ -74,69 +74,82 @@ async fn a_failing_source_falls_through_and_is_skipped() {
     assert!(Embeddings::new(Vec::new()).is_none());
 }
 
-/// Answer every request with one Gemini vector per text, and keep what was asked.
-async fn gemini_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+/// Answer every request with one Gemini vector per text, keeping connections open; returns what
+/// was asked and how many connections were made.
+async fn gemini_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let kept = seen.clone();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (kept, counted) = (seen.clone(), connections.clone());
     tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let (head, body) = loop {
-                let n = socket.read(&mut chunk).await.unwrap_or(0);
-                buffer.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&buffer).to_string();
-                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
-                    let length = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
-                        })
-                        .unwrap_or(0usize);
-                    if rest.len() >= length || n == 0 {
-                        break (head.to_string(), rest.to_string());
-                    }
-                } else if n == 0 {
-                    break (text, String::new());
-                }
-            };
-            let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-            kept.lock().unwrap().push(format!("{head}\r\n\r\n{body}"));
-            // A vector from the text, so the centroid differs from what is asked.
-            let embeddings: Vec<_> = request["requests"]
-                .as_array()
-                .map(|requests| {
-                    requests
-                        .iter()
-                        .map(|r| {
-                            let text = r["content"]["parts"][0]["text"].as_str().unwrap_or_default();
-                            let sum = text.bytes().map(u64::from).sum::<u64>() % 13;
-                            serde_json::json!({ "values": [text.len() as f64, sum as f64 + 1.0, 1.0] })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let body = serde_json::json!({ "embeddings": embeddings }).to_string();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = socket.write_all(reply.as_bytes()).await;
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_gemini(socket, kept.clone()));
         }
     });
-    (format!("http://{address}/v1beta"), seen)
+    (format!("http://{address}/v1beta"), seen, connections)
+}
+
+/// One connection's requests, one after another, until the client closes it.
+async fn serve_gemini(mut socket: tokio::net::TcpStream, kept: Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let (head, body) = loop {
+            let text = String::from_utf8_lossy(&buffer).to_string();
+            if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                    .unwrap_or(0usize);
+                if rest.len() >= length {
+                    let (head, body) = (head.to_string(), rest[..length].to_string());
+                    buffer.drain(..head.len() + 4 + length);
+                    break (head, body);
+                }
+            }
+            let n = socket.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..n]);
+        };
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        kept.lock().unwrap().push(format!("{head}\r\n\r\n{body}"));
+        // A vector from the text, so the centroid differs from what is asked.
+        let embeddings: Vec<_> = request["requests"]
+            .as_array()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .map(|r| {
+                        let text = r["content"]["parts"][0]["text"].as_str().unwrap_or_default();
+                        let sum = text.bytes().map(u64::from).sum::<u64>() % 13;
+                        serde_json::json!({ "values": [text.len() as f64, sum as f64 + 1.0, 1.0] })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = serde_json::json!({ "embeddings": embeddings }).to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        if socket.write_all(reply.as_bytes()).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Gemini (decision D112): one `batchEmbedContents` per batch, the key in a header and never the
 /// URL, the retrieval task as a prefix for `gemini-embedding-2` and as `taskType` for the older
-/// model, the size asked for, the generic memories asked once for the centroid, and unit vectors
-/// back.
+/// model, the size asked for, the generic memories asked once for the centroid, one connection per
+/// embedder for all its calls, and unit vectors back.
 #[tokio::test]
 async fn gemini_embeds_queries_and_documents_for_retrieval() {
     use nypi_ai::embeddings::GeminiEmbedder;
-    let (base_url, seen) = gemini_server().await;
+    let (base_url, seen, connections) = gemini_server().await;
     let gemini = |model: &str| {
         let mut embedder = GeminiEmbedder::new(model, 768, Some("test-gemini-key".into()));
         embedder.base_url = base_url.clone();
@@ -155,6 +168,7 @@ async fn gemini_embeds_queries_and_documents_for_retrieval() {
 
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 5, "the centroid once per source, then each call");
+    assert_eq!(connections.load(Ordering::SeqCst), 2, "each embedder keeps its connection between calls");
     let centering: serde_json::Value = serde_json::from_str(seen[0].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(centering["requests"].as_array().unwrap().len(), 24);
     assert!(

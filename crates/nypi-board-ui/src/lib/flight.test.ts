@@ -1,7 +1,7 @@
 // The seq rule of PlaneLive::take_delta and take_tool: a piece not above the flight's seq is already in it.
 import { describe, expect, it } from "vitest";
 import { TAIL_CHARS, type PlaneLive, type ToolLive } from "@/api/types";
-import { acceptSnapshot, isFlying, takeDelta, takeTool } from "./flight";
+import { acceptSnapshot, isFlying, isGap, takeDelta, takeTool, toolTally } from "./flight";
 
 const live = (over: Partial<PlaneLive> = {}): PlaneLive => ({
   plane: "chat",
@@ -73,5 +73,22 @@ describe("snapshots", () => {
     expect(isFlying(live({ step: "idle" }))).toBe(false);
     expect(isFlying(null)).toBe(false);
     expect(isFlying(live())).toBe(true);
+  });
+});
+
+describe("toolTally", () => {
+  it("counts running, finished, and failed calls, with the longest time", () => {
+    const tools = [tool("c1", "running"), { ...tool("c2", "ok"), durationMs: 420 }, { ...tool("c3", "failed"), durationMs: 1300 }, tool("c4", "ok")];
+    expect(toolTally(tools)).toEqual({ running: 1, done: 2, failed: 1, ms: 1300 });
+    expect(toolTally([])).toEqual({ running: 0, done: 0, failed: 0, ms: 0 });
+  });
+});
+
+describe("pieces in order", () => {
+  it("knows a missing piece", () => {
+    const held = live({ seq: 4 });
+    expect(isGap(held, 5)).toBe(false);
+    expect(isGap(held, 7)).toBe(true);
+    expect(isGap(held, 3)).toBe(false);
   });
 });

@@ -486,7 +486,7 @@ impl Agent {
     }
 
     /// Execute one assistant message's tool calls. Returns results in source order and whether
-    /// every result asked to terminate.
+    /// the run ends here (`batch_terminates`).
     async fn execute_tool_calls(
         &self,
         calls: &[ToolCall],
@@ -558,7 +558,7 @@ impl Agent {
             });
             outcomes = futures::future::join_all(pending).await;
         }
-        let terminate = !outcomes.is_empty() && outcomes.iter().all(|(_, output, _)| output.terminate);
+        let terminate = batch_terminates(outcomes.iter().map(|(_, output, _)| output));
         let results = outcomes
             .into_iter()
             .map(|(call, output, duration)| {
@@ -657,6 +657,20 @@ fn finish_without_stream(
     message
 }
 
+/// Whether a batch of tool results ends the run without another model call: when every result
+/// asks to (a hook's block that terminates is an error and still ends it), or when one that
+/// succeeded asks to and none of the batch failed (decision D113). A failed sibling keeps the run
+/// going, so the model can see the failure and recover.
+fn batch_terminates<'a>(outputs: impl Iterator<Item = &'a ToolOutput> + Clone) -> bool {
+    let mut outputs = outputs.peekable();
+    if outputs.peek().is_none() {
+        return false;
+    }
+    let all = outputs.clone().all(|output| output.terminate);
+    let clean = outputs.clone().all(|output| !output.is_error);
+    all || (clean && outputs.any(|output| output.terminate))
+}
+
 fn tool_result_message(call: &ToolCall, output: ToolOutput, duration_ms: Option<u64>) -> ToolResultMessage {
     ToolResultMessage {
         tool_call_id: call.id.clone(),
@@ -700,4 +714,28 @@ fn emit_message(result: &ToolResultMessage, sink: &EventSink) {
     let message = Message::ToolResult(result.clone());
     emit(sink, AgentEvent::MessageStart { message: message.clone() });
     emit(sink, AgentEvent::MessageEnd { message });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(is_error: bool, terminate: bool) -> ToolOutput {
+        let mut output = if is_error { ToolOutput::error("failed") } else { ToolOutput::text("ok") };
+        output.terminate = terminate;
+        output
+    }
+
+    #[test]
+    fn a_batch_ends_the_run_only_when_nothing_in_it_failed() {
+        let ends = |batch: &[ToolOutput]| batch_terminates(batch.iter());
+        assert!(!ends(&[]));
+        assert!(!ends(&[output(false, false)]));
+        assert!(ends(&[output(false, true)]));
+        assert!(ends(&[output(false, false), output(false, true)]), "a write, then the end");
+        assert!(!ends(&[output(true, false), output(false, true)]), "a failed sibling keeps it going");
+        assert!(ends(&[output(true, true)]), "a hook's terminating block still ends it");
+        assert!(ends(&[output(true, true), output(false, true)]));
+        assert!(!ends(&[output(true, true), output(false, false)]));
+    }
 }

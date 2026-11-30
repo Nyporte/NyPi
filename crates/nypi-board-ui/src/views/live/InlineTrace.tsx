@@ -43,7 +43,7 @@ export function InlineTrace({ summary }: { summary: TraceSummary }) {
   const [open, setOpen] = useState(false);
   const low = summary.cacheHitPct != null && summary.cacheHitPct < 50;
   return (
-    <div className={clsx("mt-3 overflow-hidden rounded-[12px] border transition-shadow", open ? "bg-raised shadow-soft" : "bg-transparent")}>
+    <div className={clsx("mt-3 overflow-hidden rounded-md border transition-shadow", open ? "bg-raised shadow-soft" : "bg-transparent")}>
       <div className="flex items-center">
         <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="row-hover flex min-w-0 flex-1 items-center gap-2.5 px-3 py-[7px] text-left text-xs">
           <span className="flex items-center -space-x-[2px]" title={summary.planes.map((p) => PLANE_NAME[p] ?? p).join(" → ")}>

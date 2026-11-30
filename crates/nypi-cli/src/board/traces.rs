@@ -111,7 +111,13 @@ pub fn detail(paths: &Paths, _settings: &Settings, id: &str, live: &[PlaneLive])
     // Read from a little before the thing named, so the trace it starts is whole; the audit log
     // once, for the spans and for every task's story.
     let from = store.time_of(id).map_or(now - 7 * 86_400_000, |at| at - 60_000).max(floor);
-    let records = nypi_core::audit_log::load(&paths.audit(), ((now - from).max(0) / 86_400_000) as usize + 2);
+    // Whole records, as the spans and stories read them, but only from the trace's start on.
+    let records = super::audit_cache::load_window(
+        &paths.audit(),
+        ((now - from).max(0) / 86_400_000) as usize + 2,
+        &rfc(from),
+        super::audit_cache::parse,
+    );
     let audit = scan(&records, from);
     let built = Built::new(&store, &audit, &records, from, live, true);
     if let Some(trace) = built.live_traces().into_iter().find(|trace| trace.summary.id == id) {
@@ -241,7 +247,8 @@ pub(super) struct AuditScan {
 
 fn audit_since(paths: &Paths, now: i64, since: i64) -> AuditScan {
     let days = ((now - since).max(0) / 86_400_000) as usize + 2;
-    scan(&nypi_core::audit_log::load(&paths.audit(), days), since)
+    let files = super::audit_cache::load(&paths.audit(), days);
+    scan(files.iter().flat_map(|file| file.iter()), since)
 }
 
 fn u32_of(value: &Value) -> u32 {
@@ -274,7 +281,7 @@ pub(super) fn usage_of(usage: &Value) -> Usage {
 
 /// The workers' model and tool calls since `since`, and what the harness did around every
 /// plane's. Chat's own agent events (source `chat`) are left out: its turn log has them.
-pub(super) fn scan(records: &[Value], since: i64) -> AuditScan {
+pub(super) fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> AuditScan {
     let mut audit = AuditScan::default();
     let mut tool_at: HashMap<String, usize> = HashMap::new();
     let mut approval_at: HashMap<String, usize> = HashMap::new();
@@ -576,7 +583,12 @@ impl Act {
                 ActivationEvent::Created { at, priority, topic, trigger } => {
                     act.created = ms_of(at).unwrap_or(first);
                     act.priority = priority.label().to_string();
-                    act.topic = topic.clone();
+                    // A fired schedule is named by what it asks: activations logged before named it
+                    // by the scheduler's note in front of it.
+                    act.topic = match &**trigger {
+                        Trigger::SchedulePrompt { .. } => trigger.topic(),
+                        _ => topic.clone(),
+                    };
                     act.kind = trigger_kind(trigger);
                     act.trigger = Some((**trigger).clone());
                 }
@@ -687,6 +699,8 @@ struct Store<'p> {
     acts: RefCell<HashMap<String, Option<Rc<Act>>>>,
     /// The activations whose process says they run now.
     alive: HashSet<String>,
+    /// The activation the Principal is on now (not set aside or waiting).
+    active: Option<String>,
 }
 
 fn turn_end(turn: &TurnRecord) -> i64 {
@@ -714,6 +728,7 @@ impl<'p> Store<'p> {
             .filter(|line| line.state == "joined" && line.kind == "userSignal" && !line.summary.is_empty())
             .map(|line| (line.id.clone(), line.summary.clone()))
             .collect();
+        let active = principal::saved_status(paths).and_then(|saved| saved.status.active.map(|view| view.id));
         let alive = principal::saved_status(paths)
             .map(|saved| {
                 let status = saved.status;
@@ -739,6 +754,7 @@ impl<'p> Store<'p> {
             delivered: HashMap::new(),
             acts: RefCell::default(),
             alive,
+            active,
         };
         store.match_deliveries(from);
         store
@@ -811,6 +827,10 @@ impl<'p> Store<'p> {
                     }
                     let id = &turn.stimulus.as_ref()?.activation;
                     return self.act(id).map(|_| Node::Act(id.clone()));
+                }
+                // A lookup follows the reply that promised it (decision D114): one trace.
+                if let Some(parent) = turn.parent_turn_id.as_ref().and_then(|id| self.turn_index.get(id)) {
+                    return Some(Node::Turn(*parent));
                 }
                 // A turn whose every signal joined an activation already running is part of
                 // that activation's work.
@@ -1218,6 +1238,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let label = match (&turn.user_text, &turn.stimulus) {
             (Some(text), _) => one_line(text, 120),
             (None, Some(stimulus)) => one_line(&stimulus.headline, 120),
+            _ if turn.origin == "chatLookup" => "Chat lookup".to_string(),
             _ => "Chat turn".to_string(),
         };
         let id = format!("turn:{}", turn.turn_id);
@@ -1274,6 +1295,52 @@ impl<'s, 'p> Built<'s, 'p> {
             cursor = finish;
         }
         (Draft { start, end, span }, steps)
+    }
+
+    /// The step under way of a running activation or task, open from `from` to now: the tools
+    /// its live flight shows running that have no result yet, or else the model call it waits
+    /// on (`model_label`, with the flight's step, "Thinking" or "Writing", when there is one).
+    #[allow(clippy::too_many_arguments)]
+    fn in_flight(
+        &self,
+        id: &str,
+        depth: u32,
+        plane: &str,
+        live: Option<&PlaneLive>,
+        done: &HashSet<&str>,
+        from: i64,
+        model_label: &str,
+    ) -> Vec<Draft> {
+        let now = self.store.now.max(from);
+        let tools: Vec<Draft> = live
+            .into_iter()
+            .flat_map(|live| live.tools.iter())
+            .filter(|tool| tool.status == "running" && !done.contains(tool.call_id.as_str()))
+            .map(|tool| {
+                let label = if tool.summary.is_empty() {
+                    tool.name.clone()
+                } else {
+                    format!("{}: {}", tool.name, one_line(&tool.summary, 80))
+                };
+                let mut span = self.span(format!("{id}/tool:{}", tool.call_id), Some(id), depth, plane, "tool", label);
+                span.status = "running".into();
+                span.at = rfc(from);
+                span.ref_id = Some(tool.call_id.clone());
+                Draft { start: from, end: now, span }
+            })
+            .collect();
+        if !tools.is_empty() {
+            return tools;
+        }
+        let label = match live.map(|live| live.step.as_str()).filter(|step| !step.is_empty() && *step != "idle") {
+            Some(step) => format!("{model_label} · {step}"),
+            None => model_label.to_string(),
+        };
+        let mut span = self.span(format!("{id}/now"), Some(id), depth, plane, "model", label);
+        span.status = "running".into();
+        span.at = rfc(from);
+        span.model = live.map(|live| live.model.clone()).unwrap_or_default();
+        vec![Draft { start: from, end: now, span }]
     }
 
     fn act_span(&self, act: &Act, parent: Option<&str>, depth: u32) -> (Draft, Vec<Draft>) {
@@ -1410,6 +1477,29 @@ impl<'s, 'p> Built<'s, 'p> {
                 steps.extend(self.harness_span(note, &format!("{id}/h{n}"), &id, depth + 1));
             }
         }
+        // What it is doing now has no event yet: a row for it, open to now, so the waterfall shows
+        // the step under way and not only the activation growing.
+        let live = self.live_of("principal").filter(|live| live.id == act.id);
+        if running && (live.is_some() || self.store.active.as_deref() == Some(act.id.as_str())) {
+            let from = steps.iter().map(|draft| draft.end).max().unwrap_or(act.created).min(self.store.now);
+            let done: HashSet<&str> = act
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    ActivationEvent::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            steps.extend(self.in_flight(
+                &id,
+                depth + 1,
+                "principal",
+                live,
+                &done,
+                from,
+                &format!("Model call {}", turns + 1),
+            ));
+        }
         if act.is_review() && act.finished.is_some() {
             let sent_back = act.sent_back();
             let accepted = sent_back.is_empty();
@@ -1439,7 +1529,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let end =
             if status == "running" { self.store.now } else { ms_of(&task.heartbeat_at).unwrap_or(start).max(start) };
         let id = format!("task:{}", task.id.0);
-        let mut span = self.span(id.clone(), parent, depth, "worker", "task", super::records::headline(&task.goal));
+        let mut span = self.span(id.clone(), parent, depth, "worker", "task", task.title());
         span.at = rfc(start);
         span.status = status.into();
         span.is_error = status == "error";
@@ -1505,6 +1595,11 @@ impl<'s, 'p> Built<'s, 'p> {
             }
             steps.push(Draft { start: tool.at, end: finish.max(tool.at), span: call });
         }
+        // A running task between tool calls is waiting on its model: a row for that, open to now.
+        if status == "running" && !steps.iter().any(|draft| draft.span.status == "running") {
+            let from = steps.iter().map(|draft| draft.end).max().unwrap_or(start).min(self.store.now);
+            steps.extend(self.in_flight(&id, depth + 1, "worker", None, &HashSet::new(), from, "Model call"));
+        }
         for &index in &work.harness {
             steps.extend(self.harness_span(&self.audit.harness[index], &format!("{id}/h{index}"), &id, depth + 1));
         }
@@ -1543,6 +1638,7 @@ impl<'s, 'p> Built<'s, 'p> {
             task,
             &mut detail,
             &nypi_vault::secrets::SecretScrubber::default(),
+            &mut super::kept::Inputs::default(),
         );
         Some(detail)
     }
@@ -1977,13 +2073,7 @@ pub(super) mod fixture {
     }
 
     pub fn user_signal(topic: &str) -> Trigger {
-        Trigger::UserSignal {
-            topic: topic.into(),
-            urgency: "normal".into(),
-            conversation: String::new(),
-            gathered: String::new(),
-            focus: None,
-        }
+        Trigger::user_signal(topic, "normal", String::new(), String::new(), None)
     }
 
     pub fn settled(task: &str) -> Trigger {
@@ -2004,14 +2094,32 @@ pub(super) mod fixture {
     /// child task, the review, and the turn that tells the user. Returns nothing: the ids are
     /// `c-1`, `a-p0`, `t-1`, `t-2`, `a-p1`, `c-2`. `secret` is written into its texts.
     pub fn chain(home: &Home, secret: &str) {
+        chain_through(home, secret, false);
+    }
+
+    /// The same chain, with the request handed up by chat's lookup (decision D114): `c-1`
+    /// promises it, `c-1l` (a `chatLookup` turn following `c-1`) reads and hands it up.
+    pub fn chain_through(home: &Home, secret: &str, lookup: bool) {
         use principal::Priority::{P0, P1};
-        home.turn(json!({ "turnId": "c-1", "at": home.ago(300), "origin": "userSay",
-            "userText": format!("Run the tests, the key is {secret}"), "replyText": "On it.",
-            "signalsFired": [ { "topic": "Run the tests", "urgency": "normal", "activationId": "a-p0" } ],
-            "toolCalls": [ { "name": "signal_principal", "arguments": { "topic": "Run the tests" }, "durationMs": 5,
-                "outputExcerpt": "ok", "timedOut": false, "isError": false } ],
-            "tokens": 100, "cost": 0.001, "model": "faux/chat-1", "durationMs": 10_000,
-            "inputTokens": 40, "cacheReadTokens": 60, "cacheWriteTokens": 0, "outputTokens": 10 }));
+        if lookup {
+            home.turn(json!({ "turnId": "c-1", "at": home.ago(310), "origin": "userSay",
+                "userText": format!("Run the tests, the key is {secret}"), "replyText": "Let me look first.",
+                "tokens": 10, "cost": 0.0001, "model": "faux/chat-1", "durationMs": 1_000, "ttftMs": 400 }));
+            home.turn(json!({ "turnId": "c-1l", "at": home.ago(300), "origin": "chatLookup", "parentTurnId": "c-1",
+                "replyText": "Nothing runs them now; handing it on.",
+                "signalsFired": [ { "topic": "Run the tests", "urgency": "normal", "activationId": "a-p0" } ],
+                "toolCalls": [ { "name": "inspect_task", "arguments": {}, "durationMs": 5,
+                    "outputExcerpt": "## Task pool", "timedOut": false, "isError": false } ],
+                "tokens": 100, "cost": 0.001, "model": "faux/chat-1", "durationMs": 9_000, "ttftMs": 800 }));
+        } else {
+            home.turn(json!({ "turnId": "c-1", "at": home.ago(300), "origin": "userSay",
+                "userText": format!("Run the tests, the key is {secret}"), "replyText": "On it.",
+                "signalsFired": [ { "topic": "Run the tests", "urgency": "normal", "activationId": "a-p0" } ],
+                "toolCalls": [ { "name": "signal_principal", "arguments": { "topic": "Run the tests" }, "durationMs": 5,
+                    "outputExcerpt": "ok", "timedOut": false, "isError": false } ],
+                "tokens": 100, "cost": 0.001, "model": "faux/chat-1", "durationMs": 10_000,
+                "inputTokens": 40, "cacheReadTokens": 60, "cacheWriteTokens": 0, "outputTokens": 10 }));
+        }
         home.activation(
             "a-p0",
             &[
@@ -2073,8 +2181,7 @@ pub(super) mod fixture {
                         kind: "result".into(),
                         headline: "Tests pass".into(),
                         must_convey: vec!["All tests pass.".into()],
-                        ask_user: None,
-                        vault_ref: None,
+                        ..Default::default()
                     },
                 },
                 finished(home, 193, "Accepted.", 0.004),
@@ -2112,6 +2219,26 @@ mod tests {
 
     fn span<'a>(detail: &'a TraceDetail, id: &str) -> &'a TraceSpan {
         detail.spans.iter().find(|span| span.id == id).unwrap_or_else(|| panic!("no span {id}: {:#?}", detail.spans))
+    }
+
+    /// A lookup follows the reply that promised it (decision D114): the user's turn, its
+    /// lookup, the activation the lookup handed up, the task, the review, and the turn that
+    /// tells the user are one trace, the lookup labelled as such.
+    #[test]
+    fn a_lookup_joins_its_first_reply_in_one_trace() {
+        let home = Home::new();
+        chain_through(&home, "nothing-secret", true);
+        let list = list(&home.paths, &settings(), &query(""), &[]);
+        assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
+        let trace = &list.traces[0];
+        assert_eq!((trace.id.as_str(), trace.origin.as_str()), ("c-1", "user"));
+        assert_eq!(trace.turn_ids, ["c-1", "c-1l", "c-2"]);
+        let detail = detail(&home.paths, &settings(), "c-1l", &[]).unwrap();
+        let parent = |id: &str| span(&detail, id).parent_id.clone();
+        assert_eq!(parent("turn:c-1l").as_deref(), Some("turn:c-1"));
+        assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1l"));
+        assert_eq!(parent("turn:c-2").as_deref(), Some("act:a-p1"));
+        assert_eq!(span(&detail, "turn:c-1l").label, "Chat lookup");
     }
 
     #[test]
@@ -2332,6 +2459,45 @@ mod tests {
         assert!(detail(&home.paths, &settings(), "a-none", &[]).is_none());
     }
 
+    /// A running task between commands is waiting on its model: that shows as a row of its own,
+    /// open from its last command to now.
+    #[test]
+    fn a_task_between_commands_shows_its_model_call_under_way() {
+        let home = Home::new();
+        home.task(TaskSpec {
+            id: "t-think",
+            goal: "Think it over",
+            created: 40,
+            state: "running",
+            pulse: "p-think",
+            session: "s-think",
+            ..Default::default()
+        });
+        home.audit(&[
+            home.pulse(40, "p-think", None, json!({ "kind": "userMessage" })),
+            home.assistant(35, "p-think", "s-think", usage(10, 0, 0, 1, 0.0), &[("w-1", "ls", json!({}))]),
+            home.tool_result(34, "p-think", "s-think", "w-1", "a b c", false),
+        ]);
+        let flights = [PlaneLive {
+            plane: "worker".into(),
+            id: "process-2".into(),
+            step: "Thinking".into(),
+            tools: vec![nypi_board_proto::ToolLive {
+                call_id: "w-1".into(),
+                name: "ls".into(),
+                status: "ok".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let detail = detail(&home.paths, &settings(), "t-think", &flights).unwrap();
+        assert_eq!(span(&detail, "task:t-think").status, "running");
+        assert_eq!(span(&detail, "task:t-think/tool:w-1").status, "ok");
+        let now = span(&detail, "task:t-think/now");
+        assert_eq!((now.status.as_str(), now.label.as_str()), ("running", "Model call"));
+        assert!(now.duration_ms >= 30_000, "{}", now.duration_ms);
+    }
+
     #[test]
     fn what_is_in_flight_shows_as_running() {
         use principal::Priority::P0;
@@ -2397,6 +2563,15 @@ mod tests {
         assert_eq!(span(&detail, "act:a-run").status, "running");
         assert_eq!(span(&detail, "task:t-run").status, "running");
         assert_eq!(span(&detail, "task:t-run/tool:w-run").status, "running");
+        // The activation's step under way is a row of its own, open from its last step to now.
+        let now = span(&detail, "act:a-run/now");
+        assert_eq!((now.status.as_str(), now.label.as_str()), ("running", "Model call 1 · Thinking"));
+        assert_eq!(now.parent_id.as_deref(), Some("act:a-run"));
+        let tool = span(&detail, "act:a-run/tool:call-start_task-50");
+        assert_eq!(now.start_ms, tool.start_ms + tool.duration_ms, "it starts where the last step ended");
+        assert!(now.duration_ms >= 49_000, "{}", now.duration_ms);
+        // A task with a command running needs no row for its model.
+        assert!(!detail.spans.iter().any(|span| span.id == "task:t-run/now"));
         // Chat's turn for the user, not logged yet, is a trace of its own.
         let live = list.traces.iter().find(|trace| trace.id == "live-p-chat").expect("the turn in flight");
         assert_eq!((live.status.as_str(), live.origin.as_str()), ("running", "user"));

@@ -408,6 +408,8 @@ pub struct Runtime {
     made_from: RuntimeOptions,
     /// The id the next task is recorded under, when whoever starts it has already named it.
     next_task: Option<TaskId>,
+    /// The next task's name in lists, when whoever starts it gave one (decision D116).
+    next_title: Option<String>,
     /// What the running task was asked to do, turns of it so far, and whether its context was
     /// compacted since the last turn: what the observer of its course goes by.
     goal: Arc<Mutex<String>>,
@@ -438,6 +440,10 @@ pub struct Runtime {
     /// The hub's own per-run settings while a trusted device folder's replace them (decision
     /// D91): put back before the next run's place is applied.
     place_base: Option<PlaceBase>,
+    /// How the next task's run sets its thinking level (decision D113), and the level it found,
+    /// put back when the run settles.
+    run_thinking: Option<RunThinking>,
+    thinking_before_run: Option<ThinkingLevel>,
     /// What the folder's own configuration looked like when last loaded (`refresh_folder`).
     folder_seen: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     live_settings: Arc<crate::live_settings::LiveSettings>,
@@ -756,7 +762,7 @@ impl Runtime {
         // device's: they stay with the runtime wherever the thread's place is.
         let mut vault = None;
         if wants("vault") {
-            match nypi_vault::tools::VaultStore::open(&paths.vault(), embeddings.clone()) {
+            match Self::shared_vault(&paths.vault(), embeddings.clone()) {
                 Ok(store) => {
                     let guard = protected.clone();
                     let read_guard: nypi_vault::tools::ReadGuard =
@@ -953,6 +959,8 @@ impl Runtime {
             delegate_tool,
             remote_added: Default::default(),
             place_base: None,
+            run_thinking: None,
+            thinking_before_run: None,
             folder_seen,
             live_settings,
             live_cursor: Default::default(),
@@ -973,6 +981,7 @@ impl Runtime {
             place_context: Arc::default(),
             made_from,
             next_task: None,
+            next_title: None,
             goal: Arc::default(),
             turns: Arc::default(),
             compacted: Arc::default(),
@@ -1110,6 +1119,27 @@ impl Runtime {
         self.workspace.lock().unwrap().clone()
     }
 
+    /// The vault, opened once for all the runtimes of a process that use it (decision D120): each
+    /// task's runtime opened its own, reading the whole index and hashing every note again, and kept
+    /// its own copy of the index in memory. Kept while any runtime holds it.
+    fn shared_vault(
+        root: &std::path::Path,
+        embeddings: Option<Arc<nypi_ai::embeddings::Embeddings>>,
+    ) -> Result<Arc<nypi_vault::tools::VaultStore>, nypi_vault::vault::VaultError> {
+        type Open =
+            std::collections::HashMap<(std::path::PathBuf, bool), std::sync::Weak<nypi_vault::tools::VaultStore>>;
+        static OPEN: std::sync::LazyLock<Mutex<Open>> = std::sync::LazyLock::new(Default::default);
+        let key = (root.to_path_buf(), embeddings.is_some());
+        let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(store) = open.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(store);
+        }
+        let store = nypi_vault::tools::VaultStore::open(root, embeddings)?;
+        open.retain(|_, store| store.strong_count() > 0);
+        open.insert(key, Arc::downgrade(&store));
+        Ok(store)
+    }
+
     /// The options for a runtime that works beside this one on a task of its own (decision
     /// D78): the same home, folder, place, model, and tools, a new session, and a thread of its
     /// own, named `thread`, on the same pulse bus.
@@ -1127,6 +1157,11 @@ impl Runtime {
     /// Record the next task under `id`: whoever starts it has already told someone that name.
     pub fn preassign_task(&mut self, id: TaskId) {
         self.next_task = Some(id);
+    }
+
+    /// Name the next task in lists (decision D116); without one, its name is made from its text.
+    pub fn preassign_title(&mut self, title: Option<String>) {
+        self.next_title = title.filter(|t| !t.trim().is_empty());
     }
 
     /// The brief and findings of the workspace the runtime is on, as they read now.
@@ -1354,6 +1389,36 @@ impl Runtime {
             }
             _ => {}
         }
+    }
+
+    /// How the next task's run sets its thinking level; None leaves it to the settings.
+    pub fn set_run_thinking(&mut self, thinking: Option<RunThinking>) {
+        self.run_thinking = thinking;
+    }
+
+    /// Take the run's thinking level from `run_thinking`, after the place and the settings have
+    /// set theirs, remembering what it was.
+    pub(super) fn apply_run_thinking(&mut self) {
+        let Some(thinking) = self.run_thinking else { return };
+        let before = self.agent.config.thinking;
+        let model = &self.agent.config.model;
+        self.agent.config.thinking = match thinking {
+            RunThinking::Set(level) => model.clamp_thinking(level),
+            RunThinking::AtMost(level) => before.min(model.clamp_thinking(level)),
+        };
+        self.thinking_before_run = Some(before);
+    }
+
+    /// Put back the thinking level `apply_run_thinking` replaced.
+    pub(super) fn restore_run_thinking(&mut self) {
+        if let Some(before) = self.thinking_before_run.take() {
+            self.agent.config.thinking = before;
+        }
+    }
+
+    /// The thinking level the next request is made at.
+    pub fn thinking(&self) -> ThinkingLevel {
+        self.agent.config.thinking
     }
 
     /// A trusted device folder's settings, for the runs working there (decision D91). Only what
@@ -1892,6 +1957,16 @@ fn last_text(messages: &[Message]) -> String {
 }
 
 /// The hub's own values of the settings a trusted device folder may set for its runs.
+/// How one task's run sets its thinking level, for that run only (decision D113).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunThinking {
+    /// The level the Principal chose for the task.
+    Set(ThinkingLevel),
+    /// At most this level: a quick lookup whose answer goes to the user unreviewed, for which no
+    /// level was chosen. A level already lower is kept.
+    AtMost(ThinkingLevel),
+}
+
 struct PlaceBase {
     thinking: ThinkingLevel,
     compaction: crate::config::CompactionSettings,

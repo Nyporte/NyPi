@@ -30,14 +30,19 @@ pub struct ProjectPlan {
     pub text: String,
 }
 
+/// Where goal `goal_id`'s plan is, relative to the vault, when the goal names a project folder
+/// (whether or not the plan is written yet).
+pub fn plan_path(paths: &Paths, goal_id: &str) -> Option<String> {
+    let goal = GoalsFile::new(paths.goals()).find(goal_id)?;
+    Some(format!("{}/plan.md", goal.attribute("vault")?.trim_end_matches('/')))
+}
+
 /// The plan of goal `goal_id`, when the goal names a project folder with a `plan.md` in it.
 pub fn project_plan(paths: &Paths, goal_id: &str) -> Option<ProjectPlan> {
-    let goal = GoalsFile::new(paths.goals()).find(goal_id)?;
-    let folder = goal.attribute("vault")?.trim_end_matches('/').to_string();
+    let path = plan_path(paths, goal_id)?;
     let vault = nypi_vault::vault::Vault::open(&paths.vault()).ok()?;
-    let path = format!("{folder}/plan.md");
     let text = vault.read(&path).ok()?;
-    Some(ProjectPlan { goal: goal.id, path, text })
+    Some(ProjectPlan { goal: goal_id.to_string(), path, text })
 }
 
 /// The `<project_plan>` section: the plan, cut at `PLAN_SHOWN_BYTES`, above the task's own

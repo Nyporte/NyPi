@@ -102,6 +102,17 @@ impl Embeddings {
     }
 }
 
+/// The HTTP client an embedder keeps for its life, so its connections (TLS, HTTP/2) are reused
+/// between calls: recall on the hot path has 2 s. One per embedder, not one per process, so
+/// tests on separate runtimes stay apart.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 fn recently(failed: &Option<Instant>) -> bool {
     failed.is_some_and(|at| at.elapsed() < RETRY_AFTER)
 }

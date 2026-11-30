@@ -1,10 +1,19 @@
 //! The chat module (decision D84): the information and interaction plane of a conversation,
 //! and the only part of Lucia that speaks to the user. It runs on the fast model, reads
-//! everything (Lucia's stores, the work under way, files on the devices, and public web pages,
-//! quickly and never waiting on an approval, crate::introspect), and acts on nothing. What needs acting,
-//! deciding, or thinking through goes up to the Principal (crate::principal) with its one
-//! upward tool, `signal_principal`; the Principal comes back with a stimulus, which chat
-//! tells the user in Lucia's one voice.
+//! everything (Lucia's stores, the work under way, NyPi's own state, files on the devices, and
+//! public web pages, quickly and never waiting on an approval, crate::introspect and
+//! crate::observe), and acts on nothing. The Principal (crate::principal) comes back with a
+//! stimulus, which chat tells the user in Lucia's one voice.
+//!
+//! A user's message is answered in two stages (decision D114). The first answers at once: no
+//! tools, memories by words only, and the reply streams as it is written. It ends in one of
+//! three ways, said by a marker on its last line that code takes off before anyone sees it
+//! (`MarkerFilter`): nothing more, `[[LOOKUP]]` (a read-only lookup follows, as a second reply),
+//! or `[[PRINCIPAL]]` / `[[INTERRUPT]]` (the request goes to the Principal with the
+//! conversation as it stands, chat's reply included). The lookup runs on an agent of its own
+//! with the read-only tools side by side; only its reply joins chat's history, so the
+//! history stays a plain exchange of messages and its cached prefix stays small. A message of
+//! the user's stops a lookup under way.
 //!
 //! The user comes first (decision D82). A message that arrives while chat is answering joins
 //! that answer (the agent's steering), several that arrive together are one turn, and one that
@@ -15,19 +24,18 @@
 //!
 //! Every turn is written down step by step in `chat/turns.jsonl` (origin, focus, memories
 //! recalled, reasoning, each read with its arguments and time, signals with the activation
-//! they began, the reply), through the secret scrubber.
+//! they began, the reply, the time to its first character), through the secret scrubber; a
+//! lookup is a turn of its own that names the turn it follows.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::anyhow;
-use async_trait::async_trait;
-use nypi_agent::{
-    Agent, AgentConfig, AgentEvent, AgentHandle, EventSink, ExecutionMode, Tool, ToolContext, ToolOutput,
-};
+use nypi_agent::{Agent, AgentConfig, AgentEvent, AgentHandle, EventSink, ExecutionMode, Tool};
 use nypi_ai::auth::resolve_model_key;
-use nypi_ai::{ContentBlock, Message, StopReason, StreamFn, ThinkingLevel, ToolDefinition};
+use nypi_ai::{ContentBlock, Message, StopReason, StreamFn, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -66,6 +74,8 @@ pub enum ModuleEvent {
         pulse: PulseId,
         /// The turn handed something up to the Principal: more may follow.
         signalled: bool,
+        /// A lookup follows this reply as a reply of its own (decision D114).
+        lookup: bool,
         /// The turn told the user what the Principal asked (decision D84): a message for them
         /// whatever else is running.
         stimulus: bool,
@@ -118,16 +128,20 @@ enum ChatInput {
     Context(Box<Message>),
 }
 
-/// A signal chat raised in the turn under way, handed up once its reply is out.
-#[derive(Clone, Debug)]
-struct Signal {
-    activation: String,
-    topic: String,
-    urgency: String,
+/// A lookup the first reply promised (decision D114): run right after it, unless the user
+/// says something first.
+struct LookupRequest {
+    /// The turn whose reply it follows.
+    parent_turn_id: String,
+    user_text: String,
+    /// What chat already told the user.
+    opening: String,
+    focus: Option<crate::place::Focus>,
+    pulse: PulseId,
 }
 
 /// What the user's side and chat's turns share (decision D82): whether a turn the user sees
-/// is running, so a message joins it, the conversation as it stands, and the signals raised.
+/// is running, so a message joins it, and the conversation as it stands.
 struct Live {
     /// Held while a message is placed, so a turn that is ending cannot miss it.
     running: Mutex<bool>,
@@ -137,7 +151,14 @@ struct Live {
     focus: Arc<Mutex<Option<crate::place::Focus>>>,
     bus: PulseBus,
     channel: String,
-    signals: Mutex<Vec<Signal>>,
+    /// A lookup is promised or under way (decision D114): chat is still answering, but a
+    /// message stops it rather than joining it.
+    lookup: AtomicBool,
+    /// The handle of a lookup currently running, so `ChatHandle::abort` stops it too.
+    lookup_agent: Mutex<Option<AgentHandle>>,
+    /// Set by `ChatHandle::abort` while a lookup is promised or running, closing any race
+    /// before `lookup_agent` is registered.
+    lookup_aborted: AtomicBool,
 }
 
 /// Front ends talk to Lucia through this when the chat module is on.
@@ -193,16 +214,23 @@ impl ChatHandle {
         let _ = self.inputs.send(ChatInput::Reset);
     }
 
-    /// Stop the chat turn and every working task. Returns whether a task was running.
+    /// Stop the chat turn (including any read-only lookup under way) and every working task.
+    /// Returns whether a task was running.
     pub fn abort(&self) -> bool {
         self.agent.abort();
+        if self.live.lookup.load(Ordering::SeqCst) {
+            self.live.lookup_aborted.store(true, Ordering::SeqCst);
+        }
+        if let Some(lookup) = self.live.lookup_agent.lock().unwrap().as_ref() {
+            lookup.abort();
+        }
         self.pool.cancel_all()
     }
 
     /// The conversation's tasks.
     /// Whether chat is answering the user now (a stimulus being phrased is not counted).
     pub fn is_answering(&self) -> bool {
-        *self.live.running.lock().unwrap()
+        *self.live.running.lock().unwrap() || self.live.lookup.load(Ordering::SeqCst)
     }
 
     pub fn pool(&self) -> &TaskPool {
@@ -301,6 +329,8 @@ pub fn start(
     let board = runtime.board_link();
     let portrait_file = crate::portrait::Portrait::new(runtime.paths.portrait());
     let vault = runtime.vault().cloned();
+    let vault_store = vault.clone();
+    let settings_cwd = runtime.cwd.clone();
     let paths = runtime.paths.clone();
     let (live_settings, models) = (runtime.live_settings(), runtime.registry.clone());
     let place = runtime.place().clone();
@@ -401,14 +431,22 @@ pub fn start(
         focus: focus.clone(),
         bus: bus.clone(),
         channel: channel.clone(),
-        signals: Mutex::default(),
+        lookup: AtomicBool::new(false),
+        lookup_agent: Mutex::default(),
+        lookup_aborted: AtomicBool::new(false),
     });
-    let mut tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(SignalPrincipal { live: live.clone() }),
-        Arc::new(crate::principal::TasksInspect { pool: pool.clone(), principal: principal.clone() }),
-    ];
-    tools.extend(reads);
-    agent.config.tools = tools;
+    // The first reply has no tools (decision D114); the lookup has every read.
+    let mut lookup_tools: Vec<Arc<dyn Tool>> = crate::observe::tools(crate::observe::Sources {
+        pool: pool.clone(),
+        principal: principal.clone(),
+        inspector: inspector.clone(),
+        scrubber: scrubber.clone(),
+        vault: vault_store.clone(),
+        place: place.clone(),
+        paths: paths.clone(),
+        cwd: settings_cwd,
+    });
+    lookup_tools.extend(reads);
     let handle = ChatHandle {
         inputs: inputs.clone(),
         agent: agent.handle(),
@@ -491,6 +529,9 @@ pub fn start(
         live_settings,
         live_cursor: Default::default(),
         models,
+        lookup_tools,
+        lookup_started: (settings.chat.lookup_model.clone(), settings.chat.lookup_thinking.clone()),
+        pending_lookup: None,
     };
     tokio::spawn(async move {
         // What the user sent and no turn has taken yet, and stimuli a message stopped.
@@ -519,6 +560,38 @@ pub fn start(
                         // What joined the answer too late for it is the next turn.
                         for text in left.into_iter().rev() {
                             pending.push_front(ChatInput::Say(text, None));
+                        }
+                        // The lookup the reply promised runs next, unless the user already
+                        // said more, reset the session, or aborted (decision D114).
+                        if let Some(request) = module.pending_lookup.take() {
+                            while let Ok(input) = inbox.try_recv() {
+                                pending.push_back(input);
+                            }
+                            let superseded =
+                                pending.iter().any(|input| matches!(input, ChatInput::Say(..) | ChatInput::Reset));
+                            let aborted = module.live.lookup_aborted.swap(false, Ordering::SeqCst);
+                            if superseded || aborted {
+                                module.live.lookup.store(false, Ordering::SeqCst);
+                                if aborted && !superseded {
+                                    let _ = module.out.send(ModuleEvent::Replied {
+                                        text: String::new(),
+                                        pulse: request.pulse,
+                                        signalled: false,
+                                        lookup: false,
+                                        stimulus: false,
+                                    });
+                                }
+                            } else {
+                                investigate_unseen(
+                                    &mut module,
+                                    &mut agent,
+                                    request,
+                                    &mut inbox,
+                                    &mut pending,
+                                    &mut open,
+                                )
+                                .await;
+                            }
                         }
                     }
                     ChatInput::Reset => agent.messages.clear(),
@@ -586,6 +659,54 @@ async fn convey_unseen(
     }
 }
 
+/// Run the lookup a reply promised, watching for the user meanwhile (decision D114). A message
+/// from them stops it for good: what it had begun to show is taken back, and the new message is
+/// answered instead.
+async fn investigate_unseen(
+    module: &mut Module,
+    agent: &mut Agent,
+    request: LookupRequest,
+    inbox: &mut mpsc::UnboundedReceiver<ChatInput>,
+    pending: &mut VecDeque<ChatInput>,
+    open: &mut bool,
+) {
+    struct ClearLookup<'a>(&'a Mutex<Option<AgentHandle>>);
+    impl Drop for ClearLookup<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
+    let preempted = module.preempted.clone();
+    preempted.store(false, Ordering::SeqCst);
+    let mut lookup = module.lookup_agent(agent);
+    let abort = lookup.handle();
+    let live = module.live.clone();
+    *live.lookup_agent.lock().unwrap() = Some(abort.clone());
+    let _clear = ClearLookup(&live.lookup_agent);
+    if live.lookup_aborted.load(Ordering::SeqCst) {
+        abort.abort();
+    }
+    let run = module.investigate(agent, &mut lookup, request);
+    tokio::pin!(run);
+    loop {
+        tokio::select! {
+            () = &mut run => return,
+            input = inbox.recv(), if *open => match input {
+                Some(input) => {
+                    if matches!(input, ChatInput::Say(..) | ChatInput::Reset)
+                        && !preempted.swap(true, Ordering::SeqCst)
+                    {
+                        abort.abort();
+                    }
+                    pending.push_back(input);
+                }
+                None => *open = false,
+            },
+        }
+    }
+}
+
 /// How a turn's events reach the user.
 #[derive(Clone)]
 struct Shown {
@@ -594,11 +715,28 @@ struct Shown {
     /// None: as they happen, since the user asked. Some: held while the reply could still be
     /// `SKIP`, then as they happen; the flag says whether they began to go out (decision D101).
     gate: Option<Arc<AtomicBool>>,
+    /// When the first character of the reply went out (decision D114).
+    first_text: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Shown {
+    fn new(origin: impl Into<String>, gate: Option<Arc<AtomicBool>>) -> Shown {
+        Shown { origin: origin.into(), gate, first_text: Arc::default() }
+    }
+
     fn open(&self) -> bool {
         self.gate.as_ref().is_none_or(|gate| gate.load(Ordering::SeqCst))
+    }
+
+    /// Whether any of the reply went out.
+    fn showed_text(&self) -> bool {
+        self.first_text.lock().unwrap().is_some()
+    }
+
+    /// From `began` to the first character shown, or to now when none was.
+    fn ttft_ms(&self, began: Instant) -> u64 {
+        let at = self.first_text.lock().unwrap().unwrap_or_else(Instant::now);
+        u64::try_from(at.saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -656,6 +794,13 @@ struct Module {
     live_settings: Arc<crate::live_settings::LiveSettings>,
     live_cursor: crate::live_settings::LiveCursor,
     models: nypi_ai::models::ModelRegistry,
+    /// What a lookup reads with (decision D114): NyPi's own state, the stores, the devices, and
+    /// the web, all read-only.
+    lookup_tools: Vec<Arc<dyn Tool>>,
+    /// `chat.lookupModel` and `chat.lookupThinking` when the hub started.
+    lookup_started: (Option<String>, Option<String>),
+    /// The lookup the last reply promised, run next.
+    pending_lookup: Option<LookupRequest>,
 }
 
 /// One turn of chat's, as `chat/turns.jsonl` keeps it (decision D84).
@@ -664,8 +809,11 @@ struct Module {
 pub struct TurnRecord {
     pub turn_id: String,
     pub at: String,
-    /// `userSay` or `principalStimulus`.
+    /// `userSay`, `chatLookup` (decision D114), or `principalStimulus`.
     pub origin: String,
+    /// A `chatLookup` turn's `userSay` turn, whose reply it follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
     pub focus: Option<crate::place::Focus>,
     pub user_text: Option<String>,
     pub stimulus: Option<Stimulus>,
@@ -686,6 +834,9 @@ pub struct TurnRecord {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
+    /// From the turn's start to the first character the user saw (decision D114); the whole
+    /// turn when none was shown. Zero in turns logged before.
+    pub ttft_ms: u64,
 }
 
 /// When a message was made, in milliseconds since the epoch.
@@ -783,30 +934,46 @@ impl Module {
             let mut kept = Vec::new();
             let mut held = Vec::new();
             let mut text = String::new();
+            // Markers are taken off as the reply streams (decision D114): nothing of them is
+            // kept, logged, shown, or sent to the board.
+            let mut markers = MarkerFilter::default();
+            let first_text = shown.first_text.clone();
             let mut emit = |event: AgentEvent| {
+                if let AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } = &event
+                    && !delta.is_empty()
+                {
+                    first_text.lock().unwrap().get_or_insert_with(Instant::now);
+                }
                 inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
                 plane.observe(&event);
                 let _ = out.send(ModuleEvent::Chat { event });
             };
-            while let Some(event) = rx.recv().await {
-                kept.push(event.clone());
-                if let Some(gate) = shown.gate.as_ref().filter(|gate| !gate.load(Ordering::SeqCst)) {
-                    if let AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } = &event {
-                        text.push_str(delta);
-                    }
-                    held.push(event);
-                    if may_be_skip(&text) || preempted.load(Ordering::SeqCst) {
+            while let Some(raw) = rx.recv().await {
+                for event in markers.filter(raw) {
+                    kept.push(event.clone());
+                    if let Some(gate) = shown.gate.as_ref().filter(|gate| !gate.load(Ordering::SeqCst)) {
+                        if let AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } =
+                            &event
+                        {
+                            text.push_str(delta);
+                        }
+                        held.push(event);
+                        if may_be_skip(&text) || preempted.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        gate.store(true, Ordering::SeqCst);
+                        held.drain(..).for_each(&mut emit);
                         continue;
                     }
-                    gate.store(true, Ordering::SeqCst);
-                    held.drain(..).for_each(&mut emit);
-                    continue;
+                    emit(event);
                 }
-                emit(event);
             }
             // Nothing of a turn still held went out, so there is nothing to end.
             if shown.open() {
-                match preempted.load(Ordering::SeqCst) {
+                let aborted = kept.iter().rev().any(|event| {
+                    matches!(event, AgentEvent::TurnEnd { message, .. } if message.stop_reason == StopReason::Aborted)
+                });
+                match preempted.load(Ordering::SeqCst) || aborted {
                     true => plane.cancel(),
                     false => plane.finish(),
                 }
@@ -824,8 +991,6 @@ impl Module {
         let _ = self.out.send(ModuleEvent::Retry { notice });
     }
 
-    /// The system prompt for a turn: who chat is, the portrait, where the user is, the devices,
-    /// and what is being worked on.
     /// Before a turn: the system prompt as it reads now, and the model and thinking level the
     /// settings chose since the last turn (decision D106). Turning chat on or off still takes
     /// a restart: a `chat.model` taken out keeps the model chat has.
@@ -843,36 +1008,99 @@ impl Module {
         agent.config.system_prompt = self.system_prompt();
     }
 
+    /// The system prompt: who chat is, `<self>`, and the portrait, and nothing that changes
+    /// from turn to turn, so the provider's cache of the conversation holds (decisions D104,
+    /// D113). What does change goes with each turn's message (`runtime_status`).
     fn system_prompt(&self) -> String {
-        let portrait = self
-            .portrait_file
-            .as_ref()
-            .and_then(crate::portrait::Portrait::prompt_section)
-            .map(|p| {
-                let body = self.base_prompt.book.render("portrait-intro", &[("portrait", &p)]);
-                format!("\n\n<portrait>\n{body}\n</portrait>")
-            })
-            .unwrap_or_default();
-        let at = self
-            .focus
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|focus| format!("\n\n## Where\nThe user is at {focus}: relative paths you read start there."))
-            .unwrap_or_default();
-        let here = self.place.here_name().unwrap_or_else(|| "this computer".into());
-        let devices = crate::place::devices_section(&here, &self.place.devices())
-            .map(|devices| format!("\n\n<devices>\n{devices}\n</devices>"))
-            .unwrap_or_default();
-        let (base, warning) = self.base_prompt.render_checked();
+        self.stable_prompt("chat")
+    }
+
+    /// `name`'s charter with `<self>` and the portrait, warning when a version of the user's had
+    /// to be set aside.
+    fn stable_prompt(&self, name: &str) -> String {
+        let (prompt, warning) = stable_prompt(&self.base_prompt, name, self.portrait_file.as_ref());
         if let Some(warning) = warning {
             self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
         }
-        format!(
-            "{base}{portrait}{at}{devices}\n\n## Tasks\n{}\n\n## Principal\n{}",
-            self.pool.describe(None),
-            self.principal.status().describe()
-        )
+        prompt
+    }
+
+    /// What changes from turn to turn, attached to the turn's message (decision D113): the date,
+    /// where the user is, the devices, the tasks, and what the Principal is doing.
+    fn runtime_status(&self) -> String {
+        let focus = self.focus.lock().unwrap().clone();
+        let here = self.place.here_name().unwrap_or_else(|| "this computer".into());
+        let devices = crate::place::devices_section(&here, &self.place.devices());
+        let approvals: Vec<String> = self
+            .pool
+            .waiting_approvals()
+            .into_iter()
+            .filter_map(|(task, event)| match event {
+                crate::inspector::ApprovalEvent::Waiting { tool, summary, .. } => {
+                    let task = task.map(|task| format!(" (task {task})")).unwrap_or_default();
+                    Some(format!("- {tool}: {}{task}", clip(&summary, 160)))
+                }
+                crate::inspector::ApprovalEvent::Closed { .. } => None,
+            })
+            .take(STATUS_APPROVALS)
+            .collect();
+        let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+        let alerts: Vec<String> = self
+            .inspector
+            .recent_alerts(20)
+            .into_iter()
+            .filter(|alert| alert.level != crate::inspector::AlertLevel::Notice)
+            .filter(|alert| {
+                chrono::DateTime::parse_from_rfc3339(&alert.at)
+                    .is_ok_and(|at| at.with_timezone(&chrono::Utc) > hour_ago)
+            })
+            .take(STATUS_ALERTS)
+            .map(|alert| {
+                let level = if alert.level == crate::inspector::AlertLevel::Error { "error" } else { "warning" };
+                format!("- {level}: {}", clip(&self.scrubber.scrub(&alert.message), 200))
+            })
+            .collect();
+        render_runtime_status(&RuntimeStatus {
+            today: chrono::Local::now().format("%Y-%m-%d %A").to_string(),
+            focus: focus.map(|focus| focus.to_string()),
+            devices,
+            tasks: self.pool.describe(None),
+            principal: self.principal.status().describe(),
+            approvals: (!approvals.is_empty()).then(|| approvals.join("\n")),
+            alerts: (!alerts.is_empty()).then(|| alerts.join("\n")),
+        })
+    }
+
+    /// The agent a lookup runs on (decision D114): chat's own, with every read side by side, its
+    /// own charter, and `chat.lookupModel` / `chat.lookupThinking` as the settings say now (chat's
+    /// model and level without them). Its transcript is its own: only its reply joins chat's.
+    fn lookup_agent(&self, chat: &Agent) -> Agent {
+        let mut config = AgentConfig {
+            tools: self.lookup_tools.clone(),
+            tool_execution: ExecutionMode::Parallel,
+            system_prompt: self.stable_prompt("chat-lookup"),
+            hooks: Vec::new(),
+            turn_hooks: None,
+            session_id: None,
+            ..chat.config.clone()
+        };
+        let model = self.live_settings.model("chat.lookupModel").unwrap_or_else(|| self.lookup_started.0.clone());
+        if let Some(reference) = model
+            && let Err(error) = crate::live_settings::switch(&mut config, &self.models, &self.paths.auth(), &reference)
+        {
+            self.inspector.alert(crate::inspector::Alert::new(
+                crate::inspector::AlertLevel::Warning,
+                format!("chat.lookupModel: {error}"),
+            ));
+        }
+        let thinking = match self.live_settings.changed("chat.lookupThinking") {
+            Some(value) => value.as_str().map(str::to_string),
+            None => self.lookup_started.1.clone(),
+        };
+        if let Some(level) = thinking.as_deref().and_then(ThinkingLevel::parse) {
+            config.thinking = config.model.clamp_thinking(level);
+        }
+        Agent::new(config, Vec::new())
     }
 
     /// A turn the user sees. Messages that arrive meanwhile join it; what arrived too late for
@@ -883,7 +1111,6 @@ impl Module {
             let mut conversation = agent.messages.clone();
             conversation.push(Message::user_text(text));
             *self.live.conversation.lock().unwrap() = conversation;
-            self.live.signals.lock().unwrap().clear();
             *running = true;
         }
         self.answer(agent, text).await;
@@ -901,7 +1128,11 @@ impl Module {
             .collect()
     }
 
+    /// The first reply to the user's message (decision D114): at once, with no tools and
+    /// memories by words only. Its marker says what follows: nothing, a lookup, or the
+    /// Principal.
     async fn answer(&mut self, agent: &mut Agent, text: &str) {
+        let began = Instant::now();
         let pulse = self.bus.publish(
             PulseSource::user(&self.channel),
             None,
@@ -919,7 +1150,7 @@ impl Module {
         let mut message = Message::user_text(text);
         let mut recalled = Vec::new();
         if let Some(valve) = &self.valve
-            && let Some(decision) = valve.consider(text, &agent.messages).await
+            && let Some(decision) = valve.consider_now(text, &agent.messages)
         {
             recalled = decision.surfaced.iter().map(|memory| format!("{}: {}", memory.id, memory.text)).collect();
             crate::valve::attach(&mut message, &decision);
@@ -929,11 +1160,15 @@ impl Module {
                 PulsePayload::MemoryValve { decision },
             );
         }
-        prompts.push(message);
         self.prepare(agent);
+        attach_status(&mut message, self.runtime_status());
+        prompts.push(message);
 
-        let shown = Shown { origin: "the user".into(), gate: None };
-        let (added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
+        let shown = Shown::new("the user", None);
+        let (mut added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
+        let ttft_ms = shown.ttft_ms(began);
+        let action = strip_reply(&mut added);
+        strip_reply(&mut agent.messages);
         // A reply that failed is never kept or sent again (decision D104): in its place, a plain
         // note of where the message went, so the history reads as it happened.
         if drop_failed_turn(&mut agent.messages) {
@@ -946,44 +1181,32 @@ impl Module {
             note.timestamp = nypi_ai::now_ms();
             agent.messages.push(Message::Assistant(note));
         }
-        trim_history(&mut agent.messages, self.history);
-        self.keep(&agent.messages);
-
         let last = added.iter().rev().find_map(|m| match m {
             Message::Assistant(a) => Some(a),
             _ => None,
         });
         let focus = self.focus.lock().unwrap().clone();
-        let signals: Vec<Signal> = std::mem::take(&mut *self.live.signals.lock().unwrap());
         if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
+            strip_tool_turns(&mut agent.messages);
+            trim_history(&mut agent.messages, self.history);
+            self.keep(&agent.messages);
             // The chat model being down must not cost the user their request (principle B6):
             // it goes up to the Principal as it was said.
             let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
             let conversation = conversation_slice(&self.live.conversation.lock().unwrap()).unwrap_or_default();
             let activation = crate::principal::new_activation_id();
-            self.principal.wake_caused(
-                activation.clone(),
-                Trigger::UserSignal {
-                    topic: text.to_string(),
-                    urgency: "normal".into(),
-                    conversation,
-                    gathered: String::new(),
-                    focus: focus.clone(),
-                },
-                Some(pulse.clone()),
-            );
+            let trigger = Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone());
+            let topic = trigger.topic();
+            self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
             self.log_turn(
                 TurnRecord {
                     origin: "userSay".into(),
                     focus,
                     user_text: Some(text.to_string()),
                     recalled_memories: recalled,
-                    signals_fired: vec![SignalFired {
-                        topic: text.into(),
-                        urgency: "normal".into(),
-                        activation_id: activation,
-                    }],
+                    signals_fired: vec![SignalFired { topic, urgency: "normal".into(), activation_id: activation }],
                     reply_text: format!("(the chat model failed: {error})"),
+                    ttft_ms,
                     ..Default::default()
                 },
                 &added,
@@ -996,49 +1219,213 @@ impl Module {
             portrait.after_turn();
         }
         let reply = last.map(|a| a.text()).unwrap_or_default();
+        // A reply that was nothing but its marker still leaves a line in the history, so every
+        // provider reads one reply for each message.
+        if reply.trim().is_empty() && action != HandoffAction::None {
+            let placeholder = match action {
+                HandoffAction::Lookup => "(Looking it up.)",
+                _ => "(Handed to the Principal.)",
+            };
+            set_last_reply(&mut agent.messages, placeholder);
+        }
+        // Keep `[[PRINCIPAL]]` / `[[INTERRUPT]]` in Stage 1's own transcript so past handoffs
+        // stay positive examples for the model (decision D114). `MarkerFilter` already kept them
+        // off the stream, `turns.jsonl`, and `PulsePayload::Reply`, and `conversation_slice`
+        // strips them before the Principal or a lookup reads the transcript.
+        if let Some(marker) = action.principal_marker() {
+            append_marker(&mut agent.messages, marker);
+        }
+        strip_tool_turns(&mut agent.messages);
+        trim_history(&mut agent.messages, self.history);
+        self.keep(&agent.messages);
         self.bus.publish(
             PulseSource::module(CHAT_MODULE),
             Some(pulse.clone()),
             PulsePayload::Reply { text: reply.clone() },
         );
+        let turn_id = new_turn_id();
+        let lookup = action == HandoffAction::Lookup;
+        if lookup {
+            self.live.lookup_aborted.store(false, Ordering::SeqCst);
+            self.live.lookup.store(true, Ordering::SeqCst);
+            self.pending_lookup = Some(LookupRequest {
+                parent_turn_id: turn_id.clone(),
+                user_text: text.to_string(),
+                opening: reply.clone(),
+                focus: focus.clone(),
+                pulse: pulse.clone(),
+            });
+        }
+        let urgency = match action {
+            HandoffAction::Principal { interrupt: true } => Some("interrupt"),
+            HandoffAction::Principal { interrupt: false } => Some("normal"),
+            _ => None,
+        };
         let _ = self.out.send(ModuleEvent::Replied {
             text: reply.clone(),
             pulse: pulse.clone(),
-            signalled: !signals.is_empty(),
+            signalled: urgency.is_some(),
+            lookup,
             stimulus: false,
         });
-        // The reply is out: now the Principal gets what chat raised, with everything the user
-        // was told, chat's reply included.
-        let conversation = conversation_slice(&agent.messages).unwrap_or_default();
-        let gathered = gathered(&seen);
+        // The reply is out: now the Principal gets the request, with everything the user was
+        // told, chat's reply included. Its topic is the user's own words (decision D114).
         let mut fired = Vec::new();
-        for signal in signals {
-            self.principal.wake_caused(
-                signal.activation.clone(),
-                Trigger::UserSignal {
-                    topic: signal.topic.clone(),
-                    urgency: signal.urgency.clone(),
-                    conversation: conversation.clone(),
-                    gathered: gathered.clone(),
-                    focus: focus.clone(),
-                },
-                Some(pulse.clone()),
-            );
-            fired.push(SignalFired { topic: signal.topic, urgency: signal.urgency, activation_id: signal.activation });
+        if let Some(urgency) = urgency {
+            let conversation = conversation_slice(&agent.messages).unwrap_or_default();
+            fired.push(self.signal(text, urgency, conversation, gathered(&seen), focus.clone(), &pulse));
         }
         self.log_turn(
             TurnRecord {
+                turn_id,
                 origin: "userSay".into(),
                 focus,
                 user_text: Some(text.to_string()),
                 recalled_memories: recalled,
                 signals_fired: fired,
                 reply_text: reply,
+                ttft_ms,
                 ..Default::default()
             },
             &added,
             &seen,
         );
+    }
+
+    /// Hand the user's request to the Principal as a new activation of its own.
+    fn signal(
+        &self,
+        text: &str,
+        urgency: &str,
+        conversation: String,
+        gathered: String,
+        focus: Option<crate::place::Focus>,
+        pulse: &PulseId,
+    ) -> SignalFired {
+        let activation = crate::principal::new_activation_id();
+        let trigger = Trigger::user_signal(text, urgency, conversation, gathered, focus);
+        let topic = trigger.topic();
+        self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
+        SignalFired { topic, urgency: urgency.to_string(), activation_id: activation }
+    }
+
+    /// The lookup the first reply promised (decision D114): an agent of its own with every
+    /// read side by side, told what chat already said, whose reply goes out as a second one and
+    /// joins chat's history after the first. Its own steps never do. Ending with
+    /// `[[PRINCIPAL]]`, it hands the request up with what it read.
+    async fn investigate(&mut self, chat: &mut Agent, lookup: &mut Agent, request: LookupRequest) {
+        let began = Instant::now();
+        *self.cause.lock().unwrap() = Some(request.pulse.clone());
+        let conversation = conversation_slice(&chat.messages).unwrap_or_default();
+        let status = self.runtime_status();
+        let opening = self.base_prompt.book.render(
+            "chat-lookup-opening",
+            &[("conversation", conversation.as_str()), ("status", &status), ("opening", request.opening.trim())],
+        );
+        let shown = Shown::new(format!("a lookup for the user: {}", clip(&request.user_text, 80)), None);
+        let (mut added, seen) = self.run_turn(lookup, vec![Message::user_text(opening)], &request.pulse, &shown).await;
+        self.live.lookup.store(false, Ordering::SeqCst);
+        let user_aborted = self.live.lookup_aborted.swap(false, Ordering::SeqCst);
+        if self.preempted.load(Ordering::SeqCst) {
+            // What had begun to show is not the answer: interfaces take it away (decision D101).
+            if shown.showed_text() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
+            return;
+        }
+        let ttft_ms = shown.ttft_ms(began);
+        // A lookup asks for no second one.
+        let action = match strip_reply(&mut added) {
+            HandoffAction::Lookup => HandoffAction::None,
+            other => other,
+        };
+        let last = added.iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => Some(a),
+            _ => None,
+        });
+        if user_aborted || last.is_some_and(|a| a.stop_reason == StopReason::Aborted) {
+            if shown.showed_text() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
+            let _ = self.out.send(ModuleEvent::Replied {
+                text: String::new(),
+                pulse: request.pulse.clone(),
+                signalled: false,
+                lookup: false,
+                stimulus: false,
+            });
+            return;
+        }
+        let record = |reply_text: String, signals_fired: Vec<SignalFired>| TurnRecord {
+            origin: "chatLookup".into(),
+            parent_turn_id: Some(request.parent_turn_id.clone()),
+            focus: request.focus.clone(),
+            signals_fired,
+            reply_text,
+            ttft_ms,
+            ..Default::default()
+        };
+        if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
+            // The user was promised an answer (principle B6): the request goes up as it was said,
+            // with what the lookup read before it failed.
+            let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
+            let conversation = conversation_slice(&chat.messages).unwrap_or_default();
+            let fired = self.signal(
+                &request.user_text,
+                "normal",
+                conversation,
+                gathered(&seen),
+                request.focus.clone(),
+                &request.pulse,
+            );
+            self.log_turn(record(format!("(the lookup failed: {error})"), vec![fired]), &added, &seen);
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true });
+            return;
+        }
+        let reply = last.map(|a| a.text()).unwrap_or_default();
+        let mut changed = false;
+        if !reply.trim().is_empty() {
+            append_to_last_reply(&mut chat.messages, reply.trim());
+            changed = true;
+        }
+        if let Some(marker) = action.principal_marker() {
+            append_marker(&mut chat.messages, marker);
+            changed = true;
+        }
+        if changed {
+            self.keep(&chat.messages);
+        }
+        self.bus.publish(
+            PulseSource::module(CHAT_MODULE),
+            Some(request.pulse.clone()),
+            PulsePayload::Reply { text: reply.clone() },
+        );
+        let urgency = match action {
+            HandoffAction::Principal { interrupt: true } => Some("interrupt"),
+            HandoffAction::Principal { interrupt: false } => Some("normal"),
+            _ => None,
+        };
+        let _ = self.out.send(ModuleEvent::Replied {
+            text: reply.clone(),
+            pulse: request.pulse.clone(),
+            signalled: urgency.is_some(),
+            lookup: false,
+            stimulus: false,
+        });
+        // What the lookup read goes up with the request, so the Principal never reads it again.
+        let mut fired = Vec::new();
+        if let Some(urgency) = urgency {
+            let conversation = conversation_slice(&chat.messages).unwrap_or_default();
+            fired.push(self.signal(
+                &request.user_text,
+                urgency,
+                conversation,
+                gathered(&seen),
+                request.focus.clone(),
+                &request.pulse,
+            ));
+        }
+        self.log_turn(record(reply, fired), &added, &seen);
     }
 
     /// Tell the user what the Principal asked (decision D84), in chat's own words. The reply
@@ -1053,9 +1440,14 @@ impl Module {
         *self.cause.lock().unwrap() = Some(cause.clone());
         self.prepare(agent);
         let before = agent.messages.clone();
-        let note = Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
-        let shown = Shown { origin: format!("the Principal: {}", stimulus.headline), gate: Some(Arc::default()) };
-        let (added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
+        let mut note =
+            Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
+        attach_status(&mut note, self.runtime_status());
+        let shown = Shown::new(format!("the Principal: {}", stimulus.headline), Some(Arc::default()));
+        let (mut added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
+        // A marker means nothing here: what the Principal sent is the Principal's already.
+        strip_reply(&mut added);
+        strip_reply(&mut agent.messages);
         if self.preempted.load(Ordering::SeqCst) {
             agent.messages = before;
             // What had begun to show is not the reply: interfaces take it away (decision D101).
@@ -1070,6 +1462,7 @@ impl Module {
         if failed {
             agent.messages = before;
         }
+        strip_tool_turns(&mut agent.messages);
         trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
         if failed {
@@ -1129,13 +1522,16 @@ impl Module {
             Some(cause),
             PulsePayload::Reply { text: reply.clone() },
         );
-        let _ = self.out.send(ModuleEvent::Replied { text: reply, pulse, signalled: false, stimulus: true });
+        let _ =
+            self.out.send(ModuleEvent::Replied { text: reply, pulse, signalled: false, lookup: false, stimulus: true });
         None
     }
 
     /// Append a turn's record to `chat/turns.jsonl`, its steps read from `seen`, scrubbed.
     fn log_turn(&self, mut record: TurnRecord, added: &[Message], seen: &[AgentEvent]) {
-        record.turn_id = format!("c-{}", &uuid::Uuid::now_v7().simple().to_string()[16..]);
+        if record.turn_id.is_empty() {
+            record.turn_id = new_turn_id();
+        }
         record.at = chrono::Utc::now().to_rfc3339();
         let mut started: HashMap<String, Value> = HashMap::new();
         for event in seen {
@@ -1186,21 +1582,96 @@ impl Module {
     }
 }
 
-/// What chat is asked to tell the user, as its turn begins.
-fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, stimulus: &Stimulus) -> String {
-    let facts: String = stimulus.must_convey.iter().map(|fact| format!("- {fact}")).collect::<Vec<_>>().join("\n");
-    let ask = stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {ask}")).unwrap_or_default();
-    let vault_note = stimulus
-        .vault_ref
-        .as_ref()
-        .map(|note| format!("\nThe details are in the vault at {note}; name it."))
+/// A system prompt of chat's (`chat` for its replies, `chat-lookup` for its lookups) from its
+/// charter (with `<self>`) and the portrait: the same from turn to turn until the user edits the
+/// prompt or the portrait changes.
+fn stable_prompt(
+    base: &BasePrompt,
+    name: &str,
+    portrait: Option<&crate::portrait::Portrait>,
+) -> (String, Option<String>) {
+    let portrait = portrait
+        .and_then(crate::portrait::Portrait::prompt_section)
+        .map(|p| {
+            let body = base.book.render("portrait-intro", &[("portrait", &p)]);
+            format!("\n\n<portrait>\n{body}\n</portrait>")
+        })
         .unwrap_or_default();
+    let (prompt, warning) = base.render_checked(name);
+    (format!("{prompt}{portrait}"), warning)
+}
+
+/// What changes from turn to turn, as a turn's message carries it.
+struct RuntimeStatus {
+    today: String,
+    focus: Option<String>,
+    devices: Option<String>,
+    tasks: String,
+    principal: String,
+    /// Questions waiting for the user's answer, a line each (decision D114).
+    approvals: Option<String>,
+    /// Warnings and errors of the last hour, a line each.
+    alerts: Option<String>,
+}
+
+fn render_runtime_status(status: &RuntimeStatus) -> String {
+    let at = status
+        .focus
+        .as_ref()
+        .map(|focus| format!("\n\n## Where\nThe user is at {focus}: relative paths you read start there."))
+        .unwrap_or_default();
+    let devices =
+        status.devices.as_ref().map(|devices| format!("\n\n<devices>\n{devices}\n</devices>")).unwrap_or_default();
+    let section = |title: &str, body: &Option<String>| {
+        body.as_ref().map(|body| format!("\n\n## {title}\n{body}")).unwrap_or_default()
+    };
+    let approvals = section("Waiting for the user's approval", &status.approvals);
+    let alerts = section("Recent alerts", &status.alerts);
+    format!(
+        "<runtime_status>\nToday is {}.{at}{devices}\n\n## Tasks\n{}\n\n## Principal\n{}{approvals}{alerts}\n</runtime_status>",
+        status.today, status.tasks, status.principal
+    )
+}
+
+/// A new chat turn's id.
+fn new_turn_id() -> String {
+    format!("c-{}", &uuid::Uuid::now_v7().simple().to_string()[16..])
+}
+
+/// Approvals and alerts the status shows, at most.
+const STATUS_APPROVALS: usize = 5;
+const STATUS_ALERTS: usize = 3;
+
+/// Put the turn's status after what the message says (and any memories the valve recalled),
+/// so `conversation_slice`, which reads a message's first block, leaves it out.
+fn attach_status(message: &mut Message, status: String) {
+    if let Message::User(user) = message {
+        user.content.push(ContentBlock::text(status));
+    }
+}
+
+/// What chat is asked to tell the user, as its turn begins.
+/// `[tN]` citations are for the Principal's review of a worker's report (decision D87); the
+/// user opens the report and its evidence beneath the bubble instead (decision D114), so chat
+/// is never shown them.
+fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, stimulus: &Stimulus) -> String {
+    let facts: String =
+        stimulus.must_convey.iter().map(|fact| format!("- {}", without_citations(fact))).collect::<Vec<_>>().join("\n");
+    let headline = without_citations(&stimulus.headline);
+    let ask =
+        stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {}", without_citations(ask))).unwrap_or_default();
+    let attached = !stimulus.task_ids.is_empty() || !stimulus.artifacts.is_empty() || stimulus.vault_ref.is_some();
+    let vault_note = if attached {
+        "\nThe full report, notes, and evidence are attached beneath your message for the user to open.".to_string()
+    } else {
+        String::new()
+    };
     prompts.render(
         "chat-stimulus",
         &[
             ("kind", stimulus.kind.as_str()),
             ("activation", stimulus.activation.as_str()),
-            ("headline", stimulus.headline.as_str()),
+            ("headline", headline.as_str()),
             ("facts", &facts),
             ("ask", &ask),
             ("vault_note", &vault_note),
@@ -1214,62 +1685,13 @@ fn gathered(seen: &[AgentEvent]) -> String {
     let lines: Vec<String> = seen
         .iter()
         .filter_map(|event| match event {
-            AgentEvent::ToolExecutionEnd { tool_name, output, .. } if tool_name != "signal_principal" => {
+            AgentEvent::ToolExecutionEnd { tool_name, output, .. } => {
                 Some(format!("- {tool_name}: {}", clip(&nypi_ai::text_of(&output.content), GATHERED_CHARS)))
             }
             _ => None,
         })
         .collect();
     lines.join("\n")
-}
-
-/// `signal_principal`: chat's one upward tool (decision D84).
-struct SignalPrincipal {
-    live: Arc<Live>,
-}
-
-#[async_trait]
-impl Tool for SignalPrincipal {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "signal_principal".into(),
-            description: "Hand the user's request to the Principal, the part of Lucia that plans, decides, and acts: \
-                          anything that needs a task, a change to notes, goals, or schedules, a decision, or deep \
-                          analysis. It gets the conversation, your reply included, once your reply is out. Put the \
-                          user's goal, constraints, and any open possibilities in `topic`."
-                .into(),
-            parameters: json!({
-                "type": "object",
-                "required": ["topic"],
-                "properties": {
-                    "topic": { "type": "string", "description": "What the user wants: the goal, its constraints, and the open possibilities" },
-                    "urgency": {
-                        "type": "string",
-                        "enum": ["normal", "interrupt"],
-                        "description": "normal (the default) already runs ahead of background work and joins a user request that is under way; interrupt stops a user request under way, for when the user cancels, says stop or wait, or changes direction"
-                    }
-                }
-            }),
-        }
-    }
-
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
-        let Some(topic) = args["topic"].as_str().map(str::trim).filter(|topic| !topic.is_empty()) else {
-            return Ok(ToolOutput::error("`topic` must say what the user wants"));
-        };
-        let urgency = if args["urgency"] == "interrupt" { "interrupt" } else { "normal" };
-        let activation = crate::principal::new_activation_id();
-        self.live.signals.lock().unwrap().push(Signal {
-            activation: activation.clone(),
-            topic: topic.to_string(),
-            urgency: urgency.to_string(),
-        });
-        Ok(ToolOutput::text(format!(
-            "Handed to the Principal as activation {activation}; it starts as soon as your reply is out. Tell the user \
-             in a sentence what will happen, and promise no results."
-        ))
-        .with_details(json!({ "activation": activation, "topic": topic, "urgency": urgency })))
-    }
 }
 
 /// The conversation as the Principal is handed it (decisions D82 and D84): the last messages
@@ -1291,7 +1713,8 @@ fn conversation_slice(messages: &[Message]) -> Option<String> {
                 (!note && !text.is_empty()).then(|| format!("User: {}", clip(&text, CONVERSATION_MESSAGE_CHARS)))
             }
             Message::Assistant(reply) => {
-                let text = reply.text();
+                let raw = reply.text();
+                let (text, _) = strip_trailing_marker(&raw);
                 let text = text.trim();
                 let skip = text.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
                 (!text.is_empty() && !skip).then(|| format!("You: {}", clip(text, CONVERSATION_MESSAGE_CHARS)))
@@ -1327,7 +1750,7 @@ fn user_ref(settings: &Settings) -> String {
     }
 }
 
-/// Chat's charter, who Lucia is, and the date: the head of its system prompt.
+/// Chat's charter and who Lucia is: the head of its system prompt.
 struct BasePrompt {
     book: crate::prompt_book::PromptBook,
     agent_name: String,
@@ -1336,15 +1759,14 @@ struct BasePrompt {
 }
 
 impl BasePrompt {
-    fn render_checked(&self) -> (String, Option<String>) {
+    fn render_checked(&self, name: &str) -> (String, Option<String>) {
         let (rendered, warning) = self
             .book
-            .render_checked("chat", &[("agent_name", self.agent_name.as_str()), ("user_ref", self.user_ref.as_str())]);
+            .render_checked(name, &[("agent_name", self.agent_name.as_str()), ("user_ref", self.user_ref.as_str())]);
         let mut prompt = rendered.trim().to_string();
         if !self.self_prompt.trim().is_empty() {
             prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self.self_prompt.trim()));
         }
-        prompt.push_str(&format!("\n\nToday is {}.", chrono::Local::now().format("%Y-%m-%d %A")));
         (prompt, warning)
     }
 }
@@ -1392,12 +1814,304 @@ fn history_file(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
 }
 
 /// What chat said in `session` before, when it was kept; nothing when there is none or it does
-/// not read.
+/// not read. Tool calls and results from older versions (or a hallucinated call) are taken out
+/// so Stage 1 sees only plain conversation turns (decision D114).
 fn load_history(dir: &std::path::Path, session: &str) -> Vec<Message> {
-    std::fs::read(history_file(dir, session))
+    let mut messages: Vec<Message> = std::fs::read(history_file(dir, session))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    strip_tool_turns(&mut messages);
+    messages
+}
+
+/// Take tool calls and tool results out of chat's Stage 1 history (decision D114). Stage 1
+/// has no tools; keeping legacy pre-D114 `signal_principal` calls or a hallucinated call in
+/// the transcript teaches models to keep calling removed tools. A legacy `signal_principal`
+/// call becomes the canonical trailing marker on that turn's reply so old sessions keep
+/// positive examples of the marker format.
+fn strip_tool_turns(messages: &mut Vec<Message>) {
+    let mut clean: Vec<Message> = Vec::with_capacity(messages.len());
+    let mut legacy_marker: Option<&'static str> = None;
+    for message in messages.drain(..) {
+        match message {
+            Message::ToolResult(result) => {
+                if result.is_error && result.tool_name == "signal_principal" {
+                    legacy_marker = None;
+                }
+            }
+            Message::Assistant(mut reply) => {
+                let mut had_tool_call = false;
+                for block in &reply.content {
+                    if let ContentBlock::ToolCall { name, arguments, .. } = block {
+                        had_tool_call = true;
+                        if name == "signal_principal" {
+                            legacy_marker = Some(if arguments["urgency"].as_str() == Some("interrupt") {
+                                "[[INTERRUPT]]"
+                            } else {
+                                "[[PRINCIPAL]]"
+                            });
+                        }
+                    }
+                }
+                if had_tool_call {
+                    reply.content.retain(|b| matches!(b, ContentBlock::Text { text, .. } if !text.trim().is_empty()));
+                    if reply.content.is_empty() {
+                        continue;
+                    }
+                    reply.stop_reason = StopReason::Stop;
+                }
+                if let Some(Message::Assistant(prev)) = clean.last_mut() {
+                    let extra = reply.text();
+                    if !extra.trim().is_empty() {
+                        match prev.content.iter_mut().rev().find(|b| matches!(b, ContentBlock::Text { .. })) {
+                            Some(ContentBlock::Text { text, .. }) => {
+                                text.push_str("\n\n");
+                                text.push_str(extra.trim());
+                            }
+                            _ => prev.content.push(ContentBlock::text(extra.trim())),
+                        }
+                    }
+                } else {
+                    clean.push(Message::Assistant(reply));
+                }
+                if !had_tool_call && let Some(marker) = legacy_marker.take() {
+                    append_marker(&mut clean, marker);
+                }
+            }
+            other => {
+                if let Some(marker) = legacy_marker.take() {
+                    append_marker(&mut clean, marker);
+                }
+                clean.push(other);
+            }
+        }
+    }
+    if let Some(marker) = legacy_marker.take() {
+        append_marker(&mut clean, marker);
+    }
+    *messages = clean;
+}
+
+/// Text with its `[tN]` citations taken out, and the space before each.
+fn without_citations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[t") {
+        let after = &rest[at + 2..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(']') {
+            out.push_str(rest[..at].trim_end_matches(' '));
+            rest = &after[digits + 1..];
+        } else {
+            out.push_str(&rest[..at + 2]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a reply's last line asks for (decision D114).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HandoffAction {
+    #[default]
+    None,
+    /// `[[LOOKUP]]`: a read-only lookup follows as a second reply.
+    Lookup,
+    /// `[[PRINCIPAL]]`, or `[[INTERRUPT]]` to stop what the Principal is doing for the user.
+    Principal { interrupt: bool },
+}
+
+impl HandoffAction {
+    /// The Principal marker kept in Stage 1's own transcript so past handoffs remain positive
+    /// examples of the marker format; `None` for direct answers and completed lookups.
+    fn principal_marker(self) -> Option<&'static str> {
+        match self {
+            HandoffAction::Principal { interrupt: false } => Some("[[PRINCIPAL]]"),
+            HandoffAction::Principal { interrupt: true } => Some("[[INTERRUPT]]"),
+            HandoffAction::None | HandoffAction::Lookup => None,
+        }
+    }
+}
+
+/// The markers a reply may end with, upper case.
+const MARKERS: [(&str, HandoffAction); 3] = [
+    ("[[LOOKUP]]", HandoffAction::Lookup),
+    ("[[PRINCIPAL]]", HandoffAction::Principal { interrupt: false }),
+    ("[[INTERRUPT]]", HandoffAction::Principal { interrupt: true }),
+];
+
+/// How far back from the end of a streamed reply a marker is looked for: the longest marker,
+/// with room for the blank lines before it.
+const MARKER_LOOKBACK: usize = 64;
+
+/// `text` with the marker on its end taken off, and what it asked for. Only a marker at the
+/// very end counts (case aside, spaces and blank lines around it allowed).
+fn strip_trailing_marker(text: &str) -> (String, HandoffAction) {
+    let trimmed = text.trim_end();
+    let upper = trimmed.to_ascii_uppercase();
+    for (marker, action) in MARKERS {
+        if upper.ends_with(marker) {
+            return (trimmed[..trimmed.len() - marker.len()].trim_end().to_string(), action);
+        }
+    }
+    (text.to_string(), HandoffAction::None)
+}
+
+/// Whether `tail` may still become a marker at the end of a reply: spaces or blank lines, then
+/// the beginning of a marker (or the whole of one, and spaces after it). Spaces alone go out;
+/// a line break is held, since the marker goes on a line of its own.
+fn may_be_marker(tail: &str) -> bool {
+    let rest = tail.trim_start();
+    if rest.is_empty() {
+        return tail.contains('\n');
+    }
+    let upper = rest.to_ascii_uppercase();
+    MARKERS.iter().any(|(marker, _)| {
+        marker.starts_with(upper.as_str()) || (upper.starts_with(marker) && upper[marker.len()..].trim().is_empty())
+    })
+}
+
+/// Takes a reply's marker off as it streams (decision D114). What cannot be the start of a
+/// marker goes out in the same piece it came in, so the first words are never held back; only
+/// an ending that may still become one (`\n[[PRIN`, a blank line) waits for the next piece.
+#[derive(Default)]
+struct MarkerFilter {
+    pending: String,
+    index: usize,
+}
+
+impl MarkerFilter {
+    /// What of the text so far, with `delta` added, may go out now.
+    fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let floor = self.pending.len().saturating_sub(MARKER_LOOKBACK);
+        let hold = self
+            .pending
+            .char_indices()
+            .map(|(at, _)| at)
+            .filter(|at| *at >= floor)
+            .find(|at| may_be_marker(&self.pending[*at..]))
+            .unwrap_or(self.pending.len());
+        let rest = self.pending.split_off(hold);
+        std::mem::replace(&mut self.pending, rest)
+    }
+
+    /// The end of the reply: what was held, unless it is a marker (then nothing), and what the
+    /// marker asked for.
+    fn finish(&mut self) -> (String, HandoffAction) {
+        let held = std::mem::take(&mut self.pending);
+        let (left, action) = strip_trailing_marker(&held);
+        match action {
+            HandoffAction::None => (held, action),
+            _ => (left, action),
+        }
+    }
+
+    /// A run's event with any marker taken off: text pieces through `push`, the reply's end
+    /// preceded by what was held (when it was not a marker), and every whole message stripped.
+    fn filter(&mut self, event: AgentEvent) -> Vec<AgentEvent> {
+        use nypi_ai::StreamEvent;
+        match event {
+            AgentEvent::MessageUpdate { event: StreamEvent::TextDelta { index, delta } } => {
+                self.index = index;
+                let delta = self.push(&delta);
+                if delta.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![AgentEvent::MessageUpdate { event: StreamEvent::TextDelta { index, delta } }]
+                }
+            }
+            AgentEvent::MessageUpdate { event: StreamEvent::Done { mut message } } => {
+                let (held, _) = self.finish();
+                strip_assistant(&mut message);
+                let mut out = Vec::new();
+                if !held.is_empty() {
+                    let delta = StreamEvent::TextDelta { index: self.index, delta: held };
+                    out.push(AgentEvent::MessageUpdate { event: delta });
+                }
+                out.push(AgentEvent::MessageUpdate { event: StreamEvent::Done { message } });
+                out
+            }
+            AgentEvent::MessageEnd { mut message } => {
+                if let Message::Assistant(reply) = &mut message {
+                    strip_assistant(reply);
+                }
+                vec![AgentEvent::MessageEnd { message }]
+            }
+            AgentEvent::TurnEnd { mut message, tool_results } => {
+                strip_assistant(&mut message);
+                vec![AgentEvent::TurnEnd { message, tool_results }]
+            }
+            AgentEvent::AgentEnd { mut new_messages } => {
+                strip_reply(&mut new_messages);
+                vec![AgentEvent::AgentEnd { new_messages }]
+            }
+            other => vec![other],
+        }
+    }
+}
+
+/// Take the marker off the end of a reply's text, and say what it asked for.
+fn strip_assistant(reply: &mut nypi_ai::AssistantMessage) -> HandoffAction {
+    let Some(ContentBlock::Text { text, .. }) =
+        reply.content.iter_mut().rev().find(|block| matches!(block, ContentBlock::Text { .. }))
+    else {
+        return HandoffAction::None;
+    };
+    let (left, action) = strip_trailing_marker(text);
+    if action != HandoffAction::None {
+        *text = left;
+    }
+    action
+}
+
+/// The same for the last reply in `messages`.
+fn strip_reply(messages: &mut [Message]) -> HandoffAction {
+    match messages.iter_mut().rev().find(|message| matches!(message, Message::Assistant(_))) {
+        Some(Message::Assistant(reply)) => strip_assistant(reply),
+        _ => HandoffAction::None,
+    }
+}
+
+/// Put `text` as the last reply's text, when it has none.
+fn set_last_reply(messages: &mut [Message], text: &str) {
+    if let Some(Message::Assistant(reply)) = messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_))) {
+        reply.content.retain(|block| !matches!(block, ContentBlock::Text { text, .. } if text.trim().is_empty()));
+        reply.content.push(ContentBlock::text(text));
+    }
+}
+
+/// Add a lookup's answer to the reply it follows (decision D114), so chat's history keeps one
+/// reply for each message and none of the lookup's own steps.
+fn append_to_last_reply(messages: &mut [Message], text: &str) {
+    let Some(Message::Assistant(reply)) = messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_))) else {
+        return;
+    };
+    match reply.content.iter_mut().rev().find(|block| matches!(block, ContentBlock::Text { .. })) {
+        Some(ContentBlock::Text { text: before, .. }) => {
+            before.push_str("\n\n");
+            before.push_str(text);
+        }
+        _ => reply.content.push(ContentBlock::text(text)),
+    }
+}
+
+/// Put a Principal handoff marker back on the last reply in Stage 1's own transcript.
+fn append_marker(messages: &mut [Message], marker: &str) {
+    let Some(Message::Assistant(reply)) = messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_))) else {
+        return;
+    };
+    match reply.content.iter_mut().rev().find(|block| matches!(block, ContentBlock::Text { .. })) {
+        Some(ContentBlock::Text { text, .. }) => {
+            let trimmed = text.trim_end();
+            if !trimmed.to_ascii_uppercase().ends_with(marker) {
+                *text = if trimmed.is_empty() { marker.to_string() } else { format!("{trimmed}\n{marker}") };
+            }
+        }
+        _ => reply.content.push(ContentBlock::text(marker)),
+    }
 }
 
 /// Take a reply that failed (`StopReason::Error`) off the end of the transcript. True when
@@ -1410,12 +2124,16 @@ fn drop_failed_turn(messages: &mut Vec<Message>) -> bool {
     failed
 }
 
-/// Keep the last `limit` messages, starting at a user message so tool calls keep their results.
+/// Keep the history within `limit` messages, starting at a user message so tool calls keep their
+/// results. Past `limit`, it is cut down to two thirds of it at once (decision D113): what is
+/// left stays the same from its first message for the next `limit / 3` messages, so the
+/// provider's cache of it holds, instead of the start moving on every turn.
 fn trim_history(messages: &mut Vec<Message>, limit: usize) {
     if messages.len() <= limit {
         return;
     }
-    let mut start = messages.len() - limit;
+    let target = (limit * 2 / 3).max(1);
+    let mut start = messages.len() - target;
     while start < messages.len() && !matches!(messages[start], Message::User(_)) {
         start += 1;
     }
@@ -1462,6 +2180,203 @@ mod tests {
         }
     }
 
+    fn status(tasks: &str, principal: &str) -> String {
+        render_runtime_status(&RuntimeStatus {
+            today: "2026-11-23 Monday".into(),
+            focus: Some("/work/site".into()),
+            devices: None,
+            tasks: tasks.into(),
+            principal: principal.into(),
+            approvals: None,
+            alerts: None,
+        })
+    }
+
+    /// The system prompt holds nothing that changes from turn to turn (decision D113): tasks
+    /// starting and the Principal waking change only the status a turn's message carries.
+    #[test]
+    fn the_system_prompt_stays_the_same_while_the_work_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let base = BasePrompt {
+            book: crate::prompt_book::PromptBook::new(&crate::config::Paths { home: home.path().to_path_buf() }),
+            agent_name: "Lucia".into(),
+            user_ref: "the user's".into(),
+            self_prompt: "I keep things short.".into(),
+        };
+        let (before, warning) = stable_prompt(&base, "chat", None);
+        assert!(warning.is_none());
+        let idle = status("Idle.", "idle");
+        let busy = status("- t-1 working: count the files", "active: a-1 (user signal)");
+        let (after, _) = stable_prompt(&base, "chat", None);
+        assert_eq!(before, after);
+        assert!(before.contains("<self>\nI keep things short.\n</self>"), "{before}");
+        // The charter names the status's parts; their contents are never in it.
+        for volatile in ["Today is", "## Where\n", "<devices>\n", "## Tasks\n", "## Principal\n", "</runtime_status>"] {
+            assert!(!before.contains(volatile), "{volatile} in {before}");
+        }
+        assert_ne!(idle, busy);
+        assert!(
+            busy.starts_with("<runtime_status>\nToday is 2026-11-23 Monday.\n\n## Where\nThe user is at /work/site")
+        );
+        assert!(
+            busy.contains("## Tasks\n- t-1 working") && busy.ends_with("active: a-1 (user signal)\n</runtime_status>")
+        );
+    }
+
+    /// The Principal is handed what was said: neither the memories recalled for a message nor
+    /// the status it carried (decision D113).
+    #[test]
+    fn the_conversation_handed_up_leaves_out_the_status() {
+        let mut message = Message::user_text("Is the backup done?");
+        if let Message::User(user) = &mut message {
+            user.content
+                .push(ContentBlock::text("<recalled-memories>\n- m-1: backups run at 03:00\n</recalled-memories>"));
+        }
+        attach_status(&mut message, status("Idle.", "idle"));
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("Yes, at 03:00.")];
+        let slice = conversation_slice(&[message, Message::Assistant(reply)]).unwrap();
+        assert_eq!(slice, "User: Is the backup done?\n\nYou: Yes, at 03:00.");
+    }
+
+    /// Past the limit the history is cut to two thirds of it at once, so its first message stays
+    /// the same for the turns that follow (decision D113).
+    #[test]
+    fn trimming_leaves_the_start_alone_between_cuts() {
+        let reply = || {
+            let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+            reply.content = vec![ContentBlock::text("ok")];
+            Message::Assistant(reply)
+        };
+        let first = |messages: &[Message]| match &messages[0] {
+            Message::User(user) => nypi_ai::text_of(&user.content),
+            other => panic!("{other:?}"),
+        };
+        let mut messages = Vec::new();
+        let mut starts = Vec::new();
+        for turn in 0..30 {
+            messages.push(Message::user_text(format!("u{turn}")));
+            messages.push(reply());
+            trim_history(&mut messages, 12);
+            assert!(messages.len() <= 12, "{}", messages.len());
+            starts.push(first(&messages));
+        }
+        // A cut brings it to 8; the start then holds for two turns (four messages) before the next.
+        let cuts = starts.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert!(cuts <= 30 / 2 - 2, "the start moved {cuts} times: {starts:?}");
+        let after_first_cut = starts.iter().position(|start| start != "u0").unwrap();
+        assert_eq!(starts[after_first_cut], starts[after_first_cut + 1], "{starts:?}");
+        assert_eq!(starts[after_first_cut + 1], starts[after_first_cut + 2], "{starts:?}");
+    }
+
+    /// Pieces of a reply through the filter: what went out, and what the end said.
+    fn streamed(pieces: &[&str]) -> (Vec<String>, String, HandoffAction) {
+        let mut filter = MarkerFilter::default();
+        let out: Vec<String> = pieces.iter().map(|piece| filter.push(piece)).collect();
+        let (rest, action) = filter.finish();
+        (out, rest, action)
+    }
+
+    /// Ordinary prose goes out in the piece it came in (decision D114): nothing is held back.
+    #[test]
+    fn prose_goes_out_at_once() {
+        let (out, rest, action) = streamed(&["Hello", " there, ", "the build passed."]);
+        assert_eq!(out, ["Hello", " there, ", "the build passed."]);
+        assert_eq!((rest.as_str(), action), ("", HandoffAction::None));
+        let (out, rest, _) = streamed(&["See [section 2]", " and array[[0]]", " too"]);
+        assert_eq!(out.concat() + &rest, "See [section 2] and array[[0]] too");
+        // A reply that ends in brackets that are no marker keeps them.
+        let (out, rest, action) = streamed(&["the value is array[[0]]"]);
+        assert_eq!((out.concat() + &rest, action), ("the value is array[[0]]".to_string(), HandoffAction::None));
+    }
+
+    /// A marker split across pieces, in any case, is taken off whole with the blank line before
+    /// it; only the text before it went out.
+    #[test]
+    fn a_marker_split_across_pieces_never_shows() {
+        let (out, rest, action) = streamed(&["On it.\n[", "[PRIN", "CIPAL]]"]);
+        assert_eq!(out.concat(), "On it.");
+        assert_eq!((rest.as_str(), action), ("", HandoffAction::Principal { interrupt: false }));
+        for (marker, expected) in [
+            ("[[lookup]]", HandoffAction::Lookup),
+            ("[[Principal]]", HandoffAction::Principal { interrupt: false }),
+            ("[[interrupt]]", HandoffAction::Principal { interrupt: true }),
+        ] {
+            let (out, rest, action) = streamed(&["Let me check.\n\n", marker, "\n"]);
+            assert_eq!((out.concat(), rest.as_str(), action), ("Let me check.".to_string(), "", expected), "{marker}");
+        }
+        // A marker in the middle is no marker: it stays where it was written.
+        let (out, rest, action) = streamed(&["Write [[LOOKUP]] to", " look"]);
+        assert_eq!((out.concat() + &rest, action), ("Write [[LOOKUP]] to look".to_string(), HandoffAction::None));
+    }
+
+    #[test]
+    fn a_whole_reply_loses_its_marker() {
+        assert_eq!(
+            strip_trailing_marker("On it.\n\n[[PRINCIPAL]]  \n"),
+            ("On it.".into(), HandoffAction::Principal { interrupt: false })
+        );
+        assert_eq!(strip_trailing_marker("[[LOOKUP]]"), (String::new(), HandoffAction::Lookup));
+        assert_eq!(strip_trailing_marker("plain\n"), ("plain\n".into(), HandoffAction::None));
+    }
+
+    /// The events a run sends on carry no marker: not the pieces, not the reply when it ends,
+    /// not the messages the run added; what was held and is no marker goes out before the end.
+    #[test]
+    fn no_event_carries_a_marker() {
+        use nypi_ai::StreamEvent;
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("Checking now.\n[[LOOKUP]]")];
+        let mut filter = MarkerFilter::default();
+        let mut events = Vec::new();
+        for delta in ["Checking now.\n", "[[LOOK", "UP]]"] {
+            let delta = StreamEvent::TextDelta { index: 0, delta: delta.into() };
+            events.extend(filter.filter(AgentEvent::MessageUpdate { event: delta }));
+        }
+        events.extend(filter.filter(AgentEvent::MessageUpdate { event: StreamEvent::Done { message: reply.clone() } }));
+        events.extend(filter.filter(AgentEvent::MessageEnd { message: Message::Assistant(reply.clone()) }));
+        events.extend(filter.filter(AgentEvent::AgentEnd { new_messages: vec![Message::Assistant(reply)] }));
+        let seen = format!("{events:?}");
+        assert!(!seen.contains("[[") && !seen.contains("LOOK"), "{seen}");
+        assert!(seen.contains("Checking now."), "{seen}");
+
+        let mut filter = MarkerFilter::default();
+        let piece = StreamEvent::TextDelta { index: 0, delta: "Done [".into() };
+        let out = filter.filter(AgentEvent::MessageUpdate { event: piece });
+        assert!(
+            matches!(&out[0], AgentEvent::MessageUpdate { event: StreamEvent::TextDelta { delta, .. } } if delta == "Done"),
+            "{out:?}"
+        );
+        let mut end = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        end.content = vec![ContentBlock::text("Done [")];
+        let out = filter.filter(AgentEvent::MessageUpdate { event: StreamEvent::Done { message: end } });
+        assert!(
+            matches!(&out[0], AgentEvent::MessageUpdate { event: StreamEvent::TextDelta { delta, .. } } if delta == " ["),
+            "{out:?}"
+        );
+    }
+
+    /// A lookup's answer joins the reply it follows, so the history stays one reply per message.
+    #[test]
+    fn a_lookup_answer_joins_the_reply_it_follows() {
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("Let me check.")];
+        let mut messages = vec![Message::user_text("Is it done?"), Message::Assistant(reply)];
+        append_to_last_reply(&mut messages, "Yes: it finished at 03:00.");
+        assert_eq!(messages.len(), 2);
+        let Message::Assistant(reply) = &messages[1] else { panic!() };
+        assert_eq!(reply.text(), "Let me check.\n\nYes: it finished at 03:00.");
+    }
+
+    #[test]
+    fn citations_never_reach_chat() {
+        assert_eq!(
+            without_citations("The tests pass [t3] and the build too [t12]."),
+            "The tests pass and the build too."
+        );
+        assert_eq!(without_citations("arr[t] and [tx] stay"), "arr[t] and [tx] stay");
+    }
+
     #[test]
     fn trimming_keeps_tool_calls_with_their_results() {
         let mut messages = vec![
@@ -1473,5 +2388,68 @@ mod tests {
         trim_history(&mut messages, 2);
         assert_eq!(messages.len(), 1);
         assert!(matches!(&messages[0], Message::User(u) if nypi_ai::text_of(&u.content) == "c"));
+    }
+
+    /// Legacy pre-D114 `signal_principal` calls and hallucinated tool turns are stripped from
+    /// chat's Stage 1 history without losing any user or assistant prose.
+    #[test]
+    fn strip_tool_turns_removes_legacy_calls_and_merges_replies() {
+        let mut call_only = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        call_only.stop_reason = StopReason::ToolUse;
+        call_only.content = vec![ContentBlock::ToolCall {
+            id: "c1".into(),
+            name: "signal_principal".into(),
+            arguments: json!({ "topic": "old" }),
+            thought_signature: None,
+            arguments_error: None,
+        }];
+        let result = Message::ToolResult(nypi_ai::ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "signal_principal".into(),
+            content: vec![ContentBlock::text("Handed to the Principal.")],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            timestamp: 2,
+        });
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text("On it.")];
+        let mut mixed = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        mixed.stop_reason = StopReason::ToolUse;
+        mixed.content = vec![
+            ContentBlock::text("Checking."),
+            ContentBlock::ToolCall {
+                id: "c2".into(),
+                name: "tasks_inspect".into(),
+                arguments: json!({}),
+                thought_signature: None,
+                arguments_error: None,
+            },
+        ];
+        let mut follow = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        follow.content = vec![ContentBlock::text("All clear.")];
+
+        let mut messages = vec![
+            Message::user_text("first"),
+            Message::Assistant(call_only),
+            result.clone(),
+            Message::Assistant(reply),
+            Message::user_text("second"),
+            Message::Assistant(mixed),
+            result,
+            Message::Assistant(follow),
+        ];
+        strip_tool_turns(&mut messages);
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert!(matches!(&messages[0], Message::User(_)));
+        let Message::Assistant(a1) = &messages[1] else { panic!("{messages:?}") };
+        assert_eq!(a1.text(), "On it.\n[[PRINCIPAL]]");
+        assert!(matches!(&messages[2], Message::User(_)));
+        let Message::Assistant(a2) = &messages[3] else { panic!("{messages:?}") };
+        assert_eq!(a2.text(), "Checking.\n\nAll clear.");
+        assert!(!format!("{messages:?}").contains("signal_principal"));
+        // The conversation handed to the Principal or a lookup strips the marker back off.
+        let slice = conversation_slice(&messages).unwrap();
+        assert!(slice.contains("You: On it.") && !slice.contains("[[PRINCIPAL]]"), "{slice}");
     }
 }

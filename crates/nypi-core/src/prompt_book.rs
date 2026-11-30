@@ -56,6 +56,20 @@ pub const PROMPTS: &[PromptInfo] = &[
         placeholders: NAMES,
     },
     PromptInfo {
+        name: "chat-lookup",
+        title: "Conversation: looking things up",
+        reads: "Lucia's read-only lookup after a first reply that promised one (decision D114). Read at every lookup.",
+        builtin: include_str!("../prompts/chat-lookup.md"),
+        placeholders: NAMES,
+    },
+    PromptInfo {
+        name: "chat-lookup-opening",
+        title: "Conversation: lookup brief",
+        reads: "The opening message of a lookup: the conversation, the current status, and what Lucia already said.",
+        builtin: include_str!("../prompts/chat-lookup-opening.md"),
+        placeholders: &["{{conversation}}", "{{status}}", "{{opening}}"],
+    },
+    PromptInfo {
         name: "principal",
         title: "Planning",
         reads: "Lucia's planning, which decides what to do, starts work, and reviews it. Read at the start of every \
@@ -220,16 +234,16 @@ pub const PROMPTS: &[PromptInfo] = &[
     PromptInfo {
         name: "principal-user-signal",
         title: "Principal: user request",
-        reads: "Opening message of a Principal P0 activation when Chat calls `signal_principal`.",
+        reads: "Opening message of a Principal P0 activation when Chat hands a request up with `[[PRINCIPAL]]`.",
         builtin: include_str!("../prompts/principal-user-signal.md"),
-        placeholders: &["{{topic}}", "{{urgency}}", "{{where_line}}", "{{conversation}}", "{{gathered_block}}"],
+        placeholders: &["{{urgency}}", "{{where_line}}", "{{conversation}}", "{{gathered_block}}"],
     },
     PromptInfo {
         name: "principal-user-join",
         title: "Principal: follow-up user message",
         reads: "Steered into a running P0 activation when the user sends another message.",
         builtin: include_str!("../prompts/principal-user-join.md"),
-        placeholders: &["{{topic}}", "{{conversation}}"],
+        placeholders: &["{{conversation}}"],
     },
     PromptInfo {
         name: "principal-review-task",
@@ -582,6 +596,15 @@ impl PromptBook {
     /// Validate `text` against the prompt named `name`.
     pub fn validate(&self, name: &str, text: &str) -> Result<(), String> {
         validate_prompt(name, text)
+    }
+
+    /// The prompts the user has a valid version of, by name.
+    pub fn overridden(&self) -> Vec<String> {
+        PROMPTS
+            .iter()
+            .filter(|prompt| matches!(self.own_checked(prompt), Ok(Some(_))))
+            .map(|prompt| prompt.name.to_string())
+            .collect()
     }
 
     /// Validate every user override file currently on disk, returning `(name, error)` pairs.

@@ -27,6 +27,10 @@ const EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const EXTRA_CANDIDATES: usize = 8;
 /// Drafts shorter than this say too little to recall from.
 const MIN_DRAFT_CHARS: usize = 3;
+/// Messages this short ("and now?", "刚断网了，你重启一下") are recalled by words alone, unless a
+/// draft's vector is at hand: an embedding would hold chat's turn up for a second or two and
+/// rarely surfaces anything for them (decision D113).
+const SHORT_MESSAGE_CHARS: usize = 12;
 /// Query vectors of recent drafts kept for the message that follows.
 const PREFETCH_KEPT: usize = 8;
 /// Hints shown under the input, at most.
@@ -297,16 +301,21 @@ impl MemoryValve {
     }
 
     /// The query vector for `text`: from a draft typed earlier when it matches, else computed now.
-    async fn query_vector(&self, text: &str) -> Option<(String, Vec<f32>)> {
+    /// The vector a draft of `text` was embedded to, when one is kept.
+    fn prefetched_vector(&self, text: &str) -> Option<(String, Vec<f32>)> {
         let text = text.trim();
-        let cached = self
-            .prefetched
+        self.prefetched
             .lock()
             .unwrap()
             .iter()
             .rev()
             .find(|p| p.text == text)
-            .map(|p| (p.reference.clone(), p.vector.clone()));
+            .map(|p| (p.reference.clone(), p.vector.clone()))
+    }
+
+    async fn query_vector(&self, text: &str) -> Option<(String, Vec<f32>)> {
+        let text = text.trim();
+        let cached = self.prefetched_vector(text);
         if cached.is_some() {
             return cached;
         }
@@ -335,6 +344,9 @@ impl MemoryValve {
     /// memory keeps its better score: the filler of a long sentence dilutes its embedding (an
     /// English request scored 0.23 against a Chinese memory it was about, its keywords 0.30).
     async fn recall(&self, memories: &[Memory], text: &str) -> Vec<Hit> {
+        if text.trim().chars().count() <= SHORT_MESSAGE_CHARS {
+            return self.ranked(memories, text, self.prefetched_vector(text).as_ref());
+        }
         let keywords = keyword_form(text);
         let (vector, keyword_vector) = tokio::join!(self.query_vector(text), async {
             match &keywords {
@@ -344,14 +356,7 @@ impl MemoryValve {
         });
         let mut hits = self.ranked(memories, text, vector.as_ref());
         let Some(keywords) = keywords else { return hits };
-        for hit in self.ranked(memories, &keywords, keyword_vector.as_ref()) {
-            match hits.iter_mut().find(|h| h.memory.id == hit.memory.id) {
-                Some(better) if better.score >= hit.score => {}
-                Some(worse) => *worse = hit,
-                None => hits.push(hit),
-            }
-        }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        merge_hits(&mut hits, self.ranked(memories, &keywords, keyword_vector.as_ref()));
         hits
     }
 
@@ -369,6 +374,37 @@ impl MemoryValve {
         let mut decision = decide(hits, situation(draft), &self.settings, &HashSet::new());
         decision.surfaced.truncate(HINT_LIMIT);
         decision.surfaced
+    }
+
+    /// `consider` without waiting (decision D114), for chat's first reply: words, and the
+    /// vector of the draft it was typed as when one is kept; never an embedding call.
+    pub fn consider_now(&self, text: &str, transcript: &[Message]) -> Option<ValveDecision> {
+        if !self.settings.enabled || text.trim().is_empty() {
+            return None;
+        }
+        let memories = self.store.snapshot();
+        if memories.is_empty() {
+            return None;
+        }
+        let mut hits = self.ranked(&memories, text, self.prefetched_vector(text).as_ref());
+        if let Some(keywords) = keyword_form(text) {
+            let vector = self.prefetched_vector(&keywords);
+            merge_hits(&mut hits, self.ranked(&memories, &keywords, vector.as_ref()));
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        let decision = decide(hits, situation(text), &self.settings, &shown_in(transcript));
+        // Counted off the reply's path: the write syncs to disk, and the first reply waits on
+        // nothing (decision D114). A count that a crash loses costs nothing.
+        let store = self.store.clone();
+        let ids: Vec<String> = decision.surfaced.iter().map(|s| s.id.clone()).collect();
+        let record = move || store.record_recalls(ids.iter().map(String::as_str));
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(record)),
+            Err(_) => record(),
+        }
+        Some(decision)
     }
 
     /// Decide for `text`, given the conversation the model will see. Records a recall for each
@@ -389,6 +425,18 @@ impl MemoryValve {
         self.store.record_recalls(decision.surfaced.iter().map(|s| s.id.as_str()));
         Some(decision)
     }
+}
+
+/// Merge the hits of a message's keyword form into its own: each memory keeps its better score.
+fn merge_hits(hits: &mut Vec<Hit>, more: Vec<Hit>) {
+    for hit in more {
+        match hits.iter_mut().find(|h| h.memory.id == hit.memory.id) {
+            Some(better) if better.score >= hit.score => {}
+            Some(worse) => *worse = hit,
+            None => hits.push(hit),
+        }
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 /// Recall on the user's drafts: each `typing` pulse (the newest one, when several are waiting)

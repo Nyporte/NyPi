@@ -199,6 +199,7 @@ impl Runtime {
             // A run at a folder on another device reads that folder's context files there.
             *self.place_context.lock().unwrap() = self.place.remote_context().await;
             self.apply_place_context();
+            self.apply_run_thinking();
             self.refresh_system_prompt();
             // As in Pi, an abort during this compaction is an abort of the prompt.
             if self.compact_if_needed("context nearly full", sink).await {
@@ -346,6 +347,7 @@ impl Runtime {
                 Alert::new(AlertLevel::Error, format!("Run failed: {}", outcome.error.clone().unwrap_or_default())),
             );
         }
+        self.restore_run_thinking();
         Ok(outcome)
     }
 

@@ -1,6 +1,6 @@
 //! The Principal's tools beside the stores': `stimulate_chat`, the task pool's controls,
-//! `conclude_activation`, `inspect_task_evidence`, the store wrapper that records what each
-//! change was for, and chat's `tasks_inspect`.
+//! `conclude_activation`, `inspect_task_evidence`, and the store wrapper that records what each
+//! change was for. (Chat's `tasks_inspect` became `inspect_task` in crate::observe, D114.)
 
 use std::sync::Arc;
 
@@ -41,7 +41,21 @@ impl Tool for StimulateChat {
                     "headline": { "type": "string", "description": "What it is about, in a line" },
                     "must_convey": { "type": "array", "items": { "type": "string" }, "description": "Every fact the user must hear" },
                     "ask_user": { "type": "string", "description": "A question only the user can answer, when there is one" },
-                    "vault_ref": { "type": "string", "description": "A vault note with the details" }
+                    "vault_ref": { "type": "string", "description": "A vault note with the details" },
+                    "artifacts": {
+                        "type": "array",
+                        "description": "Notes, files, or links worth opening beneath chat's message. The reports and evidence of this activation's tasks are attached without asking",
+                        "items": {
+                            "type": "object",
+                            "required": ["kind", "target"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["vault", "file", "url"] },
+                                "label": { "type": "string", "description": "A few words naming it" },
+                                "target": { "type": "string", "description": "The vault path, the file's path, or the https:// address" }
+                            }
+                        }
+                    },
+                    "done": { "type": "boolean", "description": DONE_DESCRIPTION }
                 }
             }),
         }
@@ -55,6 +69,23 @@ impl Tool for StimulateChat {
             .unwrap_or_default();
         let Some(headline) = text("headline") else { return Ok(ToolOutput::error("`headline` is required")) };
         let current = self.current.lock().unwrap().clone().unwrap_or_default();
+        let artifacts: Vec<ArtifactRef> = args["artifacts"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let field = |key: &str| item[key].as_str().map(str::trim).unwrap_or_default().to_string();
+                        let (kind, target) = (field("kind"), field("target"));
+                        let known = ["vault", "file", "url"].contains(&kind.as_str());
+                        (known && !target.is_empty()).then(|| {
+                            let label = Some(field("label")).filter(|label| !label.is_empty());
+                            ArtifactRef { label: label.unwrap_or_else(|| target.clone()), kind, target }
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let stimulus = Stimulus {
             activation: current.id.clone(),
             kind: text("kind").unwrap_or_else(|| "update".into()),
@@ -62,11 +93,40 @@ impl Tool for StimulateChat {
             must_convey,
             ask_user: text("ask_user"),
             vault_ref: text("vault_ref"),
+            // The tasks it reviewed or started, by their ledger ids (decision D114).
+            task_ids: current.work.lock().unwrap().ledger_tasks.clone(),
+            artifacts,
         };
-        current.work.lock().unwrap().stimulated = true;
+        {
+            let mut work = current.work.lock().unwrap();
+            work.stimulated = true;
+            work.headlines.push(stimulus.headline.clone());
+        }
         (self.stimulate)(stimulus.clone());
-        Ok(ToolOutput::text("Chat tells the user, in its own words, as soon as it is free.")
-            .with_details(serde_json::to_value(&stimulus).unwrap_or(Value::Null)))
+        let mut output = ToolOutput::text("Chat tells the user, in its own words, as soon as it is free.")
+            .with_details(serde_json::to_value(&stimulus).unwrap_or(Value::Null));
+        output.terminate = done(&args);
+        Ok(output)
+    }
+}
+
+/// What `done` on `start_task` and `stimulate_chat` means (decision D113).
+const DONE_DESCRIPTION: &str = "True when this call is the last thing this activation needs: the activation ends as \
+                                soon as it succeeds, with no further reply from you. Default false.";
+
+/// Whether a call asked to end the activation once it succeeds.
+fn done(args: &Value) -> bool {
+    args["done"].as_bool().unwrap_or(false)
+}
+
+/// The review a task gets when `start_task` names none (decision D113): a quick lookup (no
+/// workspace asked for, no proof of done, no goal) goes straight to the user; anything else is
+/// reviewed as soon as it settles.
+pub(super) fn default_review(args: &Value, done_when: &str, goal: Option<&str>) -> crate::task_pool::ReviewPolicy {
+    if args["workspace"].as_bool() == Some(false) && done_when.trim().is_empty() && goal.is_none() {
+        crate::task_pool::ReviewPolicy::Direct
+    } else {
+        crate::task_pool::ReviewPolicy::Immediate
     }
 }
 
@@ -131,7 +191,7 @@ impl Tool for TaskTool {
                     "type": "object",
                     "properties": {
                         "topic": { "type": "string", "description": "The task in one sentence" },
-                        "title": { "type": "string", "description": "A few words naming the task" },
+                        "title": { "type": "string", "description": "The task's name in every list: two to six plain words, like a short heading (\"Compare RAG frameworks\", \"Fix the importer\"). Not a sentence" },
                         "instruction": { "type": "string", "description": "The task in a few self-contained sentences; optional. With it, the conversation goes along only with include_conversation" },
                         "done_when": { "type": "string", "description": "The proof needed before it counts as done; optional" },
                         "workspace": {
@@ -150,10 +210,16 @@ impl Tool for TaskTool {
                             "type": "string",
                             "description": "Who carries it out: auto (the default: the coding agent the user set, agy unless they chose otherwise, on whichever connected device the task's place is, when that device hosts it; otherwise NyPi's own worker), native (NyPi's own worker: needed to write the vault, goals, schedules, or assets, or on a device that hosts no coding agent), or the name of a coding agent. A coding agent reaches the user's other devices, reads the vault, and makes cred:// requests through NyPi's fabric tools, each call judged by NyPi"
                         },
+                        "thinking": {
+                            "type": "string",
+                            "enum": ["off", "minimal", "low", "medium", "high", "xhigh"],
+                            "description": "How hard NyPi's own worker thinks on this task; the settings' level when left out. Use low or minimal for a quick lookup, high for hard analysis. A quick lookup with workspace false and review_policy direct thinks at most low unless you say otherwise"
+                        },
+                        "done": { "type": "boolean", "description": DONE_DESCRIPTION },
                         "review_policy": {
                             "type": "string",
                             "enum": ["immediate", "batch_unless_failed", "direct"],
-                            "description": "immediate (the default): review it as soon as it settles. batch_unless_failed: when it settles Done while tasks for the same goal (or started by this activation) still work, review it with them (a Blocked or Failed one is reviewed at once). direct: for a quick lookup whose answer needs no review; when it settles Done, its answer goes straight to chat to tell the user, and you are not woken (a Blocked or Failed one is reviewed at once)"
+                            "description": "immediate: review it as soon as it settles (the default, except for a task with workspace false, no done_when, and no goal, which defaults to direct). batch_unless_failed: when it settles Done while tasks for the same goal (or started by this activation) still work, review it with them (a Blocked or Failed one is reviewed at once). direct: for a quick lookup whose answer needs no review; when it settles Done, its answer goes straight to chat to tell the user, and you are not woken (a Blocked or Failed one is reviewed at once)"
                         }
                     }
                 }),
@@ -230,8 +296,10 @@ impl Tool for TaskTool {
                             work.goals.push(goal.clone());
                         }
                     }
+                    let done_when = text("done_when").unwrap_or_default();
                     let review_policy = match args["review_policy"].as_str() {
-                        None | Some("immediate") => crate::task_pool::ReviewPolicy::Immediate,
+                        None => default_review(&args, &done_when, goal.as_deref()),
+                        Some("immediate") => crate::task_pool::ReviewPolicy::Immediate,
                         Some("batch_unless_failed") => crate::task_pool::ReviewPolicy::BatchUnlessFailed,
                         Some("direct") => crate::task_pool::ReviewPolicy::Direct,
                         Some(other) => {
@@ -239,6 +307,17 @@ impl Tool for TaskTool {
                                 "review_policy is immediate, batch_unless_failed, or direct, not {other}"
                             )));
                         }
+                    };
+                    let thinking = match args["thinking"].as_str() {
+                        None => None,
+                        Some(level) => match nypi_ai::ThinkingLevel::parse(level) {
+                            Some(level) if level <= nypi_ai::ThinkingLevel::Xhigh => Some(level),
+                            _ => {
+                                return Ok(ToolOutput::error(format!(
+                                    "thinking is off, minimal, low, medium, high, or xhigh, not {level}"
+                                )));
+                            }
+                        },
                     };
                     // A self-contained instruction goes lean (decision D105); a topic alone leans
                     // on the user's own words (decision D82).
@@ -254,7 +333,8 @@ impl Tool for TaskTool {
                         workspace: args["workspace"].as_bool(),
                         topic: topic.unwrap_or_default(),
                         instruction: instruction.unwrap_or_default(),
-                        done_when: text("done_when").unwrap_or_default(),
+                        done_when,
+                        thinking,
                         bounds: text("bounds"),
                         place: match (text("device"), text("folder")) {
                             (device, Some(folder)) => Some(Focus { device, folder }),
@@ -266,10 +346,18 @@ impl Tool for TaskTool {
                             (None, None) => current.focus.clone(),
                         },
                     };
+                    let name = brief.name();
                     match self.pool.start(brief, source, current.cause.clone()).await {
                         Ok(begun) => {
                             self.started.lock().unwrap().insert(begun.pulse.clone());
                             touched(&begun.task.0);
+                            {
+                                let mut work = current.work.lock().unwrap();
+                                work.started.push(format!("{} ({name})", begun.task));
+                                if !work.ledger_tasks.contains(&begun.task.0) {
+                                    work.ledger_tasks.push(begun.task.0.clone());
+                                }
+                            }
                             let workspace = begun
                                 .workspace
                                 .as_ref()
@@ -289,13 +377,15 @@ impl Tool for TaskTool {
                             } else {
                                 "You review it when it settles."
                             };
-                            ToolOutput::text(format!(
+                            let mut output = ToolOutput::text(format!(
                                 "Started task {} (pulse {}).{workspace}{beside} {review}",
                                 begun.task, begun.pulse
                             ))
                             .with_details(
                                 json!({ "task": begun.task, "workspace": begun.workspace, "runner": begun.runner }),
-                            )
+                            );
+                            output.terminate = done(&args);
+                            output
                         }
                         Err(error) => ToolOutput::error(error),
                     }
@@ -356,6 +446,12 @@ impl Tool for TaskTool {
                             // Its settlement is this Principal's to review, like a task it started.
                             self.started.lock().unwrap().insert(pulse);
                             touched(&task);
+                            if let Some(ledger) = self.pool.ledger_task(&task) {
+                                let mut work = current.work.lock().unwrap();
+                                if !work.ledger_tasks.contains(&ledger.0) {
+                                    work.ledger_tasks.push(ledger.0);
+                                }
+                            }
                             ToolOutput::text(format!("Sent back (round {round}). You review it when it settles again."))
                         }
                         Err(error) => ToolOutput::error(error),
@@ -364,71 +460,6 @@ impl Tool for TaskTool {
                 _ => ToolOutput::error("`task_id` and `critique` are required"),
             },
         })
-    }
-}
-
-/// `tasks_inspect`: what the chat module may read of the work (decision D84): the pool, the
-/// ledger's recent tasks, the Principal's stack and queue, and its recent decisions.
-pub struct TasksInspect {
-    pub pool: TaskPool,
-    pub principal: PrincipalHandle,
-}
-
-#[async_trait]
-impl Tool for TasksInspect {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "tasks_inspect".into(),
-            description: "Read what is being worked on: the tasks running and waiting for review, the recent tasks of \
-                          the ledger, what the Principal is doing (active, suspended, queued), and its recent decisions."
-                .into(),
-            parameters: json!({ "type": "object", "properties": {} }),
-        }
-    }
-
-    async fn execute(&self, _args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
-        let paths = self.principal.paths();
-        let mut recent: Vec<crate::ledger::TaskRecord> = crate::ledger::Ledger::new(paths.ledger())
-            .load()
-            .into_values()
-            .filter(|task| task.parent.is_none())
-            .collect();
-        recent.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
-        let tasks: Vec<String> = recent
-            .iter()
-            .take(10)
-            .map(|task| {
-                format!(
-                    "- {} {} {}: {}",
-                    task.id,
-                    task.state.label(),
-                    task.heartbeat_at.get(..16).unwrap_or_default(),
-                    one_line(&task.goal, 120)
-                )
-            })
-            .collect();
-        let decisions: Vec<String> = self
-            .principal
-            .journal()
-            .recent(5)
-            .iter()
-            .map(|decision| {
-                format!(
-                    "- #{} [{}] {}: {}",
-                    decision.seq,
-                    decision.priority,
-                    decision.topic,
-                    one_line(&decision.summary, 200)
-                )
-            })
-            .collect();
-        Ok(ToolOutput::text(format!(
-            "## Task pool\n{}\n\n## Recent tasks\n{}\n\n## Principal\n{}\n\n## Recent decisions\n{}",
-            self.pool.describe(None),
-            if tasks.is_empty() { "(none)".into() } else { tasks.join("\n") },
-            self.principal.status().describe(),
-            if decisions.is_empty() { "(none)".into() } else { decisions.join("\n") },
-        )))
     }
 }
 
@@ -527,7 +558,8 @@ impl Tool for ConcludeActivation {
             description: "Say that this activation needs nothing more, and why: already_handled (it was done \
                           before, or by another activation), waiting_on_running_task (a task under way will settle \
                           it; name the task), noted_only (nothing to do, and the user need not hear of it). Use it \
-                          only when no task, store change, or stimulate_chat is called for."
+                          only when no task, store change, or stimulate_chat is called for. It ends the activation \
+                          at once: the reason is its summary."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -550,8 +582,11 @@ impl Tool for ConcludeActivation {
         };
         let current = self.current.lock().unwrap().clone().unwrap_or_default();
         current.work.lock().unwrap().concluded = Some((disposition.to_string(), reason.to_string()));
-        Ok(ToolOutput::text(format!("Concluded ({disposition}). End with your short summary."))
-            .with_details(json!({ "disposition": disposition, "reason": reason })))
+        // The reason is the activation's summary: no further reply is asked for (decision D113).
+        let mut output = ToolOutput::text(format!("Concluded ({disposition}): {reason}"))
+            .with_details(json!({ "disposition": disposition, "reason": reason }));
+        output.terminate = true;
+        Ok(output)
     }
 }
 
@@ -598,5 +633,25 @@ impl Tool for InspectTaskEvidence {
             )),
             Some(steps) => ToolOutput::text(self.scrubber.scrub(&crate::evidence::inspect(&steps.steps, &refs))),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_pool::ReviewPolicy;
+
+    /// A task named without a review policy is reviewed unless it is plainly a quick lookup
+    /// (decision D113).
+    #[test]
+    fn a_quick_lookup_named_without_a_review_goes_straight_to_the_user() {
+        let lean = json!({ "instruction": "Look up the time in Tokyo.", "workspace": false });
+        assert_eq!(default_review(&lean, "", None), ReviewPolicy::Direct);
+        assert_eq!(default_review(&lean, "it answers", None), ReviewPolicy::Immediate, "proof asked for");
+        assert_eq!(default_review(&lean, "", Some("g-1")), ReviewPolicy::Immediate, "for a goal");
+        let unsaid = json!({ "instruction": "Look up the time in Tokyo." });
+        assert_eq!(default_review(&unsaid, "", None), ReviewPolicy::Immediate, "workspace left out");
+        let heavy = json!({ "instruction": "Refactor the parser.", "workspace": true });
+        assert_eq!(default_review(&heavy, "", None), ReviewPolicy::Immediate);
     }
 }

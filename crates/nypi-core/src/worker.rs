@@ -60,6 +60,28 @@ pub struct RunSetup {
     /// The goal the run's task serves, and the Principal's activation that started it (D85).
     pub goal: Option<String>,
     pub activation: Option<String>,
+    /// The thinking level the Principal chose for the task, for this run only (decision D113).
+    pub thinking: Option<nypi_ai::ThinkingLevel>,
+    /// A quick lookup: no workspace, and its answer goes to the user unreviewed. Without a
+    /// chosen level, its run thinks at most at `LEAN_THINKING`.
+    pub lean: bool,
+    /// The task's name in lists, as its brief gives it (decision D116).
+    pub title: Option<String>,
+}
+
+/// The most a lean task's run thinks when the Principal chose no level (decision D113): a
+/// two-command lookup does not need the settings' default effort to summarize what it read.
+pub const LEAN_THINKING: nypi_ai::ThinkingLevel = nypi_ai::ThinkingLevel::Low;
+
+impl RunSetup {
+    /// How the run sets its thinking level, if it does.
+    pub fn run_thinking(&self) -> Option<crate::runtime::RunThinking> {
+        match (self.thinking, self.lean) {
+            (Some(level), _) => Some(crate::runtime::RunThinking::Set(level)),
+            (None, true) => Some(crate::runtime::RunThinking::AtMost(LEAN_THINKING)),
+            (None, false) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -438,6 +460,7 @@ pub fn spawn_then(
         while let Some(command) = inbox.recv().await {
             match command {
                 Command::Run { task, pulse, setup } => {
+                    let thinking = setup.run_thinking();
                     if setup.fresh_session
                         && let Err(error) = runtime.new_session()
                     {
@@ -448,12 +471,15 @@ pub fn spawn_then(
                     }
                     runtime.set_workspace(setup.workspace);
                     runtime.set_campaign(setup.goal, setup.activation);
+                    runtime.set_run_thinking(thinking);
                     runtime.set_focus(setup.focus);
                     if let Some(id) = setup.id {
                         runtime.preassign_task(id);
                     }
+                    runtime.preassign_title(setup.title);
                     let _ = events.send(WorkerEvent::Started { task: task.clone(), pulse: pulse.clone() });
                     let outcome = run(&mut runtime, Work::Task(&task, pulse.clone()), &state, &events, &scrubber).await;
+                    runtime.set_run_thinking(None);
                     *state.lock().unwrap() = None;
                     let _ = events.send(WorkerEvent::Settled { task, pulse, outcome });
                 }
@@ -570,6 +596,20 @@ fn output_tail(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::RunThinking;
+    use nypi_ai::ThinkingLevel;
+
+    /// A quick lookup thinks at most low unless the Principal chose a level; a chosen level
+    /// always wins, and other tasks keep the settings' (decision D113).
+    #[test]
+    fn a_lean_task_is_capped_unless_a_level_was_chosen() {
+        let setup = |thinking, lean| RunSetup { thinking, lean, ..Default::default() };
+        assert_eq!(setup(None, true).run_thinking(), Some(RunThinking::AtMost(ThinkingLevel::Low)));
+        assert_eq!(setup(Some(ThinkingLevel::High), true).run_thinking(), Some(RunThinking::Set(ThinkingLevel::High)));
+        assert_eq!(setup(Some(ThinkingLevel::Off), false).run_thinking(), Some(RunThinking::Set(ThinkingLevel::Off)));
+        assert_eq!(setup(None, false).run_thinking(), None);
+    }
+
     use super::*;
     use nypi_agent::ToolOutput;
 

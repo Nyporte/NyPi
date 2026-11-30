@@ -28,7 +28,7 @@ export function ToolHealth({ t }: { t: Telemetry }) {
     return desc ? -c : c;
   });
   const head = (k: Key, label: string, right = true) => (
-    <th className={clsx("px-3 py-2.5 font-medium", right ? "text-right" : "pl-5 text-left")}>
+    <th className={clsx("px-3 py-2.5 font-medium", right ? "text-right" : "pl-5 text-left")} aria-sort={key === k ? (desc ? "descending" : "ascending") : "none"}>
       <button
         type="button"
         className={clsx("inline-flex items-center gap-1 hover:text-ink", key === k && "text-ink")}
@@ -46,7 +46,7 @@ export function ToolHealth({ t }: { t: Telemetry }) {
     </th>
   );
   return (
-    <div className="overflow-x-auto rounded-[16px] border bg-raised shadow-soft">
+    <div className="overflow-x-auto rounded-lg border bg-raised shadow-soft">
       <table className="num w-full min-w-[680px] text-sm">
         <thead>
           <tr className="border-b text-2xs text-ink-3">
@@ -58,7 +58,7 @@ export function ToolHealth({ t }: { t: Telemetry }) {
         <tbody className="divide-y divide-ink/[0.06]">
           {rows.map((r) => (
             <tr key={r.name} className="row-hover">
-              <td className="py-2.5 pl-5 pr-3 font-mono text-[12.5px] font-medium text-ink">{r.name}</td>
+              <td className="py-2.5 pl-5 pr-3 font-mono text-xs font-medium text-ink">{r.name}</td>
               <td className="px-3 py-2.5">
                 <span className="flex gap-1" title={r.planes.map((p) => PLANE_NAME[p] ?? p).join(", ")}>
                   {r.planes.map((p) => (

@@ -3,14 +3,14 @@
 // the approval reviewer's decisions, and coding agents' calls through the fabric.
 import clsx from "clsx";
 import type { Telemetry } from "@/api/types";
-import { pct } from "@/lib/format";
+import { pct, plural } from "@/lib/format";
 import { Meter } from "@/components/ui";
 
 function Card({ title, value, sub, tone, meter }: { title: string; value: string; sub: string; tone?: string; meter?: { value: number; tone: string } }) {
   return (
-    <article className="rounded-[16px] border bg-raised p-5 shadow-soft">
+    <article className="rounded-lg border bg-raised p-5 shadow-soft">
       <p className="text-xs text-ink-3">{title}</p>
-      <p className={clsx("display num mt-1.5 text-[34px] leading-none", tone ?? "text-ink")}>{value}</p>
+      <p className={clsx("figure mt-1.5", tone)}>{value}</p>
       {meter && <Meter className="mt-4" value={meter.value} tone={meter.tone} />}
       <p className="mt-3 text-xs text-ink-2">{sub}</p>
     </article>
@@ -31,10 +31,10 @@ export function Reliability({ t }: { t: Telemetry }) {
       <Card
         title="Retry recovery"
         value={pct(r.recoveryPct)}
-        sub={`${r.retriesRecovered} of ${r.retries} retries recovered`}
+        sub={`${r.retriesRecovered} of ${plural(r.retries, "retry", "retries")} recovered`}
         meter={r.recoveryPct != null ? { value: r.recoveryPct / 100, tone: r.recoveryPct < 50 ? "bg-warn" : "bg-ok" } : undefined}
       />
-      <Card title="Review rejections" value={pct(rejection)} sub={`${r.reviewRejections} of ${r.reviews} reviews sent the task back`} meter={rejection != null ? { value: rejection / 100, tone: "bg-principal" } : undefined} />
+      <Card title="Review rejections" value={pct(rejection)} sub={`${r.reviewRejections} of ${plural(r.reviews, "review")} sent the task back`} meter={rejection != null ? { value: rejection / 100, tone: "bg-principal" } : undefined} />
       <Card title="Unchecked changes" value={String(r.uncheckedChanges)} tone={r.uncheckedChanges ? "text-warn" : undefined} sub="Tasks that changed a file and reported Done with nothing checking it" />
       <Card title="Compactions" value={String(r.compactions)} sub="Times a run's Context was compacted to keep going" />
       <Card title="Principal nudges" value={String(r.principalNudges)} sub="Activations the harness asked to dispose of what started them" />
@@ -49,7 +49,7 @@ export function Reliability({ t }: { t: Telemetry }) {
         title="Fabric calls"
         value={String(fabricCalls)}
         tone={fabricErrors ? "text-warn" : undefined}
-        sub={`${fabricCalls} calls · ${fabricErrors} errors, from coding agents to your devices`}
+        sub={`${plural(fabricErrors, "error")}, from coding agents to your devices`}
       />
     </div>
   );

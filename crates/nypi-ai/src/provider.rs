@@ -105,10 +105,58 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            // Connections are kept for ten minutes between messages (the default dropped them
+            // after 90 s, and the next message paid for a new TLS handshake), and kept alive.
+            .pool_idle_timeout(Duration::from_secs(600))
+            .tcp_keepalive(Duration::from_secs(30))
             .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("HTTP client builds")
     })
+}
+
+/// The servers this process asked for a model lately: when each was last used, and when a
+/// connection to it was last opened ahead of a request (decision D120).
+type Origins = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Option<std::time::Instant>)>>;
+
+fn origins() -> &'static Origins {
+    static ORIGINS: OnceLock<Origins> = OnceLock::new();
+    ORIGINS.get_or_init(Default::default)
+}
+
+fn origin_of(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}/", parsed.scheme()),
+        None => format!("{}://{host}/", parsed.scheme()),
+    })
+}
+
+/// Have a connection open to each server a model was asked of in the last half hour, so the
+/// next request does not wait for a TLS handshake: called while the user is typing (decision
+/// D120). A bare HEAD to the server's root, with no key; at most once in 20 s per server. Does
+/// nothing outside a tokio runtime.
+pub fn warm() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let now = std::time::Instant::now();
+    let mut due = Vec::new();
+    {
+        let mut origins = origins().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (origin, (used, warmed)) in origins.iter_mut() {
+            if now.duration_since(*used) < Duration::from_secs(1800)
+                && warmed.is_none_or(|at| now.duration_since(at) > Duration::from_secs(20))
+            {
+                *warmed = Some(now);
+                due.push(origin.clone());
+            }
+        }
+    }
+    for origin in due {
+        handle.spawn(async move {
+            let _ = client().head(origin).timeout(Duration::from_secs(10)).send().await;
+        });
+    }
 }
 
 /// Why a request produced no usable response.
@@ -140,6 +188,10 @@ pub(crate) async fn post_json(
     body: &serde_json::Value,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, RequestFailure> {
+    if let Some(origin) = origin_of(url) {
+        let mut origins = origins().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        origins.entry(origin).or_insert((std::time::Instant::now(), None)).0 = std::time::Instant::now();
+    }
     let mut attempt = 0;
     loop {
         let mut request = client().post(url).json(body);

@@ -76,10 +76,8 @@ fn relaying_chat() -> FauxProvider {
         Some(if said.starts_with("[The Principal asks you") {
             let fact = said.split("What they must hear:\n- ").nth(1).and_then(|rest| rest.lines().next());
             FauxResponse::text(fact.unwrap_or("Something happened."))
-        } else if after_a_tool(ctx) {
-            FauxResponse::text("On it.")
         } else {
-            FauxResponse::tool_call("c0", "signal_principal", json!({ "topic": said }))
+            FauxResponse::text("On it.\n[[PRINCIPAL]]")
         })
     })
 }

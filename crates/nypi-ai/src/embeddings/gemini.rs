@@ -2,8 +2,6 @@
 //! asymmetric: `gemini-embedding-2` takes the task in the text (a query prefix and a document
 //! prefix), the older text models take it as `taskType`. The key goes in a header, never the URL.
 
-use std::time::Duration;
-
 use anyhow::{anyhow, bail};
 use serde_json::{Value, json};
 
@@ -26,6 +24,7 @@ pub struct GeminiEmbedder {
     pub dimensions: u32,
     pub api_key: Option<String>,
     centroid: Centroid,
+    client: reqwest::Client,
 }
 
 /// Written out by hand so the key never reaches a log or an error message.
@@ -48,6 +47,7 @@ impl GeminiEmbedder {
             dimensions,
             api_key,
             centroid: Centroid::default(),
+            client: super::http_client(),
         }
     }
 
@@ -95,16 +95,17 @@ impl GeminiEmbedder {
 
     async fn embed_raw(&self, inputs: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         let Some(key) = &self.api_key else { bail!("no Gemini key (GEMINI_API_KEY)") };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
-            .build()?;
         let url = format!("{}/models/{}:batchEmbedContents", self.base_url.trim_end_matches('/'), self.model);
         let mut vectors = Vec::with_capacity(inputs.len());
         for batch in inputs.chunks(BATCH) {
             let requests: Vec<Value> = batch.iter().map(|text| self.request(text, kind)).collect();
-            let response =
-                client.post(&url).header("x-goog-api-key", key).json(&json!({ "requests": requests })).send().await?;
+            let response = self
+                .client
+                .post(&url)
+                .header("x-goog-api-key", key)
+                .json(&json!({ "requests": requests }))
+                .send()
+                .await?;
             let status = response.status();
             let body: Value = response.json().await.unwrap_or(Value::Null);
             if !status.is_success() {

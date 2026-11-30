@@ -1,7 +1,5 @@
 //! Embeddings from an OpenAI-compatible `/embeddings` endpoint (OpenAI, a gateway, Ollama).
 
-use std::time::Duration;
-
 use anyhow::{anyhow, bail};
 use serde_json::{Value, json};
 
@@ -10,6 +8,7 @@ pub struct RemoteEmbedder {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    client: reqwest::Client,
 }
 
 /// Written out by hand so the key never reaches a log or an error message.
@@ -24,6 +23,10 @@ impl std::fmt::Debug for RemoteEmbedder {
 }
 
 impl RemoteEmbedder {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>, api_key: Option<String>) -> Self {
+        RemoteEmbedder { base_url: base_url.into(), model: model.into(), api_key, client: super::http_client() }
+    }
+
     pub fn reference(&self) -> String {
         format!("{}@{}", self.model, self.base_url.trim_end_matches('/'))
     }
@@ -32,11 +35,8 @@ impl RemoteEmbedder {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        let mut request = client
+        let mut request = self
+            .client
             .post(format!("{}/embeddings", self.base_url.trim_end_matches('/')))
             .json(&json!({ "model": self.model, "input": inputs }));
         if let Some(key) = &self.api_key {

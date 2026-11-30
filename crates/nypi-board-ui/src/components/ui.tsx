@@ -2,8 +2,11 @@
 // URL-driven tabs, designed empty states, skeletons, tags, meters, and the copy button.
 import clsx from "clsx";
 import { Check, Copy } from "lucide-react";
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { forwardRef, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
+import { useBoard } from "@/store";
+import { duration } from "@/lib/format";
+import { useNowTick } from "@/lib/useApi";
 
 type ButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   /** May return a promise: the button is disabled until it settles. */
@@ -14,12 +17,13 @@ type ButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   busyLabel?: ReactNode;
 };
 
-export function Button({ onClick, variant = "default", size = "md", icon, busyLabel, className, disabled, children, ...rest }: ButtonProps) {
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button({ onClick, variant = "default", size = "md", icon, busyLabel, className, disabled, children, ...rest }, ref) {
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => () => void (alive.current = false), []);
   return (
     <button
+      ref={ref}
       type="button"
       {...rest}
       disabled={disabled || busy}
@@ -47,7 +51,7 @@ export function Button({ onClick, variant = "default", size = "md", icon, busyLa
       {busy && busyLabel ? busyLabel : children}
     </button>
   );
-}
+});
 
 /** A button that asks once more (Stop, Restore default): armed for four seconds, or until Escape. */
 export function TwoStepButton({ onConfirm, children, armedLabel, size = "md", className, disabled, icon }: {
@@ -129,8 +133,8 @@ export function PageHead({ title, lede, aside, children }: { title: ReactNode; l
     <header className="px-6 pt-8 md:px-10 md:pt-10">
       <div className="flex items-end justify-between gap-6">
         <div className="min-w-0">
-          <h1 className="display text-[30px] text-ink md:text-[34px]">{title}</h1>
-          {lede && <p className="mt-1.5 max-w-[62ch] text-md text-ink-2">{lede}</p>}
+          <h1 className="h-page">{title}</h1>
+          {lede && <p className="mt-1.5 max-w-[64ch] text-balance text-md text-ink-2">{lede}</p>}
         </div>
         {aside && <div className="hidden shrink-0 items-center gap-2 md:flex">{aside}</div>}
       </div>
@@ -144,11 +148,11 @@ export function Empty({ icon, title, children, className, compact }: { icon?: Re
   return (
     <div className={clsx("flex flex-col items-center text-center", compact ? "px-4 py-8" : "px-6 py-16", className)}>
       {icon && (
-        <div className="mb-4 grid h-11 w-11 place-items-center rounded-[13px] border bg-raised text-ink-3 shadow-soft [&>svg]:h-[19px] [&>svg]:w-[19px]">
+        <div className="mb-4 grid h-11 w-11 place-items-center rounded-md border bg-raised text-ink-3 shadow-soft [&>svg]:h-[19px] [&>svg]:w-[19px]">
           {icon}
         </div>
       )}
-      <p className={clsx("display text-ink", compact ? "text-[17px]" : "text-[20px]")}>{title}</p>
+      <p className={clsx("display text-ink", compact ? "text-lg" : "text-xl")}>{title}</p>
       {children && <div className="mt-1.5 max-w-[42ch] text-sm text-ink-3">{children}</div>}
     </div>
   );
@@ -164,10 +168,28 @@ export function Skeleton({ lines = 3, className }: { lines?: number; className?:
   );
 }
 
-export function ErrorNote({ error, onRetry }: { error: string; onRetry?: () => void }) {
+/** What could not be read, and a way to try again. `compact` for a list or a pane, where a card
+ * in the middle of the page would be too much; `stale` when what is shown is the last good answer
+ * and only a refresh failed (a quiet line, not a card). */
+export function ErrorNote({ error, onRetry, compact, stale }: { error: string; onRetry?: () => void; compact?: boolean; stale?: boolean }) {
+  if (stale || compact) {
+    return (
+      <div role="alert" className={clsx("flex items-center gap-2 text-xs", stale ? "text-ink-3" : "rounded-md border bg-raised px-3 py-2 text-ink-2")}>
+        <span className={clsx("dot shrink-0", stale ? "bg-warn" : "bg-err")} />
+        <span className="min-w-0 flex-1 truncate" title={error}>
+          {stale ? "Could not refresh; showing the last answer." : `That could not be read: ${error}`}
+        </span>
+        {onRetry && (
+          <button type="button" className="shrink-0 font-medium text-ink-2 hover:text-ink" onClick={onRetry}>
+            Try again
+          </button>
+        )}
+      </div>
+    );
+  }
   return (
-    <div className="mx-auto my-10 max-w-md rounded-[14px] border bg-raised p-5 text-center shadow-soft">
-      <p className="display text-[18px]">That could not be read</p>
+    <div className="mx-auto my-10 max-w-md rounded-lg border bg-raised p-5 text-center shadow-soft">
+      <p className="h-card">That could not be read</p>
       <p className="mt-1 text-sm text-ink-3">{error}</p>
       {onRetry && (
         <Button size="sm" className="mt-4" onClick={onRetry}>
@@ -262,20 +284,41 @@ export function CopyButton({ text, label = "Copy", className }: { text: string |
   return (
     <button
       type="button"
-      className={clsx("inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-2xs font-medium text-ink-3 transition-colors hover:bg-ink/[0.05] hover:text-ink", className)}
+      className={clsx("inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-2xs font-medium text-ink-3 transition-colors hover:bg-ink/[0.05] hover:text-ink", className)}
       onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(typeof text === "function" ? text() : text);
-          setDone(true);
-        } catch {
-          // Clipboard refused (an insecure origin): nothing to say.
-        }
+        const value = typeof text === "function" ? text() : text;
+        if (await copyText(value)) setDone(true);
+        else useBoard.getState().toast(false, "The browser would not copy here; select the text and copy it by hand.");
       }}
     >
       {done ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
       {done ? "Copied" : label}
     </button>
   );
+}
+
+/** Put `value` on the clipboard. Over plain http (a phone on the network link) the clipboard API is
+ * missing, so the old way is tried too. */
+export async function copyText(value: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      area.remove();
+    }
+  }
 }
 
 /** A key and value in a definition grid. */
@@ -292,7 +335,7 @@ export function Fact({ label, children, className }: { label: ReactNode; childre
 export function SectionTitle({ children, aside, className }: { children: ReactNode; aside?: ReactNode; className?: string }) {
   return (
     <div className={clsx("mb-3 flex items-baseline justify-between gap-4", className)}>
-      <h2 className="text-[13px] font-semibold tracking-[-0.005em] text-ink">{children}</h2>
+      <h2 className="text-sm font-semibold tracking-[-0.005em] text-ink">{children}</h2>
       {aside && <div className="text-xs text-ink-3">{aside}</div>}
     </div>
   );
@@ -306,7 +349,7 @@ export function CodeBlock({ label, text, className, maxHeight = 320, tone }: { l
       {label && (
         <div className="mb-1 flex items-center justify-between">
           <span className="label">{label}</span>
-          <CopyButton text={text} className="opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100" />
+          <CopyButton text={text} className="opacity-0 transition-opacity focus:opacity-100 group-hover:opacity-100 hover-none:opacity-100" />
         </div>
       )}
       <pre
@@ -320,10 +363,13 @@ export function CodeBlock({ label, text, className, maxHeight = 320, tone }: { l
 }
 
 export function Spinner({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" className={clsx("spin h-3.5 w-3.5", className)} aria-hidden>
-      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.75" />
-      <path d="M14 8a6 6 0 0 0-6-6" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
-    </svg>
-  );
+  return <span className={clsx("spinner h-3.5 w-3.5", className)} aria-hidden />;
+}
+
+/** How long since `from`, ticking each second: the only part of a card drawn again each tick. */
+export function Since({ from, className }: { from: string | number; className?: string }) {
+  const now = useNowTick(1000);
+  const start = typeof from === "number" ? from : Date.parse(from);
+  if (!Number.isFinite(start)) return null;
+  return <span className={className}>{duration(Math.max(0, now - start))}</span>;
 }

@@ -54,7 +54,7 @@ Notable module folders:
 | Folder | What is in it |
 |---|---|
 | `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, building one, prompt sources, place context), `run.rs` (a prompt becomes a run), `tasks.rs` (the ledger side, resuming), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
-| `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`, `tasks_inspect`), `journal.rs` (the decision journal, activation stories, the status file) |
+| `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, how machines reach the hub), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `peer.rs`, `heartbeat.rs` |
@@ -122,7 +122,7 @@ trait Provider: Send + Sync {
 | `anthropic-messages` | Messages API over SSE, thinking, prompt-cache breakpoints on the system prompt and last tool |
 | `openai-completions` | Chat Completions over SSE; `base_url` makes it any OpenAI-compatible server |
 | `openai-responses` | Stateless Responses API (`store: false`): reasoning items replayed verbatim, message ids and phases in `textSignature`, tool call ids `call_id\|item_id`, `prompt_cache_key` = session id |
-| `google-generative-ai` | Gemini's REST stream, key in `x-goog-api-key`; thought signatures go back only to the same model; Gemini 3 gets `thinkingLevel`, 2.5 a token budget |
+| `google-generative-ai` | Gemini's REST stream, key in `x-goog-api-key`; thought signatures go back only to the same model; Gemini 3 gets `thinkingLevel`, 2.5 a token budget; `off` on a `thinkingLevel` model is its lowest level (`MINIMAL` without a catalog map) unless the catalog maps `off` (decision D113) |
 | `bedrock-converse-stream` | Converse stream REST endpoint, SigV4-signed (or a Bedrock API key as bearer), AWS's binary event stream decoded and CRC-checked here |
 | `faux` | Scripted responses for tests (by order, or chosen from the request so several agents on one model are scripted each) |
 
@@ -145,6 +145,9 @@ The same algorithm as Pi ([pi-analysis.md §3](pi-analysis.md#3-agent-the-turn-l
 - `before_tool_call` can block a call and `after_tool_call` can rewrite its result;
 - tool calls run in parallel by default, in sequence when the config or a tool asks;
 - a `length` stop fails every tool call in that message;
+- a tool's result may end the run (`ToolOutput.terminate`): the loop stops after a batch when every result asks to (a
+  hook's terminating block included), or when one that succeeded asks to and none of the batch failed, so a failed
+  sibling is still shown to the model (decision D113). Steering still continues a run so ended;
 - `TurnHooks::before_next_turn` runs before each turn after the first (Pi's `prepareNextTurn`): it may replace the
   transcript and add messages ahead of queued ones. The runtime's hook compacts when needed and brings the prompt's
   sections up to date;
@@ -230,7 +233,11 @@ exposes it, and its files are among those no tool may write (principle A1).
 **Audit log.** Every `AgentEvent` (user input, model output with thinking, each tool call and result, errors), every
 pulse (§4.1), and every harness decision is appended to `~/.nypi/audit/<date>.jsonl` with session, turn, and time
 (each record written in one call, under one lock per audit folder for the whole process, so runtimes beside each
-other never mix lines; a tool's partial output is not recorded, its end is; decision D104);
+other never mix lines; a tool's partial output is not recorded, its end is; decision D104). Each message is kept
+once, as it ends (`message_end`: a model call with its tool calls, a tool's result with its output); a message's
+start is not kept, and a tool's start and end, a turn's end, and a run's end keep only what they alone say (the
+tool's name, timing, and whether it failed; how many results or messages), not copies of those messages (decision
+D120, `inspector::audited`);
 each record written during a run carries `cause`, the pulse that started it. No tool receives its path.
 `audit_log.rs` reads it for `nypi trace`, the scorecard, and the board without touching it.
 
@@ -470,7 +477,7 @@ act.
                     |  commands + ambient focus                      |  Port
                     v                                                v
  +-------------------------------- hub: the one conversation (PrimaryStream) ----------------------------+
- |  chat (fast model) --signal_principal--> Principal (strongest model) --start/steer/review--> task pool  |
+ |  chat (fast model) --[[PRINCIPAL]]-----> Principal (strongest model) --start/steer/review--> task pool  |
  |    ^  reads stores, tasks, devices         |  stores: vault, goals, memory,        workers (runtimes)  |
  |    +----------- stimulate_chat ------------+  assets, schedules                     observer (Thinking) |
  |                                                                                                        |
@@ -563,44 +570,79 @@ whichever folder or device it was opened at, and every record reaches every inte
 
 #### 4.2.2 Chat: the only voice
 
-Chat (`chat.rs`, prompt `prompts/chat.md`) is the only module that speaks to the user, live and, when nobody is
-attached, through the outbox and channels. It runs on `chat.model` (thinking `chat.thinking`, default off), reads
-everything, and changes nothing.
+Chat (`chat.rs`, prompts `prompts/chat.md` and `prompts/chat-lookup.md`) is the only module that speaks to the
+user, live and, when nobody is attached, through the outbox and channels. It runs on `chat.model` (thinking
+`chat.thinking`, default off), reads everything, and changes nothing.
 
-- **Its tools.** The read-only wrappers of the stores (`introspect.rs`, decision D82): `vault_search`, `vault_list`,
-  `vault_read` (cut to 2,000 characters), `memory` (`recall` only), `asset_manage` (`list`, `get`,
-  `expiring_within_days`), `schedule` (`list`), `goals` (`list`). Each wrapper's `action` enum lists only what reads,
-  and the wrapper refuses anything else again. `tasks_inspect` shows the pool, the ledger's ten newest tasks, the
-  Principal's active, suspended, and queued activations, and its five newest decisions. The device reads `read`,
-  `grep`, `find`, and `ls` go through the conversation's `Place` (`Runtime::device_read_tools` makes them whether or
-  not the worker has them). `web_fetch` (decision D105) reads one public page or API for a quick lookup (weather,
-  documentation, package data): GET over `https://` only, no credentials in the URL, every address the host resolves
-  to public unicast (loopback, private, link-local and cloud metadata, carrier-grade NAT, documentation, multicast,
-  and reserved ranges refused, IPv6 too, a mapped IPv4 judged by its IPv4; when a local TUN proxy returns a
-  `198.18.0.0/15` Fake-IP for a domain name, public DNS-over-HTTPS first confirms its real A/AAAA records are public
-  unicast), the checked addresses pinned for the
-  connection so the name cannot be resolved again in between, no system proxy, at most three redirects each checked
-  again, no cookies or auth, 3.5 s and 6,000 characters in chat (15 s and 24,000 for a worker), at most 256 KB read,
-  HTML reduced to text, and the result scrubbed. In chat it never waits on an approval: a call the policy would ask
-  about is refused at once. And one tool upward: `signal_principal { topic, urgency: normal | interrupt }`.
+- **Two stages** (decision D114). A user's message is answered first at once: the agent that replies has no tools
+  at all, memories are recalled by words only (`MemoryValve::consider_now`: the local index and a draft's kept
+  vector, never an embedding call; the recalls are counted afterwards, off the reply's path, as one write,
+  decision D120), and the reply streams as it is written. While the user types, the model client opens its
+  connection to the servers it used lately (`nypi_ai::warm`, from a `typing` command, which the board's message box
+  sends on a pause through the `typing` action), so the reply does not wait for a TLS handshake (D120). Its last line may carry a marker, which
+  code takes off before anything is shown, logged, or sent to the board or the Principal (`MarkerFilter` and
+  `conversation_slice`: ordinary prose goes out in the piece it came in; only an ending that may still become a
+  marker, a line break or `[[PRIN`, waits for the next piece). Stage 1's own private history keeps only a Principal
+  handoff's trailing `[[PRINCIPAL]]` / `[[INTERRUPT]]` marker (and strips any tool calls or results) so past handoffs
+  remain positive examples for the model instead of teaching it to omit markers: none (the answer is complete),
+  `[[LOOKUP]]` (a read-only lookup follows as a second reply), or
+  `[[PRINCIPAL]]` / `[[INTERRUPT]]` (the request goes to the Principal, `normal` or `interrupt`). A marker that is
+  not on the reply's end is text. The lookup runs right after the reply, unless the user said something meanwhile,
+  on an agent of its own (`chat.lookupModel` and `chat.lookupThinking`, chat's model and level without them, followed
+  live, decision D106), with every read side by side (`ExecutionMode::Parallel`; the read-only wrappers are parallel
+  even around the memory tool) and a cache-stable charter of its own; it is opened with the conversation, the current
+  `<runtime_status>`, and what chat already said, and its answer streams as a second bubble. Only that answer joins
+  chat's history, appended to the reply it follows, so the history stays one reply per message, in strict turns for
+  every provider, with no tool call or result in it. A lookup that ends `[[PRINCIPAL]]` hands the request up with
+  what it read; one that fails hands it up as it was said and says so (`chat_failed`, delegated). A user's message
+  stops a lookup under way for good: what it had shown is taken back (`chat_cancelled`), and the new message is
+  answered instead.
+- **Its tools** (the lookup's). NyPi's own state (`observe.rs`, decision D114): `inspect_task` (without `task_id` the
+  pool with each running command and its latest output, the ledger's ten newest tasks, the Principal's stack, and its
+  five newest decisions; with one, a task's `summary`, `report`, `findings`, `evidence` manifest, or `steps`) and
+  `inspect_system` (`activation`: the Principal's stack, recent activations and decisions, or one activation step by
+  step; `health`: approvals waiting, recent alerts, tasks stalled, blocked, or failed, notices not yet seen, the idle
+  passes' budget, and the audit log's retries, errors, approval reviews, and fabric calls; `economics`: tokens by
+  cache use, cost, and chat's time to first reply, by plane and model; `traces`: recent requests through the planes,
+  or one; `config`: every model slot and thinking level, the prompts the user changed, devices and their coding
+  agents, schedules, and where tasks go). They read only what the planes keep, off the async threads, cut at 6,000
+  characters and scrubbed through the `LiveScrubber`. The read-only wrappers of the stores (`introspect.rs`, decision
+  D82): `vault_search`, `vault_list`, `vault_read` (cut to 2,000 characters), `memory` (`recall` only),
+  `asset_manage` (`list`, `get`, `expiring_within_days`), `schedule` (`list`), `goals` (`list`); a search here waits
+  for its query's embedding at most 800 ms before it ranks by words. Each wrapper's `action` enum lists only what
+  reads, and the wrapper refuses anything else again. The device reads `read`, `grep`, `find`, and `ls` go through
+  the conversation's `Place` (`Runtime::device_read_tools` makes them whether or not the worker has them).
+  `web_fetch` (decision D105) reads one public page or API for a quick lookup (weather, documentation, package
+  data): GET over `https://` only, no credentials in the URL, every address the host resolves to public unicast
+  (loopback, private, link-local and cloud metadata, carrier-grade NAT, documentation, multicast, and reserved
+  ranges refused, IPv6 too, a mapped IPv4 judged by its IPv4; when a local TUN proxy returns a `198.18.0.0/15`
+  Fake-IP for a domain name, public DNS-over-HTTPS first confirms its real A/AAAA records are public unicast), the
+  checked addresses pinned for the connection so the name cannot be resolved again in between, no system proxy, at
+  most three redirects each checked again, no cookies or auth, 3.5 s and 6,000 characters in chat (15 s and 24,000
+  for a worker), at most 256 KB read, HTML reduced to text, and the result scrubbed. In chat it never waits on an
+  approval: a call the policy would ask about is refused at once. There is no tool upward: the marker is the way.
 - **Device reads never wait.** A read is judged before it runs and never asked about (`Inspector::allowed_unasked`):
   the guard refuses a key file as for any agent, and a read the policy would put to the user is refused at once
-  ("Reading this path requires approval; signal the Principal to inspect it in a task"). It is stopped after 1.5 s
-  (its cancellation token tells a node to stop there too, and the model is told to manage the user's expectation and
-  signal the Principal) and shows at most 4,000 characters. A relative path starts at the user's focus.
+  ("Reading this path requires approval; escalate to the Principal ..."). It is stopped after 1.5 s (its
+  cancellation token tells a node to stop there too, and the model is told to say so and end with `[[PRINCIPAL]]`
+  for a background scan) and shows at most 4,000 characters. A relative path starts at the user's focus.
 - **The user comes first** (decision D82). A message that arrives while chat answers is steered into that turn;
   messages that arrive together are one turn; a turn's end takes a message that came too late for it as the next turn.
   A message that arrives while chat phrases a stimulus (a turn the user does not see yet) stops that turn, is
   answered, and the stopped one runs again after.
-- **The hand-over follows the reply.** What chat signals in a turn goes to the Principal once the reply is out, with
-  the conversation as it then stands (the last twelve messages verbatim, each cut past 4,000 characters and all past
-  12,000, oldest first; harness notes and `SKIP` replies left out), a digest of what chat looked up (each result cut to
-  600 characters), and the focus. The tool returns the activation's id (`a-...`) at once. If the chat model fails, the
-  user's message goes up as a signal of its own.
+- **The hand-over follows the reply.** A request chat hands up goes to the Principal once the reply is out, as
+  `Trigger::UserSignal` with the user's own words (`user_text`; its `topic` is their first 80 characters, made by the
+  harness, decision D114: chat drafts nothing), the conversation as it then stands (the last twelve messages verbatim,
+  each cut past 4,000 characters and all past 12,000, oldest first; harness notes and `SKIP` replies left out), a
+  digest of what the lookup read (each result cut to 600 characters), and the focus. If the chat model fails, the
+  user's message goes up as a signal of its own. `chat_settled` says `working` when a lookup or the Principal follows,
+  so the TUI, Telegram, `nypi -p`, `nypi send`, and the benchmark wait for the second reply.
 - **Chat phrases, in its own voice.** A stimulus from the Principal is a turn:
   `[The Principal asks you to tell the user something (...)]` with the headline, every fact to keep, the question to
-  ask, and the note to name. Chat tells it briefly, keeping every fact and `[tN]`, or replies `SKIP` when the
-  conversation already said it all. Its events are held only while the reply could still be `SKIP` (nothing but spaces
+  ask. Chat tells it briefly, outcome first, keeping the decisive facts, or replies `SKIP` when the conversation
+  already said it all. `[tN]` citations are taken out of what chat is shown (they are for the Principal's review of a
+  worker's report, decision D87, which is unchanged); the report and its evidence open beneath the bubble instead
+  (decision D114). Its events are held only while the reply could still be `SKIP` (nothing but spaces
   and punctuation yet, or a short beginning of the word, `may_be_skip`); the first piece that cannot be sends what was
   held and streams the rest as it comes, so a `SKIP` shows nothing and a report reads as it is written (decision
   D101). A user's message stops the turn; a reply that had begun to show is then taken back with `chat_cancelled`
@@ -608,14 +650,23 @@ everything, and changes nothing.
   user is answered. A stimulus turn is marked on its `chat_settled` record and is told as a notice to a user who is not
   there.
 - **History.** Chat's side of the conversation is kept in `~/.nypi/chat/<worker session>.json`, written whole after
-  every turn (bounded by `chat.historyMessages`, 80) and read when the conversation opens again (decision D75). A
+  every turn (bounded by `chat.historyMessages`, 80) and read when the conversation opens again (decision D75). Past
+  the bound it is cut at once to two thirds of it, at a user message (decision D113): the start then stays the same
+  for the next third, so the provider's cache of the history holds instead of the first message moving every turn. A
   reply that failed is never kept (decision D104): an answer's is replaced by a plain note that the message went to
   the Principal, and a stimulus's turn is taken back whole, so no errored reply is sent to the model again.
-- **Prompt** (decision D89). Chat is one person to the user and names no internal part; it answers what one to three
-  read-only lookups settle and signals everything else at once, with the possibilities in `topic`, rather than ask
-  what a background check can answer; `interrupt` is only for stop, cancel, or a change of direction. Its prompt
-  carries `## Where` and `<devices>`; the memory valve and portrait apply to its turns as to the worker's.
-- **Log.** `chat/turns.jsonl`: one record per turn (`origin` `userSay` or `principalStimulus`, focus, the user's text
+- **Prompt** (decisions D89, D114). Chat is one person to the user and names no internal part; it answers what it
+  can at once, promises a lookup for what only needs reading, and hands everything else up with `[[PRINCIPAL]]`
+  rather than ask what a background check can answer; `[[INTERRUPT]]` is only for stop, cancel, or a change of
+  direction. Its system
+  prompt is `chat.md`, `<self>`, and `<portrait>` only, the same from turn to turn (decision D113). What changes rides
+  on each turn's message (the user's, or the Principal's note) as a last block, `<runtime_status>`: the date, `## Where`,
+  `<devices>`, `## Tasks`, `## Principal`, and, when there are any, the approvals waiting for the user and the last
+  hour's warnings and errors (decision D114), as they stood then; the conversation handed to the Principal reads only
+  a message's first block, so neither the status nor recalled memories go up. The memory valve and portrait apply to
+  its turns as to the worker's.
+- **Log.** `chat/turns.jsonl`: one record per turn (`origin` `userSay`, `chatLookup` with the `parentTurnId` of the
+  reply it follows, or `principalStimulus`; `ttftMs`, the time to the first character shown; focus, the user's text
   or the stimulus, memories recalled, thinking, every tool call with arguments, time, excerpt, and whether it timed
   out, the signals with their activation ids, the reply, whether it was skipped, tokens, cost), scrubbed of secrets.
   Since decision D107 a record also says how its model calls were spent: the model, the turn's time, and the tokens as
@@ -633,13 +684,25 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   `task_status` (a running call shows how long it has run and its latest output lines, `\r`-redrawn lines taken at
   their last state and scrubbed),
   `continue_task { task_id, critique }`); `inspect_task_evidence`; `conclude_activation`; and
-  `stimulate_chat { kind: result | question | update | alert, headline, must_convey, ask_user?, vault_ref? }`, its
-  one way to the user. No shell, no device tool, no `http_request`, no MCP server.
+  `stimulate_chat { kind: result | question | update | alert, headline, must_convey, ask_user?, vault_ref?,
+  artifacts?, done? }`, its one way to the user. No shell, no device tool, no `http_request`, no MCP server.
+- **What chat is asked to say carries what can be opened** (decision D114). A `Stimulus` names the ledger tasks
+  (`t-...`, never the pool's keys) it tells of in `task_ids`, filled in by the harness from the tasks the activation
+  reviewed, started, or sent back (and, for a direct delivery or a review that failed twice, the tasks delivered),
+  and the notes, files, and links the Principal attached (`artifacts`, each `{ kind: vault | file | url, label,
+  target }`, beside `vault_ref`). `must_convey` holds plain takeaways for the user; the board shows the tasks'
+  reports and evidence beneath chat's bubble. A direct delivery names its `report.md` as `vault_ref` and no longer
+  adds a line pointing at `nypi tasks show`.
+- **Ending in one step** (decision D113). `conclude_activation` ends the activation as soon as it succeeds, and
+  `start_task` or `stimulate_chat` with `done: true` does too, through the agent loop's `terminate` (§3.3): no model
+  call follows to say what was done. The journal's summary is then the closing call's own text, else
+  `disposition: reason`, else what it did (`Told the user: <headline>. Started t-… (<name>)`). An activation so ended
+  is disposed of and never nudged.
 - **Activations.** Every wake is an activation with an id, run one at a time by priority:
 
 | Priority | What wakes it | Trigger |
 |---|---|---|
-| `P0` | The user, through chat's `signal_principal` | `userSignal` |
+| `P0` | The user, through chat's `[[PRINCIPAL]]` or `[[INTERRUPT]]` | `userSignal` |
 | `P1` | A settled task (or several) to review; webhook material; a fired schedule's prompt | `taskSettled`, `taskSettledBatch`, `inbound`, `schedulePrompt` |
 | `P2` | Idle time: an idle pass or a timed goal review (§4.2.6) | `idle` |
 
@@ -684,7 +747,9 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   once, with `Reviewed { accepted, said }` and a `taskDelivered` line in the decision journal, and no activation; one
   that settles Blocked or Failed wakes the Principal as `immediate` does. The Principal chooses it for quick lookups
   and single steps whose answer needs no synthesis.
-- **Reviews that go together.** `start_task`'s `review_policy` is `immediate` (default), `direct`, or `batch_unless_failed`: a
+- **Reviews that go together.** `start_task`'s `review_policy` is `immediate`, `direct`, or `batch_unless_failed`. Left
+  out, it is `direct` for a task with `workspace: false`, no `done_when`, and no goal, and `immediate` otherwise
+  (decision D113). A
   Done settlement of the latter waits while a task for the same goal, or started by the same activation, still works,
   until those settle or `tasks.batchHoldSeconds` (60) pass; a Blocked or Failed one is never held. Whenever a review
   is taken from the queue, the settlements waiting there that go with it come along as one `taskSettledBatch`
@@ -818,7 +883,10 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   including whether it connects to a Fabric endpoint and lists its tools.
 
 - **The brief.** `TaskBrief { title, topic, instruction, done_when, bounds, place, conversation, goal,
-  spawned_by_activation, review_policy, workspace, runner }`. `start_task` takes a one-sentence `topic` or a self-contained
+  spawned_by_activation, review_policy, workspace, runner, thinking }`. `thinking` is the level a NyPi worker's run of
+  it thinks at, for that run only (`RunSetup.thinking`, applied after the place's and the settings' and put back when
+  the run settles); a lean task (`direct`, `workspace: false`) that names none thinks at most `low`, never raised
+  from a lower level (decision D113). `start_task` takes a one-sentence `topic` or a self-contained
   `instruction`; the harness attaches where the user is, and the conversation the Principal was handed
   (`<conversation_context>`) when `include_conversation` says so, by default only for a topic brief (decision D105). `place` is the user's focus
   unless `start_task` names a `folder` and `device`. `goal` is checked against the goals file.
@@ -990,7 +1058,7 @@ output grew.
   (τ a year for preferences, people, and decisions, 90 days for facts and commitments, 14 days for events), squashed
   as `A/(A+1)`. Recall shows the factors; a test fixture pins the ranking's contract.
 - **The memory valve** (decision D32, `valve.rs`). Before every prompt (the worker's and chat's) the valve ranks
-  memories against the message with no model call (embedding with a 2 s limit). A message of eight words or more is also ranked by its keyword form. It reads the situation from the
+  memories against the message with no model call (embedding with a 2 s limit). A message of eight words or more is also ranked by its keyword form; one of twelve characters or fewer is ranked by words alone, without an embedding unless its draft's vector is kept (decision D113). It reads the situation from the
   wording (`task`: a request, a question, code or a path; `light`: laughter, jokes, playful emoji, in English and
   Chinese) and attaches a memory when its score reaches 0.25 for a task or 0.45 for casual talk, up to 3 per message,
   in a `<recalled-memories>` block on the user message. A sensitive memory in a light moment, or one already attached
@@ -1043,7 +1111,10 @@ user keeps, in a fixed layout made when it opens:
   strongest hits (a linked note with relevance of its own gains `1 + 0.6x` the hit's score; one with none comes up at
   0.35 of it, marked as linked), so a project brings its servers and playbooks. The notes are the truth;
   `.index.jsonl` keeps only vectors (with model and text hash) and file fingerprints, so a chunk is embedded again only
-  when its text changed. A write through the tool is indexed before the call returns.
+  when its text changed. A write through the tool is indexed before the call returns. A search never waits on
+  embedding (decision D113): it refreshes the index from the files, starts the embedding of what has no vector yet
+  in the background (64 chunks in one request, one such job at a time), and waits at most 3 seconds for its query's
+  vector before ranking by words alone.
 
 **The asset registry** (`assets.rs`, `~/.nypi/assets.jsonl`, tool `asset_manage`): accounts, servers, domains,
 subscriptions, identities, and deliverables Lucia looks after, each with a steward (user or agent), a non-secret
@@ -1080,7 +1151,9 @@ is synced before the step it announces, and a task's state is the fold of its ev
 - States: `Planned`, `Running`, `BlockedOnUser`, `Done`, `Failed`, `Cancelled`, `Stalled`, `Waiting`.
 - Every run of a runtime is a task: `created` (goal, full prompt, owner, origin, session, working folder and device,
   pid, the pulse that started it) and `running` are written before the model is called; the run's status sets the end
-  state. Other events: `campaign` (`goal_id`, `spawned_by_activation`, §4.6), `workspace`, `toolStarted` and
+  state. Other events: `titled` (the task's name in lists, decision D116: the Principal's `title` for a task it
+  starts, else `ledger::short_title` of its text, one line at most), `campaign` (`goal_id`, `spawned_by_activation`,
+  §4.6), `workspace`, `toolStarted` and
   `toolFinished` (written around each call, so a crash leaves exactly which calls were cut off), heartbeats (at most
   every 30 s while streaming, and every 30 s whatever the run does), `resumed`, `dispatched`, `waiting`, and `rated`.
 - **Interrupted tasks.** A task is interrupted when it is not finished and its pid is gone. When its session opens
@@ -1567,19 +1640,82 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   Worker, P0/P1/P2, Briefing Pack, Evidence Manifest, Cache Hit, Context, Steer, Interrupt Tool, Vault, Memory,
   Portrait, DMN). A *Plane Pulse Strip* runs along the top (each plane's state, what needs the user, today's cost,
   cache hit rate, and errors), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): what needs
-  the user, the conversation streaming, and under each turn that looked something up or signalled the Principal a
-  causal trace card; a drawer slides in from the right while the Principal or a worker runs (each worker's context
+  the user, the conversation streaming (a lookup's answer as a second bubble right under the reply that promised it,
+  decision D114), beneath each reply the things it can open (decision D114: chips for a task's Report and Evidence,
+  a vault note, an artifact, and the lookups it made, drawn by `planes::attachments` from what the planes keep and
+  opened in the inspector drawer), and under each turn that looked something up or signalled the Principal a
+  causal trace card, once for a reply and its lookup; a drawer slides in from the right while the Principal or a worker runs (each worker's context
   use, retries, its command's output as it prints, and Steer, Interrupt Tool, and Stop) and turns into an inspector
   for any step clicked. *Traces* (`/traces`, `/trace/:id`): every causal trace with filters for what went wrong, a
-  waterfall of its spans on one clock, and an inspector for each span (a turn's lookups, an activation's Briefing
+  waterfall of its spans on one clock (a running activation or task shows its step under way, a running tool or
+  the model call it waits on, as a row open to now), and an inspector for each span (a turn's lookups, an activation's Briefing
   Pack and steps, a worker's `report.md` beside its Evidence Manifest), with the raw events beside them. *Work*
   (`/work`, `/task/:id`): the running pool, goals and their campaigns, and every schedule. *Brain* (`/brain`): the
   Vault, Memory, the Portrait, Self and Reflections, idle passes (DMN), Assets, the Outbox, and Specialists. *Health*
   (`/health`): cost and cache by plane and model, tool health, reliability, devices, and the system map (decision
   D65). Deep links (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/notes?path=`) open one thing,
   and every older address (`/chat`, `/vault`, `/notes`, `/principal`, `/activity`, `/devices`, `/system`) leads to
-  its place. The page is one live stream at its root (`/api/live?chat=1&watch=*`), kept across views and made whole
-  again (`/api/now`, `/api/chat`) when it reconnects.
+  its place. The page is one live stream at its root (`/api/live?chat=1&watch=*`), kept across views; the stream
+  opens with the home screen, the flights, and the conversation, so nothing is read beside it (decision D115). How
+  the page keeps up (decision D115): the stream's events are taken in once per animation frame, so a reply's pieces
+  draw once a frame and never re-draw the settled conversation (its turns keep their identity while unchanged); a
+  flight changes only by its own events (a `now` snapshot may start one the page has not heard of, end one silent for
+  four seconds, never bring back one that just ended); a piece that is not the next one has the flights read again
+  rather than joined around a gap; a finished reply stays as it stood until its turn is read; a poll never cuts short
+  a read still on its way, rests while the tab is hidden, and a failed refresh keeps what is shown. The drawer opens
+  by itself only from 1280px (it would leave the chat a strip), and one it opened closes by itself when the run is
+  over; on a phone it is a modal sheet dragged by its handle. A sent message shows Sending, then Sent (or that no
+  chat model answers) until the conversation's record of it arrives; a failed reply reads as a short note, not raw
+  JSON. One layout tree serves both widths, so a window resized across 900px keeps the view and the draft. What moves
+  on the page costs the compositor only (decision D116): the live dot breathes in opacity and scale, the spinner is a
+  turning HTML ring (a turning SVG was laid out again each frame), text being written fades under a veil of its card's
+  colour rather than a mask, a running bar's sheen is moved, not repainted, and clocks tick in their own small parts
+  rather than redrawing a whole run card each second; out of sight (`html[data-hidden]`) every animation rests. NyPi.app's
+  web view is opaque and shown once its first page has loaded (a load that gave way to the next, as after a 401, is
+  not that load), and is hidden while the window is closed or in the Dock. A covered window keeps its view: WebKit
+  marks the page hidden by itself, and a hidden view would leave Mission Control's pictures of it blank. A reply streams at a steady pace, a word at a time, each word fading
+  in (decision D117, `lib/pace.ts`, `StreamingMarkdown`): the page measures how fast text arrives and reveals it at
+  that rate about 0.6 s behind, held to a reading pace (90 characters a second) unless the text runs more than 2.5 s
+  ahead, easing between speeds, draining what is left in a second and a half once the reply is done, and skipping
+  ahead rather than playing back when far behind. Each block is parsed alone, keyed by where it starts, and wraps its
+  words in fading spans only until they have faded in; the reply's record, when it arrives mid-reveal, goes on from
+  where the reveal stood, and words already on screen do not fade again. There is no typing caret. The Principal has a
+  card in the Workers' shape (`components/run/PrincipalCard.tsx`): at the head of Live Flight and of the Active Pool
+  (where the Principal capsule leads), its activation, step, words, tools, and queue, or that it is between
+  activations with its decisions and cost today. A Worker's or the Principal's card keeps its height while it runs:
+  what it produces now (a command's output, else its words, else its thinking) shows in one box of fixed height
+  (`components/run/Activity.tsx`) that keeps the last it showed between them. Long lists (a story's steps, an
+  activation's, raw events, memories) draw their first items at once and the rest while the browser is idle, a step
+  a link points at at once, and items below the screen are not laid out until they come near (`.cv-auto`).
+  The page has one visual scale (decision D118, `tailwind.config.ts`, `index.css`): ten type steps (`2xs` to `4xl`),
+  five corners (`xs` tags' marks, `sm` tags, `md` controls and inner panels, `lg` cards, `xl` sheets), and serif
+  display by role (`.h-page`, `.h-pane`, `.h-card`, `.figure`); a view names a step, never a size of its own.
+  What it costs to run is kept small (decision D119): motion is CSS keyframes and transitions on opacity and transform
+  (`lib/presence.ts` keeps a closing element for its way out; no animation library, nothing that measures the page
+  each frame); the conversation draws its newest turns first and older ones above while the page is idle, keeping the
+  reader's place; the live stream's events are taken in on the next frame or, if frames do not come, a timer; trace
+  summaries that did not change keep their objects, so a refreshed list draws only the turns whose trace moved; every
+  clock on the page shares one tick per pace (`lib/clock.ts`), which runs only while something reads it; a list drawn
+  whole that grows by a few draws them at once (`useProgressive`), and a row that starts closed sets no timer; and
+  nothing re-blurs what scrolls beneath it (no backdrop filters).
+  What the board computes is shared and kept by what it is made from (decision D120): the home snapshot names each
+  plane's flight (its id and step) without its words, which go out as the flight's own events (`/api/now` fills them
+  back in for a page that lost a piece), so a reply being written no longer changes the snapshot at every word; the
+  chat view (`planes::chat_view_shared`) and a task's story (`web.rs`, `kept_story`) are built once for each state of
+  the files they read and shared by every page of the same home (`board/kept.rs`: each file is recorded as it is
+  read, a task's `report.md`, workspace notes, and session among them, which a worker writes without the vault's
+  index knowing; a view is never served to another home); a session's messages are parsed once for each state of its
+  file (`evidence.rs`); an audit window seeks to its start by marks taken as the cache reads each file, a mark every
+  256 lines counted across appends, each with the newest time before it, so lines written out of order are never
+  skipped (`audit_cache::load_window`), the raw events parse only the sources they show, the day's records are held slimmed
+  to what the snapshot counts, and the week's cost reads each past file's model costs once. On the page, a task's or
+  an activation's view follows the live stream only in its running card, a story's unchanged steps keep their
+  objects, and the waterfall's tooltip follows the mouse without drawing the rows again. A flight the page follows is
+  never set back by a snapshot that names it in brief; a whole one (the chat view's) fills in a brief the page holds
+  (`lib/flight.ts`, `isFresher`). A draft passed on as `typing` is cut to 2,000 characters and passed at most once in
+  250 ms. A task in Needs You can be answered (Answer
+  puts its name and id in the message box, for the conversation) or dismissed through `acknowledge`; its key carries
+  when it blocked (`blocked:<id>@<since>`), so a task that asks again shows again.
 - **Causal traces** (decision D107, `board/traces.rs`). `/api/traces` and `/api/trace/:id` follow one piece of work
   across the planes from what they already keep, with no store of their own: a chat turn's signal to the activation
   it became (`signals_fired`), an activation to the tasks it started (`spawned_by_activation`), a task to its children
@@ -1587,7 +1723,17 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   told the user (`stimulus.activation`); a `direct` task's answer (decision D105) hangs under its worker. Schedules,
   inbound material, idle passes, and tasks started from a terminal begin traces of their own. A trace's spans carry
   their time on one clock and their tokens and cost; what is in flight is laid over them. Prompts are not kept for
-  this: a span shows what the logs hold.
+  this: a span shows what the logs hold. The list and telemetry read the audit log through `board/audit_cache.rs`
+  (decision D115): each file trimmed to what a scan reads, kept in the board's memory, and read again only from
+  where it was left; the Live view asks only for the window back to its oldest turn, once the planes have held still
+  a moment. What needs whole records reads only its window through `audit_cache::load_window` (decision D117), which
+  tells a line's time and cause from its raw text (the log's keys are sorted: `cause` first, `ts` last) and parses
+  only the lines its reader keeps: a task's story the lines of its own chain of pulses, a trace's detail and the raw
+  events those from their start on. A task page no longer parses every day of the log since the task began, at each
+  load and each change while it is open. A task is named by its title (decision D116, `TaskRecord::title`): the one its ledger recorded, else
+  `ledger::short_title` of its goal (its first sentence past a coding agent's or a schedule's standing opening, with
+  paths shortened to their last part, at most one line); a fired schedule's activation is named `Scheduled: ` and what
+  it asks. Tool spans name a call by its telling argument whatever the agent calls it (`CommandLine`, `AbsolutePath`).
 - **Brain, schedules, and economics** (decision D107, `board/brain.rs`, `board/telemetry.rs`). `/api/brain/*` reads
   Memory (a sensitive memory without its text), the Portrait with the user's quotes, the Self prompt and Reflections,
   idle passes against their daily budget, Assets with secrets as `cred://` handles only (the secret store is never
@@ -1628,7 +1774,7 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   holds its SHA-256 as a browser. Every request, and every live stream every two seconds, looks the session up again,
   so `nypi devices remove` ends it at once.
 - **The page** (decision D107) is a React + TypeScript app in `crates/nypi-board-ui` (Vite, Tailwind, zustand,
-  framer-motion, react-markdown without raw HTML, charts drawn as SVG by the page, fonts bundled), built by `scripts/build-board.sh` into
+  react-markdown without raw HTML, motion in CSS only, charts drawn as SVG by the page, fonts bundled), built by `scripts/build-board.sh` into
   flat files that `nypi` embeds at compile time. Its types mirror `nypi-board-proto` (`src/api/types.ts`). The
   policy allows only the page's own scripts, styles, and fonts (`font-src 'self'`), so nothing it uses may inject a
   `<style>` element or evaluate code.
@@ -1802,3 +1948,11 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D110 | Coding harnesses are a node's, hosted the same on every computer: this computer's node in the hub's process and each `nypi node` start the ACP agents their own settings name (`device::LocalHarnessHost`, `Report.harnesses`), in their own sandbox and folder, with the session's lines carried over the node link (`AcpOpen`, `AcpSend`, `AcpRecv`, `AcpClose`); a task goes to the agent on the device its place is. Every session gets the task's Fabric MCP server, served by its node on the loopback and answered by the hub (`FabricRequest`, `FabricSession`): `nypi_*` tools for the user's other devices, the vault (reading only), and brokered `cred://` requests, each call judged once by the hub's gate as a worker's call is, carried out by the target node under its rules, scrubbed, and kept for the task's evidence; a permission request for the session's own nonce-named server is answered at once; an agent on another device is judged at that device; `tasks.fabric` is user-only | D109 ran agents only on the hub's computer and gave them `mcpServers: []`, so an agent on a VPS or laptop could not be used and no agent could reach the user's other devices, the vault, or a credential; agy 1.5.13 (probed in Seatbelt) supports stdio and HTTP MCP without advertising it, asks permission for an MCP tool before calling it (asking the user there too would ask twice, yet other agents call without asking, so the hub must be the gate), and reports MCP calls with no output (the evidence would have said only "Done."); principles A1, A4, A6, B2, B6, decision D66 | Spawning remote agents through `bash` on the node (no session continuity, no evidence, no way to answer its questions); exposing `hub.sock` or the hub's tools to the agent directly (the socket speaks as the user); gating injection on `mcpCapabilities` (agy omits it); judging fabric calls only in the agent's permission request (other agents and agy's auto mode skip it); an HTTP framework in `nypi-node` (phone builds); buffered reattach of an ACP session across a reconnect (left for later) |
 | D111 | The fabric hardened, and its sessions made steady across links: a `FabricSession` serves each connection on a token of its own and each turn on another (`begin_turn`, `cancel_turn`), so stopping a turn withdraws its calls (a question waiting for the user is closed) and a reconnect is served again; its calls carry the runtime's task at the time; a cross-device call may name its `folder`. The hub keeps ACP sessions in the register: sent over the device's current link, kept across a link replaced or back within a grace (15 s, at most the lease), reaped by `acp_close` when an unknown session speaks; a node knows a session before its harness starts. A device's own profile chooses its transport. The endpoint takes chunked bodies and bounds its head lines; `mcp-bridge` relays side by side. ACP runtimes start no hub MCP servers and skip what only NyPi's own model needs; a prompt whose session ended between turns goes once more on a new one; `own_keys` come from a static list and a cached `models.json`. The board shows each device's coding agents and counts the approval reviewer's decisions and the fabric's calls | A review of D110 found a `FabricSession` cancelled for good when its first connection ended, fabric calls (and their approvals) that outlived a stopped turn, approvals tagged with round 0's task after a send-back, a harness left running when its close came during startup or when its device moved from the relay to a direct link (which D94 does a minute in), a body framing the endpoint did not take, a bridge that relayed one call at a time, and an ACP task that started MCP servers and loaded the 1360-model catalog it never uses; the board could not show what D109 and D110 do; principles A1, A4, A5, A6, B6 | Restarting a task when its device's link changes (loses the agent's context every minute on a relay); closing a harness only when its lease runs out (a minute of an unwatched agent on the device); one cancel for the whole session (a reconnect would never be served); keeping the hub's guess of a remote transport (the device knows its agent); a buffered reattach of a session's lines across a long outage (left for later, with `session/load`) |
 | D112 | Memory and the vault are embedded by the Gemini API (`gemini-embedding-2`, 768 dimensions, the query and document prefixes, centered as before) or an OpenAI-compatible endpoint; the in-process Qwen3 model, candle, `tokenizers`, the `local-embeddings` feature, and `nypi memory model download` are removed. Revises D33 | The local model cost too much where it ran: hundreds of megabytes of weights, a load before the first message could recall (the valve waited up to 15 s), CPU on every message and every backfill, debug builds with every dependency optimized, and a large dependency tree in a binary meant to stay small. Gemini serves embeddings with the key NyPi already uses for its models; `gemini-embedding-2` covers Chinese and English and takes the retrieval task in the text, and 768 dimensions keep a quarter of the storage at nearly the full quality. The centering is kept, since every memory still reads "the user's ...". What is embedded (memories and vault chunks) now goes to Google when Gemini is the source, the same trust as the conversation itself; `"embeddings": []` keeps everything local and searched by words | Keeping the local model as a fallback (its cost is paid whenever it is built in); the OpenAI-compatible Gemini endpoint (no size or retrieval task documented); 3072 dimensions (four times the storage for little gain) |
+| D113 | Latency and the provider's cache, from production logs: chat's system prompt holds only what does not change (`chat.md`, `<self>`, `<portrait>`), and the date, `## Where`, `<devices>`, the tasks, and the Principal's status ride on each turn's message as `<runtime_status>`; chat's history is cut to two thirds of `chat.historyMessages` once past it, not by a message or two every turn; a Gemini `thinkingLevel` model is sent its lowest level for `off`, never Gemini 2.5's `thinkingBudget: 0`, unless the catalog maps `off`; `vault_search` embeds new notes in the background and waits at most 3 s for its query's vector; the valve ranks messages of twelve characters or fewer by words; a batch of tool results ends the run when one asks to and none failed, and `conclude_activation` (and `start_task` or `stimulate_chat` with `done: true`) ends the activation; a task named without a review is `direct` when it has `workspace: false`, no `done_when`, and no goal; a task may set its worker's thinking level, and a lean one thinks at most `low`. Differs from Pi in the Gemini `off` mapping | Simple requests took four to six minutes end to end while their tools ran for seconds. Chat's prompt changed whenever a task or activation did, and its trimmed history moved its first message every turn, so a 40k-token prefix was never read from cache; `gemini-4-hydrogen` with `thinking: off` failed 75% of first attempts with `MALFORMED_RESPONSE` on `thinkingBudget: 0`; a search's catch-up made three embedding calls in a row with no limit (88–118 s stalls); every concluded or delegated activation spent another model call (4–88 s) on a line nobody reads; quick lookups were reviewed (50–175 s) and summarized at `xhigh` (78–144 s); a ten-character follow-up waited 1–2 s for an embedding that surfaced nothing. What keeps work right (reviews of real work, the disposition rule, the never-silent rule) is unchanged; principles A5, B1, B6 | A provider documents `thinkingBudget: 0` for its level models again; a per-turn status grows past what the history bound allows (move it to a single trailing message); short messages are shown to need semantic recall; the model starts ending activations it should have reviewed |
+| D114 | Chat answers in two stages, hands work up by a marker, reads NyPi itself, and keeps its bubbles plain: its first reply has no tools, recalls memories by words without waiting (`MemoryValve::consider_now`), carries the approvals waiting and the last hour's alerts in `<runtime_status>`, streams through a `MarkerFilter`, and records `ttftMs`; a trailing `[[LOOKUP]]` starts a read-only lookup on an agent of its own (`chat.lookupModel`, `chat.lookupThinking`, every read side by side, its own charter) whose answer is a second bubble (`chatLookup`, `parentTurnId`) and joins chat's history as text only; `[[PRINCIPAL]]` / `[[INTERRUPT]]` replace `signal_principal`, and a request goes up with the user's words (`user_text`, the topic their first 80 characters, the briefing pack looked up by them) and what the lookup read; `inspect_task` and `inspect_system` (`observe.rs`) replace `tasks_inspect`; a `Stimulus` names its ledger tasks and artifacts, `[tN]` is kept from chat, and the board shows reports, evidence, notes, artifacts, and lookups as chips under the bubble; `chat_settled` says `working` while a lookup follows | Live use showed seconds before the first character (a remote embedding before every reply, fourteen tool schemas, reads run one at a time behind the memory tool, two model calls to hand anything up), fast models failing on mixed prose and tool calls and on long JSON topics, a fast model's paraphrase anchoring the strongest model that already had the conversation, escalations to the Principal for questions about NyPi itself that a read answers, and bubbles turned into walls of `[tN]`, paths, and raw output. Code now does what the model did badly (the marker, the topic, the citations, the attachments), the fast path has nothing to wait on, and verification between worker and Principal (D87) is unchanged; principles A1, A2, A4, A5, A6, B2, B6 | A provider's tool calls get fast and reliable enough that the first reply could carry tools again; the marker proves less reliable than a tool call on the fast models in use; users want lookups shown inline rather than as a second bubble |
+| D115 | The board keeps up: the trace list and telemetry read the audit log through an in-memory, append-only cache of what their scans need (`board/audit_cache.rs`); the page takes the stream's events once per frame, keeps unchanged turns as the same objects, lets only a flight's own events change it, resyncs on a gap, keeps a finished reply until its turn arrives, never cuts short a read on a poll, and opens the drawer by itself only where it leaves the chat room (closing it again when the run it opened for ends); a sent message, a failed reply, an empty or skipped reply, an answered approval, and an expired join each say what they are; one layout tree for both widths; shared formats for durations, tokens, and costs; errors kept beside the last good answer | Measured on a real home with a 117 MB audit log: `/api/traces` for the Live view's 30 days took 11 s and every live change asked again, so `/api/chat` waited 27 s behind it and the conversation stayed a skeleton; on the page every word of a reply re-drew and re-parsed the whole conversation, a stale snapshot could clear or bring back a reply, the conversation flipped between 120 and 200 turns, the drawer opened on "All quiet", and a review found about a hundred smaller faults across the views (state dots with no colour, error cards over loaded data, lost drafts and filters, unreachable hover-only actions, three duration formats). With the cache the same request takes 1.5 s once and 0.6 s after; principles A1, A2, A5 | A trace store written as work happens (D107's reasons stand); virtualizing the conversation (200 turns draw fast once re-draws are rare); a data router for leave-page guards (a larger change than the drafts it protects) |
+| D116 | Short names and a lighter page: every task records a title in the ledger (`titled`; the Principal's `start_task` `title` asks for two to six words, and without one `ledger::short_title` makes one line of the task's text), which every list, card, trace, and page uses; a fired schedule's activation is named by what it asks; tool spans and run lines name a coding agent's calls by their telling argument; the page's animations run on the compositor only and rest when it is out of sight; NyPi.app's web view is opaque and hidden while its window is out of sight; on the page, run cards keep one line per fact, a task's brief folds, front matter is not shown as text, and a blocked task's question renders as Markdown | The user, using the board: every task's name was a long sentence (the brief's first 200 characters, or a schedule's "This task was scheduled (when `{ e…"); a profile of NyPi.app showed the work on screen while nothing changed came from a box-shadow pulse, a turning SVG spinner, a mask over streaming text, a blinking caret's visibility, a whole card redrawn each second, and a transparent web view blended with the window and still drawing while hidden; principles A1, A5 | Titles named by a model of their own (a call per task for a few words); a title the user can edit on the board |
+| D117 | Steady streaming, steady pages, and Needs You that can be answered: task stories, trace details, and raw events read only their window of the audit log, parsing only the lines they keep (`audit_cache::load_window`); run cards keep their height (one activity box of fixed height); long lists draw a part at a time; a reply is revealed a word at a time, each fading in, at the rate its text arrives held to a reading pace, rather than in the lumps it comes in (`lib/pace.ts`, `usePacedText`, `StreamingMarkdown`), each block parsed alone, and its record continues the reveal; the Principal is shown as the Workers are, at the head of Live Flight and the Active Pool; a blocked or stuck task in Needs You has Answer (its name and id in the message box) and Dismiss (`acknowledge`), keyed by when it blocked | The user: a reply streamed in jerks that followed the provider's chunks (a hundred characters at once, then nothing), a character-by-character reveal with a caret read as a typewriter and ran too fast, the Principal could not be watched as the Workers could, a blocked task stayed in Needs You with no way to answer or remove it, pages with long stories or lists were slow to open (a task page parsed every day of the audit log since the task began, up to 148 MB, at each load and each change), and a Worker's card grew and shrank with its thinking. Measured on the page with text arriving in lumps: the text grows a word at a time, about two words fading at once; principles A1, A5 | Smoothing on the hub (it would delay what every interface gets); a typewriter at a fixed speed (it falls behind a fast model or crawls ahead of a slow one); a reply to a blocked task sent straight to it (answers go through the conversation, D84) |
+| D118 | One visual scale for the page: type steps, five corners, serif display named by role, one section heading, chips for every filter, and the raw details that leaked through tidied (session ids, shell conditions as names, a plan that repeats its title, Markdown shown raw, a native checkbox) | The user: the page worked but read as unrefined and inconsistent. An inventory found 30 font sizes and 20 corner radii written into views one by one, four styles of section heading, and cards with three corners and four paddings; principle A5 | A component library (shadcn and the like stay out, decision D107's reasons); a type scale per view |
+| D119 | A lighter page: framer-motion replaced by CSS motion (115 KB less to load and parse at every start, and no animation measuring the page), the conversation drawn newest first and older turns while idle, a frame-or-timer intake for the live stream, shared trace summaries and clocks, no backdrop filters or `transition: all`, off-screen waterfall rows not laid out | The user: the page still ran slowly at times. Measured on a production build: the script was 609 KB; opening Live drew every turn in one 115 ms frame followed by a 59 ms one; a refreshed trace list redrew all 200 turns every few seconds while anything ran; in a background or covered window the stream's frame-batched intake could stall. After: 495 KB, one 52 ms frame (1 ms blocking) on opening Live, no long frame switching views; principles A1, A5 | Virtualizing the conversation (WebKit does not anchor the scroll, and the turns now draw progressively); code-splitting the Markdown stack (Live, the first view, needs it) |
+| D120 | Lighter everywhere work runs: chat's first reply records its recalls after it, as one write; the model client keeps connections ten minutes and opens them while the user types (`nypi_ai::warm`, the board's `typing` action); a task's start is one ledger write; runtimes share one open vault and one parsed model catalog; the audit log keeps each message once; the board's snapshot names flights without their words, its chat view and stories are built once per state of their files and shared, sessions are parsed once per state, audit windows seek by marks, raw events parse only their sources, and the day and the week's cost hold only what they count; the task, activation, and waterfall views draw again only what changed | A review of the page, the board, and the hub, checked against the code: fsyncs (2–6 ms each on this Mac) before chat's first request; a new TLS handshake after 90 s idle; up to five synced ledger writes and a fresh vault index read per task; each tool result written four or five times (a 103 MB day); every snapshot carrying the reply so far, sent up to five times a second; the chat view (25–46 ms) and running stories rebuilt per page; whole day files (43–103 MB) read for each window; nine files parsed under a lock each hour; the task page drawn again at each word; principles A1, A5 | A writer task for every log with one sync per batch (most writes are now batched or off the reply's path); an Aho-Corasick scrubber (secrets are few); per-subscriber streams computed by a shared publisher task (the shared caches give the same result with less change) |

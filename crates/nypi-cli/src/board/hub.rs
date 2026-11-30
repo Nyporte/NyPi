@@ -565,7 +565,7 @@ impl Drop for Viewer<'_> {
 }
 
 fn set_task(link: &mut Link, task: Option<LinkTask>) {
-    link.process.task = task.map(|t| TaskRef { id: t.id, goal: t.goal });
+    link.process.task = task.map(|t| TaskRef { id: t.id, goal: nypi_core::ledger::short_title(&t.goal) });
 }
 
 /// Move the process's step along with one runtime event (`RuntimeEvent` JSON).

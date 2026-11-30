@@ -741,7 +741,8 @@ fn plane_counts(paths: &Paths) -> PlaneCounts {
         )
         .count();
     PlaneCounts {
-        chat_turns: turns.len() as u32,
+        // A lookup is part of the turn whose reply promised it (decision D114).
+        chat_turns: turns.iter().filter(|turn| turn.origin != "chatLookup").count() as u32,
         signals_fired: turns.iter().map(|turn| turn.signals_fired.len() as u32).sum(),
         activations: nypi_core::principal::DecisionJournal::new(paths)
             .load()

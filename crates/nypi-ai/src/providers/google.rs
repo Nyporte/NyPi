@@ -190,11 +190,16 @@ fn thinking_config(model: &Model, level: ThinkingLevel) -> Option<Value> {
     }
     let discrete = uses_thinking_level(&model.id);
     let Some(effort) = model.native_effort(level) else {
-        if !discrete || model.thinking_can_be_disabled() {
+        // Pi sends Gemini 3 and later `thinkingBudget: 0` whenever the catalog does not mark
+        // "off" unsupported. A model that takes `thinkingLevel` answered that with
+        // `MALFORMED_RESPONSE` most of the time in live runs, so NyPi sends it only when the
+        // catalog maps "off" explicitly (decision D113); otherwise the lowest level, without
+        // thoughts.
+        let off_mapped = matches!(model.thinking_level_map.get("off"), Some(Some(_)));
+        if !discrete || off_mapped {
             return Some(json!({ "thinkingBudget": 0 }));
         }
-        // The model always thinks; use its lowest supported level.
-        let lowest = model.native_effort(ThinkingLevel::Minimal).map(|e| google_level(&e)).unwrap_or("low");
+        let lowest = model.native_effort(ThinkingLevel::Minimal).map(|e| google_level(&e)).unwrap_or("minimal");
         return Some(json!({ "thinkingLevel": lowest.to_uppercase() }));
     };
     // A model that cannot stop thinking clamps `Off` up to a level; it still thinks, but the
@@ -564,6 +569,24 @@ mod tests {
         let mut budget = model("gemini-2.5-pro");
         budget.thinking_level_map = always.thinking_level_map.clone();
         assert_eq!(thinking_config(&budget, ThinkingLevel::Off).unwrap(), json!({ "thinkingBudget": 2048 }));
+    }
+
+    /// A Gemini 4 entry of the user's own, with no level map, is never sent Gemini 2.5's
+    /// `thinkingBudget: 0` for `off` (decision D113): it gets its lowest level, without thoughts.
+    #[test]
+    fn thinking_off_on_a_level_model_without_a_map_asks_for_minimal() {
+        let custom = model("gemini-4-hydrogen");
+        assert!(custom.reasoning && custom.thinking_level_map.is_empty());
+        assert_eq!(thinking_config(&custom, ThinkingLevel::Off).unwrap(), json!({ "thinkingLevel": "MINIMAL" }));
+        // Only an explicit mapping of "off" turns thinking off by budget.
+        let mut mapped = model("gemini-4-hydrogen");
+        mapped.thinking_level_map = serde_json::from_value(json!({ "off": "off" })).unwrap();
+        assert_eq!(thinking_config(&mapped, ThinkingLevel::Off).unwrap(), json!({ "thinkingBudget": 0 }));
+        // Gemini 2.5 keeps its budget of 0.
+        assert_eq!(
+            thinking_config(&model("gemini-2.5-flash"), ThinkingLevel::Off).unwrap(),
+            json!({ "thinkingBudget": 0 })
+        );
     }
 
     #[test]

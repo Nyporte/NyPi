@@ -226,11 +226,7 @@ async fn embeddings_over_http_come_back_in_order() {
     }))
     .unwrap();
     let (base, captured) = mock("application/json", reply).await;
-    let embedder = nypi_ai::embeddings::RemoteEmbedder {
-        base_url: base.clone(),
-        model: "embed-1".into(),
-        api_key: Some("k".into()),
-    };
+    let embedder = nypi_ai::embeddings::RemoteEmbedder::new(base.clone(), "embed-1", Some("k".into()));
     let vectors = embedder.embed(&["first".into(), "second".into()]).await.unwrap();
     assert_eq!(vectors, [vec![1.0, 0.0], vec![0.0, 1.0]]);
     let request = captured.lock().unwrap().clone();

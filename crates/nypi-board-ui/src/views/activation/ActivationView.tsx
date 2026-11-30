@@ -1,16 +1,19 @@
 // An activation (`/activation/:id`): what woke the Principal, the Briefing Pack put before it, its
-// steps with their usage, and how it disposed of what started it. While it runs, it streams.
-import { ArrowLeft, ArrowUpRight } from "lucide-react";
+// steps with their usage, and how it disposed of what started it. While it runs, it streams. Its
+// trace is a link away (the board finds a trace by any activation in it).
+import { shareByJson } from "@/lib/share";
+import { ArrowLeft, ArrowUpRight, Waypoints } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import { usePageStream } from "@/api/live";
 import type { ActivationDetail } from "@/api/types";
-import { cost, duration, priorityCode, stamp, tokens } from "@/lib/format";
+import { cost, duration, plural, priorityCode, stamp, tokens } from "@/lib/format";
+import { useBackLink } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
 import { useBoard } from "@/store";
 import { ActivationSteps } from "@/components/detail/ActivationSteps";
 import { BriefingPack } from "@/components/detail/Briefing";
-import { PrincipalFlight } from "@/components/drawer/LiveFlight";
-import { CodeBlock, ErrorNote, Skeleton, StatusTag } from "@/components/ui";
+import { PrincipalCard } from "@/components/run/PrincipalCard";
+import { CodeBlock, ErrorNote, SectionTitle, Skeleton, StatusTag } from "@/components/ui";
 
 const KIND: Record<string, string> = {
   userSignal: "A signal from Chat",
@@ -22,23 +25,32 @@ const KIND: Record<string, string> = {
 
 export function ActivationView() {
   const { id = "" } = useParams();
+  return <ActivationPage key={id} id={id} />;
+}
+
+function ActivationPage({ id }: { id: string }) {
   const { data, error, reload, set } = useApi<ActivationDetail>(`/api/activation/${encodeURIComponent(id)}`);
-  const live = useBoard((s) => (s.principalLive?.id === id ? s.principalLive : null));
-  const card = useBoard((s) => s.now?.planes?.principal);
+  const back = useBackLink("/traces", "Traces");
   usePageStream(id ? `activation=${encodeURIComponent(id)}` : null, (e) => {
-    if (e.event === "activation" && e.activation.row.id === id) set(e.activation);
+    // Its steps that did not change stay the same objects: only new ones are drawn again.
+    if (e.event === "activation" && e.activation.row.id === id)
+      set((was) => (was ? { ...e.activation, steps: shareByJson(was.steps, e.activation.steps) } : e.activation));
   });
-  if (error) return <ErrorNote error={error} onRetry={reload} />;
-  if (!data) return <Skeleton lines={10} className="p-10" />;
+  if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={10} className="p-10" />;
   const r = data.row;
   const took = r.finished && data.started ? new Date(r.finished).getTime() - new Date(data.started).getTime() : null;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-[880px] px-6 pb-20 pt-8 md:px-10">
-        <Link to="/traces" className="inline-flex items-center gap-1 text-xs font-medium text-ink-3 hover:text-ink">
+        <Link to={back.to} onClick={back.onClick} className="inline-flex items-center gap-1 text-xs font-medium text-ink-3 hover:text-ink">
           <ArrowLeft className="h-3.5 w-3.5" />
-          Traces
+          {back.label}
         </Link>
+        {error && (
+          <div className="mt-3">
+            <ErrorNote stale error={error} onRetry={reload} />
+          </div>
+        )}
         <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-ink-3">
           <span className="inline-flex items-center gap-1.5 font-medium text-principal">
             <span className="dot bg-principal" />
@@ -49,25 +61,25 @@ export function ActivationView() {
           <StatusTag status={r.state} />
           <span className="font-mono">{r.id}</span>
         </div>
-        <h1 className="display mt-3 text-[30px] md:text-[34px]">{r.topic}</h1>
+        <h1 className="h-page mt-3">{r.topic}</h1>
         <div className="num mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-3">
           <span>{stamp(r.created)}</span>
           {took != null && <span>{duration(took)}</span>}
           <span>{tokens(r.tokens)} tokens</span>
           <span>{cost(r.cost)}</span>
           {r.stimulatedChat && <span className="text-chat">Told the user</span>}
+          <Link to={`/trace/${encodeURIComponent(r.id)}`} className="inline-flex items-center gap-0.5 hover:text-ink">
+            <Waypoints className="h-3 w-3" />
+            Its trace
+          </Link>
         </div>
 
-        {live && card && (
-          <div className="mt-6">
-            <PrincipalFlight live={live} active={card.active} suspended={[]} queued={[]} />
-          </div>
-        )}
+        <PrincipalNow id={id} />
 
         {(r.summary || r.disposition) && (
-          <section className="mt-8 rounded-[14px] bg-sunken px-5 py-4">
+          <section className="mt-8 rounded-lg bg-sunken px-5 py-4">
             <p className="label mb-1">Disposition</p>
-            {r.summary && <p className="font-serif text-[17px] leading-[1.55] text-ink">{r.summary}</p>}
+            {r.summary && <p className="font-serif text-lg leading-[1.55] text-ink">{r.summary}</p>}
             {r.disposition && <p className="mt-1.5 font-mono text-xs text-ink-3">{r.disposition}</p>}
             {(r.tasks.length > 0 || r.goals.length > 0) && (
               <div className="mt-3 flex flex-wrap gap-1.5">
@@ -89,28 +101,35 @@ export function ActivationView() {
         )}
 
         <section className="mt-10">
-          <h2 className="mb-3 text-[13px] font-semibold">Trigger</h2>
+          <SectionTitle>Trigger</SectionTitle>
           <CodeBlock text={data.trigger} maxHeight={260} />
         </section>
 
         {data.briefing && (
           <section className="mt-10">
-            <div className="mb-3 flex items-baseline justify-between">
-              <h2 className="text-[13px] font-semibold">Briefing Pack</h2>
-              <span className="num text-xs text-ink-3">{data.briefing.items.length} items</span>
-            </div>
+            <SectionTitle aside={<span className="num">{plural(data.briefing.items.length, "item")}</span>}>Briefing Pack</SectionTitle>
             <BriefingPack items={data.briefing.items} tookMs={data.briefing.tookMs} />
           </section>
         )}
 
         <section className="mt-10">
-          <div className="mb-4 flex items-baseline justify-between">
-            <h2 className="display text-[22px]">Steps</h2>
-            <span className="num text-xs text-ink-3">{data.steps.length}</span>
-          </div>
+          <SectionTitle aside={<span className="num">{plural(data.steps.length, "step")}</span>}>Steps</SectionTitle>
           <ActivationSteps steps={data.steps} />
         </section>
       </div>
+    </div>
+  );
+}
+
+/** The Principal as it works on this activation: the only part of the page that follows the live
+ * stream, so the steps around it are not drawn again at each word it writes. */
+function PrincipalNow({ id }: { id: string }) {
+  const live = useBoard((s) => (s.principalLive?.id === id ? s.principalLive : null));
+  const card = useBoard((s) => s.now?.planes?.principal);
+  if (!live || !card) return null;
+  return (
+    <div className="mt-6">
+      <PrincipalCard principal={{ ...card, suspended: [], queued: [] }} live={live} />
     </div>
   );
 }

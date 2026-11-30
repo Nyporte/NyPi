@@ -1,5 +1,7 @@
 // An activation's story, step by step: model turns with their usage, tool calls (and the tasks they
 // started), what it had chat say, where it was set aside and taken up, nudges, and how it ended.
+import { memo } from "react";
+import { useProgressive } from "@/lib/useProgressive";
 import clsx from "clsx";
 import { ArrowUpRight, Pause, Play } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -11,7 +13,7 @@ import { Thinking, ToolRow } from "./parts";
 
 function Rail({ tone, children, at, last }: { tone: string; children: React.ReactNode; at: string; last?: boolean }) {
   return (
-    <li className="relative grid grid-cols-[18px_1fr] gap-3">
+    <li className="cv-auto relative grid grid-cols-[18px_1fr] gap-3">
       <div className="relative flex justify-center">
         <span className={clsx("relative z-[1] mt-[7px] h-[9px] w-[9px] rounded-full border-2 border-surface", tone)} />
         {!last && <span className="absolute bottom-[-14px] top-[18px] w-px bg-ink/[0.13]" />}
@@ -24,11 +26,12 @@ function Rail({ tone, children, at, last }: { tone: string; children: React.Reac
   );
 }
 
-export function ActivationSteps({ steps }: { steps: ActivationStep[] }) {
+export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps: ActivationStep[] }) {
+  const drawn = useProgressive(steps.length);
   if (!steps.length) return <p className="text-sm text-ink-3">No steps yet.</p>;
   return (
     <ol>
-      {steps.map((step, i) => {
+      {steps.slice(0, drawn).map((step, i) => {
         const last = i === steps.length - 1;
         switch (step.kind) {
           case "said":
@@ -94,7 +97,7 @@ export function ActivationSteps({ steps }: { steps: ActivationStep[] }) {
                   <Play className="h-3.5 w-3.5 text-ok" />
                   Resumed
                 </p>
-                {step.delta && <p className="mt-1 whitespace-pre-wrap rounded-[9px] bg-sunken px-3 py-2 text-xs text-ink-2">{step.delta}</p>}
+                {step.delta && <p className="mt-1 whitespace-pre-wrap rounded-md bg-sunken px-3 py-2 text-xs text-ink-2">{step.delta}</p>}
               </Rail>
             );
           case "nudged":
@@ -126,4 +129,4 @@ export function ActivationSteps({ steps }: { steps: ActivationStep[] }) {
       })}
     </ol>
   );
-}
+});

@@ -418,6 +418,8 @@ impl Session {
 
     /// The client's current draft (decision D34): recall runs on it before it is sent.
     fn typing(&self, id: &Option<Value>, draft: String) {
+        // A message is coming: have the connection to the model ready (D120).
+        nypi_ai::warm();
         let chars = draft.chars().count();
         self.bus.publish(
             PulseSource::UserTyping { channel: "rpc".into() },

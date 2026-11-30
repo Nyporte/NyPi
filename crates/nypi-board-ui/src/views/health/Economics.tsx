@@ -2,16 +2,16 @@
 // the same measures per plane and per model (amber under 50%).
 import clsx from "clsx";
 import type { Telemetry } from "@/api/types";
-import { cacheHit, cost, duration, pct, tokens } from "@/lib/format";
+import { cacheHit, cost, duration, pct, plural, tokens } from "@/lib/format";
 import { CacheLine } from "@/components/charts/CacheLine";
 import { CostBars } from "@/components/charts/CostBars";
 import { Meter, PLANE_NAME, PlaneDot, SectionTitle } from "@/components/ui";
 
 function Tile({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: string }) {
   return (
-    <div className="rounded-[14px] border bg-raised px-5 py-4 shadow-soft">
+    <div className="rounded-lg border bg-raised px-5 py-4 shadow-soft">
       <p className="text-xs text-ink-3">{label}</p>
-      <p className={clsx("display num mt-1 text-[30px] leading-none", tone ?? "text-ink")}>{value}</p>
+      <p className={clsx("figure mt-1", tone)}>{value}</p>
       {sub && <p className="num mt-2 text-2xs text-ink-3">{sub}</p>}
     </div>
   );
@@ -38,16 +38,16 @@ export function Economics({ t }: { t: Telemetry }) {
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Tile label="Cost" value={cost(sum.cost)} sub={t.days > 1 ? `${cost(sum.cost / t.days)} a day on average` : "so far today"} />
         <Tile label="Cache Hit" value={pct(hit)} tone={hit != null && hit < 50 ? "text-warn" : undefined} sub={`${tokens(sum.read)} read from cache`} />
-        <Tile label="Tokens" value={tokens(sum.input + sum.read + sum.output)} sub={`${tokens(sum.input)} uncached · ${tokens(sum.output)} out`} />
-        <Tile label="Errors" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`${sum.done} tasks done · ${sum.failed} failed`} />
+        <Tile label="Tokens" value={tokens(sum.input + sum.read + sum.output)} sub={`${tokens(sum.input)} uncached input · ${tokens(sum.output)} output`} />
+        <Tile label="Errors" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`${plural(sum.done, "task")} done · ${sum.failed} failed`} />
       </div>
 
       <div className="grid gap-6 xl:grid-cols-[1.4fr_1fr]">
-        <section className="rounded-[16px] border bg-raised p-5 shadow-soft">
+        <section className="rounded-lg border bg-raised p-5 shadow-soft">
           <SectionTitle>Cost by plane, per day</SectionTitle>
           <CostBars daily={t.daily} />
         </section>
-        <section className="rounded-[16px] border bg-raised p-5 shadow-soft">
+        <section className="rounded-lg border bg-raised p-5 shadow-soft">
           <SectionTitle aside="dashed: 50%">Cache Hit, per day</SectionTitle>
           <div className="pt-7">
             <CacheLine daily={t.daily} />
@@ -61,7 +61,7 @@ export function Economics({ t }: { t: Telemetry }) {
           {t.byPlane.map((p) => {
             const low = p.cacheHitPct != null && p.cacheHitPct < 50;
             return (
-              <article key={p.plane} className="rounded-[14px] border bg-raised p-5 shadow-soft">
+              <article key={p.plane} className="rounded-lg border bg-raised p-5 shadow-soft">
                 <div className="flex items-center gap-2">
                   <PlaneDot plane={p.plane} />
                   <span className="text-sm font-medium text-ink">{PLANE_NAME[p.plane] ?? p.plane}</span>
@@ -93,7 +93,7 @@ export function Economics({ t }: { t: Telemetry }) {
                   </div>
                 </dl>
                 <p className="num mt-3 text-2xs text-ink-3">
-                  {tokens(p.inputTokens)} in · {tokens(p.cacheReadTokens)} cached · {tokens(p.cacheWriteTokens)} written · {tokens(p.outputTokens)} out
+                  {tokens(p.inputTokens)} uncached input · {tokens(p.cacheReadTokens)} cache read · {tokens(p.cacheWriteTokens)} cache write · {tokens(p.outputTokens)} output
                 </p>
               </article>
             );
@@ -103,14 +103,14 @@ export function Economics({ t }: { t: Telemetry }) {
 
       <section>
         <SectionTitle>By model</SectionTitle>
-        <div className="overflow-x-auto rounded-[14px] border bg-raised shadow-soft">
+        <div className="overflow-x-auto rounded-lg border bg-raised shadow-soft">
           <table className="num w-full min-w-[640px] text-sm">
             <thead>
               <tr className="border-b text-left text-2xs text-ink-3">
                 <th className="px-5 py-2.5 font-medium">Model</th>
                 <th className="px-3 py-2.5 text-right font-medium">Calls</th>
                 <th className="px-3 py-2.5 text-right font-medium">Cost</th>
-                <th className="px-3 py-2.5 text-right font-medium">Input</th>
+                <th className="px-3 py-2.5 text-right font-medium" title="Uncached input and cache reads together">Input incl. cache</th>
                 <th className="px-3 py-2.5 text-right font-medium">Output</th>
                 <th className="px-3 py-2.5 text-right font-medium">Cache Hit</th>
                 <th className="px-5 py-2.5 text-right font-medium">Latency</th>
@@ -119,7 +119,7 @@ export function Economics({ t }: { t: Telemetry }) {
             <tbody className="divide-y divide-ink/[0.06]">
               {t.byModel.map((m) => (
                 <tr key={m.model} className="row-hover">
-                  <td className="px-5 py-2.5 font-mono text-[12.5px] text-ink">{m.model}</td>
+                  <td className="px-5 py-2.5 font-mono text-xs text-ink">{m.model}</td>
                   <td className="px-3 py-2.5 text-right text-ink-2">{m.calls}</td>
                   <td className="px-3 py-2.5 text-right text-ink">{cost(m.cost)}</td>
                   <td className="px-3 py-2.5 text-right text-ink-2">{tokens(m.inputTokens + m.cacheReadTokens)}</td>

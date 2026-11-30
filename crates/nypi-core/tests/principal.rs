@@ -66,13 +66,7 @@ fn after_a_tool(ctx: &Context) -> bool {
 }
 
 fn signal(topic: &str, focus: Option<Focus>) -> Trigger {
-    Trigger::UserSignal {
-        topic: topic.into(),
-        urgency: "normal".into(),
-        conversation: format!("User: {topic}"),
-        gathered: String::new(),
-        focus,
-    }
+    Trigger::user_signal(topic, "normal", format!("User: {topic}"), String::new(), focus)
 }
 
 fn said(message: &Message) -> Option<String> {
@@ -142,13 +136,7 @@ async fn the_owners_signal_suspends_an_event_which_resumes_told_what_was_decided
             })
         }
     });
-    let chat_model = FauxProvider::answering(|ctx| {
-        Some(if matches!(ctx.messages.last(), Some(Message::ToolResult(_))) {
-            FauxResponse::text("I'll look into it.")
-        } else {
-            FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Plan the flight" }))
-        })
-    });
+    let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("I'll look into it.\n[[PRINCIPAL]]")));
     let (chat, mut events) =
         chat::start(runtime(home.path(), work.path()), options(&chat_model, &principal_model)).unwrap();
     let principal = chat.principal().clone();
@@ -201,7 +189,7 @@ async fn the_owners_signal_suspends_an_event_which_resumes_told_what_was_decided
         .unwrap();
     assert_eq!(tool_results(&resumed), 1);
     assert!(!format!("{:?}", resumed.messages).contains("never finished"));
-    assert!(last_said(&resumed).contains("Plan the flight (P0 User)"), "{}", last_said(&resumed));
+    assert!(last_said(&resumed).contains("Plan me a flight (P0 User)"), "{}", last_said(&resumed));
     let states: Vec<String> =
         activation_lines(&paths).into_iter().filter(|line| line.id == event).map(|line| line.state).collect();
     assert_eq!(states, ["created", "started", "suspended", "resumed", "finished"]);
@@ -217,7 +205,7 @@ async fn waiting_activations_run_by_priority() {
         let hold = hold.clone();
         move |ctx| {
             let opened = first_said(ctx);
-            Some(if opened.contains("Topic: first") {
+            Some(if opened.contains("User: first") {
                 held(&hold, "Handled the first.")
             } else if opened.starts_with("[Idle") {
                 FauxResponse::text("NOTHING")
@@ -229,13 +217,7 @@ async fn waiting_activations_run_by_priority() {
     let (chat, _events) =
         chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
     let principal = chat.principal().clone();
-    let signal = |topic: &str| Trigger::UserSignal {
-        topic: topic.into(),
-        urgency: "normal".into(),
-        conversation: format!("User: {topic}"),
-        gathered: String::new(),
-        focus: None,
-    };
+    let signal = |topic: &str| Trigger::user_signal(topic, "normal", format!("User: {topic}"), String::new(), None);
     let first = principal.wake(signal("first"));
     until("the first activation", || principal.status().active.is_some()).await;
     // Idle time, then an event, while the owner's runs: neither preempts it.
@@ -278,13 +260,13 @@ async fn a_schedule_the_principal_sets_for_a_goal_records_both() {
     ]);
     let (chat, _events) =
         chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
-    let activation = chat.principal().wake(Trigger::UserSignal {
-        topic: "Remind me about the passport".into(),
-        urgency: "normal".into(),
-        conversation: "User: remind me about the passport".into(),
-        gathered: String::new(),
-        focus: None,
-    });
+    let activation = chat.principal().wake(Trigger::user_signal(
+        "Remind me about the passport",
+        "normal",
+        "User: remind me about the passport".into(),
+        String::new(),
+        None,
+    ));
     until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
     let schedule = nypi_core::schedule::ScheduleStore::new(paths.schedules()).active().pop().unwrap();
     assert_eq!(schedule.goal.as_deref(), Some(goal.as_str()));
@@ -343,18 +325,19 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
     let runtime = runtime_as_set(home.path(), work.path());
     let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
     let principal = chat.principal().clone();
-    let told = principal.wake(Trigger::UserSignal {
-        topic: "The owner's sister had a baby".into(),
-        urgency: "normal".into(),
-        conversation: "Owner: my sister had a baby!".into(),
-        gathered: String::new(),
-        focus: None,
-    });
+    let told = principal.wake(Trigger::user_signal(
+        "The owner's sister had a baby",
+        "normal",
+        "Owner: my sister had a baby!".into(),
+        String::new(),
+        None,
+    ));
     let idle = principal.wake(Trigger::Idle { why: "idle pass".into(), digest: "Nothing is due.".into() });
     until("both decisions", || DecisionJournal::new(&paths).load().len() == 2).await;
 
     let requests = principal_model.requests();
-    assert_eq!(requests.len(), 4, "the owner's: the reply, the nudge, the conclusion; idle time: one");
+    // conclude_activation ends the activation: no reply after it is asked for (decision D113).
+    assert_eq!(requests.len(), 3, "the owner's: the reply, then the nudge answered by the conclusion; idle time: one");
     let system = &requests[0].system_prompt;
     assert!(requests.iter().all(|request| &request.system_prompt == system), "one system prompt for all");
     assert!(system.contains("<portrait>") && system.contains("Wants answers short"), "{system}");
@@ -422,7 +405,7 @@ fn principal_reviewing(review: impl Fn(usize) -> FauxResponse + Send + Sync + 's
         } else if opened.starts_with("[A task settled") {
             review(reviews.fetch_add(1, Ordering::SeqCst))
         } else {
-            let topic = opened.lines().find_map(|line| line.strip_prefix("Topic: ")).unwrap_or("the request");
+            let topic = opened.lines().find_map(|line| line.strip_prefix("User: ")).unwrap_or("the request");
             FauxResponse::tool_call("p1", "start_task", json!({ "topic": topic }))
         })
     })
@@ -524,7 +507,8 @@ async fn a_review_that_fails_twice_tells_the_user_what_the_task_reported() {
         chat_model.requests().into_iter().map(|ctx| last_said(&ctx)).find(|said| said.contains("reviewing it failed"));
     let note = note.unwrap();
     assert!(note.contains("finished: Done: counted 3 files.") && note.contains("bad schema"), "{note}");
-    assert!(note.contains("nypi tasks show t-"), "{note}");
+    // The task's report and evidence open beneath the message (decision D114).
+    assert!(note.contains("attached beneath your message"), "{note}");
     assert!(chat.pool().views().is_empty());
     let errors = DecisionJournal::new(&paths).load().into_iter().filter(|d| d.disposition == "error").count();
     assert_eq!(errors, 2);
@@ -792,7 +776,7 @@ async fn a_direct_task_that_settles_done_reaches_the_user_without_a_review() {
     }
     assert_eq!(reviewed, Some((true, true, 0)), "through, and told by chat rather than shown raw");
     let told = told.unwrap();
-    assert!(told.starts_with("Look up tomorrow's weather at api.example.com. / Tomorrow is sunny, 21 C"), "{told}");
+    assert!(told.starts_with("Look up tomorrow's weather at api.example.com / Tomorrow is sunny, 21 C"), "{told}");
     let asked = format!("{:?}", chat_model.requests());
     assert!(!asked.contains("sk-weather-5521-value"), "the answer is scrubbed before chat sees it");
     assert!(chat.pool().views().is_empty(), "the task is let go");
@@ -803,6 +787,15 @@ async fn a_direct_task_that_settles_done_reaches_the_user_without_a_review() {
     let decisions = DecisionJournal::new(&paths).load();
     let delivered = decisions.iter().find(|d| d.trigger_kind == "taskDelivered").expect("a line of it");
     assert!(delivered.stimulated_chat && delivered.disposition == "delivered_direct", "{delivered:?}");
+    // Its ledger task is named on what chat was asked to say (decision D114): its report and
+    // evidence open beneath the bubble, not in the prose.
+    let turns = nypi_core::chat::read_turns(&paths);
+    let told_turn = turns.iter().find(|turn| turn.origin == "principalStimulus").expect("told");
+    let stimulus = told_turn.stimulus.as_ref().unwrap();
+    assert_eq!(stimulus.task_ids.len(), 1, "{stimulus:?}");
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).load();
+    assert!(ledger.contains_key(&nypi_core::ledger::TaskId(stimulus.task_ids[0].clone())), "a ledger id: {stimulus:?}");
+    assert!(stimulus.must_convey.iter().all(|fact| !fact.contains("nypi tasks show")), "{stimulus:?}");
     // The instruction was enough: no workspace, and none of the conversation.
     let given = last_said(&worker.requests()[0]);
     assert!(!given.contains("<conversation_context>") && !given.contains("10-workspaces/"), "{given}");
@@ -934,4 +927,159 @@ async fn workspaces_and_the_conversation_go_only_to_tasks_that_need_them() {
     assert!(quoted.contains(conversation) && workspace_named(&quoted).is_none(), "{quoted}");
     let made = std::fs::read_dir(home.path().join("vault/10-workspaces")).unwrap().count();
     assert_eq!(made, 2, "only the two that needed one");
+}
+
+/// A Principal that answers an activation's opening with `first`, and anything after a tool's
+/// result with a closing line, counted by the test.
+fn principal_once(first: FauxResponse) -> FauxProvider {
+    FauxProvider::answering(move |ctx| {
+        Some(if after_a_tool(ctx) { FauxResponse::text("Closing line.") } else { first.clone() })
+    })
+}
+
+fn calls(steps: Vec<(&str, &str, serde_json::Value)>) -> FauxResponse {
+    let steps = steps
+        .into_iter()
+        .map(|(id, name, arguments)| FauxStep::ToolCall { id: id.into(), name: name.into(), arguments })
+        .collect();
+    FauxResponse { steps, stop_reason: StopReason::ToolUse, error: None }
+}
+
+/// The decision journal's line for `activation`, once it is there.
+async fn decided(paths: &Paths, activation: &str) -> nypi_core::principal::Decision {
+    let mut found = None;
+    until("the decision", || {
+        found = DecisionJournal::new(paths).load().into_iter().find(|d| d.activation_id == activation);
+        found.is_some()
+    })
+    .await;
+    found.unwrap()
+}
+
+/// A call that ends the activation ends it at once (decision D113): conclude_activation, alone
+/// or after a store's write in the same reply, and start_task or stimulate_chat with
+/// `done: true`, take one model call, with no closing reply asked for; the journal sums the
+/// activation up from what it did, and no nudge follows.
+#[tokio::test]
+async fn a_call_that_ends_the_activation_takes_one_model_call() {
+    let conclude =
+        || ("c1", "conclude_activation", json!({ "disposition": "noted_only", "reason": "the user only shared news" }));
+    let write =
+        ("w1", "vault_write", json!({ "path": "00-inbox/news.md", "content": "The user's sister had a baby." }));
+    let start =
+        ("s1", "start_task", json!({ "instruction": "Look up the time in Tokyo.", "workspace": false, "done": true }));
+    let tell = (
+        "t1",
+        "stimulate_chat",
+        json!({ "kind": "result", "headline": "The backup is fine", "must_convey": ["It ran at 03:00."], "done": true }),
+    );
+    let cases: Vec<(FauxResponse, &str)> = vec![
+        (calls(vec![conclude()]), "noted_only: the user only shared news"),
+        (calls(vec![write, conclude()]), "noted_only: the user only shared news"),
+        (calls(vec![start]), "Started t-"),
+        (calls(vec![tell]), "Told the user: The backup is fine."),
+    ];
+    for (first, summary) in cases {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        std::fs::write(
+            home.path().join("settings.json"),
+            json!({ "sandbox": "off", "principal": { "enforceDisposition": "always" } }).to_string(),
+        )
+        .unwrap();
+        let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: 14:00.")));
+        let principal_model = principal_once(first);
+        let runtime = runtime_working(home.path(), work.path(), &worker);
+        let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+        let activation = chat.principal().wake(signal("Some news", None));
+        let decision = decided(&paths, &activation).await;
+        assert_eq!(principal_model.requests().len(), 1, "{summary}: one model call");
+        assert!(decision.summary.starts_with(summary), "{decision:?}");
+        let events = read_activation(&paths, &activation);
+        assert!(!events.iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })), "{summary}");
+    }
+}
+
+/// A call in the same reply that failed keeps the activation going (decision D113), so the
+/// Principal sees the failure and can recover.
+#[tokio::test]
+async fn a_failed_sibling_keeps_the_activation_going() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let escape = ("w1", "vault_write", json!({ "path": "../../escaped.md", "content": "x" }));
+    let conclude = ("c1", "conclude_activation", json!({ "disposition": "noted_only", "reason": "filed it" }));
+    let principal_model = principal_once(calls(vec![escape, conclude]));
+    let runtime = runtime(home.path(), work.path());
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let activation = chat.principal().wake(signal("File this", None));
+    let decision = decided(&paths, &activation).await;
+    let requests = principal_model.requests();
+    assert_eq!(requests.len(), 2, "the failure is shown to the model");
+    assert!(format!("{:?}", requests[1].messages).contains("leaves the vault"), "{:?}", requests[1].messages);
+    assert_eq!(decision.summary, "Closing line.");
+}
+
+/// An urgent `P0` user interrupt (`[[INTERRUPT]]`) suspends a running `P0` activation and runs
+/// ahead of it before the suspended `P0` resumes (instead of immediately resuming the suspended
+/// `P0` because both share `Priority::P0`).
+#[tokio::test]
+async fn an_urgent_user_signal_interrupts_a_running_user_activation_and_runs_first() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let started = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(tokio::sync::Notify::new());
+    let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let principal_model = FauxProvider::answering({
+        let (started, held, order) = (started.clone(), held.clone(), order.clone());
+        let first_attempt = Arc::new(AtomicUsize::new(0));
+        move |ctx| {
+            let opened = first_said(ctx);
+            if opened.contains("Stop that now") {
+                order.lock().unwrap().push("interrupt".into());
+                return Some(FauxResponse::tool_call(
+                    "c1",
+                    "conclude_activation",
+                    json!({ "disposition": "already_handled", "reason": "stopped per user request" }),
+                ));
+            }
+            if first_attempt.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.notify_one();
+                return Some(FauxResponse {
+                    steps: vec![FauxStep::Hold(held.clone()), FauxStep::Text("Never finishes first.".into())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                });
+            }
+            order.lock().unwrap().push("resumed".into());
+            Some(FauxResponse::tool_call(
+                "c2",
+                "conclude_activation",
+                json!({ "disposition": "already_handled", "reason": "user stopped it" }),
+            ))
+        }
+    });
+    let runtime = runtime(home.path(), work.path());
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let slow = chat.principal().wake(signal("Research everything", None));
+    tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+
+    let interrupt = chat.principal().wake(Trigger::user_signal(
+        "Stop that now",
+        "interrupt",
+        "User: Stop that now".into(),
+        String::new(),
+        None,
+    ));
+    let interrupt_decision = decided(&paths, &interrupt).await;
+    assert!(interrupt_decision.summary.contains("stopped per user request"), "{interrupt_decision:?}");
+    let slow_decision = decided(&paths, &slow).await;
+    assert!(slow_decision.summary.contains("user stopped it"), "{slow_decision:?}");
+    assert_eq!(*order.lock().unwrap(), ["interrupt", "resumed"], "interrupt ran before suspended P0 resumed");
+    let story = read_activation(&paths, &slow);
+    assert!(
+        story
+            .iter()
+            .any(|e| matches!(e, ActivationEvent::Suspended { by_activation, .. } if *by_activation == interrupt))
+    );
+    assert!(story.iter().any(|e| matches!(e, ActivationEvent::Resumed { delta_summary, .. } if delta_summary.contains("stopped per user request"))));
 }

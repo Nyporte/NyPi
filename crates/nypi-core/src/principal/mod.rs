@@ -38,7 +38,6 @@ pub use journal::{
     ActivationEvent, ActivationLine, Decision, DecisionJournal, SavedStatus, activation_lines, read_activation,
     saved_status,
 };
-pub use tools::TasksInspect;
 
 use journal::Logs;
 use runner::{Runner, Touched, Wake};
@@ -86,7 +85,11 @@ impl Priority {
 pub enum Trigger {
     /// The chat module handed the user's request up, after replying to them.
     UserSignal {
+        /// The user's words in a line, made by the harness (decision D114): chat drafts nothing.
         topic: String,
+        /// What the user said, whole (decision D114); empty in activations logged before.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user_text: String,
         /// `normal`, or `interrupt` (it stops whatever runs, the user's too).
         urgency: String,
         /// The conversation as it stood after chat's reply, verbatim.
@@ -153,6 +156,26 @@ impl Settled {
 }
 
 impl Trigger {
+    /// The user's request as chat hands it up (decision D114): their words whole, their topic
+    /// the first 80 characters of them, the conversation as it stood after chat's reply, and
+    /// what chat read on the way.
+    pub fn user_signal(
+        user_text: &str,
+        urgency: &str,
+        conversation: String,
+        gathered: String,
+        focus: Option<Focus>,
+    ) -> Trigger {
+        Trigger::UserSignal {
+            topic: one_line(user_text, 80),
+            user_text: user_text.trim().to_string(),
+            urgency: urgency.to_string(),
+            conversation,
+            gathered,
+            focus,
+        }
+    }
+
     pub fn priority(&self) -> Priority {
         match self {
             Trigger::UserSignal { .. } => Priority::P0,
@@ -190,7 +213,7 @@ impl Trigger {
                 }
             }
             Trigger::Inbound { note, .. } => format!("File {note}"),
-            Trigger::SchedulePrompt { text, .. } => one_line(text, 100),
+            Trigger::SchedulePrompt { text, .. } => format!("Scheduled: {}", crate::ledger::short_title(text)),
             Trigger::Idle { why, .. } => format!("Idle pass ({why})"),
         }
     }
@@ -259,7 +282,7 @@ impl Trigger {
         dossiers: &[crate::evidence::Dossier],
     ) -> String {
         match self {
-            Trigger::UserSignal { topic, urgency, conversation, gathered, focus } => {
+            Trigger::UserSignal { urgency, conversation, gathered, focus, .. } => {
                 let where_line =
                     focus.as_ref().map(|focus| format!("\nWhere the user is: {focus}")).unwrap_or_default();
                 let gathered_block = if gathered.trim().is_empty() {
@@ -270,7 +293,6 @@ impl Trigger {
                 prompts.render(
                     "principal-user-signal",
                     &[
-                        ("topic", topic.as_str()),
                         ("urgency", urgency.as_str()),
                         ("where_line", &where_line),
                         ("conversation", conversation.trim()),
@@ -335,6 +357,23 @@ pub struct Stimulus {
     pub ask_user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_ref: Option<String>,
+    /// The ledger tasks (`t-...`) it tells of, filled in by the harness (decision D114): their
+    /// reports and evidence open beneath chat's message.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
+    /// Notes, files, and links the Principal attached.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactRef>,
+}
+
+/// A note, file, or link beneath chat's message (decision D114).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArtifactRef {
+    /// `vault`, `file`, or `url`.
+    pub kind: String,
+    pub label: String,
+    pub target: String,
 }
 
 /// An activation as the status and the board show it.
@@ -390,7 +429,7 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn one_line(text: &str, chars: usize) -> String {
+pub(crate) fn one_line(text: &str, chars: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= chars { line } else { format!("{}…", line.chars().take(chars).collect::<String>()) }
 }

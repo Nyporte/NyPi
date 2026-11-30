@@ -70,13 +70,16 @@ fn the_owners_request_is_briefed_with_its_plan_notes_memories_and_assets() {
         .unwrap();
     let dmn = nypi_core::dmn::DmnSettings::default();
     let sources = Sources { paths: &paths, vault: Some(&vault), valve: Some(&valve), dmn: &dmn };
-    let trigger = Trigger::UserSignal {
-        topic: "When does the Atlas contract renew, and is the shop's checkout ready?".into(),
-        urgency: "normal".into(),
-        conversation: "Owner: when does atlas renew?".into(),
-        gathered: String::new(),
-        focus: None,
-    };
+    // The pack is looked up by the user's own words (decision D114), not by the line-long topic.
+    let trigger = Trigger::user_signal(
+        "When does the Atlas contract renew, and is the shop's checkout ready?",
+        "normal",
+        "Owner: when does atlas renew?".into(),
+        String::new(),
+        None,
+    );
+    let Trigger::UserSignal { topic, .. } = &trigger else { unreachable!() };
+    assert!(topic.chars().count() <= 81, "{topic}");
     let briefed = pack(&sources, &trigger, &[], chrono::Utc::now());
     let kinds: Vec<&str> = briefed.items.iter().map(|item| item.kind.as_str()).collect();
     assert_eq!(kinds, ["plan", "entity", "entity", "memory", "asset"], "{briefed:#?}");

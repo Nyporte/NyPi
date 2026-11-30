@@ -1,47 +1,96 @@
 // One turn of the conversation: the user's words on the right with where they spoke from, Lucia's
-// on the left as written (an update the Principal had her give is marked, and its `[tN]` citations
-// open the cited tool call in the drawer), and its trace card.
+// on the left as written (an update the Principal had her give is marked; a lookup that follows a
+// reply is a second bubble under it, decision D114), the chips of what the reply points at, and its
+// trace card. Older replies' `[tN]` citations still open the cited tool call in the drawer.
 import clsx from "clsx";
-import { ArrowUpRight, MapPin, Sparkles } from "lucide-react";
-import { memo, useCallback } from "react";
+import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import type { ChatTurn, TraceSummary } from "@/api/types";
 import { clock } from "@/lib/format";
+import { endHandover, takeHandover } from "@/lib/pace";
+import { failureOf } from "@/lib/replies";
+import { usePacedText } from "@/lib/usePaced";
 import { useBoard } from "@/store";
-import { Markdown } from "@/components/Markdown";
+import { Markdown, StreamingMarkdown } from "@/components/Markdown";
 import { CopyButton } from "@/components/ui";
 import { InlineTrace } from "./InlineTrace";
+import { TurnAttachments } from "./TurnAttachments";
 
-export function UserBubble({ text, place, pending }: { text: string; place?: string | null; pending?: boolean }) {
+const STATUS_TEXT = { sending: "Sending…", sent: "Sent", unanswered: "Not answered: no chat model is set (Settings)" } as const;
+
+/** The user's words. `status`, for a message not yet in the conversation's record: how far it got. */
+export function UserBubble({ text, place, status }: { text: string; place?: string | null; status?: keyof typeof STATUS_TEXT }) {
   return (
     <div className="flex flex-col items-end">
-      <div className={clsx("max-w-[82%] whitespace-pre-wrap break-words rounded-[20px] rounded-br-[7px] bg-sunken px-4 py-2.5 text-[15px] leading-[1.55] text-ink", pending && "opacity-70")}>
+      <div
+        className={clsx(
+          "max-w-[82%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-sunken px-4 py-2.5 text-md leading-[1.55] text-ink transition-opacity duration-300",
+          status === "sending" && "opacity-70",
+        )}
+      >
         {text}
       </div>
-      {(place || pending) && (
+      {(place || status) && (
         <p className="mt-1.5 flex items-center gap-1.5 px-1 text-2xs text-ink-3">
           {place && (
-            <span className="inline-flex items-center gap-1">
-              <MapPin className="h-3 w-3" />
-              {place}
+            <span className="inline-flex min-w-0 items-center gap-1">
+              <MapPin className="h-3 w-3 shrink-0" />
+              <span className="truncate">{place}</span>
             </span>
           )}
-          {pending && <span>Sending…</span>}
+          {place && status && <span aria-hidden>·</span>}
+          {status && <span className={clsx(status === "unanswered" && "text-warn")}>{STATUS_TEXT[status]}</span>}
         </p>
       )}
     </div>
   );
 }
 
-export const Turn = memo(function Turn({ turn, trace, highlight }: { turn: ChatTurn; trace?: TraceSummary; highlight?: boolean }) {
+function Failure({ what, why }: { what: string; why: string }) {
+  return (
+    <div className="flex gap-2.5 rounded-md border border-warn/25 bg-warn/[0.06] px-3.5 py-2.5 text-sm" role="note">
+      <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
+      <div className="min-w-0">
+        <p className="font-medium text-ink">{what}: your message went to the Principal as you wrote it.</p>
+        <p className="mt-0.5 break-words text-xs text-ink-3">{why}</p>
+      </div>
+    </div>
+  );
+}
+
+export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater }: {
+  turn: ChatTurn;
+  trace?: TraceSummary;
+  highlight?: boolean;
+  /** A lookup straight after its own reply: drawn close beneath that reply's bubble. */
+  followUp?: boolean;
+  /** Its trace card is shown on the lookup that follows it instead. */
+  hideTrace?: boolean;
+  /** A lookup follows it: an empty first reply is not "no reply". */
+  answeredLater?: boolean;
+}) {
   const inspect = useBoard((s) => s.inspect);
   const onCite = useCallback((ref: string) => inspect({ kind: "cite", ref, turn }), [inspect, turn]);
   const update = turn.origin === "principalStimulus";
-  const showTrace = !!trace && (turn.toolCalls.length > 0 || turn.signals.length > 0 || trace.planes.length > 1);
+  const failure = failureOf(turn.replyText);
+  const lookup = turn.origin === "chatLookup";
+  const showTrace = !!trace && !hideTrace && (turn.toolCalls.length > 0 || turn.signals.length > 0 || trace.planes.length > 1);
   if (turn.skipped && !turn.userText) return null;
   return (
-    <div id={`turn-${turn.turnId}`} className={clsx("scroll-mt-24 space-y-5 rounded-[18px] transition-[background-color,box-shadow] duration-700", highlight && "bg-accent/[0.04] shadow-[0_0_0_10px_rgb(var(--accent)/0.04)]")}>
+    <div
+      id={`turn-${turn.turnId}`}
+      className={clsx(
+        "scroll-mt-24 space-y-5 rounded-lg transition-[background-color,box-shadow] duration-700",
+        // 16px under its reply: the list's 36px gap, less 20.
+        followUp && "-mt-5",
+        highlight && "bg-accent/[0.04] shadow-[0_0_0_10px_rgb(var(--accent)/0.04)]",
+      )}
+    >
       {turn.origin === "userSay" && turn.userText && <UserBubble text={turn.userText} place={turn.focus} />}
+      {turn.origin === "userSay" && (turn.skipped || !turn.replyText) && !answeredLater && turn.signals.length === 0 && (
+        <p className="text-xs italic text-ink-3">{turn.skipped ? "Lucia had nothing to add." : "No reply was written for this message."}</p>
+      )}
       {!turn.skipped && turn.replyText && (
         <div className="group">
           <div className="mb-1.5 flex items-center gap-2 text-xs">
@@ -52,6 +101,12 @@ export const Turn = memo(function Turn({ turn, trace, highlight }: { turn: ChatT
                 Update
               </span>
             )}
+            {lookup && (
+              <span className="inline-flex items-center gap-1 text-2xs font-medium text-ink-3">
+                <Search className="h-2.5 w-2.5" />
+                Looked up
+              </span>
+            )}
             {update && turn.stimulus && (
               <Link to={`/activation/${encodeURIComponent(turn.stimulus.activation)}`} className="inline-flex items-center gap-0.5 text-2xs text-ink-3 hover:text-ink">
                 why
@@ -60,13 +115,14 @@ export const Turn = memo(function Turn({ turn, trace, highlight }: { turn: ChatT
             )}
             <span className="num text-ink-3">{clock(turn.at)}</span>
           </div>
-          <Markdown text={turn.replyText} onCite={onCite} />
+          {failure ? <Failure {...failure} /> : <ReplyText text={turn.replyText} onCite={onCite} />}
+          <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}
-          <div className="-ml-1.5 mt-1.5 flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100">
+          <div className="-ml-1.5 mt-1.5 flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100 hover-none:opacity-100">
             <CopyButton text={turn.replyText} />
             <button
               type="button"
-              className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-2xs font-medium text-ink-3 hover:bg-ink/[0.05] hover:text-ink"
+              className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-2xs font-medium text-ink-3 hover:bg-ink/[0.05] hover:text-ink"
               onClick={() => inspect({ kind: "turn", turn })}
             >
               How she answered
@@ -78,3 +134,26 @@ export const Turn = memo(function Turn({ turn, trace, highlight }: { turn: ChatT
     </div>
   );
 });
+
+/** A reply's text. The record of a reply still being revealed when it arrived goes on from where
+ * the reveal stood, at the same pace, its new words fading in, rather than showing the rest at once
+ * (lib/pace.ts). Once the last word has faded in, it is the plain reply with its citations. */
+function ReplyText({ text, onCite }: { text: string; onCite: (ref: string) => void }) {
+  const [from] = useState(() => takeHandover(text));
+  const [settled, setSettled] = useState(from === null);
+  if (settled || from === null) return <Markdown text={text} onCite={onCite} />;
+  return <PacedReply text={text} from={from} onSettled={() => setSettled(true)} />;
+}
+
+function PacedReply({ text, from, onSettled }: { text: string; from: number; onSettled: () => void }) {
+  const shown = usePacedText(text, true, from);
+  const whole = shown.length >= text.length;
+  useEffect(() => {
+    if (!whole) return;
+    endHandover();
+    // After the last word's fade (index.css `.word`).
+    const timer = window.setTimeout(onSettled, 800);
+    return () => window.clearTimeout(timer);
+  }, [whole, onSettled]);
+  return <StreamingMarkdown text={shown} from={from} />;
+}

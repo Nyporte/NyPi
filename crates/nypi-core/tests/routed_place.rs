@@ -263,10 +263,12 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
         FauxResponse::tool_call("r1", "read", json!({ "path": "notes.txt" })),
         FauxResponse::text("Done: read the notes."),
     ]);
+    // The first reply promises a look; the lookup reads where the owner is and hands the
+    // summary up (decision D114).
     let chat_model = FauxProvider::new(vec![
+        FauxResponse::text("Let me read them.\n[[LOOKUP]]"),
         FauxResponse::tool_call("c0", "read", json!({ "path": "notes.txt" })),
-        FauxResponse::tool_call("c1", "signal_principal", json!({ "topic": "Summarize what notes.txt holds" })),
-        FauxResponse::text("They say where you are; I'll have them summarized."),
+        FauxResponse::text("They say where you are; I'll have them summarized.\n[[PRINCIPAL]]"),
     ]);
     let principal_model = FauxProvider::new(vec![
         FauxResponse::tool_call("p1", "start_task", json!({ "instruction": "Read notes.txt and say what it holds." })),
@@ -301,11 +303,13 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
     };
     assert!(results(&outcome)[0].0.contains("from where the owner is"), "{:?}", results(&outcome));
     // Chat read the file where the owner is, itself.
-    let read = format!("{:?}", chat_model.requests()[1].messages.last().unwrap());
+    let read = format!("{:?}", chat_model.requests()[2].messages.last().unwrap());
     assert!(read.contains("from where the owner is"), "{read}");
     // Both are told where the owner is, so the Principal can send a task elsewhere on purpose.
-    let asked = &chat_model.requests()[0].system_prompt;
+    // Chat's is in the status its turn's message carries (decision D113).
+    let asked = format!("{:?}", chat_model.requests()[0].messages.last().unwrap());
     assert!(asked.contains("## Where") && asked.contains(&other.path().display().to_string()), "{asked}");
+    assert!(!chat_model.requests()[0].system_prompt.contains(&other.path().display().to_string()));
     // The Principal's is in its activation's situational radar: its system prompt stays the same.
     let decided = format!("{:?}", principal_model.requests()[0].messages[0]);
     assert!(decided.contains("## Where") && decided.contains(&other.path().display().to_string()), "{decided}");

@@ -3,7 +3,7 @@
 import { lazy, Suspense, useEffect } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { hello } from "./api/client";
-import { openRootStream, refresh } from "./api/live";
+import { openRootStream } from "./api/live";
 import { Shell } from "./components/shell/Shell";
 import { legacyRedirect } from "./lib/routes";
 import { useBoard } from "./store";
@@ -25,8 +25,8 @@ function Later({ children }: { children: React.ReactNode }) {
 
 function useRootStream() {
   useEffect(() => {
+    // The stream opens with the home screen, the flights, and the conversation: no separate read.
     void hello();
-    void refresh();
     return openRootStream();
   }, []);
 }
@@ -46,7 +46,8 @@ function useGlobalKeys() {
         } else board.drawerSend({ type: "toggle" });
         return;
       }
-      if (e.key === "Escape" && board.drawer.open && board.drawer.mode === "inspector" && !e.defaultPrevented) {
+      // Esc belongs to whatever is open inside the page first (a picker, a dialog): those stop it.
+      if (e.key === "Escape" && board.drawer.open && !e.defaultPrevented && !typing) {
         board.drawerSend({ type: "escape" });
         return;
       }

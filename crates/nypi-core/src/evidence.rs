@@ -7,6 +7,7 @@
 //! any step in full with `inspect_task_evidence`, from the same session file, in process.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use nypi_ai::{Message, text_of};
 use serde_json::Value;
@@ -120,18 +121,56 @@ fn duration(ms: u64) -> String {
     if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
 }
 
-/// Every message of a session file, in the order written, compacted ones included.
-fn messages(session: &Path) -> Vec<Message> {
-    let Ok(store) = crate::session::SessionStore::open(session) else { return Vec::new() };
-    store
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            crate::session::Entry::Message { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect()
+/// Every message of a session file, in the order written, compacted ones included. Read once
+/// for each state of the file (decision D120): the chat view, the trace list, telemetry, a
+/// task's story, and the Principal's review all ask for the same sessions, some of them
+/// megabytes, and a finished task's session never changes.
+fn messages(session: &Path) -> Arc<Vec<Message>> {
+    let stamp = std::fs::metadata(session).ok().map(|meta| (meta.len(), meta.modified().ok()));
+    let Some((length, modified)) = stamp else { return Arc::default() };
+    let mut cache = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(at) =
+        cache.iter().position(|kept| kept.path == session && kept.length == length && kept.modified == modified)
+    {
+        let kept = cache.remove(at);
+        let messages = kept.messages.clone();
+        cache.push(kept);
+        return messages;
+    }
+    drop(cache);
+    let Ok(store) = crate::session::SessionStore::open(session) else { return Arc::default() };
+    let messages: Arc<Vec<Message>> = Arc::new(
+        store
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::session::Entry::Message { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect(),
+    );
+    let mut cache = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|kept| kept.path != session);
+    cache.push(KeptSession { path: session.to_path_buf(), length, modified, messages: messages.clone() });
+    // The most recently used first to stay, within a budget of source bytes.
+    let mut total: u64 = cache.iter().map(|kept| kept.length).sum();
+    while total > SESSION_CACHE_BYTES && cache.len() > 1 {
+        total -= cache.remove(0).length;
+    }
+    messages
 }
+
+/// How much session source the cache above may stand for.
+const SESSION_CACHE_BYTES: u64 = 48 * 1024 * 1024;
+
+struct KeptSession {
+    path: std::path::PathBuf,
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    messages: Arc<Vec<Message>>,
+}
+
+static SESSIONS: std::sync::LazyLock<std::sync::Mutex<Vec<KeptSession>>> = std::sync::LazyLock::new(Default::default);
 
 /// Every referenced tool call of a session, in order.
 pub fn session_steps(session: &Path) -> Vec<Step> {

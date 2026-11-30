@@ -137,17 +137,22 @@ mod tests {
                         let read = stream.read(&mut request).await.unwrap();
                         let request = String::from_utf8_lossy(&request[..read]).to_string();
                         let id = if request.contains("\"id\":1") { 1 } else { 2 };
-                        if id == 1 {
-                            second_arrived.notified().await;
-                        } else {
-                            second_arrived.notify_one();
-                        }
                         let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
                         let answer = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        stream.write_all(answer.as_bytes()).await.unwrap();
+                        // The first call is answered only after the second has been, so the order
+                        // the answers come back in says the first did not hold up the second.
+                        if id == 1 {
+                            second_arrived.notified().await;
+                            stream.write_all(answer.as_bytes()).await.unwrap();
+                        } else {
+                            stream.write_all(answer.as_bytes()).await.unwrap();
+                            stream.shutdown().await.unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            second_arrived.notify_one();
+                        }
                     });
                 }
             }

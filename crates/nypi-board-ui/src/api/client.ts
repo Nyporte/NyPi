@@ -7,7 +7,9 @@ export class Locked extends Error {}
 export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, { credentials: "same-origin", signal, headers: { accept: "application/json" } });
   if (response.status === 401) {
-    useBoard.getState().setLocked(true);
+    // One refused read is not yet a locked board (a restart mid-request): the greeting decides.
+    if (path !== "/api/hello") void confirmLocked();
+    else useBoard.getState().setLocked(true);
     throw new Locked("locked");
   }
   if (!response.ok) {
@@ -23,6 +25,19 @@ export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return (await response.json()) as T;
 }
 
+let confirming: Promise<void> | null = null;
+
+/** Ask the board who we are: a 401 there too means the page really is locked out. */
+function confirmLocked(): Promise<void> {
+  confirming ??= hello().finally(() => {
+    confirming = null;
+  });
+  return confirming;
+}
+
+/** How long an action may take before the page says the board did not answer. */
+const ACTION_MS = 20_000;
+
 /** Learn the CSRF value actions must carry. */
 export async function hello(): Promise<void> {
   try {
@@ -34,27 +49,42 @@ export async function hello(): Promise<void> {
   }
 }
 
-/** Send an action. The result shows as a toast unless `quiet`; the promise says whether it worked. */
-export async function act(action: Action, opts: { quiet?: boolean; done?: string } = {}): Promise<ActionResult> {
+/** Send an action. The result shows as a toast unless `quiet` (a failure still shows) or `silent`
+ * (nothing shows: a signal, like typing, that the user did not ask for); the promise says whether
+ * it worked. */
+export async function act(action: Action, opts: { quiet?: boolean; silent?: boolean; done?: string } = {}): Promise<ActionResult> {
   const board = useBoard.getState();
   if (!board.csrf) await hello();
-  let result: ActionResult;
+  let result = await post(action);
+  // A stale CSRF value (the board restarted): learn the new one and send the action again, once.
+  if (!result.ok && result.message.startsWith("Reload")) {
+    await hello();
+    result = await post(action);
+  }
+  if (!opts.silent && (!opts.quiet || !result.ok)) board.toast(result.ok, result.ok && opts.done ? opts.done : result.message || (result.ok ? "Done" : "That did not work"));
+  return result;
+}
+
+async function post(action: Action): Promise<ActionResult> {
+  const abort = new AbortController();
+  const timer = window.setTimeout(() => abort.abort(), ACTION_MS);
   try {
     const response = await fetch("/api/action", {
       method: "POST",
       credentials: "same-origin",
+      signal: abort.signal,
       headers: { "content-type": "application/json", "x-board-csrf": useBoard.getState().csrf },
       body: JSON.stringify(action),
     });
-    if (response.status === 401) board.setLocked(true);
-    result = (await response.json()) as ActionResult;
+    if (response.status === 401) void confirmLocked();
+    const body = (await response.json().catch(() => null)) as Partial<ActionResult> | null;
+    return { ...body, ok: !!body?.ok && response.ok, message: body?.message ?? (response.ok ? "" : `${response.status} ${response.statusText}`) } as ActionResult;
   } catch (error) {
-    result = { ok: false, message: `The board did not answer: ${error instanceof Error ? error.message : error}` };
+    const why = abort.signal.aborted ? `no answer in ${ACTION_MS / 1000} s` : error instanceof Error ? error.message : String(error);
+    return { ok: false, message: `The board did not answer: ${why}` };
+  } finally {
+    window.clearTimeout(timer);
   }
-  // A stale CSRF value (the board restarted) is fixed by asking again.
-  if (!result.ok && result.message.startsWith("Reload")) void hello();
-  if (!opts.quiet || !result.ok) board.toast(result.ok, result.ok && opts.done ? opts.done : result.message || (result.ok ? "Done" : "That did not work"));
-  return result;
 }
 
 export const enc = encodeURIComponent;

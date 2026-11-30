@@ -17,8 +17,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub fn append(path: &Path, event: &impl serde::Serialize) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(event).map_err(std::io::Error::other)?;
-    line.push(b'\n');
+    append_all(path, std::slice::from_ref(event))
+}
+
+/// Several events as one write and one sync: a sync on this Mac costs milliseconds, and events
+/// written together (a task's start, a turn's recalls) need not pay it for each line.
+pub fn append_all<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut line = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut line, event).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

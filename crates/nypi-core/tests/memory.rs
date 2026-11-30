@@ -187,7 +187,7 @@ async fn slow_embeddings(delay: std::time::Duration) -> String {
 
 fn slow_memory_tool(store: &std::sync::Arc<MemoryStore>, base_url: String) -> nypi_core::tools::memory::MemoryTool {
     use nypi_ai::embeddings::{Embedder, Embeddings, RemoteEmbedder};
-    let embedder = Embedder::Remote(RemoteEmbedder { base_url, model: "e".into(), api_key: None });
+    let embedder = Embedder::Remote(RemoteEmbedder::new(base_url, "e", None));
     nypi_core::tools::memory::MemoryTool {
         store: store.clone(),
         embeddings: Some(std::sync::Arc::new(Embeddings::new(vec![embedder]).unwrap())),

@@ -109,7 +109,15 @@ impl Tool for MemoryTool {
             "recall" => {
                 let Some(query) = text("query") else { return Ok(ToolOutput::error("recall needs a `query`")) };
                 let limit = args["limit"].as_u64().map_or(DEFAULT_RECALL, |n| n as usize).clamp(1, MAX_RECALL);
-                let (vector, note) = self.embed(&query, EmbedKind::Query).await;
+                // A lookup of chat's waits briefly, then matches by words (decision D114).
+                let wait = args[nypi_vault::tools::QUERY_WAIT_ARG].as_u64().map(std::time::Duration::from_millis);
+                let (vector, note) = match wait {
+                    Some(wait) => match tokio::time::timeout(wait, self.embed(&query, EmbedKind::Query)).await {
+                        Ok(embedded) => embedded,
+                        Err(_) => (None, Some("embedding took too long".to_string())),
+                    },
+                    None => self.embed(&query, EmbedKind::Query).await,
+                };
                 let query_embedding = vector.as_ref().map(|(model, v)| (model.as_str(), v.as_slice()));
                 let hits = self.store.search(&query, limit, query_embedding, &self.weights);
                 let mut out = render(&hits);

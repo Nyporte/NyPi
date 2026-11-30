@@ -15,8 +15,8 @@ const KIND_TONE: Record<string, string> = {
 function Item({ item }: { item: BriefingItemView }) {
   const [open, setOpen] = useState(false);
   return (
-    <li className="rounded-[10px] border bg-raised">
-      <button type="button" className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left" onClick={() => setOpen((o) => !o)}>
+    <li className="rounded-md border bg-raised">
+      <button type="button" className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
         <span className={`tag mt-px shrink-0 ${KIND_TONE[item.kind] ?? ""}`}>{item.kind}</span>
         <span className="min-w-0 flex-1">
           <span className="block text-sm font-medium text-ink">{item.title}</span>

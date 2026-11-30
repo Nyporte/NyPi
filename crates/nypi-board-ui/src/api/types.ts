@@ -92,9 +92,9 @@ export function inboxKey(item: InboxItem): string {
     case "approval":
       return `approval:${item.id}`;
     case "blocked":
-      return `blocked:${item.task.id}`;
+      return `blocked:${item.task.id}@${item.since}`;
     case "stuck":
-      return `stuck:${item.task.id}`;
+      return `stuck:${item.task.id}@${item.since}`;
     case "alert":
       return `alert:${item.key}`;
     case "join":
@@ -288,6 +288,7 @@ export type Action =
   | { action: "message"; process: string; text: string }
   | { action: "acknowledge"; key: string }
   | { action: "say"; text: string; device?: string; folder?: string }
+  | { action: "typing"; text: string }
   | { action: "admit"; code: string; execOnly: boolean }
   | { action: "refuse"; code: string }
   | { action: "setModel"; key: string; model: string | null }
@@ -413,8 +414,12 @@ export interface ChatView {
 export interface ChatTurn {
   turnId: string;
   at: string;
-  /** `userSay` or `principalStimulus`. */
+  /** `userSay`, `chatLookup` (D114: the lookup that follows a reply), or `principalStimulus`. */
   origin: string;
+  /** A `chatLookup` turn's `userSay` turn. */
+  parentTurnId: string | null;
+  /** Milliseconds to the first character the user saw (D114); 0 before. */
+  ttftMs: number;
   focus: string | null;
   userText: string | null;
   stimulus: StimulusView | null;
@@ -433,7 +438,17 @@ export interface ChatTurn {
   cacheWriteTokens: number;
   outputTokens: number;
   traceId: string | null;
+  /** What opens beneath the reply (D114). */
+  attachments: TurnAttachment[];
 }
+
+/** One thing beneath a chat reply that opens in the inspector (D114). */
+export type TurnAttachment =
+  | { kind: "report"; taskId: string; title: string; hasReportMd: boolean; chars: number }
+  | { kind: "evidence"; taskId: string; verified: number; unknown: number; changes: number; uncheckedChange: boolean }
+  | { kind: "vaultNote"; path: string; label: string }
+  | { kind: "artifact"; artifactKind: string; label: string; target: string }
+  | { kind: "lookups"; count: number; tools: string[]; errors: number; timedOut: number };
 
 export interface StimulusView {
   activation: string;
@@ -442,6 +457,16 @@ export interface StimulusView {
   mustConvey: string[];
   askUser: string | null;
   vaultRef: string | null;
+  /** The ledger tasks it tells of (D114). */
+  taskIds: string[];
+  artifacts: ArtifactView[];
+}
+
+/** A note, file, or link the Principal attached. `kind`: `vault`, `file`, or `url`. */
+export interface ArtifactView {
+  kind: string;
+  label: string;
+  target: string;
 }
 
 export interface ChatToolCall {

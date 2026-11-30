@@ -278,8 +278,8 @@ impl AcpWorker {
 /// How one prompt ended.
 enum Ended {
     /// The connection was gone before anything came back on it (the harness had ended between
-    /// turns): the prompt may be sent again on a new session (decision D111).
-    Lost,
+    /// turns): the prompt may be sent again on a new session (decision D111). Carries why, scrubbed.
+    Lost(String),
     /// The agent did not end its turn when told to stop: the session is let go.
     Unresponsive,
     /// The agent finished its turn, or stopped at the user's request.
@@ -308,11 +308,11 @@ impl ExternalLoop for AcpWorker {
             }
             let Some(session) = live.as_mut() else { break };
             let ended = self.prompt(session, &text, &mut turn).await;
-            if matches!(ended, Ended::Lost) {
+            if let Ended::Lost(why) = &ended {
                 // Its harness ended since the last turn: once, a new session takes the prompt.
                 *live = None;
                 let opened = match reopened {
-                    true => Err(format!("{} stopped", self.setup.agent)),
+                    true => Err(why.clone()),
                     false => tokio::time::timeout(self.setup.startup_timeout, self.open())
                         .await
                         .unwrap_or_else(|_| Err(format!("{} did not start again in time", self.setup.agent))),
@@ -406,8 +406,11 @@ impl AcpWorker {
                     break Err(format!("{} did not stop within {} s of being asked to", self.setup.agent, CANCEL_GRACE.as_secs()));
                 }
                 done = &mut answer => {
+                    let task_lost = done.is_err();
                     let done = done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
-                    lost = done.is_err();
+                    // An error from a live agent (sign-in, quota, bad params) is its answer, not a
+                    // lost connection: sending it again on a new session would not change it.
+                    lost = task_lost || (done.is_err() && !client.is_alive());
                     break done;
                 }
                 incoming = session.incoming.recv() => match incoming {
@@ -453,8 +456,13 @@ impl AcpWorker {
         tr.abort_open_tools(turn, &self.scrubber);
         let aborted = turn.cancel.is_cancelled();
         // Gone before a word came back: nothing of this prompt happened, and it may go again.
-        if result.is_err() && lost && !heard && !aborted && tr.is_untouched() {
-            return Ended::Lost;
+        if let Err(error) = &result
+            && lost
+            && !heard
+            && !aborted
+            && tr.is_untouched()
+        {
+            return Ended::Lost(self.scrubber.scrub(error));
         }
         match result {
             // Stopped by the user is how it ended, even when the agent was slow to stop.

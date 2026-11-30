@@ -75,12 +75,34 @@ pub(super) struct Touched {
     pub(super) stores_changed: bool,
     /// `conclude_activation`: the disposition and why.
     pub(super) concluded: Option<(String, String)>,
+    /// The headlines it had chat tell the user, and the tasks it started (`t-… (name)`): its
+    /// summary when it ended on a tool's call with nothing more to say (decision D113).
+    pub(super) headlines: Vec<String>,
+    pub(super) started: Vec<String>,
+    /// The ledger tasks (`t-...`) it reviewed or started, which what it has chat tell the user
+    /// names (decision D114).
+    pub(super) ledger_tasks: Vec<String>,
 }
 
 impl Touched {
     /// Whether it disposed of what woke it.
     pub(super) fn disposed(&self) -> bool {
         self.stimulated || self.tasks_acted || self.stores_changed || self.concluded.is_some()
+    }
+
+    /// What it did, in a line, for an activation that ended without a closing reply.
+    pub(super) fn summary(&self) -> Option<String> {
+        if let Some((disposition, reason)) = &self.concluded {
+            return Some(format!("{disposition}: {reason}"));
+        }
+        let mut parts = Vec::new();
+        if !self.headlines.is_empty() {
+            parts.push(format!("Told the user: {}", self.headlines.join("; ")));
+        }
+        if !self.started.is_empty() {
+            parts.push(format!("Started {}", self.started.join(", ")));
+        }
+        (!parts.is_empty()).then(|| format!("{}.", parts.join(". ")))
     }
 
     pub(super) fn disposition(&self) -> String {
@@ -129,7 +151,11 @@ impl Activation {
         // A review is about its task from the start.
         let work: Arc<Mutex<Touched>> = Arc::default();
         for settled in wake.trigger.settled_tasks() {
-            work.lock().unwrap().tasks.push(settled.task.clone());
+            let mut work = work.lock().unwrap();
+            work.tasks.push(settled.task.clone());
+            if !work.ledger_tasks.contains(&settled.ledger_task) {
+                work.ledger_tasks.push(settled.ledger_task.clone());
+            }
         }
         Activation {
             priority: wake.trigger.priority(),
@@ -253,14 +279,16 @@ impl Runner {
         };
         let answer = self.parts.scrubber.scrub(report.as_deref().unwrap_or(&settled.answer).trim());
         let cut = answer.chars().count() > crate::evidence::REPORT_CHARS;
+        // The whole report and its evidence open beneath chat's message (decision D114).
         let mut must_convey = vec![if cut {
             format!("{}… [cut]", answer.chars().take(crate::evidence::REPORT_CHARS).collect::<String>())
         } else {
             answer
         }];
-        if cut {
-            must_convey.push(format!("The full report: nypi tasks show {}", settled.ledger_task));
-        }
+        let vault_ref = report
+            .as_ref()
+            .and(settled.workspace.as_deref())
+            .map(|workspace| format!("{workspace}/{}", crate::evidence::REPORT_FILE));
         if must_convey[0].trim().is_empty() {
             must_convey[0] = format!("The task finished: {}", self.parts.scrubber.scrub(&settled.status));
         }
@@ -272,7 +300,9 @@ impl Runner {
             headline: headline.clone(),
             must_convey,
             ask_user: None,
-            vault_ref: None,
+            vault_ref,
+            task_ids: vec![settled.ledger_task.clone()],
+            artifacts: Vec::new(),
         });
         (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
         let decision = Decision {
@@ -372,19 +402,24 @@ impl Runner {
         });
     }
 
-    /// What runs next: a waiting one of higher priority than the top of the suspended stack,
-    /// else that top, else the first waiting. A settlement taken from the queue takes the
-    /// waiting settlements that go with it along, as one review (decision D87).
+    /// What runs next: a waiting one of higher priority than the top of the suspended stack (or
+    /// an urgent interrupt at the same priority, which suspended that top), else that top, else
+    /// the first waiting. A settlement taken from the queue takes the waiting settlements that go
+    /// with it along, as one review (decision D87).
     pub(super) fn next(&mut self) -> Option<Activation> {
-        let waiting = self.queued.first().map(|activation| activation.priority);
-        let top = self.suspended.last().map(|activation| activation.priority);
-        let first = match (waiting, top) {
-            (Some(waiting), Some(top)) if waiting < top => self.queued.remove(0),
-            (_, Some(_)) => return self.suspended.pop(),
-            (Some(_), None) => self.queued.remove(0),
-            (None, None) => return None,
+        let take_queued = match (self.queued.first(), self.suspended.last()) {
+            (Some(waiting), Some(top)) => {
+                waiting.priority < top.priority || (waiting.priority == top.priority && waiting.trigger.urgent())
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
         };
-        Some(self.coalesce(first))
+        if take_queued {
+            let first = self.queued.remove(0);
+            Some(self.coalesce(first))
+        } else {
+            self.suspended.pop()
+        }
     }
 
     pub(super) fn coalesce(&mut self, mut first: Activation) -> Activation {
@@ -857,8 +892,9 @@ impl Runner {
 
     /// Put a wake ahead of everything waiting.
     pub(super) fn queued_front(&mut self, wake: Wake) {
+        let id = wake.id.clone();
         self.enqueue(wake);
-        if let Some(at) = self.queued.iter().position(|waiting| waiting.priority == Priority::P0) {
+        if let Some(at) = self.queued.iter().position(|waiting| waiting.id == id) {
             let first = self.queued.remove(at);
             self.queued.insert(0, first);
         }
@@ -868,8 +904,9 @@ impl Runner {
         let topic = wake.trigger.topic();
         let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let text = match &wake.trigger {
-            Trigger::UserSignal { conversation, .. } => prompts
-                .render("principal-user-join", &[("topic", topic.as_str()), ("conversation", conversation.trim())]),
+            Trigger::UserSignal { conversation, .. } => {
+                prompts.render("principal-user-join", &[("conversation", conversation.trim())])
+            }
             other => other.message(&prompts, self.parts.max_rounds, &[]),
         };
         handle.steer(Message::user_text(text));
@@ -924,16 +961,22 @@ impl Runner {
     /// sent back, or (when the review's model call `failed`) reviewed again or told as it stands.
     pub(super) fn finish(&mut self, activation: Activation, failed: Option<String>) {
         let failed = failed.map(|error| one_line(&self.logs.scrubber.scrub(&error), SUMMARY_CHARS));
+        // An activation a tool's call ended (decision D113) is summed up by that call's reply, or
+        // by what it did; an earlier reply ("let me look first") is not its summary.
+        let ended_on_call = matches!(activation.messages.last(), Some(Message::ToolResult(_)));
         let summary = activation
             .messages
             .iter()
             .rev()
-            .find_map(|message| match message {
-                Message::Assistant(reply) if !reply.text().trim().is_empty() => Some(reply.text()),
+            .filter_map(|message| match message {
+                Message::Assistant(reply) => Some(reply.text()),
                 _ => None,
             })
+            .take(if ended_on_call { 1 } else { usize::MAX })
+            .find(|text| !text.trim().is_empty())
             .map(|text| one_line(&text, SUMMARY_CHARS))
             .or_else(|| failed.as_ref().map(|error| format!("(the model's reply failed: {error})")))
+            .or_else(|| activation.work.lock().unwrap().summary().map(|text| one_line(&text, SUMMARY_CHARS)))
             .unwrap_or_else(|| "(no summary)".into());
         let (tasks, goals, stimulated, concluded, disposition) = {
             let work = activation.work.lock().unwrap();
@@ -1044,9 +1087,10 @@ impl Runner {
             if !answer.is_empty() {
                 must_convey.push(format!("What the worker reported: {answer}"));
             }
-            must_convey.push(format!("The full report: nypi tasks show {}", settled.ledger_task));
         }
         must_convey.push(format!("The Principal could not review it, twice: {error}"));
+        // Their reports and evidence open beneath chat's message (decision D114).
+        let task_ids = through.iter().map(|settled| settled.ledger_task.clone()).collect();
         (self.parts.stimulate)(Stimulus {
             activation: activation.id.clone(),
             kind: "update".into(),
@@ -1054,6 +1098,8 @@ impl Runner {
             must_convey,
             ask_user: None,
             vault_ref: None,
+            task_ids,
+            artifacts: Vec::new(),
         });
         for settled in through {
             self.parts.pool.release(&settled.task);

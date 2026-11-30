@@ -5,7 +5,9 @@
 //! the call returns. A failure is a result the model reads, never a panic.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nypi_agent::{Tool, ToolContext, ToolOutput};
@@ -19,9 +21,17 @@ use crate::vault::{Vault, VaultError, WriteMode};
 
 const DEFAULT_HITS: usize = 6;
 const MAX_HITS: usize = 20;
-/// Chunks embedded on the way into one search, so a vault written to in bulk catches up over a
-/// few searches instead of holding one up.
-const EMBED_PER_SEARCH: usize = 24;
+/// Chunks embedded in the background after one search, so a vault written to in bulk catches
+/// up over a few searches; no search waits for it (decision D113).
+const EMBED_PER_SEARCH: usize = 64;
+/// Chunks sent in one embedding request: one round trip for a search's catch-up.
+const EMBED_BATCH: usize = 64;
+/// How long a search waits for its query's embedding before it ranks by words alone.
+const QUERY_EMBED_TIMEOUT: Duration = Duration::from_secs(3);
+/// A harness's own argument, never offered to a model, that shortens how long a search waits
+/// for its query's embedding, in milliseconds (chat's lookups, decision D114). It only ever
+/// shortens the wait.
+pub const QUERY_WAIT_ARG: &str = "queryWaitMs";
 
 /// Says why a file on this computer may not be read (a key file), or None when it may: the
 /// runtime's `Protected`, which this crate does not know.
@@ -32,6 +42,8 @@ pub struct VaultStore {
     vault: Vault,
     index: Mutex<VaultIndex>,
     embeddings: Option<Arc<Embeddings>>,
+    /// Set while a search's catch-up runs in the background, so searches do not stack them.
+    catching_up: AtomicBool,
 }
 
 impl VaultStore {
@@ -39,7 +51,7 @@ impl VaultStore {
     pub fn open(root: &Path, embeddings: Option<Arc<Embeddings>>) -> Result<Arc<VaultStore>, VaultError> {
         let vault = Vault::open(root)?;
         let index = Mutex::new(VaultIndex::open(&vault));
-        Ok(Arc::new(VaultStore { vault, index, embeddings }))
+        Ok(Arc::new(VaultStore { vault, index, embeddings, catching_up: AtomicBool::new(false) }))
     }
 
     pub fn vault(&self) -> &Vault {
@@ -77,7 +89,7 @@ impl VaultStore {
         };
         let Some(embeddings) = self.embeddings.as_ref().filter(|_| !todo.is_empty()) else { return 0 };
         let mut done = 0;
-        for batch in todo.chunks(8) {
+        for batch in todo.chunks(EMBED_BATCH) {
             let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
             // An embedding source that fails leaves the search to words; it is not the search's error.
             let Ok((model, vectors)) = embeddings.embed(&texts, EmbedKind::Document).await else { break };
@@ -94,15 +106,41 @@ impl VaultStore {
     }
 
     /// The best chunks for `query`, by meaning when an embedding source works and by words
-    /// either way, with the notes one link from the best hits brought along.
-    pub async fn search(&self, query: &str, limit: usize) -> Vec<VaultHit> {
-        self.catch_up(EMBED_PER_SEARCH).await;
+    /// either way, with the notes one link from the best hits brought along. It never waits on
+    /// the embedding of new notes, which runs in the background, nor longer than
+    /// `QUERY_EMBED_TIMEOUT` on the query's own: past that it ranks by words (decision D113).
+    pub async fn search(self: &Arc<Self>, query: &str, limit: usize) -> Vec<VaultHit> {
+        self.search_within(query, limit, QUERY_EMBED_TIMEOUT).await
+    }
+
+    /// `search`, waiting at most `wait` (and never more than `QUERY_EMBED_TIMEOUT`) for the
+    /// query's embedding.
+    pub async fn search_within(self: &Arc<Self>, query: &str, limit: usize, wait: Duration) -> Vec<VaultHit> {
+        let wait = wait.min(QUERY_EMBED_TIMEOUT);
+        self.index.lock().unwrap().refresh(&self.vault);
+        self.catch_up_in_background();
         let embedded = match &self.embeddings {
-            Some(embeddings) => embeddings.embed_one(query, EmbedKind::Query).await.ok(),
+            Some(embeddings) => tokio::time::timeout(wait, embeddings.embed_one(query, EmbedKind::Query))
+                .await
+                .ok()
+                .and_then(Result::ok),
             None => None,
         };
         let index = self.index.lock().unwrap();
         index.search(query, limit, embedded.as_ref().map(|(model, vector)| (model.as_str(), vector.as_slice())))
+    }
+
+    /// Embed what has no vector yet, at most `EMBED_PER_SEARCH` chunks, unless that is already
+    /// under way.
+    fn catch_up_in_background(self: &Arc<Self>) {
+        if self.embeddings.is_none() || self.catching_up.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let store = self.clone();
+        tokio::spawn(async move {
+            store.catch_up(EMBED_PER_SEARCH).await;
+            store.catching_up.store(false, Ordering::SeqCst);
+        });
     }
 
     /// The best chunks for `query` by words alone, each with its whole text and the notes one
@@ -270,7 +308,8 @@ impl Tool for VaultTool {
                     return Ok(ToolOutput::error("`query` must not be empty"));
                 };
                 let limit = args["limit"].as_u64().map_or(DEFAULT_HITS, |n| (n as usize).clamp(1, MAX_HITS));
-                let hits = store.search(&query, limit).await;
+                let wait = args[QUERY_WAIT_ARG].as_u64().map_or(QUERY_EMBED_TIMEOUT, Duration::from_millis);
+                let hits = store.search_within(&query, limit, wait).await;
                 if hits.is_empty() {
                     return Ok(ToolOutput::text("Nothing in the vault matches."));
                 }
@@ -497,5 +536,49 @@ impl Tool for AssetTool {
             }
             other => ToolOutput::error(format!("Unknown action: {other}")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nypi_ai::embeddings::{Embedder, RemoteEmbedder};
+
+    /// An embedding endpoint that takes every connection and never answers.
+    async fn stalling_endpoint() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        format!("http://{address}/v1")
+    }
+
+    /// A search answers by words within the query's few seconds when the embedding source
+    /// hangs: neither the catch-up of new notes nor the query's own embedding holds it up
+    /// (decision D113).
+    #[tokio::test]
+    async fn a_search_answers_by_words_when_embedding_hangs() {
+        let root = tempfile::tempdir().unwrap();
+        let embedder = Embedder::Remote(RemoteEmbedder::new(stalling_endpoint().await, "slow-embed", None));
+        let embeddings = Arc::new(Embeddings::new(vec![embedder]).unwrap());
+        let store = VaultStore::open(root.path(), Some(embeddings)).unwrap();
+        // A note that came in from outside the tools, so the search's catch-up has work to do.
+        std::fs::create_dir_all(root.path().join("30-entities")).unwrap();
+        std::fs::write(root.path().join("30-entities/atlas.md"), "# Atlas\nThe site runs on a Mac mini.\n").unwrap();
+
+        let began = std::time::Instant::now();
+        let hits = store.search("atlas site", 5).await;
+        let took = began.elapsed();
+        assert!(hits.iter().any(|hit| hit.path == "30-entities/atlas.md"), "{hits:?}");
+        assert!(took < QUERY_EMBED_TIMEOUT + Duration::from_millis(1500), "took {took:?}");
+        assert!(store.catching_up.load(Ordering::SeqCst), "the catch-up goes on in the background");
+        // A second search does not start another catch-up, and does not wait for the first.
+        let began = std::time::Instant::now();
+        assert!(!store.search("mac mini", 5).await.is_empty());
+        assert!(began.elapsed() < QUERY_EMBED_TIMEOUT + Duration::from_millis(1500));
     }
 }

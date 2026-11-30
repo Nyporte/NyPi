@@ -7,8 +7,14 @@
 //
 // The window is one surface: the title bar is transparent over the page (which keeps its top strip
 // free of controls in the app, `body.in-app`), the traffic lights sit at a unified toolbar's inset,
-// and the window and the web view are the page's own canvas colour, so nothing flashes white while
-// the page loads. The native views are a card on that canvas.
+// and the window is the page's own canvas colour. The web view is opaque (a transparent one is
+// blended with the window at every frame) and is shown only once its first page has loaded, so
+// nothing flashes white; a load cut short by the next one (the token link after a 401) is not that
+// first load. It is hidden while the window is closed or in the Dock, so the page's animations and
+// timers rest. A window only covered keeps its page: WebKit marks it hidden by itself when the
+// window is occluded, and a hidden view would leave Mission Control's and the Spaces bar's
+// pictures of the window blank and flash the canvas each time the window is uncovered. The native
+// views are a card on that canvas.
 import AppKit
 import WebKit
 
@@ -75,6 +81,10 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     private var log: NSTextView?
     /// The card's column, where buttons are added after a command.
     private var column: NSStackView?
+    /// The page, not a native card, is what the window shows.
+    private var showingPage = false
+    /// The page has loaded once: before that the window shows its own canvas.
+    private var pageLoaded = false
 
     /// How wide the native card's text runs.
     private let measure: CGFloat = 440
@@ -108,8 +118,6 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
-        // The page's own background shows through while it loads: no white flash in dark mode.
-        web.setValue(false, forKey: "drawsBackground")
         web.underPageBackgroundColor = Palette.canvas
         let content = NSView()
         window.contentView = content
@@ -135,6 +143,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             strip.heightAnchor.constraint(equalToConstant: titlebar),
         ])
         web.isHidden = true
+        native.isHidden = true
         if window.frame.origin == .zero { window.center() }
     }
 
@@ -142,6 +151,51 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func windowWillClose(_ notification: Notification) {
         closed()
+        DispatchQueue.main.async { [weak self] in self?.updatePage() }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) { updatePage() }
+    func windowDidDeminiaturize(_ notification: Notification) { updatePage() }
+    func windowDidBecomeKey(_ notification: Notification) { updatePage() }
+
+    /// Show the page only when it is what the window shows, it has loaded, and the window is open
+    /// and not in the Dock (covered is still open: see the top of this file); native views show
+    /// when the page is not what the window shows.
+    private func updatePage() {
+        let open = window.isVisible && !window.isMiniaturized
+        web.isHidden = !(showingPage && pageLoaded && open)
+        native.isHidden = showingPage
+    }
+
+    private func showPage() {
+        showingPage = true
+        updatePage()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if !pageLoaded {
+            pageLoaded = true
+            updatePage()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if !Self.superseded(error) { self.webView(webView, didFinish: navigation) }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if !Self.superseded(error) { self.webView(webView, didFinish: navigation) }
+    }
+
+    /// A load that did not fail but gave way: cancelled by the load after it, or stopped by this
+    /// window's own policy (the 401 answered through the token link). The page shows when the load
+    /// that took its place finishes; showing it now would show an empty, white view.
+    static func superseded(_ error: Error) -> Bool {
+        let error = error as NSError
+        let cancelled = error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled
+        // WebKitErrorFrameLoadInterruptedByPolicyChange: a response this window declined.
+        let interrupted = error.domain == "WebKitErrorDomain" && error.code == 102
+        return cancelled || interrupted
     }
 
     // MARK: The board's page
@@ -151,8 +205,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     func show(board: BoardAddress, path: String = "/") {
         let changed = address != board
         address = board
-        native.isHidden = true
-        web.isHidden = false
+        showPage()
         if changed || path != "/" || web.url == nil, let link = board.link(path) {
             web.load(URLRequest(url: link))
         }
@@ -160,8 +213,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func navigate(_ path: String) {
         guard let address, let link = address.link(path) else { return }
-        native.isHidden = true
-        web.isHidden = false
+        showPage()
         web.load(URLRequest(url: link))
     }
 
@@ -265,8 +317,8 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     /// Show `views` in a card in the middle of the window, top to bottom, aligned at the left.
     private func present(_ views: [NSView]) {
-        web.isHidden = true
-        native.isHidden = false
+        showingPage = false
+        updatePage()
         native.subviews.forEach { $0.removeFromSuperview() }
         log = nil
         let stack = NSStackView(views: views)
