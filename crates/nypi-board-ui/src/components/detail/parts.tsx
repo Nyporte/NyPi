@@ -122,7 +122,7 @@ export function UsageGrid({ model, ms, input, cacheRead, cacheWrite, output, dol
   output: number;
   dollars: number;
 }) {
-  const hit = cacheHit(input, cacheRead);
+  const hit = cacheHit(input, cacheRead, cacheWrite);
   const cells: [string, string, string?][] = [
     ["Input", tokens(input)],
     ["Cache read", tokens(cacheRead)],

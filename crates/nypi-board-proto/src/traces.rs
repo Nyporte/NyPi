@@ -30,10 +30,14 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// `cache_read / (input + cache_read)`, as a percentage; None when nothing was read in.
+    /// `cache_read / (input + cache_read + cache_write)`, as a percentage: the share of every
+    /// prompt token that was read from the cache; None when no prompt token was spent. The one
+    /// definition NyPi uses everywhere (decision D121, `nypi_core::read_model::cache_hit_pct`); this
+    /// crate depends on nothing of NyPi, so it is written here again, and a test of the board's
+    /// holds the two together.
     pub fn cache_hit_pct(&self) -> Option<f64> {
-        let read_in = self.input_tokens + self.cache_read_tokens;
-        (read_in > 0).then(|| self.cache_read_tokens as f64 * 100.0 / read_in as f64)
+        let prompt = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        (prompt > 0).then(|| self.cache_read_tokens as f64 * 100.0 / prompt as f64)
     }
 
     pub fn add(&mut self, other: &Usage) {

@@ -289,6 +289,7 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
+        reads: None,
     };
     let (chat, mut events) = chat::start(runtime, options).unwrap();
     chat.say_from("What do the notes say?", Some(Focus::here(other.path())));

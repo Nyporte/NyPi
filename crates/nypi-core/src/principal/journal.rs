@@ -40,6 +40,9 @@ pub struct Decision {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
+    /// The causal trace the activation was of (decision D121); None in lines written before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// `stores/decisions.jsonl`: what the Principal decided, in order. Read through a fold shared
@@ -99,6 +102,10 @@ pub enum ActivationEvent {
         priority: Priority,
         topic: String,
         trigger: Box<Trigger>,
+        /// The causal trace it is of (decision D121): the trace its trigger came from, else its
+        /// own id. None in logs written before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
     },
     Started {
         at: String,
@@ -223,6 +230,9 @@ pub struct ActivationLine {
     pub kind: String,
     pub topic: String,
     pub summary: String,
+    /// The causal trace the activation is of (decision D121); None in lines written before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// Every line of the index, oldest first.

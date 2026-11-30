@@ -1,13 +1,30 @@
-//! `nypi trace`: show recent pulses, or the causal chain and effects of one, read from the audit log.
+//! `nypi trace`: show recent pulses, or the causal chain and effects of one, read from the audit
+//! log; or the causal trace through the planes a chat turn, an activation, or a task is in, as
+//! the board and `inspect_system` read it (decision D121, `read_model::traces`).
 
 use nypi_core::config::Paths;
-use nypi_core::trace;
+use nypi_core::read_model::{ReadCache, pulses, traces};
 use serde_json::Value;
 
 pub fn run(paths: &Paths, id: Option<&str>, days: usize) -> anyhow::Result<i32> {
     let audit = paths.audit();
+    let reads = ReadCache::new();
+    // A turn, an activation, or a task: the trace it is in. A pulse id never starts so.
+    if let Some(id) = id.filter(|id| ["c-", "a-", "t-"].iter().any(|prefix| id.starts_with(prefix))) {
+        let since = chrono::Utc::now().timestamp_millis() - days as i64 * 86_400_000;
+        return Ok(match traces::describe(&reads, paths, Some(id), since, 1) {
+            Ok(text) => {
+                nypi_hub::outln!("{text}");
+                0
+            }
+            Err(error) => {
+                nypi_hub::errln!("{error}");
+                1
+            }
+        });
+    }
     let Some(id) = id else {
-        let pulses = trace::recent(&audit, days, 30);
+        let pulses = pulses::recent(&reads, &audit, days, 30);
         if pulses.is_empty() {
             nypi_hub::outln!("No pulses in the audit log of the last {days} days ({}).", audit.display());
         }
@@ -16,7 +33,7 @@ pub fn run(paths: &Paths, id: Option<&str>, days: usize) -> anyhow::Result<i32> 
         }
         return Ok(0);
     };
-    let Some(found) = trace::find(&audit, id, days) else {
+    let Some(found) = pulses::find(&reads, &audit, id, days) else {
         nypi_hub::errln!("No pulse {id} in the audit log of the last {days} days. Try a larger --days.");
         return Ok(1);
     };

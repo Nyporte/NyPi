@@ -21,7 +21,7 @@ use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
 use nypi_core::principal::{self, ActivationEvent, Decision, DecisionJournal};
 use nypi_vault::secrets::SecretScrubber;
 
-use super::kept::{Inputs, Kept};
+use nypi_core::read_model::{Inputs, ReadCache};
 
 /// Turns `/api/chat` sends at most.
 pub const CHAT_TURNS: usize = 200;
@@ -105,11 +105,17 @@ fn principal_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Pri
 /// `/api/chat` serves, kept, through `chat_view_shared`.
 #[cfg(test)]
 pub fn chat_view(paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
-    chat_view_reading(paths, settings, limit, &mut Inputs::default())
+    chat_view_reading(&ReadCache::new(), paths, settings, limit, &mut Inputs::default())
 }
 
 /// `/api/chat`'s turns, recording every file it reads.
-fn chat_view_reading(paths: &Paths, settings: &Settings, limit: usize, inputs: &mut Inputs) -> ChatView {
+fn chat_view_reading(
+    reads: &ReadCache,
+    paths: &Paths,
+    settings: &Settings,
+    limit: usize,
+    inputs: &mut Inputs,
+) -> ChatView {
     inputs.read(paths.chat_turns());
     let turns = nypi_core::chat::read_turns(paths);
     let from = turns.len().saturating_sub(limit);
@@ -121,7 +127,7 @@ fn chat_view_reading(paths: &Paths, settings: &Settings, limit: usize, inputs: &
     let turns = turns[from..]
         .iter()
         .map(|turn| ChatTurn {
-            attachments: attachments(paths, turn, &ledger, vault.as_ref(), inputs),
+            attachments: attachments(reads, paths, turn, &ledger, vault.as_ref(), inputs),
             ..chat_turn(turn)
         })
         .collect();
@@ -130,21 +136,21 @@ fn chat_view_reading(paths: &Paths, settings: &Settings, limit: usize, inputs: &
 
 /// The conversation with its attachments and its turns' traces (`chat_view`, then
 /// `traces::attach`), built once for each state of the files it is made from and shared by every
-/// page of the same home (decision D120): each open page rebuilt it on every turn, and on every
-/// connect. Those files are the conversation's, the ledger, the Principal's index, journal, and
-/// status (which the traces read), and each attached task's `report.md` and session, which a
-/// worker writes without the vault's index knowing.
-pub fn chat_view_shared(paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
-    static VIEWS: std::sync::LazyLock<Kept<ChatView>> = std::sync::LazyLock::new(|| Kept::new(8));
+/// page of the same home (decision D120), kept in the board's `ReadCache` (decision D121): each
+/// open page rebuilt it on every turn, and on every connect. Those files are the conversation's,
+/// the ledger, the Principal's index, journal, and status (which the traces read), and each
+/// attached task's `report.md` and session, which a worker writes without the vault's index
+/// knowing.
+pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
     // Whether the Principal's process lives decides what its saved status says, file unchanged.
     let alive = principal::saved_status(paths).is_some();
     let salt = format!("{limit}|{:?}|{alive}", settings.chat.model);
-    VIEWS
-        .get_or_build(&paths.home, "chat", &salt, |inputs| {
+    reads
+        .view(&paths.home, "chat", &salt, |inputs| {
             for file in [paths.activations_index(), paths.decisions(), paths.principal_status()] {
                 inputs.read(file);
             }
-            let mut view = chat_view_reading(paths, settings, limit, inputs);
+            let mut view = chat_view_reading(reads, paths, settings, limit, inputs);
             super::traces::attach(paths, settings, &mut view.turns);
             Some(view)
         })
@@ -155,6 +161,7 @@ pub fn chat_view_shared(paths: &Paths, settings: &Settings, limit: usize) -> Cha
 /// report and evidence of each task a stimulus tells of (for turns logged before D114, the
 /// tasks its activation started), its notes and artifacts, and the lookups the turn made.
 pub(super) fn attachments(
+    reads: &ReadCache,
     paths: &Paths,
     turn: &nypi_core::chat::TurnRecord,
     ledger: &BTreeMap<TaskId, TaskRecord>,
@@ -204,7 +211,9 @@ pub(super) fn attachments(
                     chars: u32::try_from(chars).unwrap_or(u32::MAX),
                 });
             }
-            if let Some(steps) = nypi_core::evidence::task_steps(paths, &id).filter(|steps| !steps.steps.is_empty()) {
+            if let Some(steps) =
+                nypi_core::evidence::task_steps(reads, paths, &id).filter(|steps| !steps.steps.is_empty())
+            {
                 let cited_in = format!("{}\n{}", report.as_deref().unwrap_or_default(), record.note);
                 let manifest = nypi_core::evidence::manifest(&steps, &cited_in);
                 let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -606,6 +615,7 @@ pub fn vault_note(paths: &Paths, relative: &str, scrubber: &SecretScrubber) -> O
 /// verdicts on its reports, each where it fell in the story. Every file it reads is recorded in
 /// `inputs` first, so a story kept for later (`web.rs`) is built again when one changes.
 pub fn task_extras(
+    reads: &ReadCache,
     paths: &Paths,
     task: &TaskRecord,
     detail: &mut TaskDetail,
@@ -647,7 +657,7 @@ pub fn task_extras(
     if let Some(session) = &task.session_path {
         inputs.read(session);
     }
-    if let Some(steps) = nypi_core::evidence::task_steps(paths, &task.id) {
+    if let Some(steps) = nypi_core::evidence::task_steps(reads, paths, &task.id) {
         let answer = detail
             .steps
             .iter()
@@ -851,18 +861,20 @@ mod tests {
         let evidence = |view: &ChatView| {
             view.turns[0].attachments.iter().any(|attachment| matches!(attachment, TurnAttachment::Evidence { .. }))
         };
-        let first = chat_view_shared(&one.paths, &settings, 50);
+        // One cache for both homes, as a board that served two would hold: views stay apart.
+        let reads = ReadCache::new();
+        let first = chat_view_shared(&reads, &one.paths, &settings, 50);
         assert_eq!(first.turns[0].reply_text, "Here is the report.");
         assert_eq!((report(&first), evidence(&first)), (Some(false), false));
-        assert_eq!(chat_view_shared(&two.paths, &settings, 50).turns[0].reply_text, "Another home.");
+        assert_eq!(chat_view_shared(&reads, &two.paths, &settings, 50).turns[0].reply_text, "Another home.");
         std::fs::create_dir_all(one.paths.vault().join("10-workspaces/tests")).unwrap();
         std::fs::write(one.paths.vault().join("10-workspaces/tests/report.md"), "The tests pass [t1].\n").unwrap();
-        let reported = chat_view_shared(&one.paths, &settings, 50);
+        let reported = chat_view_shared(&reads, &one.paths, &settings, 50);
         assert_eq!((report(&reported), evidence(&reported)), (Some(true), false));
         std::fs::copy(&written, later(&one)).unwrap();
-        let evidenced = chat_view_shared(&one.paths, &settings, 50);
+        let evidenced = chat_view_shared(&reads, &one.paths, &settings, 50);
         assert_eq!((report(&evidenced), evidence(&evidenced)), (Some(true), true));
-        let theirs = chat_view_shared(&two.paths, &settings, 50);
+        let theirs = chat_view_shared(&reads, &two.paths, &settings, 50);
         assert_eq!((report(&theirs), evidence(&theirs)), (Some(false), false), "the other home's view is its own");
     }
 

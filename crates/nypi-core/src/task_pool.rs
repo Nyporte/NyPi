@@ -63,6 +63,9 @@ pub struct TaskBrief {
     pub goal: Option<String>,
     /// The Principal's activation (`a-…`) that started it.
     pub spawned_by_activation: Option<String>,
+    /// The causal trace it is of (decision D121): the activation's that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     /// When the Principal reviews it (decision D87).
     #[serde(skip_serializing_if = "ReviewPolicy::is_immediate")]
     pub review_policy: ReviewPolicy,
@@ -132,6 +135,7 @@ impl TaskBrief {
             fresh_session: false,
             goal: self.goal.clone(),
             activation: self.spawned_by_activation.clone(),
+            trace_id: self.trace_id.clone(),
             thinking: self.thinking,
             lean: self.is_lean(),
             title: Some(self.name()),

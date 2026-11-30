@@ -7,13 +7,13 @@
 //! any step in full with `inspect_task_evidence`, from the same session file, in process.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use nypi_ai::{Message, text_of};
 use serde_json::Value;
 
 use crate::config::Paths;
 use crate::ledger::{Ledger, TaskId};
+use crate::read_model::ReadCache;
 
 /// An excerpt of a cited step's output, in the manifest.
 pub const EXCERPT_CHARS: usize = 400;
@@ -121,60 +121,22 @@ fn duration(ms: u64) -> String {
     if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
 }
 
-/// Every message of a session file, in the order written, compacted ones included. Read once
-/// for each state of the file (decision D120): the chat view, the trace list, telemetry, a
-/// task's story, and the Principal's review all ask for the same sessions, some of them
-/// megabytes, and a finished task's session never changes.
-fn messages(session: &Path) -> Arc<Vec<Message>> {
-    let stamp = std::fs::metadata(session).ok().map(|meta| (meta.len(), meta.modified().ok()));
-    let Some((length, modified)) = stamp else { return Arc::default() };
-    let mut cache = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(at) =
-        cache.iter().position(|kept| kept.path == session && kept.length == length && kept.modified == modified)
-    {
-        let kept = cache.remove(at);
-        let messages = kept.messages.clone();
-        cache.push(kept);
-        return messages;
-    }
-    drop(cache);
-    let Ok(store) = crate::session::SessionStore::open(session) else { return Arc::default() };
-    let messages: Arc<Vec<Message>> = Arc::new(
-        store
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                crate::session::Entry::Message { message, .. } => Some(message.clone()),
-                _ => None,
-            })
-            .collect(),
-    );
-    let mut cache = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.retain(|kept| kept.path != session);
-    cache.push(KeptSession { path: session.to_path_buf(), length, modified, messages: messages.clone() });
-    // The most recently used first to stay, within a budget of source bytes.
-    let mut total: u64 = cache.iter().map(|kept| kept.length).sum();
-    while total > SESSION_CACHE_BYTES && cache.len() > 1 {
-        total -= cache.remove(0).length;
-    }
-    messages
+/// Every message of a session file, in the order written, compacted ones included.
+fn parse_session(session: &Path) -> Vec<Message> {
+    let Ok(store) = crate::session::SessionStore::open(session) else { return Vec::new() };
+    store
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            crate::session::Entry::Message { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
 }
-
-/// How much session source the cache above may stand for.
-const SESSION_CACHE_BYTES: u64 = 48 * 1024 * 1024;
-
-struct KeptSession {
-    path: std::path::PathBuf,
-    length: u64,
-    modified: Option<std::time::SystemTime>,
-    messages: Arc<Vec<Message>>,
-}
-
-static SESSIONS: std::sync::LazyLock<std::sync::Mutex<Vec<KeptSession>>> = std::sync::LazyLock::new(Default::default);
 
 /// Every referenced tool call of a session, in order.
 pub fn session_steps(session: &Path) -> Vec<Step> {
-    steps_of(&messages(session))
+    steps_of(&parse_session(session))
 }
 
 fn steps_of(messages: &[Message]) -> Vec<Step> {
@@ -224,11 +186,14 @@ pub struct TaskSteps {
     pub run_start: usize,
 }
 
-/// The steps of ledger task `task`, read from its session.
-pub fn task_steps(paths: &Paths, task: &TaskId) -> Option<TaskSteps> {
+/// The steps of ledger task `task`, read from its session. The session is parsed once for each
+/// state of its file and kept in `reads` (decisions D120, D121): the chat view, traces,
+/// telemetry, a task's story, and the Principal's review all ask for the same sessions, some of
+/// them megabytes, and a finished task's never changes.
+pub fn task_steps(reads: &ReadCache, paths: &Paths, task: &TaskId) -> Option<TaskSteps> {
     let record = Ledger::new(paths.ledger()).get(task)?;
     let session = record.session_path.as_ref()?;
-    let messages = messages(session);
+    let messages = reads.session(session, parse_session);
     let anchor: String = record.prompt.chars().take(200).collect();
     let run_start = messages
         .iter()
@@ -350,6 +315,7 @@ pub struct Dossier {
 
 /// The dossier of ledger task `task`, whose workspace is `workspace` and final reply `answer`.
 pub fn dossier(
+    reads: &ReadCache,
     paths: &Paths,
     vault: Option<&nypi_vault::tools::VaultStore>,
     task: &TaskId,
@@ -363,7 +329,7 @@ pub fn dossier(
     };
     let report = read(REPORT_FILE);
     let cited_in = format!("{}\n{answer}", report.as_deref().unwrap_or_default());
-    let (manifest, unchecked_change) = match task_steps(paths, task) {
+    let (manifest, unchecked_change) = match task_steps(reads, paths, task) {
         Some(steps) => {
             let manifest = manifest(&steps, &cited_in);
             (manifest.render(done), manifest.unchecked_change() && done)

@@ -1,0 +1,456 @@
+//! The audit log as the read model reads it (decisions D115, D117, D121): records told apart by
+//! their raw text before any is parsed, each kept only as far as a scan reads it (`slim`), and
+//! one scan of the workers' model and tool calls and of what the harness did around every
+//! plane's (`scan`), shared by traces, telemetry, the board's day, and `inspect_system`.
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value, json};
+
+use super::usage::Usage;
+
+/// A tool result's text kept: what a span shows, and a little more.
+const RESULT_CHARS: usize = 4000;
+
+/// A line's time, read from its raw text: its keys are written sorted, so `ts` is its last field
+/// (a `"ts":"` inside a value would have its quotes escaped).
+pub fn raw_ts(line: &str) -> Option<&str> {
+    let at = line.rfind("\"ts\":\"")? + 6;
+    let end = line[at..].find('"')?;
+    Some(&line[at..at + end])
+}
+
+/// A line's `cause`, read from its raw text: sorted first, it opens the line when there is one.
+pub fn raw_cause(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("{\"cause\":\"")?;
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Whether a line is a pulse's: `source` is the field before `ts`.
+pub fn raw_is_pulse(line: &str) -> bool {
+    raw_source(line) == Some("pulse")
+}
+
+/// A line's `source`, read from its raw text: the field before `ts`.
+pub fn raw_source(line: &str) -> Option<&str> {
+    let at = line.rfind(",\"source\":\"")? + 11;
+    let end = line[at..].find('"')?;
+    Some(&line[at..at + end])
+}
+
+/// Every line, parsed: for a reader that wants all of a window.
+pub fn parse(line: &str) -> Option<Value> {
+    serde_json::from_str(line).ok()
+}
+
+/// Milliseconds since the epoch of an RFC 3339 time.
+pub fn ms_of(at: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(at).ok().map(|at| at.timestamp_millis())
+}
+
+/// A record as far as a scan reads it, or None when no scan reads it.
+pub(super) fn slim(record: Value) -> Option<Value> {
+    let source = record["source"].as_str().unwrap_or_default().to_string();
+    let payload = &record["payload"];
+    let kept = match source.as_str() {
+        "pulse" => {
+            let inner = &payload["payload"];
+            json!({ "id": payload["id"], "causation": payload["causation"],
+                    "payload": { "kind": inner["kind"], "callId": inner["callId"], "durationMs": inner["durationMs"] } })
+        }
+        "agent" if payload["type"] == "message_end" => {
+            json!({ "type": "message_end", "message": message(&payload["message"])? })
+        }
+        "approval" => json!({
+            "stage": payload["stage"], "autoApproved": payload["autoApproved"],
+            "request": payload.get("request").map(|r| json!({ "callId": r["callId"], "tool": r["tool"], "summary": r["summary"] })),
+            "decision": payload.get("decision").map(|d| json!({ "callId": d["callId"], "approved": d["approved"], "note": d["note"] })),
+        }),
+        "fabric" if payload["result"].is_object() => json!({ "result": { "isError": payload["result"]["isError"] } }),
+        "harness" | "chat" | "principal" if payload["retry"].is_object() || payload["compaction"].is_object() => {
+            json!({ "retry": payload["retry"], "compaction": payload["compaction"], "activation": payload["activation"] })
+        }
+        // Health counts the alerts by their level only.
+        "alert" => json!({ "level": payload["level"] }),
+        _ => return None,
+    };
+    Some(
+        json!({ "ts": record["ts"], "session": record["session"], "cause": record["cause"], "source": source, "payload": kept }),
+    )
+}
+
+/// A model call or tool result without what no scan reads.
+fn message(message: &Value) -> Option<Value> {
+    let role = message["role"].as_str()?;
+    let mut kept = Map::new();
+    for key in ["role", "stopReason", "timestamp", "provider", "model", "usage", "toolCallId", "isError"] {
+        if !message[key].is_null() {
+            kept.insert(key.into(), message[key].clone());
+        }
+    }
+    let blocks = message["content"].as_array().cloned().unwrap_or_default();
+    let content: Vec<Value> = match role {
+        "assistant" => blocks
+            .into_iter()
+            .filter(|block| block["type"] == "toolCall")
+            .map(|mut block| {
+                shorten(&mut block["arguments"]);
+                block
+            })
+            .collect(),
+        "toolResult" => {
+            let text = match &message["content"] {
+                Value::String(text) => text.clone(),
+                _ => blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            };
+            let mut cut: String = text.chars().take(RESULT_CHARS).collect();
+            // Whether a call ran out of time is read from its output: keep that said.
+            if cut.len() < text.len()
+                && text.to_lowercase().contains("timed out")
+                && !cut.to_lowercase().contains("timed out")
+            {
+                cut.push_str("\n(timed out)");
+            }
+            vec![json!({ "type": "text", "text": cut })]
+        }
+        _ => return None,
+    };
+    kept.insert("content".into(), Value::Array(content));
+    Some(Value::Object(kept))
+}
+
+/// Long strings in a call's arguments (a file `write` carries whole) cut to what a label shows.
+fn shorten(value: &mut Value) {
+    const KEEP: usize = 600;
+    match value {
+        Value::String(text) if text.len() > KEEP => {
+            let cut: String = text.chars().take(KEEP).collect();
+            *text = format!("{cut}…");
+        }
+        Value::Array(items) => items.iter_mut().for_each(shorten),
+        Value::Object(fields) => fields.values_mut().for_each(shorten),
+        _ => {}
+    }
+}
+
+/// One model call any plane logged to the audit log (`message_end` of an assistant message), as
+/// the cost index keeps it: the line's time, its source (`agent` is a worker's), and what it spent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoggedCall {
+    pub at: i64,
+    pub source: String,
+    pub model: String,
+    pub usage: Usage,
+    pub error: bool,
+    pub latency_ms: Option<u64>,
+}
+
+/// A line's model call, when it is one: decided from the raw text first, so the tool results and
+/// file bodies that are most of the log are never parsed for it.
+pub(super) fn logged_call(line: &str) -> Option<LoggedCall> {
+    if !(line.contains("\"message_end\"") && line.contains("\"assistant\"")) {
+        return None;
+    }
+    let record: Value = serde_json::from_str(line).ok()?;
+    let payload = &record["payload"];
+    let message = &payload["message"];
+    if payload["type"] != "message_end" || message["role"] != "assistant" {
+        return None;
+    }
+    let at = record["ts"].as_str().and_then(ms_of)?;
+    let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
+    Some(LoggedCall {
+        at,
+        source: record["source"].as_str().unwrap_or_default().to_string(),
+        model: model_name(message),
+        usage: Usage::of_message(&message["usage"]),
+        error: message["stopReason"] == "error",
+        latency_ms: started.map(|started| (at - started) as u64).filter(|ms| *ms < 3_600_000),
+    })
+}
+
+/// `provider/model`, or the model alone.
+fn model_name(message: &Value) -> String {
+    match (message["provider"].as_str(), message["model"].as_str()) {
+        (Some(provider), Some(model)) if !provider.is_empty() => format!("{provider}/{model}"),
+        (_, Some(model)) => model.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// One model call of a worker's, from its `message_end`.
+pub struct ModelCall {
+    pub at: i64,
+    pub cause: String,
+    pub session: String,
+    pub model: String,
+    pub usage: Usage,
+    pub error: bool,
+    /// From the message's own time to its end, when the message has one.
+    pub latency_ms: Option<u64>,
+}
+
+/// One tool call of a worker's: asked in a model call, finished by its result.
+pub struct ToolUse {
+    pub at: i64,
+    pub cause: String,
+    pub session: String,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub duration_ms: Option<u64>,
+    pub ended: Option<i64>,
+    pub output: Option<String>,
+    pub is_error: bool,
+    pub timed_out: bool,
+}
+
+pub enum Note {
+    Retry { attempt: u32, max_attempts: u32, delay_ms: u64, error: String },
+    RetryEnd { attempt: u32, success: bool, error: String },
+    Compaction { reason: String, tokens_before: u64 },
+    Approval { tool: String, summary: String, decided: Option<(i64, bool, String)> },
+}
+
+/// Something the harness did: a retry, a compaction, an approval asked.
+pub struct HarnessNote {
+    pub at: i64,
+    pub cause: String,
+    pub session: String,
+    /// `worker`, `chat`, or `principal`, by the source that wrote it.
+    pub plane: &'static str,
+    /// The activation a Principal's retry was of.
+    pub activation: Option<String>,
+    pub note: Note,
+}
+
+#[derive(Default)]
+pub struct AuditScan {
+    pub calls: Vec<ModelCall>,
+    pub tools: Vec<ToolUse>,
+    pub harness: Vec<HarnessNote>,
+    /// Every pulse, in log order: its id and the pulse that caused it.
+    pub pulses: Vec<(String, Option<String>)>,
+    /// The approval reviewer's decisions, and the fabric's finished calls (decision D111).
+    pub guardian_auto_approved: u32,
+    pub guardian_escalated: u32,
+    pub fabric_calls: u32,
+    pub fabric_errors: u32,
+    /// Alerts raised at the error level.
+    pub alert_errors: u32,
+}
+
+fn u32_of(value: &Value) -> u32 {
+    value.as_u64().unwrap_or(0) as u32
+}
+
+/// A message's text, whether it is a string or blocks.
+pub fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        content => content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The workers' model and tool calls since `since`, and what the harness did around every
+/// plane's. Chat's own agent events (source `chat`) are left out: its turn log has them.
+pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> AuditScan {
+    let mut audit = AuditScan::default();
+    let mut tool_at: HashMap<String, usize> = HashMap::new();
+    let mut approval_at: HashMap<String, usize> = HashMap::new();
+    let mut durations: HashMap<String, u64> = HashMap::new();
+    for record in records {
+        let Some(at) = record["ts"].as_str().and_then(ms_of) else { continue };
+        let payload = &record["payload"];
+        let source = record["source"].as_str().unwrap_or_default();
+        if source == "pulse" {
+            if let Some(id) = payload["id"].as_str() {
+                audit.pulses.push((id.to_string(), payload["causation"].as_str().map(str::to_string)));
+            }
+            let inner = &payload["payload"];
+            if inner["kind"] == "toolFinished"
+                && let (Some(call), Some(ms)) = (inner["callId"].as_str(), inner["durationMs"].as_u64())
+            {
+                durations.insert(call.to_string(), ms);
+            }
+            continue;
+        }
+        if at < since {
+            continue;
+        }
+        let cause = record["cause"].as_str().unwrap_or_default().to_string();
+        let session = record["session"].as_str().unwrap_or_default().to_string();
+        if source == "approval" && payload["stage"] == "guardian" {
+            if payload["autoApproved"] == true {
+                audit.guardian_auto_approved += 1;
+            } else {
+                audit.guardian_escalated += 1;
+            }
+        }
+        if source == "fabric" && payload["result"].is_object() {
+            audit.fabric_calls += 1;
+            audit.fabric_errors += u32::from(payload["result"]["isError"] == true);
+        }
+        match source {
+            "alert" => audit.alert_errors += u32::from(payload["level"] == "error"),
+            "agent" if payload["type"] == "message_end" => {
+                let message = &payload["message"];
+                match message["role"].as_str().unwrap_or_default() {
+                    "assistant" => {
+                        let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
+                        audit.calls.push(ModelCall {
+                            at,
+                            cause: cause.clone(),
+                            session: session.clone(),
+                            model: model_name(message),
+                            usage: Usage::of_message(&message["usage"]),
+                            error: message["stopReason"] == "error",
+                            latency_ms: started.map(|started| (at - started) as u64).filter(|ms| *ms < 3_600_000),
+                        });
+                        for block in message["content"].as_array().into_iter().flatten() {
+                            if block["type"] != "toolCall" {
+                                continue;
+                            }
+                            let call_id = block["id"].as_str().unwrap_or_default().to_string();
+                            tool_at.insert(call_id.clone(), audit.tools.len());
+                            audit.tools.push(ToolUse {
+                                at,
+                                cause: cause.clone(),
+                                session: session.clone(),
+                                call_id,
+                                name: block["name"].as_str().unwrap_or_default().to_string(),
+                                arguments: block["arguments"].clone(),
+                                duration_ms: None,
+                                ended: None,
+                                output: None,
+                                is_error: false,
+                                timed_out: false,
+                            });
+                        }
+                    }
+                    "toolResult" => {
+                        let call = message["toolCallId"].as_str().unwrap_or_default();
+                        if let Some(&index) = tool_at.get(call) {
+                            let tool = &mut audit.tools[index];
+                            let output = text_of(&message["content"]);
+                            tool.timed_out = output.to_lowercase().contains("timed out");
+                            tool.output = Some(output);
+                            tool.is_error = message["isError"] == true;
+                            tool.ended = Some(at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "harness" | "chat" | "principal" if payload["retry"].is_object() => {
+                let retry = &payload["retry"];
+                let error = retry["errorMessage"].as_str().or(retry["finalError"].as_str()).unwrap_or_default();
+                let note = match retry["type"].as_str().unwrap_or_default() {
+                    "auto_retry_start" | "summarization_retry_scheduled" => Note::Retry {
+                        attempt: u32_of(&retry["attempt"]),
+                        max_attempts: u32_of(&retry["maxAttempts"]),
+                        delay_ms: retry["delayMs"].as_u64().unwrap_or(0),
+                        error: error.to_string(),
+                    },
+                    "auto_retry_end" => Note::RetryEnd {
+                        attempt: u32_of(&retry["attempt"]),
+                        success: retry["success"] == true,
+                        error: error.to_string(),
+                    },
+                    _ => continue,
+                };
+                let plane = match source {
+                    "chat" => "chat",
+                    "principal" => "principal",
+                    _ => "worker",
+                };
+                let activation = payload["activation"].as_str().map(str::to_string);
+                audit.harness.push(HarnessNote { at, cause, session, plane, activation, note });
+            }
+            "harness" if payload["compaction"].is_object() => {
+                let compaction = &payload["compaction"];
+                audit.harness.push(HarnessNote {
+                    at,
+                    cause,
+                    session,
+                    plane: "worker",
+                    activation: None,
+                    note: Note::Compaction {
+                        reason: compaction["reason"].as_str().unwrap_or_default().to_string(),
+                        tokens_before: compaction["tokensBefore"].as_u64().unwrap_or(0),
+                    },
+                });
+            }
+            "approval" => {
+                if let Some(request) = payload.get("request").filter(|request| request.is_object()) {
+                    let call = request["callId"].as_str().unwrap_or_default().to_string();
+                    approval_at.insert(call, audit.harness.len());
+                    audit.harness.push(HarnessNote {
+                        at,
+                        cause,
+                        session,
+                        plane: "worker",
+                        activation: None,
+                        note: Note::Approval {
+                            tool: request["tool"].as_str().unwrap_or_default().to_string(),
+                            summary: request["summary"].as_str().unwrap_or_default().to_string(),
+                            decided: None,
+                        },
+                    });
+                } else if let Some(decision) = payload.get("decision").filter(|decision| decision.is_object()) {
+                    let call = decision["callId"].as_str().unwrap_or_default();
+                    if let Some(&index) = approval_at.get(call)
+                        && let Note::Approval { decided, .. } = &mut audit.harness[index].note
+                    {
+                        let note = decision["note"].as_str().unwrap_or_default().to_string();
+                        *decided = Some((at, decision["approved"] == true, note));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for tool in &mut audit.tools {
+        tool.duration_ms = durations.get(&tool.call_id).copied().or(tool.ended.map(|ended| (ended - tool.at) as u64));
+    }
+    audit
+}
+
+impl AuditScan {
+    /// The retry notices of every plane: each attempt begun and each run of retries ended.
+    pub fn retry_notices(&self) -> u32 {
+        self.harness.iter().filter(|note| matches!(note.note, Note::Retry { .. } | Note::RetryEnd { .. })).count()
+            as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window's lines are told by their raw time, cause, and source, and a model call is found
+    /// in a line without parsing the others.
+    #[test]
+    fn lines_are_told_apart_by_their_raw_text() {
+        let line = |value: Value| serde_json::to_string(&value).unwrap();
+        let caused =
+            line(json!({ "cause": "p-1", "payload": {}, "source": "agent", "ts": "2026-11-25T10:00:01+00:00" }));
+        let pulse = line(json!({ "payload": { "id": "p-1" }, "source": "pulse", "ts": "2026-11-25T10:00:00+00:00" }));
+        assert_eq!(raw_cause(&caused), Some("p-1"));
+        assert_eq!(raw_ts(&caused), Some("2026-11-25T10:00:01+00:00"));
+        assert!(raw_is_pulse(&pulse) && !raw_is_pulse(&caused));
+        let call = line(json!({ "payload": { "type": "message_end", "message": { "role": "assistant",
+            "provider": "faux", "model": "m", "usage": { "input": 5, "cacheRead": 15, "cost": { "total": 0.5 } },
+            "stopReason": "stop", "timestamp": 1_795_600_800_500i64 } }, "source": "agent", "ts": "2026-11-25T10:00:01+00:00" }));
+        let found = logged_call(&call).unwrap();
+        assert_eq!((found.model.as_str(), found.usage.cache_read_tokens, found.usage.cost), ("faux/m", 15, 0.5));
+        assert_eq!(found.latency_ms, Some(500));
+        assert!(logged_call(&caused).is_none());
+    }
+}

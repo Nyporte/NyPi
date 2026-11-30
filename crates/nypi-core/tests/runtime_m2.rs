@@ -218,14 +218,25 @@ async fn a_run_publishes_causally_linked_pulses_that_the_audit_log_can_trace() {
     let steer = all.try_recv().unwrap();
     assert!(matches!(steer.payload, PulsePayload::UserMessage { delivery: Delivery::Steer, .. }));
 
-    let trace = nypi_core::trace::find(&home.path().join("audit"), &outcome.pulse.0, 1).unwrap();
+    let trace = nypi_core::read_model::pulses::find(
+        &nypi_core::read_model::ReadCache::new(),
+        &home.path().join("audit"),
+        &outcome.pulse.0,
+        1,
+    )
+    .unwrap();
     assert_eq!(trace.chain.len(), 1);
     assert_eq!(trace.children.len(), 5, "the tool's two pulses, a turn pulse per turn, and the settlement");
     let effects: Vec<&str> = trace.effects.iter().filter_map(|r| r["payload"]["type"].as_str()).collect();
     assert!(effects.contains(&"tool_execution_start") && effects.contains(&"message_end"), "{effects:?}");
     let tool = &trace.children[0];
-    let tool_trace =
-        nypi_core::trace::find(&home.path().join("audit"), tool["payload"]["id"].as_str().unwrap(), 1).unwrap();
+    let tool_trace = nypi_core::read_model::pulses::find(
+        &nypi_core::read_model::ReadCache::new(),
+        &home.path().join("audit"),
+        tool["payload"]["id"].as_str().unwrap(),
+        1,
+    )
+    .unwrap();
     assert_eq!(tool_trace.chain.len(), 2, "a tool pulse traces back to the user's message");
 }
 

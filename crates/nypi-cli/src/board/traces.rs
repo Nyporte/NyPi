@@ -1,24 +1,21 @@
-//! Causal traces (decision D107): one piece of work followed across the planes, stitched from
-//! what they keep on disk, with what is in flight now laid over it. Read-only.
-//!
-//! The links, all already written by the planes: a user's chat turn names the activations its
-//! signals became; a task names the activation that started it (`spawned_by_activation`) and the
-//! task it works for (`parent`); a review activation names the tasks it settled in its trigger;
-//! a stimulus turn names the activation that asked for it; and a `direct` task's answer
-//! (decision D105) is a stimulus matched to its line in the decision journal. Whatever has no
-//! link above it starts a trace of its own, and the trace is called by that root's id (`c-…`,
-//! `a-…`, `t-…`), which is URL-safe as it is.
+//! Causal traces (decision D107) as the board draws them: spans on one clock with what is in
+//! flight now laid over them. Read-only. Which turn, activation, and task belong to which trace,
+//! and in what order, is the read model's (decision D121, `nypi_core::read_model::traces`): the
+//! board, `inspect_system`, and `nypi trace` follow the same graph, keyed by the `trace_id` the
+//! planes write, and the board only turns it into spans.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{ChatTurn, PlaneLive, SpanPayload, TraceDetail, TraceList, TraceSpan, TraceSummary, Usage};
-use nypi_core::chat::TurnRecord;
+use nypi_board_proto::{ChatTurn, PlaneLive, SpanPayload, TraceDetail, TraceList, TraceSpan, TraceSummary};
 use nypi_core::config::{Paths, Settings};
-use nypi_core::ledger::{self, Ledger, TaskId, TaskRecord, TaskState};
-use nypi_core::principal::{self, ActivationEvent, ActivationLine, Decision, DecisionJournal, Settled, Trigger};
+use nypi_core::ledger::{self, TaskRecord, TaskState};
+use nypi_core::principal::ActivationEvent;
+pub(super) use nypi_core::read_model::audit::ms_of;
+use nypi_core::read_model::audit::{AuditScan, HarnessNote, Note};
+use nypi_core::read_model::traces::{Act, Graph, Node, Store, Work, assign, turn_end, turn_start};
+use nypi_core::read_model::{ReadCache, Usage};
 use serde_json::Value;
 
 /// A trace longer than this from start to end is `slow`.
@@ -27,8 +24,6 @@ const SLOW_MS: i64 = 30_000;
 const LOW_CACHE_PCT: f64 = 50.0;
 /// A tool's output, as the inspector shows it.
 const OUTPUT_CHARS: usize = 4000;
-/// How long before its journal line a direct task's stimulus turn may have been logged.
-const DELIVERY_SLACK_MS: i64 = 5_000;
 /// How far back `/api/trace/:id` reads, at most.
 const DETAIL_DAYS: i64 = 30;
 
@@ -83,12 +78,12 @@ impl TraceQuery {
 }
 
 /// `/api/traces`: the traces with anything in the last `hours`, newest first.
-pub fn list(paths: &Paths, _settings: &Settings, ask: &TraceQuery, live: &[PlaneLive]) -> TraceList {
+pub fn list(reads: &ReadCache, paths: &Paths, _settings: &Settings, ask: &TraceQuery, live: &[PlaneLive]) -> TraceList {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(ask.hours.clamp(1, 24 * 90)) * 3_600_000;
     let store = Store::open(paths, now, cutoff);
-    let audit = audit_since(paths, now, cutoff);
-    let built = Built::new(&store, &audit, &[], cutoff, live, false);
+    let audit = reads.audit_scan(&paths.audit(), now, cutoff);
+    let built = Built::new(reads, &store, &audit, &[], cutoff, live, false);
     let mut traces: Vec<(TraceSummary, String)> = built
         .traces()
         .into_iter()
@@ -104,7 +99,13 @@ pub fn list(paths: &Paths, _settings: &Settings, ask: &TraceQuery, live: &[Plane
 }
 
 /// `/api/trace/:id`: the trace `id` names, or the one a turn, activation, or task of it is in.
-pub fn detail(paths: &Paths, _settings: &Settings, id: &str, live: &[PlaneLive]) -> Option<TraceDetail> {
+pub fn detail(
+    reads: &ReadCache,
+    paths: &Paths,
+    _settings: &Settings,
+    id: &str,
+    live: &[PlaneLive],
+) -> Option<TraceDetail> {
     let now = Utc::now().timestamp_millis();
     let floor = now - DETAIL_DAYS * 86_400_000;
     let store = Store::open(paths, now, floor);
@@ -112,14 +113,14 @@ pub fn detail(paths: &Paths, _settings: &Settings, id: &str, live: &[PlaneLive])
     // once, for the spans and for every task's story.
     let from = store.time_of(id).map_or(now - 7 * 86_400_000, |at| at - 60_000).max(floor);
     // Whole records, as the spans and stories read them, but only from the trace's start on.
-    let records = super::audit_cache::load_window(
+    let records = reads.load_window(
         &paths.audit(),
         ((now - from).max(0) / 86_400_000) as usize + 2,
         &rfc(from),
-        super::audit_cache::parse,
+        nypi_core::read_model::audit::parse,
     );
-    let audit = scan(&records, from);
-    let built = Built::new(&store, &audit, &records, from, live, true);
+    let audit = nypi_core::read_model::audit::scan(&records, from);
+    let built = Built::new(reads, &store, &audit, &records, from, live, true);
     if let Some(trace) = built.live_traces().into_iter().find(|trace| trace.summary.id == id) {
         return Some(TraceDetail { summary: trace.summary, spans: trace.spans });
     }
@@ -135,9 +136,7 @@ pub fn attach(paths: &Paths, _settings: &Settings, turns: &mut [ChatTurn]) {
     let now = Utc::now().timestamp_millis();
     let store = Store::open(paths, now, earliest - 86_400_000);
     for turn in turns.iter_mut() {
-        if let Some(&index) = store.turn_index.get(&turn.turn_id) {
-            turn.trace_id = Some(store.trace_id(&store.root_of(&Node::Turn(index))));
-        }
+        turn.trace_id = store.trace_of(&turn.turn_id);
     }
 }
 
@@ -151,7 +150,7 @@ impl<'p> Roots<'p> {
 
     pub(super) fn of_task(&self, id: &str) -> Option<String> {
         let node = Node::Task(id.to_string());
-        self.0.tasks.contains_key(&TaskId(id.to_string())).then(|| self.0.trace_id(&self.0.root_of(&node)))
+        self.0.task(id).is_some().then(|| self.0.trace_id(&self.0.root_of(&node)))
     }
 
     pub(super) fn of_activation(&self, id: &str) -> Option<String> {
@@ -162,10 +161,6 @@ impl<'p> Roots<'p> {
 
 // ---------------------------------------------------------------------------------------------
 // Times.
-
-pub(super) fn ms_of(at: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(at).ok().map(|at| at.timestamp_millis())
-}
 
 pub(super) fn rfc(ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_default().to_rfc3339()
@@ -180,759 +175,6 @@ fn clip(text: &str, limit: usize) -> String {
 
 fn one_line(text: &str, limit: usize) -> String {
     clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), limit)
-}
-
-// ---------------------------------------------------------------------------------------------
-// The workers' audit log, read once per answer.
-
-/// One model call of a worker's, from its `message_end`.
-pub(super) struct ModelCall {
-    pub at: i64,
-    pub cause: String,
-    pub session: String,
-    pub model: String,
-    pub usage: Usage,
-    pub error: bool,
-    /// From the message's own time to its end, when the message has one.
-    pub latency_ms: Option<u64>,
-}
-
-/// One tool call of a worker's: asked in a model call, finished by its result.
-pub(super) struct ToolUse {
-    pub at: i64,
-    pub cause: String,
-    pub session: String,
-    pub call_id: String,
-    pub name: String,
-    pub arguments: Value,
-    pub duration_ms: Option<u64>,
-    pub ended: Option<i64>,
-    pub output: Option<String>,
-    pub is_error: bool,
-    pub timed_out: bool,
-}
-
-pub(super) enum Note {
-    Retry { attempt: u32, max_attempts: u32, delay_ms: u64, error: String },
-    RetryEnd { attempt: u32, success: bool, error: String },
-    Compaction { reason: String, tokens_before: u64 },
-    Approval { tool: String, summary: String, decided: Option<(i64, bool, String)> },
-}
-
-/// Something the harness did: a retry, a compaction, an approval asked.
-pub(super) struct HarnessNote {
-    pub at: i64,
-    pub cause: String,
-    pub session: String,
-    /// `worker`, `chat`, or `principal`, by the source that wrote it.
-    pub plane: &'static str,
-    /// The activation a Principal's retry was of.
-    pub activation: Option<String>,
-    pub note: Note,
-}
-
-#[derive(Default)]
-pub(super) struct AuditScan {
-    pub calls: Vec<ModelCall>,
-    pub tools: Vec<ToolUse>,
-    pub harness: Vec<HarnessNote>,
-    /// Every pulse, in log order: its id and the pulse that caused it.
-    pulses: Vec<(String, Option<String>)>,
-    /// The approval reviewer's decisions, and the fabric's finished calls (decision D111).
-    pub guardian_auto_approved: u32,
-    pub guardian_escalated: u32,
-    pub fabric_calls: u32,
-    pub fabric_errors: u32,
-}
-
-fn audit_since(paths: &Paths, now: i64, since: i64) -> AuditScan {
-    let days = ((now - since).max(0) / 86_400_000) as usize + 2;
-    let files = super::audit_cache::load(&paths.audit(), days);
-    scan(files.iter().flat_map(|file| file.iter()), since)
-}
-
-fn u32_of(value: &Value) -> u32 {
-    value.as_u64().unwrap_or(0) as u32
-}
-
-fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        content => content
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
-}
-
-/// Usage as a provider message carries it.
-pub(super) fn usage_of(usage: &Value) -> Usage {
-    Usage {
-        input_tokens: usage["input"].as_u64().unwrap_or(0),
-        cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
-        cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
-        output_tokens: usage["output"].as_u64().unwrap_or(0),
-        cost: usage["cost"]["total"].as_f64().unwrap_or(0.0),
-    }
-}
-
-/// The workers' model and tool calls since `since`, and what the harness did around every
-/// plane's. Chat's own agent events (source `chat`) are left out: its turn log has them.
-pub(super) fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> AuditScan {
-    let mut audit = AuditScan::default();
-    let mut tool_at: HashMap<String, usize> = HashMap::new();
-    let mut approval_at: HashMap<String, usize> = HashMap::new();
-    let mut durations: HashMap<String, u64> = HashMap::new();
-    for record in records {
-        let Some(at) = record["ts"].as_str().and_then(ms_of) else { continue };
-        let payload = &record["payload"];
-        let source = record["source"].as_str().unwrap_or_default();
-        if source == "pulse" {
-            if let Some(id) = payload["id"].as_str() {
-                audit.pulses.push((id.to_string(), payload["causation"].as_str().map(str::to_string)));
-            }
-            let inner = &payload["payload"];
-            if inner["kind"] == "toolFinished"
-                && let (Some(call), Some(ms)) = (inner["callId"].as_str(), inner["durationMs"].as_u64())
-            {
-                durations.insert(call.to_string(), ms);
-            }
-            continue;
-        }
-        if at < since {
-            continue;
-        }
-        let cause = record["cause"].as_str().unwrap_or_default().to_string();
-        let session = record["session"].as_str().unwrap_or_default().to_string();
-        if source == "approval" && payload["stage"] == "guardian" {
-            if payload["autoApproved"] == true {
-                audit.guardian_auto_approved += 1;
-            } else {
-                audit.guardian_escalated += 1;
-            }
-        }
-        if source == "fabric" && payload["result"].is_object() {
-            audit.fabric_calls += 1;
-            audit.fabric_errors += u32::from(payload["result"]["isError"] == true);
-        }
-        match source {
-            "agent" if payload["type"] == "message_end" => {
-                let message = &payload["message"];
-                match message["role"].as_str().unwrap_or_default() {
-                    "assistant" => {
-                        let stop = message["stopReason"].as_str().unwrap_or_default();
-                        let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
-                        let model = match (message["provider"].as_str(), message["model"].as_str()) {
-                            (Some(provider), Some(model)) if !provider.is_empty() => format!("{provider}/{model}"),
-                            (_, Some(model)) => model.to_string(),
-                            _ => String::new(),
-                        };
-                        audit.calls.push(ModelCall {
-                            at,
-                            cause: cause.clone(),
-                            session: session.clone(),
-                            model,
-                            usage: usage_of(&message["usage"]),
-                            error: stop == "error",
-                            latency_ms: started.map(|started| (at - started) as u64).filter(|ms| *ms < 3_600_000),
-                        });
-                        for block in message["content"].as_array().into_iter().flatten() {
-                            if block["type"] != "toolCall" {
-                                continue;
-                            }
-                            let call_id = block["id"].as_str().unwrap_or_default().to_string();
-                            tool_at.insert(call_id.clone(), audit.tools.len());
-                            audit.tools.push(ToolUse {
-                                at,
-                                cause: cause.clone(),
-                                session: session.clone(),
-                                call_id,
-                                name: block["name"].as_str().unwrap_or_default().to_string(),
-                                arguments: block["arguments"].clone(),
-                                duration_ms: None,
-                                ended: None,
-                                output: None,
-                                is_error: false,
-                                timed_out: false,
-                            });
-                        }
-                    }
-                    "toolResult" => {
-                        let call = message["toolCallId"].as_str().unwrap_or_default();
-                        if let Some(&index) = tool_at.get(call) {
-                            let tool = &mut audit.tools[index];
-                            let output = text_of(&message["content"]);
-                            tool.timed_out = output.to_lowercase().contains("timed out");
-                            tool.output = Some(output);
-                            tool.is_error = message["isError"] == true;
-                            tool.ended = Some(at);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "harness" | "chat" | "principal" if payload["retry"].is_object() => {
-                let retry = &payload["retry"];
-                let error = retry["errorMessage"].as_str().or(retry["finalError"].as_str()).unwrap_or_default();
-                let note = match retry["type"].as_str().unwrap_or_default() {
-                    "auto_retry_start" | "summarization_retry_scheduled" => Note::Retry {
-                        attempt: u32_of(&retry["attempt"]),
-                        max_attempts: u32_of(&retry["maxAttempts"]),
-                        delay_ms: retry["delayMs"].as_u64().unwrap_or(0),
-                        error: error.to_string(),
-                    },
-                    "auto_retry_end" => Note::RetryEnd {
-                        attempt: u32_of(&retry["attempt"]),
-                        success: retry["success"] == true,
-                        error: error.to_string(),
-                    },
-                    _ => continue,
-                };
-                let plane = match source {
-                    "chat" => "chat",
-                    "principal" => "principal",
-                    _ => "worker",
-                };
-                let activation = payload["activation"].as_str().map(str::to_string);
-                audit.harness.push(HarnessNote { at, cause, session, plane, activation, note });
-            }
-            "harness" if payload["compaction"].is_object() => {
-                let compaction = &payload["compaction"];
-                audit.harness.push(HarnessNote {
-                    at,
-                    cause,
-                    session,
-                    plane: "worker",
-                    activation: None,
-                    note: Note::Compaction {
-                        reason: compaction["reason"].as_str().unwrap_or_default().to_string(),
-                        tokens_before: compaction["tokensBefore"].as_u64().unwrap_or(0),
-                    },
-                });
-            }
-            "approval" => {
-                if let Some(request) = payload.get("request").filter(|request| request.is_object()) {
-                    let call = request["callId"].as_str().unwrap_or_default().to_string();
-                    approval_at.insert(call, audit.harness.len());
-                    audit.harness.push(HarnessNote {
-                        at,
-                        cause,
-                        session,
-                        plane: "worker",
-                        activation: None,
-                        note: Note::Approval {
-                            tool: request["tool"].as_str().unwrap_or_default().to_string(),
-                            summary: request["summary"].as_str().unwrap_or_default().to_string(),
-                            decided: None,
-                        },
-                    });
-                } else if let Some(decision) = payload.get("decision").filter(|decision| decision.is_object()) {
-                    let call = decision["callId"].as_str().unwrap_or_default();
-                    if let Some(&index) = approval_at.get(call)
-                        && let Note::Approval { decided, .. } = &mut audit.harness[index].note
-                    {
-                        let note = decision["note"].as_str().unwrap_or_default().to_string();
-                        *decided = Some((at, decision["approved"] == true, note));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for tool in &mut audit.tools {
-        tool.duration_ms = durations.get(&tool.call_id).copied().or(tool.ended.map(|ended| (ended - tool.at) as u64));
-    }
-    audit
-}
-
-/// What the workers' records say of each task, by the pulses they hang from.
-#[derive(Default)]
-struct Work {
-    usage: Usage,
-    model: String,
-    error: bool,
-    tools: Vec<usize>,
-    harness: Vec<usize>,
-}
-
-/// Which task each record of the audit log is of: by its cause, the pulse its run hangs from
-/// (and every pulse that pulse led to), or by its session when that is a child task's own.
-fn assign(audit: &AuditScan, tasks: &BTreeMap<TaskId, TaskRecord>) -> HashMap<String, Work> {
-    let mut by_pulse: HashMap<String, String> = HashMap::new();
-    for task in tasks.values() {
-        if let Some(pulse) = &task.pulse {
-            by_pulse.insert(pulse.0.clone(), task.id.0.clone());
-        }
-    }
-    for (id, causation) in &audit.pulses {
-        if by_pulse.contains_key(id) {
-            continue;
-        }
-        if let Some(task) = causation.as_ref().and_then(|cause| by_pulse.get(cause)).cloned() {
-            by_pulse.insert(id.clone(), task);
-        }
-    }
-    let mut by_session: HashMap<&str, Vec<&TaskRecord>> = HashMap::new();
-    for task in tasks.values() {
-        by_session.entry(task.session_id.as_str()).or_default().push(task);
-    }
-    for list in by_session.values_mut() {
-        list.sort_by(|a, b| a.created.cmp(&b.created));
-    }
-    let task_of = |cause: &str, session: &str, at: i64| -> Option<String> {
-        let by_cause = by_pulse.get(cause).cloned();
-        // A delegated child runs in a session of its own, under its parent's pulses.
-        let own = by_cause.as_ref().and_then(|id| tasks.get(&TaskId(id.clone()))).map(|task| task.session_id.as_str());
-        if by_cause.is_some() && (own == Some(session) || session.is_empty()) {
-            return by_cause;
-        }
-        let in_session = by_session.get(session).and_then(|list| {
-            list.iter().rev().find(|task| ms_of(&task.created).is_some_and(|created| created <= at + 60_000))
-        });
-        in_session.map(|task| task.id.0.clone()).or(by_cause)
-    };
-    let mut work: HashMap<String, Work> = HashMap::new();
-    for call in &audit.calls {
-        if let Some(task) = task_of(&call.cause, &call.session, call.at) {
-            let entry = work.entry(task).or_default();
-            entry.usage.add(&call.usage);
-            entry.error |= call.error;
-            if !call.model.is_empty() {
-                entry.model = call.model.clone();
-            }
-        }
-    }
-    for (index, tool) in audit.tools.iter().enumerate() {
-        if let Some(task) = task_of(&tool.cause, &tool.session, tool.at) {
-            work.entry(task).or_default().tools.push(index);
-        }
-    }
-    for (index, note) in audit.harness.iter().enumerate().filter(|(_, note)| note.plane == "worker") {
-        if let Some(task) = task_of(&note.cause, &note.session, note.at) {
-            work.entry(task).or_default().harness.push(index);
-        }
-    }
-    work
-}
-
-// ---------------------------------------------------------------------------------------------
-// Activations.
-
-/// One activation's story, read from its log once.
-pub(super) struct Act {
-    pub id: String,
-    pub created: i64,
-    pub priority: String,
-    pub kind: String,
-    pub topic: String,
-    pub trigger: Option<Trigger>,
-    pub finished: Option<i64>,
-    pub last: i64,
-    pub usage: Usage,
-    pub model: String,
-    pub error: bool,
-    pub events: Vec<ActivationEvent>,
-}
-
-fn event_at(event: &ActivationEvent) -> &str {
-    match event {
-        ActivationEvent::Created { at, .. }
-        | ActivationEvent::Started { at }
-        | ActivationEvent::AssistantTurn { at, .. }
-        | ActivationEvent::ToolResult { at, .. }
-        | ActivationEvent::Joined { at, .. }
-        | ActivationEvent::Suspended { at, .. }
-        | ActivationEvent::Resumed { at, .. }
-        | ActivationEvent::StimulatedChat { at, .. }
-        | ActivationEvent::Nudged { at, .. }
-        | ActivationEvent::Briefed { at, .. }
-        | ActivationEvent::Finished { at, .. } => at,
-    }
-}
-
-pub(super) fn trigger_kind(trigger: &Trigger) -> String {
-    serde_json::to_value(trigger).ok().and_then(|value| value["kind"].as_str().map(str::to_string)).unwrap_or_default()
-}
-
-impl Act {
-    pub(super) fn of(id: &str, events: Vec<ActivationEvent>) -> Option<Act> {
-        let first = events.first().and_then(|event| ms_of(event_at(event)))?;
-        let mut act = Act {
-            id: id.to_string(),
-            created: first,
-            priority: String::new(),
-            kind: String::new(),
-            topic: String::new(),
-            trigger: None,
-            finished: None,
-            last: first,
-            usage: Usage::default(),
-            model: String::new(),
-            error: false,
-            events: Vec::new(),
-        };
-        let mut finished_usage = Usage::default();
-        for event in &events {
-            if let Some(at) = ms_of(event_at(event)) {
-                act.last = act.last.max(at);
-            }
-            match event {
-                ActivationEvent::Created { at, priority, topic, trigger } => {
-                    act.created = ms_of(at).unwrap_or(first);
-                    act.priority = priority.label().to_string();
-                    // A fired schedule is named by what it asks: activations logged before named it
-                    // by the scheduler's note in front of it.
-                    act.topic = match &**trigger {
-                        Trigger::SchedulePrompt { .. } => trigger.topic(),
-                        _ => topic.clone(),
-                    };
-                    act.kind = trigger_kind(trigger);
-                    act.trigger = Some((**trigger).clone());
-                }
-                ActivationEvent::AssistantTurn {
-                    stop_reason,
-                    model,
-                    input_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                    cost,
-                    ..
-                } => {
-                    act.usage.add(&Usage {
-                        input_tokens: *input_tokens,
-                        cache_read_tokens: *cache_read_tokens,
-                        cache_write_tokens: *cache_write_tokens,
-                        output_tokens: *output_tokens,
-                        cost: *cost,
-                    });
-                    act.error = stop_reason == "error";
-                    if !model.is_empty() {
-                        act.model = model.clone();
-                    }
-                }
-                ActivationEvent::Finished {
-                    at,
-                    cost,
-                    model,
-                    input_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                    ..
-                } => {
-                    act.finished = ms_of(at);
-                    finished_usage = Usage {
-                        input_tokens: *input_tokens,
-                        cache_read_tokens: *cache_read_tokens,
-                        cache_write_tokens: *cache_write_tokens,
-                        output_tokens: *output_tokens,
-                        cost: *cost,
-                    };
-                    if act.model.is_empty() {
-                        act.model = model.clone();
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Logs before D107 keep the spending only on the end, and only the cost of it.
-        let tokens = act.usage.input_tokens + act.usage.cache_read_tokens + act.usage.output_tokens;
-        if tokens == 0 {
-            let cost = act.usage.cost;
-            act.usage = finished_usage;
-            if act.usage.cost == 0.0 {
-                act.usage.cost = cost;
-            }
-        } else if act.usage.cost == 0.0 {
-            act.usage.cost = finished_usage.cost;
-        }
-        act.events = events;
-        Some(act)
-    }
-
-    /// The tasks (the pool's names for them) it sent back.
-    fn sent_back(&self) -> Vec<String> {
-        self.events
-            .iter()
-            .filter_map(|event| match event {
-                ActivationEvent::ToolResult { tool, arguments, is_error: false, .. } if tool == "continue_task" => {
-                    arguments["task_id"].as_str().map(|task| task.trim().to_string())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn is_review(&self) -> bool {
-        matches!(self.trigger, Some(Trigger::TaskSettled(_) | Trigger::TaskSettledBatch { .. }))
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The store of what links what.
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Node {
-    Turn(usize),
-    Act(String),
-    Task(String),
-}
-
-struct Store<'p> {
-    paths: &'p Paths,
-    now: i64,
-    turns: Vec<TurnRecord>,
-    turn_index: HashMap<String, usize>,
-    /// The turn whose signal became each activation.
-    signalled: HashMap<String, usize>,
-    /// A user's activation that joined one already running, and that one (decision D84).
-    joined: HashMap<String, String>,
-    lines: Vec<ActivationLine>,
-    tasks: BTreeMap<TaskId, TaskRecord>,
-    decisions: Vec<Decision>,
-    /// A stimulus turn that carried a `direct` task's answer, and the journal's line of it.
-    delivered: HashMap<usize, usize>,
-    acts: RefCell<HashMap<String, Option<Rc<Act>>>>,
-    /// The activations whose process says they run now.
-    alive: HashSet<String>,
-    /// The activation the Principal is on now (not set aside or waiting).
-    active: Option<String>,
-}
-
-fn turn_end(turn: &TurnRecord) -> i64 {
-    ms_of(&turn.at).unwrap_or(0)
-}
-
-fn turn_start(turn: &TurnRecord) -> i64 {
-    turn_end(turn) - turn.duration_ms as i64
-}
-
-impl<'p> Store<'p> {
-    /// Everything that links, with direct deliveries matched from `from` on.
-    fn open(paths: &'p Paths, now: i64, from: i64) -> Store<'p> {
-        let turns = nypi_core::chat::read_turns(paths);
-        let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
-        let mut signalled = HashMap::new();
-        for (index, turn) in turns.iter().enumerate() {
-            for signal in &turn.signals_fired {
-                signalled.entry(signal.activation_id.clone()).or_insert(index);
-            }
-        }
-        let lines = principal::activation_lines(paths);
-        let joined = lines
-            .iter()
-            .filter(|line| line.state == "joined" && line.kind == "userSignal" && !line.summary.is_empty())
-            .map(|line| (line.id.clone(), line.summary.clone()))
-            .collect();
-        let active = principal::saved_status(paths).and_then(|saved| saved.status.active.map(|view| view.id));
-        let alive = principal::saved_status(paths)
-            .map(|saved| {
-                let status = saved.status;
-                status
-                    .active
-                    .iter()
-                    .chain(&status.suspended)
-                    .chain(&status.queued)
-                    .map(|view| view.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut store = Store {
-            paths,
-            now,
-            turns,
-            turn_index,
-            signalled,
-            joined,
-            lines,
-            tasks: Ledger::new(paths.ledger()).load(),
-            decisions: DecisionJournal::new(paths).load(),
-            delivered: HashMap::new(),
-            acts: RefCell::default(),
-            alive,
-            active,
-        };
-        store.match_deliveries(from);
-        store
-    }
-
-    /// Each `direct` task's answer (decision D105): the stimulus turn for the activation above
-    /// the task, about its headline, logged next after its journal line.
-    fn match_deliveries(&mut self, from: i64) {
-        for (line, decision) in self.decisions.iter().enumerate() {
-            if decision.disposition != "delivered_direct" {
-                continue;
-            }
-            let Some(at) = ms_of(&decision.at).filter(|at| *at >= from - DELIVERY_SLACK_MS) else { continue };
-            let Some(task) = decision.tasks_touched.first() else { continue };
-            let activation = self
-                .tasks
-                .get(&TaskId(task.clone()))
-                .and_then(|task| task.spawned_by_activation.clone())
-                .unwrap_or_else(|| decision.activation_id.clone());
-            let turn = self
-                .turns
-                .iter()
-                .enumerate()
-                .filter(|(index, turn)| {
-                    let Some(stimulus) = &turn.stimulus else { return false };
-                    turn.origin == "principalStimulus"
-                        && !self.delivered.contains_key(index)
-                        && stimulus.activation == activation
-                        && turn_end(turn) >= at - DELIVERY_SLACK_MS
-                        && (stimulus.headline.is_empty() || decision.topic.contains(&stimulus.headline))
-                })
-                .min_by_key(|(_, turn)| turn_end(turn))
-                .map(|(index, _)| index);
-            if let Some(turn) = turn {
-                self.delivered.insert(turn, line);
-            }
-        }
-    }
-
-    fn act(&self, id: &str) -> Option<Rc<Act>> {
-        if let Some(known) = self.acts.borrow().get(id) {
-            return known.clone();
-        }
-        let act = Act::of(id, principal::read_activation(self.paths, id)).map(Rc::new);
-        self.acts.borrow_mut().insert(id.to_string(), act.clone());
-        act
-    }
-
-    fn task(&self, id: &str) -> Option<&TaskRecord> {
-        self.tasks.get(&TaskId(id.to_string()))
-    }
-
-    fn settled_task(&self, settled: &Settled) -> Option<Node> {
-        [&settled.ledger_task, &settled.task]
-            .into_iter()
-            .find(|id| self.task(id).is_some())
-            .map(|id| Node::Task(id.clone()))
-    }
-
-    fn parent(&self, node: &Node) -> Option<Node> {
-        match node {
-            Node::Turn(index) => {
-                let turn = &self.turns[*index];
-                if turn.origin == "principalStimulus" {
-                    if let Some(&line) = self.delivered.get(index)
-                        && let Some(task) = self.decisions[line].tasks_touched.first()
-                        && self.task(task).is_some()
-                    {
-                        return Some(Node::Task(task.clone()));
-                    }
-                    let id = &turn.stimulus.as_ref()?.activation;
-                    return self.act(id).map(|_| Node::Act(id.clone()));
-                }
-                // A lookup follows the reply that promised it (decision D114): one trace.
-                if let Some(parent) = turn.parent_turn_id.as_ref().and_then(|id| self.turn_index.get(id)) {
-                    return Some(Node::Turn(*parent));
-                }
-                // A turn whose every signal joined an activation already running is part of
-                // that activation's work.
-                let signals = &turn.signals_fired;
-                let host = signals.first().and_then(|signal| self.joined.get(&signal.activation_id))?;
-                let all_joined = signals.iter().all(|signal| self.joined.contains_key(&signal.activation_id));
-                (all_joined && self.signalled.get(host) != Some(index) && self.act(host).is_some())
-                    .then(|| Node::Act(host.clone()))
-            }
-            Node::Act(id) => {
-                let act = self.act(id)?;
-                match act.trigger.as_ref()? {
-                    Trigger::UserSignal { .. } => self.signalled.get(id).map(|index| Node::Turn(*index)),
-                    Trigger::TaskSettled(settled) => self.settled_task(settled),
-                    Trigger::TaskSettledBatch { tasks } => tasks.iter().find_map(|settled| self.settled_task(settled)),
-                    _ => None,
-                }
-            }
-            Node::Task(id) => {
-                let task = self.task(id)?;
-                if let Some(parent) = &task.parent
-                    && self.tasks.contains_key(parent)
-                {
-                    return Some(Node::Task(parent.0.clone()));
-                }
-                let activation = task.spawned_by_activation.as_ref()?;
-                self.act(activation).map(|_| Node::Act(activation.clone()))
-            }
-        }
-    }
-
-    fn root_of(&self, node: &Node) -> Node {
-        let mut seen = HashSet::new();
-        let mut at = node.clone();
-        while seen.insert(at.clone()) {
-            match self.parent(&at) {
-                Some(parent) if !seen.contains(&parent) => at = parent,
-                _ => break,
-            }
-        }
-        at
-    }
-
-    fn trace_id(&self, node: &Node) -> String {
-        match node {
-            Node::Turn(index) => self.turns[*index].turn_id.clone(),
-            Node::Act(id) | Node::Task(id) => id.clone(),
-        }
-    }
-
-    /// What an id names: a turn, an activation, or a task.
-    fn node_of(&self, id: &str) -> Option<Node> {
-        if let Some(index) = self.turn_index.get(id) {
-            return Some(Node::Turn(*index));
-        }
-        if self.task(id).is_some() {
-            return Some(Node::Task(id.to_string()));
-        }
-        self.act(id).map(|_| Node::Act(id.to_string()))
-    }
-
-    /// When the thing an id names began, for how far back to read.
-    fn time_of(&self, id: &str) -> Option<i64> {
-        if let Some(index) = self.turn_index.get(id) {
-            return Some(turn_start(&self.turns[*index]));
-        }
-        if let Some(task) = self.task(id) {
-            return ms_of(&task.created);
-        }
-        self.lines.iter().find(|line| line.id == id).and_then(|line| ms_of(&line.at))
-    }
-
-    fn start(&self, node: &Node) -> i64 {
-        match node {
-            Node::Turn(index) => turn_start(&self.turns[*index]),
-            Node::Act(id) => self.act(id).map_or(self.now, |act| act.created),
-            Node::Task(id) => self.task(id).and_then(|task| ms_of(&task.created)).unwrap_or(self.now),
-        }
-    }
-
-    /// Everything with something in it from `cutoff` on, and what is above it.
-    fn nodes(&self, cutoff: i64) -> Vec<Node> {
-        let mut nodes: Vec<Node> = Vec::new();
-        for (index, turn) in self.turns.iter().enumerate() {
-            if turn_end(turn) >= cutoff {
-                nodes.push(Node::Turn(index));
-            }
-        }
-        let mut acts: HashSet<&str> = HashSet::new();
-        for line in &self.lines {
-            if ms_of(&line.at).is_some_and(|at| at >= cutoff) && acts.insert(&line.id) {
-                nodes.push(Node::Act(line.id.clone()));
-            }
-        }
-        for task in self.tasks.values() {
-            let recent = [&task.created, &task.heartbeat_at].iter().any(|at| ms_of(at).is_some_and(|at| at >= cutoff));
-            if recent {
-                nodes.push(Node::Task(task.id.0.clone()));
-            }
-        }
-        nodes
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -955,13 +197,13 @@ struct Draft {
 }
 
 struct Built<'s, 'p> {
+    reads: &'s ReadCache,
     store: &'s Store<'p>,
     audit: &'s AuditScan,
     /// The audit records themselves, for the tasks' stories; empty for a list.
     records: &'s [Value],
     work: HashMap<String, Work>,
-    children: BTreeMap<Node, Vec<Node>>,
-    roots: Vec<Node>,
+    graph: Graph,
     full: bool,
     /// Tasks a worker's flight is in now, by a tool call it is carrying out.
     flying_tasks: HashSet<String>,
@@ -973,6 +215,7 @@ struct Built<'s, 'p> {
 
 impl<'s, 'p> Built<'s, 'p> {
     fn new(
+        reads: &'s ReadCache,
         store: &'s Store<'p>,
         audit: &'s AuditScan,
         records: &'s [Value],
@@ -980,32 +223,7 @@ impl<'s, 'p> Built<'s, 'p> {
         live: &[PlaneLive],
         full: bool,
     ) -> Self {
-        let mut set: HashSet<Node> = HashSet::new();
-        let mut queue: Vec<Node> = store.nodes(cutoff);
-        let mut parents: HashMap<Node, Option<Node>> = HashMap::new();
-        while let Some(node) = queue.pop() {
-            if !set.insert(node.clone()) {
-                continue;
-            }
-            let parent = store.parent(&node);
-            if let Some(parent) = &parent
-                && !set.contains(parent)
-            {
-                queue.push(parent.clone());
-            }
-            parents.insert(node, parent);
-        }
-        let mut children: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
-        let mut roots = Vec::new();
-        for (node, parent) in parents {
-            match parent {
-                Some(parent) => children.entry(parent).or_default().push(node),
-                None => roots.push(node),
-            }
-        }
-        for list in children.values_mut() {
-            list.sort_by_key(|node| (store.start(node), node.clone()));
-        }
+        let graph = Graph::new(store, cutoff);
         let work = assign(audit, &store.tasks);
         let mut flying_calls = HashSet::new();
         for flight in live.iter().filter(|flight| flight.plane == "worker") {
@@ -1022,12 +240,12 @@ impl<'s, 'p> Built<'s, 'p> {
             }
         }
         Built {
+            reads,
             store,
             audit,
             records,
             work,
-            children,
-            roots,
+            graph,
             full,
             flying_tasks,
             flying_calls,
@@ -1037,7 +255,7 @@ impl<'s, 'p> Built<'s, 'p> {
     }
 
     fn traces(&self) -> Vec<Trace> {
-        self.roots.iter().filter_map(|root| self.trace(root)).collect()
+        self.graph.roots.iter().filter_map(|root| self.trace(root)).collect()
     }
 
     fn live_of(&self, plane: &str) -> Option<&PlaneLive> {
@@ -1078,7 +296,7 @@ impl<'s, 'p> Built<'s, 'p> {
         if let Some(known) = self.unchecked.borrow().get(&task.id.0) {
             return *known;
         }
-        let unchecked = nypi_core::evidence::task_steps(self.store.paths, &task.id)
+        let unchecked = nypi_core::evidence::task_steps(self.reads, self.store.paths, &task.id)
             .is_some_and(|steps| nypi_core::evidence::manifest(&steps, "").unchecked_change());
         self.unchecked.borrow_mut().insert(task.id.0.clone(), unchecked);
         unchecked
@@ -1095,34 +313,7 @@ impl<'s, 'p> Built<'s, 'p> {
             Node::Turn(index) => Some(self.store.turns[*index].turn_id.clone()),
             _ => None,
         };
-        Some(self.finish(self.store.trace_id(root), &self.origin(root), drafts, root_turn))
-    }
-
-    fn origin(&self, root: &Node) -> String {
-        match root {
-            Node::Turn(index) if self.store.turns[*index].origin == "userSay" => "user",
-            Node::Turn(_) => "direct",
-            Node::Act(id) => match self.store.act(id).map(|act| act.kind.clone()).unwrap_or_default().as_str() {
-                "userSignal" => "user",
-                "schedulePrompt" => "schedule",
-                "inbound" => "webhook",
-                "idle" => "dmn",
-                _ => "direct",
-            },
-            Node::Task(id) => {
-                let origin = self.store.task(id).map(|task| task.origin.to_lowercase()).unwrap_or_default();
-                if origin.contains("schedul") {
-                    "schedule"
-                } else if origin.contains("dmn") || origin.contains("idle") {
-                    "dmn"
-                } else if origin.contains("webhook") || origin.contains("inbound") {
-                    "webhook"
-                } else {
-                    "direct"
-                }
-            }
-        }
-        .to_string()
+        Some(self.finish(self.store.trace_id(root), self.store.origin(root), drafts, root_turn))
     }
 
     fn span(&self, id: String, parent: Option<&str>, depth: u32, plane: &str, kind: &str, label: String) -> TraceSpan {
@@ -1163,7 +354,7 @@ impl<'s, 'p> Built<'s, 'p> {
         }
         let mut next: Vec<(i64, Next)> =
             steps.drain(..).map(|draft| (draft.start, Next::Step(Box::new(draft)))).collect();
-        for child in self.children.get(node).into_iter().flatten() {
+        for child in self.graph.children.get(node).into_iter().flatten() {
             next.push((self.store.start(child), Next::Node(child)));
         }
         next.sort_by_key(|(start, _)| *start);
@@ -1173,9 +364,9 @@ impl<'s, 'p> Built<'s, 'p> {
                 Next::Node(child) => {
                     // A direct task's answer sits under its task through a span of its own.
                     if let Node::Turn(index) = child
-                        && let Some(&line) = self.store.delivered.get(index)
+                        && let Some(delivery) = self.store.delivered.get(index)
                     {
-                        let delivery = self.delivery_span(*index, line, &own_id, depth + 1);
+                        let delivery = self.delivery_span(*index, delivery.line, &own_id, depth + 1);
                         let delivery_id = delivery.span.id.clone();
                         out.push(delivery);
                         self.emit(child, Some(&delivery_id), depth + 2, out, seen);
@@ -1226,7 +417,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let asked = act.events.iter().any(
             |event| matches!(event, ActivationEvent::StimulatedChat { stimulus, .. } if stimulus.headline == headline),
         );
-        let answered = self.children.get(&Node::Act(id.to_string())).into_iter().flatten().any(|child| {
+        let answered = self.graph.children.get(&Node::Act(id.to_string())).into_iter().flatten().any(|child| {
             matches!(child, Node::Turn(index) if self.store.turns[*index].stimulus.as_ref().is_some_and(|s| s.headline == headline))
         });
         (asked && !answered).then_some(live)
@@ -1603,6 +794,44 @@ impl<'s, 'p> Built<'s, 'p> {
         for &index in &work.harness {
             steps.extend(self.harness_span(&self.audit.harness[index], &format!("{id}/h{index}"), &id, depth + 1));
         }
+        // Reviewed together with tasks of other traces (decision D121): the review hangs in the
+        // first task's trace; this one shows where it went.
+        for review in self.graph.reviewed_elsewhere.get(&task.id.0).into_iter().flatten() {
+            let Some(act) = self.store.act(review) else { continue };
+            let at = act.finished.unwrap_or(act.last);
+            let sent_back = act.sent_back();
+            // `continue_task` names a task by the pool's key, which its settlement gives.
+            let key = act
+                .trigger
+                .as_ref()
+                .and_then(|trigger| {
+                    trigger.settled_tasks().into_iter().find(|settled| settled.ledger_task == task.id.0)
+                })
+                .map_or_else(|| task.id.0.clone(), |settled| settled.task.clone());
+            let accepted = !sent_back.contains(&key);
+            let mut span = self.span(
+                format!("{id}/batch:{review}"),
+                Some(&id),
+                depth + 1,
+                "principal",
+                "review",
+                format!("Reviewed with other tasks in {review}"),
+            );
+            span.at = rfc(at);
+            span.ref_id = Some(review.clone());
+            if self.full {
+                let summary = self
+                    .store
+                    .decisions
+                    .iter()
+                    .rev()
+                    .find(|decision| decision.activation_id == *review)
+                    .map(|decision| decision.summary.clone())
+                    .unwrap_or_default();
+                span.detail = SpanPayload::Review { accepted, summary };
+            }
+            steps.push(Draft { start: at, end: at, span });
+        }
         // What the Principal reviews it by (decision D87).
         if task.state == TaskState::Done || story.as_ref().is_some_and(|story| story.report.is_some()) {
             let unchecked = story.as_ref().map_or_else(|| self.unchecked_change(task), |story| story.unchecked_change);
@@ -1634,11 +863,12 @@ impl<'s, 'p> Built<'s, 'p> {
             super::records::task_detail(&self.store.tasks, &task.id.0, self.records, ledger::process_alive)?;
         // The board scrubs the whole answer as it sends it.
         super::planes::task_extras(
+            self.reads,
             self.store.paths,
             task,
             &mut detail,
             &nypi_vault::secrets::SecretScrubber::default(),
-            &mut super::kept::Inputs::default(),
+            &mut nypi_core::read_model::Inputs::default(),
         );
         Some(detail)
     }
@@ -1708,10 +938,10 @@ impl<'s, 'p> Built<'s, 'p> {
         Some(Draft { start: note.at, end: end.max(note.at), span })
     }
 
-    fn delivery_span(&self, turn: usize, line: usize, parent: &str, depth: u32) -> Draft {
-        let decision = &self.store.decisions[line];
+    fn delivery_span(&self, turn: usize, line: Option<usize>, parent: &str, depth: u32) -> Draft {
         let turn = &self.store.turns[turn];
-        let at = ms_of(&decision.at).unwrap_or(turn_start(turn)).min(turn_start(turn));
+        let decided = line.and_then(|line| ms_of(&self.store.decisions[line].at));
+        let at = decided.unwrap_or(turn_start(turn)).min(turn_start(turn));
         let stimulus = turn.stimulus.clone().unwrap_or_default();
         let mut span = self.span(
             format!("delivery:{}", turn.turn_id),
@@ -1871,6 +1101,7 @@ fn set_usage(span: &mut TraceSpan, usage: &Usage) {
 pub(super) mod fixture {
     use std::io::Write;
 
+    use nypi_core::principal::{self, Settled, Trigger};
     use serde_json::json;
 
     use super::*;
@@ -2025,7 +1256,13 @@ pub(super) mod fixture {
         topic: &str,
         trigger: Trigger,
     ) -> ActivationEvent {
-        ActivationEvent::Created { at: home.ago(ago), priority, topic: topic.into(), trigger: Box::new(trigger) }
+        ActivationEvent::Created {
+            at: home.ago(ago),
+            priority,
+            topic: topic.into(),
+            trigger: Box::new(trigger),
+            trace_id: None,
+        }
     }
 
     pub fn said(home: &Home, ago: i64, duration_ms: u64, used: Usage, calls: &[&str]) -> ActivationEvent {
@@ -2204,6 +1441,7 @@ pub(super) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    use nypi_core::principal::{self, ActivationEvent, DecisionJournal, Trigger};
     use serde_json::json;
 
     use super::fixture::*;
@@ -2228,12 +1466,12 @@ mod tests {
     fn a_lookup_joins_its_first_reply_in_one_trace() {
         let home = Home::new();
         chain_through(&home, "nothing-secret", true);
-        let list = list(&home.paths, &settings(), &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         let trace = &list.traces[0];
         assert_eq!((trace.id.as_str(), trace.origin.as_str()), ("c-1", "user"));
         assert_eq!(trace.turn_ids, ["c-1", "c-1l", "c-2"]);
-        let detail = detail(&home.paths, &settings(), "c-1l", &[]).unwrap();
+        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-1l", &[]).unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1l").as_deref(), Some("turn:c-1"));
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1l"));
@@ -2245,7 +1483,7 @@ mod tests {
     fn a_users_request_is_one_trace_from_chat_to_the_workers_and_back() {
         let home = Home::new();
         chain(&home, "nothing-secret");
-        let list = list(&home.paths, &settings(), &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
         let trace = list.traces.iter().find(|trace| trace.id == "c-1").expect("the user's trace");
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         assert_eq!(trace.origin, "user");
@@ -2258,11 +1496,13 @@ mod tests {
         // Every plane's spending once: the turns, the activations, and the tasks' model calls.
         assert_eq!(trace.input_tokens, 40 + 200 + 100 + 50 + 100 + 10);
         assert_eq!(trace.cache_read_tokens, 60 + 800 + 300 + 900 + 90);
-        let read_in = (trace.input_tokens + trace.cache_read_tokens) as f64;
-        assert_eq!(trace.cache_hit_pct, Some(trace.cache_read_tokens as f64 * 100.0 / read_in));
+        // The cache hit counts every prompt token, those written to the cache too (decision D121).
+        assert_eq!(trace.cache_write_tokens, 50 + 10);
+        let prompt = (trace.input_tokens + trace.cache_read_tokens + trace.cache_write_tokens) as f64;
+        assert_eq!(trace.cache_hit_pct, Some(trace.cache_read_tokens as f64 * 100.0 / prompt));
         assert!((trace.total_cost - (0.001 + 0.01 + 0.02 + 0.005 + 0.004 + 0.0005)).abs() < 1e-9);
 
-        let detail = detail(&home.paths, &settings(), "c-1", &[]).unwrap();
+        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-1", &[]).unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1"), None);
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1"));
@@ -2299,10 +1539,10 @@ mod tests {
         );
         assert_eq!(detail.summary.span_count as usize, detail.spans.len());
         // Asked by any id in it, the same trace.
-        assert_eq!(super::detail(&home.paths, &settings(), "t-2", &[]).unwrap().summary.id, "c-1");
+        assert_eq!(super::detail(&ReadCache::new(), &home.paths, &settings(), "t-2", &[]).unwrap().summary.id, "c-1");
 
         // `?turn=` finds the trace a turn is in, and each turn carries its trace.
-        let found = super::list(&home.paths, &settings(), &query("turn=c-2"), &[]);
+        let found = super::list(&ReadCache::new(), &home.paths, &settings(), &query("turn=c-2"), &[]);
         assert_eq!(found.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["c-1"]);
         let mut view = super::super::planes::chat_view(&home.paths, &settings(), 50);
         attach(&home.paths, &settings(), &mut view.turns);
@@ -2329,12 +1569,12 @@ mod tests {
         assert_eq!(DecisionJournal::new(&home.paths).load()[0].input_tokens, 0);
         assert_eq!(nypi_core::chat::read_turns(&home.paths)[0].duration_ms, 0);
 
-        let list = list(&home.paths, &settings(), &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
         let by_id = |id: &str| list.traces.iter().find(|trace| trace.id == id).unwrap();
         assert_eq!((by_id("c-old").origin.as_str(), by_id("c-old").total_cost), ("user", 0.1));
         let old = by_id("a-old");
         assert_eq!((old.origin.as_str(), old.total_cost, old.cache_hit_pct), ("schedule", 0.03, None));
-        let detail = detail(&home.paths, &settings(), "a-old", &[]).unwrap();
+        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "a-old", &[]).unwrap();
         assert_eq!(span(&detail, "act:a-old").duration_ms, 10_000);
     }
 
@@ -2369,7 +1609,7 @@ mod tests {
             "stimulus": { "activation": "a-d0", "kind": "result", "headline": "Look it up", "mustConvey": ["The answer"] },
             "replyText": "The answer" }));
 
-        let detail = detail(&home.paths, &settings(), "c-3", &[]).unwrap();
+        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-3", &[]).unwrap();
         let delivery = span(&detail, "delivery:c-4");
         assert_eq!((delivery.kind.as_str(), delivery.parent_id.as_deref()), ("delivery", Some("task:t-3")));
         assert_eq!(delivery.ref_id.as_deref(), Some("c-4"));
@@ -2428,7 +1668,7 @@ mod tests {
             ..Default::default()
         });
 
-        let all = list(&home.paths, &settings(), &query(""), &[]);
+        let all = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
         let origin = |id: &str| all.traces.iter().find(|trace| trace.id == id).map(|trace| trace.origin.clone());
         assert_eq!(origin("a-s").as_deref(), Some("schedule"));
         assert_eq!(origin("a-w").as_deref(), Some("webhook"));
@@ -2438,7 +1678,7 @@ mod tests {
         assert_eq!(all.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["t-9", "a-i", "a-w", "a-s"]);
 
         let ids = |ask: &str| {
-            list(&home.paths, &settings(), &query(ask), &[])
+            list(&ReadCache::new(), &home.paths, &settings(), &query(ask), &[])
                 .traces
                 .into_iter()
                 .map(|trace| trace.id)
@@ -2452,11 +1692,11 @@ mod tests {
         assert_eq!(ids("origin=dmn"), ["a-i"]);
         assert_eq!(ids("origin=autonomous").len(), 4);
         assert_eq!(ids("q=morning"), ["a-s"]);
-        let cut = list(&home.paths, &settings(), &query("limit=2"), &[]);
+        let cut = list(&ReadCache::new(), &home.paths, &settings(), &query("limit=2"), &[]);
         assert_eq!((cut.traces.len(), cut.total), (2, 4));
         // Only what is within the hours asked for.
         assert!(ids("hours=1").contains(&"a-s".to_string()));
-        assert!(detail(&home.paths, &settings(), "a-none", &[]).is_none());
+        assert!(detail(&ReadCache::new(), &home.paths, &settings(), "a-none", &[]).is_none());
     }
 
     /// A running task between commands is waiting on its model: that shows as a row of its own,
@@ -2490,7 +1730,7 @@ mod tests {
             }],
             ..Default::default()
         }];
-        let detail = detail(&home.paths, &settings(), "t-think", &flights).unwrap();
+        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "t-think", &flights).unwrap();
         assert_eq!(span(&detail, "task:t-think").status, "running");
         assert_eq!(span(&detail, "task:t-think/tool:w-1").status, "ok");
         let now = span(&detail, "task:t-think/now");
@@ -2555,11 +1795,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let list = list(&home.paths, &settings(), &query(""), &flights);
+        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &flights);
         let trace = list.traces.iter().find(|trace| trace.id == "c-5").unwrap();
         assert_eq!((trace.status.as_str(), trace.ended_at.as_ref()), ("running", None));
         assert!(trace.duration_ms >= 60_000);
-        let detail = detail(&home.paths, &settings(), "c-5", &flights).unwrap();
+        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-5", &flights).unwrap();
         assert_eq!(span(&detail, "act:a-run").status, "running");
         assert_eq!(span(&detail, "task:t-run").status, "running");
         assert_eq!(span(&detail, "task:t-run/tool:w-run").status, "running");
@@ -2575,7 +1815,59 @@ mod tests {
         // Chat's turn for the user, not logged yet, is a trace of its own.
         let live = list.traces.iter().find(|trace| trace.id == "live-p-chat").expect("the turn in flight");
         assert_eq!((live.status.as_str(), live.origin.as_str()), ("running", "user"));
-        assert!(super::detail(&home.paths, &settings(), "live-p-chat", &flights).is_some());
+        assert!(super::detail(&ReadCache::new(), &home.paths, &settings(), "live-p-chat", &flights).is_some());
         assert!(list.traces.iter().filter(|trace| trace.status == "running").count() == 2);
+    }
+
+    /// Tasks of two traces reviewed in one pass (decision D121): the review hangs in the first
+    /// task's trace, and the other's trace shows where it was reviewed, and that it went through.
+    #[test]
+    fn a_batch_review_shows_in_the_trace_of_every_task_it_reviewed() {
+        use principal::Priority::P1;
+        let home = Home::new();
+        for (id, goal, ago) in [("t-a", "First", 300), ("t-b", "Second", 290)] {
+            home.task(TaskSpec {
+                id,
+                goal,
+                created: ago,
+                ended: Some(200),
+                state: "done",
+                pulse: id,
+                session: id,
+                ..Default::default()
+            });
+        }
+        let one = |id: &str| match settled(id) {
+            Trigger::TaskSettled(settled) => *settled,
+            _ => unreachable!(),
+        };
+        home.activation(
+            "a-batch",
+            &[
+                created(
+                    &home,
+                    198,
+                    P1,
+                    "Review 2 tasks",
+                    Trigger::TaskSettledBatch { tasks: vec![one("t-a"), one("t-b")] },
+                ),
+                ActivationEvent::Started { at: home.ago(198) },
+                finished(&home, 190, "Both through.", 0.001),
+            ],
+        );
+        let reads = ReadCache::new();
+        let first = detail(&reads, &home.paths, &settings(), "t-a", &[]).unwrap();
+        assert!(first.spans.iter().any(|span| span.kind == "activation" && span.ref_id.as_deref() == Some("a-batch")));
+        let second = detail(&reads, &home.paths, &settings(), "t-b", &[]).unwrap();
+        assert_eq!(second.summary.id, "t-b", "a trace of its own");
+        assert!(!second.spans.iter().any(|span| span.kind == "activation"));
+        let review = second.spans.iter().find(|span| span.kind == "review").expect("where it was reviewed");
+        assert_eq!(
+            (review.ref_id.as_deref(), review.label.as_str()),
+            (Some("a-batch"), "Reviewed with other tasks in a-batch")
+        );
+        assert!(matches!(&review.detail, SpanPayload::Review { accepted: true, .. }), "{:?}", review.detail);
+        let list = list(&reads, &home.paths, &settings(), &query(""), &[]);
+        assert_eq!(list.traces.len(), 2);
     }
 }

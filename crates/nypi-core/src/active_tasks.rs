@@ -133,6 +133,7 @@ mod tests {
             goal_id: None,
             spawned_by_activation: None,
             title: None,
+            trace_id: None,
         }
     }
 

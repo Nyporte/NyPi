@@ -28,21 +28,14 @@ fn pulse_kind(record: &Value) -> &str {
     record["payload"]["payload"]["kind"].as_str().unwrap_or_default()
 }
 
-/// The workers' day so far (the last 24 hours of audit records), against the seven days before.
-/// Only the workers' own model calls (source `agent`) count here: chat's are in its turn log,
-/// and `today_across` adds them with the Principal's (decision D107).
-pub fn today(day: &[&Value], week_cost: f64) -> Today {
-    let mut today = Today { cost_week_average: week_cost / 7.0, ..Today::default() };
+/// The workers' day so far (the last 24 hours of audit records): what they did and how it went.
+/// What any plane spent is not counted here: `today_across` takes it from the read model.
+pub fn today(day: &[&Value]) -> Today {
+    let mut today = Today::default();
     for record in day {
         let payload = &record["payload"];
         if record["source"] == "agent" && payload["type"] == "message_end" && payload["message"]["role"] == "assistant"
         {
-            let usage = super::traces::usage_of(&payload["message"]["usage"]);
-            today.tokens_in += usage.input_tokens;
-            today.cache_read_tokens += usage.cache_read_tokens;
-            today.cache_write_tokens += usage.cache_write_tokens;
-            today.tokens_out += usage.output_tokens;
-            today.worker_cost += usage.cost;
             today.errors += u32::from(payload["message"]["stopReason"] == "error");
         }
         match pulse_kind(record) {
@@ -69,57 +62,41 @@ pub fn today(day: &[&Value], week_cost: f64) -> Today {
             }
         }
     }
-    today.cost = today.worker_cost;
-    today.cache_hit_pct = cache_hit(&today);
     today
 }
 
-fn cache_hit(today: &Today) -> Option<f64> {
-    nypi_board_proto::Usage {
-        input_tokens: today.tokens_in,
-        cache_read_tokens: today.cache_read_tokens,
-        ..Default::default()
-    }
-    .cache_hit_pct()
-}
-
 /// The day so far across the three planes (decision D107): the workers' audit records of the
-/// last 24 hours (`day`), chat's turns, and the Principal's decisions of the same hours.
-/// `week_cost` is the audit log's model cost of the seven days before, which has chat's model
-/// calls as well as the workers'; the Principal's of those days are added from its journal.
-pub fn today_across(paths: &nypi_core::config::Paths, day: &[&Value], week_cost: f64, now: DateTime<Utc>) -> Today {
-    let mut today = today(day, 0.0);
+/// last 24 hours (`day`) for what they did, chat's failed reads, and what every plane spent in
+/// those hours and the seven days before, as the read model counts it (decision D121), so the
+/// strip and `inspect_system` say the same.
+pub fn today_across(
+    reads: &nypi_core::read_model::ReadCache,
+    paths: &nypi_core::config::Paths,
+    day: &[&Value],
+    week: &nypi_core::read_model::Economics,
+    now: DateTime<Utc>,
+) -> Today {
+    use nypi_core::read_model::{Economics, Plane};
+    let mut today = today(day);
     let since = now - chrono::Duration::hours(24);
-    let (week_start, week_end) = (now - chrono::Duration::days(8), now - chrono::Duration::days(1));
     let at = |text: &str| DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc));
     for turn in nypi_core::chat::read_turns(paths) {
-        if at(&turn.at).is_none_or(|at| at < since) {
-            continue;
-        }
-        today.chat_cost += turn.cost;
-        today.tokens_in += turn.input_tokens;
-        today.cache_read_tokens += turn.cache_read_tokens;
-        today.cache_write_tokens += turn.cache_write_tokens;
-        today.tokens_out += turn.output_tokens;
-        today.errors += turn.tool_calls.iter().filter(|call| call.is_error).count() as u32;
-    }
-    let mut week = week_cost;
-    for decision in nypi_core::principal::DecisionJournal::new(paths).load() {
-        match at(&decision.at) {
-            Some(at) if at >= since => {
-                today.principal_cost += decision.cost;
-                today.tokens_in += decision.input_tokens;
-                today.cache_read_tokens += decision.cache_read_tokens;
-                today.cache_write_tokens += decision.cache_write_tokens;
-                today.tokens_out += decision.output_tokens;
-            }
-            Some(at) if at >= week_start && at < week_end => week += decision.cost,
-            _ => {}
+        if at(&turn.at).is_some_and(|at| at >= since) {
+            today.errors += turn.tool_calls.iter().filter(|call| call.is_error).count() as u32;
         }
     }
-    today.cost = today.chat_cost + today.principal_cost + today.worker_cost;
-    today.cache_hit_pct = cache_hit(&today);
-    today.cost_week_average = week / 7.0;
+    let spent = Economics::over(reads, paths, since.timestamp_millis(), now.timestamp_millis() + 1);
+    let total = spent.total.usage;
+    today.tokens_in = total.input_tokens;
+    today.cache_read_tokens = total.cache_read_tokens;
+    today.cache_write_tokens = total.cache_write_tokens;
+    today.tokens_out = total.output_tokens;
+    today.chat_cost = spent.plane(Plane::Chat).usage.cost;
+    today.principal_cost = spent.plane(Plane::Principal).usage.cost;
+    today.worker_cost = spent.plane(Plane::Worker).usage.cost;
+    today.cost = total.cost;
+    today.cache_hit_pct = total.cache_hit_pct();
+    today.cost_week_average = week.total.usage.cost / 7.0;
     today
 }
 
@@ -960,6 +937,7 @@ mod tests {
             goal_id: None,
             spawned_by_activation: None,
             title: None,
+            trace_id: None,
         }
     }
 
@@ -1086,9 +1064,6 @@ mod tests {
         );
         let acknowledged = HashSet::from(["alert:s1:2".to_string(), format!("stuck:t2@{t2}")]);
         assert_eq!(inbox(&[], &tasks, &day, &acknowledged, |_| false).len(), 2);
-
-        let today = today(&day, 7.0);
-        assert!((today.cost_week_average - 1.0).abs() < 1e-9);
     }
 
     #[test]

@@ -110,6 +110,7 @@ fn options(chat: &FauxProvider, principal: &FauxProvider) -> ChatOptions {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat.stream_fn()),
         principal_stream_fn: Some(principal.stream_fn()),
+        reads: None,
     }
 }
 

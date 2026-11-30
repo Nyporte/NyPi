@@ -356,7 +356,8 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     let record = Ledger::new(paths.ledger()).get(&review.ledger_task).expect("in the ledger");
     let session = std::fs::read_to_string(record.session_path.expect("a session file")).unwrap();
     assert!(!session.contains(SECRET), "what the agent printed is scrubbed before it is kept");
-    let steps = nypi_core::evidence::task_steps(&paths, &review.ledger_task).unwrap();
+    let steps =
+        nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &review.ledger_task).unwrap();
     let step = &steps.steps[0];
     assert_eq!((step.reference.as_str(), step.tool.as_str(), step.kind.as_deref()), ("t1", "write_file", Some("edit")));
     let manifest = nypi_core::evidence::manifest(&steps, &report);

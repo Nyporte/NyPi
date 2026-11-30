@@ -208,6 +208,10 @@ pub enum LedgerEvent {
         goal: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         activation: Option<String>,
+        /// The causal trace the task is of (decision D121): the one the activation that started
+        /// it was of. Lines written before have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
     },
     Heartbeat {
         task: TaskId,
@@ -443,6 +447,9 @@ pub struct TaskRecord {
     pub spawned_by_activation: Option<String>,
     /// Its name in lists, when one was recorded; `title()` makes one from the goal otherwise.
     pub title: Option<String>,
+    /// The causal trace it is of, when one was recorded (decision D121); a task without one
+    /// begins a trace of its own, unless it is another task's child.
+    pub trace_id: Option<String>,
 }
 
 impl TaskRecord {
@@ -760,6 +767,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 goal_id: None,
                 spawned_by_activation: None,
                 title: None,
+                trace_id: None,
             },
         );
         return;
@@ -791,9 +799,10 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
         }
         LedgerEvent::Workspace { workspace, .. } => record.workspace = Some(workspace),
         LedgerEvent::Titled { title, .. } => record.title = Some(title),
-        LedgerEvent::Campaign { goal, activation, .. } => {
+        LedgerEvent::Campaign { goal, activation, trace_id, .. } => {
             record.goal_id = goal.or(record.goal_id.take());
             record.spawned_by_activation = activation.or(record.spawned_by_activation.take());
+            record.trace_id = trace_id.or(record.trace_id.take());
         }
         LedgerEvent::Dispatched { at, .. } => {
             record.dispatched_at = Some(at);

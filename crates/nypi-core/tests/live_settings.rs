@@ -134,6 +134,7 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(noting(&chat_model, &chat_seen)),
         principal_stream_fn: Some(noting(&principal_model, &principal_seen)),
+        reads: None,
     };
     let (chat, mut events) = chat::start(runtime, options).unwrap();
     let idle = || Trigger::Idle { why: "idle pass".into(), digest: "Nothing is due.".into() };

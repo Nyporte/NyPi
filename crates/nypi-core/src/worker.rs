@@ -60,6 +60,8 @@ pub struct RunSetup {
     /// The goal the run's task serves, and the Principal's activation that started it (D85).
     pub goal: Option<String>,
     pub activation: Option<String>,
+    /// The causal trace the run's task is of (decision D121).
+    pub trace_id: Option<String>,
     /// The thinking level the Principal chose for the task, for this run only (decision D113).
     pub thinking: Option<nypi_ai::ThinkingLevel>,
     /// A quick lookup: no workspace, and its answer goes to the user unreviewed. Without a
@@ -471,6 +473,7 @@ pub fn spawn_then(
                     }
                     runtime.set_workspace(setup.workspace);
                     runtime.set_campaign(setup.goal, setup.activation);
+                    runtime.set_trace(setup.trace_id);
                     runtime.set_run_thinking(thinking);
                     runtime.set_focus(setup.focus);
                     if let Some(id) = setup.id {

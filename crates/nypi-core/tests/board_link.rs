@@ -108,6 +108,7 @@ async fn a_chat_turn_in_flight_is_reported_to_the_board() {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
+        reads: None,
     };
     let (chat, _events) = nypi_core::chat::start(runtime, options).unwrap();
     // The link says hello first; then the turn.

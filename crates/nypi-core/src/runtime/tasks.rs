@@ -168,11 +168,12 @@ impl Runtime {
         if let Some(workspace) = self.workspace() {
             events.push(LedgerEvent::Workspace { task: id.clone(), at: ledger::now(), workspace });
         }
-        // And the goal it serves, with the activation that started it (decision D85).
-        if let (goal, activation) = self.campaign()
-            && (goal.is_some() || activation.is_some())
+        // And the goal it serves, with the activation that started it (decision D85) and the
+        // causal trace it is of (decision D121).
+        if let ((goal, activation), trace_id) = (self.campaign(), self.trace())
+            && (goal.is_some() || activation.is_some() || trace_id.is_some())
         {
-            events.push(LedgerEvent::Campaign { task: id.clone(), at: ledger::now(), goal, activation });
+            events.push(LedgerEvent::Campaign { task: id.clone(), at: ledger::now(), goal, activation, trace_id });
         }
         // One write and one sync for the task's start, before its first model call (D120).
         if let Err(error) = self.ledger.append_all(&events) {
@@ -265,6 +266,7 @@ impl Runtime {
         // pinned again before the next turn's prompt is built (decisions D78, D85).
         self.set_workspace(record.workspace.clone());
         self.set_campaign(record.goal_id.clone(), record.spawned_by_activation.clone());
+        self.set_trace(record.trace_id.clone());
         let pulse = self.bus.publish(
             PulseSource::module("ledger"),
             record.pulse.clone(),

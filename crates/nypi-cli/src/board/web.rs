@@ -21,6 +21,7 @@ use nypi_board_proto::{Action, ActionResult, ChatView, LiveEvent};
 use nypi_core::audit_log;
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
+use nypi_core::read_model::audit;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -383,8 +384,10 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, "/api/topology" | "/api/system") => topology(&board).await,
         (&Method::GET, "/api/chat") => {
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
-            let mut view =
-                read_planes(&board, move |paths, settings| planes::chat_view_shared(paths, settings, limit)).await;
+            let mut view = read_through(&board, move |reads, paths, settings| {
+                planes::chat_view_shared(reads, paths, settings, limit)
+            })
+            .await;
             view.live = board.hub.plane("chat");
             json(&board, StatusCode::OK, &view)
         }
@@ -423,13 +426,20 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             json(
                 &board,
                 StatusCode::OK,
-                &read_planes(&board, move |paths, settings| super::traces::list(paths, settings, &ask, &live)).await,
+                &read_through(&board, move |reads, paths, settings| {
+                    super::traces::list(reads, paths, settings, &ask, &live)
+                })
+                .await,
             )
         }
         (&Method::GET, _) if path.starts_with("/api/trace/") => {
             let id = decode(&path["/api/trace/".len()..]);
             let live = flights(&board);
-            match read_planes(&board, move |paths, settings| super::traces::detail(paths, settings, &id, &live)).await {
+            match read_through(&board, move |reads, paths, settings| {
+                super::traces::detail(reads, paths, settings, &id, &live)
+            })
+            .await
+            {
                 Some(detail) => json(&board, StatusCode::OK, &detail),
                 None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such trace" })),
             }
@@ -440,8 +450,8 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             json(
                 &board,
                 StatusCode::OK,
-                &read_planes(&board, move |paths, settings| {
-                    super::telemetry::build(paths, settings, days, dropped, chrono::Utc::now())
+                &read_through(&board, move |reads, paths, settings| {
+                    super::telemetry::build(reads, paths, settings, days, dropped, chrono::Utc::now())
                 })
                 .await,
             )
@@ -482,19 +492,16 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
 async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
     let hours: i64 = param(query, "hours").and_then(|h| h.parse().ok()).unwrap_or(24).clamp(1, 24 * 90);
     let filter = ActivityFilter::from_query(query);
-    let paths = board.paths.clone();
+    let (paths, reads) = (board.paths.clone(), board.reads.clone());
     let rows = tokio::task::spawn_blocking(move || {
         let oldest = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
         let tasks = Ledger::new(paths.ledger()).load();
         // Only the sources the rows are made from are parsed: the model calls and tool results
         // that are most of the log's bytes are passed over by their raw `source` (D120).
-        let all = super::audit_cache::load_window(&paths.audit(), (hours / 24 + 2) as usize, &oldest, |line| {
-            matches!(
-                super::audit_cache::raw_source(line),
-                Some("alert" | "approval" | "board" | "reflection" | "pulse")
-            )
-            .then(|| super::audit_cache::parse(line))
-            .flatten()
+        let all = reads.load_window(&paths.audit(), (hours / 24 + 2) as usize, &oldest, |line| {
+            matches!(audit::raw_source(line), Some("alert" | "approval" | "board" | "reflection" | "pulse"))
+                .then(|| audit::parse(line))
+                .flatten()
         });
         let records: Vec<&Value> = all.iter().collect();
         records::activity(&tasks, &records, &oldest, &filter, ledger::process_alive, 400)
@@ -538,6 +545,20 @@ async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
     }
 }
 
+/// Read what the planes keep through the board's read model, off the async threads.
+async fn read_through<T: Default + Send + 'static>(
+    board: &Arc<Board>,
+    read: impl FnOnce(&nypi_core::read_model::ReadCache, &Paths, &nypi_core::config::Settings) -> T + Send + 'static,
+) -> T {
+    let (paths, reads) = (board.paths.clone(), board.reads.clone());
+    tokio::task::spawn_blocking(move || {
+        let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
+        read(&reads, &paths, &settings)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Read what the planes keep, off the async threads: it is files on disk.
 async fn read_planes<T: Default + Send + 'static>(
     board: &Arc<Board>,
@@ -563,19 +584,12 @@ async fn topology(board: &Arc<Board>) -> Response<Body> {
     json(board, StatusCode::OK, &map)
 }
 
-/// The stories built lately, by home and task (decision D120), each with what it was read from.
-fn stories() -> &'static super::kept::Kept<nypi_board_proto::TaskDetail> {
-    static STORIES: std::sync::LazyLock<super::kept::Kept<nypi_board_proto::TaskDetail>> =
-        std::sync::LazyLock::new(|| super::kept::Kept::new(24));
-    &STORIES
-}
-
 /// A task's story, with the connected process that runs it now.
 async fn story(board: &Arc<Board>, id: String) -> Option<nypi_board_proto::TaskDetail> {
-    let paths = board.paths.clone();
+    let (paths, reads) = (board.paths.clone(), board.reads.clone());
     let live = board.hub.running(&id);
     let secrets = board.secrets();
-    let mut detail = tokio::task::spawn_blocking(move || kept_story(&paths, &id, &secrets)).await.ok()??;
+    let mut detail = tokio::task::spawn_blocking(move || kept_story(&reads, &paths, &id, &secrets)).await.ok()??;
     // Its reply under way, as far as it was written (decision D101).
     detail.flight = live.as_deref().and_then(|process| board.hub.flight(process));
     detail.live = live;
@@ -583,10 +597,12 @@ async fn story(board: &Arc<Board>, id: String) -> Option<nypi_board_proto::TaskD
 }
 
 /// A task's story, built once for each state of what it is read from and shared by every page
-/// that shows it (decision D120): each viewer rebuilt it about once a second. A settled task does
-/// not depend on the audit log growing; one still under way does, and on whether its process
-/// lives, which is looked at again every ten seconds.
+/// that shows it (decision D120), kept in the board's `ReadCache` (decision D121): each viewer
+/// rebuilt it about once a second. A settled task does not depend on the audit log growing; one
+/// still under way does, and on whether its process lives, which is looked at again every ten
+/// seconds.
 fn kept_story(
+    reads: &nypi_core::read_model::ReadCache,
     paths: &Paths,
     id: &str,
     secrets: &nypi_vault::secrets::SecretScrubber,
@@ -598,16 +614,19 @@ fn kept_story(
     } else {
         String::new()
     };
-    stories().get_or_build(&paths.home, id, &salt, |inputs| build_story(paths, id, running, secrets, inputs))
+    reads.view(&paths.home, &format!("story:{id}"), &salt, |inputs| {
+        build_story(reads, paths, id, running, secrets, inputs)
+    })
 }
 
 /// A task's story as its records, the ledger, and its workspace tell it, recording every file read.
 fn build_story(
+    reads: &nypi_core::read_model::ReadCache,
     paths: &Paths,
     id: &str,
     running: bool,
     secrets: &nypi_vault::secrets::SecretScrubber,
-    inputs: &mut super::kept::Inputs,
+    inputs: &mut nypi_core::read_model::Inputs,
 ) -> Option<nypi_board_proto::TaskDetail> {
     inputs.read(paths.ledger());
     let tasks = Ledger::new(paths.ledger()).load();
@@ -622,14 +641,14 @@ fn build_story(
     // Only the records of the task's own chain of pulses are parsed (records::task_detail
     // follows the same chain): a few hundred lines, not every day since it began.
     let mut scope: std::collections::HashSet<String> = task.pulse.iter().map(|pulse| pulse.0.clone()).collect();
-    let records = super::audit_cache::load_window(&paths.audit(), days, &from, |line| {
-        if let Some(cause) = super::audit_cache::raw_cause(line) {
-            return scope.contains(cause).then(|| super::audit_cache::parse(line)).flatten();
+    let records = reads.load_window(&paths.audit(), days, &from, |line| {
+        if let Some(cause) = audit::raw_cause(line) {
+            return scope.contains(cause).then(|| audit::parse(line)).flatten();
         }
-        if !super::audit_cache::raw_is_pulse(line) {
+        if !audit::raw_is_pulse(line) {
             return None;
         }
-        let record = super::audit_cache::parse(line)?;
+        let record = audit::parse(line)?;
         let id = record["payload"]["id"].as_str().unwrap_or_default().to_string();
         let inside =
             scope.contains(&id) || record["payload"]["causation"].as_str().is_some_and(|cause| scope.contains(cause));
@@ -639,7 +658,7 @@ fn build_story(
         })
     });
     let mut detail = records::task_detail(&tasks, id, &records, ledger::process_alive)?;
-    planes::task_extras(paths, task, &mut detail, secrets, inputs);
+    planes::task_extras(reads, paths, task, &mut detail, secrets, inputs);
     Some(detail)
 }
 
@@ -969,10 +988,11 @@ fn flight_event(change: FlightChange) -> LiveEvent {
 async fn planes_event(board: &Arc<Board>, chat: bool, activation: Option<String>) -> Option<Bytes> {
     let live = board.hub.plane("principal");
     let chat_live = board.hub.plane("chat");
-    let events = read_planes(board, move |paths, settings| {
+    let events = read_through(board, move |reads, paths, settings| {
         let mut events = Vec::new();
         if chat {
-            let view = ChatView { live: chat_live, ..planes::chat_view_shared(paths, settings, planes::CHAT_TURNS) };
+            let view =
+                ChatView { live: chat_live, ..planes::chat_view_shared(reads, paths, settings, planes::CHAT_TURNS) };
             events.push(LiveEvent::Chat { chat: Box::new(view) });
         }
         if let Some(detail) = activation.and_then(|id| planes::activation_detail(paths, &id)) {
@@ -1015,15 +1035,21 @@ mod tests {
         settled_task(&one, "Write the report");
         settled_task(&two, "Another home's task");
         let secrets = nypi_vault::secrets::SecretScrubber::default();
-        let first = super::kept_story(&one.paths, "t-1", &secrets).unwrap();
+        // One cache, as a board holds one for every page.
+        let reads = nypi_core::read_model::ReadCache::new();
+        let first = super::kept_story(&reads, &one.paths, "t-1", &secrets).unwrap();
         assert_eq!((first.goal.as_str(), first.report.as_deref()), ("Write the report", None));
-        let theirs = super::kept_story(&two.paths, "t-1", &secrets).unwrap();
+        let shared = super::kept_story(&reads, &one.paths, "t-1", &secrets).unwrap();
+        assert_eq!(shared, first);
+        assert_eq!((reads.stats().views_built, reads.stats().views_shared), (1, 1), "the second page shares it");
+        let theirs = super::kept_story(&reads, &two.paths, "t-1", &secrets).unwrap();
         assert_eq!(theirs.goal, "Another home's task");
         std::fs::create_dir_all(one.paths.vault().join("10-workspaces/t")).unwrap();
         std::fs::write(one.paths.vault().join("10-workspaces/t/report.md"), "It is written.\n").unwrap();
-        let again = super::kept_story(&one.paths, "t-1", &secrets).unwrap();
+        let again = super::kept_story(&reads, &one.paths, "t-1", &secrets).unwrap();
         assert_eq!(again.report.as_deref(), Some("It is written.\n"));
-        assert_eq!(super::kept_story(&two.paths, "t-1", &secrets).unwrap().report, None);
+        assert_eq!(super::kept_story(&reads, &two.paths, "t-1", &secrets).unwrap().report, None);
+        assert_eq!(reads.stats().views_built, 3, "built again only when its workspace changed");
     }
 
     #[test]

@@ -356,9 +356,11 @@ enum Command {
         #[arg(long)]
         link: bool,
     },
-    /// Show recent pulses, or the causal chain and effects of one pulse, from the audit log.
+    /// Show recent pulses, or the causal chain and effects of one pulse, from the audit log; or,
+    /// given a chat turn, an activation, or a task (`c-…`, `a-…`, `t-…`), the trace through the
+    /// planes it is in.
     Trace {
-        /// Pulse ID (RPC `agent_settled.pulse`, or from the list).
+        /// Pulse ID (RPC `agent_settled.pulse`, or from the list), or a turn, activation, or task.
         id: Option<String>,
         /// How many days of audit log to search.
         #[arg(long, default_value_t = 7)]

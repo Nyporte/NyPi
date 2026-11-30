@@ -55,12 +55,13 @@ Notable module folders:
 |---|---|
 | `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, building one, prompt sources, place context), `run.rs` (a prompt becomes a run), `tasks.rs` (the ledger side, resuming), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
 | `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
+| `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `traces.rs` (the causal graph across the planes), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, how machines reach the hub), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `peer.rs`, `heartbeat.rs` |
 | `nypi-hub/src/` (devices) | `instance.rs` (what this machine is), `pairing.rs` (the register, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`) |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
-| `nypi-cli/src/board/` | The board service: `hub.rs` (the live picture), `planes.rs`, `records.rs`, `topology.rs` (the System map), `web.rs`, `public.rs` (browsers through the entry) |
+| `nypi-cli/src/board/` | The board service: `hub.rs` (the live picture), `planes.rs`, `records.rs`, `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `topology.rs` (the System map), `web.rs`, `public.rs` (browsers through the entry) |
 | `nypi-cli/src/tui/` | The full-screen interface: `app.rs` (state from records), `view.rs` (drawing), `input.rs` |
 
 ## 3. Kernel and coding layer
@@ -239,7 +240,8 @@ start is not kept, and a tool's start and end, a turn's end, and a run's end kee
 tool's name, timing, and whether it failed; how many results or messages), not copies of those messages (decision
 D120, `inspector::audited`);
 each record written during a run carries `cause`, the pulse that started it. No tool receives its path.
-`audit_log.rs` reads it for `nypi trace`, the scorecard, and the board without touching it.
+The read model (`read_model/`, §4.12) reads it for `nypi trace`, `inspect_system`, the scorecard, and the board,
+without touching it.
 
 **What tools are kept away from** (decision D62, `protected.rs`). One definition, `Protected`, shared by the guard
 and the sandbox:
@@ -517,7 +519,9 @@ struct Pulse { id, thread: Option<String>, source, priority, at, causation: Opti
 - **Typing**: the TUI publishes `typing` when the user pauses 250 ms with a changed draft, and RPC clients send
   `{"type": "typing", "text": ...}`. The audit log records only the draft's length.
 - **Tracing**: `nypi trace` lists recent pulses; `nypi trace <id>` prints the causal chain from the root, the pulses it
-  caused, and the audit records written while it was the cause (`trace.rs`, principle A4).
+  caused, and the audit records written while it was the cause (`read_model/pulses.rs`, principle A4). Given a chat
+  turn, an activation, or a task (`c-…`, `a-…`, `t-…`), it prints the causal trace through the planes that one is in,
+  as the board and `inspect_system` read it (§4.12).
 
 **Timers and conditions** (decision D36; `schedule.rs`, `nypi-hub/src/scheduler.rs`). Schedules live in
 `~/.nypi/schedules/schedules.jsonl` (append-only, harness-written). A trigger is a time (`at`, `every`, `daily` with
@@ -606,7 +610,8 @@ user, live and, when nobody is attached, through the outbox and channels. It run
   cache use, cost, and chat's time to first reply, by plane and model; `traces`: recent requests through the planes,
   or one; `config`: every model slot and thinking level, the prompts the user changed, devices and their coding
   agents, schedules, and where tasks go). They read only what the planes keep, off the async threads, cut at 6,000
-  characters and scrubbed through the `LiveScrubber`. The read-only wrappers of the stores (`introspect.rs`, decision
+  characters and scrubbed through the `LiveScrubber`. Health, economics, and traces are the read model's (§4.12): the
+  same counts and traces the board shows, read through the `ReadCache` the conversation holds. The read-only wrappers of the stores (`introspect.rs`, decision
   D82): `vault_search`, `vault_list`, `vault_read` (cut to 2,000 characters), `memory` (`recall` only),
   `asset_manage` (`list`, `get`, `expiring_within_days`), `schedule` (`list`), `goals` (`list`); a search here waits
   for its query's embedding at most 800 ms before it ranks by words. Each wrapper's `action` enum lists only what
@@ -671,7 +676,8 @@ user, live and, when nobody is attached, through the outbox and channels. It run
   out, the signals with their activation ids, the reply, whether it was skipped, tokens, cost), scrubbed of secrets.
   Since decision D107 a record also says how its model calls were spent: the model, the turn's time, and the tokens as
   the provider bills them (`inputTokens` not read from its cache, `cacheReadTokens`, `cacheWriteTokens`,
-  `outputTokens`); older records read with these at zero.
+  `outputTokens`); older records read with these at zero. Since decision D121 a record names its causal trace
+  (`traceId`, §4.12): a user's turn its own id, a lookup its turn's, a stimulus turn the one its stimulus names.
 
 #### 4.2.3 The Principal: the one who decides
 
@@ -692,7 +698,9 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   and the notes, files, and links the Principal attached (`artifacts`, each `{ kind: vault | file | url, label,
   target }`, beside `vault_ref`). `must_convey` holds plain takeaways for the user; the board shows the tasks'
   reports and evidence beneath chat's bubble. A direct delivery names its `report.md` as `vault_ref` and no longer
-  adds a line pointing at `nypi tasks show`.
+  adds a line pointing at `nypi tasks show`. A stimulus also names the causal trace it tells of (`trace_id`), and a
+  direct task's answer says it is one (`direct`: the id its delivery's line in the decision journal is under), so
+  the read model links it to its task by ids (decision D121).
 - **Ending in one step** (decision D113). `conclude_activation` ends the activation as soon as it succeeds, and
   `start_task` or `stimulate_chat` with `done: true` does too, through the agent loop's `terminate` (§3.3): no model
   call follows to say what was done. The journal's summary is then the closing call's own text, else
@@ -776,7 +784,10 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
   trigger, topic, summary, disposition, tasks and goals touched, whether chat was asked to speak, tokens, cost).
   Each `assistantTurn`, `finished`, and decision also carries the model, the time its model calls took, and the
   tokens split into uncached input, cache reads, cache writes, and output (decision D107; zero in older lines).
-  `principal/status.json`: its stack, queue, and step count with its process id, rewritten whole through a `.part`
+  The `created` event, each index line, and each decision name the activation's causal trace (`traceId`, decision
+  D121): its trigger's (the user's turn behind a signal, the trace a settled task was started in, the first task of
+  a batch that names one), else its own id; `start_task` puts it on the task's brief and `stimulate_chat` on the
+  stimulus. `principal/status.json`: its stack, queue, and step count with its process id, rewritten whole through a `.part`
   file and a rename whenever they change, for the board.
 
 #### 4.2.4 The task pool and its workers
@@ -1153,7 +1164,7 @@ is synced before the step it announces, and a task's state is the fold of its ev
   pid, the pulse that started it) and `running` are written before the model is called; the run's status sets the end
   state. Other events: `titled` (the task's name in lists, decision D116: the Principal's `title` for a task it
   starts, else `ledger::short_title` of its text, one line at most), `campaign` (`goal_id`, `spawned_by_activation`,
-  §4.6), `workspace`, `toolStarted` and
+  §4.6, and the causal trace the task is of, `traceId`, decision D121), `workspace`, `toolStarted` and
   `toolFinished` (written around each call, so a crash leaves exactly which calls were cut off), heartbeats (at most
   every 30 s while streaming, and every 30 s whatever the run does), `resumed`, `dispatched`, `waiting`, and `rated`.
 - **Interrupted tasks.** A task is interrupted when it is not finished and its pid is gone. When its session opens
@@ -1702,13 +1713,14 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   plane's flight (its id and step) without its words, which go out as the flight's own events (`/api/now` fills them
   back in for a page that lost a piece), so a reply being written no longer changes the snapshot at every word; the
   chat view (`planes::chat_view_shared`) and a task's story (`web.rs`, `kept_story`) are built once for each state of
-  the files they read and shared by every page of the same home (`board/kept.rs`: each file is recorded as it is
-  read, a task's `report.md`, workspace notes, and session among them, which a worker writes without the vault's
-  index knowing; a view is never served to another home); a session's messages are parsed once for each state of its
-  file (`evidence.rs`); an audit window seeks to its start by marks taken as the cache reads each file, a mark every
-  256 lines counted across appends, each with the newest time before it, so lines written out of order are never
-  skipped (`audit_cache::load_window`), the raw events parse only the sources they show, the day's records are held slimmed
-  to what the snapshot counts, and the week's cost reads each past file's model costs once. On the page, a task's or
+  the files they read and shared by every page of the same home, as views in the board's `ReadCache` (§4.12: each
+  file is recorded as it is read, a task's `report.md`, workspace notes, and session among them, which a worker writes
+  without the vault's index knowing; a view is never served to another home); a session's messages are parsed once
+  for each state of its file (the same cache); an audit window seeks to its start by marks taken as the cache reads
+  each file, a mark every 256 lines counted across appends, each with the newest time before it, so lines written out
+  of order are never skipped (`ReadCache::load_window`), the raw events parse only the sources they show, the day's
+  records are held slimmed to what the snapshot counts, and the week's cost is the read model's economics over its
+  days, each past file's model calls read once. On the page, a task's or
   an activation's view follows the live stream only in its running card, a story's unchanged steps keep their
   objects, and the waterfall's tooltip follows the mouse without drawing the rows again. A flight the page follows is
   never set back by a snapshot that names it in brief; a whole one (the chat view's) fills in a brief the page holds
@@ -1716,17 +1728,17 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   250 ms. A task in Needs You can be answered (Answer
   puts its name and id in the message box, for the conversation) or dismissed through `acknowledge`; its key carries
   when it blocked (`blocked:<id>@<since>`), so a task that asks again shows again.
-- **Causal traces** (decision D107, `board/traces.rs`). `/api/traces` and `/api/trace/:id` follow one piece of work
-  across the planes from what they already keep, with no store of their own: a chat turn's signal to the activation
-  it became (`signals_fired`), an activation to the tasks it started (`spawned_by_activation`), a task to its children
-  (`parent`), a settled task to the activation that reviewed it (`TaskSettled`), and an activation to the turn that
-  told the user (`stimulus.activation`); a `direct` task's answer (decision D105) hangs under its worker. Schedules,
-  inbound material, idle passes, and tasks started from a terminal begin traces of their own. A trace's spans carry
+- **Causal traces** (decisions D107, D121, `board/traces.rs`). `/api/traces` and `/api/trace/:id` follow one piece of
+  work across the planes as the read model's causal graph has it (§4.12), with no store of their own; the board only
+  draws it as spans, and stitches nothing itself. A `direct` task's answer (decision D105) hangs under its worker
+  through a delivery span, and a task reviewed in a batch whose review hangs in another trace shows a review span
+  naming that activation. Schedules, inbound material, idle passes, and tasks started from a terminal begin traces of
+  their own. A trace's spans carry
   their time on one clock and their tokens and cost; what is in flight is laid over them. Prompts are not kept for
-  this: a span shows what the logs hold. The list and telemetry read the audit log through `board/audit_cache.rs`
-  (decision D115): each file trimmed to what a scan reads, kept in the board's memory, and read again only from
+  this: a span shows what the logs hold. The list and telemetry read the audit log through the board's `ReadCache`
+  (decisions D115, D121): each file trimmed to what a scan reads, kept in the board's memory, and read again only from
   where it was left; the Live view asks only for the window back to its oldest turn, once the planes have held still
-  a moment. What needs whole records reads only its window through `audit_cache::load_window` (decision D117), which
+  a moment. What needs whole records reads only its window through `ReadCache::load_window` (decision D117), which
   tells a line's time and cause from its raw text (the log's keys are sorted: `cause` first, `ts` last) and parses
   only the lines its reader keeps: a task's story the lines of its own chain of pulses, a trace's detail and the raw
   events those from their start on. A task page no longer parses every day of the log since the task began, at each
@@ -1741,7 +1753,9 @@ them, what runs now, and what happened, with approve, deny, stop, and message. I
   started. `/api/telemetry` adds up the workers' audit logs, chat's turns, the decision journal, and the ledger by
   day, plane, model, and tool (calls, cost, the token split and cache hit rate, latency, errors and timeouts,
   percentiles), and reliability (retries recovered, compactions, nudges, reviews sent back, unchecked changes, events
-  dropped). `/api/now`'s day counts all three planes, with input not read from the cache apart from what was.
+  dropped). What it, `/api/now`'s day, and its week spent is the read model's economics (decision D121, §4.12), so the
+  strip, Health, and `inspect_system` give the same tokens, costs, and cache hit rate; the Principal's calls and their
+  times are counted from its activations' logs beside it.
 - **`nypi board`** while a board runs opens it rather than fail on its port (decision D102): NyPi.app on a Mac that
   has it, else the default browser at the link (`open`, or `xdg-open` where Linux has a display), and prints the link;
   `--port`, `--local`, or `--new-token` start a board as before, and `--link` only prints.
@@ -1831,6 +1845,50 @@ files and the server's record, never the agent's status.
 Tests use the faux provider or local mock servers and make no network calls; `nypi eval` is the one check that costs
 what a real model costs. Research items (pre-generated answers, nightly fine-tuning of a local chat model,
 situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md), not built.
+
+### 4.12 The read model
+
+Everything that reports on the planes reads them one way (decision D121, `nypi-core/src/read_model/`): Lucia's own
+`inspect_system` and `inspect_task` (`observe.rs`), the board, the scorecard, and `nypi trace`. The JSONL logs stay
+the only record (decision D107); the read model writes nothing and keeps no trace store.
+
+- **Causal traces are written as work happens.** Each record carries the trace it belongs to (`trace_id`, every field
+  `serde(default)` and left out when empty, so older lines read): a user's chat turn begins one under its own id, a
+  lookup is of its turn's, a signal hands the turn's id to the activation it wakes; an activation is of its trigger's
+  trace (the user's turn behind a signal, the trace a settled task was started in, the first task of a batch that
+  names one) or, woken by a schedule, inbound material, or idle time, of its own id; `start_task` puts the
+  activation's trace on the task's brief, the runtime records it in the ledger (`campaign`), and a resumed task keeps
+  it; `stimulate_chat`, a direct delivery, and a failed review's update put it on the stimulus, and chat's turn for
+  the stimulus carries it on. A direct task's answer is marked as one (`Stimulus::direct`, the id of its delivery's
+  line in the decision journal), beside the ledger task its `task_ids` name. A batch review is of its first task's
+  trace; each task in it keeps its own.
+- **The graph** (`traces.rs`). What a turn, an activation, or a task hangs from is the link its record names: the
+  signal, the lookup's turn, `spawned_by_activation`, `parent`, a review's settled task, a stimulus's activation, a
+  marked delivery's task. Where that link is gone (a log cut short, an activation's story lost), a record's
+  `trace_id` still puts it in its trace. A trace is called by its root's id. A task reviewed in a batch whose review
+  hangs in another trace says where it was reviewed. Logs written before D121 carry no `trace_id` and no delivery
+  marker: among them alone, a direct task's answer is still matched to its journal line by time and headline, and
+  nothing newer is ever matched that way. The board draws the graph as spans; `inspect_system` (`view: traces`) and
+  `nypi trace <c-…|a-…|t-…>` describe it in text.
+- **Economics and health** (`economics.rs`, `usage.rs`). A spend is a chat turn (its turn log), a Principal's
+  activation (its decision journal line), or a worker's model call (the audit log, source `agent`); chat's and the
+  Principal's own calls are in the audit log too and are not counted from there again. The cache hit rate has one
+  definition, the share of every prompt token read from the cache: `cache_read / (input + cache_read +
+  cache_write)`, none when no prompt token was spent. `nypi_board_proto::Usage::cache_hit_pct` and the page's
+  `cacheHit` say the same (the wire crate depends on nothing of NyPi, so it is written there again, and a test holds
+  them together). Health counts the audit log's retry notices, error alerts, the approval reviewer's decisions, and
+  the fabric's calls through the same scan the traces and telemetry use.
+- **`ReadCache`** (`cache.rs`). What is kept between reads belongs to whoever reads, never to the process: the board
+  holds one, the hub's conversation holds one for chat's lookups and the Principal's reviews (`ChatOptions::reads`,
+  `observe::Sources::reads`, `PrincipalParts::reads`), and a command or a test makes its own; dropping it lets go of
+  everything it kept. It keeps each audit file's records as far as a scan reads them, read again only from where it
+  was left; window marks by which a window seeks to its start (decision D120); each file's model calls, read once per
+  append; parsed sessions, once per state of their file within 48 MB of source; and views a caller builds once per
+  state of the files it read (stamped before reading, so a file changed during a build shows changed at the next
+  look), keyed by home, type, and name, so no view is served to another home. Files gone from disk or unasked for
+  two hours are let go, each kind keeps at most 96 files or 64 views (least recently used first), and builds and
+  parses run outside its locks, except the audit records', which a second reader waits for rather than parse the same
+  lines again.
 
 ## 5. Decision log
 
@@ -1956,3 +2014,4 @@ situation-anchored emotional embeddings) are listed in [roadmap.md](roadmap.md),
 | D118 | One visual scale for the page: type steps, five corners, serif display named by role, one section heading, chips for every filter, and the raw details that leaked through tidied (session ids, shell conditions as names, a plan that repeats its title, Markdown shown raw, a native checkbox) | The user: the page worked but read as unrefined and inconsistent. An inventory found 30 font sizes and 20 corner radii written into views one by one, four styles of section heading, and cards with three corners and four paddings; principle A5 | A component library (shadcn and the like stay out, decision D107's reasons); a type scale per view |
 | D119 | A lighter page: framer-motion replaced by CSS motion (115 KB less to load and parse at every start, and no animation measuring the page), the conversation drawn newest first and older turns while idle, a frame-or-timer intake for the live stream, shared trace summaries and clocks, no backdrop filters or `transition: all`, off-screen waterfall rows not laid out | The user: the page still ran slowly at times. Measured on a production build: the script was 609 KB; opening Live drew every turn in one 115 ms frame followed by a 59 ms one; a refreshed trace list redrew all 200 turns every few seconds while anything ran; in a background or covered window the stream's frame-batched intake could stall. After: 495 KB, one 52 ms frame (1 ms blocking) on opening Live, no long frame switching views; principles A1, A5 | Virtualizing the conversation (WebKit does not anchor the scroll, and the turns now draw progressively); code-splitting the Markdown stack (Live, the first view, needs it) |
 | D120 | Lighter everywhere work runs: chat's first reply records its recalls after it, as one write; the model client keeps connections ten minutes and opens them while the user types (`nypi_ai::warm`, the board's `typing` action); a task's start is one ledger write; runtimes share one open vault and one parsed model catalog; the audit log keeps each message once; the board's snapshot names flights without their words, its chat view and stories are built once per state of their files and shared, sessions are parsed once per state, audit windows seek by marks, raw events parse only their sources, and the day and the week's cost hold only what they count; the task, activation, and waterfall views draw again only what changed | A review of the page, the board, and the hub, checked against the code: fsyncs (2–6 ms each on this Mac) before chat's first request; a new TLS handshake after 90 s idle; up to five synced ledger writes and a fresh vault index read per task; each tool result written four or five times (a 103 MB day); every snapshot carrying the reply so far, sent up to five times a second; the chat view (25–46 ms) and running stories rebuilt per page; whole day files (43–103 MB) read for each window; nine files parsed under a lock each hour; the task page drawn again at each word; principles A1, A5 | A writer task for every log with one sync per batch (most writes are now batched or off the reply's path); an Aho-Corasick scrubber (secrets are few); per-subscriber streams computed by a shared publisher task (the shared caches give the same result with less change) |
+| D121 | One read model for everything that reports on the planes (`nypi-core/src/read_model/`): every plane writes the causal trace a record belongs to (`trace_id` on chat turns, triggers, activations' `created` events, index lines, and decisions, task briefs and the ledger's `campaign`, and stimuli, all `serde(default)`), and a direct task's answer is marked with its delivery's id (`Stimulus::direct`); one causal graph, built from the explicit links and, where those are gone, the written trace, read by the board, `inspect_system`, and `nypi trace <c-…|a-…|t-…>`, with the time-and-headline match of direct deliveries kept only for logs written before; one economics (chat's turns, the Principal's journal, the workers' audit calls) and one cache hit rate, `cache_read / (input + cache_read + cache_write)`, in the core, the wire type, and the page; and one `ReadCache`, owned by the reader (the board, the conversation, a command, a test), bounded, and dropped with it, in place of the process-wide caches of the audit files, their marks, the model costs, the board's views, and the sessions | Principles A1, A4, and A2: three trace builders (the board's, `inspect_system`'s, the pulse chain) and four economics (the board's day, telemetry, `inspect_system`, the scorecard's audit read) had drifted: Lucia's own `inspect_system` gave a different cache hit rate from the board's for the same hours (it counted cache writes, the board did not), `inspect_system` and the scorecard parsed whole days of the audit log at every call, a direct task's answer was found by a five-second window and a substring of its headline, and caches held by the process outlived the board or test that filled them and were kept apart by path checks | A trace store written beside the logs (D107's reasons stand: a second record to keep in step); one trace id per pulse instead (pulses already chain; the planes' records are what the user's question follows); making the core depend on the board's wire crate for one formula (it would invert the layering); keeping the caches process-wide with a reset for tests (state outliving its owner is the defect) |

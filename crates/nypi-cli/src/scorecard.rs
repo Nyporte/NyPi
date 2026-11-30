@@ -5,14 +5,26 @@ use chrono::{DateTime, Local, Utc};
 use nypi_core::config::{Paths, Settings};
 use nypi_core::ledger::{Ledger, TaskRecord};
 use nypi_core::outbox::Outbox;
+use nypi_core::read_model::{ReadCache, audit};
 use nypi_core::scorecard::{Judgement, Measure, Ratio, ScorecardSettings, Week, Window, steers, week};
 
 /// The weeks, newest first, each with its judged lines.
-pub fn weeks(paths: &Paths, bars: &ScorecardSettings, count: u32, now: DateTime<Local>) -> Vec<(Week, Vec<Measure>)> {
+pub fn weeks(
+    reads: &ReadCache,
+    paths: &Paths,
+    bars: &ScorecardSettings,
+    count: u32,
+    now: DateTime<Local>,
+) -> Vec<(Week, Vec<Measure>)> {
     let tasks: Vec<TaskRecord> = Ledger::new(paths.ledger()).load().into_values().collect();
     let notices = Outbox::new(paths.outbox()).load();
-    // One audit file per day with activity; a few more than the weeks need does no harm.
-    let audit = nypi_core::audit_log::load(&paths.audit(), (count as usize + 1) * 7);
+    // One audit file per day with activity; a few more than the weeks need does no harm. Only
+    // the pulses that steered are parsed (decision D121): told from the raw line, the rest of
+    // the log, tens of megabytes a day, is passed over.
+    let first = Window::week(now, count.max(1)).from.to_rfc3339();
+    let audit = reads.load_window(&paths.audit(), (count as usize + 1) * 7, &first, |line| {
+        (audit::raw_is_pulse(line) && line.contains("\"steer\"")).then(|| audit::parse(line)).flatten()
+    });
     let steers = steers(&audit);
     (0..count.max(1))
         .map(|back| {
@@ -106,7 +118,7 @@ pub fn render(weeks: &[(Week, Vec<Measure>)], now: DateTime<Utc>) -> String {
 
 pub fn run(paths: &Paths, settings: &Settings, count: u32, json: bool) -> anyhow::Result<i32> {
     let now = Local::now();
-    let weeks = weeks(paths, &settings.scorecard, count, now);
+    let weeks = weeks(&ReadCache::new(), paths, &settings.scorecard, count, now);
     if json {
         let weeks: Vec<serde_json::Value> = weeks
             .iter()
@@ -189,7 +201,7 @@ mod tests {
         });
         std::fs::write(paths.audit().join("2026-11-10.jsonl"), format!("{steer}\nnot json\n")).unwrap();
 
-        let weeks = weeks(&paths, &ScorecardSettings::default(), 2, now);
+        let weeks = weeks(&ReadCache::new(), &paths, &ScorecardSettings::default(), 2, now);
         let (this, measures) = &weeks[0];
         assert_eq!((this.asked, this.self_started, this.steered), (6, 1, 1));
         assert_eq!(this.silent.stopped, [TaskId("t-cut".into())], "cut off a day ago and nothing picked it up");

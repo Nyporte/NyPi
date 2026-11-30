@@ -206,6 +206,7 @@ async fn a_resumed_campaign_task_still_sees_its_plan_and_workspace() {
             at: now(),
             goal: Some("g-5a0b01".into()),
             activation: Some("a-1".into()),
+            trace_id: Some("c-1".into()),
         })
         .unwrap();
     let faux = FauxProvider::new(vec![FauxResponse::text("Checked the page.\n\nDone: verified.")]);
@@ -218,4 +219,5 @@ async fn a_resumed_campaign_task_still_sees_its_plan_and_workspace() {
     assert!(plan_at.is_some() && workspace_at.is_some(), "{prompt}");
     assert!(plan_at < workspace_at && prompt.contains("- [~] the checkout page") && prompt.contains("it pays"));
     assert_eq!(runtime.campaign(), (Some("g-5a0b01".into()), Some("a-1".into())));
+    assert_eq!(runtime.trace().as_deref(), Some("c-1"), "a resumed task keeps the trace it is of");
 }

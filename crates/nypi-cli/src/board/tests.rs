@@ -292,6 +292,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
+        reads: None,
     };
     let (chat, mut events) = chat::start(runtime, options).unwrap();
     chat.say("Please write the price list for the shop.");
@@ -1022,31 +1023,33 @@ fn typing_is_passed_on_once_per_burst_and_cut_to_a_bound() {
     assert!(typing_due(&poisoned, "Still here", start).is_some());
 }
 
-/// The week's cost sums the calls in its days from each file's kept costs, read once per length
-/// of the file, and counts a call appended since.
+/// The week's cost is the read model's (decision D121): it sums the workers' calls of its days,
+/// reading each audit file's model calls once and only what was appended since.
 #[test]
 fn the_weeks_cost_counts_only_its_days_and_follows_appends() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("2026-11-20.jsonl");
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.audit()).unwrap();
+    let file = paths.audit().join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d")));
+    let now = chrono::Utc::now();
+    let ago = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339();
     let call = |ts: &str, cost: f64| {
-        json!({ "ts": ts, "source": "agent", "payload": { "type": "message_end",
-            "message": { "role": "assistant", "usage": { "cost": { "total": cost } } } } })
+        json!({ "payload": { "message": { "role": "assistant", "usage": { "cost": { "total": cost } } },
+            "type": "message_end" }, "source": "agent", "ts": ts })
         .to_string()
     };
-    std::fs::write(
-        &file,
-        format!("{}\n{}\n", call("2026-11-20T10:00:00+00:00", 0.5), call("2026-11-28T10:00:00+00:00", 9.0)),
-    )
-    .unwrap();
-    let files = vec![file.clone()];
-    let (start, end) = ("2026-11-20T00:00:00+00:00", "2026-11-27T00:00:00+00:00");
-    assert_eq!(week_cost(&files, start, end), 0.5);
-    writeln!(
-        std::fs::OpenOptions::new().append(true).open(&file).unwrap(),
-        "{}",
-        call("2026-11-21T10:00:00+00:00", 0.25)
-    )
-    .unwrap();
-    assert_eq!(week_cost(&files, start, end), 0.75);
+    std::fs::write(&file, format!("{}\n{}\n", call(&ago(3), 0.5), call(&ago(0), 9.0))).unwrap();
+    let reads = nypi_core::read_model::ReadCache::new();
+    let (start, end) =
+        ((now - chrono::Duration::days(8)).timestamp_millis(), (now - chrono::Duration::days(1)).timestamp_millis());
+    let week = |reads: &nypi_core::read_model::ReadCache| {
+        nypi_core::read_model::Economics::over(reads, &paths, start, end).total.usage.cost
+    };
+    assert_eq!(week(&reads), 0.5);
+    let read = reads.stats().audit_bytes_read;
+    writeln!(std::fs::OpenOptions::new().append(true).open(&file).unwrap(), "{}", call(&ago(2), 0.25)).unwrap();
+    assert_eq!(week(&reads), 0.75);
+    let appended = reads.stats().audit_bytes_read - read;
+    assert!(appended > 0 && appended < 300, "only the appended line was read: {appended} bytes");
 }

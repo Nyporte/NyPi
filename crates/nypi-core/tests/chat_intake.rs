@@ -129,6 +129,7 @@ fn chat_with(
         model: Some("faux/faux-1".into()),
         stream_fn: Some(model.stream_fn()),
         principal_stream_fn: Some(principal.stream_fn()),
+        reads: None,
     };
     chat::start(runtime, options).unwrap()
 }

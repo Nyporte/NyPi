@@ -100,7 +100,11 @@ never edit that tree.
   ids a `Stimulus` names in `task_ids`, its notes and `artifacts`, and the lookups a turn made; decision D114): no
   store of their own, no full prompts kept, and secrets as `cred://` handles only, never the secret store's values.
   Usage is logged split by cache (uncached input, cache reads, cache writes, output) with `#[serde(default)]`, so
-  older lines still read. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
+  older lines still read. What reports on the planes reads them through the read model (`nypi-core/src/read_model/`,
+  decision D121): one causal graph keyed by the `trace_id` every plane writes (a new record that continues a piece of
+  work carries it on), one economics, and one cache hit rate, `cache_read / (input + cache_read + cache_write)`, which
+  `nypi-board-proto` and the page repeat. What is kept between reads is a `ReadCache` its reader owns; never add a
+  process-wide cache. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
   chat's bubbles.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a

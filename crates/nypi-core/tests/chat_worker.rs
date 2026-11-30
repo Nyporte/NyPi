@@ -65,6 +65,7 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
+        reads: None,
     };
     let (chat, mut events) = chat::start(runtime, options).unwrap();
 
@@ -158,6 +159,7 @@ async fn a_failing_chat_model_hands_the_message_to_the_principal() {
         model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
+        reads: None,
     };
     let (chat, mut events) = chat::start(runtime, options).unwrap();
     chat.say("Rename the report.");

@@ -33,6 +33,8 @@ pub(super) struct Wake {
 /// An activation, waiting, running, or suspended.
 pub(super) struct Activation {
     pub(super) id: String,
+    /// The causal trace it is of (decision D121): its trigger's, else its own id.
+    pub(super) trace_id: String,
     pub(super) priority: Priority,
     pub(super) trigger: Trigger,
     pub(super) topic: String,
@@ -160,6 +162,7 @@ impl Activation {
         Activation {
             priority: wake.trigger.priority(),
             topic: wake.trigger.topic(),
+            trace_id: wake.trigger.trace_id().map_or_else(|| wake.id.clone(), str::to_string),
             id: wake.id,
             trigger: wake.trigger,
             created: now(),
@@ -248,6 +251,7 @@ impl Runner {
                 priority: activation.priority,
                 topic: activation.topic.clone(),
                 trigger: Box::new(activation.trigger.clone()),
+                trace_id: Some(activation.trace_id.clone()),
             },
         );
         self.index(&activation, "created", "");
@@ -293,6 +297,8 @@ impl Runner {
             must_convey[0] = format!("The task finished: {}", self.parts.scrubber.scrub(&settled.status));
         }
         let headline = settled.brief.name();
+        // The trace the task was started in, else the delivery's own (decision D121).
+        let trace_id = settled.brief.trace_id.clone().unwrap_or_else(|| id.to_string());
         self.parts.pool.release(&settled.task);
         (self.parts.stimulate)(Stimulus {
             activation: settled.brief.spawned_by_activation.clone().unwrap_or_else(|| id.to_string()),
@@ -303,6 +309,8 @@ impl Runner {
             vault_ref,
             task_ids: vec![settled.ledger_task.clone()],
             artifacts: Vec::new(),
+            trace_id: Some(trace_id.clone()),
+            direct: Some(id.to_string()),
         });
         (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
         let decision = Decision {
@@ -317,6 +325,7 @@ impl Runner {
             goals_touched: settled.brief.goal.iter().cloned().collect(),
             stimulated_chat: true,
             disposition: "delivered_direct".into(),
+            trace_id: Some(trace_id),
             ..Default::default()
         };
         let _ = self.journal.append(decision);
@@ -398,6 +407,7 @@ impl Runner {
             trigger_kind: activation.trigger.kind().into(),
             topic: activation.topic.clone(),
             summary: why.into(),
+            trace_id: Some(activation.trace_id.clone()),
             ..Default::default()
         });
     }
@@ -453,6 +463,7 @@ impl Runner {
                         kind: joined.trigger.kind().into(),
                         topic: joined.topic.clone(),
                         summary: first.id.clone(),
+                        trace_id: Some(joined.trace_id.clone()),
                     });
                 }
                 _ => at += 1,
@@ -474,6 +485,7 @@ impl Runner {
             kind: activation.trigger.kind().into(),
             topic: activation.topic.clone(),
             summary: summary.into(),
+            trace_id: Some(activation.trace_id.clone()),
         });
     }
 
@@ -645,6 +657,7 @@ impl Runner {
     ) {
         *self.current.lock().unwrap() = Some(Current {
             id: activation.id.clone(),
+            trace_id: activation.trace_id.clone(),
             cause: activation.cause.clone(),
             focus: activation.trigger.focus(),
             conversation: activation.trigger.conversation(),
@@ -870,6 +883,7 @@ impl Runner {
             .iter()
             .map(|settled| {
                 let dossier = crate::evidence::dossier(
+                    &self.parts.reads,
                     &self.parts.paths,
                     self.parts.vault.as_deref(),
                     &crate::ledger::TaskId(settled.ledger_task.clone()),
@@ -914,7 +928,9 @@ impl Runner {
             &activation.id,
             &ActivationEvent::Joined { at: now(), activation: wake.id.clone(), topic: topic.clone() },
         );
-        // The joined one has a story of its own that says where it went.
+        // The joined one has a story of its own that says where it went, in the trace it came
+        // from (decision D121).
+        let trace_id = wake.trigger.trace_id().map_or_else(|| wake.id.clone(), str::to_string);
         self.logs.event(
             &wake.id,
             &ActivationEvent::Created {
@@ -922,6 +938,7 @@ impl Runner {
                 priority: Priority::P0,
                 topic: topic.clone(),
                 trigger: Box::new(wake.trigger),
+                trace_id: Some(trace_id.clone()),
             },
         );
         self.logs.event(&wake.id, &ActivationEvent::finished_unspent(format!("joined activation {}", activation.id)));
@@ -933,6 +950,7 @@ impl Runner {
             kind: "userSignal".into(),
             topic,
             summary: activation.id.clone(),
+            trace_id: Some(trace_id),
         });
     }
 
@@ -1003,6 +1021,7 @@ impl Runner {
             cache_read_tokens: activation.spent.cache_read,
             cache_write_tokens: activation.spent.cache_write,
             output_tokens: activation.spent.output,
+            trace_id: Some(activation.trace_id.clone()),
         };
         let seq = self.journal.append(decision.clone()).unwrap_or_default();
         (self.parts.finished)(Decision { seq, ..decision });
@@ -1070,6 +1089,7 @@ impl Runner {
                     priority: again.priority,
                     topic: again.topic.clone(),
                     trigger: Box::new(again.trigger.clone()),
+                    trace_id: Some(again.trace_id.clone()),
                 },
             );
             self.index(&again, "created", &format!("again after activation {} failed", activation.id));
@@ -1100,6 +1120,8 @@ impl Runner {
             vault_ref: None,
             task_ids,
             artifacts: Vec::new(),
+            trace_id: Some(activation.trace_id.clone()),
+            direct: None,
         });
         for settled in through {
             self.parts.pool.release(&settled.task);

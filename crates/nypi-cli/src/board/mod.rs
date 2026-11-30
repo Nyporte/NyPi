@@ -4,10 +4,8 @@
 //! to a page compiled from Rust to WebAssembly (`crates/nypi-board-ui`), live, with the owner's
 //! actions (approve, deny, stop, message) going back the same way.
 
-mod audit_cache;
 mod brain;
 mod hub;
-mod kept;
 mod planes;
 mod public;
 mod records;
@@ -17,13 +15,13 @@ mod topology;
 mod traces;
 mod web;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nypi_board_proto::Now;
-use nypi_core::audit_log::{self, AuditTail};
+use nypi_core::audit_log::AuditTail;
 use nypi_core::board_link::{LinkDown, LinkUp};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
@@ -58,6 +56,10 @@ pub struct Board {
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     /// When a draft was last passed to the hub (`typing_due`).
     typing: Mutex<Option<Instant>>,
+    /// What the read model keeps between the board's reads (decision D121): the audit log's
+    /// records, window marks, and model calls, parsed sessions, and the views pages share. The
+    /// board's own; it goes with the board.
+    reads: Arc<nypi_core::read_model::ReadCache>,
 }
 
 /// The least time between two drafts passed to the hub: the page sends one on a pause in typing
@@ -86,8 +88,8 @@ struct Day {
     records: VecDeque<Value>,
     keys: HashSet<String>,
     tail: Option<AuditTail>,
-    /// The model cost of the seven days before, and when it was counted.
-    week_cost: f64,
+    /// What the planes spent in the seven days before, and when it was counted.
+    week: nypi_core::read_model::Economics,
     week_at: Option<Instant>,
 }
 
@@ -122,63 +124,25 @@ fn day_slim(record: Value) -> Value {
         "source": record["source"], "payload": kept })
 }
 
-/// The model calls' costs in an audit file, with when each was made: read once for each length of
-/// the file (a past day's never changes), from the lines that can hold one, for the week's cost
-/// that was a parse of nine whole files every hour (D120).
-fn model_costs(file: &std::path::Path) -> Arc<Vec<(String, f64)>> {
-    type Kept = HashMap<std::path::PathBuf, (u64, Arc<Vec<(String, f64)>>)>;
-    static COSTS: std::sync::LazyLock<Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
-    let length = std::fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
-    if let Some((kept, costs)) = COSTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(file)
-        && *kept == length
-    {
-        return costs.clone();
-    }
-    let text = std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
-    let costs: Vec<(String, f64)> = text
-        .lines()
-        .filter(|line| line.contains("\"message_end\"") && line.contains("\"assistant\""))
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|r| r["payload"]["type"] == "message_end" && r["payload"]["message"]["role"] == "assistant")
-        .filter_map(|r| {
-            Some((r["ts"].as_str()?.to_string(), r["payload"]["message"]["usage"]["cost"]["total"].as_f64()?))
-        })
-        .collect();
-    let costs = Arc::new(costs);
-    let mut kept = COSTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    kept.retain(|path, _| path.exists());
-    kept.insert(file.to_path_buf(), (length, costs.clone()));
-    costs
-}
-
-/// The model cost of the calls in `files` made from `start` to before `end`, read from each file's
-/// kept costs where they are, not from a copy of them.
-fn week_cost(files: &[std::path::PathBuf], start: &str, end: &str) -> f64 {
-    files
-        .iter()
-        .map(|file| {
-            let costs = model_costs(file);
-            costs.iter().filter(|(ts, _)| ts.as_str() >= start && ts.as_str() < end).map(|(_, cost)| cost).sum::<f64>()
-        })
-        .sum()
-}
-
 fn key(record: &Value) -> String {
     format!("{}:{}", record["session"].as_str().unwrap_or_default(), record["seq"])
 }
 
 impl Day {
     fn new() -> Self {
-        Day { records: VecDeque::new(), keys: HashSet::new(), tail: None, week_cost: 0.0, week_at: None }
+        Day { records: VecDeque::new(), keys: HashSet::new(), tail: None, week: Default::default(), week_at: None }
     }
 
-    fn refresh(&mut self, dir: &std::path::Path) {
+    fn refresh(&mut self, reads: &nypi_core::read_model::ReadCache, paths: &Paths) {
+        let dir = paths.audit();
+        let dir = dir.as_path();
         let fresh = match self.tail.as_mut() {
             Some(tail) => tail.poll(),
             None => {
                 // Marked before reading, so a record written meanwhile is read twice, not missed.
                 let mark = AuditTail::mark(dir);
-                let records = audit_log::load(dir, 2);
+                let oldest = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+                let records = reads.load_window(dir, 2, &oldest, nypi_core::read_model::audit::parse);
                 self.tail = Some(match mark.and_then(|(file, offset)| AuditTail::at(dir, &file, offset)) {
                     Some(tail) => tail,
                     None => AuditTail::from_now(dir),
@@ -197,11 +161,11 @@ impl Day {
                 self.keys.remove(&key(&record));
             }
         }
+        // The week before is counted as the day is (decision D121), once an hour: the workers'
+        // model calls of each past file are read once and kept by the read model.
         if self.week_at.is_none_or(|at| at.elapsed() > Duration::from_secs(3600)) {
-            let now = chrono::Utc::now();
-            let start = (now - chrono::Duration::days(8)).to_rfc3339();
-            let end = (now - chrono::Duration::days(1)).to_rfc3339();
-            self.week_cost = week_cost(&audit_log::audit_files(dir, 9), &start, &end);
+            let now = chrono::Utc::now().timestamp_millis();
+            self.week = nypi_core::read_model::Economics::over(reads, paths, now - 8 * 86_400_000, now - 86_400_000);
             self.week_at = Some(Instant::now());
         }
     }
@@ -225,6 +189,7 @@ impl Board {
             slow: Mutex::new(None),
             scrubber,
             typing: Mutex::new(None),
+            reads: Arc::default(),
         })
     }
 
@@ -242,7 +207,7 @@ impl Board {
     fn compute_now(&self) -> Now {
         let tasks = Ledger::new(self.paths.ledger()).load();
         let mut day = self.day.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        day.refresh(&self.paths.audit());
+        day.refresh(&self.reads, &self.paths);
         let records: Vec<&Value> = day.records.iter().collect();
         let acknowledged: HashSet<String> =
             self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect();
@@ -274,7 +239,7 @@ impl Board {
                 joins.chain(inbox.drain(..)).collect()
             },
             processes,
-            today: records::today_across(&self.paths, &records, day.week_cost, now),
+            today: records::today_across(&self.reads, &self.paths, &records, &day.week, now),
             upcoming: records::upcoming(&schedules, now, 3),
             // The whole hub at a look (decision D80): the tree of tasks, the devices, and
             // what last changed in the vault, read from where the hub keeps them.

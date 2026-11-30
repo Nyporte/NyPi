@@ -117,6 +117,9 @@ pub struct ChatOptions {
     pub stream_fn: Option<StreamFn>,
     /// The Principal's stream function; the worker's without one (tests replace it).
     pub principal_stream_fn: Option<StreamFn>,
+    /// What the read model keeps between reads for the conversation's lookups and the
+    /// Principal's reviews (decision D121); a cache of its own without one.
+    pub reads: Option<Arc<crate::read_model::ReadCache>>,
 }
 
 enum ChatInput {
@@ -260,6 +263,7 @@ pub fn start(
     runtime: Runtime,
     options: ChatOptions,
 ) -> anyhow::Result<(ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>)> {
+    let reads_cache = options.reads.clone().unwrap_or_default();
     let reference = options
         .model
         .or_else(|| runtime.settings.chat.model.clone())
@@ -422,6 +426,7 @@ pub fn start(
         batch_hold: std::time::Duration::from_secs(settings.tasks.batch_hold_seconds),
         retry: settings.retry.clone(),
         inspector: inspector.clone(),
+        reads: reads_cache.clone(),
     });
     let mut agent = Agent::new(config, earlier);
     let live = Arc::new(Live {
@@ -445,6 +450,7 @@ pub fn start(
         place: place.clone(),
         paths: paths.clone(),
         cwd: settings_cwd,
+        reads: reads_cache,
     });
     lookup_tools.extend(reads);
     let handle = ChatHandle {
@@ -837,6 +843,11 @@ pub struct TurnRecord {
     /// From the turn's start to the first character the user saw (decision D114); the whole
     /// turn when none was shown. Zero in turns logged before.
     pub ttft_ms: u64,
+    /// The causal trace it belongs to (decision D121): a user's turn begins one under its own
+    /// id, a lookup is of its turn's, and a stimulus turn of the trace the Principal's work was
+    /// of. None in turns logged before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// When a message was made, in milliseconds since the epoch.
@@ -1186,6 +1197,9 @@ impl Module {
             _ => None,
         });
         let focus = self.focus.lock().unwrap().clone();
+        // The user's turn begins a causal trace under its own id (decision D121): whatever it
+        // hands up, and whatever that starts, carries it.
+        let turn_id = new_turn_id();
         if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
             strip_tool_turns(&mut agent.messages);
             trim_history(&mut agent.messages, self.history);
@@ -1195,11 +1209,14 @@ impl Module {
             let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
             let conversation = conversation_slice(&self.live.conversation.lock().unwrap()).unwrap_or_default();
             let activation = crate::principal::new_activation_id();
-            let trigger = Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone());
+            let trigger =
+                Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone()).with_trace(&turn_id);
             let topic = trigger.topic();
             self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
             self.log_turn(
                 TurnRecord {
+                    trace_id: Some(turn_id.clone()),
+                    turn_id,
                     origin: "userSay".into(),
                     focus,
                     user_text: Some(text.to_string()),
@@ -1243,7 +1260,6 @@ impl Module {
             Some(pulse.clone()),
             PulsePayload::Reply { text: reply.clone() },
         );
-        let turn_id = new_turn_id();
         let lookup = action == HandoffAction::Lookup;
         if lookup {
             self.live.lookup_aborted.store(false, Ordering::SeqCst);
@@ -1273,10 +1289,12 @@ impl Module {
         let mut fired = Vec::new();
         if let Some(urgency) = urgency {
             let conversation = conversation_slice(&agent.messages).unwrap_or_default();
-            fired.push(self.signal(text, urgency, conversation, gathered(&seen), focus.clone(), &pulse));
+            let trigger = Trigger::user_signal(text, urgency, conversation, gathered(&seen), focus.clone());
+            fired.push(self.signal(trigger.with_trace(&turn_id), &pulse));
         }
         self.log_turn(
             TurnRecord {
+                trace_id: Some(turn_id.clone()),
                 turn_id,
                 origin: "userSay".into(),
                 focus,
@@ -1293,20 +1311,15 @@ impl Module {
     }
 
     /// Hand the user's request to the Principal as a new activation of its own.
-    fn signal(
-        &self,
-        text: &str,
-        urgency: &str,
-        conversation: String,
-        gathered: String,
-        focus: Option<crate::place::Focus>,
-        pulse: &PulseId,
-    ) -> SignalFired {
+    fn signal(&self, trigger: Trigger, pulse: &PulseId) -> SignalFired {
         let activation = crate::principal::new_activation_id();
-        let trigger = Trigger::user_signal(text, urgency, conversation, gathered, focus);
         let topic = trigger.topic();
+        let urgency = match &trigger {
+            Trigger::UserSignal { urgency, .. } => urgency.clone(),
+            _ => "normal".into(),
+        };
         self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
-        SignalFired { topic, urgency: urgency.to_string(), activation_id: activation }
+        SignalFired { topic, urgency, activation_id: activation }
     }
 
     /// The lookup the first reply promised (decision D114): an agent of its own with every
@@ -1359,6 +1372,8 @@ impl Module {
         let record = |reply_text: String, signals_fired: Vec<SignalFired>| TurnRecord {
             origin: "chatLookup".into(),
             parent_turn_id: Some(request.parent_turn_id.clone()),
+            // A lookup is of the trace its turn began.
+            trace_id: Some(request.parent_turn_id.clone()),
             focus: request.focus.clone(),
             signals_fired,
             reply_text,
@@ -1370,14 +1385,14 @@ impl Module {
             // with what the lookup read before it failed.
             let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
             let conversation = conversation_slice(&chat.messages).unwrap_or_default();
-            let fired = self.signal(
+            let trigger = Trigger::user_signal(
                 &request.user_text,
                 "normal",
                 conversation,
                 gathered(&seen),
                 request.focus.clone(),
-                &request.pulse,
             );
+            let fired = self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse);
             self.log_turn(record(format!("(the lookup failed: {error})"), vec![fired]), &added, &seen);
             let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true });
             return;
@@ -1416,14 +1431,9 @@ impl Module {
         let mut fired = Vec::new();
         if let Some(urgency) = urgency {
             let conversation = conversation_slice(&chat.messages).unwrap_or_default();
-            fired.push(self.signal(
-                &request.user_text,
-                urgency,
-                conversation,
-                gathered(&seen),
-                request.focus.clone(),
-                &request.pulse,
-            ));
+            let trigger =
+                Trigger::user_signal(&request.user_text, urgency, conversation, gathered(&seen), request.focus.clone());
+            fired.push(self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse));
         }
         self.log_turn(record(reply, fired), &added, &seen);
     }
@@ -1477,6 +1487,7 @@ impl Module {
             self.log_turn(
                 TurnRecord {
                     origin: "principalStimulus".into(),
+                    trace_id: stimulus.trace_id.clone(),
                     stimulus: Some(stimulus),
                     reply_text: format!("(the chat model failed: {error})"),
                     ..Default::default()
@@ -1499,6 +1510,7 @@ impl Module {
         self.log_turn(
             TurnRecord {
                 origin: "principalStimulus".into(),
+                trace_id: stimulus.trace_id.clone(),
                 stimulus: Some(stimulus.clone()),
                 reply_text: reply.clone(),
                 skipped,

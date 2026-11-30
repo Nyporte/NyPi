@@ -454,7 +454,8 @@ async fn an_agent_on_one_device_reaches_another_through_the_fabric_judged_once()
     // The evidence holds what the hub carried out, though the agent reported it bare.
     let paths = Paths { home: s.hub.path().to_path_buf() };
     let review = s.pool.settled(&task, &Ok(outcome)).unwrap();
-    let steps = nypi_core::evidence::task_steps(&paths, &review.ledger_task).expect("the task's session");
+    let steps = nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &review.ledger_task)
+        .expect("the task's session");
     let first = &steps.steps[0];
     assert_eq!((first.fabric.as_deref(), first.device.as_deref()), (Some("nypi_read"), Some("laptop")));
     assert!(first.output.contains("the deploy key is") && !first.output.contains(SECRET), "{}", first.output);

@@ -46,9 +46,10 @@ export function pct(p: number | null | undefined, digits = 0): string {
   return `${p.toFixed(digits)}%`;
 }
 
-/** `cache_read / (input + cache_read)`, as Usage::cache_hit_pct does. */
-export function cacheHit(input: number, cacheRead: number): number | null {
-  const all = input + cacheRead;
+/** `cache_read / (input + cache_read + cache_write)`: the share of every prompt token read from
+ * the cache, as `Usage::cache_hit_pct` and NyPi's read model define it (decision D121). */
+export function cacheHit(input: number, cacheRead: number, cacheWrite: number): number | null {
+  const all = input + cacheRead + cacheWrite;
   return all > 0 ? (cacheRead * 100) / all : null;
 }
 

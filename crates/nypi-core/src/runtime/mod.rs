@@ -402,6 +402,8 @@ pub struct Runtime {
     /// The goal the task serves and the activation that started it (decision D85): the goal's
     /// project plan is pinned above the workspace.
     campaign: Arc<Mutex<(Option<String>, Option<String>)>>,
+    /// The causal trace the next task is of (decision D121), recorded with its campaign.
+    trace: Mutex<Option<String>>,
     /// What the folder of a run on another device says about itself, read there when the run began.
     place_context: Arc<Mutex<Option<nypi_node::proto::PlaceContext>>>,
     /// What this runtime was made from, so a task run beside it can be made alike (`beside`).
@@ -978,6 +980,7 @@ impl Runtime {
             device,
             workspace: Arc::default(),
             campaign: Arc::default(),
+            trace: Mutex::default(),
             place_context: Arc::default(),
             made_from,
             next_task: None,
@@ -1113,6 +1116,16 @@ impl Runtime {
     /// The goal and activation the runtime's task is on.
     pub fn campaign(&self) -> (Option<String>, Option<String>) {
         self.campaign.lock().unwrap().clone()
+    }
+
+    /// Put the runtime's next task in a causal trace (decision D121); None leaves it to begin
+    /// one of its own.
+    pub fn set_trace(&self, trace: Option<String>) {
+        *self.trace.lock().unwrap() = trace;
+    }
+
+    pub fn trace(&self) -> Option<String> {
+        self.trace.lock().unwrap().clone()
     }
 
     pub fn workspace(&self) -> Option<String> {

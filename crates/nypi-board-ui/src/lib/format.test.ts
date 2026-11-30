@@ -36,9 +36,10 @@ describe("format", () => {
     expect(tokens(1_250_000)).toBe("1.3M");
     expect(tokens(9_960_000)).toBe("10M");
   });
-  it("cache hit is reads over all input, and a dash when nothing was read in", () => {
-    expect(cacheHit(25, 75)).toBe(75);
-    expect(cacheHit(0, 0)).toBeNull();
+  it("cache hit is reads over every prompt token, writes too, and a dash when there were none", () => {
+    expect(cacheHit(25, 75, 0)).toBe(75);
+    expect(cacheHit(25, 75, 100)).toBe(37.5);
+    expect(cacheHit(0, 0, 0)).toBeNull();
     expect(pct(null)).toBe("—");
     expect(pct(71.7)).toBe("72%");
     expect(pct(71.75, 1)).toBe("71.8%");

@@ -637,6 +637,7 @@ async fn run_through_planes(
         model: Some(chat_model),
         stream_fn: options.chat_stream_fn.clone(),
         principal_stream_fn: options.principal_stream_fn.clone(),
+        reads: None,
     };
     let paths = Paths { home: fixture.home.clone() };
     let (chat, mut events) = nypi_core::chat::start(runtime, chat_options)?;

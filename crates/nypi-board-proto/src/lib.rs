@@ -245,7 +245,7 @@ pub struct Today {
     pub chat_cost: f64,
     pub principal_cost: f64,
     pub worker_cost: f64,
-    /// `cache_read / (tokens_in + cache_read)`, as a percentage.
+    /// `cache_read / (tokens_in + cache_read + cache_write)`, as a percentage (decision D121).
     pub cache_hit_pct: Option<f64>,
     /// Model calls and tool calls that failed today, on any plane.
     pub errors: u32,
@@ -670,9 +670,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_hit_counts_reads_over_all_input() {
+    fn a_cache_hit_counts_reads_over_every_prompt_token() {
         let usage = Usage { input_tokens: 25, cache_read_tokens: 75, ..Default::default() };
         assert_eq!(usage.cache_hit_pct(), Some(75.0));
+        let written = Usage { cache_write_tokens: 100, ..usage };
+        assert_eq!(written.cache_hit_pct(), Some(37.5), "tokens written to the cache were not read from it");
         assert_eq!(Usage::default().cache_hit_pct(), None);
     }
 }

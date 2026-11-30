@@ -32,13 +32,13 @@ export function Economics({ t }: { t: Telemetry }) {
     }),
     { cost: 0, input: 0, read: 0, write: 0, output: 0, errors: 0, turns: 0, done: 0, failed: 0 },
   );
-  const hit = cacheHit(sum.input, sum.read);
+  const hit = cacheHit(sum.input, sum.read, sum.write);
   return (
     <div className="space-y-10">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Tile label="Cost" value={cost(sum.cost)} sub={t.days > 1 ? `${cost(sum.cost / t.days)} a day on average` : "so far today"} />
         <Tile label="Cache Hit" value={pct(hit)} tone={hit != null && hit < 50 ? "text-warn" : undefined} sub={`${tokens(sum.read)} read from cache`} />
-        <Tile label="Tokens" value={tokens(sum.input + sum.read + sum.output)} sub={`${tokens(sum.input)} uncached input · ${tokens(sum.output)} output`} />
+        <Tile label="Tokens" value={tokens(sum.input + sum.read + sum.write + sum.output)} sub={`${tokens(sum.input)} uncached input · ${tokens(sum.output)} output`} />
         <Tile label="Errors" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`${plural(sum.done, "task")} done · ${sum.failed} failed`} />
       </div>
 

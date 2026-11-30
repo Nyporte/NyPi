@@ -96,6 +96,8 @@ impl Tool for StimulateChat {
             // The tasks it reviewed or started, by their ledger ids (decision D114).
             task_ids: current.work.lock().unwrap().ledger_tasks.clone(),
             artifacts,
+            trace_id: Some(current.trace_id.clone()).filter(|trace| !trace.is_empty()),
+            direct: None,
         };
         {
             let mut work = current.work.lock().unwrap();
@@ -328,6 +330,7 @@ impl Tool for TaskTool {
                         review_policy,
                         goal,
                         spawned_by_activation: Some(current.id.clone()).filter(|id| !id.is_empty()),
+                        trace_id: Some(current.trace_id.clone()).filter(|trace| !trace.is_empty()),
                         title: text("title").unwrap_or_default(),
                         conversation: current.conversation.clone().filter(|_| with_conversation),
                         workspace: args["workspace"].as_bool(),
@@ -595,6 +598,7 @@ impl Tool for ConcludeActivation {
 pub(super) struct InspectTaskEvidence {
     pub(super) paths: Paths,
     pub(super) scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+    pub(super) reads: Arc<crate::read_model::ReadCache>,
 }
 
 #[async_trait]
@@ -625,8 +629,8 @@ impl Tool for InspectTaskEvidence {
             .as_array()
             .map(|refs| refs.iter().filter_map(|r| r.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        let (paths, task_id) = (self.paths.clone(), crate::ledger::TaskId(task.to_string()));
-        let steps = tokio::task::spawn_blocking(move || crate::evidence::task_steps(&paths, &task_id)).await?;
+        let (paths, task_id, reads) = (self.paths.clone(), crate::ledger::TaskId(task.to_string()), self.reads.clone());
+        let steps = tokio::task::spawn_blocking(move || crate::evidence::task_steps(&reads, &paths, &task_id)).await?;
         Ok(match steps {
             None => ToolOutput::error(format!(
                 "No session of task {task} can be read (it is not in the ledger, or ran without one)."

@@ -213,7 +213,7 @@ function FollowingTip({ store }: { store: ReturnType<typeof tipStore> }) {
 
 function Tooltip({ tip }: { tip: Tip }) {
   const s = tip.span;
-  const hit = cacheHit(s.inputTokens, s.cacheReadTokens);
+  const hit = cacheHit(s.inputTokens, s.cacheReadTokens, s.cacheWriteTokens);
   const left = Math.max(8, Math.min(tip.x + 14, window.innerWidth - 260));
   const top = Math.max(8, Math.min(tip.y + 14, window.innerHeight - 180));
   return (

@@ -189,7 +189,7 @@ here. Every earlier address still leads on: `/chat` to Live, `/vault` and `/note
 
 The board uses the system's own names, the same in the code, the docs, and the page: *Chat*, *Principal*, *Worker*
 (the task pool), *P0* / *P1* / *P2* (an activation's priority: for the user, on events, in idle time), *activation*,
-*Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache reads over all input read), *Context*, *Steer*, *Interrupt
+*Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache reads over every prompt token, cache writes included; decision D121), *Context*, *Steer*, *Interrupt
 Tool*, *Vault*, *Memory*, *Portrait*, *Self*, *Reflections*, *DMN* (idle time), *Schedules*, *Assets*, *Outbox*, and
 *Needs You* (the inbox). Only the actions speak plainly to the person pressing them: *Allow*, *Don't allow*, *Let it
 in*, *Refuse*, *Dismiss*.

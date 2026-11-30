@@ -4,12 +4,13 @@
 //! spending and cache use, the causal chains between the planes, and the live settings).
 //!
 //! Only reading, and only what the planes already keep: the ledger, the activations' logs, the
-//! decision journal, chat's turns, the audit log, the outbox, and the settings files. Disk is
-//! read off the async threads, the audit log only for the days asked about, and everything
-//! returned goes through the `LiveScrubber`, so a secret's value never reaches chat; secrets
-//! are named by their `cred://` handles only. Nothing here depends on the hub or the board.
+//! decision journal, chat's turns, the audit log, the outbox, and the settings files. Health,
+//! spending, and traces are the read model's (decision D121, `read_model`), the same the board
+//! shows, read through the `ReadCache` the conversation holds. Disk is read off the async
+//! threads, the audit log only for the days asked about, and everything returned goes through
+//! the `LiveScrubber`, so a secret's value never reaches chat; secrets are named by their
+//! `cred://` handles only. Nothing here depends on the hub or the board.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use crate::config::Paths;
 use crate::ledger::{Ledger, TaskId, TaskState};
 use crate::principal::{ActivationEvent, DecisionJournal, PrincipalHandle};
+use crate::read_model::{Economics, Health, Plane, ReadCache, Tally};
 use crate::task_pool::TaskPool;
 
 /// The most either tool returns.
@@ -41,6 +43,8 @@ pub struct Sources {
     pub paths: Paths,
     /// The folder whose `.nypi/settings.json` counts with the user's.
     pub cwd: PathBuf,
+    /// What the read model keeps between lookups (decision D121): the conversation's own.
+    pub reads: Arc<ReadCache>,
 }
 
 /// `inspect_task` and `inspect_system`.
@@ -176,6 +180,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
     let done = record.state == TaskState::Done;
     let dossier = || {
         crate::evidence::dossier(
+            &sources.reads,
             &sources.paths,
             sources.vault.as_deref(),
             &id,
@@ -198,7 +203,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
             None => format!("Task {id} keeps no findings.md (it has no workspace, or wrote none)."),
         },
         "evidence" => dossier().manifest,
-        "steps" => match crate::evidence::task_steps(&sources.paths, &id) {
+        "steps" => match crate::evidence::task_steps(&sources.reads, &sources.paths, &id) {
             Some(steps) => crate::evidence::inspect(&steps.steps, refs),
             None => format!("The session of task {id} cannot be read."),
         },
@@ -223,7 +228,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
             if !live.starts_with("No task") {
                 let _ = write!(text, "\n\n## Now\n{live}");
             }
-            if let Some(steps) = crate::evidence::task_steps(&sources.paths, &id) {
+            if let Some(steps) = crate::evidence::task_steps(&sources.reads, &sources.paths, &id) {
                 let report = record
                     .workspace
                     .as_deref()
@@ -288,7 +293,7 @@ impl Tool for InspectSystem {
         let text = tokio::task::spawn_blocking(move || match view.as_str() {
             "activation" => Ok(activation(&sources, id.as_deref())),
             "health" => Ok(health(&sources, hours)),
-            "economics" => Ok(economics(&sources, hours)),
+            "economics" => Ok(spending(&sources.reads, &sources.paths, hours)),
             "traces" => Ok(traces(&sources, id.as_deref(), hours)),
             "config" => Ok(config(&sources)),
             other => Err(format!("view is activation, health, economics, traces, or config, not {other}")),
@@ -356,7 +361,7 @@ fn activation(sources: &Sources, id: Option<&str>) -> String {
 fn event_line(event: &ActivationEvent) -> String {
     let time = |at: &str| at.get(11..19).unwrap_or_default().to_string();
     match event {
-        ActivationEvent::Created { at, priority, topic, trigger } => {
+        ActivationEvent::Created { at, priority, topic, trigger, .. } => {
             format!("{} created [{}] {} ({})", time(at), priority.label(), one_line(topic, 120), trigger.kind())
         }
         ActivationEvent::Started { at } => format!("{} started", time(at)),
@@ -469,148 +474,59 @@ fn health(sources: &Sources, hours: i64) -> String {
             dmn.daily_tokens
         );
     }
-    let days = usize::try_from((hours + 23) / 24).unwrap_or(1);
-    let (mut retries, mut errors, mut auto, mut escalated, mut fabric, mut fabric_errors) = (0, 0, 0, 0, 0, 0);
-    for record in crate::audit_log::load(&sources.paths.audit(), days) {
-        if record["ts"].as_str().and_then(ms_of).is_none_or(|at| at < since) {
-            continue;
-        }
-        let payload = &record["payload"];
-        match record["source"].as_str().unwrap_or_default() {
-            "approval" if payload["stage"] == "guardian" => {
-                if payload["autoApproved"] == true {
-                    auto += 1
-                } else {
-                    escalated += 1
-                }
-            }
-            "fabric" if payload["result"].is_object() => {
-                fabric += 1;
-                fabric_errors += u32::from(payload["result"]["isError"] == true);
-            }
-            "alert" if payload["level"] == "error" => errors += 1,
-            _ => {}
-        }
-        if payload["retry"].is_object() {
-            retries += 1;
-        }
-    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let health = Health::over(&sources.reads, &sources.paths, now, since);
     let _ = write!(
         text,
-        "\n\nFrom the audit log: {retries} retry notice(s), {errors} error alert(s); the approval reviewer let \
-         {auto} call(s) run and passed {escalated} to the user; {fabric} fabric call(s), {fabric_errors} failed"
+        "\n\nFrom the audit log: {} retry notice(s), {} error alert(s); the approval reviewer let {} call(s) run \
+         and passed {} to the user; {} fabric call(s), {} failed",
+        health.retry_notices,
+        health.alert_errors,
+        health.guardian_auto_approved,
+        health.guardian_escalated,
+        health.fabric_calls,
+        health.fabric_errors
     );
     text
 }
 
-/// Tokens split by cache use.
-#[derive(Default)]
-struct Spent {
-    calls: u64,
-    input: u64,
-    cache_read: u64,
-    cache_write: u64,
-    output: u64,
-    cost: f64,
+/// A plane's or a model's spending in a line: its prompt tokens split by cache use, with the
+/// read model's one cache hit rate.
+fn spent_line(name: &str, tally: &Tally) -> String {
+    let usage = &tally.usage;
+    let hit = usage.cache_hit_pct().unwrap_or(0.0);
+    format!(
+        "- {name}: {} call(s), {} in ({} cached, {hit:.0}% from cache, {} written), {} out, ${:.4}",
+        tally.calls,
+        usage.prompt_tokens(),
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        usage.output_tokens,
+        usage.cost
+    )
 }
 
-impl Spent {
-    fn add(&mut self, input: u64, cache_read: u64, cache_write: u64, output: u64, cost: f64) {
-        self.calls += 1;
-        self.input += input;
-        self.cache_read += cache_read;
-        self.cache_write += cache_write;
-        self.output += output;
-        self.cost += cost;
-    }
-
-    fn line(&self, name: &str) -> String {
-        let prompt = self.input + self.cache_read + self.cache_write;
-        let hit = if prompt == 0 { 0.0 } else { self.cache_read as f64 * 100.0 / prompt as f64 };
-        format!(
-            "- {name}: {} call(s), {} in ({} cached, {hit:.0}% from cache, {} written), {} out, ${:.4}",
-            self.calls, prompt, self.cache_read, self.cache_write, self.output, self.cost
-        )
-    }
-}
-
-/// What the planes spent in the window, by plane and by model, and chat's time to first reply.
-fn economics(sources: &Sources, hours: i64) -> String {
-    let since = chrono::Utc::now().timestamp_millis() - hours * 3_600_000;
-    let mut planes: BTreeMap<&str, Spent> = BTreeMap::new();
-    let mut models: BTreeMap<String, Spent> = BTreeMap::new();
-    let mut ttft: Vec<u64> = Vec::new();
-    let mut lookup_ttft: Vec<u64> = Vec::new();
-    for turn in crate::chat::read_turns(&sources.paths) {
-        if ms_of(&turn.at).is_none_or(|at| at < since) {
-            continue;
-        }
-        let args = (turn.input_tokens, turn.cache_read_tokens, turn.cache_write_tokens, turn.output_tokens, turn.cost);
-        planes.entry("Chat").or_default().add(args.0, args.1, args.2, args.3, args.4);
-        if !turn.model.is_empty() {
-            models.entry(turn.model.clone()).or_default().add(args.0, args.1, args.2, args.3, args.4);
-        }
-        if turn.ttft_ms > 0 {
-            match turn.origin.as_str() {
-                "userSay" => ttft.push(turn.ttft_ms),
-                "chatLookup" => lookup_ttft.push(turn.ttft_ms),
-                _ => {}
-            }
-        }
-    }
-    for d in DecisionJournal::new(&sources.paths).load() {
-        if ms_of(&d.at).is_none_or(|at| at < since) || d.model.is_empty() {
-            continue;
-        }
-        planes.entry("Principal").or_default().add(
-            d.input_tokens,
-            d.cache_read_tokens,
-            d.cache_write_tokens,
-            d.output_tokens,
-            d.cost,
-        );
-        models.entry(d.model.clone()).or_default().add(
-            d.input_tokens,
-            d.cache_read_tokens,
-            d.cache_write_tokens,
-            d.output_tokens,
-            d.cost,
-        );
-    }
-    let days = usize::try_from((hours + 23) / 24).unwrap_or(1);
-    for record in crate::audit_log::load(&sources.paths.audit(), days) {
-        let payload = &record["payload"];
-        if record["source"] != "agent" || payload["type"] != "message_end" || payload["message"]["role"] != "assistant"
-        {
-            continue;
-        }
-        if record["ts"].as_str().and_then(ms_of).is_none_or(|at| at < since) {
-            continue;
-        }
-        let message = &payload["message"];
-        let usage = &message["usage"];
-        let n = |key: &str| usage[key].as_u64().unwrap_or(0);
-        let (input, read, write, output) = (n("input"), n("cacheRead"), n("cacheWrite"), n("output"));
-        let cost = usage["cost"]["total"].as_f64().unwrap_or(0.0);
-        planes.entry("Worker").or_default().add(input, read, write, output, cost);
-        if let Some(model) = message["model"].as_str().filter(|model| !model.is_empty()) {
-            let provider = message["provider"].as_str().unwrap_or_default();
-            let name = if provider.is_empty() { model.to_string() } else { format!("{provider}/{model}") };
-            models.entry(name).or_default().add(input, read, write, output, cost);
-        }
-    }
+/// What the planes spent in the last `hours`, by plane and by model, and chat's time to first
+/// reply (`inspect_system`'s economics): the read model's economics, the same the board counts.
+pub fn spending(reads: &ReadCache, paths: &Paths, hours: i64) -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let spent = Economics::over(reads, paths, now - hours * 3_600_000, now + 1);
     let mut text = format!("## Spending over the last {hours} hour(s)\nBy plane:");
-    for (name, spent) in &planes {
-        let _ = write!(text, "\n{}", spent.line(name));
+    for plane in Plane::ALL {
+        if let Some(tally) = spent.planes.get(&plane) {
+            let _ = write!(text, "\n{}", spent_line(plane.title(), tally));
+        }
     }
-    if planes.is_empty() {
+    if spent.planes.is_empty() {
         text.push_str("\n(nothing spent)");
+    } else {
+        let _ = write!(text, "\n{}", spent_line("All planes", &spent.total));
     }
     text.push_str("\n\nBy model:");
-    for (name, spent) in &models {
-        let _ = write!(text, "\n{}", spent.line(name));
+    for (name, tally) in &spent.models {
+        let _ = write!(text, "\n{}", spent_line(name, tally));
     }
-    ttft.sort_unstable();
+    let ttft = &spent.first_reply_ms;
     match (ttft.get(ttft.len() / 2), ttft.last()) {
         (Some(median), Some(max)) => {
             let _ = write!(
@@ -621,109 +537,27 @@ fn economics(sources: &Sources, hours: i64) -> String {
         }
         _ => text.push_str("\n\nChat's time to first reply: no replies recorded in the window"),
     }
-    lookup_ttft.sort_unstable();
-    if let (Some(median), Some(max)) = (lookup_ttft.get(lookup_ttft.len() / 2), lookup_ttft.last()) {
+    let lookups = &spent.lookup_ms;
+    if let (Some(median), Some(max)) = (lookups.get(lookups.len() / 2), lookups.last()) {
         let _ = write!(
             text,
             "\nChat's lookups (to first word): median {median} ms, slowest {max} ms, over {} lookup(s)",
-            lookup_ttft.len()
+            lookups.len()
         );
     }
     text
 }
 
-/// Recent requests through the planes, or one in depth: a chat turn with the lookup that
-/// followed it, the activations it began, what they decided, and the tasks they touched.
+/// Recent requests through the planes, or the one a turn, an activation, or a task is in, in
+/// depth: the read model's causal traces (decision D121), the same the board draws.
 fn traces(sources: &Sources, id: Option<&str>, hours: i64) -> String {
-    let paths = &sources.paths;
-    match id {
-        Some(id) if id.starts_with("a-") => return activation(sources, Some(id)),
-        Some(id) if id.starts_with("t-") => {
-            return one_task(sources, id, "summary", &[]).unwrap_or_else(|error| error);
-        }
-        _ => {}
-    }
     let since = chrono::Utc::now().timestamp_millis() - hours * 3_600_000;
-    let turns = crate::chat::read_turns(paths);
-    let decisions = DecisionJournal::new(paths).load();
-    let lines = crate::principal::activation_lines(paths);
-    let chain = |turn: &crate::chat::TurnRecord, deep: bool| -> String {
-        let said = turn
-            .user_text
-            .as_deref()
-            .map(|text| one_line(text, 100))
-            .or_else(|| turn.stimulus.as_ref().map(|s| format!("(Principal) {}", one_line(&s.headline, 100))))
-            .unwrap_or_default();
-        let mut text = format!(
-            "- {} {} [{}] \"{said}\": first reply in {} ms, turn {} ms",
-            turn.at.get(..19).unwrap_or_default(),
-            turn.turn_id,
-            turn.origin,
-            turn.ttft_ms,
-            turn.duration_ms
-        );
-        let follows: Vec<&crate::chat::TurnRecord> =
-            turns.iter().filter(|other| other.parent_turn_id.as_deref() == Some(turn.turn_id.as_str())).collect();
-        let mut activations: Vec<String> = turn.signals_fired.iter().map(|s| s.activation_id.clone()).collect();
-        for lookup in &follows {
-            let _ = write!(
-                text,
-                "\n  lookup {}: {} read(s){}, {} ms",
-                lookup.turn_id,
-                lookup.tool_calls.len(),
-                if lookup.tool_calls.iter().any(|call| call.is_error) { " (some failed)" } else { "" },
-                lookup.duration_ms
-            );
-            if deep {
-                let _ = write!(text, "\n    replied: {}", one_line(&lookup.reply_text, 300));
-            }
-            activations.extend(lookup.signals_fired.iter().map(|s| s.activation_id.clone()));
-        }
-        if deep {
-            let _ = write!(text, "\n  replied: {}", one_line(&turn.reply_text, 300));
-        }
-        for activation in activations {
-            let state = lines
-                .iter()
-                .rev()
-                .find(|line| line.id == activation)
-                .map(|line| line.state.clone())
-                .unwrap_or_else(|| "queued".into());
-            let _ = write!(text, "\n  -> Principal {activation} ({state})");
-            for d in decisions.iter().filter(|d| d.activation_id == activation) {
-                let _ = write!(text, ": {} [{}]", one_line(&d.summary, if deep { 400 } else { 140 }), d.disposition);
-                if !d.tasks_touched.is_empty() {
-                    let _ = write!(text, "\n     tasks: {}", d.tasks_touched.join(", "));
-                }
-            }
-        }
-        text
-    };
-    if let Some(id) = id {
-        return match turns.iter().find(|turn| turn.turn_id == id) {
-            Some(turn) => {
-                // A lookup's trace is its first reply's.
-                let root = turn
-                    .parent_turn_id
-                    .as_deref()
-                    .and_then(|parent| turns.iter().find(|other| other.turn_id == parent))
-                    .unwrap_or(turn);
-                format!("## Trace of {}\n{}", root.turn_id, chain(root, true))
-            }
-            None => format!("No chat turn {id} is logged."),
-        };
+    let described = crate::read_model::traces::describe(&sources.reads, &sources.paths, id, since, 15);
+    match (id, described) {
+        (Some(_), Ok(text)) => text,
+        (None, Ok(text)) => format!("## Recent requests, newest first (last {hours} hour(s))\n{text}"),
+        (_, Err(error)) => error,
     }
-    let roots: Vec<String> = turns
-        .iter()
-        .rev()
-        .filter(|turn| turn.origin != "chatLookup" && ms_of(&turn.at).is_some_and(|at| at >= since))
-        .take(15)
-        .map(|turn| chain(turn, false))
-        .collect();
-    if roots.is_empty() {
-        return format!("No requests in the last {hours} hour(s).");
-    }
-    format!("## Recent requests, newest first (last {hours} hour(s))\n{}", roots.join("\n"))
 }
 
 /// The models and thinking levels in use, prompts the user changed, devices and their coding
@@ -785,11 +619,26 @@ fn config(sources: &Sources) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read_model::Usage;
 
     #[test]
     fn spending_reads_as_cache_share() {
-        let mut spent = Spent::default();
-        spent.add(100, 300, 0, 20, 0.01);
-        assert!(spent.line("Chat").contains("400 in (300 cached, 75% from cache"), "{}", spent.line("Chat"));
+        let tally = Tally {
+            calls: 1,
+            usage: Usage {
+                input_tokens: 100,
+                cache_read_tokens: 300,
+                output_tokens: 20,
+                cost: 0.01,
+                ..Usage::default()
+            },
+        };
+        assert!(
+            spent_line("Chat", &tally).contains("400 in (300 cached, 75% from cache"),
+            "{}",
+            spent_line("Chat", &tally)
+        );
+        let written = Tally { usage: Usage { cache_write_tokens: 400, ..tally.usage }, ..tally };
+        assert!(spent_line("Chat", &written).contains("800 in (300 cached, 38% from cache, 400 written)"));
     }
 }

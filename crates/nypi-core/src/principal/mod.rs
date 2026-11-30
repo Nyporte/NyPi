@@ -97,6 +97,10 @@ pub enum Trigger {
         /// What chat looked up in that turn, in brief.
         gathered: String,
         focus: Option<Focus>,
+        /// The user's turn that began the trace (decision D121); None in activations logged
+        /// before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
     },
     /// A task the Principal started settled, and is its to review.
     TaskSettled(Box<Settled>),
@@ -173,6 +177,28 @@ impl Trigger {
             conversation,
             gathered,
             focus,
+            trace_id: None,
+        }
+    }
+
+    /// The same, of the causal trace `trace` (decision D121): the user's turn that began it.
+    pub fn with_trace(mut self, trace: &str) -> Trigger {
+        if let Trigger::UserSignal { trace_id, .. } = &mut self {
+            *trace_id = Some(trace.to_string());
+        }
+        self
+    }
+
+    /// The trace what woke the Principal belongs to, when it came from one (decision D121): the
+    /// user's turn behind a signal, the trace a settled task was started in (a batch's first
+    /// task's that names one). A schedule, inbound material, and idle time begin a trace of
+    /// their own, under the activation's id.
+    pub fn trace_id(&self) -> Option<&str> {
+        match self {
+            Trigger::UserSignal { trace_id, .. } => trace_id.as_deref(),
+            Trigger::TaskSettled(settled) => settled.brief.trace_id.as_deref(),
+            Trigger::TaskSettledBatch { tasks } => tasks.iter().find_map(|settled| settled.brief.trace_id.as_deref()),
+            Trigger::Inbound { .. } | Trigger::SchedulePrompt { .. } | Trigger::Idle { .. } => None,
         }
     }
 
@@ -364,6 +390,15 @@ pub struct Stimulus {
     /// Notes, files, and links the Principal attached.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactRef>,
+    /// The causal trace it tells of (decision D121); the turn that conveys it carries it on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    /// A `direct` task's answer delivered without a review (decision D105): the id of the
+    /// delivery, which its line in the decision journal is under. None for a stimulus an
+    /// activation asked for. Marked since decision D121, so the board links a delivery to its task
+    /// by ids, never by time or headline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<String>,
 }
 
 /// A note, file, or link beneath chat's message (decision D114).
@@ -438,6 +473,8 @@ pub(crate) fn one_line(text: &str, chars: usize) -> String {
 #[derive(Clone, Default)]
 struct Current {
     id: String,
+    /// The causal trace the activation is of (decision D121): what it starts and says carries it.
+    trace_id: String,
     cause: Option<PulseId>,
     focus: Option<Focus>,
     conversation: Option<String>,
@@ -567,6 +604,8 @@ pub struct PrincipalParts {
     pub retry: nypi_ai::retry::RetryPolicy,
     /// Where its retries are recorded, beside chat's and the worker's.
     pub inspector: Arc<crate::inspector::Inspector>,
+    /// What the read model keeps between reads (decision D121): the sessions its reviews read.
+    pub reads: Arc<crate::read_model::ReadCache>,
 }
 
 /// Start the Principal in a task of its own.
@@ -594,7 +633,11 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
     tools.extend(task_tools(&parts.pool, &parts.started, parts.max_rounds, &current, &parts.paths));
     tools.push(Arc::new(StimulateChat { stimulate: parts.stimulate.clone(), current: current.clone() }));
     tools.push(Arc::new(ConcludeActivation { current: current.clone() }));
-    tools.push(Arc::new(InspectTaskEvidence { paths: parts.paths.clone(), scrubber: parts.scrubber.clone() }));
+    tools.push(Arc::new(InspectTaskEvidence {
+        paths: parts.paths.clone(),
+        scrubber: parts.scrubber.clone(),
+        reads: parts.reads.clone(),
+    }));
     let agent = Agent::new(AgentConfig { tools, ..parts.config.clone() }, Vec::new());
     let logs = Logs { paths: parts.paths.clone(), scrubber: parts.scrubber.clone() };
     let executive = Runner {
