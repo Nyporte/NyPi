@@ -44,7 +44,7 @@ While a run is active: type to steer, /followup <text> to queue, /abort to stop.
 /// request, from any place that shows one. None for any other line. It acts at once, whatever
 /// runs: a request waits on a link, not on the conversation.
 pub fn join_command(paths: &Paths, line: &str) -> Option<String> {
-    use crate::pairing::{JoinAnswer, Trust};
+    use nypi_mesh::pairing::{JoinAnswer, Trust};
     let mut words = line.split_whitespace();
     let verb = words.next()?;
     if verb != "/admit" && verb != "/refuse" {
@@ -61,7 +61,7 @@ pub fn join_command(paths: &Paths, line: &str) -> Option<String> {
         (_, true) => JoinAnswer::Admit { trust: Trust::ExecOnly },
         _ => JoinAnswer::Admit { trust: Trust::Personal },
     };
-    Some(match crate::pairing::answer(paths, &code, answer) {
+    Some(match nypi_mesh::pairing::answer(paths, &code, answer) {
         Ok(request) => match answer {
             JoinAnswer::Admit { trust } => format!("Admitted {} as {}.", request.name, trust.label()),
             JoinAnswer::Refuse => format!("Refused {}.", request.name),

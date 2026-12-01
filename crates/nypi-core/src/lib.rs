@@ -38,7 +38,7 @@ pub mod outbox;
 pub mod place;
 pub mod portrait;
 pub mod principal;
-pub mod process_status;
+pub use nypi_vault::process_status;
 pub mod prompt;
 pub mod prompt_book;
 pub mod protected;

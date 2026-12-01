@@ -1497,6 +1497,7 @@ dependencies = [
  "nypi-core",
  "nypi-hub",
  "nypi-hub-proto",
+ "nypi-mesh",
  "nypi-node",
  "nypi-vault",
  "reqwest",
@@ -1538,6 +1539,7 @@ dependencies = [
  "nypi-eval",
  "nypi-hub",
  "nypi-hub-proto",
+ "nypi-mesh",
  "nypi-node",
  "nypi-vault",
  "ratatui",
@@ -1615,7 +1617,6 @@ dependencies = [
  "dirs",
  "futures",
  "http-body-util",
- "httparse",
  "hyper",
  "hyper-util",
  "libc",
@@ -1623,6 +1624,39 @@ dependencies = [
  "nypi-ai",
  "nypi-core",
  "nypi-hub-proto",
+ "nypi-mesh",
+ "nypi-node",
+ "nypi-vault",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "nypi-hub-proto"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nypi-mesh"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "httparse",
+ "libc",
  "nypi-node",
  "nypi-vault",
  "reqwest",
@@ -1636,14 +1670,6 @@ dependencies = [
  "tokio-util",
  "uuid",
  "webpki-roots",
-]
-
-[[package]]
-name = "nypi-hub-proto"
-version = "0.4.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1679,6 +1705,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "libc",
  "pulldown-cmark",
  "regex",
  "ring",
@@ -2852,6 +2879,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

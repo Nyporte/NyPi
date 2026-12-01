@@ -21,8 +21,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nypi_core::config::Paths;
 use nypi_node::identity::{Identity, write_private};
+use nypi_vault::home::Paths;
 use serde::{Deserialize, Serialize};
 
 /// How long a join request and an invite code (by default) last.
@@ -143,7 +143,7 @@ fn locked<T>(paths: &Paths, change: impl FnOnce() -> T) -> Result<T, String> {
     let file = paths.peers().with_file_name("devices.lock");
     let started = std::time::Instant::now();
     let held = loop {
-        if let Some(held) = crate::round_lock::RoundLock::try_take(&file) {
+        if let Some(held) = nypi_vault::round_lock::RoundLock::try_take(&file) {
             break held;
         }
         if started.elapsed() > LOCK_WAIT {

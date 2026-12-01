@@ -9,10 +9,12 @@
 //! - NyPi.app on macOS (decision D103), whose `nypi` the supervisor runs outside every sandbox;
 //! - secrets, which may not be read either: `auth.json`, the env files, and `run/` (tokens).
 
-use std::collections::VecDeque;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::config::{Paths, expand_home};
+/// How a path is resolved as a tool would reach it; defined beside NyPi's home in `nypi-vault`
+/// (decision D130), so what is below the runtime resolves paths the same way.
+pub use nypi_vault::home::{lexical_path, real_path};
 
 #[derive(Clone, Debug)]
 pub struct Protected {
@@ -29,130 +31,6 @@ pub struct Protected {
     pub folders: Vec<PathBuf>,
     /// Files and folders whose contents are secrets.
     pub secrets: Vec<PathBuf>,
-}
-
-/// How many symlinks one path may pass through before it counts as a loop (Linux's limit).
-const MAX_SYMLINK_HOPS: usize = 40;
-
-/// The file a tool would really reach through `path`, whether or not it exists yet: each
-/// component is looked up in turn as the kernel does, a symlink replaced by its target (read
-/// relative to the folder it is in), and `..` applied to the folder reached so far, never to
-/// the spelling. So `link/..` is the parent of where `link` points, and a symlink whose target
-/// does not exist yet is its target, which a write would create. A component that does not
-/// exist ends the lookups: what follows is joined as spelled. Last, the deepest existing folder
-/// is canonicalized, which on macOS also gives every name the case it has on disk.
-pub fn real_path(path: &Path) -> PathBuf {
-    let absolute;
-    let path = if path.is_relative() {
-        match std::env::current_dir() {
-            Ok(dir) => {
-                absolute = dir.join(path);
-                absolute.as_path()
-            }
-            Err(_) => path,
-        }
-    } else {
-        path
-    };
-    let mut pending: VecDeque<Part> = parts(path);
-    let mut resolved = PathBuf::new();
-    let mut hops = 0;
-    let mut missing = false;
-    while let Some(part) = pending.pop_front() {
-        match part {
-            Part::Root(root) => resolved = PathBuf::from(root),
-            Part::Parent => {
-                resolved.pop();
-            }
-            Part::Name(name) => {
-                let candidate = resolved.join(&name);
-                if missing {
-                    resolved = candidate;
-                    continue;
-                }
-                match std::fs::symlink_metadata(&candidate) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        hops += 1;
-                        match std::fs::read_link(&candidate) {
-                            // A loop resolves to nothing; the spelling stays, and opening it fails.
-                            Ok(target) if hops <= MAX_SYMLINK_HOPS => {
-                                for part in parts(&target).into_iter().rev() {
-                                    pending.push_front(part);
-                                }
-                            }
-                            _ => resolved = candidate,
-                        }
-                    }
-                    Ok(_) => resolved = candidate,
-                    Err(_) => {
-                        missing = true;
-                        resolved = candidate;
-                    }
-                }
-            }
-        }
-    }
-    canonical_prefix(&resolved)
-}
-
-/// `path` without `.` and with each `..` taking off the step before it, by spelling alone: for
-/// a path on another device, whose links this computer cannot follow (that device's own guard
-/// follows them).
-pub fn lexical_path(path: &Path) -> PathBuf {
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other),
-        }
-    }
-    clean
-}
-
-/// One step of a path, owned, so a symlink's target can be spliced into the steps still to go.
-enum Part {
-    Root(std::ffi::OsString),
-    Parent,
-    Name(std::ffi::OsString),
-}
-
-fn parts(path: &Path) -> VecDeque<Part> {
-    let mut parts = VecDeque::new();
-    let mut root = std::ffi::OsString::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
-            Component::RootDir => {
-                root.push(component.as_os_str());
-                parts.push_back(Part::Root(std::mem::take(&mut root)));
-            }
-            Component::CurDir => {}
-            Component::ParentDir => parts.push_back(Part::Parent),
-            Component::Normal(name) => parts.push_back(Part::Name(name.to_os_string())),
-        }
-    }
-    parts
-}
-
-/// `path` (already free of symlinks and `..`) with its deepest existing ancestor canonicalized.
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return tail.iter().rev().fold(real, |path, name| path.join(name));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
 }
 
 /// Whether a name is `.nypi` as a case-insensitive file system would find it.

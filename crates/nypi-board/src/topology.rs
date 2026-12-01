@@ -228,7 +228,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "resources",
         "Devices",
         "Where her file and shell tools run: this computer's node in the hub's process, and other computers' nodes (`nypi node`), each under its own guard.",
-        "crates/nypi-hub/src/nodes.rs",
+        "crates/nypi-hub/src/nodes/mod.rs",
     ),
     (
         "specialists",
@@ -1204,9 +1204,6 @@ mod tests {
             "shared.rs",
             // The embedding sources as Memory and the Vault rank with them (D126): part of both.
             "embedding.rs",
-            // What the hub, the board, a node, and the relay say of themselves in run/ (D126):
-            // part of each, and of the supervisor that reads them.
-            "process_status.rs",
         ];
         let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
         for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {

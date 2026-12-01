@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
-use nypi_core::config::{Paths, RelaySettings};
+use nypi_vault::home::Paths;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -107,9 +107,31 @@ struct HubLink {
     gone: CancellationToken,
 }
 
+/// What the relay is told of its settings (`relay` in `settings.json`, read by `nypi-core`;
+/// `nypi_hub::mesh::relay` hands them over).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayConfig {
+    pub listen: String,
+    /// The fingerprint of the only hub key the relay takes. None: the first hub to register
+    /// claims the relay.
+    pub hub_key: Option<String>,
+    /// The most one relayed link may carry, in kilobits per second each way; 0 for no limit.
+    pub max_kbps_per_link: u64,
+    /// Take the client's address from what the proxy in front says. It is believed only from a
+    /// connection on loopback, where that proxy is (decision D99).
+    pub trust_proxy: bool,
+    /// The one header the proxy sets the client's address in. None: the first of
+    /// `CF-Connecting-IP`, `X-Real-IP`, and the last address of `X-Forwarded-For`.
+    pub trusted_header: Option<String>,
+    /// New connections one address may open in a minute.
+    pub per_ip_per_minute: u32,
+    /// Connections waiting for the hub to answer them, at most.
+    pub max_waiting: usize,
+}
+
 /// A running relay.
 pub struct Relay {
-    settings: RelaySettings,
+    settings: RelayConfig,
     state_file: PathBuf,
     state: Mutex<State>,
     hub: Mutex<Option<HubLink>>,
@@ -135,7 +157,7 @@ fn log(text: &str) {
 }
 
 impl Relay {
-    pub fn new(paths: &Paths, settings: RelaySettings) -> Arc<Relay> {
+    pub fn new(paths: &Paths, settings: RelayConfig) -> Arc<Relay> {
         let state_file = paths.relay_state();
         let state: State = std::fs::read_to_string(&state_file)
             .ok()
@@ -248,14 +270,14 @@ pub struct RelayStatus {
     pub listen: String,
 }
 
-impl nypi_core::process_status::ProcessRecord for RelayStatus {
+impl nypi_vault::process_status::ProcessRecord for RelayStatus {
     fn pid(&self) -> u32 {
         self.pid
     }
 }
 
-fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<RelayStatus> {
-    nypi_core::process_status::ProcessStatus::at(paths.home.join("run").join("relay.json"))
+fn status_file(paths: &Paths) -> nypi_vault::process_status::ProcessStatus<RelayStatus> {
+    nypi_vault::process_status::ProcessStatus::at(paths.home.join("run").join("relay.json"))
 }
 
 /// The bare pid a relay of before decision D126 wrote: what an upgraded supervisor still has to
@@ -270,17 +292,17 @@ pub fn running(paths: &Paths) -> Option<u32> {
         return Some(status.pid);
     }
     let pid: u32 = std::fs::read_to_string(legacy_pid_file(paths)).ok()?.trim().parse().ok()?;
-    nypi_core::ledger::process_alive(pid).then_some(pid)
+    nypi_vault::process_status::process_alive(pid).then_some(pid)
 }
 
 /// `nypi relay run`: the relay in the foreground, with this machine's settings.
-pub async fn run(paths: &Paths, settings: RelaySettings) -> anyhow::Result<i32> {
+pub async fn run(paths: &Paths, settings: RelayConfig) -> anyhow::Result<i32> {
     let listener =
         tokio::net::TcpListener::bind(&settings.listen).await.map_err(|error| bind_error(&settings.listen, error))?;
     let status = status_file(paths);
     status.write(&RelayStatus {
         pid: std::process::id(),
-        started: nypi_core::process_status::now_stamp(),
+        started: nypi_vault::process_status::now_stamp(),
         listen: settings.listen.clone(),
     })?;
     let relay = Relay::new(paths, settings.clone());
@@ -645,7 +667,20 @@ async fn board(
 mod tests {
     use super::*;
 
-    fn relay(settings: RelaySettings) -> (tempfile::TempDir, Arc<Relay>) {
+    /// A relay behind a proxy on this machine, as `nypi relay up` sets one up.
+    fn config() -> RelayConfig {
+        RelayConfig {
+            listen: "127.0.0.1:0".into(),
+            hub_key: None,
+            max_kbps_per_link: 2048,
+            trust_proxy: true,
+            trusted_header: None,
+            per_ip_per_minute: 120,
+            max_waiting: 64,
+        }
+    }
+
+    fn relay(settings: RelayConfig) -> (tempfile::TempDir, Arc<Relay>) {
         let home = tempfile::tempdir().unwrap();
         let relay = Relay::new(&Paths { home: home.path().to_path_buf() }, settings);
         (home, relay)
@@ -664,7 +699,7 @@ mod tests {
     /// entry is the proxy's own, and a named header is the only one read.
     #[test]
     fn the_clients_address_is_taken_only_from_the_proxy() {
-        let (_home, trusting) = relay(RelaySettings::default());
+        let (_home, trusting) = relay(config());
         let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         let public: SocketAddr = "203.0.113.50:50000".parse().unwrap();
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
@@ -678,13 +713,13 @@ mod tests {
         let ipv6: SocketAddr = "[::1]:50000".parse().unwrap();
         assert_eq!(trusting.client(&cloudflare, ipv6), ip("198.51.100.7"), "loopback over IPv6 too");
 
-        let named = RelaySettings { trusted_header: Some("x-real-ip".into()), ..Default::default() };
+        let named = RelayConfig { trusted_header: Some("x-real-ip".into()), ..config() };
         let (_home, named) = relay(named);
         let spoofed = head(&[("CF-Connecting-IP", "6.6.6.6"), ("X-Real-IP", "198.51.100.10")]);
         assert_eq!(named.client(&spoofed, local), ip("198.51.100.10"), "only the named header");
         assert_eq!(named.client(&head(&[("CF-Connecting-IP", "6.6.6.6")]), local), ip("127.0.0.1"));
 
-        let (_home, plain) = relay(RelaySettings { trust_proxy: false, ..Default::default() });
+        let (_home, plain) = relay(RelayConfig { trust_proxy: false, ..config() });
         assert_eq!(plain.client(&cloudflare, local), ip("127.0.0.1"));
     }
 

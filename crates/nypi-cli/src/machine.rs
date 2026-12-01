@@ -6,8 +6,8 @@
 use std::io::BufRead;
 
 use nypi_core::config::{Paths, Settings};
-use nypi_hub::instance::{self, Instance, Mode};
-use nypi_hub::pairing::{self, JoinAnswer, Peers, Purpose, Trust};
+use nypi_mesh::instance::{self, Instance, Mode};
+use nypi_mesh::pairing::{self, JoinAnswer, Peers, Purpose, Trust};
 use nypi_node::identity::Identity;
 
 use crate::supervisor;
@@ -21,7 +21,7 @@ fn settings(paths: &Paths) -> Settings {
 fn keep_entry(paths: &Paths, entry: Option<&str>) -> anyhow::Result<Option<String>> {
     if let Some(entry) = entry.map(str::trim).filter(|entry| !entry.is_empty()) {
         anyhow::ensure!(
-            nypi_hub::ws::Entry::parse(entry).is_some(),
+            nypi_mesh::ws::Entry::parse(entry).is_some(),
             "the entry reads host:port, https://host, or http://host:port"
         );
         Settings::save_global(paths, &["entry"], serde_json::json!(entry))?;
@@ -86,7 +86,7 @@ pub async fn hub_up(paths: &Paths, entry: Option<&str>, name: Option<&str>) -> a
 async fn become_hub(paths: &Paths, entry: Option<&str>, name: Option<&str>) -> anyhow::Result<Instance> {
     if let Some(entry) = entry.map(str::trim).filter(|entry| !entry.is_empty()) {
         anyhow::ensure!(
-            nypi_hub::ws::Entry::parse(entry).is_some(),
+            nypi_mesh::ws::Entry::parse(entry).is_some(),
             "the entry reads host:port, https://host, or http://host:port"
         );
         entry_is_free(paths, entry).await?;
@@ -198,7 +198,7 @@ pub async fn node_up(
     let entry = keep_entry(paths, entry)?;
     let name = name.map(instance::plain_name).unwrap_or_else(instance::machine_name);
     let id = instance::new_id();
-    let ways = nypi_hub::reach::ways_to_join(paths, entry.as_deref(), &nypi_hub::reach::Reach::local()).await?;
+    let ways = nypi_mesh::reach::ways_to_join(paths, entry.as_deref(), &nypi_mesh::reach::Reach::local()).await?;
     let first = ways.first().map(pairing::Way::label).unwrap_or_default();
     nypi_hub::outln!("Asking the hub at {first} to admit this machine as {name}…");
     let joined = pairing::join(paths, &ways, &name, code, &id, |code| {
@@ -245,7 +245,7 @@ fn own_direct(settings: &Settings) -> Vec<String> {
         .iter()
         .find_map(|address| address.parse::<std::net::SocketAddr>().ok())
         .map_or(nypi_core::config::HUB_PORT, |address| address.port());
-    let directions = nypi_hub::direct::Directions::default();
+    let directions = nypi_mesh::direct::Directions::default();
     directions.refresh(Some(port), settings.hub.public_address.as_deref());
     directions.now()
 }
@@ -253,12 +253,13 @@ fn own_direct(settings: &Settings) -> Vec<String> {
 /// `nypi hub here [--force]` (decision D95).
 pub async fn hub_here(paths: &Paths, force: bool, yes: bool) -> anyhow::Result<i32> {
     let settings = settings(paths);
-    let reach = nypi_hub::reach::Reach::local();
+    let reach = nypi_mesh::reach::Reach::local();
     let instance = if force {
-        if let Some(why) = nypi_hub::standby::force_refused(paths, &settings, &reach).await {
+        if let Some(why) = nypi_mesh::standby::force_refused(paths, &nypi_hub::mesh::settings(&settings), &reach).await
+        {
             anyhow::bail!("{why}");
         }
-        let age = nypi_hub::standby::copy_age(paths)
+        let age = nypi_mesh::standby::copy_age(paths)
             .map_or("of unknown age".to_string(), |age| format!("{} minutes old", age.num_minutes()));
         nypi_hub::outln!("The hub does not answer. This machine's standby copy of its state is {age}:");
         nypi_hub::outln!("anything the hub did after it is lost here, and the old hub steps down if it comes back.");
@@ -273,12 +274,13 @@ pub async fn hub_here(paths: &Paths, force: bool, yes: bool) -> anyhow::Result<i
                 return Ok(1);
             }
         }
-        nypi_hub::standby::force(paths)?
+        nypi_mesh::standby::force(paths, &nypi_hub::mesh::settings(&settings))?
     } else {
         nypi_hub::outln!(
             "Moving the hub here: it stops its work, sends what is new since this machine's copy, and steps down…"
         );
-        nypi_hub::standby::take_over(paths, &settings, &reach, own_direct(&settings)).await?
+        nypi_mesh::standby::take_over(paths, &nypi_hub::mesh::settings(&settings), &reach, own_direct(&settings))
+            .await?
     };
     supervisor::install(paths)?;
     nypi_hub::outln!("This machine is the hub now ({}), at epoch {}.", instance.name, instance.epoch);
@@ -362,11 +364,11 @@ pub async fn relay_up(paths: &Paths, hub_key: Option<&str>, listen: Option<&str>
         relay.listen = listen.to_string();
     }
     // Opened once here, so a port that cannot be had is said now and not in a log.
-    if nypi_hub::relay::running(paths).is_none() {
+    if nypi_mesh::relay::running(paths).is_none() {
         drop(
             tokio::net::TcpListener::bind(&relay.listen)
                 .await
-                .map_err(|e| nypi_hub::relay::bind_error(&relay.listen, e))?,
+                .map_err(|e| nypi_mesh::relay::bind_error(&relay.listen, e))?,
         );
     }
     relay.enabled = true;
@@ -402,7 +404,7 @@ pub async fn node_leave(paths: &Paths) -> anyhow::Result<i32> {
     let Some(instance) = Instance::load(paths).filter(|instance| !instance.is_hub()) else {
         anyhow::bail!("this machine is not a node of a hub")
     };
-    let ways = instance::ways(&instance, &settings(paths));
+    let ways = instance::ways(&instance, &nypi_hub::mesh::read(paths));
     let told = match pairing::link(paths, &instance.hub_fingerprint, &ways, Purpose::Leave, 0).await {
         Err(error) if error.to_string().contains("left the hub") => "the hub forgot it".to_string(),
         Err(error) => {
@@ -472,7 +474,7 @@ pub async fn status(paths: &Paths) -> anyhow::Result<i32> {
                     None => nypi_hub::outln!("The node is NOT running."),
                 }
                 if instance.trust == Trust::Personal {
-                    match nypi_hub::standby::copy_age(paths) {
+                    match nypi_mesh::standby::copy_age(paths) {
                         Some(age) => {
                             nypi_hub::outln!("Standby copy of the hub's state: {} minutes old.", age.num_minutes())
                         }
@@ -483,7 +485,7 @@ pub async fn status(paths: &Paths) -> anyhow::Result<i32> {
         }
     }
     if settings.relay.enabled {
-        let state = nypi_hub::relay::Relay::new(paths, settings.relay.clone()).state();
+        let state = nypi_mesh::relay::Relay::new(paths, nypi_hub::mesh::relay(&settings.relay)).state();
         let key = settings.relay.hub_key.clone().or(state.hub_key).unwrap_or_else(|| "none yet".into());
         nypi_hub::outln!(
             "The relay is on, at {}, for the hub key {key} (epoch {}).",

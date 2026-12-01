@@ -11,6 +11,7 @@ nypi-agent.workspace = true
 nypi-core.workspace = true
 nypi-vault.workspace = true
 nypi-node.workspace = true
+nypi-mesh.workspace = true
 nypi-hub-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -18,21 +19,18 @@ base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 futures.workspace = true
-httparse.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 reqwest.workspace = true
-ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 uuid.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -10,6 +10,7 @@ nypi-ai.workspace = true
 nypi-core.workspace = true
 nypi-vault.workspace = true
 nypi-hub.workspace = true
+nypi-mesh.workspace = true
 nypi-hub-proto.workspace = true
 nypi-node.workspace = true
 nypi-board-proto.workspace = true

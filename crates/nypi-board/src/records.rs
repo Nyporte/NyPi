@@ -274,7 +274,7 @@ pub fn graph(
 /// The hub's devices, from its register and its record of who is paired as what.
 pub fn devices(
     register: &BTreeMap<String, nypi_hub::nodes::Known>,
-    peers: &BTreeMap<String, nypi_hub::pairing::Peer>,
+    peers: &BTreeMap<String, nypi_mesh::pairing::Peer>,
     hub_running: bool,
 ) -> Vec<DeviceCard> {
     let mut cards: Vec<DeviceCard> = register
@@ -304,8 +304,8 @@ pub fn devices(
     for peer in peers.values() {
         // What it was admitted as (decision D93): personal, exec-only, or a browser.
         let role = match peer.kind {
-            nypi_hub::pairing::PeerKind::Browser => "browser".to_string(),
-            nypi_hub::pairing::PeerKind::Machine => peer.trust.label().to_string(),
+            nypi_mesh::pairing::PeerKind::Browser => "browser".to_string(),
+            nypi_mesh::pairing::PeerKind::Machine => peer.trust.label().to_string(),
         };
         match cards.iter_mut().find(|card| card.name == peer.name) {
             Some(card) => card.paired.push(role),
@@ -1191,7 +1191,7 @@ mod tests {
         };
         let register =
             BTreeMap::from([("mini".to_string(), nypi_hub::nodes::Known { report, connected: true, since: at(3) })]);
-        use nypi_hub::pairing::{Peer, PeerKind, Trust};
+        use nypi_mesh::pairing::{Peer, PeerKind, Trust};
         let peer =
             |name: &str, trust, kind| Peer { name: name.into(), trust, kind, paired_at: at(60), ..Default::default() };
         let peers = BTreeMap::from([

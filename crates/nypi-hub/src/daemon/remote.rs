@@ -17,7 +17,7 @@
 //! names an epoch above the hub's own tells it that another hub took its place: it steps down.
 
 use super::*;
-use crate::pairing::{self, Answer, Hello, JoinAnswer, Peer, PeerKind, Peers, Purpose, Trust};
+use nypi_mesh::pairing::{self, Answer, Hello, JoinAnswer, Peer, PeerKind, Peers, Purpose, Trust};
 use nypi_node::identity::{Identity, peer_fingerprint};
 use std::collections::HashMap;
 
@@ -144,7 +144,7 @@ pub(crate) struct Remote {
     pub(crate) nodes: Arc<crate::nodes::Nodes>,
     pub(crate) live: Arc<LivePeers>,
     /// The hub's direct addresses, for welcomes.
-    pub(crate) directions: Arc<crate::direct::Directions>,
+    pub(crate) directions: Arc<nypi_mesh::direct::Directions>,
     /// A move or a step-down under way (decision D95).
     pub(crate) handover: Arc<super::Handover>,
     /// The relay's per-link rate, as it said when the hub registered; half of it is what a
@@ -165,7 +165,7 @@ pub(crate) struct Parts {
     pub(crate) primary: Arc<PrimaryStream>,
     pub(crate) nodes: Arc<crate::nodes::Nodes>,
     pub(crate) live: Arc<LivePeers>,
-    pub(crate) directions: Arc<crate::direct::Directions>,
+    pub(crate) directions: Arc<nypi_mesh::direct::Directions>,
     pub(crate) handover: Arc<super::Handover>,
     pub(crate) board: Option<Arc<dyn crate::board_host::HostedBoard>>,
     pub(crate) admin: Admin,
@@ -268,7 +268,7 @@ where
     let Ok(Ok(Some(line))) = first else { return Err("it said nothing".to_string()) };
     let hello: Hello = serde_json::from_str(&line).map_err(|_| "its first line was not a hello".to_string())?;
 
-    let instance = crate::instance::Instance::load(paths).unwrap_or_default();
+    let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
     let epoch = instance.epoch.max(1);
     if hello.epoch > epoch {
         remote.handover.step_down(hello.epoch);
@@ -455,7 +455,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let name = crate::instance::plain_name(&hello.name);
+    let name = nypi_mesh::instance::plain_name(&hello.name);
     let name = if name.is_empty() { "machine".to_string() } else { name };
     let peer = |name: String, trust: Trust| Peer {
         name,

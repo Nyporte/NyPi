@@ -1,0 +1,239 @@
+//! One node's link to the register, from its hello to its end: one node per name (a machine's
+//! new link takes its earlier one's place at once; on the local socket a silent link gives way
+//! to its device come back), pings and silence, the lines the node says passed on to whoever
+//! waits for them, and the node socket the hub listens on.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nypi_node::NodeLink;
+use nypi_node::link::{MAX_LINE, read_line};
+use nypi_node::proto::{FromNode, ToNode};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+
+use super::{Nodes, RemoteNode};
+use crate::daemon::log;
+
+/// A node says who it is within this long, or the connection is dropped.
+const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// How often a connected node is asked whether it is there.
+const PING_EVERY: Duration = Duration::from_secs(20);
+/// A link silent for this long is lost.
+const SILENT_LIMIT: Duration = Duration::from_secs(65);
+/// When a node of a connected name says hello again, the link it had gets this long to show
+/// it is still there; a link that says nothing is a dead one (a dropped SSH tunnel) and the new
+/// one takes its place, instead of waiting out `SILENT_LIMIT`.
+pub(super) const PROBE_WAIT: Duration = Duration::from_secs(3);
+
+impl RemoteNode {
+    /// Whether this link says anything within `wait` of a ping: woken as soon as it does, or
+    /// as soon as the link ends, and never later than `wait`.
+    pub(super) async fn answers_within(&self, wait: Duration) -> bool {
+        let asked = tokio::time::Instant::now();
+        let mut heard = self.heard.subscribe();
+        let _ = self.to_node.send(ToNode::Ping);
+        let answered = tokio::select! {
+            said = tokio::time::timeout(wait, heard.wait_for(|at| *at >= asked)) => matches!(said, Ok(Ok(_))),
+            _ = self.gone.cancelled() => false,
+        };
+        answered && !self.gone.is_cancelled()
+    }
+
+    /// Pass on what the node said to whoever waits for it. The last word on a call is
+    /// acknowledged, so the node's journal lets it go, whether or not anyone still waits.
+    fn deliver(&self, event: FromNode) {
+        if event.acp_id().is_some() {
+            return self.deliver_acp(event);
+        }
+        let event = match event {
+            FromNode::Updated { id, ok, message } => {
+                if let Some(nodes) = self.nodes.upgrade() {
+                    nodes.updates.answer(&id, &self.name(), (ok, message));
+                }
+                return;
+            }
+            FromNode::PlaceContext { id, context } => {
+                if let Some(nodes) = self.nodes.upgrade() {
+                    nodes.asked.answer(&id, &self.name(), context);
+                }
+                return;
+            }
+            event => event,
+        };
+        let Some(id) = event.id().map(str::to_string) else { return };
+        let last = event.ends_call();
+        if let Some(caller) = self.waiting.lock().unwrap().get(&id) {
+            let _ = caller.send(event);
+        }
+        if last {
+            let _ = self.to_node.send(ToNode::Ack { id });
+        }
+    }
+}
+
+impl Nodes {
+    /// One node's link, from its hello to its end.
+    pub async fn link<R, W>(self: &Arc<Self>, read: R, write: W)
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.link_as(read, write, None).await
+    }
+
+    /// `link`, for a node that was paired under `paired` (decision D80): it is that device and
+    /// no other, whatever name it gives itself.
+    pub async fn link_as<R, W>(self: &Arc<Self>, read: R, write: W, paired: Option<&str>)
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.link_until(read, write, paired, CancellationToken::new()).await
+    }
+
+    /// `link_as`, ending when `stop` is cancelled (the device was unpaired, decision D83), with
+    /// the register told as for any link that ends.
+    pub async fn link_until<R, W>(
+        self: &Arc<Self>,
+        read: R,
+        mut write: W,
+        paired: Option<&str>,
+        stop: CancellationToken,
+    ) where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut lines = BufReader::new(read);
+        let hello = tokio::time::timeout(HELLO_WAIT, read_line(&mut lines, MAX_LINE)).await;
+        let Ok(Ok(Some(line))) = hello else { return };
+        let Ok(FromNode::Hello { mut report }) = serde_json::from_str::<FromNode>(&line) else {
+            return log("a connection to the node socket did not begin with a node's hello");
+        };
+        if let Some(paired) = paired
+            && report.identity.name != paired
+        {
+            log(&format!("the node paired as {paired} calls itself {}; it is {paired} here", report.identity.name));
+            report.identity.name = paired.to_string();
+        }
+        let name = report.identity.name.clone();
+        let (to_node, mut outgoing) = mpsc::unbounded_channel::<ToNode>();
+        let node = Arc::new(RemoteNode {
+            report: Mutex::new(report.clone()),
+            to_node: to_node.clone(),
+            waiting: self.waiting.clone(),
+            lease: self.lease,
+            gone: CancellationToken::new(),
+            heard: watch::Sender::new(tokio::time::Instant::now()),
+            paired: paired.is_some(),
+            acp: self.acp.clone(),
+            nodes: self.me.clone(),
+        });
+        // One node per name. A machine's link is that machine's (its key says so), so a new one
+        // takes the earlier one's place at once: the machine moved to another way to the hub
+        // (decision D94). On the local socket, where a node names itself, a link of that name
+        // that still answers is that device, and the newcomer is not; one that stays silent is a
+        // dead link its device has come back from.
+        if let Some(earlier) = self.get(&name).filter(|_| paired.is_some()) {
+            log(&format!("node {name} linked again; its earlier link is closed"));
+            earlier.gone.cancel();
+        } else if let Some(earlier) = self.get(&name) {
+            if earlier.answers_within(PROBE_WAIT).await {
+                return log(&format!("refused a second node named {name}: one is connected"));
+            }
+            log(&format!("node {name} came back; its silent link is dropped"));
+            earlier.gone.cancel();
+        }
+        self.connected.lock().unwrap().insert(name.clone(), node.clone());
+        self.linked.notify_waiters();
+        log(&format!("node {name} connected ({} tools)", report.tools.len()));
+        self.note(report, true);
+        // Both end with this link, however it ends: dropped with it as well as at its end.
+        let _writing = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Some(message) = outgoing.recv().await {
+                let Ok(mut line) = serde_json::to_vec(&message) else { continue };
+                line.push(b'\n');
+                if write.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        let _pinging = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(PING_EVERY);
+            loop {
+                ticks.tick().await;
+                if to_node.send(ToNode::Ping).is_err() {
+                    break;
+                }
+            }
+        }));
+        // A node answers a ping, so a link that says nothing for this long is not there; one
+        // whose device came back on a new link ends at once.
+        loop {
+            let line = tokio::select! {
+                read = tokio::time::timeout(SILENT_LIMIT, read_line(&mut lines, MAX_LINE)) => match read {
+                    Ok(Ok(Some(line))) => line,
+                    _ => break,
+                },
+                _ = node.gone.cancelled() => break,
+                _ = stop.cancelled() => break,
+            };
+            node.heard.send_replace(tokio::time::Instant::now());
+            match serde_json::from_str::<FromNode>(&line) {
+                Ok(FromNode::Hello { report }) if report.identity.name == name => {
+                    *node.report.lock().unwrap() = report.clone();
+                    self.note(report, true);
+                }
+                Ok(event) => node.deliver(event),
+                // A line the hub does not understand is a newer node's; the rest still is.
+                Err(_) => {}
+            }
+        }
+        node.gone.cancel();
+        // A link replaced by its device's new one leaves the register to the new one.
+        let replaced = {
+            let mut connected = self.connected.lock().unwrap();
+            let current = connected.get(&name).is_some_and(|now| Arc::ptr_eq(now, &node));
+            if current {
+                connected.remove(&name);
+            }
+            !current
+        };
+        if !replaced {
+            let last = node.report();
+            self.note(last, false);
+            log(&format!("node {name} went away"));
+        }
+    }
+
+    /// Take nodes' connections until the listener closes or this is dropped: the links taken
+    /// here are held by it and end with it, so a hub that stops leaves no node linked to it.
+    pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+        let mut links = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let nodes = self.clone();
+                    links.spawn(async move {
+                        if crate::daemon::started_by_this_process(&stream).await {
+                            return log("refused a node connection from a program Lucia started");
+                        }
+                        let (read, write) = stream.into_split();
+                        nodes.link(read, write).await;
+                    });
+                }
+                Some(_) = links.join_next(), if !links.is_empty() => {}
+            }
+        }
+        while links.join_next().await.is_some() {}
+    }
+}
+
+/// Connect to the hub's node socket (the hub's own path, or one forwarded from another machine).
+pub async fn dial(socket: &std::path::Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(socket).await
+}

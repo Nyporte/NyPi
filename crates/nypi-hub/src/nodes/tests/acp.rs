@@ -1,0 +1,257 @@
+//! ACP sessions over a node's link: a harness played in memory, a session that runs and ends,
+//! one that carries on when its device moves, one whose device goes away for good while it
+//! starts, and a word of a session the hub does not know.
+
+use super::*;
+
+/// A harness played in memory: it answers each line with `echo: <line>`.
+struct EchoHost;
+
+#[async_trait]
+impl nypi_node::HarnessHost for EchoHost {
+    fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+        vec![nypi_node::proto::HarnessDeclaration {
+            name: "agy".into(),
+            protocol: "acp".into(),
+            available: true,
+            mcp_transport: Some(nypi_node::proto::FabricTransport::Http),
+        }]
+    }
+
+    async fn spawn(&self, _agent: &str, _cwd: &str, _task: Option<&str>) -> Result<nypi_node::HarnessProcess, String> {
+        use tokio::io::AsyncBufReadExt;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (their_read, mut their_write) = tokio::io::split(theirs);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(their_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = their_write.write_all(format!("echo: {line}\n").as_bytes()).await;
+            }
+        });
+        let (reader, writer) = tokio::io::split(ours);
+        Ok(nypi_node::HarnessProcess { reader: Box::new(reader), writer: Box::new(writer), stderr: None, killer: None })
+    }
+}
+
+/// A harness that never says it started.
+struct SilentHost;
+
+#[async_trait]
+impl nypi_node::HarnessHost for SilentHost {
+    fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+        EchoHost.declarations()
+    }
+
+    async fn spawn(&self, _agent: &str, _cwd: &str, _task: Option<&str>) -> Result<nypi_node::HarnessProcess, String> {
+        std::future::pending().await
+    }
+}
+
+/// A device that goes away for good while its harness starts ends the open once the grace
+/// period is over, not when the whole start time (`ACP_OPEN_WAIT`) runs out (decision D111).
+#[tokio::test]
+async fn opening_a_session_fails_soon_when_its_device_goes_away_for_good() {
+    use nypi_core::place::DeviceLookup;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let socket = home.path().join("n.sock");
+    let nodes = Nodes::open_with(&paths, Duration::from_millis(300));
+    assert_eq!(nodes.grace(), Duration::from_millis(300));
+    tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+    let device = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let at = socket.clone();
+    device.spawn(async move {
+        let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(SilentHost)));
+        let (read, write) = dial(&at).await.unwrap().into_split();
+        nypi_node::link::serve(node, read, write).await
+    });
+    until("the node is registered", || nodes.get("vps").is_some()).await;
+    let link = nodes.node("vps").unwrap();
+    let request = nypi_node::AcpOpenRequest {
+        session_id: "a-2".into(),
+        agent: "agy".into(),
+        cwd: "/srv/app".into(),
+        task: None,
+        fabric_server_name: None,
+        fabric_transport: None,
+    };
+    let opening = tokio::spawn(async move { link.open_acp(request).await.map(|_| ()) });
+    until("the session is registered", || nodes.acp.lock().unwrap().contains_key("a-2")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = tokio::time::Instant::now();
+    device.shutdown_background();
+    let refused = tokio::time::timeout(Duration::from_secs(10), opening).await.expect("well under 90 s").unwrap();
+    let why = refused.unwrap_err();
+    assert!(why.contains("vps disconnected while the harness was starting"), "{why}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!nodes.acp.lock().unwrap().contains_key("a-2"), "the session is let go");
+}
+
+/// A harness on another device (decision D110): the node says it hosts one, a session's lines
+/// and its Fabric requests cross the link both ways, and when the device goes away the
+/// session is told at once rather than left waiting.
+#[tokio::test]
+async fn an_acp_session_runs_over_a_nodes_link_and_ends_when_the_link_does() {
+    use nypi_core::place::DeviceLookup;
+    use tokio::io::AsyncReadExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let socket = home.path().join("n.sock");
+    let nodes = Nodes::open_with(&paths, Duration::from_millis(300));
+    tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+    let device = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let at = socket.clone();
+    device.spawn(async move {
+        let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(EchoHost)));
+        let (read, write) = dial(&at).await.unwrap().into_split();
+        nypi_node::link::serve(node, read, write).await
+    });
+    until("the node is registered", || nodes.get("vps").is_some()).await;
+    let listed = nodes.devices();
+    assert_eq!(listed[0].harnesses[0].name, "agy", "the register says what it hosts");
+
+    let link = nodes.node("vps").unwrap();
+    let request = nypi_node::AcpOpenRequest {
+        session_id: "a-1".into(),
+        agent: "agy".into(),
+        cwd: "/srv/app".into(),
+        task: Some("t-1".into()),
+        fabric_server_name: Some("nypi_0a1b2c3d".into()),
+        fabric_transport: Some(nypi_node::proto::FabricTransport::Http),
+    };
+    let mut session = link.open_acp(request).await.unwrap();
+    let server = session.mcp_server.as_ref().expect("an endpoint on the device").to_value();
+    session.tx_lines.send("hello".into()).unwrap();
+    assert_eq!(session.rx_lines.recv().await, Some(nypi_node::AcpIncoming::Line("echo: hello".into())));
+
+    // The harness calls its endpoint on the device; the request crosses the link to the hub.
+    let url = server["url"].as_str().unwrap().to_string();
+    let bearer = server["headers"][0]["value"].as_str().unwrap().to_string();
+    let calling = tokio::spawn(async move {
+        let address = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    });
+    let asked = session.rx_fabric.recv().await.unwrap();
+    assert_eq!(asked.method, "tools/list");
+    session.tx_fabric.send((asked.req_id, Some(json!({ "tools": [{ "name": "nypi_devices" }] })), None)).unwrap();
+    assert!(calling.await.unwrap().contains("nypi_devices"));
+
+    // The device goes away mid-session: the session is told, and settles.
+    device.shutdown_background();
+    let ended = tokio::time::timeout(Duration::from_secs(80), session.rx_lines.recv()).await.unwrap();
+    let Some(nypi_node::AcpIncoming::Closed { reason: Some(reason), .. }) = ended else { panic!("{ended:?}") };
+    assert!(reason.contains("vps disconnected during the ACP session"), "{reason}");
+}
+
+/// A device's link is replaced by another (decision D94: a relay link by a direct one, about
+/// a minute in): the ACP session under way carries on over the new link, lines and Fabric
+/// requests both ways, and is not closed (decision D111).
+#[tokio::test]
+async fn an_acp_session_carries_on_when_its_device_moves_to_another_link() {
+    use tokio::io::AsyncReadExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let nodes = Nodes::open_with(&paths, Duration::from_secs(5));
+    let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(EchoHost)));
+    let link = |nodes: &Arc<Nodes>, node: &Arc<Node>| {
+        let (hub_side, device_side) = tokio::io::duplex(1 << 20);
+        let (hub_read, hub_write) = tokio::io::split(hub_side);
+        let (device_read, device_write) = tokio::io::split(device_side);
+        let nodes = nodes.clone();
+        tokio::spawn(async move { nodes.link_as(hub_read, hub_write, Some("vps")).await });
+        tokio::spawn(nypi_node::link::serve_with_lease(
+            node.clone(),
+            device_read,
+            device_write,
+            Duration::from_secs(60),
+        ));
+    };
+    link(&nodes, &node);
+    until("the first link", || nodes.get("vps").is_some()).await;
+    let first = nodes.get("vps").unwrap();
+    let request = nypi_node::AcpOpenRequest {
+        session_id: "a-1".into(),
+        agent: "agy".into(),
+        cwd: "/srv/app".into(),
+        task: None,
+        fabric_server_name: Some("nypi_0a1b2c3d".into()),
+        fabric_transport: Some(nypi_node::proto::FabricTransport::Http),
+    };
+    let mut session = nypi_core::place::DeviceLookup::node(&*nodes, "vps").unwrap().open_acp(request).await.unwrap();
+    session.tx_lines.send("before".into()).unwrap();
+    assert_eq!(session.rx_lines.recv().await, Some(nypi_node::AcpIncoming::Line("echo: before".into())));
+
+    link(&nodes, &node);
+    until("the second link replaced the first", || nodes.get("vps").is_some_and(|now| !Arc::ptr_eq(&now, &first)))
+        .await;
+    assert!(first.gone.is_cancelled());
+    session.tx_lines.send("after".into()).unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), session.rx_lines.recv()).await.unwrap();
+    assert_eq!(next, Some(nypi_node::AcpIncoming::Line("echo: after".into())), "the session went on");
+
+    let server = session.mcp_server.as_ref().unwrap().to_value();
+    let url = server["url"].as_str().unwrap().to_string();
+    let bearer = server["headers"][0]["value"].as_str().unwrap().to_string();
+    let calling = tokio::spawn(async move {
+        let address = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    });
+    let asked = tokio::time::timeout(Duration::from_secs(5), session.rx_fabric.recv()).await.unwrap().unwrap();
+    session.tx_fabric.send((asked.req_id, Some(json!({ "tools": [] })), None)).unwrap();
+    assert!(calling.await.unwrap().contains("\"tools\""), "Fabric requests cross the new link too");
+    assert!(session.rx_lines.try_recv().is_err(), "nothing closed the session");
+}
+
+/// A word of a session the hub does not know is answered with a close: a harness the hub
+/// gave up on while its device was away is stopped the moment it speaks (decision D111).
+#[tokio::test]
+async fn a_word_of_an_unknown_session_is_answered_with_a_close() {
+    use tokio::io::AsyncBufReadExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let nodes = Nodes::open_with(&paths, Duration::from_secs(5));
+    let (hub_side, device_side) = tokio::io::duplex(1 << 16);
+    let (hub_read, hub_write) = tokio::io::split(hub_side);
+    tokio::spawn({
+        let nodes = nodes.clone();
+        async move { nodes.link_as(hub_read, hub_write, Some("vps")).await }
+    });
+    let (device_read, mut device_write) = tokio::io::split(device_side);
+    let mut said = BufReader::new(device_read).lines();
+    let hello = FromNode::Hello { report: Node::this_computer().named("vps").report() };
+    for message in [hello, FromNode::AcpRecv { id: "ghost".into(), line: "{}".into() }] {
+        device_write.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
+    }
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), said.next_line()).await.unwrap().unwrap().unwrap();
+        match serde_json::from_str::<ToNode>(&line).unwrap() {
+            ToNode::AcpClose { id } => {
+                assert_eq!(id, "ghost");
+                break;
+            }
+            ToNode::Ping => continue,
+            other => panic!("{other:?}"),
+        }
+    }
+}

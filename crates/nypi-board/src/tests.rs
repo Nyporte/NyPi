@@ -555,7 +555,7 @@ async fn a_page_opened_mid_turn_catches_up_and_then_streams() {
 /// A join request is an inbox card on the board (decision D93), answered with its buttons.
 #[tokio::test]
 async fn a_join_request_is_answered_on_the_board() {
-    use nypi_hub::pairing::{self, JoinAnswer, NewRequest, PeerKind, Trust};
+    use nypi_mesh::pairing::{self, JoinAnswer, NewRequest, PeerKind, Trust};
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
     let request = pairing::open_request(
@@ -596,7 +596,7 @@ async fn a_join_request_is_answered_on_the_board() {
 #[tokio::test]
 async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
     use nypi_core::config::RelaySettings;
-    use nypi_hub::pairing::{self, JoinAnswer, PeerKind, Peers, Trust};
+    use nypi_mesh::pairing::{self, JoinAnswer, PeerKind, Peers, Trust};
     const SECRET: &str = "sk-entry-0123456789abcdef";
     let (home, work, relay_home) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -610,16 +610,19 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
     let hosted = super::host(&paths, test_host(), true, 0).unwrap();
 
     // The relay, and the hub registered at it.
-    let relay = nypi_hub::relay::Relay::new(&Paths { home: relay_home.path().to_path_buf() }, RelaySettings::default());
+    let relay = nypi_mesh::relay::Relay::new(
+        &Paths { home: relay_home.path().to_path_buf() },
+        nypi_hub::mesh::relay(&RelaySettings::default()),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let entry = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(nypi_hub::relay::serve(listener, relay.clone()));
-    nypi_hub::instance::Instance::new_hub(&paths, "mini").unwrap().save(&paths).unwrap();
+    tokio::spawn(nypi_mesh::relay::serve(listener, relay.clone()));
+    nypi_mesh::instance::Instance::new_hub(&paths, "mini").unwrap().save(&paths).unwrap();
     let faux = FauxProvider::new(vec![]);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let network = nypi_hub::daemon::Network {
         listeners: Vec::new(),
-        directions: nypi_hub::direct::Directions::fixed(Vec::new(), Vec::new()),
+        directions: nypi_mesh::direct::Directions::fixed(Vec::new(), Vec::new()),
         lan: None,
         entry: Some(entry.clone()),
         follow_entry: false,
@@ -802,7 +805,7 @@ fn header_of(head: &str, name: &str) -> Option<String> {
 /// (`POST /pair`) asks, once, and the browser then waits and is admitted as before.
 #[tokio::test]
 async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
-    use nypi_hub::pairing::{self, JoinAnswer, Trust};
+    use nypi_mesh::pairing::{self, JoinAnswer, Trust};
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
     let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
@@ -1335,7 +1338,7 @@ async fn a_link_with_the_token_never_sends_the_browser_off_the_board() {
 /// any request is opened, so such a page cannot use up the day's join requests.
 #[tokio::test]
 async fn pairing_is_asked_only_from_the_gate_page_itself() {
-    use nypi_hub::pairing;
+    use nypi_mesh::pairing;
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
     let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);

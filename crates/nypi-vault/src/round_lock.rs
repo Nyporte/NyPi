@@ -1,6 +1,7 @@
 //! The lock a round of the scheduler or the watchdog takes, so that two processes (the daemon,
 //! and `nypi schedule tick` or `nypi watchdog` run by cron) never do the same round at once
-//! (decision D83). One that finds it taken skips its round.
+//! (decision D83); the register of machines takes one too, to tidy its requests once. One that
+//! finds it taken skips its round.
 //!
 //! It is a POSIX record lock (`fcntl`), not `flock`. An `flock` lock belongs to the open file,
 //! and a child that another thread forks while a round holds the lock gets a copy of that file

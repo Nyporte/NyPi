@@ -32,8 +32,9 @@ flowchart LR
         BP["nypi-board-proto"]
     end
 
-    subgraph Edge["端侧执行与前端视图 (零模型/零会话依赖)"]
+    subgraph Edge["端侧执行、组网与前端视图 (零模型/零会话依赖)"]
         NODE["nypi-node"]
+        MESH["nypi-mesh (组网与状态复制)"]
         BUI["nypi-board-ui (React)"]
     end
 
@@ -47,6 +48,9 @@ flowchart LR
 
     NP --> NODE
     NODE --> CR
+    NODE --> MESH
+    VT --> MESH
+    MESH --> HB
     HP --> HB
     HP --> BD
     BP --> BD
@@ -58,10 +62,11 @@ flowchart LR
 | :--- | :--- | :--- |
 | **nypi-ai** | 统一消息与流事件枚举、零厂商 SDK 的五大模型协议适配（Anthropic、OpenAI Chat、OpenAI Responses、Gemini、Bedrock SigV4 二进制流、测试用 `faux`）、Gemini（`gemini-embedding-2`）与 OpenAI 兼容端点的文本向量（D112，不在本机运行任何模型） | `crates/nypi-ai/src/lib.rs` |
 | **nypi-agent** | 纯粹的多轮状态机：请求模型 → 并行/串行执行工具 → 处理前后钩子（`ToolHooks` / `TurnHooks`）→ 排空插话（`steering`）与追问（`follow_up`）队列 | `crates/nypi-agent/src/agent.rs` |
-| **nypi-vault** | 持久化存储层，不依赖任何其他 NyPi crate、不调用模型（D126）：追加写 JSONL 增量折叠器 `Folded<S: LogFold>` 与进程内按文件共享的写锁、整文件原子写 `atomic.rs`、`SharedByKey`、记忆与金库共用的检索混合排序 `ranking.rs`、向量来源接口 `Embed` 与记忆的居中校准语句、情景记忆库、Markdown 金库与双向链接检索索引（`store.rs` 的 `VaultStore`）、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber` | `crates/nypi-vault/src/lib.rs` |
+| **nypi-vault** | 持久化存储层，不依赖任何其他 NyPi crate、不调用模型（D126）：追加写 JSONL 增量折叠器 `Folded<S: LogFold>` 与进程内按文件共享的写锁、整文件原子写 `atomic.rs`、`SharedByKey`、记忆与金库共用的检索混合排序 `ranking.rs`、向量来源接口 `Embed` 与记忆的居中校准语句、情景记忆库、Markdown 金库与双向链接检索索引（`store.rs` 的 `VaultStore`）、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber`；以及所有进程共用的底层（D130）：NyPi 主目录布局 `home.rs`（`Paths`、`real_path`、`lexical_path`）、`run/` 进程状态文件 `process_status.rs`（含 `process_alive`）与轮次锁 `round_lock.rs`，由 `nypi-core` 再导出 | `crates/nypi-vault/src/lib.rs` |
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
+| **nypi-mesh** | 零模型的多设备组网与状态复制层（D130），只依赖 `nypi-vault` 与 `nypi-node`，不依赖 `nypi-ai`/`nypi-agent`/`nypi-core`：本机身份 `instance.rs`、双向 TLS 1.3 确认码准入与链路 `pairing.rs`、直连优先选路 `reach.rs`、直连地址与端口映射 `direct.rs`、局域网发现 `mdns.rs`、WebSocket 传输 `ws.rs`、中继 `relay.rs`、Hub 状态差量复制与热备提升 `state.rs` / `standby.rs`、属主专用套接字 `owner_socket.rs`；所需设置由 Hub 以 `MeshSettings` / `RelayConfig` 传入（`nypi_hub::mesh`），自身不读设置文件 | `crates/nypi-mesh/src/lib.rs` |
 | **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector/` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
-| **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度；`nypi-hub-proto` 定义 Hub 发出的全部类型化记录（D128），进程内按类型匹配、出站时只序列化一次 | `crates/nypi-hub/src/lib.rs` |
+| **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes/`（注册表 `mod.rs`、单条节点链路 `link.rs`、经设备当前链路收发的调用/取消/询问/更新 `routing.rs`、ACP 会话与 Fabric 转发 `acp.rs`）、机器与浏览器接入的网络接线 `daemon/network.rs` 及交给 `nypi-mesh` 的设置 `mesh.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度；`nypi-hub-proto` 定义 Hub 发出的全部类型化记录（D128），进程内按类型匹配、出站时只序列化一次 | `crates/nypi-hub/src/lib.rs` |
 | **nypi-board** | Web 看板服务（D122 独立库、D127 随 Hub 同进程托管于独立 Tokio Runtime，无 Hub 时仍可独立运行只读/设置恢复模式）：HTTP 接口、实时流（SSE）、增量对话与轨迹推送（`LiveEvent::ChatTurns` / `Traces`）、用户操作；通过 `nypi_hub::board_host::HostedBoard` / `Voice` 直连主对话与公网浏览器，页面静态文件与 supervisor 存活探测由 `nypi-cli` 以 `Host` 注入 | `crates/nypi-board/src/lib.rs` |
 | **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/generated.ts` 由 `cargo test -p nypi-board-proto` 从 Rust 类型生成并检查漂移，黄金样例 `contract/golden.json` 由 Rust、`tsc`/vitest 与 NyPi.app 的 Swift 检查共同校验，D123） | `crates/nypi-board-ui/src/main.tsx` |
 | **nypi-eval** | 离线沙盒评测框架：内置本地故障注入 HTTP 服务器 `FaultServer`，客观检查磁盘与请求结果，支持单层 Worker 与 `--three-planes` 三层全链路评测 | `crates/nypi-eval/src/lib.rs` |
@@ -121,11 +126,11 @@ flowchart TB
    不再按文件夹切分孤立会话。无论你在哪个目录敲 `nypi`、在手机发 Telegram 还是在网页看板发消息，接入的都是同一个连续会话（`sessions/primary`）。每个客户端发消息时只附带当前的环境焦点 `Focus { device, folder }`（代表“用户此刻站在这台设备的这个目录里说话”）。哪怕没启动常驻的 `hub` 直接单次运行，`CLI` 也会在进程内启动同构的内存微型 `Hub`（`daemon::Local`），行为完全一致。
 2. **跨设备调用路由（`Place`）与受控目录上下文**
    基础设备工具（`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`）均支持按次指定 `folder` 和可选的 `device`（特殊设备独占工具通过 `on_device` 调用）。每次调用先由 Hub 的 `Inspector` 按**目标设备的主目录与信任规则**做策略与审批检查，再发往目标设备的 `Node`，由该设备本地的 `Guard` 和内核沙盒做二次把关。远端受信任目录的 `AGENTS.md`、技能、原生专家及白名单运行参数自动同步生效，但远端配置绝不能关闭或削弱 Hub 的安全与审批规则。
-3. **两种实例与经用户确认的加入（`instance.rs`、`pairing.rs`，D93）**
+3. **两种实例与经用户确认的加入（`nypi-mesh` 的 `instance.rs`、`pairing.rs`，D93）**
    每台机器要么是 Hub，要么是某个 Hub 的节点，由 `~/.nypi/instance.json` 记录（模式、名称、实例 ID、任期 `epoch`、信任的 Hub 公钥指纹、信任级别）；同一个 `supervisor` 服务（macOS LaunchAgent 或 Linux systemd 用户单元）按模式保活对应进程。新机器执行 `nypi node up`：在同一局域网内通过 mDNS 找到 Hub，不在同一网络时使用用户自己的入口（`--entry nypi.example.com:443`，写入 `settings.json` 并在之后每次升级中保留；公开构建默认没有内置入口，D97）找到 Hub，双方用两把公钥指纹与 TLS 导出值（RFC 5705）算出同一个六位确认码；Hub 把加入请求推送到终端、Telegram 与看板，用户核对码一致后选择 **`personal`**（本人电脑，可执行调用也可对话）或 **`exec-only`**（只执行调用）。请求 10 分钟过期，同时最多 3 个、单 IP 每天 10 个、全天 30 个，且绝不进入对话或唤醒 `Principal`；`nypi devices invite` 可发一次性邀请码。每台机器只有一把密钥；连接首行声明用途（`node` / `talk` / `join` / `leave` / `probe`），由 `daemon/remote.rs` **只按准入信任级别与用途**分流：节点连接永远只按节点协议读取，`talk` 只对 `personal` 机器开放；`nypi devices remove` 会立即切断其存活连接。
-4. **直连优先、中继兜底（`reach.rs`、`direct.rs`、`mdns.rs`、`relay.rs`，D94）**
+4. **直连优先、中继兜底（`nypi-mesh` 的 `reach.rs`、`direct.rs`、`mdns.rs`、`relay.rs`，D94）**
    Hub 在 `hub.listen`（默认 `0.0.0.0:7681` 与 `[::]:7681`）直接接受机器连接，并每 10 秒整理自己的直连候选地址（各网卡私网 IPv4、全局或唯一本地 IPv6、用户在路由器转发的 `hub.publicAddress`、以及开启 `hub.portMapping` 后经 NAT-PMP/UPnP-IGD 映射的端口），在 `Welcome` 中下发并在变化时推送给节点；同时在局域网用 mDNS（`_nypi._tcp`，TXT 带公钥指纹与 `epoch`）广播自己。节点每次连接先并发探测 mDNS 听到的 Hub 与已知候选地址（同网段优先、上次成功的最先），只有 TLS 握手出示**已固定的 Hub 公钥**才算数，同钥多个 Hub 取最高 `epoch`，低于已知 `epoch` 的一律拒绝；1.5 秒内无直连则走入口。经中继连接的节点每分钟重试直连，一旦成功即切换，进行中的调用由节点日志接续。入口背后的 **`nypi relay`** 是普通的 HTTP/1.1 + WebSocket 服务（默认 `127.0.0.1:7682`），放在 Cloudflare Tunnel、Cloudflare 代理或 Nginx/Caddy 之后，VPS 无需公网端口、IP 不暴露：`/_nypi/hub` 是 Hub 用密钥签名挑战建立的控制连接，`/_nypi/link` 把机器的 WebSocket 与 Hub 回拨的数据 WebSocket 逐帧拼接，**帧内仍是两端密钥之间的同一套端到端 TLS 1.3**，中继与 Cloudflare 都读不到、也冒充不了任何一端；其余路径是浏览器请求，由 Hub 进程内直交托管看板的 `HostedBoard::serve_public`（无 `board-public.sock`，D127）。中继限制每 IP 每分钟连接数、等待数、请求大小与每条链路带宽，没有 Hub 注册时拒绝链接、对浏览器回 503，只保存 Hub 指纹、`epoch` 与实例 ID。手机打开 `https://nypi.example.com` 时看板只给出带六位码的准入页（绝不暴露 `/api/*`），用户在可信处批准后才发放 `HttpOnly`/`Secure`/`SameSite=Strict` 会话 Cookie（注册表只存其哈希），`nypi devices remove` 立即结束该会话及其实时流。
-5. **Hub 可迁移、任何时刻只有一个 Hub（`state.rs`、`standby.rs`、`daemon/handover.rs`，D95）**
+5. **Hub 可迁移、任何时刻只有一个 Hub（`nypi-mesh` 的 `state.rs`、`standby.rs`，Hub 的 `daemon/handover.rs`，D95）**
    每台 `personal` 节点保留一份 Hub 状态的**热备副本**（`~/.nypi/standby/`，任何工具不可读）：即整个 NyPi 主目录去掉只属于单台机器的部分（`run/`、`logs/`、`bin/`、`models/`、`node/`、设备密钥、`instance.json` 等），包含会话、Vault、任务账本、目标、存储、设备注册表、Hub 密钥、加密秘密库及其主密钥、以及设置中列出的环境文件（主目录外的放到 `env/<名称>`）。同步按差量进行：只追加的 `.jsonl` 发送新增尾部，其他文件长度或 SHA-256 变化时整份发送，删除的文件同步删除；节点逐个校验全部通过才应用。直连时每 `hub.standbyMinutes`（默认 5 分钟）以及 `Principal` 做出决定后最快一分钟同步一次；经中继时最多每 30 分钟一次且不超过中继单链路带宽的一半；`exec-only` 节点永远拿不到副本。在个人节点上执行 **`nypi hub here`** 即计划迁移：旧 Hub 暂停调度与空闲反思，等待 `Principal` 当前激活结束（最多 `hub.handoverWaitSeconds` 秒），在下一个工具边界停下正在运行的任务（账本中保留为中断，新 Hub 像重启后一样续跑），发送最后一份差量，确认目标应用后把自己写成 `epoch` N+1 的节点、通知所有节点新地址、关闭链接与中继控制连接、停掉看板，最后才回复 `released`；目标把副本变成正式主目录（自身原有状态移到 `diverged/node-<时间>/`），安装主密钥，写成 N+1 的 Hub 并由 supervisor 启动。迁移在 `released` 之前任何一步失败，则旧 Hub 以原 `epoch` 重启、目标不变。Hub 失联超过 `hub.forceAfterSeconds`（默认 120 秒）时可用 **`nypi hub here --force`** 从热备副本接管（提示副本时间与可能丢失的内容并需确认）。**唯一 Hub** 由 `epoch` 保证：中继只接受更高的 `epoch`（或同一实例的相同 `epoch`），节点拒绝更低的 `epoch`；旧 Hub 一旦从中继拒绝、节点问候或 mDNS 得知更高的 `epoch`，立刻停工，把状态整体移到 `diverged/<旧epoch>-<时间>/`，自己变成节点，并在连上新 Hub 后通过其通知箱告诉用户状态所在位置，绝不自动合并。Hub 密钥随 Hub 迁移，所有机器无需重新加入。
 6. **在任何个人机器上执行 Hub 命令（`protocol.rs`、`output.rs`，D96）**
    各类存储都在 Hub 上，因此在 `personal` 节点上执行 `tasks`、`goals`、`memory`、`portrait`、`schedule`、`specialists`、`reflections`、`dmn`、`rate`、`scorecard`、`notices`、`trace`、`eval --list`、`devices`、`secrets` 时，命令以 `HubCommand::Admin { argv }` 通过 `talk` 链接送到 Hub，由 `daemon/remote.rs` 在进入对话之前、仅对 `personal` 机器、且仅对 `protocol.rs` 白名单内的命令执行；Hub 用与本机终端完全相同的代码运行（输出经 `outln!` 宏收集到该任务自己的缓冲区），再把文本与退出码送回。`nypi secrets set` 在节点上以不回显方式读取值、经固定公钥的 TLS 链接发送，由 Hub 存入秘密库，值绝不出现在输出、日志或审计记录中；`rate` 的逐条评定在节点上询问并逐条发送。会启动运行的子命令（`goals review`、`specialists run`、`schedule tick`、`dmn run`、`tasks resume`、基准测试）不转发；`exec-only` 节点上这些命令直接拒绝，Hub 也会拒绝。
@@ -213,7 +218,7 @@ sequenceDiagram
 
 ## 五、 存储、记忆与机密体系（`~/.nypi/` 目录全景）
 
-NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + 追加写 JSONL（账本、日程、发件箱与记忆配合进程内 `Folded<S>` 增量折叠缓存，万级记录重复读取仅需约 9 微秒）**，跨进程定时轮询使用不会继承给子进程的 POSIX 文件记录锁 `RoundLock`：
+NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + 追加写 JSONL（账本、日程、发件箱与记忆配合进程内 `Folded<S>` 增量折叠缓存，万级记录重复读取仅需约 9 微秒）**，跨进程定时轮询使用不会继承给子进程的 POSIX 文件记录锁 `RoundLock`（`nypi_vault::round_lock`）：
 
 ```text
 ~/.nypi/
@@ -413,6 +418,13 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **任务池与稳定任务 id**：`WorkerEvent` 扁平化（`Runtime`/`Started`/`Settled` 各自标明所属任务池任务），任务池的每个任务都在会话旁的独立运行时中执行（去掉“自有通道”与换项目新会话规则）；一个任务在 `continue_task` 的各轮返工中保持同一个 `TaskId`（账本新增 `reopened` 事件与 `round` 字段），删除 `key_of`/`ledger_task` 双 id 换算，旧账本与旧激活记录中的 `ledgerTask` 仍可读取。
 - **单一本机节点与按调用的焦点**：每个运行时只建一个本机节点（`device::local_node`），同时服务本目录与本机其他目录，按调用所在目录创建工具（`create_device_tools` 与 `create_own_tools` 分开），守卫缓存只保留最近 32 个目录；`Place` 不再持有焦点，`Chat` 的只读查询携带用户焦点并在目标处判定，不再改写参数；`Inspector::allowed_unasked` 与正常放行走同一条判定路径（含 `on_device` 解包）。
 - **Chat 状态枚举与死代码清理**：`Chat` 的七个标志合并为一把锁下的一个状态（空闲、回答中、查询待发或进行中、转述中，以及用户焦点）；删除后台委派与竞速（`Background`、`Race`、`WaitPredicate::AnyOf`、`reported` 脉冲、`allow_background_delegation` 与看门狗相关分支，旧 `anyOf` 行按汇合读取），删除无订阅者的 `thought` 脉冲（观察者的提醒写入审计记录，看板同时读取新旧两种形式），删除无限增长的 `Started` 集合与 `Chat` 的 `RunSettled` 回退订阅；守卫与审批策略共用一份 shell 写入判定（`inspector/shell.rs`）；`http_request` 每个工具复用一个客户端并用 `reqwest::Url` 解析主机。
+
+### 2v. 组网层独立与 Hub 大模块拆分（D130，Wave 3B）
+- **独立的 `nypi-mesh` 包**：本机身份、配对与加入、直连选路、直连地址与端口映射、mDNS、WebSocket 传输、中继、Hub 状态差量复制与热备提升、属主专用套接字从 `nypi-hub` 移入 `nypi-mesh`。它只依赖 `nypi-vault` 与 `nypi-node`（`cargo tree -p nypi-mesh` 中没有 `nypi-ai`、`nypi-agent`、`nypi-core`），只声明自己用到的 Tokio 特性；中继、节点与热备不再与运行时一起编译。`nypi-hub`、`nypi-board`、`nypi-cli` 直接使用 `nypi_mesh::…`，`nypi-hub` 不做转发导出，并去掉了只为这些模块引入的依赖（`httparse`、`ring`、`webpki-roots`）。
+- **设置边界**：`nypi-mesh` 不读设置文件，所需的值由 Hub 在一处传入（`nypi_hub::mesh`）：`MeshSettings`（入口、`envFiles`、强制接管前的等待时间；节点每次连接前重新读取）与 `RelayConfig`（逐一列出 `RelaySettings` 的每个字段）。`promote` 与 `force` 显式接收本机设置；判断 D93 之前的旧 Hub 改为看 `run/hub.json` 是否存在。
+- **底层下沉到 `nypi-vault`**：`Paths`、`expand_home`、`real_path`、`lexical_path`（`home.rs`），`ProcessStatus` 与 `process_alive`（`process_status.rs`），以及 `RoundLock`（`round_lock.rs`）移入 `nypi-vault`，`nypi-core` 原路径再导出，运行时与组网层指向同一份文件布局，`Protected` 的判断不变。
+- **`nodes.rs` 拆分**：设备注册表拆为 `nodes/mod.rs`（已知设备、当前链路、`DeviceLookup`）、`link.rs`（一条节点链路从问候到结束、节点套接字）、`routing.rs`（调用、取消、目录询问与更新都经设备当前链路收发，按名称持有设备的 `ByName`）、`acp.rs`（ACP 会话与 Fabric 请求，会话属于注册表、跨链路保留、未知会话回 `acp_close`），测试按同样边界分为 `nodes/tests/`。
+- **`daemon/` 整理与结构化停止**：机器与浏览器接入的接线（直连监听、直连地址、mDNS、入口注册、浏览器加入请求）移入 `daemon/network.rs`，作为一个任务整体随服务丢弃；内联测试移入 `daemon/tests.rs`。Hub 服务启动的一切都随服务结束（无论停止还是移交）：频道改用服务自己的令牌（移交不会取消 `shutdown`，此前 Webhook 端口与 Telegram 轮询会在移交后继续运行），界面连接与 `run/nodes.sock` 上的节点连接由接收它们的任务持有，节点链路的写入/心跳与入口注册的心跳写入随所服务的对象一起丢弃；只有机器已建立的链路仍由 `LivePeers` 关闭，因为迁移自身的链路必须在服务结束后送出 `released`。新增测试覆盖停止后界面与节点被释放、移交后频道停止。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

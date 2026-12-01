@@ -9,8 +9,8 @@
 //! with a hub (`devices/hub.json`) becomes a node of that hub, and a machine with a hub key that
 //! ran a daemon becomes the hub.
 
-use nypi_core::config::{Paths, Settings};
 use nypi_node::identity::{Identity, write_private};
+use nypi_vault::home::Paths;
 use serde::{Deserialize, Serialize};
 
 use crate::pairing::{self, Trust};
@@ -97,9 +97,9 @@ impl Instance {
 
 /// The ways to the hub in order, without looking for the best one (reach.rs does): the hub's
 /// direct addresses last heard, then the entry when there is one.
-pub fn ways(instance: &Instance, settings: &Settings) -> Vec<crate::pairing::Way> {
+pub fn ways(instance: &Instance, settings: &crate::MeshSettings) -> Vec<crate::pairing::Way> {
     let mut ways: Vec<crate::pairing::Way> = instance.direct.iter().cloned().map(crate::pairing::Way::Direct).collect();
-    ways.extend(settings.entry().map(crate::pairing::Way::Relayed));
+    ways.extend(settings.entry.clone().map(crate::pairing::Way::Relayed));
     ways
 }
 
@@ -172,7 +172,7 @@ fn migrate(paths: &Paths) -> Option<Instance> {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         let listened = written["hub"]["listen"].is_string();
-        let ran_daemon = crate::daemon::heartbeat(paths).is_some();
+        let ran_daemon = paths.hub_status().is_file();
         if listened || ran_daemon {
             let instance = Instance::new_hub(paths, &machine_name()).ok()?;
             instance.save(paths).ok()?;

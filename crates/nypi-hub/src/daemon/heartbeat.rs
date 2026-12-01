@@ -35,7 +35,7 @@ impl nypi_core::process_status::ProcessRecord for Heartbeat {
 }
 
 pub(super) fn heartbeat_path(paths: &Paths) -> PathBuf {
-    paths.home.join("run").join("hub.json")
+    paths.hub_status()
 }
 
 /// The hub's status file (`ProcessStatus`, decision D126).

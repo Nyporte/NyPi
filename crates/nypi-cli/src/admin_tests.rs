@@ -9,7 +9,7 @@ use std::time::Duration;
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_core::config::Paths;
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
-use nypi_hub::pairing::{self, Trust, Way};
+use nypi_mesh::pairing::{self, Trust, Way};
 use nypi_vault::secrets::{Handle, SecretStore};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,8 +37,8 @@ async fn machine(hub: &Paths, address: &str, name: &str, trust: Trust) -> (tempf
     let code = pairing::invite(hub, name, trust, chrono::Duration::hours(1)).unwrap();
     let ways = [Way::Direct(address.to_string())];
     let joined = pairing::join(&paths, &ways, name, Some(&code), &format!("i-{name}"), |_| {}).await.unwrap();
-    nypi_hub::instance::Instance {
-        mode: nypi_hub::instance::Mode::Node,
+    nypi_mesh::instance::Instance {
+        mode: nypi_mesh::instance::Mode::Node,
         name: joined.name,
         instance_id: format!("i-{name}"),
         epoch: joined.epoch,
@@ -79,7 +79,7 @@ async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
     let settings =
         json!({ "sandbox": "off", "envFiles": [], "approval": { "trustedCredentials": { "shop": ["127.0.0.1"] } } });
     std::fs::write(hub.settings(), settings.to_string()).unwrap();
-    nypi_hub::instance::Instance::new_hub(&hub, "mini").unwrap().save(&hub).unwrap();
+    nypi_mesh::instance::Instance::new_hub(&hub, "mini").unwrap().save(&hub).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let nodes = nypi_hub::nodes::Nodes::open(&hub);
@@ -95,7 +95,7 @@ async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
     ));
     let (_laptop_home, laptop) = machine(&hub, &address, "laptop", Trust::Personal).await;
     let (_vps_home, vps) = machine(&hub, &address, "vps", Trust::ExecOnly).await;
-    let reach = nypi_hub::reach::Reach { lan: None, direct_wait: Duration::from_millis(500) };
+    let reach = nypi_mesh::reach::Reach { lan: None, direct_wait: Duration::from_millis(500) };
     let words = |text: &str| text.split_whitespace().map(str::to_string).collect::<Vec<_>>();
 
     // Goals and tasks act on the hub's stores.

@@ -13,7 +13,10 @@ Since D95 the hub can move to any personal machine, which keeps a standby copy o
 time by its epoch (step 7). Since D96 the hub's commands (`nypi tasks`, `goals`, `secrets`, and the others that work
 on its stores) run on the hub when typed on a personal node. Since D98 every machine updates from the public
 repository's signed releases, and `nypi update --all` on the hub updates the nodes one by one and the hub last, each
-node checking the release itself. Not built: the nodes on phones (section 9; steps 4 and 5 of section 14) and specialists as
+node checking the release itself. Since D130 how machines find, join, and reach the hub (instances, pairing,
+discovery by mDNS, direct addresses, the WebSocket transport, the relay) and the hub's state as it is copied and moves
+(standby copies, promotion) are a crate of their own, `nypi-mesh`, with no model, session, or tool; what a machine's
+link may do (`daemon/remote.rs`) and the register of nodes (`nodes/`) stay the hub's. Not built: the nodes on phones (section 9; steps 4 and 5 of section 14) and specialists as
 jobs on a node. Nothing has yet run between two real machines: the tests pair and link over loopback.
 Serves principles A5 (priority response), A6 (parallelism), B4 (time leverage), B6 (the action chain never breaks
 silently), and requirement 5 (the agent cannot modify the Inspector).
@@ -280,8 +283,9 @@ What the hub may do to a node, and what it may not:
   the last word about itself (point 6 of section 1).
 
 This also sets how the code is cut. The node is a small library with no model, no session, and no provider code, so
-it builds for phones: wire types in a crate of their own, as the board's are, and a node crate holding the link,
-pairing, the journal, and the table of tools. The desktop tools register into it from where they are today; a phone
+it builds for phones: wire types in a crate of their own, as the board's are, and a node crate holding the link, the
+key and the TLS it pins, the journal, and the table of tools. Joining, discovery, the relay, and the standby copy are
+`nypi-mesh` (decision D130), which knows no model either and stands only on the node and NyPi's files. The desktop tools register into it from where they are today; a phone
 app is a thin native shell around the same Rust library.
 
 ## 9. Nodes on phones
@@ -388,7 +392,8 @@ Each step is useful by itself, and the first two need no networking.
    Shortcuts, calendar, reminders, files, location. Pushes from the hub to wake it.
 6. **The rest of a device.** Specialists as jobs on a node, notices shown on a device, devices on the board's map
    (the last is done, D74).
-7. **A hub that can move** (done, decision D95). Every personal node keeps a standby copy of the hub's state, kept
+7. **A hub that can move** (done, decision D95; `nypi-mesh`'s `state` and `standby`, the hub's `daemon/handover.rs`).
+   Every personal node keeps a standby copy of the hub's state, kept
    current by differences (every five minutes over a direct link, and soon after a decision of the Principal; every
    half hour over the relay, at half its rate); exec-only nodes never get one. `nypi hub here` on a personal node is a
    planned move: the hub stops its work, sends the last difference, becomes a node of the new hub at the next epoch,

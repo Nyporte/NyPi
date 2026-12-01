@@ -1,0 +1,188 @@
+//! ACP sessions over a node's link (decisions D110, D111): a harness started on a device for a
+//! task, its lines and its Fabric MCP requests carried by session id over whichever link the
+//! device is on. A session is the register's, not a link's: a link replaced by another or back
+//! within the grace period carries on, a device that stays away past it ends the session, and a
+//! word of a session the hub does not know is answered with a close.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nypi_node::proto::{FromNode, McpServerConfig, ToNode};
+use tokio::sync::{mpsc, oneshot};
+
+use super::{Nodes, RemoteNode};
+
+/// One ACP session, as the hub's side holds it: whichever link its device is on.
+pub(super) struct RemoteAcp {
+    device: String,
+    /// Waits for the node to say whether the harness started.
+    opened: Option<oneshot::Sender<Result<Option<McpServerConfig>, String>>>,
+    lines: mpsc::UnboundedSender<nypi_node::AcpIncoming>,
+    fabric: mpsc::UnboundedSender<nypi_node::FabricIncoming>,
+}
+
+pub(super) type AcpSessions = Arc<Mutex<HashMap<String, RemoteAcp>>>;
+
+/// How long a node gets to start a harness and say so.
+const ACP_OPEN_WAIT: Duration = Duration::from_secs(90);
+
+impl RemoteNode {
+    /// Pass on a word of an ACP session to the session it is about. A word of a session the hub
+    /// does not know (it gave the session up while the device was away) is answered with a
+    /// close, so the harness it comes from is stopped rather than left running (decision D111).
+    pub(super) fn deliver_acp(&self, event: FromNode) {
+        // Only the device a session runs on speaks for it.
+        let me = self.name();
+        let mut sessions = self.acp.lock().unwrap();
+        let orphan = |id: String| {
+            let _ = self.to_node.send(ToNode::AcpClose { id });
+        };
+        let event = match event.acp_id() {
+            Some(id) if sessions.get(id).is_some_and(|session| session.device != me) => return,
+            _ => event,
+        };
+        match event {
+            FromNode::AcpOpened { id, mcp_server } => match sessions.get_mut(&id) {
+                Some(session) => {
+                    if let Some(opened) = session.opened.take() {
+                        let _ = opened.send(Ok(mcp_server));
+                    }
+                }
+                None => orphan(id),
+            },
+            FromNode::AcpOpenFailed { id, reason } => {
+                if let Some(mut session) = sessions.remove(&id)
+                    && let Some(opened) = session.opened.take()
+                {
+                    let _ = opened.send(Err(reason));
+                }
+            }
+            FromNode::AcpRecv { id, line } => match sessions.get(&id) {
+                Some(session) => {
+                    let _ = session.lines.send(nypi_node::AcpIncoming::Line(line));
+                }
+                None => orphan(id),
+            },
+            FromNode::AcpClosed { id, reason, stderr_tail } => {
+                if let Some(session) = sessions.remove(&id) {
+                    let _ = session.lines.send(nypi_node::AcpIncoming::Closed { reason, stderr_tail });
+                }
+            }
+            FromNode::FabricRequest { session_id, req_id, method, params } => match sessions.get(&session_id) {
+                Some(session) => {
+                    let _ = session.fabric.send(nypi_node::FabricIncoming { req_id, method, params });
+                }
+                None => orphan(session_id),
+            },
+            _ => {}
+        }
+    }
+}
+
+impl Nodes {
+    /// Start a harness on `device` for an ACP session, and carry it over whichever link the
+    /// device is on: a link replaced by another (relay to direct) or back within the grace
+    /// period carries on; only a device that stays away ends it (decision D111).
+    pub async fn open_acp_on(
+        self: &Arc<Self>,
+        device: &str,
+        request: nypi_node::AcpOpenRequest,
+    ) -> Result<nypi_node::NodeAcpSession, String> {
+        let id = request.session_id.clone();
+        let (lines_in, rx_lines) = mpsc::unbounded_channel();
+        let (fabric_in, rx_fabric) = mpsc::unbounded_channel();
+        let (opened, answer) = tokio::sync::oneshot::channel();
+        let entry =
+            RemoteAcp { device: device.to_string(), opened: Some(opened), lines: lines_in.clone(), fabric: fabric_in };
+        self.acp.lock().unwrap().insert(id.clone(), entry);
+        let open = ToNode::AcpOpen {
+            id: id.clone(),
+            agent: request.agent,
+            cwd: request.cwd,
+            task: request.task,
+            fabric_server_name: request.fabric_server_name,
+            fabric_transport: request.fabric_transport,
+        };
+        let sent = match self.get(device).filter(|node| !node.gone.is_cancelled()) {
+            Some(node) => node.to_node.send(open).is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.acp.lock().unwrap().remove(&id);
+            return Err(format!("{device} is not connected"));
+        }
+        // A device that stays away while its harness starts will not say so: no waiting out the
+        // whole start time for it.
+        let started = tokio::select! {
+            answer = tokio::time::timeout(ACP_OPEN_WAIT, answer) => match answer {
+                Ok(Ok(started)) => started,
+                Ok(Err(_)) => Err("the node did not say whether the harness started".to_string()),
+                Err(_) => Err(format!("the harness did not start within {} s", ACP_OPEN_WAIT.as_secs())),
+            },
+            _ = self.away_past_grace(device) => Err(format!("{device} disconnected while the harness was starting")),
+        };
+        let mcp_server = match started {
+            Ok(server) => server,
+            Err(why) => {
+                self.acp.lock().unwrap().remove(&id);
+                // Only over a link it is on now: one that comes back later has its harness closed
+                // when the unknown session speaks (`deliver_acp`).
+                if let Some(node) = self.get(device) {
+                    let _ = node.to_node.send(ToNode::AcpClose { id });
+                }
+                return Err(why);
+            }
+        };
+        // Lines and the hub's Fabric answers go over the device's link as it is when they go.
+        let (tx_lines, mut outgoing) = mpsc::unbounded_channel::<String>();
+        let (tx_fabric, mut answers) = mpsc::unbounded_channel::<nypi_node::FabricReply>();
+        let (nodes, name, sid) = (self.clone(), device.to_string(), id.clone());
+        let carrying = tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    line = outgoing.recv() => match line {
+                        Some(line) => ToNode::AcpSend { id: sid.clone(), line },
+                        None => break,
+                    },
+                    Some((req_id, result, error)) = answers.recv() => {
+                        ToNode::FabricResponse { session_id: sid.clone(), req_id, result, error }
+                    }
+                };
+                nodes.tell(&name, message).await;
+            }
+        });
+        // A link that ends is not the session's end: the device's next link takes it up, unless
+        // the device stays away past the grace period.
+        let (nodes, name, sid, watched) = (self.clone(), device.to_string(), id.clone(), lines_in);
+        let watching = tokio::spawn(async move {
+            loop {
+                let Some(link) = nodes.get(&name).filter(|node| !node.gone.is_cancelled()) else {
+                    if nodes.link_within(&name, nodes.grace()).await.is_some() {
+                        continue;
+                    }
+                    break;
+                };
+                link.gone.cancelled().await;
+                if !nodes.acp.lock().unwrap().contains_key(&sid) {
+                    return;
+                }
+            }
+            if nodes.acp.lock().unwrap().remove(&sid).is_some() {
+                let reason = format!("{name} disconnected during the ACP session");
+                let _ = watched.send(nypi_node::AcpIncoming::Closed { reason: Some(reason), stderr_tail: None });
+            }
+        });
+        let (nodes, name, sid) = (self.clone(), device.to_string(), id);
+        let close = Box::new(move || {
+            carrying.abort();
+            watching.abort();
+            nodes.acp.lock().unwrap().remove(&sid);
+            // Over the link the device is on now, if it is on one.
+            if let Some(node) = nodes.get(&name) {
+                let _ = node.to_node.send(ToNode::AcpClose { id: sid });
+            }
+        });
+        Ok(nypi_node::NodeAcpSession::new(mcp_server, rx_lines, tx_lines, rx_fabric, tx_fabric, close))
+    }
+}

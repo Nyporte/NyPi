@@ -60,7 +60,7 @@ pub fn spawn(
 /// One round: act on every finding. Empty when another process holds the lock this round.
 pub async fn run_once(paths: &Paths, settings: &WatchdogSettings) -> Round {
     let lock_path = paths.home.join("run").join("watchdog.lock");
-    let Some(lock) = crate::round_lock::RoundLock::try_take(&lock_path) else {
+    let Some(lock) = nypi_vault::round_lock::RoundLock::try_take(&lock_path) else {
         return Round::default();
     };
     let ledger = Ledger::new(paths.ledger());
@@ -337,7 +337,7 @@ mod tests {
         std::fs::write(&session, "").unwrap();
         let waiting = add(&ledger, i32::MAX as u32 - 4, 10, Some(session));
         let manual = WatchdogSettings { resume: false, ..settings.clone() };
-        let held = crate::round_lock::RoundLock::try_take(&paths.home.join("run/watchdog.lock")).unwrap();
+        let held = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/watchdog.lock")).unwrap();
         assert!(run_once(&paths, &manual).await.reports.is_empty(), "another round holds the lock");
         drop(held);
         let reports = run_once(&paths, &manual).await.reports;

@@ -11,11 +11,11 @@ use nypi_vault::secrets::{Handle, SecretStore};
 use super::network_tests::{home_with, node_instance, register, serve, start_relay, until};
 use super::tests::routed;
 use super::*;
-use crate::direct::Directions;
-use crate::instance::{Instance, Mode};
-use crate::pairing::{self, Purpose, Trust, Way};
-use crate::reach::Reach;
-use crate::standby::{self, Said};
+use nypi_mesh::direct::Directions;
+use nypi_mesh::instance::{Instance, Mode};
+use nypi_mesh::pairing::{self, Purpose, Trust, Way};
+use nypi_mesh::reach::Reach;
+use nypi_mesh::standby::{self, Said};
 
 const SECRET: &str = "sk-moved-0123456789abcdef";
 
@@ -79,6 +79,17 @@ fn hub_home(entry: &str) -> (tempfile::TempDir, Paths) {
     (home, paths)
 }
 
+/// Turn on the inbound webhook at `paths`, on a free port of loopback: where it listens.
+fn with_webhook(paths: &Paths) -> std::net::SocketAddr {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();
+    settings["channels"] = json!({ "webhook": { "enabled": true, "listen": free.to_string() } });
+    std::fs::write(paths.settings(), settings.to_string()).unwrap();
+    let store = SecretStore::open(&paths.home).unwrap();
+    store.set(&Handle::parse("cred://channels/webhook").unwrap(), "a-long-enough-webhook-secret").unwrap();
+    free
+}
+
 /// Join `name` to the hub at `address` with an invite as `trust`.
 async fn joined(hub: &Paths, address: &str, entry: &str, name: &str, trust: Trust) -> (tempfile::TempDir, Paths) {
     let (home, paths) = home_with(&format!(r#"{{ "sandbox": "off", "envFiles": [], "entry": "{entry}" }}"#));
@@ -91,7 +102,7 @@ async fn joined(hub: &Paths, address: &str, entry: &str, name: &str, trust: Trus
 
 /// The standby copy has the hub's goals, by its manifest (written once the batch is applied).
 fn has_copy(paths: &Paths) -> bool {
-    crate::state::Standby::at(paths).manifest().files.contains_key("goals.md")
+    nypi_mesh::state::Standby::at(paths).manifest().files.contains_key("goals.md")
         && read(paths, "standby/home/goals.md") == "- ship the site\n"
 }
 
@@ -123,9 +134,11 @@ fn all_text(dir: &Path) -> String {
 async fn a_planned_move_carries_the_state_and_leaves_one_hub() {
     let (relay, entry, _relay_home) = start_relay(RelaySettings { trust_proxy: false, ..Default::default() }).await;
     let (_mini_home, mini) = hub_home(&entry);
+    let webhook = with_webhook(&mini);
     let fingerprint = Instance::load(&mini).unwrap().hub_fingerprint;
     let (old, _stop_old, old_nodes, address, _work) = run_hub(&mini, Some(&entry)).await;
     until("the hub registered at epoch 1", || relay.has_hub() && relay.state().epoch == 1).await;
+    until("the webhook listens", || std::net::TcpStream::connect(webhook).is_ok()).await;
     let (_laptop_home, laptop) = joined(&mini, &address, &entry, "laptop", Trust::Personal).await;
     let (_vps_home, vps) = joined(&mini, &address, &entry, "vps", Trust::ExecOnly).await;
     let reach = Reach::on(None);
@@ -139,10 +152,12 @@ async fn a_planned_move_carries_the_state_and_leaves_one_hub() {
 
     // Something new after the last copy: it comes with the last difference.
     std::fs::write(mini.home.join("goals.md"), "- ship the site\n- move the hub\n").unwrap();
-    let laptop_settings = nypi_core::config::Settings::load(&laptop, &laptop.home).unwrap();
+    let laptop_settings = crate::mesh::read(&laptop);
     let moved = standby::take_over(&laptop, &laptop_settings, &reach, vec!["192.0.2.10:7681".into()]).await.unwrap();
     assert!(old.is_finished(), "the old hub stopped its work before this machine became the hub");
     let Ended::Handover(handover) = old.await.unwrap() else { panic!("the old hub was not handed over") };
+    // A move does not cancel the hub's shutdown; its channels stop with its service all the same.
+    assert!(std::net::TcpStream::connect(webhook).is_err(), "the old hub's webhook closed when it handed over");
     assert_eq!(handover.outcome().await, Outcome::Moved { epoch: 2 });
     assert_eq!((moved.mode, moved.epoch, moved.name.as_str()), (Mode::Hub, 2, "laptop"));
     let old_instance = Instance::load(&mini).unwrap();
@@ -154,7 +169,7 @@ async fn a_planned_move_carries_the_state_and_leaves_one_hub() {
     assert_eq!(read(&laptop, "vault/10-projects/site/plan.md"), "# Ship the site\n");
     assert_eq!(read(&laptop, "chat/turns.jsonl"), "{\"turn\":1}\n");
     let sessions = |paths: &Paths| {
-        crate::state::carried(paths, &nypi_core::config::Settings::default())
+        nypi_mesh::state::carried(paths, &nypi_mesh::MeshSettings::default())
             .into_iter()
             .filter(|file| file.path.starts_with("sessions/"))
             .map(|file| (file.path.clone(), std::fs::read(&file.source).unwrap()))
@@ -235,10 +250,9 @@ async fn a_forced_takeover_makes_the_old_hub_step_down_when_it_comes_back() {
     stop_old.cancel();
     assert!(matches!(old.await.unwrap(), Ended::Stopped));
     std::fs::write(mini.home.join("goals.md"), "- written after the copy\n").unwrap();
-    let mut settings = nypi_core::config::Settings::load(&laptop, &laptop.home).unwrap();
-    settings.hub.force_after_seconds = 0;
+    let settings = nypi_mesh::MeshSettings { force_after_seconds: 0, ..crate::mesh::read(&laptop) };
     assert_eq!(standby::force_refused(&laptop, &settings, &reach).await, None);
-    let forced = standby::force(&laptop).unwrap();
+    let forced = standby::force(&laptop, &settings).unwrap();
     assert_eq!((forced.mode, forced.epoch), (Mode::Hub, 2));
     let (_new, _stop_new, new_nodes, _a, _w) = run_hub(&laptop, Some(&entry)).await;
     until("the new hub at epoch 2", || relay.state().epoch == 2 && relay.has_hub()).await;
@@ -294,29 +308,29 @@ async fn the_relay_holds_one_hub_by_its_epoch() {
     let key = Identity::generate().unwrap();
     let (relay, entry, relay_home) = start_relay(RelaySettings::default()).await;
     let (first, mut first_control, _keep) = register(&entry, &key, 2, "i-a", &[]).await;
-    assert!(matches!(first, crate::relay::Control::Registered { .. }), "{first:?}");
+    assert!(matches!(first, nypi_mesh::relay::Control::Registered { .. }), "{first:?}");
     for (epoch, instance) in [(1, "i-b"), (2, "i-b")] {
         let (refused, ..) = register(&entry, &key, epoch, instance, &[]).await;
         assert!(
-            matches!(&refused, crate::relay::Control::Refused { epoch: Some(2), reason } if reason.contains("epoch 2")),
+            matches!(&refused, nypi_mesh::relay::Control::Refused { epoch: Some(2), reason } if reason.contains("epoch 2")),
             "{epoch} {instance}: {refused:?}"
         );
     }
     let (again, ..) = register(&entry, &key, 2, "i-a", &[]).await;
-    assert!(matches!(again, crate::relay::Control::Registered { .. }), "the same instance comes back");
+    assert!(matches!(again, nypi_mesh::relay::Control::Registered { .. }), "the same instance comes back");
     let (higher, _control, _keep_higher) = register(&entry, &key, 3, "i-c", &[]).await;
-    assert!(matches!(higher, crate::relay::Control::Registered { .. }));
+    assert!(matches!(higher, nypi_mesh::relay::Control::Registered { .. }));
     assert_eq!((relay.state().epoch, relay.state().instance_id.as_str()), (3, "i-c"));
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match first_control.next().await {
-                Ok(Some(crate::ws::Message::Close) | None) | Err(_) => return,
+                Ok(Some(nypi_mesh::ws::Message::Close) | None) | Err(_) => return,
                 Ok(Some(_)) => {}
             }
         }
     });
     assert!(closed.await.is_ok(), "the hub at the lower epoch lost its control connection");
-    let kept: crate::relay::State =
+    let kept: nypi_mesh::relay::State =
         serde_json::from_str(&std::fs::read_to_string(relay_home.path().join("relay/state.json")).unwrap()).unwrap();
     assert_eq!((kept.epoch, kept.instance_id.as_str()), (3, "i-c"), "kept across restarts");
 }

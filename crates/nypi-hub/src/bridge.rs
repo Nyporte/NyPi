@@ -51,7 +51,7 @@ impl RemoteApproval {
 
 /// Bind the bridge's socket and take approval requests from it.
 pub fn listen(path: &Path) -> anyhow::Result<mpsc::UnboundedReceiver<RemoteApproval>> {
-    let listener = crate::owner_socket::bind(path, "Telegram bridge")?;
+    let listener = nypi_mesh::owner_socket::bind(path, "Telegram bridge")?;
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {

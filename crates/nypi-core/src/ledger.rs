@@ -521,11 +521,7 @@ impl Standing {
     }
 }
 
-pub fn process_alive(pid: u32) -> bool {
-    // Signal 0 checks existence without delivering anything. EPERM means it exists but is not ours.
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
+pub use nypi_vault::process_status::process_alive;
 
 pub struct Ledger {
     path: PathBuf,

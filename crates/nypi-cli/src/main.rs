@@ -690,7 +690,7 @@ async fn route_hub_command(cli: &Cli, cwd: &std::path::Path) -> Option<anyhow::R
         return None;
     }
     let paths = Paths::discover();
-    let node = nypi_hub::instance::Instance::load(&paths).filter(|instance| !instance.is_hub());
+    let node = nypi_mesh::instance::Instance::load(&paths).filter(|instance| !instance.is_hub());
     let argv = hub_argv();
     // The secret's handle as the command was parsed, never a word guessed from its position.
     let secret = match &cli.command {
@@ -704,7 +704,7 @@ async fn route_hub_command(cli: &Cli, cwd: &std::path::Path) -> Option<anyhow::R
         }
         return Some(hub_command(&paths, cwd, cli, Asking::Terminal, None).await);
     };
-    if node.trust != nypi_hub::pairing::Trust::Personal {
+    if node.trust != nypi_mesh::pairing::Trust::Personal {
         eprintln!(
             "This machine was admitted as exec-only: nypi {} works on the hub's stores, from the hub or the user's own \
              machines.",
@@ -1331,7 +1331,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Relay { action: RelayAction::Run }) => {
             let paths = Paths::discover();
             let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
-            return nypi_hub::relay::run(&paths, settings.relay).await;
+            return nypi_mesh::relay::run(&paths, nypi_hub::mesh::relay(&settings.relay)).await;
         }
         Some(Command::Relay { action: RelayAction::Down }) => return machine::relay_down(&Paths::discover()),
         Some(Command::Update { action: Some(UpdateAction::Keygen { out }), .. }) => {

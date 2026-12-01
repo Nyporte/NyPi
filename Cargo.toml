@@ -6,6 +6,7 @@ members = [
     "crates/nypi-vault",
     "crates/nypi-node-proto",
     "crates/nypi-node",
+    "crates/nypi-mesh",
     "crates/nypi-core",
     "crates/nypi-eval",
     "crates/nypi-hub-proto",
@@ -34,6 +35,7 @@ nypi-core = { path = "crates/nypi-core" }
 nypi-eval = { path = "crates/nypi-eval" }
 nypi-hub = { path = "crates/nypi-hub" }
 nypi-hub-proto = { path = "crates/nypi-hub-proto" }
+nypi-mesh = { path = "crates/nypi-mesh" }
 nypi-node = { path = "crates/nypi-node" }
 nypi-node-proto = { path = "crates/nypi-node-proto" }
 nypi-board = { path = "crates/nypi-board" }

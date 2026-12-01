@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
+use nypi_vault::home::Paths;
+
+use crate::MeshSettings;
 use crate::state::{Entry, Manifest, Piece};
 
 /// The longest message line: a manifest of many files.
@@ -160,7 +163,7 @@ pub fn rate(relayed: bool, kbps: u64) -> u64 {
 
 /// On a personal node: keep this machine's standby copy as the hub sends it, until the link
 /// ends.
-pub async fn keep_copy(paths: &nypi_core::config::Paths, mut linked: crate::pairing::Linked) -> std::io::Result<()> {
+pub async fn keep_copy(paths: &Paths, mut linked: crate::pairing::Linked) -> std::io::Result<()> {
     let standby = crate::state::Standby::at(paths);
     say(&mut linked.write, &Said::Have { manifest: standby.manifest(), direct: Vec::new() }).await?;
     loop {
@@ -171,7 +174,7 @@ pub async fn keep_copy(paths: &nypi_core::config::Paths, mut linked: crate::pair
     }
 }
 
-async fn apply(paths: &nypi_core::config::Paths, epoch: u64, pieces: Vec<Piece>) -> Said {
+async fn apply(paths: &Paths, epoch: u64, pieces: Vec<Piece>) -> Said {
     let paths = paths.clone();
     let applied = tokio::task::spawn_blocking(move || {
         let standby = crate::state::Standby::at(&paths);
@@ -195,8 +198,8 @@ async fn apply(paths: &nypi_core::config::Paths, epoch: u64, pieces: Vec<Piece>)
 /// hub has stepped down and said `released`, makes the copy its live home at the new epoch.
 /// Until then nothing here changes but the standby copy.
 pub async fn take_over(
-    paths: &nypi_core::config::Paths,
-    settings: &nypi_core::config::Settings,
+    paths: &Paths,
+    settings: &MeshSettings,
     reach: &crate::reach::Reach,
     direct: Vec<String>,
 ) -> anyhow::Result<crate::instance::Instance> {
@@ -221,8 +224,8 @@ pub async fn take_over(
                 say(&mut linked.write, &reply).await?;
             }
             Said::Released { epoch } => {
-                let paths = paths.clone();
-                return tokio::task::spawn_blocking(move || crate::state::promote(&paths, epoch)).await?;
+                let (paths, own) = (paths.clone(), settings.clone());
+                return tokio::task::spawn_blocking(move || crate::state::promote(&paths, &own, epoch)).await?;
             }
             Said::Abandoned { reason } => anyhow::bail!("the move did not happen: {reason}"),
             _ => {}
@@ -231,23 +234,19 @@ pub async fn take_over(
 }
 
 /// When this machine last heard from its hub, as a node keeps it.
-pub fn hub_seen(paths: &nypi_core::config::Paths) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn hub_seen(paths: &Paths) -> Option<chrono::DateTime<chrono::Utc>> {
     let text = std::fs::read_to_string(paths.home.join("run").join("hub-seen")).ok()?;
     chrono::DateTime::parse_from_rfc3339(text.trim()).ok().map(|at| at.with_timezone(&chrono::Utc))
 }
 
-pub fn saw_hub(paths: &nypi_core::config::Paths) {
+pub fn saw_hub(paths: &Paths) {
     let _ = std::fs::create_dir_all(paths.home.join("run"));
     let _ = std::fs::write(paths.home.join("run").join("hub-seen"), chrono::Utc::now().to_rfc3339());
 }
 
 /// Why `nypi hub here --force` may not take over now, or None when it may: this machine is a
 /// personal node with a standby copy, and its hub has not answered for `hub.forceAfterSeconds`.
-pub async fn force_refused(
-    paths: &nypi_core::config::Paths,
-    settings: &nypi_core::config::Settings,
-    reach: &crate::reach::Reach,
-) -> Option<String> {
+pub async fn force_refused(paths: &Paths, settings: &MeshSettings, reach: &crate::reach::Reach) -> Option<String> {
     let Some(instance) = crate::instance::Instance::load(paths).filter(|instance| !instance.is_hub()) else {
         return Some("this machine is not a node of a hub".into());
     };
@@ -257,14 +256,14 @@ pub async fn force_refused(
     if !crate::state::Standby::at(paths).exists() {
         return Some("this machine has no standby copy of the hub's state".into());
     }
-    let wait = settings.hub.force_after_seconds as i64;
+    let wait = settings.force_after_seconds as i64;
     if let Some(seen) = hub_seen(paths)
         && (chrono::Utc::now() - seen).num_seconds() < wait
     {
         return Some(format!("the hub answered less than {wait} seconds ago: nypi hub here moves it without --force"));
     }
     let answers = crate::reach::best_direct(paths, &instance, reach).await.is_some() || {
-        match settings.entry() {
+        match settings.entry.clone() {
             Some(entry) => {
                 let way = crate::pairing::Way::Relayed(entry);
                 let probe = crate::pairing::probe(paths, &way, Some(&instance.hub_fingerprint), instance.epoch);
@@ -277,14 +276,15 @@ pub async fn force_refused(
 }
 
 /// `nypi hub here --force`: make the standby copy the live home at the epoch after the one this
-/// machine knows. Anything the old hub did after the copy is not here.
-pub fn force(paths: &nypi_core::config::Paths) -> anyhow::Result<crate::instance::Instance> {
+/// machine knows. Anything the old hub did after the copy is not here. `settings` are this
+/// machine's own, whose env files follow the hub's.
+pub fn force(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<crate::instance::Instance> {
     let known = crate::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
-    crate::state::promote(paths, known + 1)
+    crate::state::promote(paths, settings, known + 1)
 }
 
 /// How old this machine's standby copy is, for `nypi status`.
-pub fn copy_age(paths: &nypi_core::config::Paths) -> Option<chrono::Duration> {
+pub fn copy_age(paths: &Paths) -> Option<chrono::Duration> {
     let at = crate::state::Standby::at(paths).manifest().at;
     chrono::DateTime::parse_from_rfc3339(&at).ok().map(|at| chrono::Utc::now() - at.with_timezone(&chrono::Utc))
 }

@@ -14,8 +14,8 @@
 //! tells the user, through the new hub when it next links, where its state went.
 
 use super::*;
-use crate::pairing::{Peer, PeerKind, Peers, Trust};
-use crate::standby::{self, Said};
+use nypi_mesh::pairing::{Peer, PeerKind, Peers, Trust};
+use nypi_mesh::standby::{self, Said};
 
 /// How the hub's work ended when it was handed over.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +108,7 @@ impl Handover {
 /// This machine's own key in the register as a personal machine, so that it can link to the hub
 /// as a node once another machine is the hub.
 pub(crate) fn ensure_own_peer(paths: &Paths) {
-    let Some(instance) = crate::instance::Instance::load(paths) else { return };
+    let Some(instance) = nypi_mesh::instance::Instance::load(paths) else { return };
     let Ok(key) = nypi_node::identity::Identity::load_or_create(&paths.device_key()) else { return };
     let peers = Peers::open(paths);
     if peers.get(&key.fingerprint()).is_some() {
@@ -119,7 +119,7 @@ pub(crate) fn ensure_own_peer(paths: &Paths) {
         trust: Trust::Personal,
         instance_id: instance.instance_id.clone(),
         kind: PeerKind::Machine,
-        system: crate::pairing::system(),
+        system: nypi_mesh::pairing::system(),
         ..Default::default()
     };
     if let Err(why) = peers.add(&key.fingerprint(), me) {
@@ -219,12 +219,12 @@ where
         reason
     };
     ensure_own_peer(paths);
-    let instance = crate::instance::Instance::load(paths).unwrap_or_default();
+    let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
     let epoch = instance.epoch.max(1);
-    let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
+    let settings = crate::mesh::read(paths);
     let pieces = {
         let (paths, settings) = (paths.clone(), settings.clone());
-        tokio::task::spawn_blocking(move || crate::state::difference(&paths, &settings, &manifest))
+        tokio::task::spawn_blocking(move || nypi_mesh::state::difference(&paths, &settings, &manifest))
             .await
             .map_err(|error| failed(error.to_string()))?
     };
@@ -239,8 +239,8 @@ where
         _ => return Err(failed("the machine went away before it applied the copy".into())),
     }
     let next = epoch + 1;
-    let node = crate::instance::Instance {
-        mode: crate::instance::Mode::Node,
+    let node = nypi_mesh::instance::Instance {
+        mode: nypi_mesh::instance::Mode::Node,
         epoch: next,
         trust: Trust::Personal,
         direct: direct.clone(),
@@ -283,7 +283,7 @@ pub(super) async fn serve_copy<R, W>(
     // activations end on the conversation's records, so nothing is looked at on disk meanwhile.
     let mut records = remote.primary.thread().records();
     let mut decided = false;
-    let mut cache = crate::state::StateCache::default();
+    let mut cache = nypi_mesh::state::StateCache::default();
     loop {
         if remote.handover.stop.is_cancelled() {
             return;
@@ -291,13 +291,13 @@ pub(super) async fn serve_copy<R, W>(
         let now = tokio::time::Instant::now();
         if schedule.due(now, decided) {
             decided = false;
-            let epoch = crate::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
-            let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
+            let epoch = nypi_mesh::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
+            let settings = crate::mesh::read(paths);
             // What the hub knew of each file at the last batch goes in and comes back (D99).
             let pieces = {
                 let (paths, have, mut held) = (paths.clone(), manifest.clone(), std::mem::take(&mut cache));
                 let made = tokio::task::spawn_blocking(move || {
-                    let pieces = crate::state::difference_cached(&paths, &settings, &have, &mut held);
+                    let pieces = nypi_mesh::state::difference_cached(&paths, &settings, &have, &mut held);
                     (pieces, held)
                 });
                 match made.await {
@@ -337,17 +337,17 @@ pub(super) async fn serve_copy<R, W>(
 /// After the work stopped for a step-down: set the state aside, become a node at the higher
 /// epoch, and keep a note for the user, which goes through the new hub when this machine links.
 pub(super) fn step_down(paths: &Paths, higher: u64) -> Outcome {
-    let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
-    let instance = crate::instance::Instance::load(paths).unwrap_or_default();
-    let aside = match crate::state::set_aside(paths, &settings, instance.epoch) {
+    let settings = crate::mesh::read(paths);
+    let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
+    let aside = match nypi_mesh::state::set_aside(paths, &settings, instance.epoch) {
         Ok(aside) => aside,
         Err(error) => {
             log(&format!("the hub's state could not be set aside ({error:#}); it stays where it is"));
             paths.home.clone()
         }
     };
-    let node = crate::instance::Instance {
-        mode: crate::instance::Mode::Node,
+    let node = nypi_mesh::instance::Instance {
+        mode: nypi_mesh::instance::Mode::Node,
         epoch: higher,
         trust: Trust::Personal,
         direct: Vec::new(),

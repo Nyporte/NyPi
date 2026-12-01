@@ -5,9 +5,9 @@
 //! the board the hub hosts (decision D127), which asks every such request for a browser session.
 
 use super::*;
-use crate::relay::{self, Control};
-use crate::ws::{self, Entry, Message};
 use base64::Engine;
+use nypi_mesh::relay::{self, Control};
+use nypi_mesh::ws::{self, Entry, Message};
 use nypi_node::identity::Identity;
 
 /// The longest wait between two tries to register with the relay.
@@ -73,7 +73,7 @@ pub(crate) async fn keep(at: Arc<AtEntry>) {
         if started.elapsed() > LONGEST_WAIT {
             wait = Duration::from_secs(1);
         }
-        tokio::time::sleep(crate::reach::jittered(wait)).await;
+        tokio::time::sleep(nypi_mesh::reach::jittered(wait)).await;
         wait = (wait * 2).min(LONGEST_WAIT);
     }
 }
@@ -86,7 +86,7 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
     };
     let paths = &at.remote.paths;
     let key = Identity::load_or_create(&paths.hub_key())?;
-    let instance = crate::instance::Instance::load(paths).unwrap_or_default();
+    let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
     let epoch = instance.epoch.max(1);
     let signature = key.sign(&relay::registration(&nonce, epoch, &instance.instance_id));
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -118,7 +118,9 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
         _ => anyhow::bail!("the relay did not answer the registration"),
     }
     let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<Message>();
-    let writing = tokio::spawn(async move {
+    // Dropped with this registration, which a stopped or handed-over hub drops: the relay's
+    // connection then closes instead of being kept open by its pings.
+    let _writing = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let mut pings = tokio::time::interval(Duration::from_secs(25));
         loop {
             let message = tokio::select! {
@@ -129,8 +131,8 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
                 break;
             }
         }
-    });
-    let ended = loop {
+    }));
+    loop {
         match tokio::time::timeout(SILENCE, reader.next()).await {
             Err(_) => break Err(anyhow::anyhow!("the relay went silent")),
             Ok(Err(error)) => break Err(error.into()),
@@ -150,9 +152,7 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
             }
             Ok(Ok(Some(_))) => {}
         }
-    };
-    writing.abort();
-    ended
+    }
 }
 
 /// Open the data connection the relay asked for, and hand it on.

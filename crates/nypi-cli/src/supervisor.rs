@@ -143,7 +143,7 @@ impl Services {
 /// a node its node, and a stopped one (`down`) nothing; the relay runs beside either. A machine
 /// that is neither runs the hub's, as every machine did before there were nodes, unless it runs
 /// only a relay.
-pub fn services(instance: Option<&nypi_hub::instance::Instance>, relay: bool) -> Services {
+pub fn services(instance: Option<&nypi_mesh::instance::Instance>, relay: bool) -> Services {
     let mut services = match instance {
         None => Services { hub: !relay, ..Default::default() },
         Some(instance) if instance.down => Services::default(),
@@ -410,7 +410,7 @@ fn recorded_pids(paths: &Paths) -> [Option<u32>; 4] {
         daemon::running_pid(paths),
         board_of_its_own(paths),
         crate::node::read_status(paths).map(|status| status.pid).filter(|pid| process_alive(*pid)),
-        nypi_hub::relay::running(paths),
+        nypi_mesh::relay::running(paths),
     ]
 }
 
@@ -433,7 +433,7 @@ fn node_health(paths: &Paths) -> Health {
 }
 
 fn relay_health(paths: &Paths) -> Health {
-    match nypi_hub::relay::running(paths) {
+    match nypi_mesh::relay::running(paths) {
         Some(_) => Health::Alive,
         None => Health::Down,
     }
@@ -496,7 +496,7 @@ async fn stop_others(paths: &Paths, wanted: Services, state: &mut State) {
         }
     }
     if !wanted.relay {
-        let relay_pid = nypi_hub::relay::running(paths);
+        let relay_pid = nypi_mesh::relay::running(paths);
         if state.relay.child.is_some() || relay_pid.is_some() {
             stop(RELAY, &mut state.relay, relay_pid, MODE_CHANGED).await;
         }
@@ -675,7 +675,7 @@ pub async fn round(
         // by this supervisor; the next one, on the new binary, takes over.
         return post(paths, notifier, raised).await;
     }
-    let wanted = services(nypi_hub::instance::Instance::load(paths).as_ref(), settings.relay.enabled);
+    let wanted = services(nypi_mesh::instance::Instance::load(paths).as_ref(), settings.relay.enabled);
     stop_others(paths, wanted, state).await;
     // A check under way may have just put a binary in place: what comes next is for the round
     // that picks up its result, not for the pending note it left.

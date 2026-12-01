@@ -44,7 +44,7 @@ impl Server {
                     let body = server.files.lock().unwrap().get(&path).cloned();
                     let answer = match body {
                         Some(body) => {
-                            let etag = format!("\"{}\"", nypi_hub::state::sha(&body));
+                            let etag = format!("\"{}\"", nypi_mesh::state::sha(&body));
                             if etag_asked.as_deref() == Some(etag.as_str()) {
                                 b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec()
                             } else {
@@ -101,7 +101,7 @@ fn tarball(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
 /// archive's hash in the manifest when given.
 fn publish(server: &Server, pair: &Keypair, version: &str, archive: &[u8], signed_sha: Option<&str>) {
     let file = format!("nypi-{version}-{TARGET}.tar.gz");
-    let sha = signed_sha.map(str::to_string).unwrap_or_else(|| nypi_hub::state::sha(archive));
+    let sha = signed_sha.map(str::to_string).unwrap_or_else(|| nypi_mesh::state::sha(archive));
     let manifest = serde_json::to_vec_pretty(&serde_json::json!({
         "version": version, "tag": format!("v{version}"), "publishedAt": "2026-11-20T00:00:00Z",
         "notesUrl": "", "assets": { TARGET: { "file": file, "sha256": sha, "size": archive.len() } },

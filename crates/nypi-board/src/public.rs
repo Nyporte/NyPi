@@ -15,7 +15,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use nypi_core::config::Paths;
-use nypi_hub::pairing::{self, JoinAnswer, NewRequest, Peer, PeerKind, Peers, Trust};
+use nypi_mesh::pairing::{self, JoinAnswer, NewRequest, Peer, PeerKind, Peers, Trust};
 
 use super::Board;
 use super::web::{Body, json, respond};

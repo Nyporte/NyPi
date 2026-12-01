@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use nypi_core::config::{Paths, Settings, expand_home};
+use nypi_vault::home::{Paths, expand_home, real_path};
+
+use crate::MeshSettings;
 use serde::{Deserialize, Serialize};
 
 /// Top-level names of the NyPi home that belong to one machine.
@@ -93,13 +95,13 @@ fn walk(root: &Path, at: &Path, out: &mut Vec<Carried>) {
 }
 
 /// Env files the settings name outside the NyPi home, and the name each is carried under.
-pub fn outside_env_files(paths: &Paths, settings: &Settings) -> Vec<(String, String)> {
-    let home = nypi_core::protected::real_path(&paths.home);
+pub fn outside_env_files(paths: &Paths, settings: &MeshSettings) -> Vec<(String, String)> {
+    let home = real_path(&paths.home);
     let mut taken: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for named in &settings.env_files {
         let file = expand_home(named);
-        if nypi_core::protected::real_path(&file).starts_with(&home) || !file.is_file() {
+        if real_path(&file).starts_with(&home) || !file.is_file() {
             continue;
         }
         let base = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "env".into());
@@ -116,7 +118,7 @@ pub fn outside_env_files(paths: &Paths, settings: &Settings) -> Vec<(String, Str
 }
 
 /// Every file of the hub's state now.
-pub fn carried(paths: &Paths, settings: &Settings) -> Vec<Carried> {
+pub fn carried(paths: &Paths, settings: &MeshSettings) -> Vec<Carried> {
     let mut out = Vec::new();
     walk(&paths.home, &paths.home, &mut out);
     for (named, path) in outside_env_files(paths, settings) {
@@ -162,7 +164,7 @@ pub struct Piece {
 
 /// The differences between the hub's state now and a copy that has `have`. The master key and
 /// the map of env files come as entries of their own, only when they changed too.
-pub fn difference(paths: &Paths, settings: &Settings, have: &Manifest) -> Vec<Piece> {
+pub fn difference(paths: &Paths, settings: &MeshSettings, have: &Manifest) -> Vec<Piece> {
     difference_cached(paths, settings, have, &mut StateCache::default())
 }
 
@@ -209,7 +211,12 @@ fn tail_of(file: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
 /// whose length and time are as they were, and which the copy has as the hub sent it, is not
 /// read at all; a log that only grew since is read from where the copy ends, its SHA-256 hashed
 /// on from the digest kept, never from the start again.
-pub fn difference_cached(paths: &Paths, settings: &Settings, have: &Manifest, cache: &mut StateCache) -> Vec<Piece> {
+pub fn difference_cached(
+    paths: &Paths,
+    settings: &MeshSettings,
+    have: &Manifest,
+    cache: &mut StateCache,
+) -> Vec<Piece> {
     let mut pieces = Vec::new();
     let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
     let put = |pieces: &mut Vec<Piece>, path: &str, change: Change, size: u64, sha: String, bytes: Vec<u8>| {
@@ -428,13 +435,12 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// key, instance, call journal, and models stay. Env files from outside the hub's home land under
 /// `env/`, the settings name them there, and this machine's own env files follow them. Nothing
 /// outside the NyPi home is written. The master key goes where `nypi secrets` keeps one.
-pub fn promote(paths: &Paths, epoch: u64) -> anyhow::Result<crate::instance::Instance> {
+pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow::Result<crate::instance::Instance> {
     let standby = Standby::at(paths);
     anyhow::ensure!(standby.exists(), "this machine has no standby copy of the hub's state");
     let own = crate::instance::Instance::load(paths).ok_or_else(|| anyhow::anyhow!("this machine is no node"))?;
-    let own_settings = Settings::load(paths, &paths.home).unwrap_or_default();
     let aside = paths.diverged().join(format!("node-{}", now_label()));
-    for file in carried(paths, &own_settings).into_iter().filter(|file| file.source.starts_with(&paths.home)) {
+    for file in carried(paths, own_settings).into_iter().filter(|file| file.source.starts_with(&paths.home)) {
         move_file(&file.source, &aside.join(&file.path))?;
     }
     let copied = {
@@ -464,9 +470,9 @@ pub fn promote(paths: &Paths, epoch: u64) -> anyhow::Result<crate::instance::Ins
                 *named = paths.home.join(copy).display().to_string();
             }
         }
-        for mine in own_settings.env_files {
-            if !env_files.contains(&mine) {
-                env_files.push(mine);
+        for mine in &own_settings.env_files {
+            if !env_files.contains(mine) {
+                env_files.push(mine.clone());
             }
         }
         settings["envFiles"] = serde_json::json!(env_files);
@@ -495,7 +501,7 @@ pub fn promote(paths: &Paths, epoch: u64) -> anyhow::Result<crate::instance::Ins
 /// holds a higher epoch, and nothing of this one is lost, nor merged. The settings, the model
 /// list, and the model keys stay in place too (copied), so the machine runs on as a node; the
 /// master key is copied beside the store it opens. Where it went.
-pub fn set_aside(paths: &Paths, settings: &Settings, old_epoch: u64) -> anyhow::Result<PathBuf> {
+pub fn set_aside(paths: &Paths, settings: &MeshSettings, old_epoch: u64) -> anyhow::Result<PathBuf> {
     let aside = paths.diverged().join(format!("{old_epoch}-{}", now_label()));
     std::fs::create_dir_all(&aside)?;
     if paths.secrets().exists()
@@ -537,8 +543,8 @@ mod tests {
     }
 
     /// Settings naming no env file: a test never reads the user's own.
-    fn no_env() -> Settings {
-        Settings { env_files: Vec::new(), ..Default::default() }
+    fn no_env() -> MeshSettings {
+        MeshSettings::default()
     }
 
     fn send(paths: &Paths, standby: &Standby, epoch: u64) -> Result<Manifest, String> {
@@ -668,7 +674,7 @@ mod tests {
         std::fs::write(&env, "TOKEN=abc\n").unwrap();
         write(&paths, "settings.json", &serde_json::json!({ "envFiles": [env.display().to_string()] }).to_string());
         write(&paths, "goals.md", "the hub's goals");
-        let settings = Settings::load(&paths, &paths.home).unwrap();
+        let settings = MeshSettings { env_files: vec![env.display().to_string()], ..Default::default() };
 
         let (_node_home, node) = hub_home();
         let mine = tempfile::tempdir().unwrap();
@@ -688,11 +694,15 @@ mod tests {
         let standby = Standby::at(&node);
         standby.apply(1, difference(&paths, &settings, &standby.manifest())).unwrap();
         let before_outside = std::fs::read_to_string(&my_env).unwrap();
-        let promoted = promote(&node, 2).unwrap();
+        let own = MeshSettings { env_files: vec![my_env.display().to_string()], ..Default::default() };
+        let promoted = promote(&node, &own, 2).unwrap();
         assert_eq!((promoted.mode, promoted.epoch, promoted.name.as_str()), (crate::instance::Mode::Hub, 2, "macbook"));
         assert_eq!(std::fs::read_to_string(node.home.join("env/.env")).unwrap(), "TOKEN=abc\n");
-        let now = Settings::load(&node, &node.home).unwrap();
-        assert_eq!(now.env_files, [node.home.join("env/.env").display().to_string(), my_env.display().to_string()]);
+        let now: serde_json::Value = serde_json::from_slice(&std::fs::read(node.settings()).unwrap()).unwrap();
+        assert_eq!(
+            now["envFiles"],
+            serde_json::json!([node.home.join("env/.env").display().to_string(), my_env.display().to_string()])
+        );
         assert_eq!(std::fs::read_to_string(node.home.join("goals.md")).unwrap(), "the hub's goals");
         let aside = std::fs::read_dir(node.diverged()).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(aside.join("goals.md")).unwrap(), "the node's own", "set aside, not lost");

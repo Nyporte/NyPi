@@ -354,7 +354,7 @@ fn fnv1a(text: &str) -> u64 {
 
 /// Where the goals file lives for a NyPi home.
 pub fn goals_path(home: &Path) -> PathBuf {
-    home.join("goals.md")
+    crate::config::Paths { home: home.to_path_buf() }.goals()
 }
 
 #[cfg(test)]

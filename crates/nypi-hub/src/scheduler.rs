@@ -119,7 +119,7 @@ pub async fn run_once_with(
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> Round {
     let lock_path = paths.home.join("run").join("scheduler.lock");
-    let Some(lock) = crate::round_lock::RoundLock::try_take(&lock_path) else {
+    let Some(lock) = nypi_vault::round_lock::RoundLock::try_take(&lock_path) else {
         return Round::default();
     };
     // A command condition was written by the agent and runs here unattended: under the tool

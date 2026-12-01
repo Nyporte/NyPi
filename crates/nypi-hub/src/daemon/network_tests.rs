@@ -13,13 +13,13 @@ use tempfile::TempDir;
 
 use super::tests::routed;
 use super::*;
-use crate::direct::Directions;
-use crate::instance::{Instance, Mode};
-use crate::mdns::SimulatedNetwork;
-use crate::pairing::{self, JoinAnswer, Purpose, Trust, Way};
-use crate::reach::{self, Reach, Serving};
-use crate::relay::{self, Relay};
-use crate::ws::{self, Entry, Message};
+use nypi_mesh::direct::Directions;
+use nypi_mesh::instance::{Instance, Mode};
+use nypi_mesh::mdns::SimulatedNetwork;
+use nypi_mesh::pairing::{self, JoinAnswer, Purpose, Trust, Way};
+use nypi_mesh::reach::{self, Reach, Serving};
+use nypi_mesh::relay::{self, Relay};
+use nypi_mesh::ws::{self, Entry, Message};
 
 pub(super) async fn until(what: &str, mut check: impl FnMut() -> bool) {
     for _ in 0..1500 {
@@ -97,7 +97,7 @@ fn plain_network(listener: tokio::net::TcpListener, address: &str) -> Network {
 /// A relay on loopback; its entry, as `http://`.
 pub(super) async fn start_relay(settings: RelaySettings) -> (Arc<Relay>, String, TempDir) {
     let (home, paths) = home_with("{}");
-    let relay = Relay::new(&paths, settings);
+    let relay = Relay::new(&paths, crate::mesh::relay(&settings));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let entry = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(relay::serve(listener, relay.clone()));
@@ -137,7 +137,7 @@ pub(super) fn node_instance(paths: &Paths, joined: &pairing::Joined) {
     Instance {
         mode: Mode::Node,
         name: joined.name.clone(),
-        instance_id: crate::instance::new_id(),
+        instance_id: nypi_mesh::instance::new_id(),
         epoch: joined.epoch,
         hub_fingerprint: joined.hub_fingerprint.clone(),
         trust: joined.trust,
@@ -156,7 +156,7 @@ pub(super) fn serve(paths: &Paths, reach: Reach) -> Arc<Mutex<Vec<Serving>>> {
         let name = Instance::load(&paths).unwrap().name;
         let node = Arc::new(nypi_core::device::this_computer(&paths, Some(&name)).unwrap());
         let said = move |serving: &Serving, _: Option<&str>| kept.lock().unwrap().push(serving.clone());
-        reach::serve_node(&paths, node, &reach, Duration::from_millis(300), said).await
+        reach::serve_node(&paths, node, &reach, Duration::from_millis(300), crate::mesh::reader(&paths), said).await
     });
     seen
 }

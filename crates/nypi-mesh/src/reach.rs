@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use nypi_core::config::{Paths, Settings};
+use nypi_vault::home::Paths;
 use tokio::sync::mpsc;
 
+use crate::MeshSettings;
 use crate::direct;
 use crate::instance::Instance;
 use crate::mdns::{self, Lan};
@@ -125,7 +126,12 @@ pub const NO_ENTRY: &str = "no hub answered on this network, and no entry is set
 
 /// Link to the hub for `purpose`: the best direct way, else the entry. What the welcome says
 /// (the hub's direct addresses, its epoch, the way that worked) is kept in `instance.json`.
-pub async fn connect(paths: &Paths, settings: &Settings, purpose: Purpose, reach: &Reach) -> anyhow::Result<Linked> {
+pub async fn connect(
+    paths: &Paths,
+    settings: &MeshSettings,
+    purpose: Purpose,
+    reach: &Reach,
+) -> anyhow::Result<Linked> {
     let Some(instance) = Instance::load(paths).filter(|instance| !instance.is_hub()) else {
         anyhow::bail!("this machine is not a node of a hub: nypi node up joins one");
     };
@@ -133,7 +139,7 @@ pub async fn connect(paths: &Paths, settings: &Settings, purpose: Purpose, reach
     if let Some((address, _)) = best_direct(paths, &instance, reach).await {
         ways.push(Way::Direct(address));
     }
-    ways.extend(settings.entry().map(Way::Relayed));
+    ways.extend(settings.entry.clone().map(Way::Relayed));
     anyhow::ensure!(!ways.is_empty(), NO_ENTRY);
     let linked = pairing::link(paths, &instance.hub_fingerprint, &ways, purpose, instance.epoch).await?;
     remember(paths, &linked);
@@ -226,6 +232,10 @@ pub struct Serving {
     pub relayed: bool,
 }
 
+/// This machine's settings as they are now: read again before each link, so an entry saved while
+/// a node runs is used at its next link.
+pub type ReadSettings = Arc<dyn Fn() -> MeshSettings + Send + Sync>;
+
 /// Serve `node` to the hub until the future is dropped: link, serve, move a relayed link to a
 /// direct way when one works, and link again when the link is lost. `said` hears every change.
 pub async fn serve_node(
@@ -233,6 +243,7 @@ pub async fn serve_node(
     node: Arc<nypi_node::Node>,
     reach: &Reach,
     retry: Duration,
+    settings: ReadSettings,
     said: impl Fn(&Serving, Option<&str>),
 ) {
     // What the hub says of itself between connects goes to `instance.json` too.
@@ -240,16 +251,21 @@ pub async fn serve_node(
     node.on_hub_news(Arc::new(move |epoch, direct| remember_hub(&news_paths, epoch, &direct, None)));
     // A personal node keeps a standby copy of the hub's state (decision D95), on a link of its own.
     let personal = Instance::load(paths).is_some_and(|instance| instance.trust == crate::pairing::Trust::Personal);
-    let _copying = personal.then(|| AbortOnDrop(tokio::spawn(keep_standby(paths.clone(), reach.clone()))));
+    let _copying = personal.then(|| {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(keep_standby(
+            paths.clone(),
+            reach.clone(),
+            settings.clone(),
+        )))
+    });
     let mut wait = Duration::from_secs(1);
     loop {
-        let settings = Settings::load(paths, &paths.home).unwrap_or_default();
-        match connect(paths, &settings, Purpose::Node, reach).await {
+        match connect(paths, &settings(), Purpose::Node, reach).await {
             Ok(linked) => {
                 wait = Duration::from_secs(1);
                 let mut current = linked;
                 crate::standby::saw_hub(paths);
-                tell_pending(paths, reach).await;
+                tell_pending(paths, &settings(), reach).await;
                 loop {
                     let serving_now =
                         Serving { connected: true, address: current.way.label(), relayed: !current.way.is_direct() };
@@ -302,20 +318,10 @@ pub async fn serve_node(
     }
 }
 
-/// Aborts a task when dropped: what a node runs beside its link ends with it.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Keep the standby copy's link up, taking it up again when it is lost.
-async fn keep_standby(paths: Paths, reach: Reach) {
+async fn keep_standby(paths: Paths, reach: Reach, settings: ReadSettings) {
     loop {
-        let settings = Settings::load(&paths, &paths.home).unwrap_or_default();
-        if let Ok(linked) = connect(&paths, &settings, Purpose::Standby, &reach).await {
+        if let Ok(linked) = connect(&paths, &settings(), Purpose::Standby, &reach).await {
             let _ = crate::standby::keep_copy(&paths, linked).await;
         }
         tokio::time::sleep(jittered(Duration::from_secs(30))).await;
@@ -324,11 +330,10 @@ async fn keep_standby(paths: Paths, reach: Reach) {
 
 /// A note this machine keeps for the user (a hub that stepped down says where its state went),
 /// told through the hub's outbox once it links, then forgotten.
-async fn tell_pending(paths: &Paths, reach: &Reach) {
+async fn tell_pending(paths: &Paths, settings: &MeshSettings, reach: &Reach) {
     use tokio::io::AsyncWriteExt;
     let Ok(text) = std::fs::read_to_string(paths.pending_notice()) else { return };
-    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
-    let Ok(mut linked) = connect(paths, &settings, Purpose::Notice, reach).await else { return };
+    let Ok(mut linked) = connect(paths, settings, Purpose::Notice, reach).await else { return };
     let line = format!("{}\n", serde_json::json!({ "text": text.trim() }));
     if linked.write.write_all(line.as_bytes()).await.is_ok() && linked.write.flush().await.is_ok() {
         let _ = std::fs::remove_file(paths.pending_notice());

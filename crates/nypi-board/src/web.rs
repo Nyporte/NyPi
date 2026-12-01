@@ -772,10 +772,11 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             ActionResult { ok: true, message: String::new() }
         }
         Action::Admit { code, exec_only } => {
-            let trust = if exec_only { nypi_hub::pairing::Trust::ExecOnly } else { nypi_hub::pairing::Trust::Personal };
-            join_answer(board, &code, nypi_hub::pairing::JoinAnswer::Admit { trust })
+            let trust =
+                if exec_only { nypi_mesh::pairing::Trust::ExecOnly } else { nypi_mesh::pairing::Trust::Personal };
+            join_answer(board, &code, nypi_mesh::pairing::JoinAnswer::Admit { trust })
         }
-        Action::Refuse { code } => join_answer(board, &code, nypi_hub::pairing::JoinAnswer::Refuse),
+        Action::Refuse { code } => join_answer(board, &code, nypi_mesh::pairing::JoinAnswer::Refuse),
         Action::SetModel { key, model } => {
             return acted(
                 board,
@@ -872,13 +873,13 @@ fn event(board: &Board, event: &LiveEvent) -> Option<Bytes> {
 }
 
 /// The user's answer to a join request, given on the board (decision D93).
-fn join_answer(board: &Board, code: &str, answer: nypi_hub::pairing::JoinAnswer) -> ActionResult {
-    let outcome = match nypi_hub::pairing::answer(&board.paths, code, answer) {
+fn join_answer(board: &Board, code: &str, answer: nypi_mesh::pairing::JoinAnswer) -> ActionResult {
+    let outcome = match nypi_mesh::pairing::answer(&board.paths, code, answer) {
         Ok(request) => match answer {
-            nypi_hub::pairing::JoinAnswer::Admit { trust } => {
+            nypi_mesh::pairing::JoinAnswer::Admit { trust } => {
                 ActionResult { ok: true, message: format!("Admitted {} as {}.", request.name, trust.label()) }
             }
-            nypi_hub::pairing::JoinAnswer::Refuse => {
+            nypi_mesh::pairing::JoinAnswer::Refuse => {
                 ActionResult { ok: true, message: format!("Refused {}.", request.name) }
             }
         },

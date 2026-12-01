@@ -109,17 +109,17 @@ impl Link {
     /// this machine is no node of a hub; an error when it is an exec-only one, which carries out
     /// calls and cannot talk.
     pub async fn paired(paths: &Paths, focus: Option<&AmbientFocus>, answers: bool) -> anyhow::Result<Option<Link>> {
-        let Some(instance) = crate::instance::Instance::load(paths).filter(|instance| !instance.is_hub()) else {
+        let Some(instance) = nypi_mesh::instance::Instance::load(paths).filter(|instance| !instance.is_hub()) else {
             return Ok(None);
         };
         anyhow::ensure!(
-            instance.trust == crate::pairing::Trust::Personal,
+            instance.trust == nypi_mesh::pairing::Trust::Personal,
             "this machine was admitted as exec-only: it carries out calls, and cannot talk to the hub (nypi \
              --standalone runs a session here)"
         );
-        let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
-        let reach = crate::reach::Reach::local();
-        let linked = crate::reach::connect(paths, &settings, crate::pairing::Purpose::Talk, &reach).await?;
+        let settings = crate::mesh::read(paths);
+        let reach = nypi_mesh::reach::Reach::local();
+        let linked = nypi_mesh::reach::connect(paths, &settings, nypi_mesh::pairing::Purpose::Talk, &reach).await?;
         let mut link = Link::over(linked.read, linked.write, None);
         link.say(&ToHub::attach(focus, answers)).await?;
         link.greeted().await?;

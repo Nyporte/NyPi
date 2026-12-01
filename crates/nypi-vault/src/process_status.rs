@@ -45,14 +45,14 @@ impl<T: ProcessRecord> ProcessStatus<T> {
 
     /// What the file says, when the process it names runs now.
     pub fn running(&self) -> Option<T> {
-        self.read().filter(|record| crate::ledger::process_alive(record.pid()))
+        self.read().filter(|record| process_alive(record.pid()))
     }
 
     /// Write `record` as this process's, whole.
     pub fn write(&self, record: &T) -> std::io::Result<()> {
         let mut own = self.own.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
-        nypi_vault::atomic::write_private(&self.path, &bytes)?;
+        crate::atomic::write_private(&self.path, &bytes)?;
         *own = Some(record.clone());
         Ok(())
     }
@@ -68,7 +68,7 @@ impl<T: ProcessRecord> ProcessStatus<T> {
         let Some(record) = own.as_mut() else { return Ok(()) };
         change(record);
         let bytes = serde_json::to_vec_pretty(&*record).map_err(std::io::Error::other)?;
-        nypi_vault::atomic::write_private(&self.path, &bytes)
+        crate::atomic::write_private(&self.path, &bytes)
     }
 
     /// Take the file away, whoever wrote it.
@@ -82,6 +82,14 @@ impl<T: ProcessRecord> ProcessStatus<T> {
             self.remove();
         }
     }
+}
+
+/// Whether a process with this pid exists now (and may be another user's).
+pub fn process_alive(pid: u32) -> bool {
+    // Signal 0 checks existence without delivering anything. EPERM means it exists but is not ours.
+    // SAFETY: kill with signal 0 sends nothing; it only asks whether the pid exists.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// A time as the records write it: to the second, in UTC (`2026-12-01T09:30:00Z`), which every
@@ -105,7 +113,7 @@ impl ProcessRecord for AppStatus {
     }
 }
 
-impl crate::config::Paths {
+impl crate::home::Paths {
     /// NyPi.app's status file.
     pub fn app_record(&self) -> ProcessStatus<AppStatus> {
         ProcessStatus::at(self.app_status())

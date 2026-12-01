@@ -207,7 +207,7 @@ impl Board {
                 let mut inbox =
                     records::inbox(&self.hub.approvals(), &tasks, &day.alerts, &acknowledged, ledger::process_alive);
                 // Join requests first: someone is waiting at a screen for them (decision D93).
-                let joins = nypi_hub::pairing::pending(&self.paths).into_iter().map(|request| {
+                let joins = nypi_mesh::pairing::pending(&self.paths).into_iter().map(|request| {
                     nypi_board_proto::InboxItem::Join {
                         asker: serde_json::to_value(request.kind)
                             .ok()
@@ -241,7 +241,7 @@ impl Board {
             graph,
             devices: records::devices(
                 &nypi_hub::nodes::read_register(&self.paths),
-                &nypi_hub::pairing::Peers::open(&self.paths).list(),
+                &nypi_mesh::pairing::Peers::open(&self.paths).list(),
                 nypi_hub::daemon::alive(&self.paths, now),
             ),
             vault: records::vault_activity(&self.paths.vault(), 6),

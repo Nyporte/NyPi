@@ -540,7 +540,7 @@ pub async fn hub_command_here(
     input: Option<String>,
 ) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
-    let reach = nypi_hub::reach::Reach::local();
+    let reach = nypi_mesh::reach::Reach::local();
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if let Some(days) = rate_walk.filter(|_| interactive) {
         return rate_walk_here(paths, &reach, days).await;
@@ -552,7 +552,7 @@ pub async fn hub_command_here(
 
 /// `nypi rate` on a personal node: the hub lists what has no verdict, this machine asks, and each
 /// answer goes to the hub as `nypi rate <task> <verdict> [note]`.
-async fn rate_walk_here(paths: &Paths, reach: &nypi_hub::reach::Reach, days: i64) -> anyhow::Result<i32> {
+async fn rate_walk_here(paths: &Paths, reach: &nypi_mesh::reach::Reach, days: i64) -> anyhow::Result<i32> {
     let argv = vec!["rate".to_string(), "--days".to_string(), days.to_string()];
     let (text, code) = admin(paths, reach, argv, None).await?;
     let tasks: Vec<&str> = text.lines().filter(|line| line.starts_with("t-")).collect();
@@ -605,13 +605,13 @@ pub async fn hub_command_on_hub(paths: &Paths, argv: Vec<String>) -> anyhow::Res
 /// Run `argv` on the hub over a talk link: its text and exit code.
 pub async fn admin(
     paths: &Paths,
-    reach: &nypi_hub::reach::Reach,
+    reach: &nypi_mesh::reach::Reach,
     argv: Vec<String>,
     input: Option<String>,
 ) -> anyhow::Result<(String, i32)> {
     use tokio::io::AsyncWriteExt;
-    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
-    let mut linked = nypi_hub::reach::connect(paths, &settings, nypi_hub::pairing::Purpose::Talk, reach).await?;
+    let settings = nypi_hub::mesh::read(paths);
+    let mut linked = nypi_mesh::reach::connect(paths, &settings, nypi_mesh::pairing::Purpose::Talk, reach).await?;
     let line = format!("{}\n", json!({ "type": "admin", "argv": argv, "input": input }));
     linked.write.write_all(line.as_bytes()).await?;
     linked.write.flush().await?;

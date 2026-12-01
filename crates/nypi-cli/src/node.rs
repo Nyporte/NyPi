@@ -1,14 +1,14 @@
 //! `nypi node run` (decisions D66, D93, D94): this machine as a node of its hub. It links to the
 //! hub the machine joined (`instance.json`), directly when it can and through the entry's relay
-//! otherwise (nypi-hub/src/reach.rs), says what it offers, and carries out the calls it is sent
+//! otherwise (nypi-mesh/src/reach.rs), says what it offers, and carries out the calls it is sent
 //! under this machine's own rules. It keeps no conversation and no model key. The link is taken
 //! up again whenever it is lost.
 
 use std::sync::Arc;
 
 use nypi_core::config::Paths;
-use nypi_hub::instance::Instance;
-use nypi_hub::reach::{RETRY_DIRECT, Reach, Serving, serve_node};
+use nypi_mesh::instance::Instance;
+use nypi_mesh::reach::{RETRY_DIRECT, Reach, Serving, serve_node};
 use serde::{Deserialize, Serialize};
 
 async fn stopped() {
@@ -123,7 +123,7 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         }
     };
     tokio::select! {
-        _ = serve_node(paths, node, &reach, RETRY_DIRECT, said) => {}
+        _ = serve_node(paths, node, &reach, RETRY_DIRECT, nypi_hub::mesh::reader(paths), said) => {}
         _ = count_calls => {}
         _ = stopped() => {}
     }

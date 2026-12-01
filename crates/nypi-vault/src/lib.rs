@@ -12,6 +12,9 @@
 //! `jsonl` is the append-only log and its incremental fold that the stores here, and the
 //! runtime's own (ledger, schedules, outbox), are built on; `ranking` the one blend of words and
 //! meaning that memory and the index rank by; `embed` what they need of an embedding source.
+//! Beneath them is what every process of NyPi's stands on (decision D130): `home`, NyPi's home and
+//! where each file is in it; `process_status`, what a long-lived process says of itself in `run/`;
+//! and `round_lock`, the lock that keeps two processes from doing the same round.
 //! Nothing here knows the runtime, the hub, an interface, or a model (decision D126): no crate of
 //! NyPi's is below this one.
 
@@ -19,9 +22,12 @@ pub mod assets;
 pub mod atomic;
 pub mod embed;
 pub mod episodic;
+pub mod home;
 pub mod index;
 pub mod jsonl;
+pub mod process_status;
 pub mod ranking;
+pub mod round_lock;
 pub mod secrets;
 pub mod shared;
 pub mod store;

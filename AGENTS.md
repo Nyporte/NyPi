@@ -26,19 +26,27 @@ never edit that tree.
 ## Code
 
 - Layering: `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-board` <- `nypi-cli`.
-  Never depend rightward. `nypi-eval` (the offline benchmark, decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
+  Never depend rightward. `nypi-mesh` (decision D130) sits beside `nypi-core`, below the hub: how machines find,
+  join, and reach the hub (`instance`, `pairing`, `reach`, `direct`, `mdns`, `ws`), the relay, the hub's state as it
+  is copied and moves (`state`, `standby`), and the owner-only sockets (`owner_socket`). It depends only on
+  `nypi-vault` and `nypi-node` (never `nypi-ai`, `nypi-agent`, `nypi-core`, `nypi-hub-proto`, or anything above;
+  `cargo tree -p nypi-mesh` shows it), names its own Tokio features, and reads no settings file: the hub hands it
+  what it uses, in one place (`nypi_hub::mesh`: `MeshSettings`, `RelayConfig`). `nypi-eval` (the offline benchmark,
+  decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
   and below, and only `nypi-cli` depends on it. `nypi-hub-proto` (what an interface and the hub exchange: the
   ambient focus, roles, task summaries, and every record the hub sends, typed; serde only, decisions D79, D128) is
   used by `nypi-hub`, `nypi-board`, and `nypi-cli` and depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
-  registry, the secret store, and the append-only logs, locks, and whole-file writes they are built on); it knows
-  nothing of the runtime and depends on no NyPi crate (decision D126): no model call, no tool. The stores name an
+  registry, the secret store, and the append-only logs, locks, and whole-file writes they are built on) and what every
+  process stands on (decision D130: NyPi's home and its files, `home::Paths` with `real_path`; the run files,
+  `process_status`; the round lock), which `nypi-core` re-exports; it knows nothing of the runtime and depends on no
+  NyPi crate (decision D126): no model call, no tool. The stores name an
   embedding source by `nypi_vault::embed::Embed` (implemented in `nypi_core::embedding`), rank by one blend
   (`ranking.rs`), and the tools that reach them (`vault_*`, `asset_manage`, `memory`) are `nypi-core/src/tools/`'s. The hub
   (threads, jobs, channels, the protocol) is `nypi-hub`; `nypi-board` is the board service (decision D122): its API,
   live stream, actions, and reads of what the planes keep, with nothing of `nypi-cli`; `nypi-cli` is the program, its
   interfaces, and the supervisor, and it runs the board, handing it a `Host` (the page's files, embedded by
   `nypi-cli/build.rs` from `crates/nypi-cli/assets/board/`, and the supervisor's liveness). The owner-only sockets in
-  `~/.nypi/run` are bound through `nypi_hub::owner_socket`. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
+  `~/.nypi/run` are bound through `nypi_mesh::owner_socket`. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
   model, session, provider, or store code, so they build for a phone: keep it that way, and keep `nypi-node`'s Tokio
   features to what it uses (each crate names its own; the workspace names none). The board's wire types
   (`nypi-board-proto`, serde only) sit beside them; the board's page (`crates/nypi-board-ui`, React + TypeScript,
@@ -257,7 +265,7 @@ never edit that tree.
   works on its local network until the user saves one (`--entry`, kept in `settings.json`), and every path that
   uses the entry handles none quietly.
 - Nothing is trusted from mDNS, a list of direct addresses, or the relay until the TLS handshake shows the pinned hub
-  key; among hubs with that key the highest epoch wins (decision D94, `reach.rs`). The relay (`relay.rs`) is plain
+  key; among hubs with that key the highest epoch wins (decision D94, `nypi-mesh`'s `reach.rs`). The relay (`relay.rs`) is plain
   HTTP and WebSocket behind Cloudflare or a reverse proxy: it keeps only the hub key's fingerprint, the epoch, and the
   instance id, passes a link's frames unread (the pinned TLS runs inside them), and takes the hub's control connection
   only when the hub key signs its challenge. It believes a forwarded client address only from a connection on
@@ -270,7 +278,7 @@ never edit that tree.
 - There is exactly one hub (decision D95): the relay takes only the highest epoch, nodes refuse a lower one, and a hub
   that hears of a higher one steps down and sets its state aside under `diverged/`; nothing is merged. At no point may
   two daemons take work: a move stops the old hub's work before its last difference, and the target starts only after
-  `released`. The hub's state (`state.rs`), with secrets, the secret store's master key, the hub key, and env files,
+  `released`. The hub's state (`nypi-mesh`'s `state.rs`), with secrets, the secret store's master key, the hub key, and env files,
   goes only to `personal` machines and only over the pinned TLS link; it never appears in a log, a prompt, a tool
   result, an output, or the board, and nothing outside the NyPi home is written on the machine that receives it.
   `standby/`, `diverged/`, and `env/` are in `Protected`'s secrets. The keys
@@ -293,15 +301,18 @@ never edit that tree.
   the running channels (`notify::Outlets`, given to every notifier the hub makes), and the move flag
   (`runtime::HandingOver`, shared with every runtime the hub makes). Code on the async runtime never sleeps a thread
   or polls the disk for what this process changes: it waits on a signal (`pairing::Devices`, the conversation's
-  records) and looks at the disk only slowly, for what another process may have written.
+  records) and looks at the disk only slowly, for what another process may have written. What the hub's service starts ends with it,
+  stopped or handed over (decision D130): a task spawned for a connection or beside a link is held by the task or
+  `JoinSet` that owns it (or an `AbortOnDropHandle`), never left detached, and the channels stop on the service's own
+  token, since a move does not cancel `shutdown`; only machines' links stay open, for `LivePeers` to close.
 - Logs and stored files go through `nypi-vault` (decision D126). Append with `jsonl::append`/`append_all`, which take
   the file's one write lock for the process; never give a store a write lock of its own. A change decided from what a
   log holds (a next number, an upsert) is `Folded::append_with`. A fold's reducer is its state's `LogFold`; a log
   whose meaning is its lines is `jsonl::records` (shared snapshots); never read a log with `read_to_string` (a torn
   character loses the file). A file written whole goes through `nypi_vault::atomic` (a draft of its own, then a
   rename; `atomic::update` when read and written back), never a fixed `.tmp` name. A process's file in `run/` is a
-  `process_status::ProcessStatus` (`pid`, `started`, its own fields), changed in memory and written whole.
-- A lock that keeps two processes from doing the same round is a `round_lock::RoundLock` (decision D83), never
+  `nypi_vault::process_status::ProcessStatus` (`pid`, `started`, its own fields), changed in memory and written whole.
+- A lock that keeps two processes from doing the same round is a `nypi_vault::round_lock::RoundLock` (decision D83), never
   `flock`: a child forked while an `flock` is held keeps it until it execs.
 - No secrets in logs, prompts, or URLs. Env files are loaded into a private lookup, never exported to tool
   subprocesses, and the keys NyPi itself was started with are taken out of every subprocess the agent can start
