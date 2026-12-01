@@ -59,13 +59,9 @@ pub async fn run(mut runtime: Runtime, why: Why, json: bool) -> anyhow::Result<i
     let now = Utc::now();
     let vault = nypi_core::dmn::consolidate(&paths, runtime.settings.vault.archive_after_days, now);
     let text = nypi_core::dmn::build_prompt_with(&paths, now, &vault);
-    let (code, outcome) = crate::run_once::print_run(
-        &mut runtime,
-        Job::Sourced { text, source: PulseSource::Dmn, cause: None },
-        json,
-        false,
-    )
-    .await?;
+    let (code, outcome) =
+        crate::run_once::print_run(&mut runtime, Job::Sourced { text, source: PulseSource::Dmn, cause: None }, json)
+            .await?;
     let (mut tokens, mut cost) = (0, 0.0);
     for message in &outcome.new_messages {
         if let Message::Assistant(a) = message {

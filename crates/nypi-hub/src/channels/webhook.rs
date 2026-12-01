@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{ApprovalAsk, Channel};
+use super::Channel;
 use crate::daemon::{Port, log};
 
 pub const NAME: &str = "webhook";
@@ -290,10 +290,6 @@ impl Channel for IngestWebhookChannel {
     async fn deliver_notice(&self, _text: &str) -> bool {
         false
     }
-
-    async fn ask_approval(&self, _ask: &ApprovalAsk) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
@@ -375,7 +371,7 @@ mod tests {
         assert!(!channel.deliver_notice("x").await, "it takes things in; it reaches nobody");
 
         let faux = FauxProvider::new(vec![FauxResponse::text("Filed the article on tailnets.\n\nDone: filed it.")]);
-        let primary = crate::daemon::PrimaryStream::new(runtime(home.path(), work.path(), &faux));
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/ingest", listener.local_addr().unwrap());
         let shutdown = CancellationToken::new();

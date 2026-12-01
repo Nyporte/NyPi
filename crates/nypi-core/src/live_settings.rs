@@ -197,6 +197,8 @@ struct State {
     started: BTreeMap<&'static str, Value>,
     /// The keys the files changed since then, with what they say now.
     changed: BTreeMap<&'static str, Value>,
+    /// Everything the files said when they were last read.
+    latest: Settings,
 }
 
 pub struct LiveSettings {
@@ -214,7 +216,12 @@ impl LiveSettings {
         LiveSettings {
             paths: paths.clone(),
             cwd: cwd.to_path_buf(),
-            state: Mutex::new(State { stamp: stamp(&files), started, changed: BTreeMap::new() }),
+            state: Mutex::new(State {
+                stamp: stamp(&files),
+                started,
+                changed: BTreeMap::new(),
+                latest: settings.clone(),
+            }),
         }
     }
 
@@ -225,6 +232,16 @@ impl LiveSettings {
     /// The value the files gave `key` since the process started, when they changed it; JSON
     /// `null` when they took it out.
     pub fn changed(&self, key: &str) -> Option<Value> {
+        self.refresh().changed.get(key).cloned()
+    }
+
+    /// The settings as the files say them now, read again only when a file changed: for what a
+    /// plane decides by a setting that is no model's (the idle passes' budget).
+    pub fn settings(&self) -> Settings {
+        self.refresh().latest.clone()
+    }
+
+    fn refresh(&self) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap();
         let now = stamp(&Self::files_of(&self.paths, &self.cwd));
         if now != state.stamp {
@@ -239,9 +256,10 @@ impl LiveSettings {
                         state.changed.insert(key, current);
                     }
                 }
+                state.latest = settings;
             }
         }
-        state.changed.get(key).cloned()
+        state
     }
 
     /// What `key` says now: the files' value since they changed it, else what the process

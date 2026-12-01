@@ -172,6 +172,54 @@ pub enum FabricTransport {
     Stdio,
 }
 
+/// How a harness reaches the task's Fabric MCP endpoint: an ACP `McpServer`, in exactly the
+/// shape `session/new` takes it. Only the two shapes a node serves are here: an HTTP server
+/// (`"type": "http"`) and a command over stdio, ACP's default, which has no `type`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpServerConfig {
+    /// Streamable HTTP, with the session's token in a header.
+    Http {
+        #[serde(rename = "type")]
+        kind: HttpKind,
+        name: String,
+        url: String,
+        headers: Vec<NamedValue>,
+    },
+    /// A command (`nypi mcp-bridge`) the harness starts, with the token in its environment.
+    Stdio { name: String, command: String, args: Vec<String>, env: Vec<NamedValue> },
+}
+
+/// The `type` of an HTTP `McpServer`: always `"http"`, so that a server without it is read as
+/// a stdio one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpKind {
+    #[default]
+    #[serde(rename = "http")]
+    Http,
+}
+
+impl McpServerConfig {
+    /// As JSON, for an ACP request built as a `Value`.
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).expect("an McpServerConfig is strings only")
+    }
+}
+
+/// An HTTP header of an HTTP `McpServer`, or a variable of a stdio one's environment. Its value
+/// carries the session's token, so `Debug` leaves it out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedValue {
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for NamedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamedValue").field("name", &self.name).field("value", &"<hidden>").finish()
+    }
+}
+
 /// A JSON-RPC error for a Fabric MCP request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,7 +323,7 @@ pub enum FromNode {
     AcpOpened {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        mcp_server: Option<Value>,
+        mcp_server: Option<McpServerConfig>,
     },
     AcpOpenFailed {
         id: String,
@@ -503,7 +551,12 @@ mod tests {
         for message in [
             FromNode::AcpOpened {
                 id: "a-1".into(),
-                mcp_server: Some(json!({ "type": "http", "name": "nypi_0a1b2c3d" })),
+                mcp_server: Some(McpServerConfig::Http {
+                    kind: HttpKind::Http,
+                    name: "nypi_0a1b2c3d".into(),
+                    url: "http://127.0.0.1:4100/mcp".into(),
+                    headers: vec![],
+                }),
             },
             FromNode::AcpOpenFailed { id: "a-1".into(), reason: "agy is not installed".into() },
             FromNode::AcpRecv { id: "a-1".into(), line: "{}".into() },
@@ -522,6 +575,53 @@ mod tests {
             assert_eq!((back.id(), back.ends_call(), back.acp_id()), (None, false, Some("a-1")));
         }
         assert_eq!(serde_json::to_value(FabricTransport::Stdio).unwrap(), json!("stdio"));
+    }
+
+    /// The ACP `McpServer` a node hands back keeps the shape the node wrote as plain JSON before
+    /// it was typed, so an older hub or node on the other end reads it as it always did.
+    #[test]
+    fn a_fabric_mcp_server_keeps_acps_wire_shape() {
+        let http = McpServerConfig::Http {
+            kind: HttpKind::Http,
+            name: "nypi_0a1b2c3d".into(),
+            url: "http://127.0.0.1:4100/mcp".into(),
+            headers: vec![NamedValue { name: "Authorization".into(), value: "Bearer t0k3n".into() }],
+        };
+        let http_wire = json!({
+            "type": "http",
+            "name": "nypi_0a1b2c3d",
+            "url": "http://127.0.0.1:4100/mcp",
+            "headers": [{ "name": "Authorization", "value": "Bearer t0k3n" }],
+        });
+        let stdio = McpServerConfig::Stdio {
+            name: "nypi_0a1b2c3d".into(),
+            command: "/usr/local/bin/nypi".into(),
+            args: vec!["mcp-bridge".into(), "--url".into(), "http://127.0.0.1:4100/mcp".into()],
+            env: vec![NamedValue { name: "NYPI_FABRIC_AUTH".into(), value: "t0k3n".into() }],
+        };
+        let stdio_wire = json!({
+            "name": "nypi_0a1b2c3d",
+            "command": "/usr/local/bin/nypi",
+            "args": ["mcp-bridge", "--url", "http://127.0.0.1:4100/mcp"],
+            "env": [{ "name": "NYPI_FABRIC_AUTH", "value": "t0k3n" }],
+        });
+        for (server, wire) in [(http, http_wire), (stdio, stdio_wire)] {
+            assert_eq!(serde_json::to_value(&server).unwrap(), wire);
+            assert_eq!(server.to_value(), wire);
+            assert_eq!(serde_json::from_value::<McpServerConfig>(wire.clone()).unwrap(), server);
+            // Inside the message, as an older node sent it.
+            let opened = json!({ "type": "acp_opened", "id": "a-1", "mcp_server": wire });
+            let read = serde_json::from_value::<FromNode>(opened.clone()).unwrap();
+            assert_eq!(read, FromNode::AcpOpened { id: "a-1".into(), mcp_server: Some(server.clone()) });
+            assert_eq!(serde_json::to_value(&read).unwrap(), opened);
+            assert!(!format!("{server:?}").contains("t0k3n"), "the token stays out of Debug");
+        }
+        let bare = serde_json::from_value::<FromNode>(json!({ "type": "acp_opened", "id": "a-2" })).unwrap();
+        assert_eq!(bare, FromNode::AcpOpened { id: "a-2".into(), mcp_server: None });
+        assert_eq!(serde_json::to_value(&bare).unwrap(), json!({ "type": "acp_opened", "id": "a-2" }));
+        // Another `type` is not taken for either shape.
+        let sse = json!({ "type": "sse", "name": "x", "url": "http://127.0.0.1:1/sse", "headers": [] });
+        assert!(serde_json::from_value::<McpServerConfig>(sse).is_err());
     }
 
     #[test]

@@ -14,6 +14,16 @@ pub enum StatusKind {
 }
 
 impl StatusKind {
+    /// The kind as records name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StatusKind::Done => "done",
+            StatusKind::Blocked => "blocked",
+            StatusKind::Failed => "failed",
+            StatusKind::Continuing => "continuing",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             StatusKind::Done => "Done",

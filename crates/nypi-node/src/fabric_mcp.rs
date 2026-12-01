@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nypi_node_proto::{FabricError, FabricTransport};
+use nypi_node_proto::{FabricError, FabricTransport, HttpKind, McpServerConfig, NamedValue};
 use ring::hmac;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -100,20 +100,20 @@ impl FabricEndpoint {
 
     /// The ACP `McpServer` that reaches this endpoint under `name`: over HTTP with the token in a
     /// header, or through `bridge mcp-bridge` with the token in its environment.
-    pub fn mcp_server(&self, name: &str, transport: FabricTransport, bridge: Option<&Path>) -> Value {
+    pub fn mcp_server(&self, name: &str, transport: FabricTransport, bridge: Option<&Path>) -> McpServerConfig {
         match (transport, bridge) {
-            (FabricTransport::Stdio, Some(bridge)) => json!({
-                "name": name,
-                "command": bridge.display().to_string(),
-                "args": ["mcp-bridge", "--url", self.url],
-                "env": [{ "name": AUTH_ENV, "value": self.token }],
-            }),
-            _ => json!({
-                "type": "http",
-                "name": name,
-                "url": self.url,
-                "headers": [{ "name": "Authorization", "value": format!("Bearer {}", self.token) }],
-            }),
+            (FabricTransport::Stdio, Some(bridge)) => McpServerConfig::Stdio {
+                name: name.to_string(),
+                command: bridge.display().to_string(),
+                args: vec!["mcp-bridge".into(), "--url".into(), self.url.clone()],
+                env: vec![NamedValue { name: AUTH_ENV.into(), value: self.token.clone() }],
+            },
+            _ => McpServerConfig::Http {
+                kind: HttpKind::Http,
+                name: name.to_string(),
+                url: self.url.clone(),
+                headers: vec![NamedValue { name: "Authorization".into(), value: format!("Bearer {}", self.token) }],
+            },
         }
     }
 
@@ -490,14 +490,24 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"], "no device");
         answering.await.unwrap();
 
-        let server = endpoint.mcp_server("nypi_0a1b2c3d", FabricTransport::Http, None);
-        assert_eq!(server["type"], "http");
-        assert_eq!(server["headers"][0]["value"], format!("Bearer {token}"));
-        let bridged =
-            endpoint.mcp_server("nypi_0a1b2c3d", FabricTransport::Stdio, Some(Path::new("/usr/local/bin/nypi")));
-        assert_eq!(bridged["args"], json!(["mcp-bridge", "--url", url]));
-        assert_eq!(bridged["env"][0], json!({ "name": AUTH_ENV, "value": token }));
+        // The very JSON `session/new` took when this was built as a `Value`.
+        let server = endpoint.mcp_server("nypi_0a1b2c3d", FabricTransport::Http, None).to_value();
+        assert_eq!(
+            server,
+            json!({ "type": "http", "name": "nypi_0a1b2c3d", "url": url,
+                    "headers": [{ "name": "Authorization", "value": format!("Bearer {token}") }] })
+        );
+        let bridged = endpoint
+            .mcp_server("nypi_0a1b2c3d", FabricTransport::Stdio, Some(Path::new("/usr/local/bin/nypi")))
+            .to_value();
+        assert_eq!(
+            bridged,
+            json!({ "name": "nypi_0a1b2c3d", "command": "/usr/local/bin/nypi",
+                    "args": ["mcp-bridge", "--url", url], "env": [{ "name": AUTH_ENV, "value": token }] })
+        );
         assert!(bridged.get("type").is_none(), "stdio is the protocol's default shape");
+        // Stdio with no program to run falls back to HTTP.
+        assert_eq!(endpoint.mcp_server("nypi_0a1b2c3d", FabricTransport::Stdio, None).to_value(), server);
     }
 
     #[tokio::test]

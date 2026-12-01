@@ -21,8 +21,9 @@ use nypi_core::runtime::{RunOutcome, Runtime, RuntimeEvent};
 use nypi_core::status::StatusKind;
 use serde_json::{Value, json};
 
+use crate::channels::Channels;
 use crate::channels::telegram::api::{Access, TelegramApi};
-use crate::records::tool_summary;
+use crate::records::{HubRecord, agent_event};
 
 /// How often front ends check for stalls.
 pub const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(15);
@@ -31,9 +32,11 @@ const DESKTOP_CHARS: usize = 240;
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum Channel {
+    /// Send-only, for a process that runs no Telegram channel of its own: the chats are read
+    /// from the paired file at each notice, so one paired later is reached too.
     Telegram {
         api: TelegramApi,
-        chats: Vec<i64>,
+        access: PathBuf,
     },
     Desktop,
     /// The URL may hold a secret; it is never printed, only its host.
@@ -51,7 +54,9 @@ enum Channel {
 impl Channel {
     fn describe(&self) -> String {
         match self {
-            Channel::Telegram { chats, .. } => format!("Telegram ({} paired chat(s))", chats.len()),
+            Channel::Telegram { access, .. } => {
+                format!("Telegram ({} paired chat(s))", Access::load(access).allowed_chat_ids.len())
+            }
             Channel::Desktop => "desktop notification".into(),
             Channel::Webhook { url, format, .. } => {
                 let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("?");
@@ -62,11 +67,49 @@ impl Channel {
     }
 }
 
+/// The channels a hub runs (decision D83), which every notice of the hub is offered first. The
+/// hub makes one and hands it to every notifier it makes (decision D128); a process that runs
+/// no channel has an empty one.
+#[derive(Clone, Default)]
+pub struct Outlets(std::sync::Arc<std::sync::Mutex<Option<Channels>>>);
+
+impl Outlets {
+    /// These are the channels from now on.
+    pub fn set(&self, channels: Channels) {
+        *self.0.lock().unwrap() = Some(channels);
+    }
+
+    /// No channel runs any more (the hub stopped).
+    pub fn clear(&self) {
+        self.0.lock().unwrap().take();
+    }
+
+    fn current(&self) -> Option<Channels> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Whether a channel named `name` carries notices here.
+    fn carries(&self, name: &str) -> bool {
+        self.current().is_some_and(|channels| channels.names().contains(&name))
+    }
+
+    /// Offer `text` to the channels: those that took it.
+    async fn deliver(&self, text: &str) -> Sent {
+        let mut sent = Sent::default();
+        if let Some(channels) = self.current() {
+            sent.delivered = channels.deliver_notice(text).await.into_iter().map(str::to_string).collect();
+        }
+        sent
+    }
+}
+
 /// Sends every notice to every channel.
 pub struct Notifier {
     label: String,
-    /// The NyPi home, whose running channels (decision D83) are offered each notice first.
+    /// The NyPi home.
     home: std::path::PathBuf,
+    /// The channels the hub runs, offered each notice first.
+    outlets: Outlets,
     channels: Vec<Channel>,
     /// Channels that could not be set up, for `nypi notify test`.
     pub problems: Vec<String>,
@@ -84,19 +127,43 @@ impl Notifier {
         (!notifier.channels.is_empty()).then_some(notifier)
     }
 
+    /// The notifier of a hub's runtime: its own channels, after the channels the hub runs, which
+    /// it always has, even with no channel of its own.
+    pub fn of_hub(runtime: &Runtime, outlets: &Outlets) -> Self {
+        Self::build(&runtime.settings, &runtime.paths, &runtime.cwd, true).with_outlets(outlets)
+    }
+
+    /// No channel of its own: only those the hub runs.
+    pub fn of_outlets(paths: &Paths, outlets: Outlets) -> Self {
+        Notifier { label: String::new(), home: paths.home.clone(), outlets, channels: Vec::new(), problems: Vec::new() }
+    }
+
+    /// Offer each notice to the channels the hub runs first.
+    pub fn with_outlets(mut self, outlets: &Outlets) -> Self {
+        self.outlets = outlets.clone();
+        self
+    }
+
+    /// Whether a notice has anywhere to go.
+    pub fn reaches_anything(&self) -> bool {
+        !self.channels.is_empty() || self.outlets.current().is_some()
+    }
+
     /// Every channel that could be set up, and what went wrong with the others.
     pub fn build(settings: &Settings, paths: &Paths, cwd: &Path, telegram: bool) -> Self {
         let place = place(cwd);
         let mut notifier = Notifier {
             label: format!("{} · {place}", settings.agent_name),
             home: paths.home.clone(),
+            outlets: Outlets::default(),
             channels: Vec::new(),
             problems: Vec::new(),
         };
         if telegram && settings.notify.telegram {
-            let chats: Vec<i64> = Access::load(&paths.telegram_access()).allowed_chat_ids.into_iter().collect();
+            let access = paths.telegram_access();
+            let paired = !Access::load(&access).allowed_chat_ids.is_empty();
             match TelegramApi::from_settings(paths, settings) {
-                Ok(Some(api)) if !chats.is_empty() => notifier.channels.push(Channel::Telegram { api, chats }),
+                Ok(Some(api)) if paired => notifier.channels.push(Channel::Telegram { api, access }),
                 Ok(Some(_)) => notifier.problems.push("Telegram: no chat is paired yet (run nypi telegram)".into()),
                 Ok(None) => notifier
                     .problems
@@ -131,8 +198,17 @@ impl Notifier {
         notifier
     }
 
+    /// Where a notice goes: the channels the hub runs, then the notifier's own.
     pub fn channels(&self) -> Vec<String> {
-        self.channels.iter().map(Channel::describe).collect()
+        let running = self.outlets.current().map(|channels| channels.names()).unwrap_or_default();
+        let running = running.into_iter().filter(|name| *name != "webhook").map(str::to_string);
+        running.chain(self.own().map(Channel::describe)).collect()
+    }
+
+    /// The notifier's own channels, without a Telegram the hub's channel already carries.
+    fn own(&self) -> impl Iterator<Item = &Channel> {
+        let telegram_runs = self.outlets.carries(crate::channels::telegram::NAME);
+        self.channels.iter().filter(move |channel| !(telegram_runs && matches!(channel, Channel::Telegram { .. })))
     }
 
     /// Send `text` everywhere. Returns one message per channel that failed; callers that run
@@ -143,13 +219,14 @@ impl Notifier {
 
     /// Send `text` everywhere and say which channels took it.
     pub async fn send_all(&self, text: &str) -> Sent {
-        // The channels the daemon runs first; what one of them carried is not sent again on
-        // that service from here.
-        let mut sent = through_channels(&self.home, &format!("[{}] {text}", self.label)).await;
-        for channel in &self.channels {
-            if matches!(channel, Channel::Telegram { .. }) && sent.delivered.iter().any(|name| name == "telegram") {
-                continue;
-            }
+        // The channels the hub runs first; the hub's Telegram channel is the one that reaches
+        // Telegram there, never a second, send-only one.
+        let labelled = match self.label.is_empty() {
+            true => text.to_string(),
+            false => format!("[{}] {text}", self.label),
+        };
+        let mut sent = self.outlets.deliver(&labelled).await;
+        for channel in self.own() {
             match tokio::time::timeout(SEND_TIMEOUT, self.send_one(channel, text))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
@@ -164,11 +241,11 @@ impl Notifier {
     async fn send_one(&self, channel: &Channel, text: &str) -> anyhow::Result<()> {
         let title = format!("NyPi · {}", self.label);
         match channel {
-            Channel::Telegram { api, chats } => {
+            Channel::Telegram { api, access } => {
                 // One chat taking it is a delivery; the error is the last chat's that did not.
                 let (mut reached, mut problem) = (false, None);
-                for chat in chats {
-                    match api.try_send_text(*chat, &format!("[{}] {text}", self.label)).await {
+                for chat in Access::load(access).allowed_chat_ids {
+                    match api.try_send_text(chat, &format!("[{}] {text}", self.label)).await {
                         Ok(()) => reached = true,
                         Err(error) => problem = Some(error),
                     }
@@ -395,38 +472,25 @@ pub async fn post(paths: &Paths, notifier: Option<&Notifier>, notice: Notice<'_>
     }
     let sent = match notifier {
         Some(notifier) => notifier.send_all(notice.text).await,
-        None => through_channels(&paths.home, notice.text).await,
+        // Nowhere to send it from here: it waits in the outbox for a process that has.
+        None => Sent::default(),
     };
     if let Some(id) = &id
-        && (notifier.is_some() || !sent.delivered.is_empty())
+        && (!sent.delivered.is_empty() || !sent.failed.is_empty())
     {
         let _ = outbox.record_attempt(id, sent.delivered, sent.failed.clone());
     }
     sent.failed
 }
 
-/// Offer `text` to the channels the daemon of `home` runs (decision D83): those that took it.
-async fn through_channels(home: &Path, text: &str) -> Sent {
-    let mut sent = Sent::default();
-    if let Some(channels) = crate::channels::running_for(home) {
-        sent.delivered = channels.deliver_notice(text).await.into_iter().map(str::to_string).collect();
-    }
-    sent
-}
-
 /// Send the open notices that are due again. Returns how many a channel took this time.
 pub async fn flush(paths: &Paths, notifier: Option<&Notifier>) -> usize {
-    if notifier.is_none() && crate::channels::running_for(&paths.home).is_none() {
-        return 0;
-    }
+    let Some(notifier) = notifier.filter(|notifier| notifier.reaches_anything()) else { return 0 };
     let outbox = Outbox::new(paths.outbox());
     let now = chrono::Utc::now();
     let mut reached = 0;
     for notice in outbox.open().into_iter().filter(|n| n.retry_due(now)) {
-        let sent = match notifier {
-            Some(notifier) => notifier.send_all(&notice.text).await,
-            None => through_channels(&paths.home, &notice.text).await,
-        };
+        let sent = notifier.send_all(&notice.text).await;
         reached += usize::from(!sent.delivered.is_empty());
         let _ = outbox.record_attempt(&notice.id, sent.delivered, sent.failed);
     }
@@ -559,15 +623,14 @@ impl Progress {
     }
 
     /// The same, from a record of a thread (the hub watches every run this way).
-    pub fn observe_record(&mut self, record: &Value) {
+    pub fn observe_record(&mut self, record: &HubRecord) {
         self.moved();
-        let call = record["call_id"].as_str().unwrap_or_default();
-        match record["type"].as_str() {
-            Some("tool_execution_start") => {
-                self.tool_started(call, record["tool_name"].as_str().unwrap_or("?"), &record["arguments"])
+        match agent_event(record) {
+            Some(AgentEvent::ToolExecutionStart { call_id, tool_name, arguments }) => {
+                self.tool_started(call_id, tool_name, arguments)
             }
-            Some("tool_execution_end") => {
-                self.running.remove(call);
+            Some(AgentEvent::ToolExecutionEnd { call_id, .. }) => {
+                self.running.remove(call_id);
             }
             _ => {}
         }
@@ -579,7 +642,7 @@ impl Progress {
     }
 
     fn tool_started(&mut self, call: &str, tool: &str, arguments: &Value) {
-        let summary: String = tool_summary(tool, arguments).chars().take(120).collect();
+        let summary: String = crate::records::tool_line(tool, arguments).chars().take(120).collect();
         self.running.insert(call.to_string(), (format!("{tool} {summary}"), Instant::now()));
     }
 

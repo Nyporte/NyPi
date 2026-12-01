@@ -1,44 +1,61 @@
 //! The records a thread sends that are built from the runtime's own values: a run's records and
 //! its end, approvals, alerts, memory hints, and a prompt that is not the user's words. The
-//! shell, both kinds of planes behind it, and the daemon's pump build them here, so a record has
-//! one shape on every path (decision D123).
+//! shell, both kinds of planes behind it, and the daemon's pump build them here, as typed
+//! records (decision D128), so a record has one shape on every path (decision D123).
 
 use nypi_ai::{Message, StopReason};
 use nypi_core::inspector::{Alert, ApprovalRequest};
 use nypi_core::pulse::{Pulse, PulsePayload};
 use nypi_core::runtime::{RunOutcome, RuntimeEvent};
-use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::protocol::Sourced;
+use crate::records::{
+    AlertLevel, AlertRecord, ApprovalAsked, FromHub, HubRecord, MemoryHint, RunEvent, Settled, SourcedPrompt, Status,
+    Usage,
+};
 
 /// A prompt that is not the user's own words is about to run: where it came from, and its text.
-pub(crate) fn sourced_record(sourced: &Sourced) -> Value {
-    json!({ "type": "sourced_prompt", "origin": sourced.origin, "source": sourced.source, "text": sourced.text })
+pub(crate) fn sourced_record(sourced: &Sourced) -> HubRecord {
+    FromHub::SourcedPrompt(SourcedPrompt {
+        origin: sourced.origin.clone(),
+        source: serde_json::to_value(&sourced.source).unwrap_or_default(),
+        text: sourced.text.clone(),
+    })
+    .record()
 }
 
-/// How a run ended, as the record every front end and the daemon read.
-pub(crate) fn settled_record(result: &Result<RunOutcome, String>) -> Value {
+/// How a run ended, as every front end and the daemon read it.
+pub(crate) fn settled(result: &Result<RunOutcome, String>) -> Settled {
     match result {
-        Ok(outcome) => json!({
-            "type": "agent_settled",
+        Ok(outcome) => Settled {
             // What the run cost, for whoever accounts for it (an idle pass has a daily budget).
-            "usage": usage_of(outcome),
-            "aborted": outcome.final_stop == Some(StopReason::Aborted),
-            "status": outcome.status,
-            "pulse": outcome.pulse,
-            "citations": outcome.citations,
+            usage: Some(usage_of(outcome)),
+            aborted: outcome.final_stop == Some(StopReason::Aborted),
+            status: Some(Status {
+                kind: outcome.status.kind.as_str().to_string(),
+                text: outcome.status.text.clone(),
+                synthesized: outcome.status.synthesized,
+            }),
+            pulse: Some(outcome.pulse.0.clone()),
+            citations: serde_json::to_value(&outcome.citations).ok(),
             // Beyond Pi's record: the reply and its task, for clients that only want the result.
-            "answer": outcome.answer,
-            "task": outcome.task,
-            "sources": outcome.citations.footer(),
-        }),
-        Err(error) => json!({ "type": "agent_settled", "aborted": false, "error": error }),
+            answer: Some(outcome.answer.clone()),
+            task: outcome.task.as_ref().map(|task| task.0.clone()),
+            sources: outcome.citations.footer(),
+            ..Settled::default()
+        },
+        Err(error) => Settled { error: Some(error.clone()), ..Settled::default() },
     }
 }
 
+/// The record of a run's end.
+pub(crate) fn settled_record(result: &Result<RunOutcome, String>) -> HubRecord {
+    FromHub::AgentSettled(settled(result)).record()
+}
+
 /// Tokens and cost of a run's own messages.
-fn usage_of(outcome: &RunOutcome) -> Value {
+pub fn usage_of(outcome: &RunOutcome) -> Usage {
     let (mut tokens, mut cost) = (0u64, 0.0);
     for message in &outcome.new_messages {
         if let Message::Assistant(reply) = message {
@@ -46,41 +63,55 @@ fn usage_of(outcome: &RunOutcome) -> Value {
             cost += reply.usage.cost.total;
         }
     }
-    json!({ "tokens": tokens, "cost": cost })
+    Usage { tokens, cost }
 }
 
-pub(crate) fn event_record(event: &RuntimeEvent) -> Value {
+/// A run's event as the record interfaces read.
+pub(crate) fn event_record(event: RuntimeEvent) -> HubRecord {
     match event {
-        RuntimeEvent::Agent { event } => serde_json::to_value(event).unwrap_or(Value::Null),
-        RuntimeEvent::Alert { alert } => alert_record(alert),
-        RuntimeEvent::CompactionStart { reason } => json!({ "type": "compaction_start", "reason": reason }),
+        RuntimeEvent::Agent { event } => FromHub::Event(RunEvent::Agent(event)).record(),
+        RuntimeEvent::Alert { alert } => alert_record(&alert),
+        RuntimeEvent::CompactionStart { reason } => FromHub::CompactionStart { reason }.record(),
         RuntimeEvent::CompactionEnd { tokens_before, error } => {
-            json!({ "type": "compaction_end", "tokensBefore": tokens_before, "error": error })
+            FromHub::CompactionEnd { tokens_before, error }.record()
         }
         // Already in the shape of Pi's session events.
-        RuntimeEvent::Retry { notice } => serde_json::to_value(notice).unwrap_or(Value::Null),
+        RuntimeEvent::Retry { notice } => FromHub::Event(RunEvent::Retry(notice)).record(),
     }
 }
 
-pub(crate) fn hint_record(pulse: &Pulse) -> Value {
+pub(crate) fn hint_record(pulse: &Pulse) -> HubRecord {
     let memories = match &pulse.payload {
-        PulsePayload::MemoryHint { memories } => json!(memories),
-        _ => json!([]),
+        PulsePayload::MemoryHint { memories } => memories
+            .iter()
+            .filter_map(|memory| serde_json::from_value(serde_json::to_value(memory).ok()?).ok())
+            .collect(),
+        _ => Vec::new(),
     };
-    json!({ "type": "memory_hint", "pulse": pulse.id, "memories": memories })
+    FromHub::MemoryHint(MemoryHint { pulse: pulse.id.0.clone(), memories }).record()
 }
 
 /// An approval request as every interface and channel receives it. `listened` says the board
 /// shows it too, so a hub with nobody attached need not deny it at once.
-pub(crate) fn approval_record(request: &ApprovalRequest) -> Value {
-    json!({
-        "type": "approval_request", "id": request.id, "tool": request.tool, "summary": request.summary,
-        "reason": request.reason, "listened": request.listened,
+pub(crate) fn approval_record(request: &ApprovalRequest) -> HubRecord {
+    FromHub::ApprovalRequest(ApprovalAsked {
+        id: request.id.clone(),
+        tool: request.tool.clone(),
+        summary: request.summary.clone(),
+        reason: request.reason.clone(),
+        listened: request.listened,
     })
+    .record()
 }
 
-pub(crate) fn alert_record(alert: &Alert) -> Value {
-    json!({ "type": "alert", "level": alert.level, "message": alert.message, "at": alert.at })
+pub(crate) fn alert_record(alert: &Alert) -> HubRecord {
+    use nypi_core::inspector::AlertLevel as Level;
+    let level = match alert.level {
+        Level::Notice => AlertLevel::Notice,
+        Level::Warning => AlertLevel::Warning,
+        Level::Error => AlertLevel::Error,
+    };
+    FromHub::Alert(AlertRecord { level, message: alert.message.clone(), at: alert.at.clone() }).record()
 }
 
 /// Receive from an optional alert channel; pends forever when there is none.

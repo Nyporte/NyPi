@@ -87,20 +87,82 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     write_private(path, &serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?)
 }
 
+/// How long a write of the devices folder waits for another process's before it is refused.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What this process's writers of one devices folder share (decision D128): the turn they take,
+/// and a signal for whoever waits on what a write changed (a join's answer, a browser's request,
+/// a removal). Held while used, and gone with its last holder (`SharedByKey`, decision D124).
+pub struct Devices {
+    turn: std::sync::Mutex<()>,
+    changed: tokio::sync::Notify,
+}
+
+static DEVICES: nypi_vault::shared::SharedByKey<std::path::PathBuf, Devices> = nypi_vault::shared::SharedByKey::new();
+
+fn devices_folder(paths: &Paths) -> std::path::PathBuf {
+    paths.peers().parent().map(Path::to_path_buf).unwrap_or_else(|| paths.home.clone())
+}
+
+impl Devices {
+    /// This process's handle on `paths`' devices folder, to wait on its changes.
+    pub fn of(paths: &Paths) -> std::sync::Arc<Devices> {
+        DEVICES.get_or_insert_with(devices_folder(paths), || Devices {
+            turn: std::sync::Mutex::new(()),
+            changed: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// The next change a writer of this process makes. Made before looking, so a change between
+    /// the look and the wait is not missed.
+    pub fn next_change(&self) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut changed = Box::pin(self.changed.notified());
+        changed.as_mut().enable();
+        changed
+    }
+
+    /// Wait for `change`, or `fallback` at most: another process may have written the folder,
+    /// and only a look tells.
+    pub async fn wait(change: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>, fallback: std::time::Duration) {
+        tokio::select! {
+            _ = change => {}
+            _ = tokio::time::sleep(fallback) => {}
+        }
+    }
+}
+
 /// Run `change` with the devices folder's lock held, so the daemon, the board, and a command
-/// answering a request never write the same file at once (a record lock, decision D83).
-fn locked<T>(paths: &Paths, change: impl FnOnce() -> T) -> T {
+/// answering a request never write the same file at once, and tell this process's waiters it
+/// changed. The writers of this process take turns (a mutex, no spinning); between processes
+/// a record lock is tried until `LOCK_WAIT` (decision D83). Blocking: a caller on the async
+/// runtime runs it through `blocking`. A write that cannot have the lock in time is refused,
+/// never made without it.
+fn locked<T>(paths: &Paths, change: impl FnOnce() -> T) -> Result<T, String> {
+    let devices = Devices::of(paths);
+    let _turn = devices.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file = paths.peers().with_file_name("devices.lock");
     let started = std::time::Instant::now();
-    loop {
-        if let Some(_held) = crate::round_lock::RoundLock::try_take(&file) {
-            return change();
+    let held = loop {
+        if let Some(held) = crate::round_lock::RoundLock::try_take(&file) {
+            break held;
         }
-        if started.elapsed() > std::time::Duration::from_secs(3) {
-            // A holder that hangs must not stop the user's answer: write without it.
-            return change();
+        if started.elapsed() > LOCK_WAIT {
+            return Err("the devices folder is locked by another NyPi process; try again".into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let changed = change();
+    drop(held);
+    devices.changed.notify_waiters();
+    Ok(changed)
+}
+
+/// Run a write of the devices folder off the async runtime's workers: it may wait for another
+/// process's lock.
+pub async fn blocking<T: Send + 'static>(write: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(write).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
 }
 
@@ -129,7 +191,7 @@ impl Peers {
     /// Admit the machine or browser whose key (or session hash) is `key`. A key already admitted
     /// keeps what it was admitted as; a name another key holds is refused.
     pub fn add(&self, key: &str, peer: Peer) -> Result<Peer, String> {
-        locked(&self.paths, || {
+        locked(&self.paths, || -> Result<Peer, String> {
             let mut all = self.list();
             if let Some(known) = all.get(key) {
                 return Ok(known.clone());
@@ -144,7 +206,7 @@ impl Peers {
             all.insert(key.to_string(), peer.clone());
             write_json(&self.path, &all).map_err(|error| format!("the register was not written: {error}"))?;
             Ok(peer)
-        })
+        })?
     }
 
     /// Forget the machine or browser named `name`. Returns how many entries went.
@@ -158,6 +220,7 @@ impl Peers {
             }
             Ok(before - all.len())
         })
+        .map_err(std::io::Error::other)?
     }
 
     /// Forget the key `key` (a machine leaving by itself).
@@ -170,6 +233,7 @@ impl Peers {
             }
             Ok(gone)
         })
+        .map_err(std::io::Error::other)?
     }
 }
 
@@ -250,7 +314,8 @@ pub fn invite(paths: &Paths, name: &str, trust: Trust, expires: chrono::Duration
         });
         write_json(&paths.pairing(), &invites)?;
         Ok(())
-    })?;
+    })
+    .map_err(anyhow::Error::msg)??;
     Ok(code)
 }
 
@@ -266,6 +331,8 @@ pub fn redeem(paths: &Paths, code: &str) -> Option<(String, Trust)> {
         write_json(&paths.pairing(), &rest).ok()?;
         Some((used.name, used.trust))
     })
+    .ok()
+    .flatten()
 }
 
 /// A join request (decision D93), as the places that answer it show it.
@@ -420,6 +487,7 @@ pub fn open_request(paths: &Paths, new: NewRequest) -> Result<JoinRequest, Refus
             .map_err(|error| Refusal { reason: format!("the request was not recorded: {error}"), tell_user: false })?;
         Ok(request)
     })
+    .map_err(|reason| Refusal { reason, tell_user: false })?
 }
 
 /// Requests waiting for an answer.
@@ -462,7 +530,7 @@ pub fn answer(paths: &Paths, code: &str, answer: JoinAnswer) -> Result<JoinReque
         let answered = request.clone();
         write_json(&paths.join_requests(), &file).map_err(|error| format!("the answer was not recorded: {error}"))?;
         Ok(answered)
-    })
+    })?
 }
 
 /// Browsers' requests nobody was told of yet, now marked as told.
@@ -480,6 +548,7 @@ pub fn untold(paths: &Paths) -> Vec<JoinRequest> {
         }
         told
     })
+    .unwrap_or_default()
 }
 
 /// The register's key for a browser session: the SHA-256 of its cookie, so the register holds
@@ -520,6 +589,7 @@ pub fn forget_request(paths: &Paths, id: &str) {
         file.requests.retain(|request| request.id != id);
         let _ = write_json(&paths.join_requests(), &file);
     })
+    .ok();
 }
 
 /// What a link is for, in its first line.

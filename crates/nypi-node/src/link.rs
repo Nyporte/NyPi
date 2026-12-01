@@ -1,8 +1,11 @@
 //! A node on a link (docs/devices.md section 7): the node says who it is and what it offers,
 //! then takes the hub's calls, carries them out side by side, and says what became of each.
-//! One message is one line of JSON, in both directions, no longer than `MAX_LINE`. The link is any pair of byte streams:
-//! a Unix socket today, forwarded over SSH from another computer; an encrypted connection of
-//! its own once devices are paired.
+//! One message is one line of JSON, in both directions, no longer than `MAX_LINE`. The link is
+//! any pair of byte streams: the hub's local socket, or a paired machine's link, directly or
+//! through the relay. A device may move to a new link at any time (a relay link replaced by a
+//! direct one), so everything but a pong (an answer about the link itself) is said on whichever
+//! link is up when it is said: a call's messages, an ACP session's, and the answers to `update`
+//! and `read_place_context`.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -97,18 +100,22 @@ where
             }
             ToNode::Cancel { id } => node.cancel(&id),
             ToNode::Ack { id } => node.ack(&id),
+            // A pong is about this link, so it goes back on this one.
             ToNode::Ping => {
                 let _ = events.send(FromNode::Pong);
             }
             ToNode::Hub { epoch, direct } => node.hub_said(epoch, direct),
+            // Answers go to whichever link is up when they are ready, as a call's messages do:
+            // the hub keeps the question on its register, so a link that replaced this one
+            // (relay to direct) still finds who asked.
             ToNode::Update { id, version } => {
-                let (node, events) = (node.clone(), events.clone());
+                let node = node.clone();
                 tokio::spawn(async move {
                     let (ok, message) = match node.update(version).await {
                         Ok(message) => (true, message),
                         Err(message) => (false, message),
                     };
-                    let _ = events.send(FromNode::Updated { id, ok, message });
+                    tell(&node, FromNode::Updated { id, ok, message });
                 });
             }
             ToNode::AcpOpen { id, agent, cwd, task, fabric_server_name, fabric_transport } => {
@@ -141,9 +148,10 @@ where
             }
             ToNode::ReadPlaceContext { id, folder } => {
                 // Reading files may take a moment; the link goes on meanwhile.
-                let (node, events) = (node.clone(), events.clone());
+                let node = node.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = events.send(FromNode::PlaceContext { id, context: node.place_context(&folder) });
+                    let context = node.place_context(&folder);
+                    tell(&node, FromNode::PlaceContext { id, context });
                 });
             }
         }
@@ -407,6 +415,48 @@ mod tests {
         assert!(node.unacknowledged().is_empty(), "acknowledged, it is let go");
     }
 
+    /// The device moves to a new link while it answers a question asked on the old one (a relay
+    /// link replaced by a direct one): the answer goes out on the new link, where the hub still
+    /// waits for it, not into the old one's dead channel.
+    #[tokio::test]
+    async fn an_answer_to_a_question_asked_on_an_old_link_goes_out_on_the_new_one() {
+        let node = Arc::new(Node::this_computer().named("laptop"));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        node.on_update(Arc::new(move |version| {
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(format!("{} in place", version.unwrap_or_default()))
+            })
+        }));
+        let link = |node: &Arc<Node>| {
+            let (hub, device) = tokio::io::duplex(1 << 16);
+            let (read, write) = tokio::io::split(device);
+            tokio::spawn(serve_with_lease(node.clone(), read, write, Duration::from_secs(10)));
+            let (from_node, to_node) = tokio::io::split(hub);
+            (to_node, BufReader::new(from_node).lines())
+        };
+        async fn next(heard: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>) -> FromNode {
+            let line = tokio::time::timeout(Duration::from_secs(5), heard.next_line()).await.unwrap();
+            serde_json::from_str::<FromNode>(&line.unwrap().unwrap()).unwrap()
+        }
+        let say = |message: ToNode| format!("{}\n", serde_json::to_string(&message).unwrap());
+
+        let (mut old_to, mut old_heard) = link(&node);
+        assert!(matches!(next(&mut old_heard).await, FromNode::Hello { .. }));
+        let update = ToNode::Update { id: "u-1".into(), version: Some("v0.9.0".into()) };
+        old_to.write_all(say(update).as_bytes()).await.unwrap();
+        // The old link is still open, only no longer the one in use.
+        let (_new_to, mut new_heard) = link(&node);
+        assert!(matches!(next(&mut new_heard).await, FromNode::Hello { .. }));
+        release.notify_one();
+        let answer = FromNode::Updated { id: "u-1".into(), ok: true, message: "v0.9.0 in place".into() };
+        assert_eq!(next(&mut new_heard).await, answer, "the answer goes out on the new link");
+        old_to.write_all(say(ToNode::Ping).as_bytes()).await.unwrap();
+        assert_eq!(next(&mut old_heard).await, FromNode::Pong, "and not on the old one, which only pongs");
+    }
+
     /// A harness played in memory: it answers each line with `echo: <line>`, and says when it was
     /// stopped.
     struct EchoHost {
@@ -483,6 +533,7 @@ mod tests {
         );
         say(&mut to_node, open("a-1", "echo")).await;
         let FromNode::AcpOpened { id, mcp_server: Some(server) } = next(&mut heard).await else { panic!("opened") };
+        let server = server.to_value();
         assert_eq!((id.as_str(), server["name"].as_str()), ("a-1", Some("nypi_0a1b2c3d")));
         say(&mut to_node, ToNode::AcpSend { id: "a-1".into(), line: "{\"jsonrpc\":\"2.0\"}".into() }).await;
         assert_eq!(

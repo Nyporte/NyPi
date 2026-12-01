@@ -7,15 +7,16 @@
 use std::io::{BufRead, Write};
 
 use nypi_core::runtime::Runtime;
-use serde_json::Value;
 use tokio::sync::mpsc;
+
+use crate::records::Outgoing;
 
 /// Room for a `get_tree` record of a session hundreds of thousands of entries long.
 const WRITER_STACK: usize = 256 << 20;
 
 /// Read commands from stdin and write records to stdout until stdin closes.
 pub async fn run(runtime: Runtime) -> anyhow::Result<()> {
-    let (out, mut records) = mpsc::unbounded_channel::<Value>();
+    let (out, mut records) = mpsc::unbounded_channel::<Outgoing>();
     // Writing and freeing a record recurse through it, and a `get_tree` record nests as deep as
     // the session is long, so the writer gets a stack that holds very long sessions.
     let writer = std::thread::Builder::new().name("rpc-writer".into()).stack_size(WRITER_STACK).spawn(move || {
@@ -23,7 +24,7 @@ pub async fn run(runtime: Runtime) -> anyhow::Result<()> {
         while let Some(record) = records.blocking_recv() {
             let mut lock = stdout.lock();
             // One record per line; stdout carries nothing else in this mode.
-            if writeln!(lock, "{record}").and_then(|_| lock.flush()).is_err() {
+            if writeln!(lock, "{}", record.line()).and_then(|_| lock.flush()).is_err() {
                 return;
             }
         }
@@ -34,7 +35,7 @@ pub async fn run(runtime: Runtime) -> anyhow::Result<()> {
 }
 
 /// The protocol loop, separated from stdio so tests can drive it.
-pub async fn serve(runtime: Runtime, commands: mpsc::UnboundedReceiver<String>, out: mpsc::UnboundedSender<Value>) {
+pub async fn serve(runtime: Runtime, commands: mpsc::UnboundedReceiver<String>, out: mpsc::UnboundedSender<Outgoing>) {
     crate::shell::worker_only::serve(runtime, commands, out, "rpc", Vec::new()).await;
 }
 
@@ -72,7 +73,7 @@ mod tests {
     use nypi_ai::{Message, text_of};
     use nypi_core::config::Paths;
     use nypi_core::runtime::{RuntimeOptions, SessionMode};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     async fn next_of(records: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Value {
         loop {
@@ -105,7 +106,7 @@ mod tests {
         std::fs::write(home.path().join("settings.json"), r#"{ "enforceStatusLine": false }"#).unwrap();
         let faux = FauxProvider::new(vec![FauxResponse::text("Hello.")]);
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
         let send = |v: Value| commands.send(v.to_string()).unwrap();
 
@@ -168,7 +169,7 @@ mod tests {
         std::fs::write(home.path().join("settings.json"), r#"{ "enforceStatusLine": false }"#).unwrap();
         let faux = FauxProvider::new(vec![FauxResponse::text("One."), FauxResponse::text("Two.")]);
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
         let send = |v: Value| commands.send(v.to_string()).unwrap();
         for prompt in ["first", "second"] {
@@ -215,7 +216,7 @@ mod tests {
         std::fs::write(home.path().join("settings.json"), r#"{ "enforceStatusLine": false }"#).unwrap();
         let faux = FauxProvider::new(vec![FauxResponse::text("Seen.")]);
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
         let send = |v: Value| commands.send(v.to_string()).unwrap();
 
@@ -248,7 +249,7 @@ mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let faux = FauxProvider::new(vec![]);
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
         commands.send(json!({ "id": "b", "type": "bash", "command": "sleep 30" }).to_string()).unwrap();
         commands.send(json!({ "id": "a", "type": "abort_bash" }).to_string()).unwrap();
@@ -267,7 +268,7 @@ mod tests {
         std::fs::write(home.path().join("settings.json"), r#"{ "retry": { "baseDelayMs": 60000 } }"#).unwrap();
         let faux = FauxProvider::new(vec![FauxResponse::error("Request failed: error sending request for url (x)")]);
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
         commands.send(json!({ "type": "prompt", "message": "hi" }).to_string()).unwrap();
         next_of(&mut records, "auto_retry_start").await;
@@ -305,7 +306,7 @@ mod tests {
         })
         .unwrap();
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let _server = tokio::spawn(serve(runtime, input, out));
         commands.send(json!({ "type": "typing", "text": "can you book the dentist?" }).to_string()).unwrap();
         let hint = next_of(&mut records, "memory_hint").await;
@@ -331,7 +332,7 @@ mod tests {
         })
         .unwrap();
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(runtime, input, out));
         let send = |v: Value| commands.send(v.to_string()).unwrap();
 
@@ -386,7 +387,7 @@ mod tests {
         let (board, mut shown) = mpsc::unbounded_channel();
         inspector.set_approval_listener(Some(board));
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(runtime, input, out));
         commands.send(json!({ "type": "prompt", "message": "push it" }).to_string()).unwrap();
         let request = next_of(&mut records, "approval_request").await;
@@ -435,8 +436,9 @@ mod sourced_tests {
         .unwrap();
         let ledger = nypi_core::ledger::Ledger::new(paths.ledger());
         let (commands, input) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve_as(runtime, input, out, "hub", Vec::new()));
+        use serde_json::Value;
         let send = |v: Value| commands.send(v.to_string()).unwrap();
         async fn next_of(records: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Value {
             loop {

@@ -284,11 +284,14 @@ async fn upnp(port: u16, client: IpAddr) -> Option<u16> {
 
 /// Map `port` on the router, NAT-PMP first, then UPnP-IGD.
 pub async fn map_port(port: u16) -> Option<u16> {
-    if let Some(router) = gateway() {
-        let mapped = tokio::task::spawn_blocking(move || nat_pmp(SocketAddr::new(IpAddr::V4(router), 5351), port));
-        if let Ok(Some(mapped)) = mapped.await {
-            return Some(mapped);
-        }
+    // Finding the router runs a program (`/sbin/route`) and the NAT-PMP exchange waits on the
+    // network: both off the runtime's workers.
+    let mapped = tokio::task::spawn_blocking(move || {
+        let router = gateway()?;
+        nat_pmp(SocketAddr::new(IpAddr::V4(router), 5351), port)
+    });
+    if let Ok(Some(mapped)) = mapped.await {
+        return Some(mapped);
     }
     let client = interfaces().into_iter().find(|i| i.address.is_ipv4() && worth_offering(i.address))?.address;
     upnp(port, client).await

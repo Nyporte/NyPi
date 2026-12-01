@@ -28,8 +28,8 @@ never edit that tree.
 - Layering: `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-board` <- `nypi-cli`.
   Never depend rightward. `nypi-eval` (the offline benchmark, decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
   and below, and only `nypi-cli` depends on it. `nypi-hub-proto` (what an interface and the hub exchange: the
-  ambient focus, roles, task summaries; serde only, decision D79) is used by `nypi-hub` and `nypi-board` and
-  depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
+  ambient focus, roles, task summaries, and every record the hub sends, typed; serde only, decisions D79, D128) is
+  used by `nypi-hub`, `nypi-board`, and `nypi-cli` and depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
   registry, the secret store, and the append-only logs, locks, and whole-file writes they are built on); it knows
   nothing of the runtime and depends on no NyPi crate (decision D126): no model call, no tool. The stores name an
   embedding source by `nypi_vault::embed::Embed` (implemented in `nypi_core::embedding`), rank by one blend
@@ -175,7 +175,13 @@ never edit that tree.
   response envelopes, approvals, alerts and hints, drafts, join answers, slash commands' outcome, reflections, and
   the queue of sourced prompts are handled in `shell/mod.rs` once. What depends on the planes goes behind the
   `Planes` trait (`worker_only.rs`, `three_planes.rs`); never give one kind of planes a loop of its own again, and
-  keep `shell::tests` sending both kinds the shell's commands.
+  keep `shell::tests` sending both kinds the shell's commands. Records are typed (decision D128): the shell emits
+  `nypi_hub_proto::Record`s (`records::HubRecord`), in-process readers match on them, and a record is serialized
+  once, where it leaves (`records::Outgoing::line`); never build a record as a `json!` value, re-parse a line inside
+  the process, or match on a record's type by its text. A new record is a `FromHub` variant with a wire-shape test.
+  What the Principal decides of a prompt that is not the user's words is `principal::handed`, never the shell's.
+  `nypi-cli` reads records once at the link and follows them through one `Conversation` for the terminal and the
+  full-screen UI; never give an interface its own copy of that state, and reach the hub through `Link::reach`.
 - The hub holds one conversation (`PrimaryStream`, nypi-hub/src/daemon/primary.rs, decision D79). Do not key
   conversations by folder again: where work is done is the focus of the message (`Focus`), and a call that goes to
   another folder or device is judged for where it goes (`Place::judged`, the Inspector's router) and carried out
@@ -262,7 +268,12 @@ never edit that tree.
   global flags. The user's service folders (`~/Library/LaunchAgents`, `~/.config/systemd/user`) are in `Protected`.
 - What the runtimes of one process share by a home or a path (a lock, an open store, a connection) is held through
   `nypi_core::shared::SharedByKey` and goes with its last holder (decision D124); never add a process-wide table that
-  keeps an entry for every home or file it ever saw. A static is for what never changes once made.
+  keeps an entry for every home or file it ever saw. A static is for what never changes once made. What one hub owns
+  is handed to what needs it, never registered for the process (decision D128): the admin runner (`protocol::Admin`),
+  the running channels (`notify::Outlets`, given to every notifier the hub makes), and the move flag
+  (`runtime::HandingOver`, shared with every runtime the hub makes). Code on the async runtime never sleeps a thread
+  or polls the disk for what this process changes: it waits on a signal (`pairing::Devices`, the conversation's
+  records) and looks at the disk only slowly, for what another process may have written.
 - Logs and stored files go through `nypi-vault` (decision D126). Append with `jsonl::append`/`append_all`, which take
   the file's one write lock for the process; never give a store a write lock of its own. A change decided from what a
   log holds (a next number, an upsert) is `Folded::append_with`. A fold's reducer is its state's `LogFold`; a log

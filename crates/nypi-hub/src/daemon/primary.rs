@@ -34,14 +34,15 @@ pub(crate) struct PrimaryStream {
 }
 
 impl PrimaryStream {
-    /// Open the conversation on `runtime`, which holds it for as long as the hub runs.
-    pub(crate) fn new(runtime: Runtime) -> Arc<Self> {
+    /// Open the conversation on `runtime`, which holds it for as long as the hub runs; its
+    /// notices go to the hub's channels, `outlets`, first.
+    pub(crate) fn new(runtime: Runtime, outlets: &Outlets) -> Arc<Self> {
         // The conversation's bus is the hub's: jobs join it, and what belongs to no thread (a
         // timer firing) is recorded by the conversation's Inspector.
         let bus = runtime.pulses().root();
         bus.tap(runtime.inspector());
         let (paths, home) = (runtime.paths.clone(), nypi_core::protected::real_path(&runtime.cwd));
-        let thread = Arc::new(Thread::start(runtime, Role::Conversation));
+        let thread = Arc::new(Thread::start(runtime, Role::Conversation, outlets));
         Arc::new(PrimaryStream { thread, bus, nodes: Mutex::new(None), paths, home })
     }
 
@@ -72,7 +73,6 @@ impl PrimaryStream {
         self.bus.clone()
     }
 
-    /// The conversation.
     /// Hand `command` to the conversation as the user's, said from `focus` (where none, from
     /// wherever the conversation is): the board's voice (decision D127). False when the
     /// conversation is closed.

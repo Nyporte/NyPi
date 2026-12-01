@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::commands::{self, CommandResult};
 use crate::protocol::{self, Behavior, HubCommand, RuntimeCommand, Sourced};
+use crate::records::{FromHub, Outgoing, Response};
 
 pub mod records;
 pub(crate) mod three_planes;
@@ -37,32 +38,24 @@ use records::{alert_record, hint_record};
 pub(crate) type CommandId = Option<Value>;
 
 /// Where a thread's records go: the daemon's pump, or stdout in RPC mode. Cheap to clone, for
-/// work that answers after the loop has moved on.
+/// work that answers after the loop has moved on. Records go out typed (decision D128) and are
+/// serialized once, where they leave the process.
 #[derive(Clone)]
-pub(crate) struct Records(mpsc::UnboundedSender<Value>);
+pub(crate) struct Records(mpsc::UnboundedSender<Outgoing>);
 
 impl Records {
-    pub(crate) fn emit(&self, record: Value) {
-        let _ = self.0.send(record);
+    pub(crate) fn emit(&self, record: impl Into<Outgoing>) {
+        let _ = self.0.send(record.into());
     }
 
     /// The response to `command`: `data` only when there is some, `error` when it failed (Pi's
     /// RPC response records).
     pub(crate) fn respond(&self, id: &CommandId, command: &str, result: Result<Option<Value>, String>) {
-        let mut record = match result {
-            Ok(data) => {
-                let mut record = json!({ "type": "response", "command": command, "success": true });
-                if let Some(data) = data {
-                    record["data"] = data;
-                }
-                record
-            }
-            Err(error) => json!({ "type": "response", "command": command, "success": false, "error": error }),
+        let response = match result {
+            Ok(data) => Response::ok(id.clone(), command, data),
+            Err(error) => Response::failed(id.clone(), command, error),
         };
-        if let Some(id) = id {
-            record["id"] = id.clone();
-        }
-        self.emit(record);
+        self.emit(FromHub::Response(response));
     }
 
     pub(crate) fn success(&self, id: &CommandId, command: &str, data: Option<Value>) {
@@ -142,7 +135,7 @@ pub(crate) trait Planes: Send {
     }
 
     /// Hand such a prompt to the Principal as an activation; the response's data.
-    fn wake(&mut self, _shell: &mut Shell, _command: &Value, _sourced: Sourced) -> Result<Value, String> {
+    fn wake(&mut self, _shell: &mut Shell, _sourced: Sourced) -> Result<Value, String> {
         Err("nothing here decides a sourced prompt".into())
     }
 
@@ -214,7 +207,7 @@ pub(crate) struct Shell {
 
 impl Shell {
     /// Take what the shell keeps from `runtime`, which then serves `channel`.
-    pub(crate) fn open(runtime: &mut Runtime, channel: &str, out: mpsc::UnboundedSender<Value>) -> Shell {
+    pub(crate) fn open(runtime: &mut Runtime, channel: &str, out: mpsc::UnboundedSender<Outgoing>) -> Shell {
         runtime.set_channel(channel);
         let bus = runtime.pulses().clone();
         if let Some(valve) = runtime.valve() {
@@ -249,7 +242,7 @@ impl Shell {
     /// What Lucia learned from finished tasks, once their reflections are through.
     pub(crate) fn reflections(&self, said: Vec<String>) {
         for summary in said {
-            self.records.emit(json!({ "type": "reflection", "summary": summary }));
+            self.records.emit(FromHub::Reflection { summary });
         }
     }
 
@@ -267,7 +260,7 @@ impl Shell {
             }
             Approval::Closed { id, approved } => {
                 if self.pending.remove(&id).is_some() {
-                    self.records.emit(json!({ "type": "approval_resolved", "id": id, "approved": approved }));
+                    self.records.emit(FromHub::ApprovalResolved { id, approved });
                 }
             }
         }
@@ -281,7 +274,7 @@ impl Shell {
             request.deny(reason);
         }
         // Every interface showing the question learns it is answered, whoever answered.
-        self.records.emit(json!({ "type": "approval_resolved", "id": id, "approved": approved }));
+        self.records.emit(FromHub::ApprovalResolved { id: id.to_string(), approved });
     }
 
     /// The user's current draft (decision D34): recall runs on it before it is sent.
@@ -324,7 +317,7 @@ impl Shell {
             HubCommand::Typing(draft) => self.typing(&id, draft),
             HubCommand::Sourced(Err(error)) => self.records.error(&id, "prompt", error),
             HubCommand::Sourced(Ok(sourced)) if planes.decides(&sourced) => {
-                let woken = planes.wake(self, &command, sourced);
+                let woken = planes.wake(self, sourced);
                 self.records.respond(&id, "prompt", woken.map(Some));
             }
             // Not the user's words: it waits its turn and never steers their run.
@@ -333,8 +326,12 @@ impl Shell {
                 self.records.success(&id, "prompt", Some(json!({ "disposition": "scheduled" })));
             }
             HubCommand::Sourced(Ok(sourced)) => planes.start_sourced(self, Some(id), sourced).await,
+            // A join request's answer acts at once, whatever runs (decision D93): never steered.
             HubCommand::Prompt { text, behavior: Some(behavior), .. } if planes.occupied() => {
-                planes.instruct(self, id, "prompt", behavior, text)
+                match commands::join_command(&self.paths, &text) {
+                    Some(output) => self.records.handled(&id, output),
+                    None => planes.instruct(self, id, "prompt", behavior, text),
+                }
             }
             HubCommand::Prompt { text, focus, .. } => self.prompt(planes, id, text, focus).await,
             HubCommand::Steer(text) => planes.instruct(self, id, &kind, Behavior::Steer, text),
@@ -415,6 +412,22 @@ impl Shell {
             CommandResult::Quit | CommandResult::Handled => self.records.handled(&id, output),
         }
     }
+}
+
+/// A thread's record sink for a test, and what an interface would read from it: each record as
+/// the line it leaves as, read back as JSON.
+#[cfg(test)]
+pub(crate) fn wire() -> (mpsc::UnboundedSender<Outgoing>, mpsc::UnboundedReceiver<Value>) {
+    let (out, mut typed) = mpsc::unbounded_channel::<Outgoing>();
+    let (lines, read) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(record) = typed.recv().await {
+            if lines.send(serde_json::from_str(&record.line()).unwrap_or(Value::Null)).is_err() {
+                break;
+            }
+        }
+    });
+    (out, read)
 }
 
 /// A user's shell command's response data, as Pi's RPC `bash` answers.
@@ -539,7 +552,7 @@ mod tests {
             let faux = FauxProvider::new(vec![]);
             let runtime = runtime(home.path(), work.path(), &faux);
             let (commands, input) = mpsc::unbounded_channel();
-            let (out, records) = mpsc::unbounded_channel();
+            let (out, records) = wire();
             let server = match three {
                 false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
                 true => {

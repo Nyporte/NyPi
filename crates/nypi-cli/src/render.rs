@@ -8,7 +8,7 @@ use nypi_ai::{Message, StreamEvent, Usage, text_of};
 use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::retry::RetryNotice;
 use nypi_core::runtime::RuntimeEvent;
-pub use nypi_hub::records::tool_summary;
+pub use nypi_hub::records::tool_line as tool_summary;
 
 #[derive(PartialEq)]
 enum Block {

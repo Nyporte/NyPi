@@ -42,6 +42,7 @@ async fn run_hub(
         public_address: None,
         port_mapping: false,
         board: None,
+        admin: Default::default(),
     };
     let daemon = tokio::spawn(serve_hub(
         routed(&paths.home, work.path(), &faux, &nodes),

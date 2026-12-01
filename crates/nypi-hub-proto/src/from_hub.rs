@@ -1,0 +1,543 @@
+//! Every record the hub sends an interface (decision D128): the protocol's own (the greeting, a
+//! command's response, approvals, alerts, a run's end, chat's turns, the Principal's
+//! activations, join requests, an admin command's text) as typed values, and a run's own events
+//! as the run said them (`FromHub::Event`, whose type the reader names: the hub's in-process
+//! readers use the agent's event type, an interface on a phone a plain JSON value).
+//!
+//! One record is one JSON object per line, tagged by `type`, as it always was on the wire: the
+//! hub serializes it once where it leaves, and an interface reads it once where it arrives.
+//! Records of a module carry `"module"`, and those of a task working beside the conversation's
+//! own run carry `"lane"`, both beside the record's own fields (`Record`). A record this version
+//! does not know (a newer hub's) is kept as `Unknown`, never an error, and so is one whose known
+//! type is malformed.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::{AmbientFocus, TaskSummary};
+
+/// Which part of the conversation a record comes from, when it is not the protocol's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Module {
+    /// The chat module, the only plane that speaks to the user (decision D84).
+    Chat,
+    /// A worker of the task pool.
+    Worker,
+    /// A module a newer hub names.
+    #[serde(other)]
+    Other,
+}
+
+/// One line the hub sends: what it is, and which module and lane it came from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(bound(serialize = "E: Serialize", deserialize = "E: Deserialize<'de>"))]
+pub struct Record<E = Value> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<Module>,
+    /// The task a record belongs to when that task works beside the conversation's own run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(flatten)]
+    pub body: FromHub<E>,
+}
+
+impl<E> Record<E> {
+    pub fn module(&self) -> Option<Module> {
+        self.module
+    }
+
+    /// Marked as `module`'s.
+    pub fn from_module(mut self, module: Module) -> Self {
+        self.module = Some(module);
+        self
+    }
+
+    /// Marked as the task `lane`'s, which works beside the conversation's own run.
+    pub fn in_lane(mut self, lane: impl Into<String>) -> Self {
+        self.lane = Some(lane.into());
+        self
+    }
+
+    /// Whether the chat module said it.
+    pub fn is_chat(&self) -> bool {
+        self.module == Some(Module::Chat)
+    }
+}
+
+impl<E> From<FromHub<E>> for Record<E> {
+    fn from(body: FromHub<E>) -> Self {
+        Record { module: None, lane: None, body }
+    }
+}
+
+/// What a line of the hub is. The protocol's own records are typed here; a run's events are
+/// `Event`, read as `E`; anything else is `Unknown`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(bound(serialize = "E: Serialize", deserialize = "E: Deserialize<'de>"))]
+pub enum FromHub<E = Value> {
+    /// The greeting: what the conversation is, and where this connection is taken to be.
+    DaemonHello(Hello),
+    /// The connection, or a place it asked for, was refused. `daemon_refused` is what a hub of
+    /// before decision D100 says.
+    #[serde(alias = "daemon_refused")]
+    HubRefused {
+        reason: String,
+    },
+    /// Records were dropped because this interface read too slowly.
+    DaemonLagged {
+        missed: u64,
+    },
+    /// This connection's focus changed, as it asked.
+    Focused {
+        focus: AmbientFocus,
+    },
+    /// The register of paired devices was read again; the links it closed.
+    PeersChecked {
+        closed: u64,
+    },
+    /// One of the hub's commands ran (decision D96): its text and exit code.
+    AdminResult {
+        output: String,
+        code: i32,
+    },
+    /// The answer to a command, in Pi's envelope.
+    Response(Response),
+    /// A message of the user's, as the conversation took it.
+    UserSaid {
+        text: String,
+    },
+    /// A prompt that is not the user's words is about to run.
+    SourcedPrompt(SourcedPrompt),
+    ApprovalRequest(ApprovalAsked),
+    /// A question was answered or closed, wherever that happened.
+    ApprovalResolved {
+        id: String,
+        approved: bool,
+    },
+    Alert(AlertRecord),
+    /// What Lucia recalls for the draft being typed.
+    MemoryHint(MemoryHint),
+    /// What a reflection on a finished task said.
+    Reflection {
+        summary: String,
+    },
+    CompactionStart {
+        reason: String,
+    },
+    CompactionEnd {
+        #[serde(rename = "tokensBefore", default)]
+        tokens_before: u64,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// How a run ended.
+    AgentSettled(Settled),
+    /// A settled task's report, shown because the Principal accepted it without words of chat's.
+    TaskReport(Settled),
+    /// A task began on a worker.
+    TaskStarted {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pulse: Option<String>,
+    },
+    /// The Principal's verdict on a settled task.
+    TaskReviewed(Reviewed),
+    /// Chat's reply ended.
+    ChatSettled(ChatSettled),
+    /// A reply that had begun to show was set aside for the user's message (decision D101).
+    ChatCancelled,
+    /// The chat model did not answer.
+    ChatFailed(ChatFailed),
+    /// Something was handed to the Principal as an activation.
+    ActivationQueued {
+        activation: String,
+        #[serde(default)]
+        origin: Option<String>,
+    },
+    /// An activation of the Principal ended: its entry of the decision journal.
+    ActivationFinished(ActivationFinished),
+    /// A machine or a browser asks to join (decision D93).
+    JoinRequest(JoinAsked),
+    /// A join request was answered, or went.
+    JoinResolved {
+        id: String,
+    },
+    /// A run's own event, as the run said it.
+    #[serde(untagged)]
+    Event(E),
+    /// A record this version does not know.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+impl<E> FromHub<E> {
+    /// As a record of no module or lane.
+    pub fn record(self) -> Record<E> {
+        Record::from(self)
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The greeting, `daemon_hello`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hello {
+    /// Where this connection's owner is taken to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<AmbientFocus>,
+    /// What is being worked on now.
+    #[serde(default)]
+    pub tasks: Vec<TaskSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The worker's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// The chat module's model, when chat is in front.
+    #[serde(default)]
+    pub chat: Option<String>,
+    /// The folder the conversation (or, once focused, this connection) works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
+    /// Whether the worker's model has a key.
+    #[serde(default = "yes")]
+    pub has_key: bool,
+    /// Where the hub's notices go besides the interfaces.
+    #[serde(default)]
+    pub notifies: Option<Vec<String>>,
+    /// The hub is the interface's own (it ends when the interface leaves).
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub clients: usize,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// What a newer hub says beyond these.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+impl Hello {
+    pub fn agent(&self) -> &str {
+        self.agent.as_deref().unwrap_or("Lucia")
+    }
+
+    pub fn model(&self) -> &str {
+        self.model.as_deref().unwrap_or("?")
+    }
+}
+
+/// A command's response, as Pi's RPC mode answers: `data` only when there is some, `error`
+/// when it failed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    /// The command's own id, repeated (any JSON value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Value>,
+    pub command: String,
+    pub success: bool,
+    /// Present only when there is some; a `null` that was sent is kept (Pi's `cycle_model`
+    /// answers `null` when there is nothing to cycle to).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A field that is there, whatever it holds.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+/// How a prompt was taken, in a response's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// A run began.
+    Started,
+    /// It joins the run under way.
+    Queued,
+    /// It waits its turn behind what runs.
+    Scheduled,
+    /// Answered at once, with no run (a slash command, a join answer).
+    Handled,
+    /// Handed to the Principal.
+    Activation,
+}
+
+impl Response {
+    pub fn ok(id: Option<Value>, command: &str, data: Option<Value>) -> Response {
+        Response { id, command: command.to_string(), success: true, data, error: None }
+    }
+
+    pub fn failed(id: Option<Value>, command: &str, error: impl Into<String>) -> Response {
+        Response { id, command: command.to_string(), success: false, data: None, error: Some(error.into()) }
+    }
+
+    /// How a prompt was taken, when the data says.
+    pub fn disposition(&self) -> Option<Disposition> {
+        let data = self.data.as_ref()?;
+        serde_json::from_value(data.get("disposition")?.clone()).ok()
+    }
+
+    /// A handled prompt's output.
+    pub fn output(&self) -> Option<&str> {
+        self.data.as_ref()?.get("output")?.as_str()
+    }
+
+    /// Whether this answers the command whose id is `id`.
+    pub fn answers(&self, id: &str) -> bool {
+        self.id.as_ref().and_then(Value::as_str) == Some(id)
+    }
+}
+
+/// A prompt that is not the user's words, as interfaces are told of it before it runs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourcedPrompt {
+    /// Where it came from (`timer`, `goals`, `report`, `inbox`, `dmn`).
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// The pulse source it runs as.
+    #[serde(default)]
+    pub source: Value,
+    pub text: String,
+}
+
+/// An approval the user is asked for, under the Inspector's id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalAsked {
+    pub id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reason: String,
+    /// The board shows it too and can answer it.
+    #[serde(default)]
+    pub listened: bool,
+}
+
+/// How loud an alert is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertLevel {
+    Notice,
+    Warning,
+    Error,
+    #[serde(other)]
+    Other,
+}
+
+impl AlertLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertLevel::Notice => "notice",
+            AlertLevel::Warning => "warning",
+            AlertLevel::Error => "error",
+            AlertLevel::Other => "alert",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlertRecord {
+    pub level: AlertLevel,
+    pub message: String,
+    /// When it was raised; a reader takes a missing one as empty.
+    #[serde(default)]
+    pub at: String,
+}
+
+/// Memories recalled for a draft.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemoryHint {
+    #[serde(default)]
+    pub pulse: String,
+    #[serde(default)]
+    pub memories: Vec<Recalled>,
+}
+
+/// One recalled memory: its words, and what else the hub says of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recalled {
+    #[serde(default)]
+    pub text: String,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// A run's status line, as the agent stated it or the harness derived it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    /// `done`, `continuing`, `blocked`, `failed`, ...
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    /// The harness derived it because the reply had none.
+    #[serde(default)]
+    pub synthesized: bool,
+}
+
+/// Tokens and cost of a run's own messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub tokens: u64,
+    pub cost: f64,
+}
+
+/// A settled run held back while the Principal reviews it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Review {
+    Pending,
+}
+
+/// How a run ended (`agent_settled`), or the report the Principal let stand (`task_report`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settled {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default)]
+    pub aborted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    /// The pulse that started the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse: Option<String>,
+    /// What the answer cites, as the harness checked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<Value>,
+    /// The reply to show as the run's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The run's task in the ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The sources footer, when the answer cites any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<String>,
+    /// The run failed to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The Principal reviews it before the user hears of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
+    /// The task's key in the review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl Settled {
+    pub fn under_review(&self) -> bool {
+        self.review == Some(Review::Pending)
+    }
+
+    /// The status's kind, `done` when the record has none.
+    pub fn kind(&self) -> &str {
+        self.status.as_ref().map_or("done", |status| status.kind.as_str())
+    }
+
+    /// Whether the run failed: it could not run, or its status says so.
+    pub fn failed(&self) -> bool {
+        self.error.is_some() || self.kind() == "failed"
+    }
+
+    /// The answer, when it says anything.
+    pub fn answer(&self) -> Option<&str> {
+        self.answer.as_deref().filter(|answer| !answer.trim().is_empty())
+    }
+}
+
+/// The Principal's verdict on a settled task.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reviewed {
+    /// The task's key in the review.
+    pub key: String,
+    /// The task whose full report this is, when the held record named it.
+    #[serde(default)]
+    pub task: Option<String>,
+    pub accepted: bool,
+    /// Chat said something of its own about it.
+    #[serde(default)]
+    pub said: bool,
+    #[serde(default)]
+    pub round: u32,
+}
+
+/// Chat's reply ended. `working`: more is to come (a task runs, the Principal was handed
+/// something, or a lookup's reply follows). `stimulus`: the Principal had chat tell the user.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatSettled {
+    pub reply: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse: Option<String>,
+    #[serde(default)]
+    pub working: bool,
+    #[serde(default)]
+    pub stimulus: bool,
+}
+
+/// The chat model did not answer. `delegated`: the message went straight to the worker.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatFailed {
+    pub error: String,
+    #[serde(default)]
+    pub delegated: bool,
+    #[serde(default)]
+    pub working: bool,
+}
+
+/// An activation of the Principal ended: its decision as the journal keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationFinished {
+    #[serde(default)]
+    pub activation_id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub disposition: String,
+    /// The rest of the journal's entry.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// A join request, as the places that answer it show it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JoinAsked {
+    pub id: String,
+    /// `machine` or `browser`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub from: String,
+    /// The six-digit confirmation code.
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub expires: String,
+    /// The question, as the user reads it.
+    #[serde(default)]
+    pub text: String,
+}

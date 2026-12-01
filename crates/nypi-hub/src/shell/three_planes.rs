@@ -23,19 +23,23 @@ use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
 use nypi_core::dmn::Why;
 use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::ledger::TaskRecord;
+use nypi_core::live_settings::LiveSettings;
 use nypi_core::place::Focus;
-use nypi_core::principal::Trigger;
+use nypi_core::principal::handed::{self, Handed};
 use nypi_core::pulse::{Delivery, PulseSource};
-use nypi_core::runtime::Runtime;
+use nypi_core::runtime::{RunOutcome, Runtime};
 use nypi_core::worker::{WorkerEvent, WorkerHandle};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::records::{alert_record, event_record, settled_record, sourced_record};
+use super::records::{alert_record, event_record, settled, sourced_record};
 use super::{CommandId, Planes, Records, Shell, bash_result};
 use crate::commands::{self, CommandResult};
 use crate::protocol::{Behavior, RuntimeCommand, Sourced};
+use crate::records::{
+    ActivationFinished, ChatFailed, ChatSettled, FromHub, Module, Outgoing, Review, Reviewed, RunEvent, Settled,
+};
 
 /// How often an idle conversation looks for reflections that have finished, to say what they
 /// learned (the worker alone says it whenever it waits for a command).
@@ -46,14 +50,14 @@ const REFLECTIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(5)
 pub async fn serve(
     mut runtime: Runtime,
     commands: mpsc::UnboundedReceiver<String>,
-    out: mpsc::UnboundedSender<Value>,
+    out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
     interrupted: Vec<TaskRecord>,
     options: ChatOptions,
 ) -> Vec<String> {
     let shell = Shell::open(&mut runtime, channel, out);
     let paths = runtime.paths.clone();
-    let dmn = runtime.settings.dmn.clone();
+    let live = runtime.live_settings();
     let (chat, events) = match chat::start(runtime, options) {
         Ok(started) => started,
         Err(error) => {
@@ -72,7 +76,7 @@ pub async fn serve(
         chat,
         events,
         paths,
-        dmn,
+        live,
         commands_ran,
         ran,
         held: Held::default(),
@@ -90,7 +94,8 @@ pub(crate) struct ThreePlanes {
     chat: ChatHandle,
     events: mpsc::UnboundedReceiver<ModuleEvent>,
     paths: nypi_core::config::Paths,
-    dmn: nypi_core::dmn::DmnSettings,
+    /// The settings as they are now: the idle passes' budget is read at each activation.
+    live: Arc<LiveSettings>,
     commands_ran: mpsc::UnboundedSender<Ran>,
     ran: mpsc::UnboundedReceiver<Ran>,
     /// Reports of settled tasks the principal is reviewing, by task: shown only if chat, having
@@ -99,8 +104,9 @@ pub(crate) struct ThreePlanes {
     /// The Principal's idle activations this thread started, and why: their passes are recorded
     /// when they finish, and one waits at a time.
     idle: HashMap<String, Why>,
-    /// The user's shell command running on the worker's runtime, for `abort_bash`.
-    bash: Arc<Mutex<Option<CancellationToken>>>,
+    /// The user's shell commands waiting for or running on the worker's runtime, each under
+    /// its own number, for `abort_bash`.
+    bash: Arc<Mutex<Bash>>,
     reflections: tokio::time::Interval,
 }
 
@@ -113,115 +119,58 @@ pub(crate) enum Event {
     Reflections,
 }
 
+/// The user's shell commands, each under its own number: an abort stops every one of them,
+/// and one that ends takes away only its own.
+#[derive(Default)]
+struct Bash {
+    next: u64,
+    running: HashMap<u64, CancellationToken>,
+}
+
 /// Reports of settled tasks the Principal is reviewing, by task.
 #[derive(Default)]
-struct Held(HashMap<String, Value>);
+struct Held(HashMap<String, Settled>);
 
 impl Held {
-    fn hold(&mut self, key: String, record: Value) {
-        self.0.insert(key, record);
+    fn hold(&mut self, key: String, settled: Settled) {
+        self.0.insert(key, settled);
     }
 
-    /// The Principal's verdict on `task`: where its full report is, and the report to show
-    /// when it was accepted without words of chat's own. The entry goes either way: a task sent
-    /// back is held anew when it settles under review again, and one that never does (cancelled
-    /// meanwhile) would otherwise stay for the thread's whole life.
-    fn verdict(&mut self, task: &str, accepted: bool, said: bool) -> (Value, Option<Value>) {
+    /// The Principal's verdict on `task`: which task's full report it is, and the report to
+    /// show when it was accepted without words of chat's own. The entry goes either way: a task
+    /// sent back is held anew when it settles under review again, and one that never does
+    /// (cancelled meanwhile) would otherwise stay for the thread's whole life.
+    fn verdict(&mut self, task: &str, accepted: bool, said: bool) -> (Option<String>, Option<Settled>) {
         let held = self.0.remove(task);
-        let report = held.as_ref().map_or(Value::Null, |record| record["task"].clone());
-        let shown = held.filter(|_| accepted && !said).map(|mut record| {
-            record["type"] = json!("task_report");
-            record
-        });
-        (report, shown)
+        let report = held.as_ref().and_then(|settled| settled.task.clone());
+        (report, held.filter(|_| accepted && !said))
     }
 }
 
-/// A record of `module`, marked as such.
-fn from_module(mut record: Value, module: &str) -> Value {
-    if record.is_object() {
-        record["module"] = json!(module);
-    }
-    record
-}
-
-/// Start a sourced prompt on the idle worker, as a task named for its origin.
+/// Start a sourced prompt on the idle worker, as a task named for its origin: the run carries
+/// that name in the ledger, and the worker's own front end is its name again once it ends.
 async fn start_sourced(records: &Records, worker: &WorkerHandle, sourced: Sourced) -> Result<(), String> {
     records.emit(sourced_record(&sourced));
-    let Sourced { text, source, origin, cause, focus } = sourced;
-    let setup = nypi_core::worker::RunSetup { focus, ..Default::default() };
-    let Some(origin) = origin else {
-        return worker.start_with(&text, source, cause, setup).map(|_| ());
-    };
-    // The task's origin in the ledger is the runtime's channel while it runs.
-    let front_end = worker
-        .with(move |runtime| {
-            Box::pin(async move {
-                let front_end = runtime.channel().to_string();
-                runtime.set_origin(origin);
-                front_end
-            })
-        })
-        .await
-        .ok_or("the worker has stopped")?;
-    let started = worker.start_with(&text, source, cause, setup).map(|_| ());
-    // Queued behind the task, so the name goes back when it ends.
-    let worker = worker.clone();
-    tokio::spawn(async move {
-        worker.with(move |runtime| Box::pin(async move { runtime.set_origin(front_end) })).await;
-    });
-    started
+    let Sourced { text, source, origin, cause, focus, .. } = sourced;
+    let setup = nypi_core::worker::RunSetup { focus, origin, ..Default::default() };
+    worker.start_with(&text, source, cause, setup).map(|_| ())
 }
 
 impl ThreePlanes {
-    /// Hand a sourced prompt to the Principal as an activation: `P1` for a fired schedule (with
-    /// the goal it serves and where it was set) and for material handed in, `P2` for a goal
-    /// review and an idle pass, which keep to the idle passes' daily budget, one waiting at a time.
-    fn wake_principal(&mut self, records: &Records, command: &Value, sourced: Sourced) -> Result<Value, String> {
-        let now = chrono::Utc::now();
-        let paths = &self.paths;
-        let Sourced { text, source, origin, cause, focus } = sourced;
-        let new_activation = nypi_core::principal::new_activation_id;
-        let (trigger, activation) = match origin.as_deref() {
-            Some("timer") => {
-                let schedule = match &source {
-                    PulseSource::Timer { schedule } => schedule.clone(),
-                    PulseSource::Condition { condition } => condition.clone(),
-                    _ => String::new(),
-                };
-                let goal =
-                    nypi_core::schedule::ScheduleStore::new(paths.schedules()).get(&schedule).and_then(|s| s.goal);
-                (Trigger::SchedulePrompt { schedule, text, goal, focus }, new_activation())
-            }
-            Some("inbox") => {
-                let note = command["note"].as_str().unwrap_or_default().to_string();
-                (Trigger::Inbound { source: "the inbound webhook".into(), note, text }, new_activation())
-            }
-            _ => {
-                if let Some(waiting) = self.idle.keys().next() {
-                    return Err(format!("idle activation {waiting} has not finished yet"));
-                }
-                let (passes, tokens) = nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now);
-                if passes >= self.dmn.max_passes_per_day || tokens >= self.dmn.daily_tokens {
-                    return Err("today's budget for idle passes is spent (dmn.maxPassesPerDay, dmn.dailyTokens)".into());
-                }
-                let why = match command["why"].as_str() {
-                    Some("interval") => Why::Interval,
-                    Some("manual") => Why::Manual,
-                    _ => Why::Idle,
-                };
-                let digest = match origin.as_deref() {
-                    Some("goals") => format!("{}\n\n{text}", nypi_core::campaign::goal_digest(paths, now)),
-                    _ => text,
-                };
-                let label = if origin.as_deref() == Some("goals") { "goal review" } else { "idle pass" };
-                let activation = new_activation();
-                self.idle.insert(activation.clone(), why);
-                (Trigger::Idle { why: label.into(), digest }, activation)
-            }
-        };
+    /// Hand a sourced prompt to the Principal as an activation (decision D85): what it wakes
+    /// with is the Principal's own policy (`principal::handed`), under the settings as they are now.
+    fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<Value, String> {
+        let Sourced { text, source, origin, cause, focus, note, why } = sourced;
+        let handed = Handed { origin: origin.clone(), text, source, focus, note, why };
+        let dmn = self.live.settings().dmn;
+        let waiting = self.idle.keys().next().map(String::as_str);
+        let (trigger, idle) = handed::trigger(&self.paths, &dmn, waiting, handed, chrono::Utc::now())?;
+        let activation = nypi_core::principal::new_activation_id();
+        if let Some(why) = idle {
+            self.idle.insert(activation.clone(), why);
+        }
         self.chat.principal().wake_caused(activation.clone(), trigger, cause);
-        records.emit(json!({ "type": "activation_queued", "activation": activation, "origin": origin }));
+        records.emit(FromHub::ActivationQueued { activation: activation.clone(), origin });
         Ok(json!({ "disposition": "activation", "activation": activation }))
     }
 
@@ -229,55 +178,54 @@ impl ThreePlanes {
     /// (`"review": "pending"`, with the task's key): interfaces then hold the report back, and it
     /// is kept in `held` in case the principal accepts it without words of its own. `lane` marks
     /// a task that worked beside the conversation's own.
-    fn settled(&mut self, outcome: &Result<nypi_core::runtime::RunOutcome, String>, lane: Option<&str>) -> Value {
-        let mut record = settled_record(outcome);
-        if let Some(lane) = lane {
-            record["lane"] = json!(lane);
+    fn settled(&mut self, outcome: Result<RunOutcome, String>, lane: Option<&str>) -> Outgoing {
+        let mut settled = settled(&outcome);
+        if let Some(key) = self.chat.review_pending(&outcome) {
+            settled.review = Some(Review::Pending);
+            settled.key = Some(key.clone());
+            self.held.hold(key, settled.clone());
         }
-        if let Some(key) = self.chat.review_pending(outcome) {
-            record["review"] = json!("pending");
-            record["key"] = json!(key);
-            self.held.hold(key, record.clone());
-        }
-        record
+        let mut record = FromHub::AgentSettled(settled).record();
+        record.lane = lane.map(str::to_string);
+        Outgoing::settled(record, outcome.ok())
     }
 
     async fn module_event(&mut self, shell: &mut Shell, event: ModuleEvent) {
         let records = shell.records.clone();
         match event {
             ModuleEvent::Chat { event } => {
-                records.emit(from_module(serde_json::to_value(&event).unwrap_or(Value::Null), "chat"));
+                records.emit(FromHub::Event(RunEvent::Agent(event)).record().from_module(Module::Chat));
             }
             // `working`: more is to come (a task runs, the Principal was handed something, or a
             // lookup's reply follows this one, decision D114). `stimulus`: the Principal had chat
             // tell the user this.
             ModuleEvent::Replied { text, pulse, signalled, lookup, stimulus } => {
                 let working = signalled || lookup || self.chat.pool().running() > 0;
-                records.emit(json!({
-                    "type": "chat_settled", "reply": text, "pulse": pulse, "working": working,
-                    "stimulus": stimulus,
+                records.emit(FromHub::ChatSettled(ChatSettled {
+                    reply: text,
+                    pulse: Some(pulse.0),
+                    working,
+                    stimulus,
                 }));
             }
             // A reply that had begun to show was set aside for the user's message (D101).
-            ModuleEvent::ChatCancelled => records.emit(json!({ "type": "chat_cancelled" })),
+            ModuleEvent::ChatCancelled => records.emit(FromHub::ChatCancelled),
             ModuleEvent::ChatFailed { error, delegated } => {
                 let working = self.chat.pool().running() > 0;
-                records.emit(json!({
-                    "type": "chat_failed", "error": error, "delegated": delegated, "working": working,
-                }));
+                records.emit(FromHub::ChatFailed(ChatFailed { error, delegated, working }));
             }
             ModuleEvent::Retry { notice } => {
-                records.emit(from_module(serde_json::to_value(&notice).unwrap_or(Value::Null), "chat"));
+                records.emit(FromHub::Event(RunEvent::Retry(notice)).record().from_module(Module::Chat));
             }
             ModuleEvent::Worker(WorkerEvent::Started { task, pulse }) => {
-                records.emit(json!({ "type": "task_started", "task": task, "pulse": pulse }));
+                records.emit(FromHub::TaskStarted { task, pulse: Some(pulse.0) });
             }
             ModuleEvent::Worker(WorkerEvent::Runtime(event)) => {
                 shell.watch(&event);
-                records.emit(from_module(event_record(&event), "worker"));
+                records.emit(event_record(event).from_module(Module::Worker));
             }
             ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) => {
-                records.emit(self.settled(&outcome, None));
+                records.emit(self.settled(outcome, None));
                 // What a schedule or a module sent meanwhile goes next, in order.
                 if let Some(sourced) = shell.later.pop_front() {
                     self.start_sourced(shell, None, sourced).await;
@@ -285,22 +233,16 @@ impl ThreePlanes {
             }
             // A task working beside the conversation's own: the same records, marked with the
             // task (`lane`), so nobody takes them for the main run's.
-            ModuleEvent::Worker(WorkerEvent::Beside { task, event }) => {
-                let lane = |mut record: Value| {
-                    if record.is_object() {
-                        record["lane"] = json!(task);
-                    }
-                    record
-                };
-                match *event {
-                    WorkerEvent::Started { task: text, pulse } => {
-                        records.emit(lane(json!({ "type": "task_started", "task": text, "pulse": pulse })));
-                    }
-                    WorkerEvent::Runtime(event) => records.emit(lane(from_module(event_record(&event), "worker"))),
-                    WorkerEvent::Settled { outcome, .. } => records.emit(self.settled(&outcome, Some(&task))),
-                    WorkerEvent::Beside { .. } => {}
+            ModuleEvent::Worker(WorkerEvent::Beside { task, event }) => match *event {
+                WorkerEvent::Started { task: text, pulse } => {
+                    records.emit(FromHub::TaskStarted { task: text, pulse: Some(pulse.0) }.record().in_lane(&task));
                 }
-            }
+                WorkerEvent::Runtime(event) => {
+                    records.emit(event_record(event).from_module(Module::Worker).in_lane(&task));
+                }
+                WorkerEvent::Settled { outcome, .. } => records.emit(self.settled(outcome, Some(&task))),
+                WorkerEvent::Beside { .. } => {}
+            },
             // The principal's verdict on a settled task. Sent back, it is working again and the
             // user hears nothing. Accepted without words of chat's own, the worker's report is
             // the answer, as it was before reviews (decision D19).
@@ -310,18 +252,16 @@ impl ThreePlanes {
                 {
                     crate::daemon::log(&format!("the idle pass could not be recorded: {error}"));
                 }
-                let mut record = serde_json::to_value(&decision).unwrap_or(Value::Null);
-                record["type"] = json!("activation_finished");
-                records.emit(record);
+                let finished = serde_json::to_value(&decision).and_then(serde_json::from_value::<ActivationFinished>);
+                if let Ok(finished) = finished {
+                    records.emit(FromHub::ActivationFinished(finished));
+                }
             }
             ModuleEvent::Reviewed { task, accepted, said, round } => {
                 let (report, shown) = self.held.verdict(&task, accepted, said);
-                records.emit(json!({
-                    "type": "task_reviewed", "key": task, "task": report,
-                    "accepted": accepted, "said": said, "round": round,
-                }));
+                records.emit(FromHub::TaskReviewed(Reviewed { key: task, task: report, accepted, said, round }));
                 if let Some(shown) = shown {
-                    records.emit(shown);
+                    records.emit(FromHub::TaskReport(shown));
                 }
             }
         }
@@ -351,7 +291,7 @@ impl Planes for ThreePlanes {
                 tokio::spawn(async move {
                     let said = worker.with(|runtime| Box::pin(async move { runtime.finished_reflections() })).await;
                     for summary in said.unwrap_or_default() {
-                        records.emit(json!({ "type": "reflection", "summary": summary }));
+                        records.emit(FromHub::Reflection { summary });
                     }
                 });
             }
@@ -379,7 +319,7 @@ impl Planes for ThreePlanes {
     fn say(&mut self, shell: &mut Shell, id: CommandId, text: String, focus: Option<Focus>) {
         // Said once, by the shell's side: the modules' own transcripts also hold notes that are
         // not the user's words.
-        shell.records.emit(json!({ "type": "user_said", "text": text }));
+        shell.records.emit(FromHub::UserSaid { text: text.clone() });
         self.chat.say_from(text, focus);
         shell.records.started(&id, "prompt");
     }
@@ -434,11 +374,11 @@ impl Planes for ThreePlanes {
     /// What is the Principal's to decide (decision D85): a fired schedule, material handed in,
     /// a goal review, an idle pass.
     fn decides(&self, sourced: &Sourced) -> bool {
-        matches!(sourced.origin.as_deref(), Some("timer" | "inbox" | "goals" | "dmn"))
+        handed::decides(sourced.origin.as_deref())
     }
 
-    fn wake(&mut self, shell: &mut Shell, command: &Value, sourced: Sourced) -> Result<Value, String> {
-        self.wake_principal(&shell.records, command, sourced)
+    fn wake(&mut self, shell: &mut Shell, sourced: Sourced) -> Result<Value, String> {
+        self.wake_principal(&shell.records, sourced)
     }
 
     async fn start_sourced(&mut self, shell: &mut Shell, asked: Option<CommandId>, sourced: Sourced) {
@@ -459,7 +399,7 @@ impl Planes for ThreePlanes {
     fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: Behavior, text: String) {
         // With nothing running, a steer or a follow-up is simply the next message.
         if self.chat.pool().running() == 0 {
-            shell.records.emit(json!({ "type": "user_said", "text": text }));
+            shell.records.emit(FromHub::UserSaid { text: text.clone() });
             self.chat.say(text);
             return shell.records.started(&id, kind);
         }
@@ -488,7 +428,7 @@ impl Planes for ThreePlanes {
     }
 
     fn abort_bash(&mut self) {
-        if let Some(bash) = self.bash.lock().unwrap().as_ref() {
+        for bash in self.bash.lock().unwrap().running.values() {
             bash.cancel();
         }
     }
@@ -496,9 +436,15 @@ impl Planes for ThreePlanes {
     /// On the worker's runtime once it is idle, off the loop.
     fn bash(&mut self, shell: &mut Shell, id: CommandId, text: String, exclude: bool, focus: Option<Focus>) {
         let (worker, running, records) = (self.chat.worker().clone(), self.bash.clone(), shell.records.clone());
+        let cancel = CancellationToken::new();
+        let number = {
+            let mut bash = running.lock().unwrap();
+            bash.next += 1;
+            let number = bash.next;
+            bash.running.insert(number, cancel.clone());
+            number
+        };
         tokio::spawn(async move {
-            let cancel = CancellationToken::new();
-            *running.lock().unwrap() = Some(cancel.clone());
             let ran = worker
                 .with(move |runtime| {
                     Box::pin(async move {
@@ -507,7 +453,7 @@ impl Planes for ThreePlanes {
                     })
                 })
                 .await;
-            running.lock().unwrap().take();
+            running.lock().unwrap().running.remove(&number);
             let result = match ran {
                 Some(ran) => bash_result(ran),
                 None => Err("the worker has stopped".into()),
@@ -611,7 +557,7 @@ mod tests {
         let worker = FauxProvider::new(vec![]);
         let runtime = thread(home.path(), work.path(), &worker);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &FauxProvider::new(vec![]));
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         commands.send(json!({ "id": 1, "type": "prompt", "message": "is anything running?" }).to_string()).unwrap();
@@ -651,7 +597,7 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let runtime = thread(home.path(), work.path(), &worker);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let send = |v: Value| commands.send(v.to_string()).unwrap();
@@ -756,7 +702,7 @@ mod tests {
             })
         });
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let fired = json!({
@@ -838,7 +784,7 @@ mod tests {
         .unwrap();
         let principal = FauxProvider::new(vec![FauxResponse::text("NOTHING")]);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&FauxProvider::new(vec![]), &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let pass = |id: &str| {
@@ -883,7 +829,7 @@ mod tests {
         let runtime = thread(home.path(), work.path(), &worker);
         let principal = FauxProvider::new(vec![FauxResponse::text("Filed later: nothing urgent in it.")]);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&FauxProvider::new(vec![]), &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let handed = json!({
@@ -939,7 +885,7 @@ mod tests {
         });
         let runtime = thread(home.path(), work.path(), &worker);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let send = |v: Value| commands.send(v.to_string()).unwrap();
@@ -987,7 +933,7 @@ mod tests {
         let nodes = crate::nodes::Nodes::open(&Paths { home: home.path().to_path_buf() });
         let runtime = crate::daemon::tests::routed(home.path(), work.path(), &FauxProvider::new(vec![]), &nodes);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = options(&FauxProvider::new(vec![]));
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let there = elsewhere.path().canonicalize().unwrap();
@@ -1008,7 +954,7 @@ mod tests {
         let runtime = thread(home.path(), work.path(), &worker);
         let options = ChatOptions { model: Some("faux/no-such-model".into()), ..options(&worker) };
         let (_commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         serve(runtime, inbox, out, "hub", Vec::new(), options).await;
         let record = next_of(&mut records, "alert").await;
         assert!(record["at"].as_str().is_some_and(|at| !at.is_empty()), "{record}");
@@ -1022,18 +968,19 @@ mod tests {
     #[test]
     fn a_held_report_goes_with_its_verdict() {
         let mut held = Held::default();
-        let record = |task: &str| json!({ "type": "agent_settled", "task": task, "review": "pending" });
+        let record =
+            |task: &str| Settled { task: Some(task.into()), review: Some(Review::Pending), ..Settled::default() };
         held.hold("t1".into(), record("ledger-1"));
         held.hold("t2".into(), record("ledger-2"));
         let (report, shown) = held.verdict("t1", false, false);
-        assert_eq!((report, shown), (json!("ledger-1"), None), "sent back: nothing shown yet");
+        assert_eq!((report.as_deref(), shown), (Some("ledger-1"), None), "sent back: nothing shown yet");
         let (report, shown) = held.verdict("t2", true, false);
-        assert_eq!(report, json!("ledger-2"));
-        assert_eq!(shown.unwrap()["type"], "task_report");
+        assert_eq!(report.as_deref(), Some("ledger-2"));
+        assert_eq!(shown.unwrap().task.as_deref(), Some("ledger-2"), "shown as the task's report");
         assert!(held.0.is_empty(), "no verdict leaves an entry");
         held.hold("t3".into(), record("ledger-3"));
-        assert_eq!(held.verdict("t3", true, true), (json!("ledger-3"), None), "chat said it: nothing shown");
-        assert_eq!(held.verdict("t3", true, false), (Value::Null, None));
+        assert_eq!(held.verdict("t3", true, true), (Some("ledger-3".into()), None), "chat said it: nothing shown");
+        assert_eq!(held.verdict("t3", true, false), (None, None));
     }
 
     async fn next_of_any(records: &mut mpsc::UnboundedReceiver<Value>) -> Value {
@@ -1053,7 +1000,7 @@ mod tests {
         let worker = FauxProvider::new(vec![]);
         let runtime = thread(home.path(), work.path(), &worker);
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = options(&chat);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let send = |v: Value| commands.send(v.to_string()).unwrap();
@@ -1105,7 +1052,7 @@ mod tests {
         ] {
             let runtime = open(session);
             let (commands, inbox) = mpsc::unbounded_channel();
-            let (out, mut records) = mpsc::unbounded_channel();
+            let (out, mut records) = crate::shell::wire();
             let chat_options = options(&chat);
             let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
             commands.send(json!({ "id": 1, "type": "prompt", "message": said }).to_string()).unwrap();
@@ -1188,7 +1135,7 @@ mod tests {
         })
         .unwrap();
         let (commands, inbox) = mpsc::unbounded_channel();
-        let (out, mut records) = mpsc::unbounded_channel();
+        let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
 

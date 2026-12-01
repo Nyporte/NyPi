@@ -384,7 +384,22 @@ impl ApprovalGate {
 pub fn call_summary(tool: &str, arguments: &Value) -> String {
     let text = match tool {
         "bash" => arguments["command"].as_str().unwrap_or_default().to_string(),
-        "write" | "edit" | "read" => arguments["path"].as_str().unwrap_or_default().to_string(),
+        "write" | "read" | "ls" => arguments["path"].as_str().unwrap_or_default().to_string(),
+        "edit" => format!(
+            "{} ({} edit(s))",
+            arguments["path"].as_str().unwrap_or_default(),
+            arguments["edits"].as_array().map_or(1, Vec::len)
+        ),
+        "grep" => format!(
+            "/{}/ {}",
+            arguments["pattern"].as_str().unwrap_or_default(),
+            arguments["path"].as_str().unwrap_or_default()
+        ),
+        "find" => format!(
+            "{} {}",
+            arguments["pattern"].as_str().unwrap_or_default(),
+            arguments["path"].as_str().unwrap_or_default()
+        ),
         "http_request" => format!(
             "{} {}{}",
             arguments["method"].as_str().unwrap_or("GET"),

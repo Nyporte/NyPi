@@ -119,8 +119,7 @@ pub async fn run(paths: &Paths, cwd: &Path, name: &str, task: &str, json: bool) 
         }
         runtime.set_task_owner(&s.name);
         runtime.set_channel("specialist");
-        let (code, outcome) =
-            crate::run_once::print_run(&mut runtime, Job::Prompt(task.to_string()), json, true).await?;
+        let (code, outcome) = crate::run_once::print_run(&mut runtime, Job::Prompt(task.to_string()), json).await?;
         if let Some(id) = &outcome.task
             && let Err(error) = s.record_experience(id, &outcome.status)
         {

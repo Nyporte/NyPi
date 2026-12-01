@@ -15,8 +15,9 @@ use nypi_core::config::Paths;
 use serde_json::json;
 
 use self::app::{App, Level};
-use crate::client::{Link, Typed, message, new_id, typed};
+use crate::client::{Link, message, new_id};
 use crate::commands;
+use crate::conversation::{Answering, Typed};
 
 const HELP: &str = "Keys: Enter send · Alt+Enter newline · ↑/↓ history · PgUp/PgDn scroll · Esc clear · \
 Ctrl-C abort (quit when idle) · Ctrl-D quit.
@@ -35,23 +36,20 @@ impl Drop for TerminalGuard {
 
 pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thinking: bool) -> anyhow::Result<i32> {
     let hello = link.hello.clone();
-    let mut app = App::new(
-        hello["agent"].as_str().unwrap_or("Lucia"),
-        hello["chat"].as_str().map(str::to_string),
-        hello["model"].as_str().unwrap_or("?"),
-        show_thinking,
-    );
+    let mut app = App::new(hello.agent(), hello.chat.clone(), hello.model(), show_thinking);
     app.focus = crate::client::focus_label(&hello);
-    if hello["hasKey"] == false {
+    if !hello.has_key {
         app.notice(Level::Warn, format!("No API key found for {}.", app.worker_model));
     }
     // What nobody could be told while no interface was open is told now (decision D57).
     for notice in crate::notify::missed(paths, "the full-screen UI") {
         app.notice(Level::Warn, crate::notify::missed_line(&notice));
     }
-    if hello["busy"] == true {
+    if hello.busy {
         app.notice(Level::Info, "Lucia is working on a task; what you type steers it.");
-        app.on_record(&json!({ "type": "agent_start" }));
+        let started =
+            nypi_hub::records::FromHub::Event(nypi_hub::records::RunEvent::Agent(nypi_agent::AgentEvent::AgentStart));
+        app.on_record(&started.record());
     }
     let mut typing = Typing::default();
     let mut terminal = ratatui::init();
@@ -109,9 +107,9 @@ fn on_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if app.busy() || app.approval.is_some() {
-                // Stopping the run denies what it was waiting for.
-                app.clear_approvals();
-                app.out.push(json!({ "id": new_id(), "type": "abort" }));
+                // Stopping the run denies what it was waiting for; each question goes by its own
+                // close, which the hub sends.
+                app.send(json!({ "id": new_id(), "type": "abort" }));
                 app.notice(Level::Warn, "Aborting");
             } else {
                 app.quit = true;
@@ -141,20 +139,10 @@ fn on_key(app: &mut App, key: KeyEvent) {
 
 fn submit(app: &mut App) {
     let text = app.input.take();
-    // While a question waits, the editor answers it: y approves, anything else denies, and
-    // what was typed is the reason.
-    if let Some(asked) = app.approval.clone() {
-        let answer = text.trim();
-        let approved = matches!(answer.to_lowercase().as_str(), "y" | "yes");
-        let reason =
-            (!approved && !matches!(answer.to_lowercase().as_str(), "" | "n" | "no")).then(|| answer.to_string());
-        app.out.push(json!({ "type": "approval_response", "id": asked.id, "approved": approved, "reason": reason }));
-        app.resolved(&asked.id);
-        app.notice(Level::Info, if approved { "Approved" } else { "Denied" });
-        return;
-    }
     let text = text.trim().to_string();
-    if text.is_empty() {
+    // While a question waits, the editor answers it: y approves, anything else that is not a
+    // command denies, and what was typed is the reason. A command is still a command.
+    if text.is_empty() && app.approval.is_none() {
         return;
     }
     match text.as_str() {
@@ -166,14 +154,16 @@ fn submit(app: &mut App) {
         _ => {}
     }
     // Behind chat, a command waits for the task to end by itself; a message goes to chat.
-    let busy = crate::client::Busy::of(app.task.is_some(), app.chat_mode());
-    match typed(&text, &app.waiting(), busy) {
+    match app.conversation.typed(&text, Answering::Any) {
         Typed::Leave => app.quit = true,
         Typed::Local(note) => app.notice(Level::Info, note),
         Typed::Command(command) => {
             match command["type"].as_str() {
+                Some("approval_response") => {
+                    let approved = command["approved"] == true;
+                    app.notice(Level::Info, if approved { "Approved" } else { "Denied" });
+                }
                 Some("abort") => {
-                    app.clear_approvals();
                     app.notice(Level::Warn, if app.busy() { "Cancelling the task" } else { "No task is running" });
                 }
                 Some("follow_up") => {
@@ -181,32 +171,28 @@ fn submit(app: &mut App) {
                     app.notice(Level::Info, "Queued for when the task ends");
                 }
                 Some("prompt") => {
-                    let said = command["message"].as_str().unwrap_or_default();
+                    let said = command["message"].as_str().unwrap_or_default().to_string();
                     match said.starts_with(['/', '!']) {
                         // A command's answer comes back as a notice; it is not something said.
                         true => {
-                            if app.task.is_some() {
+                            if app.task.is_some() && !said.starts_with("/admit") && !said.starts_with("/refuse") {
                                 app.notice(Level::Info, "Runs when the current task ends");
                             }
                         }
-                        false => {
-                            app.sent(said);
-                            app.replying = app.chat_mode();
-                        }
+                        false => app.user(&said),
                     }
                 }
                 _ => {}
             }
-            app.out.push(command);
+            app.send(command);
         }
     }
 }
 
 /// A message of the user's, to the thread: chat answers it, or it starts or steers the worker.
 fn say(app: &mut App, text: String) {
-    app.sent(&text);
-    app.replying = app.chat_mode();
-    app.out.push(message(&new_id(), &text));
+    app.user(&text);
+    app.send(message(&new_id(), &text));
 }
 
 /// Drafts, reported once the user pauses so recall runs on a settled draft, not every key

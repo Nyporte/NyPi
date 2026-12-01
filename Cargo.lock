@@ -1537,6 +1537,7 @@ dependencies = [
  "nypi-core",
  "nypi-eval",
  "nypi-hub",
+ "nypi-hub-proto",
  "nypi-node",
  "nypi-vault",
  "ratatui",

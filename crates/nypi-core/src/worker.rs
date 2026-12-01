@@ -67,6 +67,9 @@ pub struct RunSetup {
     pub lean: bool,
     /// The task's name in lists, as its brief gives it (decision D116).
     pub title: Option<String>,
+    /// Where the run comes from in the ledger (a fired schedule's `timer`), when it is not the
+    /// conversation's own front end: named for this run only.
+    pub origin: Option<String>,
 }
 
 /// The most a lean task's run thinks when the Principal chose no level (decision D113): a
@@ -471,8 +474,16 @@ pub fn spawn_then(
                         runtime.preassign_task(id);
                     }
                     runtime.preassign_title(setup.title);
+                    let front_end = setup.origin.map(|origin| {
+                        let front_end = runtime.channel().to_string();
+                        runtime.set_origin(origin);
+                        front_end
+                    });
                     let _ = events.send(WorkerEvent::Started { task: task.clone(), pulse: pulse.clone() });
                     let outcome = run(&mut runtime, Work::Task(&task, pulse.clone()), &state, &events, &scrubber).await;
+                    if let Some(front_end) = front_end {
+                        runtime.set_origin(front_end);
+                    }
                     runtime.set_run_thinking(None);
                     *state.lock().unwrap() = None;
                     let _ = events.send(WorkerEvent::Settled { task, pulse, outcome });

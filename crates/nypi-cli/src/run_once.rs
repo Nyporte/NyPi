@@ -13,13 +13,8 @@ use crate::{bridge, notify, render};
 /// Run one job and print the final answer (or every event with `--json`). Approval requests go
 /// to the user through the daemon's Telegram channel and are denied without one; long runs and
 /// stalls are reported to the notification channels.
-pub(crate) async fn print_mode(
-    runtime: &mut Runtime,
-    job: Job,
-    json: bool,
-    show_thinking: bool,
-) -> anyhow::Result<i32> {
-    print_run(runtime, job, json, show_thinking).await.map(|(code, _)| code)
+pub(crate) async fn print_mode(runtime: &mut Runtime, job: Job, json: bool) -> anyhow::Result<i32> {
+    print_run(runtime, job, json).await.map(|(code, _)| code)
 }
 
 /// Print mode, also handing back the outcome (specialist runs record it in their experience).
@@ -27,7 +22,6 @@ pub(crate) async fn print_run(
     runtime: &mut Runtime,
     job: Job,
     json: bool,
-    _show_thinking: bool,
 ) -> anyhow::Result<(i32, nypi_core::runtime::RunOutcome)> {
     if !json && !runtime.has_api_key() {
         eprintln!("warning: no API key found for {}", runtime.model().reference());

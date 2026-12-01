@@ -42,6 +42,9 @@ pub struct Handover {
     pub(crate) pause: CancellationToken,
     /// All work stops.
     pub(crate) stop: CancellationToken,
+    /// Shared with every runtime of the hub: a run stopped while it is on stays running in the
+    /// ledger, for the hub that takes over (decision D95).
+    pub(crate) flag: nypi_core::runtime::HandingOver,
     started: AtomicBool,
     ended: tokio::sync::Notify,
     has_ended: AtomicBool,
@@ -148,7 +151,7 @@ async fn stop_work(remote: &Arc<remote::Remote>) {
     handover.pause.cancel();
     let settings = nypi_core::config::Settings::load(&remote.paths, &remote.paths.home).unwrap_or_default();
     principal_idle(&remote.paths, Duration::from_secs(settings.hub.handover_wait_seconds)).await;
-    nypi_core::runtime::handing_over(&remote.paths.home, true);
+    handover.flag.set(true);
     let thread = remote.primary.thread();
     thread.send(json!({ "id": "handover", "type": "abort" }).to_string());
     for _ in 0..100 {
@@ -210,7 +213,7 @@ where
     log(&format!("{} takes the hub's place; stopping work", peer.name));
     stop_work(remote).await;
     let failed = |reason: String| {
-        nypi_core::runtime::handing_over(&paths.home, false);
+        handover.flag.set(false);
         log(&format!("the move to {} did not happen ({reason}); the hub starts again", peer.name));
         handover.finish(Outcome::Resume { reason: reason.clone() });
         reason
@@ -250,7 +253,7 @@ where
     tokio::time::sleep(Duration::from_millis(200)).await;
     remote.live.close_all();
     stop_board(remote);
-    nypi_core::runtime::handing_over(&paths.home, false);
+    handover.flag.set(false);
     let _ = standby::say(write, &Said::Released { epoch: next }).await;
     log(&format!("{} is the hub now, at epoch {next}; this machine is its node", peer.name));
     handover.finish(Outcome::Moved { epoch: next });
@@ -276,17 +279,18 @@ pub(super) async fn serve_copy<R, W>(
     let relayed = via == remote::Via::Relayed;
     let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
     let mut schedule = standby::Schedule::new(settings.hub.standby_minutes, relayed);
-    let decisions_size = || std::fs::metadata(paths.decisions()).map(|meta| meta.len()).unwrap_or(0);
-    let mut decisions = decisions_size();
+    // A decision of the Principal's is what changes the state worth copying soon: its
+    // activations end on the conversation's records, so nothing is looked at on disk meanwhile.
+    let mut records = remote.primary.thread().records();
+    let mut decided = false;
     let mut cache = crate::state::StateCache::default();
     loop {
         if remote.handover.stop.is_cancelled() {
             return;
         }
         let now = tokio::time::Instant::now();
-        let decided = decisions_size() != decisions;
         if schedule.due(now, decided) {
-            decisions = decisions_size();
+            decided = false;
             let epoch = crate::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
             let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
             // What the hub knew of each file at the last batch goes in and comes back (D99).
@@ -316,8 +320,15 @@ pub(super) async fn serve_copy<R, W>(
             }
             schedule.last = Some(tokio::time::Instant::now());
         }
+        let next = schedule.next_due(decided).unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = tokio::time::sleep_until(next) => {}
+            heard = records.recv() => match heard {
+                Ok(out) => decided |= matches!(out.record.body, crate::records::FromHub::ActivationFinished(_)),
+                // Some went by unread: one of them may have been a decision.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => decided = true,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
             _ = remote.handover.stop.cancelled() => return,
         }
     }

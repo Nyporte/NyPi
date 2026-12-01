@@ -30,6 +30,7 @@ use crate::pulse::PulseId;
 use crate::schedule::ScheduleStore;
 use crate::task_pool::{Review, TaskBrief, TaskPool};
 
+pub mod handed;
 mod journal;
 mod runner;
 mod tools;

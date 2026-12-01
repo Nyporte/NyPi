@@ -21,6 +21,7 @@ use super::records::{event_record, settled_record, sourced_record};
 use super::{CommandId, Planes, Shell, bash_result};
 use crate::commands;
 use crate::protocol::{Behavior, HubCommand, RuntimeCommand, Sourced};
+use crate::records::Outgoing;
 
 /// How long reflections on the last tasks get to finish once the input has closed.
 const REFLECTIONS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -33,7 +34,7 @@ type Owning<T> = Pin<Box<dyn Future<Output = (Box<Runtime>, T)> + Send>>;
 pub(crate) async fn serve(
     mut runtime: Runtime,
     commands: mpsc::UnboundedReceiver<String>,
-    out: mpsc::UnboundedSender<Value>,
+    out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
     first: Vec<Job>,
 ) -> Vec<String> {
@@ -132,7 +133,7 @@ impl Planes for WorkerOnly {
         match event {
             Event::Record(event) => {
                 shell.watch(&event);
-                shell.records.emit(event_record(&event));
+                shell.records.emit(event_record(event));
             }
             Event::Ran(mut runtime, result) => {
                 let State::Running(mut run) = std::mem::replace(&mut self.state, State::Moving) else {
@@ -140,9 +141,10 @@ impl Planes for WorkerOnly {
                     return ControlFlow::Continue(());
                 };
                 while let Ok(event) = run.events.try_recv() {
-                    shell.records.emit(event_record(&event));
+                    shell.records.emit(event_record(event));
                 }
-                shell.records.emit(settled_record(&result.map_err(|error| format!("{error:#}"))));
+                let result = result.map_err(|error| format!("{error:#}"));
+                shell.records.emit(Outgoing::settled(settled_record(&result), result.ok()));
                 for id in run.aborts {
                     shell.records.success(&id, "abort", None);
                 }

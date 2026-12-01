@@ -18,6 +18,7 @@ nypi-core.workspace = true
 nypi-vault.workspace = true
 nypi-eval.workspace = true
 nypi-hub.workspace = true
+nypi-hub-proto.workspace = true
 nypi-node.workspace = true
 nypi-board.workspace = true
 anyhow.workspace = true

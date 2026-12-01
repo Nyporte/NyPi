@@ -110,9 +110,17 @@ pub async fn ask(path: &Path, request: &BridgeRequest) -> Option<BridgeDecision>
     serde_json::from_str(&reply).ok()
 }
 
-/// Whether a bridge appears to be running (the socket exists).
-pub fn available(path: &Path) -> bool {
-    path.exists()
+/// Whether a bridge is listening: a connection to it is tried, so a socket left behind by a
+/// process that died is not taken for one (the question is then answered at once instead).
+pub async fn available(path: &Path) -> bool {
+    match tokio::time::timeout(std::time::Duration::from_secs(1), UnixStream::connect(path)).await {
+        Ok(Ok(stream)) => {
+            // A connection that says nothing is closed by the bridge, which waits for no one.
+            drop(stream);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Forward a local approval request to the bridge and apply its answer. Returns the request
@@ -181,6 +189,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(!remote.is_waiting(), "an asker that hung up is no longer waiting");
+        assert!(available(&path).await, "a bridge that listens is there");
+        let stale = dir.path().join("stale.sock");
+        // Bind without `listen()` so sibling tests forking in parallel cannot briefly keep the
+        // listening fd alive between `fork` and `exec`.
+        let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        sock.bind(&socket2::SockAddr::unix(&stale).unwrap()).unwrap();
+        drop(sock);
+        assert!(stale.exists() && !available(&stale).await, "a socket nobody listens on is no bridge");
         assert!(
             ask(
                 &dir.path().join("none.sock"),

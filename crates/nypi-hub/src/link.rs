@@ -1,7 +1,9 @@
 //! A link to one thread of the hub: the connection an interface holds, speaking the RPC
 //! protocol over it. It goes to the daemon's socket when the daemon runs, and otherwise to a hub
 //! the same process runs for itself (`daemon::Local`), so there is one way of talking to Lucia.
-//! What an interface draws and how it reads its keys is not here (nypi-cli/src/client.rs). A
+//! It reads the hub's records once, typed, where they arrive (`HubRecord`, decision D128), and
+//! says NyPi's own lines as `ToHub`. What an interface draws and how it reads its keys is not
+//! here (nypi-cli/src/client.rs). A
 //! `speaker` link only speaks for the user and reads nothing back (decision D122; the board the hub
 //! hosts speaks in the process instead, through `board_host::Voice`, decision D127).
 //! `deliver` and `thread_session` are for a process that is not an interface: it hands the
@@ -12,8 +14,10 @@ use std::path::Path;
 use nypi_core::config::Paths;
 use nypi_core::place::DeviceFolder;
 use nypi_core::runtime::Runtime;
-use nypi_hub_proto::AmbientFocus;
+use nypi_hub_proto::{AmbientFocus, ToHub};
 use serde_json::{Value, json};
+
+use crate::records::{FromHub, Hello, HubRecord};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -27,7 +31,7 @@ pub struct Link {
     lines: tokio::io::Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
     write: Box<dyn AsyncWrite + Send + Unpin>,
     /// What the thread said about itself when this interface attached.
-    pub hello: Value,
+    pub hello: Hello,
     /// The hub this process runs for itself, when the link does not go to the daemon.
     own: Option<Local>,
 }
@@ -39,19 +43,32 @@ impl Link {
         own: Option<Local>,
     ) -> Link {
         let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(read);
-        Link { lines: BufReader::new(read).lines(), write: Box::new(write), hello: Value::Null, own }
+        Link { lines: BufReader::new(read).lines(), write: Box::new(write), hello: Hello::default(), own }
     }
 
     /// Attach to the daemon's thread at `cwd` (the home thread without one). `answers` says
     /// whether somebody at this interface can answer an approval. None when no daemon listens.
     pub async fn hub(paths: &Paths, cwd: Option<&Path>, answers: bool) -> anyhow::Result<Option<Link>> {
-        Link::attach(paths, json!({ "type": "attach", "cwd": cwd, "answers": answers })).await
+        let focus = cwd.map(|cwd| AmbientFocus { device: None, cwd: cwd.to_path_buf() });
+        Link::attach(paths, ToHub::attach(focus.as_ref(), answers)).await
+    }
+
+    /// The hub's conversation, wherever this machine reaches it (decision D128): the hub's own
+    /// socket when the hub runs here, else the hub this machine is a personal node of, the way a
+    /// node links. `focus` is where this interface's owner is (a folder here, or one on a device).
+    /// None when neither is there; an error when this machine is a node that cannot talk to it.
+    pub async fn reach(paths: &Paths, focus: Option<&AmbientFocus>, answers: bool) -> anyhow::Result<Option<Link>> {
+        if let Some(link) = Link::attach(paths, ToHub::attach(focus, answers)).await? {
+            return Ok(Some(link));
+        }
+        Link::paired(paths, focus, answers).await
     }
 
     /// Attach to the daemon's thread whose place is `folder` on the device named `device`: the
     /// conversation is the hub's, and its files and shell are that device's.
     pub async fn at_device(paths: &Paths, device: &str, folder: &str, answers: bool) -> anyhow::Result<Option<Link>> {
-        Link::attach(paths, json!({ "type": "attach", "cwd": folder, "node": device, "answers": answers })).await
+        let focus = AmbientFocus { device: Some(device.to_string()), cwd: folder.into() };
+        Link::attach(paths, ToHub::attach(Some(&focus), answers)).await
     }
 
     /// Attach to the daemon's conversation as a speaker (decision D122): what this link sends is
@@ -60,12 +77,12 @@ impl Link {
     /// notices nobody would see are still posted).
     /// None when no daemon listens.
     pub async fn speaker(paths: &Paths) -> anyhow::Result<Option<Link>> {
-        Link::attach(paths, serde_json::to_value(nypi_hub_proto::ToHub::speaker())?).await
+        Link::attach(paths, ToHub::speaker()).await
     }
 
     /// Where this link's work is done, as the hub said when it attached.
     pub fn focus(&self) -> Option<AmbientFocus> {
-        serde_json::from_value(self.hello.get("focus")?.clone()).ok()
+        self.hello.focus.clone()
     }
 
     /// Move this link's focus to `focus`, which the hub checks as it checks an attach line's: a
@@ -73,14 +90,12 @@ impl Link {
     /// the hub took, or the hub's reason when it refused (the link is then where it was); an
     /// error when the connection is gone.
     pub async fn refocus(&mut self, focus: &AmbientFocus) -> anyhow::Result<Result<AmbientFocus, String>> {
-        let line = nypi_hub_proto::ToHub::Focus { device: focus.device.clone(), cwd: focus.cwd.clone() };
-        self.send(serde_json::to_value(line)?).await?;
+        let line = ToHub::Focus { device: focus.device.clone(), cwd: focus.cwd.clone() };
+        self.say(&line).await?;
         while let Some(record) = self.next().await? {
-            match record["type"].as_str() {
-                Some("focused") => return Ok(Ok(serde_json::from_value(record["focus"].clone())?)),
-                Some("hub_refused") => {
-                    return Ok(Err(record["reason"].as_str().unwrap_or("the hub refused that place").to_string()));
-                }
+            match record.body {
+                FromHub::Focused { focus } => return Ok(Ok(focus)),
+                FromHub::HubRefused { reason } => return Ok(Err(reason)),
                 // A record of the conversation, on a link that follows it.
                 _ => {}
             }
@@ -89,10 +104,11 @@ impl Link {
     }
 
     /// Attach to the hub this machine is a personal node of (decision D93), the way a node links
-    /// (decision D94): directly when it can, else through the entry. `cwd` is a folder on this machine:
-    /// work asked from here is done here. None when this machine is no node of a hub; an error
-    /// when it is an exec-only one, which carries out calls and cannot talk.
-    pub async fn paired(paths: &Paths, cwd: Option<&Path>, answers: bool) -> anyhow::Result<Option<Link>> {
+    /// (decision D94): directly when it can, else through the entry. `focus` is a folder on this
+    /// machine (work asked from here is done here), or one on a device the hub reaches. None when
+    /// this machine is no node of a hub; an error when it is an exec-only one, which carries out
+    /// calls and cannot talk.
+    pub async fn paired(paths: &Paths, focus: Option<&AmbientFocus>, answers: bool) -> anyhow::Result<Option<Link>> {
         let Some(instance) = crate::instance::Instance::load(paths).filter(|instance| !instance.is_hub()) else {
             return Ok(None);
         };
@@ -105,16 +121,16 @@ impl Link {
         let reach = crate::reach::Reach::local();
         let linked = crate::reach::connect(paths, &settings, crate::pairing::Purpose::Talk, &reach).await?;
         let mut link = Link::over(linked.read, linked.write, None);
-        link.send(json!({ "type": "attach", "cwd": cwd, "answers": answers })).await?;
+        link.say(&ToHub::attach(focus, answers)).await?;
         link.greeted().await?;
         Ok(Some(link))
     }
 
-    async fn attach(paths: &Paths, attach: Value) -> anyhow::Result<Option<Link>> {
+    async fn attach(paths: &Paths, attach: ToHub) -> anyhow::Result<Option<Link>> {
         let Ok(stream) = UnixStream::connect(paths.hub_socket()).await else { return Ok(None) };
         let (read, write) = stream.into_split();
         let mut link = Link::over(read, write, None);
-        link.send(attach).await?;
+        link.say(&attach).await?;
         link.greeted().await?;
         Ok(Some(link))
     }
@@ -129,15 +145,10 @@ impl Link {
     }
 
     async fn greeted(&mut self) -> anyhow::Result<()> {
-        match self.next().await? {
-            Some(first) if first["type"] == "daemon_hello" => self.hello = first,
-            // `daemon_refused` is what a hub of before decision D100 says.
-            Some(first) if first["type"] == "hub_refused" || first["type"] == "daemon_refused" => {
-                anyhow::bail!(
-                    "The hub refused this connection: {}",
-                    first["reason"].as_str().unwrap_or("no reason given")
-                )
-            }
+        match self.next().await?.map(|first| first.body) {
+            Some(FromHub::DaemonHello(hello)) => self.hello = hello,
+            // `daemon_refused`, what a hub of before decision D100 says, reads as this too.
+            Some(FromHub::HubRefused { reason }) => anyhow::bail!("The hub refused this connection: {reason}"),
             _ => anyhow::bail!("The connection closed before the greeting"),
         }
         Ok(())
@@ -150,10 +161,12 @@ impl Link {
 
     /// Whether this thread's Lucia has her chat module in front of the worker.
     pub fn chat(&self) -> bool {
-        !self.hello["chat"].is_null()
+        self.hello.chat.is_some()
     }
 
-    pub async fn next(&mut self) -> anyhow::Result<Option<Value>> {
+    /// The next record of the conversation, read once into its type. A record this version does
+    /// not know is `FromHub::Unknown`.
+    pub async fn next(&mut self) -> anyhow::Result<Option<HubRecord>> {
         loop {
             let Some(line) = self.lines.next_line().await? else { return Ok(None) };
             // A line that is not a record is skipped, not fatal: the next one may be the result.
@@ -163,15 +176,21 @@ impl Link {
         }
     }
 
+    /// An RPC command record.
     pub async fn send(&mut self, command: Value) -> anyhow::Result<()> {
         self.write.write_all(format!("{command}\n").as_bytes()).await?;
         Ok(())
     }
 
+    /// One of NyPi's own lines.
+    pub async fn say(&mut self, line: &ToHub) -> anyhow::Result<()> {
+        self.send(serde_json::to_value(line)?).await
+    }
+
     /// Leave the thread. A hub of this process is closed: what runs is stopped, reflections on
     /// the last tasks finish, and what they had to say comes back with the session's file.
     pub async fn leave(self) -> Left {
-        let session = self.hello["sessionFile"].as_str().filter(|path| !path.is_empty()).map(str::to_string);
+        let session = self.hello.session_file.clone().filter(|path| !path.is_empty());
         match self.own {
             Some(own) => Left::Ended { reflections: own.close().await, session },
             None => Left::Detached,
@@ -217,9 +236,10 @@ pub fn hub_running(paths: &Paths) -> bool {
     crate::daemon::alive(paths, chrono::Utc::now())
 }
 
-/// The link `nypi send` and `nypi attach` need: to the daemon, or a word on how to start it.
+/// The link `nypi send` and `nypi attach` need: to the hub here or the one this machine is a
+/// personal node of, or a word on how to start one.
 pub async fn to_daemon(paths: &Paths, answers: bool) -> anyhow::Result<Option<Link>> {
-    let link = Link::hub(paths, None, answers).await?;
+    let link = Link::reach(paths, None, answers).await?;
     if link.is_none() {
         eprintln!("{NOT_RUNNING}");
     }
@@ -255,9 +275,12 @@ pub async fn deliver_at(
     let id = new_id();
     link.send(json!({ "id": id, "type": "prompt", "message": text, "source": source, "origin": origin })).await?;
     while let Some(record) = link.next().await? {
-        if record["type"] == "response" && record["id"] == id.as_str() {
-            if record["success"] != true {
-                anyhow::bail!("the hub did not take it: {}", record["error"].as_str().unwrap_or("no reason given"));
+        if let FromHub::Response(response) = record.body
+            && response.answers(&id)
+        {
+            if !response.success {
+                let why = response.error.unwrap_or_else(|| "no reason given".into());
+                anyhow::bail!("the hub did not take it: {why}");
             }
             return Ok(true);
         }
@@ -277,7 +300,7 @@ pub async fn thread_session(
         Some(remote) => Link::at_device(paths, &remote.device, &remote.folder, false).await?,
         None => Link::hub(paths, Some(cwd), false).await?,
     };
-    Ok(link.and_then(|link| link.hello["session"].as_str().map(str::to_string)))
+    Ok(link.and_then(|link| link.hello.session))
 }
 
 /// Tell the running daemon that the register of paired devices changed, so the links of a
@@ -291,10 +314,12 @@ pub async fn peers_changed(paths: &Paths) -> anyhow::Result<Option<u64>> {
 pub async fn peers_changed_at(socket: &Path) -> anyhow::Result<Option<u64>> {
     let Ok(stream) = UnixStream::connect(socket).await else { return Ok(None) };
     let (read, mut write) = stream.into_split();
-    write.write_all(format!("{}\n", json!({ "type": "peers_changed" })).as_bytes()).await?;
+    write.write_all(format!("{}\n", serde_json::to_string(&ToHub::PeersChanged)?).as_bytes()).await?;
     let mut lines = BufReader::new(read).lines();
     let answer = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await;
     let Ok(Ok(Some(line))) = answer else { anyhow::bail!("the hub did not answer") };
-    let answer: Value = serde_json::from_str(&line)?;
-    Ok(answer["closed"].as_u64())
+    match serde_json::from_str::<HubRecord>(&line)?.body {
+        FromHub::PeersChecked { closed } => Ok(Some(closed)),
+        _ => anyhow::bail!("the hub answered something else"),
+    }
 }

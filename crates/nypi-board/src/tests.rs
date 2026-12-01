@@ -626,6 +626,7 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
         public_address: None,
         port_mapping: false,
         board: Some(hosted.clone()),
+        admin: Default::default(),
     };
     tokio::spawn(nypi_hub::daemon::serve_hub(
         runtime(home.path(), work.path(), &faux),

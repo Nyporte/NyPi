@@ -1,5 +1,7 @@
 //! What the full-screen UI shows, updated from the records of the thread it is attached to. No
-//! terminal I/O here, so every update can be tested.
+//! terminal I/O here, so every update can be tested. What a record means (who said what, what
+//! runs, which questions wait) is the shared `Conversation`'s (decision D128); this is how the
+//! screen draws it.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -10,10 +12,13 @@ use nypi_core::flight::{FlightMeta, FlightTool, FlightTracker, Keeping, Plane, T
 use nypi_core::inspector::Alert;
 use nypi_core::retry::RetryNotice;
 use nypi_core::runtime::RuntimeEvent;
+use nypi_hub::records::{Disposition, HubRecord, Settled};
+use nypi_hub_proto::FromHub;
 use serde_json::Value;
 
 use super::input::Input;
-use crate::client::{runtime_event, said};
+use crate::client::runtime_event;
+use crate::conversation::Conversation;
 use crate::render::{retry_note, tool_summary};
 
 /// Lines kept for the activity panel.
@@ -101,27 +106,20 @@ pub struct App {
     pub activity: VecDeque<String>,
     /// The oldest question waiting.
     pub approval: Option<ApprovalView>,
-    /// A chat turn is in progress.
-    pub replying: bool,
     /// What Lucia recalls for the message being typed, shown under the input.
     pub hint: Option<String>,
     pub quit: bool,
     /// Commands for the thread, sent by the loop that owns the link.
     pub out: Vec<Value>,
-    /// Questions waiting, oldest first.
-    asked: VecDeque<ApprovalView>,
-    /// What this interface sent and has not seen come back.
-    mine: VecDeque<String>,
-    /// Prompts that are nobody's words and were announced by a note.
-    sourced: Vec<String>,
-    /// The last thing somebody said: the name of a task that starts without one.
-    last_said: String,
+    /// What the records mean, as every interface reads them.
+    pub conversation: Conversation,
     open_chat: Option<usize>,
     open_worker: Option<usize>,
 }
 
 impl App {
     pub fn new(agent_name: &str, chat_model: Option<String>, worker_model: &str, show_thinking: bool) -> Self {
+        let chat_mode = chat_model.is_some();
         App {
             agent_name: agent_name.to_string(),
             chat_model,
@@ -135,13 +133,9 @@ impl App {
             activity: VecDeque::new(),
             hint: None,
             approval: None,
-            replying: false,
             quit: false,
             out: Vec::new(),
-            asked: VecDeque::new(),
-            mine: VecDeque::new(),
-            sourced: Vec::new(),
-            last_said: String::new(),
+            conversation: Conversation::new(chat_mode, false),
             open_chat: None,
             open_worker: None,
         }
@@ -151,8 +145,14 @@ impl App {
         self.chat_model.is_some()
     }
 
+    /// Something runs, or is still to be said.
     pub fn busy(&self) -> bool {
-        self.replying || self.task.is_some()
+        !self.conversation.idle() || self.task.is_some()
+    }
+
+    /// Chat is answering.
+    pub fn replying(&self) -> bool {
+        self.conversation.replying()
     }
 
     pub fn user(&mut self, text: &str) {
@@ -161,10 +161,21 @@ impl App {
     }
 
     /// A message this interface is sending: shown at once, and not shown again when it comes back.
+    #[cfg(test)]
     pub fn sent(&mut self, text: &str) {
         self.user(text);
-        self.mine.push_back(text.to_string());
+        self.conversation.sent(text);
         self.hint = None;
+    }
+
+    /// A command on its way to the thread: an answer takes its question off the screen at once.
+    pub fn send(&mut self, command: Value) {
+        if command["type"] == "prompt" {
+            self.hint = None;
+        }
+        self.conversation.sending(&command);
+        self.show_oldest();
+        self.out.push(command);
     }
 
     pub fn notice(&mut self, level: Level, text: impl Into<String>) {
@@ -189,26 +200,19 @@ impl App {
     }
 
     /// The ids of the questions waiting, oldest first.
+    #[cfg(test)]
     pub fn waiting(&self) -> Vec<String> {
-        self.asked.iter().map(|view| view.id.clone()).collect()
-    }
-
-    /// A question is answered or gone. True when it was waiting here.
-    pub fn resolved(&mut self, id: &str) -> bool {
-        let before = self.asked.len();
-        self.asked.retain(|view| view.id != id);
-        self.show_oldest();
-        self.asked.len() < before
-    }
-
-    pub fn clear_approvals(&mut self) {
-        self.asked.clear();
-        self.show_oldest();
+        self.conversation.waiting()
     }
 
     fn show_oldest(&mut self) {
-        let waiting = self.asked.len();
-        self.approval = self.asked.front().cloned().map(|view| ApprovalView { waiting, ..view });
+        self.approval = self.conversation.oldest().map(|(asked, waiting)| ApprovalView {
+            id: asked.id.clone(),
+            tool: asked.tool.clone(),
+            summary: asked.summary.clone(),
+            reason: asked.reason.clone(),
+            waiting,
+        });
     }
 
     fn act(&mut self, what: String) {
@@ -220,57 +224,67 @@ impl App {
     }
 
     /// Take one record of the thread.
-    pub fn on_record(&mut self, record: &Value) {
-        let text = |key: &str| record[key].as_str().unwrap_or_default();
-        // A task working beside the main one: said when it starts and when it ends; its steps
-        // would only interleave with the main task's in the one conversation drawn here.
-        if let Some(lane) = record["lane"].as_str() {
-            match text("type") {
-                "task_started" => {
-                    self.notice(Level::Info, format!("Task {lane} started beside: {}", one_line(text("task"), 160)));
+    pub fn on_record(&mut self, record: &HubRecord) {
+        let observed = self.conversation.observe(record);
+        self.show_oldest();
+        // A task working beside the main one: said when it starts and when it ends, with its
+        // answer when nobody reviews it first; its steps would only interleave with the main
+        // task's in the one conversation drawn here.
+        if let Some(lane) = &record.lane {
+            match &record.body {
+                FromHub::TaskStarted { task, .. } => {
+                    self.notice(Level::Info, format!("Task {lane} started beside: {}", one_line(task, 160)));
                 }
-                "agent_settled" => {
-                    let kind = record["status"]["kind"].as_str().unwrap_or("ended");
-                    let review = if record["review"] == "pending" { ", under review" } else { "" };
-                    self.notice(Level::Info, format!("Task {lane} settled: {kind}{review}"));
+                FromHub::AgentSettled(settled) => {
+                    let review = if settled.under_review() { ", under review" } else { "" };
+                    self.notice(Level::Info, format!("Task {lane} settled: {}{review}", settled.kind()));
+                    if let Some(answer) = settled.answer().filter(|_| !settled.under_review()) {
+                        self.notice(Level::Success, answer.trim().to_string());
+                    }
                 }
                 _ => {}
             }
             return;
         }
-        match text("type") {
-            "task_reviewed" => {
-                if record["accepted"] != true {
-                    let round = record["round"].as_u64().unwrap_or(1);
+        if let Some(text) = &observed.said {
+            // Another interface's words are shown as they arrive; one's own are on screen already.
+            self.user(text);
+        }
+        if let Some(text) = nypi_hub::records::said(record) {
+            self.act(format!("said: {}", one_line(&text, 60)));
+        }
+        match &record.body {
+            FromHub::TaskReviewed(reviewed) => {
+                if !reviewed.accepted {
+                    let round = reviewed.round.max(1);
                     self.notice(Level::Info, format!("The report fell short; sent back to the worker (round {round})"));
-                } else if record["said"] == true && !text("task").is_empty() {
-                    self.notice(Level::Info, format!("Full report: nypi tasks show {}", text("task")));
+                } else if let Some(task) = reviewed.task.as_ref().filter(|_| reviewed.said) {
+                    self.notice(Level::Info, format!("Full report: nypi tasks show {task}"));
                 }
             }
-            "task_report" => {
-                if !text("answer").trim().is_empty() {
-                    self.notice(Level::Success, text("answer").trim().to_string());
+            FromHub::TaskReport(settled) => {
+                if let Some(answer) = settled.answer() {
+                    self.notice(Level::Success, answer.trim().to_string());
                 }
             }
-            "agent_start" if record["module"] != "chat" => {
+            FromHub::Event(nypi_hub::records::RunEvent::Agent(AgentEvent::AgentStart)) if !record.is_chat() => {
                 if self.task.is_none() {
-                    self.task = Some(TaskView::new(&self.last_said));
+                    self.task = Some(TaskView::new(self.conversation.last_said()));
                 }
+                self.on_event(record);
             }
-            "task_started" => {
-                self.task = Some(TaskView::new(text("task")));
-                self.notice(Level::Info, format!("Task started: {}", one_line(text("task"), 200)));
-                self.act(format!("→ worker: {}", one_line(text("task"), 60)));
+            FromHub::TaskStarted { task, .. } => {
+                self.task = Some(TaskView::new(task));
+                self.notice(Level::Info, format!("Task started: {}", one_line(task, 200)));
+                self.act(format!("→ worker: {}", one_line(task, 60)));
             }
-            "chat_settled" => {
-                self.replying = false;
+            FromHub::ChatSettled(settled) => {
                 self.open_chat = None;
-                self.act(format!("replied: {}", one_line(text("reply"), 60)));
+                self.act(format!("replied: {}", one_line(&settled.reply, 60)));
             }
             // A reply that had begun was set aside for the user's message (decision D101): its
             // half-written bubble goes, and the reply comes again after the user is answered.
-            "chat_cancelled" => {
-                self.replying = false;
+            FromHub::ChatCancelled => {
                 if let Some(index) = self.open_chat.take()
                     && index < self.entries.len()
                 {
@@ -278,92 +292,66 @@ impl App {
                     self.reindex_after(index);
                 }
             }
-            "chat_failed" => {
-                self.replying = false;
+            FromHub::ChatFailed(failed) => {
                 self.open_chat = None;
-                self.notice(Level::Error, format!("Chat model failed: {}", text("error")));
-                let next = if record["delegated"] == true {
+                self.notice(Level::Error, format!("Chat model failed: {}", failed.error));
+                let next = if failed.delegated {
                     "Passed your message straight to the worker."
                 } else {
                     "The worker is busy; say it again shortly, or /abort the task."
                 };
                 self.notice(Level::Warn, next);
             }
-            "approval_request" => {
-                let view = ApprovalView {
-                    id: text("id").to_string(),
-                    tool: text("tool").to_string(),
-                    summary: text("summary").to_string(),
-                    reason: text("reason").to_string(),
-                    waiting: 0,
-                };
-                self.notice(Level::Warn, format!("Approval needed: {} · {}", view.tool, one_line(&view.summary, 200)));
-                self.asked.push_back(view);
-                self.show_oldest();
+            FromHub::ApprovalRequest(asked) => {
+                self.notice(
+                    Level::Warn,
+                    format!("Approval needed: {} · {}", asked.tool, one_line(&asked.summary, 200)),
+                );
             }
-            "approval_resolved" => {
+            FromHub::ApprovalResolved { .. } => {
                 // Still waiting here: somebody else answered it (another terminal, Telegram).
-                if self.resolved(text("id")) {
-                    let verdict = if record["approved"] == true { "approved" } else { "denied" };
+                if let Some(approved) = observed.elsewhere {
+                    let verdict = if approved { "approved" } else { "denied" };
                     self.notice(Level::Info, format!("Approval {verdict} elsewhere"));
                 }
             }
-            "agent_settled" => self.settled(record),
-            "response" if record["success"] != true => {
-                self.notice(Level::Warn, record["error"].as_str().unwrap_or("refused"));
+            FromHub::AgentSettled(settled) => self.settled(settled),
+            FromHub::Response(response) if !response.success => {
+                self.notice(Level::Warn, response.error.clone().unwrap_or_else(|| "refused".into()));
             }
-            "response" => match record["data"]["disposition"].as_str() {
-                Some("handled") => {
-                    self.mine.pop_front();
-                    let output = record["data"]["output"].as_str().unwrap_or_default();
+            FromHub::Response(response) => match response.disposition() {
+                Some(Disposition::Handled) => {
+                    let output = response.output().unwrap_or_default();
                     if !output.trim().is_empty() {
-                        self.notice(Level::Info, output);
+                        self.notice(Level::Info, output.to_string());
                     }
                 }
-                Some("queued") => self.notice(Level::Info, "Steering: injected after the current step"),
+                Some(Disposition::Queued) => self.notice(Level::Info, "Steering: injected after the current step"),
                 _ => {}
             },
-            "memory_hint" => {
-                let memories: Vec<String> = record["memories"]
-                    .as_array()
-                    .map(|memories| {
-                        memories.iter().filter_map(|m| m["text"].as_str()).map(|t| one_line(t, 70)).collect()
-                    })
-                    .unwrap_or_default();
+            FromHub::MemoryHint(hint) => {
+                let memories: Vec<String> = hint.memories.iter().map(|m| one_line(&m.text, 70)).collect();
                 // A hint belongs under the input: it changes as the user types.
                 self.hint = (!memories.is_empty() && !self.input.is_empty())
                     .then(|| format!("remembers: {}", memories.join(" · ")));
             }
-            "reflection" => self.notice(Level::Info, text("summary")),
-            "sourced_prompt" => {
+            FromHub::Reflection { summary } => self.notice(Level::Info, summary.clone()),
+            FromHub::SourcedPrompt(_) => {
                 // Nobody's words: said by a note, and not shown again when its message comes by.
-                self.sourced.push(text("text").to_string());
                 if let Some(note) = crate::client::show(record, true) {
-                    self.notice(Level::Info, note.trim_matches(['[', ']']));
+                    self.notice(Level::Info, note.trim_matches(['[', ']']).to_string());
                 }
             }
-            "daemon_lagged" => {
-                self.notice(Level::Warn, format!("{} records went by too fast to show", record["missed"]))
+            FromHub::DaemonLagged { missed } => {
+                self.notice(Level::Warn, format!("{missed} records went by too fast to show"))
             }
             _ => self.on_event(record),
         }
     }
 
-    /// A record that is an event of a module, or somebody's words.
-    fn on_event(&mut self, record: &Value) {
-        if let Some(text) = said(record) {
-            // One's own words are on screen already; another interface's are shown as they arrive.
-            if let Some(index) = self.sourced.iter().position(|known| *known == text) {
-                self.sourced.remove(index);
-            } else if self.mine.front() == Some(&text) {
-                self.mine.pop_front();
-            } else {
-                self.user(&text);
-            }
-            self.act(format!("said: {}", one_line(&text, 60)));
-            self.last_said = text;
-        }
-        let from_chat = record["module"] == "chat";
+    /// A record that is an event of a module.
+    fn on_event(&mut self, record: &HubRecord) {
+        let from_chat = record.is_chat();
         match runtime_event(record) {
             // Chat's tool calls only steer the worker; the task panel shows their effect.
             Some(RuntimeEvent::Agent {
@@ -406,16 +394,17 @@ impl App {
     }
 
     /// The questions still waiting stay: a task beside this run may have asked them, and each
-    /// goes by its own `approval_resolved`.
-    fn settled(&mut self, record: &Value) {
+    /// goes by its own `approval_resolved`. One the Principal reviews first is said to be: its
+    /// words, or the report it lets stand, follow.
+    fn settled(&mut self, settled: &Settled) {
         self.open_worker = None;
         let elapsed = self.task.take().map(|task| task.started.elapsed().as_secs());
         let took = elapsed.map(|s| format!(" · {s} s")).unwrap_or_default();
-        if let Some(error) = record["error"].as_str() {
+        if let Some(error) = &settled.error {
             self.act("settled: error".into());
             return self.notice(Level::Error, format!("Task error: {error}"));
         }
-        let kind = record["status"]["kind"].as_str().unwrap_or("done");
+        let kind = settled.kind();
         let level = match kind {
             "done" => Level::Success,
             "continuing" => Level::Info,
@@ -427,12 +416,14 @@ impl App {
             first.make_ascii_uppercase();
         }
         let mut text = format!("{label}{took}");
-        if record["status"]["synthesized"] == true {
-            let derived = record["status"]["text"].as_str().unwrap_or_default();
-            text.push_str(&format!(" (derived by the harness: {derived})"));
+        if settled.under_review() {
+            text.push_str(" · under review");
         }
-        if let Some(sources) = record["sources"].as_str() {
-            self.notice(Level::Info, sources);
+        if let Some(status) = settled.status.as_ref().filter(|status| status.synthesized) {
+            text.push_str(&format!(" (derived by the harness: {})", status.text));
+        }
+        if let Some(sources) = settled.sources.as_ref().filter(|_| !settled.under_review()) {
+            self.notice(Level::Info, sources.clone());
         }
         self.notice(level, text);
         self.act(format!("settled: {kind}"));
@@ -526,6 +517,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    impl App {
+        /// A record as the link reads it from the line it came as.
+        fn take(&mut self, record: &Value) {
+            self.on_record(&serde_json::from_value(record.clone()).unwrap());
+        }
+    }
+
     fn delta(text: &str, module: Option<&str>) -> Value {
         json!({ "type": "message_update", "module": module, "event": { "type": "text_delta", "index": 0, "delta": text } })
     }
@@ -539,18 +537,16 @@ mod tests {
     fn chat_and_worker_stream_into_separate_entries() {
         let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
         app.sent("count the files");
-        app.on_record(&json!({ "type": "user_said", "text": "count the files" }));
-        app.on_record(&delta("On ", Some("chat")));
-        app.on_record(&json!({ "type": "task_started", "task": "count the files" }));
-        app.on_record(&delta("Counting", Some("worker")));
-        app.on_record(&delta("it.", Some("chat")));
-        app.on_record(&end(Some("chat")));
-        app.on_record(
-            &json!({ "type": "tool_execution_start", "module": "worker", "call_id": "t1", "tool_name": "bash",
-                               "arguments": { "command": "ls | wc -l" } }),
-        );
+        app.take(&json!({ "type": "user_said", "text": "count the files" }));
+        app.take(&delta("On ", Some("chat")));
+        app.take(&json!({ "type": "task_started", "task": "count the files" }));
+        app.take(&delta("Counting", Some("worker")));
+        app.take(&delta("it.", Some("chat")));
+        app.take(&end(Some("chat")));
+        app.take(&json!({ "type": "tool_execution_start", "module": "worker", "call_id": "t1", "tool_name": "bash",
+                               "arguments": { "command": "ls | wc -l" } }));
         assert_eq!(app.task.as_ref().unwrap().tools()[0].state, ToolState::Running);
-        app.on_record(&json!({ "type": "tool_execution_end", "module": "worker", "call_id": "t1", "tool_name": "bash",
+        app.take(&json!({ "type": "tool_execution_end", "module": "worker", "call_id": "t1", "tool_name": "bash",
                                "output": { "content": [{ "type": "text", "text": "boom" }], "isError": true } }));
         assert_eq!(
             app.entries,
@@ -565,7 +561,7 @@ mod tests {
         );
         assert_eq!(app.task.as_ref().unwrap().tools()[0].state, ToolState::Failed);
 
-        app.on_record(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "counted" } }));
+        app.take(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "counted" } }));
         assert!(app.task.is_none());
         assert!(
             matches!(app.entries.last(), Some(Entry::Notice { text, level: Level::Success }) if text.starts_with("Done"))
@@ -578,19 +574,19 @@ mod tests {
     #[test]
     fn a_streamed_background_reply_shows_once_and_a_cancelled_one_goes() {
         let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
-        app.on_record(&delta("The backup ", Some("chat")));
-        app.on_record(&delta("ran.", Some("chat")));
-        app.on_record(&end(Some("chat")));
-        app.on_record(&json!({ "type": "chat_settled", "reply": "The backup ran.", "stimulus": true }));
+        app.take(&delta("The backup ", Some("chat")));
+        app.take(&delta("ran.", Some("chat")));
+        app.take(&end(Some("chat")));
+        app.take(&json!({ "type": "chat_settled", "reply": "The backup ran.", "stimulus": true }));
         let replies = |app: &App| app.entries.iter().filter(|entry| matches!(entry, Entry::Reply { .. })).count();
         assert_eq!(replies(&app), 1);
         assert!(matches!(&app.entries[0], Entry::Reply { text, .. } if text == "The backup ran."));
 
-        app.on_record(&delta("Meanwhile the dep", Some("chat")));
+        app.take(&delta("Meanwhile the dep", Some("chat")));
         assert_eq!(replies(&app), 2);
-        app.on_record(&json!({ "type": "chat_cancelled" }));
+        app.take(&json!({ "type": "chat_cancelled" }));
         assert_eq!(replies(&app), 1, "the draft set aside is gone");
-        app.on_record(&delta("Yes?", Some("chat")));
+        app.take(&delta("Yes?", Some("chat")));
         assert!(matches!(app.entries.last(), Some(Entry::Reply { text, .. }) if text == "Yes?"));
     }
 
@@ -598,9 +594,9 @@ mod tests {
     fn without_chat_the_worker_speaks_as_lucia_and_others_words_are_shown() {
         let mut app = App::new("Lucia", None, "strong", false);
         let from_the_phone = Message::user_text("from the phone");
-        app.on_record(&json!({ "type": "message_end", "message": from_the_phone }));
-        app.on_record(&json!({ "type": "agent_start" }));
-        app.on_record(&delta("Hello", None));
+        app.take(&json!({ "type": "message_end", "message": from_the_phone }));
+        app.take(&json!({ "type": "agent_start" }));
+        app.take(&delta("Hello", None));
         assert_eq!(app.entries[0], Entry::User("from the phone".into()));
         assert!(matches!(&app.entries[1], Entry::Reply { speaker: Speaker::Lucia, text, .. } if text == "Hello"));
         assert_eq!(app.task.as_ref().unwrap().task, "from the phone", "a task is named for what started it");
@@ -610,19 +606,19 @@ mod tests {
     fn questions_wait_in_order_and_go_when_anybody_answers() {
         let mut app = App::new("Lucia", None, "strong", false);
         for id in ["approval-1", "approval-2"] {
-            app.on_record(&json!({ "type": "approval_request", "id": id, "tool": "bash", "summary": "git push", "reason": "remote" }));
+            app.take(&json!({ "type": "approval_request", "id": id, "tool": "bash", "summary": "git push", "reason": "remote" }));
         }
         let shown = app.approval.clone().unwrap();
         assert_eq!((shown.id.as_str(), shown.waiting), ("approval-1", 2));
-        app.on_record(&json!({ "type": "approval_resolved", "id": "approval-1", "approved": true }));
+        app.take(&json!({ "type": "approval_resolved", "id": "approval-1", "approved": true }));
         assert_eq!(app.approval.as_ref().unwrap().id, "approval-2");
         assert!(
             matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval approved elsewhere")
         );
         // One answered here is taken off before the record comes back, and is not announced.
-        assert!(app.resolved("approval-2"));
+        app.send(json!({ "type": "approval_response", "id": "approval-2", "approved": false }));
         let before = app.entries.len();
-        app.on_record(&json!({ "type": "approval_resolved", "id": "approval-2", "approved": false }));
+        app.take(&json!({ "type": "approval_resolved", "id": "approval-2", "approved": false }));
         assert_eq!((app.entries.len(), app.approval.is_none()), (before, true));
     }
 
@@ -631,13 +627,37 @@ mod tests {
     #[test]
     fn a_run_settling_leaves_a_question_another_task_asked() {
         let mut app = App::new("Lucia", None, "strong", true);
-        app.on_record(&json!({ "type": "approval_request", "id": "beside-1", "tool": "bash", "summary": "git push", "reason": "remote" }));
-        app.on_record(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "main run done" } }));
+        app.take(&json!({ "type": "approval_request", "id": "beside-1", "tool": "bash", "summary": "git push", "reason": "remote" }));
+        app.take(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "main run done" } }));
         assert_eq!(
             (app.waiting(), app.approval.as_ref().map(|a| a.id.as_str())),
             (vec!["beside-1".to_string()], Some("beside-1"))
         );
-        app.on_record(&json!({ "type": "approval_resolved", "id": "beside-1", "approved": true }));
+        app.take(&json!({ "type": "approval_resolved", "id": "beside-1", "approved": true }));
         assert!(app.waiting().is_empty() && app.approval.is_none());
+    }
+
+    /// The Principal reviews a settled task before the user hears of it: the screen says so and
+    /// keeps waiting for its result; a task beside the main one says its answer when nobody
+    /// reviews it.
+    #[test]
+    fn a_report_under_review_is_awaited_and_a_beside_answer_is_shown() {
+        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
+        app.take(&json!({ "type": "task_started", "task": "count the files" }));
+        app.take(&json!({ "type": "agent_settled", "review": "pending", "key": "t1", "task": "t-1",
+                         "status": { "kind": "done", "text": "counted" }, "answer": "42 files" }));
+        assert!(app.busy(), "the result is still to come");
+        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text.contains("under review")));
+        assert!(!app.entries.iter().any(|entry| matches!(entry, Entry::Notice { text, .. } if text == "42 files")));
+        app.take(&json!({ "type": "task_reviewed", "key": "t1", "task": "t-1", "accepted": true, "said": false }));
+        app.take(&json!({ "type": "task_report", "answer": "42 files", "task": "t-1" }));
+        assert!(!app.busy());
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice { text, level: Level::Success }) if text == "42 files")
+        );
+
+        app.take(&json!({ "type": "agent_settled", "lane": "t-2", "status": { "kind": "done", "text": "ok" },
+                         "answer": "The build is green." }));
+        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "The build is green."));
     }
 }

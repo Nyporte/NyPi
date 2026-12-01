@@ -777,11 +777,12 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
             _ = tokio::signal::ctrl_c() => break,
         }
         // A settings file that does not parse must not stop the watching; say so and go on.
-        let settings = Settings::load(paths, cwd).unwrap_or_else(|error| {
+        let settings = crate::settings_with_keys(paths, cwd).unwrap_or_else(|error| {
             log(&format!("settings: {error:#}; using defaults this round"));
-            Settings::default()
+            let defaults = Settings::default();
+            defaults.use_env_files(paths);
+            defaults
         });
-        settings.use_env_files(paths);
         let notifier = Notifier::from_settings(&settings, paths, cwd, true);
         for (source, level, message) in round(paths, &settings, notifier.as_ref(), &mut state).await {
             beat.reports += 1;

@@ -863,6 +863,7 @@ impl Runtime {
             folder_seen,
             live_settings,
             live_cursor: Default::default(),
+            handing_over: options.handing_over.clone().unwrap_or_default(),
             citations,
             reflections: Vec::new(),
             valve: fitting.valve,

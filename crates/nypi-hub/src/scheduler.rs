@@ -5,7 +5,9 @@
 //! act per round, as for the watchdog (D23). A firing is recorded before it is acted on, so a
 //! crash can lose a firing but never repeat one. A notice goes to the interfaces and the
 //! notification channels. A prompt, and an idle pass that is due (nypi-core/src/dmn.rs), are
-//! handed to the hub as orders (jobs.rs), which carries them out in its own process.
+//! handed to the hub as orders (jobs.rs), which carries them out in its own process, and so is
+//! a goal review when `goals.reviewEveryHours` asks for them (decision D128: the hub's
+//! scheduler is the one clock of work nobody asked for).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,11 +44,12 @@ pub fn spawn(
     shown_in: Option<&'static str>,
     jobs: Jobs,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_with(paths, dmn, inspector, notifier, bus, shown_in, jobs, None)
+    spawn_with(paths, dmn, inspector, notifier, bus, shown_in, jobs, None, None)
 }
 
 /// `spawn`, for a hub that reaches other devices: a command condition set at a folder on one
-/// of them is checked there (decision D80).
+/// of them is checked there (decision D80). `goal_reviews` is how often the hub reviews the
+/// goals (principle B4), when it does; the first comes one interval after the start.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_with(
     paths: Paths,
@@ -57,12 +60,24 @@ pub fn spawn_with(
     shown_in: Option<&'static str>,
     jobs: Jobs,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
+    goal_reviews: Option<Duration>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut checked = BTreeMap::new();
         let mut interval = tokio::time::interval(CHECK_EVERY);
+        let mut next_review = goal_reviews.map(|every| tokio::time::Instant::now() + every);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = sleep_until(next_review) => {
+                    if let (Some(at), Some(every)) = (next_review.as_mut(), goal_reviews) {
+                        *at += every;
+                    }
+                    crate::daemon::log("goal review due");
+                    jobs.take(Order::GoalReview);
+                    continue;
+                }
+            }
             let round = run_once_with(&paths, &dmn, &mut checked, bus.as_ref(), devices.clone());
             let round = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, round).await.unwrap_or_default();
             for (level, message) in round.reports {
@@ -75,6 +90,14 @@ pub fn spawn_with(
             }
         }
     })
+}
+
+/// Until `at`; forever without one.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// One round: fire what is due. Empty when another process holds the lock this round.

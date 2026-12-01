@@ -22,14 +22,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nypi_agent::AgentEvent;
+use nypi_ai::StreamEvent;
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel};
+use nypi_core::retry::RetryNotice;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{self, BridgeDecision, RemoteApproval};
 use crate::daemon::{CHANNEL_ID, Port, log};
+use crate::records::{Disposition, FromHub, HubRecord, Module, Response, RunEvent};
 use api::{Access, Answer, Incoming, TelegramApi, approval_answer, recv_remote, spawn_poller};
 use live::LiveReply;
 use nypi_vault::secrets::LiveScrubber;
@@ -375,18 +379,19 @@ impl Channel {
     }
 
     /// The daemon's answer to a message this channel sent as a command.
-    async fn response(&mut self, record: &Value) {
-        let Some(chat) = record["id"].as_str().and_then(|id| self.asked.remove(id)) else { return };
-        if record["success"] != true {
-            let why = record["error"].as_str().unwrap_or("the hub gave no reason");
+    async fn response(&mut self, response: &Response) {
+        let id = response.id.as_ref().and_then(Value::as_str);
+        let Some(chat) = id.and_then(|id| self.asked.remove(id)) else { return };
+        if !response.success {
+            let why = response.error.as_deref().unwrap_or("the hub gave no reason");
             return self.api.send_text(chat, &format!("Not taken: {why}")).await;
         }
-        match record["data"]["disposition"].as_str() {
-            Some("handled") => {
-                let output = record["data"]["output"].as_str().unwrap_or_default();
+        match response.disposition() {
+            Some(Disposition::Handled) => {
+                let output = response.output().unwrap_or_default();
                 self.api.send_text(chat, if output.trim().is_empty() { "Done." } else { output }).await;
             }
-            Some("queued") => {
+            Some(Disposition::Queued) => {
                 self.following.get_or_insert(chat);
                 self.api.send_text(chat, "Got it. I'll take that into account right after the current step.").await;
             }
@@ -394,110 +399,108 @@ impl Channel {
         }
     }
 
-    async fn record(&mut self, record: Value) {
-        match record["type"].as_str().unwrap_or_default() {
-            "response" => self.response(&record).await,
-            "agent_start" if record["module"] != "chat" => self.busy = true,
+    async fn record(&mut self, record: &HubRecord) {
+        let chat_said = record.is_chat();
+        match &record.body {
+            FromHub::Response(response) => self.response(response).await,
+            FromHub::Event(RunEvent::Agent(AgentEvent::AgentStart)) if !chat_said && record.lane.is_none() => {
+                self.busy = true
+            }
             // Chat answered and no task runs: this exchange is over.
-            "chat_settled" if record["working"] != true => {
+            FromHub::ChatSettled(settled) if !settled.working => {
                 self.finish_live().await;
                 self.flush_log().await;
                 self.following = None;
             }
-            "chat_settled" => {
+            FromHub::ChatSettled(_) => {
                 self.finish_live().await;
             }
             // Set aside for the user's message: what was shown of it goes (decision D101).
-            "chat_cancelled" => {
+            FromHub::ChatCancelled => {
                 if let Some(mut live) = self.live.take() {
                     live.cancel(&self.api).await;
                 }
             }
             // Chat's reply, as it is written, into the chat that follows the turn.
-            "message_update" if record["module"] == "chat" && record["event"]["type"] == "text_delta" => {
+            FromHub::Event(RunEvent::Agent(AgentEvent::MessageUpdate {
+                event: StreamEvent::TextDelta { delta, .. },
+            })) if chat_said => {
                 if let Some(chat) = self.following {
                     if self.live.as_ref().is_some_and(|live| live.chat() != chat) {
                         self.finish_live().await;
                     }
                     let scrubber = self.scrubber.current();
                     let live = self.live.get_or_insert_with(|| LiveReply::new(chat));
-                    live.push(&scrubber, record["event"]["delta"].as_str().unwrap_or_default());
+                    live.push(&scrubber, delta);
                     self.show_live().await;
                 }
             }
             // A reply that streamed ends with its last edit, not a second message.
-            "message_end" if record["module"] == "chat" && self.live.is_some() => {
+            FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. })) if chat_said && self.live.is_some() => {
                 self.flush_log().await;
                 self.finish_live().await;
             }
-            "chat_failed" => {
+            FromHub::ChatFailed(failed) => {
                 if let Some(chat) = self.following {
-                    let error = record["error"].as_str().unwrap_or("unknown error");
-                    let next =
-                        if record["delegated"] == true { " Your message went straight to the worker." } else { "" };
-                    self.api.send_text(chat, &format!("The chat model did not answer ({error}).{next}")).await;
+                    let next = if failed.delegated { " Your message went straight to the worker." } else { "" };
+                    self.api.send_text(chat, &format!("The chat model did not answer ({}).{next}", failed.error)).await;
                 }
-                if record["working"] != true {
+                if !failed.working {
                     self.following = None;
                 }
             }
-            "approval_request" => {
+            FromHub::ApprovalRequest(asked) => {
                 self.flush_log().await;
-                let body = format!(
-                    ".\n{}: {}\nWhy approval is needed: {}",
-                    record["tool"].as_str().unwrap_or("?"),
-                    record["summary"].as_str().unwrap_or_default(),
-                    record["reason"].as_str().unwrap_or_default()
-                );
-                self.ask(Ask::Hub(record["id"].as_str().unwrap_or_default().to_string()), body).await;
+                let body = format!(".\n{}: {}\nWhy approval is needed: {}", asked.tool, asked.summary, asked.reason);
+                self.ask(Ask::Hub(asked.id.clone()), body).await;
             }
             // A question goes by its own close (answered anywhere, timed out, its asker stopped),
             // never with a run's end: a task beside it may still be waiting on it.
-            "approval_resolved" => {
-                let id = record["id"].as_str().unwrap_or_default();
+            FromHub::ApprovalResolved { id, .. } => {
                 self.asks.retain(|(_, ask)| !matches!(ask, Ask::Hub(asked) if asked == id));
             }
             // A task beside the main one is the pool's; its steps are not relayed.
-            _ if record["lane"].is_string() => {}
+            _ if record.lane.is_some() => {}
             // The principal reads this report first: its words, or the report it lets stand
             // (`task_report`), are what the chat hears.
-            "agent_settled" if record["review"] == "pending" => {
+            FromHub::AgentSettled(settled) if settled.under_review() => {
                 self.busy = false;
                 self.flush_log().await;
             }
-            "agent_settled" | "task_report" => {
+            FromHub::AgentSettled(settled) | FromHub::TaskReport(settled) => {
                 self.busy = false;
                 self.flush_log().await;
                 if let Some(chat) = self.following.take() {
                     // Behind chat the worker's words were held back; its report is shown whole (D19).
-                    if let (true, Some(answer)) = (self.port.chat(), record["answer"].as_str())
-                        && !answer.trim().is_empty()
-                    {
+                    if let (true, Some(answer)) = (self.port.chat(), settled.answer()) {
                         self.api.send_text(chat, answer.trim()).await;
                     }
-                    if let Some(sources) = record["sources"].as_str() {
+                    if let Some(sources) = &settled.sources {
                         self.api.send_text(chat, sources).await;
                     }
-                    if let Some(note) = crate::records::settled_note(&record) {
+                    if let Some(note) = crate::records::settled_note(settled) {
                         self.api.send_text(chat, &note).await;
                     }
                 }
             }
             // Chat's own tool calls only hand work over; the worker's are the work.
-            kind @ ("tool_execution_start" | "tool_execution_end")
-                if self.following.is_some() && record["module"] != "chat" =>
-            {
-                if let Some(line) = crate::records::show(&record, false) {
+            FromHub::Event(RunEvent::Agent(
+                event @ (AgentEvent::ToolExecutionStart { .. } | AgentEvent::ToolExecutionEnd { .. }),
+            )) if self.following.is_some() && !chat_said => {
+                if let Some(line) = crate::records::show(record, false) {
                     self.tool_log.push(line);
                 }
-                if kind == "tool_execution_start" && self.tool_log.len() >= TOOL_LOG_LINES {
+                if matches!(event, AgentEvent::ToolExecutionStart { .. }) && self.tool_log.len() >= TOOL_LOG_LINES {
                     self.flush_log().await;
                 }
             }
             // Behind chat, what the worker writes on the way waits for its report.
-            "message_end" if record["module"] == "worker" => {}
-            "message_end" | "auto_retry_start" | "compaction_start" => {
-                if let (Some(chat), Some(text)) = (self.following, crate::records::show(&record, true)) {
+            FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. })) if record.module == Some(Module::Worker) => {
+            }
+            FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. }))
+            | FromHub::Event(RunEvent::Retry(RetryNotice::AutoRetryStart { .. }))
+            | FromHub::CompactionStart { .. } => {
+                if let (Some(chat), Some(text)) = (self.following, crate::records::show(record, true)) {
                     self.flush_log().await;
                     self.api.send_text(chat, &text).await;
                 }
@@ -511,7 +514,6 @@ impl Channel {
 /// What the hub asks of the channel while it runs (`channels::Channel`).
 enum Request {
     Notice(String, tokio::sync::oneshot::Sender<bool>),
-    Ask(crate::channels::ApprovalAsk, tokio::sync::oneshot::Sender<bool>),
 }
 
 /// Telegram as one of the hub's channels (decision D81): the chats the owner paired talk to
@@ -557,10 +559,6 @@ impl crate::channels::Channel for TelegramChannel {
 
     async fn deliver_notice(&self, text: &str) -> bool {
         self.request(|answer| Request::Notice(text.to_string(), answer)).await
-    }
-
-    async fn ask_approval(&self, ask: &crate::channels::ApprovalAsk) -> bool {
-        self.request(|answer| Request::Ask(ask.clone(), answer)).await
     }
 }
 
@@ -619,11 +617,7 @@ async fn serve_with(
                 None => break,
             },
             record = records.recv() => match record {
-                Ok(line) => {
-                    if let Ok(record) = serde_json::from_str::<Value>(&line) {
-                        channel.record(record).await;
-                    }
-                }
+                Ok(out) => channel.record(&out.record).await,
                 // Fell behind: what was missed is in the session; go on from here.
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -636,23 +630,17 @@ async fn serve_with(
                 channel.ask(Ask::Remote(request), body).await;
             }
             Some(request) = requests.recv() => {
-                // Only to chats the owner paired; with none there is nobody to tell.
-                let paired = !channel.access.allowed_chat_ids.is_empty();
-                match request {
-                    Request::Notice(text, answer) => {
-                        if paired {
-                            channel.everyone(&text).await;
-                        }
-                        let _ = answer.send(paired);
+                // Only to chats the owner paired; with none there is nobody to tell. Sent off this
+                // loop, so a slow Bot API never holds up the conversation's records.
+                let Request::Notice(text, answer) = request;
+                let chats: Vec<i64> = channel.access.allowed_chat_ids.iter().copied().collect();
+                let _ = answer.send(!chats.is_empty());
+                let api = channel.api.clone();
+                tokio::spawn(async move {
+                    for chat in chats {
+                        api.send_text(chat, &text).await;
                     }
-                    Request::Ask(ask, answer) => {
-                        if paired {
-                            let body = format!(".\n{}: {}\nWhy approval is needed: {}", ask.tool, ask.summary, ask.reason);
-                            channel.ask(Ask::Hub(ask.id), body).await;
-                        }
-                        let _ = answer.send(paired);
-                    }
-                }
+                });
             }
             _ = edits.tick(), if channel.live.is_some() => channel.show_live().await,
             _ = typing.tick() => {
@@ -739,11 +727,11 @@ mod tests {
         assert_eq!(pairing.attempt("123456"), Attempt::Closed);
     }
 
-    /// Behind the trait, the hub can tell the owner something and ask them something on
-    /// Telegram without knowing it is Telegram; a chat nobody paired hears neither.
+    /// Behind the trait, the hub can tell the owner something on Telegram without knowing it is
+    /// Telegram; a chat nobody paired hears nothing.
     #[tokio::test]
-    async fn as_a_channel_it_carries_a_notice_and_an_approval_to_paired_chats_only() {
-        use crate::channels::{ApprovalAsk, Channel, Channels};
+    async fn as_a_channel_it_carries_a_notice_to_paired_chats_only() {
+        use crate::channels::{Channel, Channels};
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let faux = FauxProvider::new(vec![]);
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
@@ -752,21 +740,14 @@ mod tests {
         assert_eq!(channel.name(), "telegram");
         assert!(!channel.deliver_notice("too early").await, "not running: nobody to tell");
 
-        let primary = crate::daemon::PrimaryStream::new(runtime(home.path(), work.path(), &faux));
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
         let shutdown = CancellationToken::new();
         let channels = Channels::of(vec![channel.clone()]);
         let running = channels.spawn(&primary.thread().port(), &shutdown);
         until(&sent, "Paired").await;
 
         assert_eq!(channels.deliver_notice("The backup finished.").await, ["telegram"]);
-        let ask = ApprovalAsk {
-            id: "a1b2".into(),
-            tool: "bash".into(),
-            summary: "git push origin main".into(),
-            reason: "pushing to a remote repository".into(),
-        };
-        assert_eq!(channels.ask_approval(&ask).await, ["telegram"]);
-        until(&sent, "git push origin main").await;
+        until(&sent, "The backup finished.").await;
         let sent = sent.lock().unwrap().clone();
         assert!(sent.iter().any(|(chat, text)| *chat == 42 && text == "The backup finished."), "{sent:?}");
         assert!(sent.iter().all(|(chat, _)| *chat == 42), "only the paired chat: {sent:?}");

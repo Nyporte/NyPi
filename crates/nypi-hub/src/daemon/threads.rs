@@ -43,7 +43,8 @@ impl Thread {
     /// Put `runtime` to work as a thread: resume what its last process left, then take commands.
     /// The records of a thread nobody can attach to later (a terminal's own, a job) wait for
     /// `release`, so whoever started it sees them from the first.
-    pub(crate) fn start(runtime: Runtime, role: Role) -> Thread {
+    /// `outlets` are the channels of the hub it is part of, which its notices are offered first.
+    pub(crate) fn start(runtime: Runtime, role: Role, outlets: &Outlets) -> Thread {
         let cwd = runtime.cwd.clone();
         let (local, channel, quiet) = match role {
             Role::Conversation => (false, "hub", false),
@@ -60,24 +61,27 @@ impl Thread {
             }
             known
         });
-        let about = json!({
-            "pid": std::process::id(),
-            "agent": runtime.settings.agent_name,
-            "model": runtime.model().reference(),
-            "thinking": runtime.agent.config.thinking.as_str(),
-            "chat": chat,
+        let notifier = Notifier::of_hub(&runtime, outlets);
+        let notifies = notifier.channels();
+        let about = Hello {
+            pid: Some(std::process::id()),
+            agent: Some(runtime.settings.agent_name.clone()),
+            model: Some(runtime.model().reference()),
+            thinking: Some(runtime.agent.config.thinking.as_str().to_string()),
+            chat: chat.clone(),
             // The folder the conversation works in, and the device it is on when that is not this one.
-            "cwd": match runtime.device() {
-                Some(_) => json!(runtime.place().folder()),
-                None => json!(runtime.cwd),
-            },
-            "device": runtime.device(),
-            "session": runtime.session_id(),
-            "sessionFile": runtime.session_path(),
-            "hasKey": runtime.has_api_key(),
-            "notifies": Notifier::from_runtime(&runtime).map(|notifier| notifier.channels()),
-            "local": local,
-        });
+            cwd: Some(match runtime.device() {
+                Some(_) => runtime.place().folder().to_string(),
+                None => runtime.cwd.display().to_string(),
+            }),
+            device: runtime.device().map(str::to_string),
+            session: Some(runtime.session_id()),
+            session_file: Some(runtime.session_path().display().to_string()),
+            has_key: runtime.has_api_key(),
+            notifies: (!notifies.is_empty()).then_some(notifies),
+            local,
+            ..Hello::default()
+        };
         let hub = Hub::new(about, runtime.inspector(), local, quiet);
         // The board's chat screen shows the conversation, not a terminal's own thread or a job.
         if matches!(role, Role::Conversation)
@@ -110,7 +114,7 @@ impl Thread {
         };
         let teller = Teller {
             paths: runtime.paths.clone(),
-            notifier: Notifier::from_runtime(&runtime),
+            notifier,
             notify: runtime.settings.notify.clone(),
             place: crate::notify::place(&runtime.cwd),
             commands: commands.downgrade(),
@@ -120,7 +124,7 @@ impl Thread {
         for task in &interrupted {
             log(&format!("resuming interrupted task {} (attempt {})", task.id, task.attempts + 1));
         }
-        let (out, records) = mpsc::unbounded_channel::<Value>();
+        let (out, records) = mpsc::unbounded_channel::<Outgoing>();
         let (release, gate) = oneshot::channel();
         let pumping = tokio::spawn(pump(hub.clone(), records, teller, local.then_some(gate))).abort_handle();
         // With chat in front, only the newest interrupted task is taken up again, by the worker.
@@ -151,7 +155,7 @@ impl Thread {
     }
 
     /// Every record of the thread from now on.
-    pub(crate) fn records(&self) -> broadcast::Receiver<Arc<str>> {
+    pub(crate) fn records(&self) -> broadcast::Receiver<Arc<Outgoing>> {
         self.hub.lines.subscribe()
     }
 
@@ -164,12 +168,12 @@ impl Thread {
 
     /// Whether the chat module (and so the Principal) is in front of this thread's worker.
     pub(crate) fn has_chat(&self) -> bool {
-        self.hub.about["chat"].is_string()
+        self.hub.about.chat.is_some()
     }
 
     /// The conversation this thread holds (its session's id).
     pub(crate) fn session(&self) -> Option<&str> {
-        self.hub.about["session"].as_str()
+        self.hub.about.session.as_deref()
     }
 
     pub(super) fn touch(&self) {

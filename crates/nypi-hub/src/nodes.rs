@@ -11,15 +11,21 @@
 //! started is turned away, as on the daemon's socket.
 //!
 //! A node on another computer links over a machine's link (`daemon/remote.rs`), directly or
-//! through the relay, under the name its key was admitted with. A call whose link drops is not
-//! given up at once: the node keeps it running and journals its result
-//! (nypi-node/src/journal.rs), and the call waits up to the lease for the device to come back on
-//! a new link and hand the result over, which the hub then acknowledges (decision D74).
+//! through the relay, under the name its key was admitted with, and may move to a new link at
+//! any time (a relay link replaced by a direct one, decision D94). So what waits on a device is
+//! kept on the register, not on a link, and what the hub says about it goes over the device's
+//! link as it is when it is said: a call's events (by call id), a call's cancel, the answers to
+//! a question about a folder or to an update (by question id, from the device asked only), and
+//! ACP sessions (by session id). A call whose link drops is not given up at once: the node keeps
+//! it running and journals its result (nypi-node/src/journal.rs), and the call waits up to the
+//! lease for the device to come back on a new link and hand the result over, which the hub then
+//! acknowledges (decision D74).
 //!
 //! A node may host coding harnesses (decision D110): an ACP session's lines and its Fabric MCP
-//! requests travel the same link, by session id. A session does not outlive its link: when the
-//! link drops, the hub's side is told the harness's device went away, so the task settles rather
-//! than waits (the node stops the harness when its lease runs out).
+//! requests travel the device's link, by session id. A session outlives a link that is replaced
+//! or back within a grace period (decision D111); a device that stays away past it ends the
+//! session, so the task settles rather than waits (the node stops the harness when its lease
+//! runs out).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -29,11 +35,11 @@ use async_trait::async_trait;
 use nypi_core::config::Paths;
 use nypi_node::NodeLink;
 use nypi_node::link::{MAX_LINE, read_line};
-use nypi_node::proto::{Call, FromNode, Report, ToNode};
+use nypi_node::proto::{Call, FromNode, McpServerConfig, PlaceContext, Report, ToNode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::log;
@@ -51,6 +57,45 @@ const PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// Calls under way, by id (new for every call, so unique across devices).
 type Calls = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<FromNode>>>>;
+
+/// Questions put to devices that wait for an answer, by id, each with the device it was put to:
+/// an answer counts only from that device, on whichever link it is on when it answers.
+struct Pending<T>(Mutex<HashMap<String, (String, oneshot::Sender<T>)>>);
+
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Pending(Mutex::default())
+    }
+}
+
+impl<T> Pending<T> {
+    fn ask(&self, id: &str, device: &str) -> oneshot::Receiver<T> {
+        let (answer, answered) = oneshot::channel();
+        self.0.lock().unwrap().insert(id.to_string(), (device.to_string(), answer));
+        answered
+    }
+
+    fn answer(&self, id: &str, device: &str, value: T) {
+        let mut pending = self.0.lock().unwrap();
+        if pending.get(id).is_some_and(|(asked, _)| asked == device)
+            && let Some((_, waiting)) = pending.remove(id)
+        {
+            let _ = waiting.send(value);
+        }
+    }
+
+    fn forget(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+}
+
+/// Why a question got no answer.
+enum Unanswered {
+    /// The device was on no link to put it over.
+    Away,
+    /// No answer within the time it was given.
+    Late,
+}
 
 /// One device in the register.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,18 +119,16 @@ pub struct RemoteNode {
     lease: Duration,
     /// Cancelled when the link is gone.
     gone: CancellationToken,
-    /// When the node last said anything on its link.
-    heard: Mutex<tokio::time::Instant>,
-    /// Questions about a folder that wait for the node's answer, by id.
-    asked: Mutex<HashMap<String, tokio::sync::oneshot::Sender<nypi_node::proto::PlaceContext>>>,
-    /// Updates asked of the node that wait for its answer, by id (decision D98).
-    updates: Mutex<HashMap<String, tokio::sync::oneshot::Sender<(bool, String)>>>,
+    /// When the node last said anything on its link: watched by a second link of the same name
+    /// that asks whether this one is still there.
+    heard: watch::Sender<tokio::time::Instant>,
     /// It came over a machine's link, under the name its key was admitted with.
     paired: bool,
     /// The ACP sessions of every link, by id (decisions D110, D111): the register's, so a session
     /// outlives the link it began on.
     acp: AcpSessions,
-    /// The register, for an ACP session to go on over the device's next link.
+    /// The register, where questions, cancels, and ACP sessions go on over the device's next
+    /// link.
     nodes: std::sync::Weak<Nodes>,
 }
 
@@ -93,7 +136,7 @@ pub struct RemoteNode {
 struct RemoteAcp {
     device: String,
     /// Waits for the node to say whether the harness started.
-    opened: Option<tokio::sync::oneshot::Sender<Result<Option<serde_json::Value>, String>>>,
+    opened: Option<oneshot::Sender<Result<Option<McpServerConfig>, String>>>,
     lines: mpsc::UnboundedSender<nypi_node::AcpIncoming>,
     fabric: mpsc::UnboundedSender<nypi_node::FabricIncoming>,
 }
@@ -115,44 +158,50 @@ impl RemoteNode {
         self.report.lock().unwrap().identity.name.clone()
     }
 
-    /// Pass on what the node said about a call to whoever made it. The last word on a call is
-    /// acknowledged, so the node's journal lets it go, whether or not anyone still waits.
+    /// Whether this link says anything within `wait` of a ping: woken as soon as it does, or
+    /// as soon as the link ends, and never later than `wait`.
+    async fn answers_within(&self, wait: Duration) -> bool {
+        let asked = tokio::time::Instant::now();
+        let mut heard = self.heard.subscribe();
+        let _ = self.to_node.send(ToNode::Ping);
+        let answered = tokio::select! {
+            said = tokio::time::timeout(wait, heard.wait_for(|at| *at >= asked)) => matches!(said, Ok(Ok(_))),
+            _ = self.gone.cancelled() => false,
+        };
+        answered && !self.gone.is_cancelled()
+    }
+
     /// Ask the node to update to `version` (or the latest release), and wait up to `wait` for
-    /// its answer: what it did, or why not (decision D98).
+    /// its answer: what it did, or why not (decision D98). Asked of the device, over whichever
+    /// link it is on.
     pub async fn update(&self, version: Option<String>, wait: Duration) -> Result<String, String> {
-        let id = format!("u-{}", uuid::Uuid::now_v7().simple());
-        let (answer, answered) = tokio::sync::oneshot::channel();
-        self.updates.lock().unwrap().insert(id.clone(), answer);
-        if self.to_node.send(ToNode::Update { id: id.clone(), version }).is_err() {
-            self.updates.lock().unwrap().remove(&id);
-            return Err("the node's link is gone".into());
-        }
-        let said = tokio::time::timeout(wait, answered).await;
-        self.updates.lock().unwrap().remove(&id);
-        match said {
-            Ok(Ok((true, message))) => Ok(message),
-            Ok(Ok((false, message))) => Err(message),
-            Ok(Err(_)) => Err("the node went away before it answered".into()),
-            Err(_) => Err("the node did not answer in time".into()),
+        match self.nodes.upgrade() {
+            Some(nodes) => nodes.update(&self.name(), version, wait).await,
+            None => Err("the hub is stopping".into()),
         }
     }
 
+    /// Pass on what the node said to whoever waits for it. The last word on a call is
+    /// acknowledged, so the node's journal lets it go, whether or not anyone still waits.
     fn deliver(&self, event: FromNode) {
         if event.acp_id().is_some() {
             return self.deliver_acp(event);
         }
-        if let FromNode::Updated { id, ok, message } = event {
-            if let Some(waiting) = self.updates.lock().unwrap().remove(&id) {
-                let _ = waiting.send((ok, message));
+        let event = match event {
+            FromNode::Updated { id, ok, message } => {
+                if let Some(nodes) = self.nodes.upgrade() {
+                    nodes.updates.answer(&id, &self.name(), (ok, message));
+                }
+                return;
             }
-            return;
-        }
-        if let FromNode::PlaceContext { id, context } = event {
-            if let Some(waiting) = self.asked.lock().unwrap().remove(&id) {
-                let _ = waiting.send(context);
+            FromNode::PlaceContext { id, context } => {
+                if let Some(nodes) = self.nodes.upgrade() {
+                    nodes.asked.answer(&id, &self.name(), context);
+                }
+                return;
             }
-            return;
-        }
+            event => event,
+        };
         let Some(id) = event.id().map(str::to_string) else { return };
         let last = event.ends_call();
         if let Some(caller) = self.waiting.lock().unwrap().get(&id) {
@@ -259,6 +308,68 @@ impl Nodes {
             Some(node) => node.to_node.send(message).is_ok(),
             None => false,
         }
+    }
+
+    /// Put `question` (whose id is `id`) to `device` over the link it is on now, and wait up to
+    /// `wait` in all for its answer, which may come back on a later link of the device.
+    async fn ask<T>(
+        &self,
+        pending: &Pending<T>,
+        device: &str,
+        id: &str,
+        question: ToNode,
+        wait: Duration,
+    ) -> Result<T, Unanswered> {
+        let answered = pending.ask(id, device);
+        let asking = async {
+            if !self.tell(device, question).await {
+                return Err(Unanswered::Away);
+            }
+            answered.await.map_err(|_| Unanswered::Away)
+        };
+        let said = tokio::time::timeout(wait, asking).await;
+        pending.forget(id);
+        said.unwrap_or(Err(Unanswered::Late))
+    }
+
+    /// Ask `device` to update to `version` (or the latest release), and wait up to `wait` for
+    /// its answer: what it did, or why not (decision D98).
+    pub async fn update(&self, device: &str, version: Option<String>, wait: Duration) -> Result<String, String> {
+        let id = format!("u-{}", uuid::Uuid::now_v7().simple());
+        let question = ToNode::Update { id: id.clone(), version };
+        match self.ask(&self.updates, device, &id, question, wait).await {
+            Ok((true, message)) => Ok(message),
+            Ok((false, message)) => Err(message),
+            Err(Unanswered::Away) => Err("the node's link is gone".into()),
+            Err(Unanswered::Late) => Err("the node did not answer in time".into()),
+        }
+    }
+
+    /// What `folder` on `device` says about how to work in it, or None when the device does not
+    /// answer within `CONTEXT_WAIT`.
+    async fn place_context_of(&self, device: &str, folder: &str) -> Option<PlaceContext> {
+        let id = format!("x-{}", uuid::Uuid::now_v7().simple());
+        let question = ToNode::ReadPlaceContext { id: id.clone(), folder: folder.to_string() };
+        self.ask(&self.asked, device, &id, question, CONTEXT_WAIT).await.ok()
+    }
+
+    /// Withdraw call `id` on `device`, over the link the device is on now, or else the one it
+    /// comes back on within the lease: the node keeps a call going that long after its link
+    /// drops, and a cancel said on the call's own link would be lost once that link is replaced.
+    fn cancel_on(self: &Arc<Self>, device: &str, id: &str) {
+        let cancel = ToNode::Cancel { id: id.to_string() };
+        if let Some(node) = self.get(device).filter(|node| !node.gone.is_cancelled())
+            && node.to_node.send(cancel.clone()).is_ok()
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (nodes, device) = (self.clone(), device.to_string());
+        runtime.spawn(async move {
+            if let Some(node) = nodes.link_within(&device, nodes.lease).await {
+                let _ = node.to_node.send(cancel);
+            }
+        });
     }
 
     /// Start a harness on `device` for an ACP session, and carry it over whichever link the
@@ -416,21 +527,15 @@ impl NodeLink for RemoteNode {
         self.waiting.lock().unwrap().remove(&id);
     }
 
+    /// Over the device's link as it is now, not necessarily the one the call went out on.
     fn cancel(&self, id: &str) {
-        let _ = self.to_node.send(ToNode::Cancel { id: id.to_string() });
+        if let Some(nodes) = self.nodes.upgrade() {
+            nodes.cancel_on(&self.name(), id);
+        }
     }
 
-    async fn place_context(&self, folder: &str) -> Option<nypi_node::proto::PlaceContext> {
-        let id = format!("x-{}", uuid::Uuid::now_v7().simple());
-        let (answer, answered) = tokio::sync::oneshot::channel();
-        self.asked.lock().unwrap().insert(id.clone(), answer);
-        let sent = self.to_node.send(ToNode::ReadPlaceContext { id: id.clone(), folder: folder.to_string() });
-        let context = match sent {
-            Ok(()) => tokio::time::timeout(CONTEXT_WAIT, answered).await.ok().and_then(Result::ok),
-            Err(_) => None,
-        };
-        self.asked.lock().unwrap().remove(&id);
-        context
+    async fn place_context(&self, folder: &str) -> Option<PlaceContext> {
+        self.nodes.upgrade()?.place_context_of(&self.name(), folder).await
     }
 
     async fn open_acp(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
@@ -483,13 +588,12 @@ impl NodeLink for ByName {
     }
 
     fn cancel(&self, id: &str) {
-        if let Some(node) = self.nodes.get(&self.name) {
-            node.cancel(id);
-        }
+        self.nodes.cancel_on(&self.name, id);
     }
 
-    async fn place_context(&self, folder: &str) -> Option<nypi_node::proto::PlaceContext> {
-        self.nodes.get(&self.name)?.place_context(folder).await
+    async fn place_context(&self, folder: &str) -> Option<PlaceContext> {
+        self.nodes.get(&self.name)?;
+        self.nodes.place_context_of(&self.name, folder).await
     }
 
     async fn open_acp(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
@@ -512,7 +616,11 @@ pub struct Nodes {
     me: std::sync::Weak<Nodes>,
     /// The ACP sessions on any link, by id (decision D111).
     acp: AcpSessions,
-    /// Told whenever a device comes on a link, for a session waiting for its device.
+    /// Questions about a folder that wait for a device's answer (decision D80).
+    asked: Pending<PlaceContext>,
+    /// Updates asked of a device that wait for its answer (decision D98).
+    updates: Pending<(bool, String)>,
+    /// Told whenever a device comes on a link, for whatever waits for its device.
     linked: tokio::sync::Notify,
 }
 
@@ -588,6 +696,8 @@ impl Nodes {
             lease,
             me: me.clone(),
             acp: AcpSessions::default(),
+            asked: Pending::default(),
+            updates: Pending::default(),
             linked: tokio::sync::Notify::new(),
         })
     }
@@ -679,9 +789,7 @@ impl Nodes {
             waiting: self.waiting.clone(),
             lease: self.lease,
             gone: CancellationToken::new(),
-            heard: Mutex::new(tokio::time::Instant::now()),
-            asked: Mutex::default(),
-            updates: Mutex::default(),
+            heard: watch::Sender::new(tokio::time::Instant::now()),
             paired: paired.is_some(),
             acp: self.acp.clone(),
             nodes: self.me.clone(),
@@ -695,13 +803,7 @@ impl Nodes {
             log(&format!("node {name} linked again; its earlier link is closed"));
             earlier.gone.cancel();
         } else if let Some(earlier) = self.get(&name) {
-            let asked = tokio::time::Instant::now();
-            let _ = earlier.to_node.send(ToNode::Ping);
-            let answered = || *earlier.heard.lock().unwrap() >= asked && !earlier.gone.is_cancelled();
-            while !answered() && asked.elapsed() < PROBE_WAIT {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            if answered() {
+            if earlier.answers_within(PROBE_WAIT).await {
                 return log(&format!("refused a second node named {name}: one is connected"));
             }
             log(&format!("node {name} came back; its silent link is dropped"));
@@ -740,7 +842,7 @@ impl Nodes {
                 _ = node.gone.cancelled() => break,
                 _ = stop.cancelled() => break,
             };
-            *node.heard.lock().unwrap() = tokio::time::Instant::now();
+            node.heard.send_replace(tokio::time::Instant::now());
             match serde_json::from_str::<FromNode>(&line) {
                 Ok(FromNode::Hello { report }) if report.identity.name == name => {
                     *node.report.lock().unwrap() = report.clone();
@@ -1142,7 +1244,7 @@ mod tests {
             fabric_transport: Some(nypi_node::proto::FabricTransport::Http),
         };
         let mut session = link.open_acp(request).await.unwrap();
-        let server = session.mcp_server.clone().expect("an endpoint on the device");
+        let server = session.mcp_server.as_ref().expect("an endpoint on the device").to_value();
         session.tx_lines.send("hello".into()).unwrap();
         assert_eq!(session.rx_lines.recv().await, Some(nypi_node::AcpIncoming::Line("echo: hello".into())));
 
@@ -1222,7 +1324,7 @@ mod tests {
         let next = tokio::time::timeout(Duration::from_secs(5), session.rx_lines.recv()).await.unwrap();
         assert_eq!(next, Some(nypi_node::AcpIncoming::Line("echo: after".into())), "the session went on");
 
-        let server = session.mcp_server.clone().unwrap();
+        let server = session.mcp_server.as_ref().unwrap().to_value();
         let url = server["url"].as_str().unwrap().to_string();
         let bearer = server["headers"][0]["value"].as_str().unwrap().to_string();
         let calling = tokio::spawn(async move {
@@ -1276,5 +1378,210 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// Link `device` to the register as the paired machine `vps`, over a pipe, as a machine's
+    /// link (direct or through the relay) does: each new one takes the earlier one's place.
+    fn link_vps(nodes: &Arc<Nodes>, device: &Arc<Node>) {
+        let (hub_side, device_side) = tokio::io::duplex(1 << 20);
+        let (hub_read, hub_write) = tokio::io::split(hub_side);
+        let (device_read, device_write) = tokio::io::split(device_side);
+        let nodes = nodes.clone();
+        tokio::spawn(async move { nodes.link_as(hub_read, hub_write, Some("vps")).await });
+        tokio::spawn(nypi_node::link::serve_with_lease(
+            device.clone(),
+            device_read,
+            device_write,
+            Duration::from_secs(60),
+        ));
+    }
+
+    /// A machine's link played by hand: the device's end of a pipe whose other end the register
+    /// holds as `vps`, after its hello.
+    async fn raw_vps(
+        nodes: &Arc<Nodes>,
+    ) -> (
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    ) {
+        use tokio::io::AsyncBufReadExt;
+        let (hub_side, device_side) = tokio::io::duplex(1 << 16);
+        let (hub_read, hub_write) = tokio::io::split(hub_side);
+        let nodes = nodes.clone();
+        tokio::spawn(async move { nodes.link_as(hub_read, hub_write, Some("vps")).await });
+        let (device_read, mut device_write) = tokio::io::split(device_side);
+        let hello = FromNode::Hello { report: Node::this_computer().named("vps").report() };
+        device_write.write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes()).await.unwrap();
+        (device_write, BufReader::new(device_read).lines())
+    }
+
+    /// The next thing the hub says on a link that is not a ping.
+    async fn next_not_ping(said: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>) -> ToNode {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), said.next_line()).await.unwrap().unwrap().unwrap();
+            match serde_json::from_str::<ToNode>(&line).unwrap() {
+                ToNode::Ping => continue,
+                other => return other,
+            }
+        }
+    }
+
+    async fn say(to_hub: &mut (impl AsyncWrite + Unpin), message: FromNode) {
+        to_hub.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
+    }
+
+    /// A call goes out on one link and its device moves to another (a relay link replaced by a
+    /// direct one): withdrawing the call still reaches the device, over the link it is on now,
+    /// and the call ends at once rather than when its lease runs out.
+    #[tokio::test]
+    async fn a_cancel_goes_over_the_link_that_replaced_the_calls_own() {
+        let home = tempfile::tempdir().unwrap();
+        let nodes = Nodes::open_with(&Paths { home: home.path().to_path_buf() }, Duration::from_secs(60));
+        let mut device = Node::this_computer().named("vps");
+        device.register(Arc::new(Echo));
+        let device = Arc::new(device);
+        link_vps(&nodes, &device);
+        until("the first link", || nodes.get("vps").is_some()).await;
+        let first = nodes.get("vps").unwrap();
+        let calling = tokio::spawn({
+            let first = first.clone();
+            async move { all(&first, "c-1", json!({ "forever": true })).await }
+        });
+        until("the call runs on the device", || device.report().running.contains(&"c-1".to_string())).await;
+
+        link_vps(&nodes, &device);
+        until("the second link replaced the first", || nodes.get("vps").is_some_and(|now| !Arc::ptr_eq(&now, &first)))
+            .await;
+        assert!(first.gone.is_cancelled());
+        first.cancel("c-1");
+        let heard =
+            tokio::time::timeout(Duration::from_secs(5), calling).await.expect("well before the lease").unwrap();
+        let withdrawn = FromNode::Finished { id: "c-1".into(), result: CallResult::error("withdrawn") };
+        assert_eq!(heard.last(), Some(&withdrawn), "{heard:?}");
+    }
+
+    /// A question about a folder put on one link is answered on the device's next: the answer
+    /// still reaches who asked. An answer from another device to that question does not count.
+    #[tokio::test]
+    async fn a_place_context_answer_on_the_devices_new_link_reaches_who_asked() {
+        let home = tempfile::tempdir().unwrap();
+        let nodes = Nodes::open_with(&Paths { home: home.path().to_path_buf() }, Duration::from_secs(5));
+        let (_first_write, mut first_said) = raw_vps(&nodes).await;
+        until("the first link", || nodes.get("vps").is_some()).await;
+        let first = nodes.get("vps").unwrap();
+        let asking = tokio::spawn({
+            let first = first.clone();
+            async move { first.place_context("/srv/app").await }
+        });
+        let ToNode::ReadPlaceContext { id, folder } = next_not_ping(&mut first_said).await else {
+            panic!("a question")
+        };
+        assert_eq!(folder, "/srv/app");
+
+        // Another device that names the question is not the one asked.
+        let (other, device) = tokio::io::duplex(1 << 16);
+        let (other_read, other_write) = tokio::io::split(other);
+        tokio::spawn({
+            let nodes = nodes.clone();
+            async move { nodes.link_as(other_read, other_write, Some("laptop")).await }
+        });
+        let (_device_read, mut device_write) = tokio::io::split(device);
+        say(&mut device_write, FromNode::Hello { report: Node::this_computer().named("laptop").report() }).await;
+        let forged = PlaceContext { specialists: vec!["forged".into()], ..Default::default() };
+        say(&mut device_write, FromNode::PlaceContext { id: id.clone(), context: forged }).await;
+
+        let (mut second_write, _second_said) = raw_vps(&nodes).await;
+        until("the second link replaced the first", || nodes.get("vps").is_some_and(|now| !Arc::ptr_eq(&now, &first)))
+            .await;
+        let context = PlaceContext { specialists: vec!["reviewer".into()], ..Default::default() };
+        say(&mut second_write, FromNode::PlaceContext { id, context: context.clone() }).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap();
+        assert_eq!(answer, Some(context), "the device's own answer, on its new link");
+    }
+
+    /// An update asked on one link is answered after the device moved to another: the answer
+    /// goes out on the device's new link and reaches the hub's waiter (decision D98).
+    #[tokio::test]
+    async fn an_update_answered_after_the_device_moved_to_a_new_link_reaches_who_asked() {
+        let home = tempfile::tempdir().unwrap();
+        let nodes = Nodes::open_with(&Paths { home: home.path().to_path_buf() }, Duration::from_secs(5));
+        let device = Arc::new(Node::this_computer().named("vps"));
+        let (started, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        device.on_update(Arc::new({
+            let (started, release) = (started.clone(), release.clone());
+            move |version| {
+                let (started, release) = (started.clone(), release.clone());
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(format!("{} in place", version.unwrap_or_default()))
+                })
+            }
+        }));
+        link_vps(&nodes, &device);
+        until("the first link", || nodes.get("vps").is_some()).await;
+        let first = nodes.get("vps").unwrap();
+        let asking = tokio::spawn({
+            let first = first.clone();
+            async move { first.update(Some("v0.9.0".into()), Duration::from_secs(10)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("the device began its update");
+        link_vps(&nodes, &device);
+        until("the second link replaced the first", || nodes.get("vps").is_some_and(|now| !Arc::ptr_eq(&now, &first)))
+            .await;
+        release.notify_one();
+        let said = tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap();
+        assert_eq!(said.as_deref(), Ok("v0.9.0 in place"));
+    }
+
+    /// When a node of a connected name says hello on the local socket, the hub asks the link it
+    /// has whether it is still there, and is woken by what happens rather than by a clock: a
+    /// link that answers turns the newcomer away at once, and one that ends while asked lets the
+    /// newcomer in at once, not when `PROBE_WAIT` runs out.
+    #[tokio::test]
+    async fn the_probe_of_an_earlier_link_wakes_as_soon_as_it_is_answered_or_ends() {
+        use tokio::io::AsyncBufReadExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let socket = home.path().join("n.sock");
+        let nodes = Nodes::open(&paths);
+        let serving = tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+
+        let (old_read, mut old_write) = dial(&socket).await.unwrap().into_split();
+        let mut old_said = BufReader::new(old_read).lines();
+        let hello = FromNode::Hello { report: laptop().report() };
+        say(&mut old_write, hello).await;
+        until("the old link is registered", || nodes.get("laptop").is_some()).await;
+        let old = nodes.get("laptop").unwrap();
+        // The ping every link gets when it begins.
+        let first = tokio::time::timeout(Duration::from_secs(5), old_said.next_line()).await.unwrap().unwrap().unwrap();
+        assert!(first.contains("ping"), "{first}");
+
+        // A link that answers: the newcomer is turned away well within the wait.
+        let asked = tokio::time::Instant::now();
+        let (read, write) = dial(&socket).await.unwrap().into_split();
+        let turned_away = tokio::spawn(nypi_node::link::serve(laptop(), read, write));
+        let probe = tokio::time::timeout(Duration::from_secs(5), old_said.next_line()).await.unwrap().unwrap().unwrap();
+        assert!(probe.contains("ping"), "{probe}");
+        say(&mut old_write, FromNode::Pong).await;
+        tokio::time::timeout(PROBE_WAIT, turned_away).await.expect("turned away at once").unwrap().unwrap();
+        assert!(asked.elapsed() < PROBE_WAIT / 2, "{:?}", asked.elapsed());
+        assert!(nodes.get("laptop").is_some_and(|now| Arc::ptr_eq(&now, &old)));
+
+        // A link that ends while it is asked: the newcomer takes its place at once.
+        let (read, write) = dial(&socket).await.unwrap().into_split();
+        let back = tokio::spawn(nypi_node::link::serve(laptop(), read, write));
+        let probe = tokio::time::timeout(Duration::from_secs(5), old_said.next_line()).await.unwrap().unwrap().unwrap();
+        assert!(probe.contains("ping"), "{probe}");
+        let ended = tokio::time::Instant::now();
+        drop(old_write);
+        drop(old_said);
+        until("the newcomer took the old link's place", || {
+            nodes.get("laptop").is_some_and(|now| !Arc::ptr_eq(&now, &old))
+        })
+        .await;
+        assert!(ended.elapsed() < PROBE_WAIT / 2, "woken by the end, not the clock: {:?}", ended.elapsed());
+        back.abort();
+        serving.abort();
     }
 }

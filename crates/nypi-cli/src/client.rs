@@ -1,31 +1,30 @@
 //! Interfaces (decisions D64, D66, and D67 part 2): what a terminal is. Each holds a link to one
 //! thread of the hub and speaks the RPC protocol over it; none holds a runtime or drives a run.
-//! The link goes to the daemon's socket when the daemon runs, and otherwise to a hub this
-//! process runs for itself (`daemon::Local`), so there is one way of talking to Lucia and it
-//! behaves the same in both. `send` gives one message and, unless told not to wait, prints the
-//! result when the run settles: `nypi -p` in a folder, `nypi send` to the home thread. `attach`
-//! is a conversation: plain `nypi` in a folder, `nypi attach` to the home thread. Lines typed
-//! go to Lucia (they steer her when she is working) and everything she does is shown; leaving a
-//! daemon's thread leaves her running, leaving one's own ends it. The full-screen UI (tui/) is
-//! the third interface on the same link. `deliver` hands the daemon a prompt that is not the
-//! user's own words (a fired schedule, a goal review).
+//! The link goes to the hub's socket when the hub runs here, to the hub this machine is a
+//! personal node of, and otherwise to a hub this process runs for itself (`daemon::Local`), so
+//! there is one way of talking to Lucia and it behaves the same in all three. `send` gives one
+//! message and, unless told not to wait, prints the result when the run settles: `nypi -p` in a
+//! folder, `nypi send` to the home thread. `attach` is a conversation: plain `nypi` in a folder,
+//! `nypi attach` to the home thread. Lines typed go to Lucia (they steer her when she is
+//! working) and everything she does is shown; leaving a hub's thread leaves her running,
+//! leaving one's own ends it. The full-screen UI (tui/) is the third interface on the same link.
+//! Both conversations read the hub's typed records through one `Conversation` (decision D128).
 
-use std::collections::VecDeque;
 use std::io::BufRead;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nypi_agent::AgentEvent;
-use nypi_ai::{Message, text_of};
 use nypi_core::config::{Paths, Settings};
-use nypi_core::inspector::{Alert, call_summary};
-use nypi_core::retry::RetryNotice;
+use nypi_core::inspector::{Alert, AlertLevel, call_summary};
 use nypi_core::runtime::RuntimeEvent;
-use serde_json::{Value, json};
+use nypi_hub::records::{FromHub, Hello, HubRecord, RunEvent};
+use serde_json::json;
 use tokio::sync::mpsc;
 
 pub use nypi_hub::link::{Left, Link, deliver, hub_running, message, new_id, thread_session, to_daemon};
 pub use nypi_hub::records::{settled_note, show};
 
+use crate::conversation::{Answering, Conversation, Typed};
 use crate::render::Renderer;
 
 /// Lines from stdin on a dedicated thread, so input is read even while a run is in progress.
@@ -53,42 +52,59 @@ pub fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
 
 /// Where the hub took this interface to be, in a few words: the folder's name, and the device
 /// when it is another. None for a session of the terminal's own, which has one place.
-pub fn focus_label(hello: &Value) -> Option<String> {
-    let focus = hello.get("focus").filter(|focus| focus.is_object())?;
-    let cwd = std::path::Path::new(focus["cwd"].as_str()?);
+pub fn focus_label(hello: &Hello) -> Option<String> {
+    let focus = hello.focus.as_ref()?;
+    let cwd = &focus.cwd;
     let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |name| name.to_string_lossy().into_owned());
-    Some(match focus["device"].as_str() {
+    Some(match &focus.device {
         Some(device) => format!("{folder} on {device}"),
         None => folder,
     })
 }
 
-fn greeting(hello: &Value) -> String {
-    let models = match hello["chat"].as_str() {
-        Some(chat) => format!("chat {chat}, worker {}", hello["model"].as_str().unwrap_or("?")),
-        None => hello["model"].as_str().unwrap_or("?").to_string(),
+fn greeting(hello: &Hello) -> String {
+    let models = match &hello.chat {
+        Some(chat) => format!("chat {chat}, worker {}", hello.model()),
+        None => hello.model().to_string(),
     };
-    if hello["local"] == true {
+    if hello.local {
         // A session of this terminal's own: nothing was under way before it.
-        return format!(
-            "{} · {} · thinking {}",
-            hello["agent"].as_str().unwrap_or("Lucia"),
-            models,
-            hello["thinking"].as_str().unwrap_or("off")
-        );
+        let thinking = hello.thinking.as_deref().unwrap_or("off");
+        return format!("{} · {models} · thinking {thinking}", hello.agent());
     }
-    let place = match hello["device"].as_str() {
-        Some(device) => format!("{} on {device}", hello["cwd"].as_str().unwrap_or("?")),
-        None => hello["cwd"].as_str().unwrap_or("?").to_string(),
+    let cwd = hello.cwd.as_deref().unwrap_or("?");
+    let place = match &hello.device {
+        Some(device) => format!("{cwd} on {device}"),
+        None => cwd.to_string(),
     };
     // One conversation, whichever folder it is reached from: what is asked here is done here.
-    format!(
-        "{} · {} · you are at {} · {}",
-        hello["agent"].as_str().unwrap_or("Lucia"),
-        models,
-        place,
-        if hello["busy"] == true { "working on a task" } else { "idle" }
-    )
+    let state = if hello.busy { "working on a task" } else { "idle" };
+    format!("{} · {models} · you are at {place} · {state}", hello.agent())
+}
+
+/// A run's event as the terminal's renderer draws it; None for records that are the protocol's own.
+pub(crate) fn runtime_event(record: &HubRecord) -> Option<RuntimeEvent> {
+    Some(match &record.body {
+        FromHub::Event(RunEvent::Agent(event)) => RuntimeEvent::Agent { event: event.clone() },
+        FromHub::Event(RunEvent::Retry(notice)) => RuntimeEvent::Retry { notice: notice.clone() },
+        FromHub::Alert(alert) => RuntimeEvent::Alert { alert: core_alert(alert) },
+        FromHub::CompactionStart { reason } => RuntimeEvent::CompactionStart { reason: reason.clone() },
+        FromHub::CompactionEnd { tokens_before, error } => {
+            RuntimeEvent::CompactionEnd { tokens_before: *tokens_before, error: error.clone() }
+        }
+        _ => return None,
+    })
+}
+
+/// An alert of the wire as the core's.
+pub(crate) fn core_alert(alert: &nypi_hub::records::AlertRecord) -> Alert {
+    use nypi_hub::records::AlertLevel as Wire;
+    let level = match alert.level {
+        Wire::Notice => AlertLevel::Notice,
+        Wire::Error => AlertLevel::Error,
+        Wire::Warning | Wire::Other => AlertLevel::Warning,
+    };
+    Alert { level, message: alert.message.clone(), at: alert.at.clone() }
 }
 
 /// Give the thread one message: exit 0 when it was taken (and, when waiting, the run did not fail).
@@ -96,8 +112,8 @@ pub async fn send(mut link: Link, text: &str, wait: bool) -> anyhow::Result<i32>
     if text.trim().is_empty() {
         anyhow::bail!("a message is needed");
     }
-    if link.hello["hasKey"] == false {
-        eprintln!("warning: no API key found for {}", link.hello["model"].as_str().unwrap_or("the model"));
+    if !link.hello.has_key {
+        eprintln!("warning: no API key found for {}", link.hello.model());
     }
     let code = send_over(&mut link, text, wait).await?;
     // A hub of this process ends here; what its last reflection learned is said before it goes.
@@ -110,25 +126,31 @@ pub async fn send(mut link: Link, text: &str, wait: bool) -> anyhow::Result<i32>
 }
 
 async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i32> {
+    use nypi_hub::records::Disposition;
     // With the chat module in front, chat answers first and a task may follow.
     let chat = link.chat();
     let local = link.is_local();
+    let mut conversation = Conversation::new(chat, false);
     let id = new_id();
+    conversation.sent(text);
     link.send(message(&id, text)).await?;
     let mut taken = false;
     while let Some(record) = link.next().await? {
-        if record["type"] == "response" && record["id"] == id.as_str() {
-            if record["success"] != true {
-                eprintln!("Not taken: {}", record["error"].as_str().unwrap_or("no reason was given"));
+        conversation.observe(&record);
+        if let FromHub::Response(response) = &record.body
+            && response.answers(&id)
+        {
+            if !response.success {
+                eprintln!("Not taken: {}", response.error.as_deref().unwrap_or("no reason was given"));
                 return Ok(1);
             }
-            match record["data"]["disposition"].as_str() {
+            match response.disposition() {
                 // A slash command: answered at once, no run.
-                Some("handled") => {
-                    println!("{}", record["data"]["output"].as_str().unwrap_or_default());
+                Some(Disposition::Handled) => {
+                    println!("{}", response.output().unwrap_or_default());
                     return Ok(0);
                 }
-                Some("queued") => eprintln!("[Lucia is working; your message goes into the task she is on]"),
+                Some(Disposition::Queued) => eprintln!("[Lucia is working; your message goes into the task she is on]"),
                 _ => {}
             }
             taken = true;
@@ -138,61 +160,58 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
             }
             continue;
         }
-        if !taken {
+        // What a task beside this one does is not this message's result.
+        if !taken || record.lane.is_some() {
             continue;
         }
-        if chat && matches!(record["type"].as_str(), Some("chat_settled" | "chat_failed")) {
-            let failed = record["type"] == "chat_failed";
-            let said = match failed {
-                true => {
-                    format!("The chat model did not answer: {}", record["error"].as_str().unwrap_or("unknown error"))
+        match &record.body {
+            FromHub::ChatSettled(settled) if chat => {
+                let said = settled.reply.trim();
+                if settled.working {
+                    // Work was handed over; its report is the result.
+                    eprintln!("{said}");
+                    continue;
                 }
-                false => record["reply"].as_str().unwrap_or_default().trim().to_string(),
-            };
-            if record["working"] == true {
-                // Work was handed over; its report is the result.
-                eprintln!("{said}");
-                continue;
+                println!("{said}");
+                return Ok(0);
             }
-            match failed {
-                true => eprintln!("{said}"),
-                false => println!("{said}"),
+            FromHub::ChatFailed(failed) if chat => {
+                eprintln!("The chat model did not answer: {}", failed.error);
+                if !failed.working {
+                    return Ok(1);
+                }
             }
-            return Ok(i32::from(failed));
-        }
-        // Chat's own tool calls only hand work over; the worker's are the work.
-        if record["module"] == "chat" {
-            continue;
-        }
-        // The principal reviews this settlement first: its words, or the report it lets stand,
-        // are the result; a task sent back goes on.
-        if record["type"] == "agent_settled" && record["review"] == "pending" {
-            continue;
-        }
-        if record["type"] == "task_reviewed" {
-            if record["accepted"] != true {
-                eprintln!("[the report fell short; sent back to the worker (round {})]", record["round"]);
+            // Chat's own tool calls only hand work over; the worker's are the work.
+            _ if record.is_chat() => {}
+            // The principal reviews this settlement first: its words, or the report it lets
+            // stand, are the result; a task sent back goes on.
+            FromHub::AgentSettled(settled) if settled.under_review() => {}
+            FromHub::TaskReviewed(reviewed) => {
+                if !reviewed.accepted {
+                    eprintln!("[the report fell short; sent back to the worker (round {})]", reviewed.round);
+                }
             }
-            continue;
-        }
-        if matches!(record["type"].as_str(), Some("agent_settled" | "task_report")) {
-            if let Some(answer) = record["answer"].as_str().filter(|answer| !answer.trim().is_empty()) {
-                println!("{}", answer.trim_end());
+            FromHub::AgentSettled(settled) | FromHub::TaskReport(settled) => {
+                if let Some(answer) = settled.answer() {
+                    println!("{}", answer.trim_end());
+                }
+                if let Some(sources) = &settled.sources {
+                    println!("\n{sources}");
+                }
+                if let Some(note) = settled_note(settled) {
+                    eprintln!("{note}");
+                }
+                return Ok(i32::from(settled.failed()));
             }
-            if let Some(sources) = record["sources"].as_str() {
-                println!("\n{sources}");
-            }
-            if let Some(note) = settled_note(&record) {
-                eprintln!("{note}");
-            }
-            return Ok(i32::from(record["error"].is_string() || record["status"]["kind"] == "failed"));
-        }
-        if let Some(line) = show(&record, false) {
-            eprintln!("{line}");
-            if record["type"] == "approval_request" && !local {
-                eprintln!(
-                    "[nobody can answer from here; answer it in a terminal attached to this folder, or on Telegram]"
-                );
+            _ => {
+                if let Some(line) = show(&record, false) {
+                    eprintln!("{line}");
+                    if matches!(record.body, FromHub::ApprovalRequest(_)) && !local {
+                        eprintln!(
+                            "[nobody can answer from here; answer it in a terminal attached to this folder, or on Telegram]"
+                        );
+                    }
+                }
             }
         }
     }
@@ -203,126 +222,6 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
     Ok(1)
 }
 
-/// What a typed line asks of the daemon.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Typed {
-    Leave,
-    Command(Value),
-    Local(String),
-}
-
-/// What the thread is doing, as a typed line is read against it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Busy {
-    Idle,
-    /// A run is under way: a command waits for it to end, plain text steers it.
-    Working,
-    /// The worker runs behind the chat module: a command waits for the task by itself in the
-    /// thread, and a message goes to chat, but `/followup` is still for after the task.
-    BehindChat,
-}
-
-impl Busy {
-    pub(crate) fn of(working: bool, chat: bool) -> Busy {
-        match (working, chat) {
-            (false, _) => Busy::Idle,
-            (true, false) => Busy::Working,
-            (true, true) => Busy::BehindChat,
-        }
-    }
-}
-
-/// Turn a typed line into a command. `waiting` holds the ids of unanswered approvals, oldest
-/// first.
-pub(crate) fn typed(line: &str, waiting: &[String], busy: Busy) -> Typed {
-    let (word, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(word, rest)| (word, rest.trim()));
-    // While a question waits, a bare yes or no is its answer and not a message.
-    let bare = (!waiting.is_empty() && rest.is_empty()).then(|| word.to_lowercase());
-    let word = match bare.as_deref() {
-        Some("y" | "yes") => "/approve",
-        Some("n" | "no") => "/deny",
-        _ => word,
-    };
-    match word {
-        "/detach" | "/quit" | "/exit" => Typed::Leave,
-        "/abort" | "/stop" => Typed::Command(json!({ "id": new_id(), "type": "abort" })),
-        // For after the run; while idle it is simply the next message.
-        "/followup" if !rest.is_empty() => match busy {
-            Busy::Working | Busy::BehindChat => {
-                Typed::Command(json!({ "id": new_id(), "type": "follow_up", "message": rest }))
-            }
-            Busy::Idle => Typed::Command(message(&new_id(), rest)),
-        },
-        "/approve" | "/yes" | "/y" | "/deny" | "/no" | "/n" => {
-            let approved = matches!(word, "/approve" | "/yes" | "/y");
-            // The approval named first, else the oldest one waiting.
-            let (named, reason) = match rest.split_once(char::is_whitespace) {
-                Some((first, more)) if waiting.iter().any(|id| id == first) => (Some(first), more.trim()),
-                None if waiting.iter().any(|id| id == rest) => (Some(rest), ""),
-                _ => (None, rest),
-            };
-            match named.map(str::to_string).or_else(|| waiting.first().cloned()) {
-                Some(id) => {
-                    let reason = (!reason.is_empty()).then(|| reason.to_string());
-                    Typed::Command(
-                        json!({ "type": "approval_response", "id": id, "approved": approved, "reason": reason }),
-                    )
-                }
-                None => Typed::Local("No approval is waiting.".into()),
-            }
-        }
-        _ if word.starts_with(['/', '!']) && busy == Busy::Working => {
-            Typed::Local("Commands wait until the run ends; /abort stops it, plain text steers it.".into())
-        }
-        _ => Typed::Command(message(&new_id(), line)),
-    }
-}
-
-/// A record of the thread as the event the terminal's renderer draws; None for records that are
-/// the protocol's own (responses, approvals, the daemon's notes).
-pub(crate) fn runtime_event(record: &Value) -> Option<RuntimeEvent> {
-    let kind = record["type"].as_str()?;
-    match kind {
-        "response" | "agent_settled" | "approval_request" | "approval_resolved" | "memory_hint" | "user_said"
-        | "task_started" | "chat_settled" | "chat_cancelled" | "chat_failed" | "reflection" | "sourced_prompt"
-        | "task_reviewed" | "task_report" => None,
-        _ if kind.starts_with("daemon_") || kind == "hub_refused" => None,
-        "alert" => serde_json::from_value::<Alert>(record.clone()).ok().map(|alert| RuntimeEvent::Alert { alert }),
-        "compaction_start" => {
-            Some(RuntimeEvent::CompactionStart { reason: record["reason"].as_str().unwrap_or_default().to_string() })
-        }
-        "compaction_end" => Some(RuntimeEvent::CompactionEnd {
-            tokens_before: record["tokensBefore"].as_u64().unwrap_or(0),
-            error: record["error"].as_str().map(str::to_string),
-        }),
-        _ if kind.starts_with("auto_retry") || kind.starts_with("summarization_retry") => {
-            serde_json::from_value::<RetryNotice>(record.clone()).ok().map(|notice| RuntimeEvent::Retry { notice })
-        }
-        _ => serde_json::from_value::<AgentEvent>(record.clone()).ok().map(|event| RuntimeEvent::Agent { event }),
-    }
-}
-
-/// The text of a user message that just entered the thread, if this record is one.
-fn user_text(record: &Value) -> Option<String> {
-    if record["type"] != "message_end" {
-        return None;
-    }
-    match serde_json::from_value::<Message>(record["message"].clone()).ok()? {
-        Message::User(user) => Some(text_of(&user.content)),
-        _ => None,
-    }
-}
-
-/// What somebody said on the thread, if this record is that: behind chat the loop says so itself
-/// (the modules' transcripts also hold notes that are nobody's words).
-pub(crate) fn said(record: &Value) -> Option<String> {
-    if record["type"] == "user_said" {
-        return record["text"].as_str().map(str::to_string);
-    }
-    // What the harness tells the agent between turns is in the transcript as a message too.
-    record["module"].is_null().then(|| user_text(record)).flatten().filter(|text| !text.starts_with("[NyPi harness]"))
-}
-
 pub(crate) fn excerpt(text: &str, limit: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() > limit { format!("{}…", line.chars().take(limit).collect::<String>()) } else { line }
@@ -330,7 +229,7 @@ pub(crate) fn excerpt(text: &str, limit: usize) -> String {
 
 /// Draw a record of the chat module: her reply as it is written. Chat's own tool calls only
 /// hand work to the worker, which "[task started]" already shows.
-fn draw_chat(renderer: &mut Renderer, record: &Value) {
+fn draw_chat(renderer: &mut Renderer, record: &HubRecord) {
     match runtime_event(record) {
         Some(RuntimeEvent::Agent {
             event:
@@ -351,7 +250,7 @@ fn draw_chat(renderer: &mut Renderer, record: &Value) {
 
 /// Draw a record of the worker behind chat: its activity as compact lines. What it writes stays
 /// back until its report, which is shown whole when the task settles.
-fn draw_worker(renderer: &mut Renderer, record: &Value) {
+fn draw_worker(renderer: &mut Renderer, record: &HubRecord) {
     match runtime_event(record) {
         Some(RuntimeEvent::Agent { event: AgentEvent::ToolExecutionStart { tool_name, arguments, .. } }) => {
             let summary = excerpt(&call_summary(&tool_name, &arguments), 140);
@@ -380,11 +279,10 @@ fn open_lines(link: &Link, paths: &Paths, front_end: &str) -> Vec<(&'static str,
         }
     };
     lines.push(("2", help.to_string()));
-    if hello["hasKey"] == false {
-        lines.push(("33", format!("No API key found for {}.", hello["model"].as_str().unwrap_or("the model"))));
+    if !hello.has_key {
+        lines.push(("33", format!("No API key found for {}.", hello.model())));
     }
-    if let Some(channels) = hello["notifies"].as_array().filter(|channels| !channels.is_empty()) {
-        let channels: Vec<&str> = channels.iter().filter_map(Value::as_str).collect();
+    if let Some(channels) = hello.notifies.as_ref().filter(|channels| !channels.is_empty()) {
         let text = format!("Long runs, stalls, and pending approvals are also sent to: {}.", channels.join(", "));
         lines.push(("2", text));
     }
@@ -407,7 +305,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
         println!("{}", renderer.paint(color, &line));
     }
     // A run long enough to be reported is work worth a verdict (decision D63).
-    let cwd = link.hello["cwd"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
+    let cwd = link.hello.cwd.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
     let worth_rating = Settings::load(paths, &cwd)
         .map(|settings| Duration::from_secs(settings.notify.after_seconds))
         .unwrap_or(Duration::from_secs(120));
@@ -415,24 +313,16 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
     // worker's task as compact lines and a report.
     let chat = link.chat();
     let local = link.is_local();
-    let mut replying = false;
-    let mut busy = link.hello["busy"] == true;
-    let mut started = busy.then(Instant::now);
-    let mut waiting: Vec<String> = Vec::new();
-    // What this terminal sent and has not seen come back, so only other interfaces' words are shown.
-    let mut mine: VecDeque<String> = VecDeque::new();
-    // Prompts that are nobody's words (a specialist's report, a schedule): said by a note, not echoed.
-    let mut sourced: Vec<String> = Vec::new();
+    let mut conversation = Conversation::new(chat, link.hello.busy);
     let mut input = spawn_stdin_reader();
     let prompt = |renderer: &Renderer| {
         print!("{} ", renderer.paint("1;32", "›"));
         let _ = std::io::Write::flush(&mut std::io::stdout());
     };
     if let Some(text) = first.filter(|text| !text.trim().is_empty()) {
-        mine.push_back(text.clone());
+        conversation.sent(&text);
         link.send(message(&new_id(), &text)).await?;
-        replying = chat;
-    } else if !busy {
+    } else if conversation.idle() {
         prompt(&renderer);
     }
     let code = loop {
@@ -446,215 +336,36 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     renderer.note("31", gone);
                     break 1;
                 };
-                // A task working beside the main one: its start and its end are said; what it
-                // does on the way would only interleave with the main task's.
-                if let Some(lane) = record["lane"].as_str() {
-                    match record["type"].as_str().unwrap_or_default() {
-                        "task_started" => {
-                            let task = excerpt(record["task"].as_str().unwrap_or_default(), 120);
-                            renderer.note("2", &format!("[task {lane} started beside] {task}"));
-                        }
-                        "agent_settled" => {
-                            let kind = record["status"]["kind"].as_str().unwrap_or("ended");
-                            let review = if record["review"] == "pending" { " · under review" } else { "" };
-                            renderer.note("1;36", &format!("── task {lane} {kind}{review} ──"));
-                            if review.is_empty()
-                                && let Some(answer) = record["answer"].as_str().filter(|a| !a.trim().is_empty())
-                            {
-                                println!("{}", answer.trim_end());
-                            }
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                match record["type"].as_str().unwrap_or_default() {
-                    "agent_start" if record["module"] != "chat" => {
-                        busy = true;
-                        started.get_or_insert_with(Instant::now);
-                    }
-                    "task_reviewed" => {
-                        if record["accepted"] != true {
-                            renderer.note("2", &format!("[the report fell short; sent back to the worker (round {})]", record["round"]));
-                        } else if record["said"] == true
-                            && let Some(task) = record["task"].as_str()
-                        {
-                            renderer.note("2", &format!("[full report: nypi tasks show {task}]"));
-                        }
-                    }
-                    "task_report" => {
-                        // Accepted without words of chat's own: the worker's report, whole (D19).
-                        if let Some(answer) = record["answer"].as_str().filter(|answer| !answer.trim().is_empty()) {
-                            println!("{}", answer.trim_end());
-                        }
-                        if let Some(sources) = record["sources"].as_str() {
-                            renderer.note("2", sources);
-                        }
-                        if !replying && !busy {
-                            prompt(&renderer);
-                        }
-                    }
-                    "task_started" => {
-                        busy = true;
-                        started = Some(Instant::now());
-                        let task = excerpt(record["task"].as_str().unwrap_or_default(), 160);
-                        renderer.note("2", &format!("[task started] {task}"));
-                    }
-                    "chat_settled" => {
-                        replying = false;
-                        renderer.end_block();
-                        if !busy {
-                            prompt(&renderer);
-                        }
-                    }
-                    // A reply that had begun was set aside to answer the user first (D101, D114).
-                    "chat_cancelled" => {
-                        replying = false;
-                        renderer.end_block();
-                        renderer.note("2", "[set aside to answer you first]");
-                    }
-                    "chat_failed" => {
-                        replying = false;
-                        let error = record["error"].as_str().unwrap_or("unknown error");
-                        renderer.note("31", &format!("[chat model failed: {error}]"));
-                        let next = if record["delegated"] == true {
-                            "[passed your message straight to the worker]"
-                        } else {
-                            "[the worker is busy; say it again once the chat model is back, or /abort the task]"
-                        };
-                        renderer.note("33", next);
-                        if !busy {
-                            prompt(&renderer);
-                        }
-                    }
-                    "approval_request" => {
-                        waiting.extend(record["id"].as_str().map(str::to_string));
-                        if let Some(line) = show(&record, true) {
-                            renderer.note("1;33", &line);
-                            renderer.note("1;33", "  y approves, n denies (or /deny why not)");
-                        }
-                    }
-                    "approval_resolved" => {
-                        // Still in the list: somebody else answered it (another terminal, Telegram).
-                        let before = waiting.len();
-                        waiting.retain(|id| record["id"] != id.as_str());
-                        if waiting.len() < before {
-                            let verdict = if record["approved"] == true { "approved" } else { "denied" };
-                            renderer.note("33", &format!("[{verdict} elsewhere]"));
-                        }
-                    }
-                    // The questions still waiting stay: a task beside this run may have asked
-                    // them, and each goes by its own `approval_resolved`.
-                    "agent_settled" => {
-                        busy = false;
-                        renderer.end_block();
-                        let elapsed = started.take().map(|at| at.elapsed()).unwrap_or_default();
-                        let reviewing = record["review"] == "pending";
-                        if chat {
-                            let kind = record["status"]["kind"].as_str().unwrap_or("ended");
-                            let review = if reviewing { " · under review" } else { "" };
-                            renderer.note("1;36", &format!("── task {kind} · {} s{review} ──", elapsed.as_secs()));
-                            // The worker's report, whole and as she wrote it (decision D19), unless
-                            // the principal reads it first (D78): then its words, or the report it
-                            // lets stand, follow.
-                            if !reviewing
-                                && let Some(answer) = record["answer"].as_str().filter(|answer| !answer.trim().is_empty())
-                            {
-                                println!("{}", answer.trim_end());
-                            }
-                        }
-                        if let Some(sources) = record["sources"].as_str().filter(|_| !reviewing) {
-                            renderer.note("2", sources);
-                        }
-                        if let Some(note) = settled_note(&record) {
-                            renderer.note("33", &note);
-                        }
-                        if elapsed >= worth_rating && record["task"].is_string() {
-                            renderer.note("2", &format!("[{}]", crate::rate::hint()));
-                        }
-                        if !replying {
-                            prompt(&renderer);
-                        }
-                    }
-                    "response" if record["success"] != true => {
-                        renderer.note("33", &format!("[{}]", record["error"].as_str().unwrap_or("refused")));
-                    }
-                    "response" => match record["data"]["disposition"].as_str() {
-                        Some("handled") => {
-                            mine.pop_front();
-                            renderer.note("2", record["data"]["output"].as_str().unwrap_or_default());
-                            prompt(&renderer);
-                        }
-                        Some("queued") => renderer.note("2", "[queued: goes in after the current step]"),
-                        _ => {}
-                    },
-                    "daemon_lagged" | "reflection" => {
-                        if let Some(line) = show(&record, true) {
-                            renderer.note("2", &line);
-                        }
-                    }
-                    "sourced_prompt" => {
-                        sourced.extend(record["text"].as_str().map(str::to_string));
-                        if let Some(line) = show(&record, true) {
-                            renderer.note("2", &line);
-                        }
-                    }
-                    _ => {
-                        if let Some(text) = said(&record) {
-                            // Somebody else's words (another terminal, a chat) are shown; one's own are not echoed.
-                            if let Some(index) = sourced.iter().position(|known| *known == text) {
-                                sourced.remove(index);
-                            } else if mine.front() == Some(&text) {
-                                mine.pop_front();
-                            } else {
-                                renderer.note("2", &format!("‹ {text}"));
-                            }
-                        }
-                        match record["module"].as_str() {
-                            Some("chat") => draw_chat(&mut renderer, &record),
-                            Some("worker") => draw_worker(&mut renderer, &record),
-                            _ => {
-                                if let Some(event) = runtime_event(&record) {
-                                    renderer.handle(&event);
-                                }
-                            }
-                        }
-                    }
+                let observed = conversation.observe(&record);
+                if draw(&mut renderer, &record, &observed, &conversation, worth_rating) && conversation.idle() {
+                    prompt(&renderer);
                 }
             }
             line = input.recv() => {
                 let Some(line) = line else { break 0 };
                 let line = line.trim();
                 if line.is_empty() {
-                    if !busy {
+                    if conversation.idle() {
                         prompt(&renderer);
                     }
                     continue;
                 }
                 // Behind chat, a command waits for the task to end by itself; a message goes to chat.
-                match typed(line, &waiting, Busy::of(busy, chat)) {
+                match conversation.typed(line, Answering::Bare) {
                     Typed::Leave => break 0,
                     Typed::Local(text) => renderer.note("2", &text),
                     Typed::Command(command) => {
-                        if command["type"] == "approval_response" {
-                            waiting.retain(|id| command["id"] != id.as_str());
-                        }
-                        if command["type"] == "prompt"
-                            && let Some(text) = command["message"].as_str()
-                        {
-                            mine.push_back(text.to_string());
-                            replying = chat && !text.starts_with('/') && !text.starts_with('!');
-                        }
+                        conversation.sending(&command);
                         link.send(command).await?;
                     }
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                // Ctrl-C stops a run, and leaves when nothing runs.
-                if !busy && !replying {
+                // Ctrl-C stops a run, and leaves when nothing runs. The questions waiting go by
+                // their own close, which the hub sends as the run stops.
+                if conversation.idle() {
                     break 0;
                 }
-                waiting.clear();
                 renderer.note("33", "[stopping the run; Ctrl-C again when idle leaves]");
                 link.send(json!({ "id": new_id(), "type": "abort" })).await?;
             }
@@ -664,6 +375,158 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
         renderer.note("2", &line);
     }
     Ok(code)
+}
+
+/// Draw one record in the line-based terminal. True when it ends something, so the prompt is
+/// shown again once nothing more is coming.
+fn draw(
+    renderer: &mut Renderer,
+    record: &HubRecord,
+    observed: &crate::conversation::Observed,
+    conversation: &Conversation,
+    worth_rating: Duration,
+) -> bool {
+    // A task working beside the main one: its start and its end are said; what it does on the
+    // way would only interleave with the main task's.
+    if let Some(lane) = &record.lane {
+        match &record.body {
+            FromHub::TaskStarted { task, .. } => {
+                renderer.note("2", &format!("[task {lane} started beside] {}", excerpt(task, 120)));
+            }
+            FromHub::AgentSettled(settled) => {
+                let review = if settled.under_review() { " · under review" } else { "" };
+                renderer.note("1;36", &format!("── task {lane} {}{review} ──", settled.kind()));
+                if let Some(answer) = settled.answer().filter(|_| review.is_empty()) {
+                    println!("{}", answer.trim_end());
+                }
+            }
+            _ => {}
+        }
+        return false;
+    }
+    if let Some(text) = &observed.said {
+        // Somebody else's words (another terminal, a chat) are shown; one's own are not echoed.
+        renderer.note("2", &format!("‹ {text}"));
+    }
+    match &record.body {
+        FromHub::TaskReviewed(reviewed) => {
+            if !reviewed.accepted {
+                let round = reviewed.round;
+                renderer.note("2", &format!("[the report fell short; sent back to the worker (round {round})]"));
+            } else if let Some(task) = reviewed.task.as_ref().filter(|_| reviewed.said) {
+                renderer.note("2", &format!("[full report: nypi tasks show {task}]"));
+            }
+            true
+        }
+        FromHub::TaskReport(settled) => {
+            // Accepted without words of chat's own: the worker's report, whole (D19).
+            if let Some(answer) = settled.answer() {
+                println!("{}", answer.trim_end());
+            }
+            if let Some(sources) = &settled.sources {
+                renderer.note("2", sources);
+            }
+            true
+        }
+        FromHub::TaskStarted { task, .. } => {
+            renderer.note("2", &format!("[task started] {}", excerpt(task, 160)));
+            false
+        }
+        FromHub::ChatSettled(_) => {
+            renderer.end_block();
+            true
+        }
+        // A reply that had begun was set aside to answer the user first (D101, D114).
+        FromHub::ChatCancelled => {
+            renderer.end_block();
+            renderer.note("2", "[set aside to answer you first]");
+            false
+        }
+        FromHub::ChatFailed(failed) => {
+            renderer.note("31", &format!("[chat model failed: {}]", failed.error));
+            let next = if failed.delegated {
+                "[passed your message straight to the worker]"
+            } else {
+                "[the worker is busy; say it again once the chat model is back, or /abort the task]"
+            };
+            renderer.note("33", next);
+            true
+        }
+        FromHub::ApprovalRequest(_) => {
+            if let Some(line) = show(record, true) {
+                renderer.note("1;33", &line);
+                renderer.note("1;33", "  y approves, n denies (or /deny why not)");
+            }
+            false
+        }
+        FromHub::ApprovalResolved { .. } => {
+            if let Some(approved) = observed.elsewhere {
+                let verdict = if approved { "approved" } else { "denied" };
+                renderer.note("33", &format!("[{verdict} elsewhere]"));
+            }
+            false
+        }
+        // The questions still waiting stay: a task beside this run may have asked them, and
+        // each goes by its own `approval_resolved`.
+        FromHub::AgentSettled(settled) => {
+            renderer.end_block();
+            let elapsed = observed.took.unwrap_or_default();
+            let reviewing = settled.under_review();
+            if conversation.chat() {
+                let review = if reviewing { " · under review" } else { "" };
+                renderer.note("1;36", &format!("── task {} · {} s{review} ──", settled.kind(), elapsed.as_secs()));
+                // The worker's report, whole and as she wrote it (decision D19), unless the
+                // principal reads it first (D78): then its words, or the report it lets stand,
+                // follow.
+                if let Some(answer) = settled.answer().filter(|_| !reviewing) {
+                    println!("{}", answer.trim_end());
+                }
+            }
+            if let Some(sources) = settled.sources.as_ref().filter(|_| !reviewing) {
+                renderer.note("2", sources);
+            }
+            if let Some(note) = settled_note(settled) {
+                renderer.note("33", &note);
+            }
+            if elapsed >= worth_rating && settled.task.is_some() {
+                renderer.note("2", &format!("[{}]", crate::rate::hint()));
+            }
+            true
+        }
+        FromHub::Response(response) if !response.success => {
+            renderer.note("33", &format!("[{}]", response.error.as_deref().unwrap_or("refused")));
+            true
+        }
+        FromHub::Response(response) => match response.disposition() {
+            Some(nypi_hub::records::Disposition::Handled) => {
+                renderer.note("2", response.output().unwrap_or_default());
+                true
+            }
+            Some(nypi_hub::records::Disposition::Queued) => {
+                renderer.note("2", "[queued: goes in after the current step]");
+                false
+            }
+            _ => false,
+        },
+        FromHub::DaemonLagged { .. } | FromHub::Reflection { .. } | FromHub::SourcedPrompt(_) => {
+            if let Some(line) = show(record, true) {
+                renderer.note("2", &line);
+            }
+            false
+        }
+        _ => {
+            match record.module {
+                Some(nypi_hub::records::Module::Chat) => draw_chat(renderer, record),
+                Some(_) => draw_worker(renderer, record),
+                None => {
+                    if let Some(event) = runtime_event(record) {
+                        renderer.handle(&event);
+                    }
+                }
+            }
+            false
+        }
+    }
 }
 
 /// One of the hub's commands from this personal machine (decision D96): carried to the hub on a
@@ -731,10 +594,9 @@ pub async fn hub_command_on_hub(paths: &Paths, argv: Vec<String>) -> anyhow::Res
     write.write_all(line.as_bytes()).await?;
     let mut lines = tokio::io::BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
-        let record: Value = serde_json::from_str(&line).unwrap_or_default();
-        if record["type"] == "admin_result" {
-            print!("{}", record["output"].as_str().unwrap_or_default());
-            return Ok(record["code"].as_i64().unwrap_or(1) as i32);
+        if let Some((output, code)) = admin_result(&line) {
+            print!("{output}");
+            return Ok(code);
         }
     }
     anyhow::bail!("the hub closed the link without an answer")
@@ -757,94 +619,46 @@ pub async fn admin(
         let Some(line) = nypi_node::link::read_line(&mut linked.read, 64 << 20).await? else {
             anyhow::bail!("the hub closed the link without an answer");
         };
-        let record: Value = serde_json::from_str(&line).unwrap_or_default();
-        if record["type"] == "admin_result" {
-            let output = record["output"].as_str().unwrap_or_default().to_string();
-            return Ok((output, record["code"].as_i64().unwrap_or(1) as i32));
+        if let Some(result) = admin_result(&line) {
+            return Ok(result);
         }
+    }
+}
+
+/// An admin command's text and exit code, when `line` is its result.
+fn admin_result(line: &str) -> Option<(String, i32)> {
+    match serde_json::from_str::<HubRecord>(line).ok()?.body {
+        FromHub::AdminResult { output, code } => Some((output, code)),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nypi_ai::{Message, text_of};
 
     #[test]
-    fn records_are_shown_as_a_person_would_want_them() {
-        let tool = json!({ "type": "tool_execution_start", "call_id": "c1", "tool_name": "bash", "arguments": { "command": "ls -la" } });
-        assert_eq!(show(&tool, false).unwrap(), "· bash ls -la");
-        let failed = json!({ "type": "tool_execution_end", "tool_name": "bash", "output": { "isError": true } });
-        assert_eq!(show(&failed, false).unwrap(), "· bash failed");
-        assert_eq!(
-            show(&json!({ "type": "tool_execution_end", "tool_name": "bash", "output": { "isError": false } }), true),
-            None
-        );
-
-        let mut reply = nypi_ai::AssistantMessage::empty("faux", "faux", "faux-1");
-        reply.content.push(nypi_ai::ContentBlock::text("On it."));
-        let ended =
-            json!({ "type": "message_end", "message": serde_json::to_value(Message::Assistant(reply)).unwrap() });
-        assert_eq!(show(&ended, true).unwrap(), "On it.");
-        assert_eq!(show(&ended, false), None, "send prints only the final answer");
-        let user = json!({ "type": "message_end", "message": serde_json::to_value(Message::user_text("hi")).unwrap() });
-        assert_eq!(show(&user, true), None, "what the user typed is not echoed");
-
-        let approval = json!({ "type": "approval_request", "id": "approval-2", "tool": "bash", "summary": "git push", "reason": "pushes to a remote" });
-        assert_eq!(
-            show(&approval, true).unwrap(),
-            "[approval needed · approval-2] bash: git push (pushes to a remote)"
-        );
-        assert_eq!(
-            show(&json!({ "type": "alert", "level": "warning", "message": "blocked rm" }), true).unwrap(),
-            "[warning] blocked rm"
-        );
-        // A prompt nobody typed is announced by where it came from, not by its text.
-        let report =
-            json!({ "type": "sourced_prompt", "origin": "report", "text": "The specialist ... has finished." });
-        assert_eq!(show(&report, true).unwrap(), "[a specialist's report came back; Lucia is reviewing it]");
-        assert!(runtime_event(&report).is_none());
-        assert_eq!(show(&json!({ "type": "message_update" }), true), None);
-        assert_eq!(show(&json!({ "no": "type" }), true), None);
-
-        assert_eq!(settled_note(&json!({ "error": "no API key" })).unwrap(), "error: no API key");
-        let derived = json!({ "status": { "kind": "done", "text": "no status line given", "synthesized": true } });
-        assert_eq!(settled_note(&derived).unwrap(), "[status: done: no status line given]");
-        assert_eq!(settled_note(&json!({ "status": { "kind": "done", "text": "ok", "synthesized": false } })), None);
-        let hello = json!({ "agent": "Lucia", "model": "faux/faux-1", "cwd": "/Users/x", "busy": true });
+    fn the_greeting_says_where_and_what() {
+        let hello: Hello = serde_json::from_value(
+            json!({ "agent": "Lucia", "model": "faux/faux-1", "cwd": "/Users/x", "busy": true }),
+        )
+        .unwrap();
         assert_eq!(greeting(&hello), "Lucia · faux/faux-1 · you are at /Users/x · working on a task");
-    }
-
-    #[test]
-    fn records_become_the_events_the_terminal_draws() {
-        let delta = json!({ "type": "message_update", "event": { "type": "text_delta", "index": 0, "delta": "Hel" } });
+        let delta: HubRecord = serde_json::from_value(
+            json!({ "type": "message_update", "event": { "type": "text_delta", "index": 0, "delta": "Hel" } }),
+        )
+        .unwrap();
         assert!(matches!(
             runtime_event(&delta),
             Some(RuntimeEvent::Agent { event: AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } })
                 if delta == "Hel"
         ));
-        let tool = json!({ "type": "tool_execution_end", "call_id": "c", "tool_name": "bash",
-                           "output": { "content": [{ "type": "text", "text": "ok" }], "isError": false }, "duration_ms": 12 });
-        assert!(matches!(
-            runtime_event(&tool),
-            Some(RuntimeEvent::Agent { event: AgentEvent::ToolExecutionEnd { duration_ms: Some(12), .. } })
-        ));
-        let alert = json!({ "type": "alert", "level": "warning", "message": "blocked rm", "at": "t" });
+        let alert: HubRecord =
+            serde_json::from_value(json!({ "type": "alert", "level": "warning", "message": "blocked rm" })).unwrap();
         assert!(matches!(runtime_event(&alert), Some(RuntimeEvent::Alert { alert }) if alert.message == "blocked rm"));
-        let retry = json!({ "type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "429" });
-        assert!(matches!(runtime_event(&retry), Some(RuntimeEvent::Retry { .. })));
-        let compacted = json!({ "type": "compaction_end", "tokensBefore": 9000, "error": null });
-        assert!(matches!(
-            runtime_event(&compacted),
-            Some(RuntimeEvent::CompactionEnd { tokens_before: 9000, error: None })
-        ));
-        for own in ["response", "agent_settled", "approval_request", "daemon_hello", "daemon_lagged"] {
-            assert!(runtime_event(&json!({ "type": own })).is_none(), "{own} is the protocol's own");
-        }
-        assert!(runtime_event(&json!({ "type": "nothing_known" })).is_none());
-
-        let said = json!({ "type": "message_end", "message": serde_json::to_value(Message::user_text("from the phone")).unwrap() });
-        assert_eq!(user_text(&said).as_deref(), Some("from the phone"));
-        assert_eq!(user_text(&delta), None);
+        let own: HubRecord = serde_json::from_value(json!({ "type": "daemon_lagged", "missed": 2 })).unwrap();
+        assert!(runtime_event(&own).is_none(), "the protocol's own");
     }
 
     /// A runtime on a scripted model, for a hub of this process.
@@ -865,10 +679,11 @@ mod tests {
         .unwrap()
     }
 
-    async fn next_of(link: &mut Link, kind: &str) -> Value {
+    async fn next_of(link: &mut Link, kind: &str) -> serde_json::Value {
         let wait = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let record = link.next().await.unwrap().expect("the thread closed");
+                let record = serde_json::to_value(&record).unwrap();
                 if record["type"] == kind {
                     return record;
                 }
@@ -888,7 +703,7 @@ mod tests {
         let runtime = faux_runtime(home.path(), work.path(), &faux);
         let mut link = Link::local(runtime, true).await.unwrap();
         assert!(link.is_local() && !link.chat());
-        assert_eq!((link.hello["local"].clone(), link.hello["busy"].clone()), (json!(true), json!(false)));
+        assert_eq!((link.hello.local, link.hello.busy), (true, false));
         assert_eq!(greeting(&link.hello), "Lucia · faux/faux-1 · thinking off");
 
         // The protocol is the daemon's: a message starts a run, its question is put to this
@@ -923,59 +738,5 @@ mod tests {
         let Some(Message::ToolResult(result)) = requests[1].messages.last() else { panic!("no tool result") };
         assert!(result.is_error);
         assert!(text_of(&result.content).contains("no one can answer"), "{}", text_of(&result.content));
-    }
-
-    #[test]
-    fn typed_lines_become_messages_answers_or_stay_local() {
-        let waiting = vec!["approval-1".to_string(), "approval-2".to_string()];
-        assert_eq!(typed("/detach", &[], Busy::Idle), Typed::Leave);
-        let Typed::Command(said) = typed("book the room for ten", &[], Busy::Working) else { panic!() };
-        assert_eq!((said["type"].clone(), said["message"].clone()), (json!("prompt"), json!("book the room for ten")));
-        assert_eq!(said["streamingBehavior"], "steer", "a message to a working Lucia steers her");
-        let Typed::Command(stop) = typed("/abort", &[], Busy::Working) else { panic!() };
-        assert_eq!(stop["type"], "abort");
-
-        let Typed::Command(yes) = typed("/approve", &waiting, Busy::Working) else { panic!() };
-        assert_eq!((yes["id"].clone(), yes["approved"].clone()), (json!("approval-1"), json!(true)), "the oldest one");
-        let Typed::Command(no) = typed("/deny approval-2 use a branch", &waiting, Busy::Working) else { panic!() };
-        assert_eq!(
-            (no["id"].clone(), no["approved"].clone(), no["reason"].clone()),
-            (json!("approval-2"), json!(false), json!("use a branch"))
-        );
-        let Typed::Command(no) = typed("/n not now", &waiting, Busy::Working) else { panic!() };
-        assert_eq!((no["id"].clone(), no["reason"].clone()), (json!("approval-1"), json!("not now")));
-        assert_eq!(typed("/approve", &[], Busy::Working), Typed::Local("No approval is waiting.".into()));
-
-        // While a question waits, a bare yes or no answers it; otherwise it is just a word.
-        let Typed::Command(yes) = typed("y", &waiting, Busy::Working) else { panic!() };
-        assert_eq!((yes["type"].clone(), yes["approved"].clone()), (json!("approval_response"), json!(true)));
-        let Typed::Command(no) = typed("No", &waiting, Busy::Working) else { panic!() };
-        assert_eq!((no["id"].clone(), no["approved"].clone()), (json!("approval-1"), json!(false)));
-        let Typed::Command(word) = typed("y", &[], Busy::Idle) else { panic!() };
-        assert_eq!(word["message"], "y");
-        let Typed::Command(steer) = typed("yes please do", &waiting, Busy::Working) else { panic!() };
-        assert_eq!(steer["type"], "prompt", "more than a bare yes is a message");
-
-        let Typed::Command(after) = typed("/followup then run the tests", &[], Busy::Working) else { panic!() };
-        assert_eq!(
-            (after["type"].clone(), after["message"].clone()),
-            (json!("follow_up"), json!("then run the tests"))
-        );
-        let Typed::Command(behind) = typed("/followup then run the tests", &[], Busy::BehindChat) else { panic!() };
-        assert_eq!(behind["type"], "follow_up", "behind chat it is still for after the task");
-        assert!(matches!(typed("/model", &[], Busy::BehindChat), Typed::Command(_)), "it waits in the thread");
-        let Typed::Command(now) = typed("/followup then run the tests", &[], Busy::Idle) else { panic!() };
-        assert_eq!((now["type"].clone(), now["message"].clone()), (json!("prompt"), json!("then run the tests")));
-        assert!(
-            matches!(typed("!ls", &[], Busy::Working), Typed::Local(_)),
-            "a shell command is not steered into the model"
-        );
-
-        assert!(
-            matches!(typed("/rate g", &[], Busy::Working), Typed::Local(_)),
-            "a command is not steered into the model"
-        );
-        let Typed::Command(rate) = typed("/rate g", &[], Busy::Idle) else { panic!() };
-        assert_eq!(rate["message"], "/rate g");
     }
 }

@@ -42,7 +42,9 @@ use tokio_util::sync::CancellationToken;
 use nypi_hub_proto::{AmbientFocus, ToHub};
 
 use crate::bridge::{self, BridgeRequest};
-use crate::notify::{self, Notice, Notifier, Progress, STALL_CHECK_INTERVAL, format_duration};
+use crate::notify::{self, Notice, Notifier, Outlets, Progress, STALL_CHECK_INTERVAL, format_duration};
+use crate::protocol::{Admin, AdminContext};
+use crate::records::{FromHub, Hello, Outgoing, RunEvent};
 
 mod entry;
 mod handover;
@@ -84,11 +86,27 @@ async fn write_record(write: &mut (impl AsyncWrite + Unpin), record: &str) -> st
     write.write_all(b"\n").await
 }
 
+/// One of the hub's own records, as the line it leaves as.
+async fn write_own(write: &mut (impl AsyncWrite + Unpin), record: FromHub<RunEvent>) -> std::io::Result<()> {
+    write_record(write, &Outgoing::from(record).line()).await
+}
+
+/// A refusal, said, and the connection then closed in order.
+fn refused(reason: impl Into<String>) -> FromHub<RunEvent> {
+    FromHub::HubRefused { reason: reason.into() }
+}
+
 /// One connection to the daemon's socket, until it leaves. A process the daemon started itself
 /// is turned away. The first line may say where the interface is
 /// (`{"type":"attach","cwd":...,"answers":...}`, nypi-hub-proto); without one its focus is the
 /// hub's own folder.
-async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, live: Arc<remote::LivePeers>, paths: Paths) {
+async fn client(
+    primary: Arc<PrimaryStream>,
+    stream: UnixStream,
+    live: Arc<remote::LivePeers>,
+    paths: Paths,
+    admin: Admin,
+) {
     let peer = peer_of(&stream);
     let from_a_tool = started_by_this_process(&stream).await;
     let (read, mut write) = stream.into_split();
@@ -100,8 +118,7 @@ async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, live: Arc<remot
         inspector.record("hub", json!({ "refusedPeer": pid }));
         let message = format!("A program Lucia started (pid {pid}) tried to send her messages as you; it was refused.");
         inspector.alert(Alert::new(AlertLevel::Warning, message));
-        let refused = json!({ "type": "hub_refused", "reason": "only the user talks to the hub, not its own tools" });
-        let _ = write_record(&mut write, &refused.to_string()).await;
+        let _ = write_own(&mut write, refused("only the user talks to the hub, not its own tools")).await;
         return;
     }
     let mut lines = BufReader::new(read).lines();
@@ -116,24 +133,22 @@ async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, live: Arc<remot
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
         .is_some_and(|line| matches!(ToHub::read(&line), Some(ToHub::PeersChanged)));
     if peers_changed {
-        let closed = live.close_unpaired(&crate::pairing::Peers::open(&paths));
-        let answer = json!({ "type": "peers_checked", "closed": closed });
-        let _ = write_record(&mut write, &answer.to_string()).await;
+        let peers = crate::pairing::blocking({
+            let paths = paths.clone();
+            move || crate::pairing::Peers::open(&paths)
+        })
+        .await;
+        let closed = live.close_unpaired(&peers);
+        let _ = write_own(&mut write, FromHub::PeersChecked { closed: closed as u64 }).await;
         return;
     }
     // One of the hub's own commands typed on the hub, that needs the daemon's register of nodes
     // (`nypi update --node`, `--all`; decision D98). This socket is the user's.
     let command = first.as_deref().and_then(|line| serde_json::from_str::<Value>(line).ok());
     if let Some(crate::protocol::HubCommand::Admin { argv, input }) = command.as_ref().map(crate::protocol::parse) {
-        let (output, code) = match crate::protocol::admin_allowed(&argv, input.is_some()) {
-            Ok(()) => {
-                let context = crate::protocol::AdminContext { nodes: primary.nodes() };
-                crate::protocol::run_admin(&paths, argv, input, context).await
-            }
-            Err(why) => (why, 2),
-        };
-        let result = json!({ "type": "admin_result", "output": output, "code": code });
-        let _ = write_record(&mut write, &result.to_string()).await;
+        let context = AdminContext { nodes: primary.nodes() };
+        let (output, code) = admin.answer(&paths, argv, input, context, true).await;
+        let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
         return;
     }
     attach_from(primary, first, lines, write, None, None).await;
@@ -182,14 +197,14 @@ async fn attach_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         Ok(focus) => focus,
         Err(error) => {
             log(&format!("an interface could not be attached: {error:#}"));
-            let refused = json!({ "type": "hub_refused", "reason": format!("{error:#}") });
-            let _ = write_record(&mut write, &refused.to_string()).await;
+            let _ = write_own(&mut write, refused(format!("{error:#}"))).await;
             return;
         }
     };
     let thread = primary.thread();
-    // Subscribed before the greeting, so nothing emitted in between is missed.
-    let records = thread.hub.lines.subscribe();
+    // Subscribed before the greeting, so nothing emitted in between is missed; a connection that
+    // only speaks (decision D122) reads nothing, and is not subscribed at all.
+    let records = follows.then(|| thread.hub.lines.subscribe());
     // A connection that began with a command and no attach line: that command is its first.
     let carried = if attach.is_none() { first } else { None };
     let place = Some((primary, focus));
@@ -221,7 +236,7 @@ impl Seat {
 #[allow(clippy::too_many_arguments)]
 async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     thread: Arc<Thread>,
-    mut records: broadcast::Receiver<Arc<str>>,
+    mut records: Option<broadcast::Receiver<Arc<Outgoing>>>,
     mut lines: tokio::io::Lines<BufReader<R>>,
     mut write: W,
     seat: Seat,
@@ -232,6 +247,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let stop = stop.unwrap_or_default();
     let hub = &thread.hub;
     let Seat { answers, follows } = seat;
+    let follows = follows && records.is_some();
     let answers = answers && follows;
     let count = if follows { hub.clients.fetch_add(1, Ordering::SeqCst) + 1 } else { hub.attached() };
     if answers {
@@ -245,23 +261,29 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         focus.as_ref().map_or_else(|| thread.cwd.display().to_string(), |f| f.to_string())
     };
     log(&format!("interface attached at {} ({count} there now)", at(&focus)));
-    let waiting: Vec<Value> = match follows {
-        true => hub.approvals.lock().unwrap().values().map(|waiting| waiting.record.clone()).collect(),
+    let waiting: Vec<FromHub<RunEvent>> = match follows {
+        true => hub
+            .approvals
+            .lock()
+            .unwrap()
+            .values()
+            .map(|waiting| FromHub::ApprovalRequest(waiting.asked.clone()))
+            .collect(),
         false => Vec::new(),
     };
     let mut hello = hub.hello();
     if let Some(focus) = &focus {
         // The greeting names where this interface is, which is where its work is done.
-        hello["focus"] = json!(focus);
-        hello["cwd"] = json!(focus.cwd);
-        hello["device"] = json!(focus.device);
+        hello.focus = Some(focus.clone());
+        hello.cwd = Some(focus.cwd.display().to_string());
+        hello.device = focus.device.clone();
     }
     if let Some(primary) = &primary {
-        hello["tasks"] = json!(primary.tasks());
+        hello.tasks = primary.tasks();
     }
-    let mut open = write_record(&mut write, &hello.to_string()).await.is_ok();
+    let mut open = write_own(&mut write, FromHub::DaemonHello(hello)).await.is_ok();
     for record in waiting {
-        open = open && write_record(&mut write, &record.to_string()).await.is_ok();
+        open = open && write_own(&mut write, record).await.is_ok();
     }
     while open {
         let line = match carried.take() {
@@ -269,12 +291,11 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             None => tokio::select! {
                 _ = stop.cancelled() => break,
                 line = lines.next_line() => line,
-                record = records.recv(), if follows => {
+                record = next_record(&mut records) => {
                     open = match record {
-                        Ok(record) => write_record(&mut write, &record).await.is_ok(),
+                        Ok(record) => write_record(&mut write, &record.line()).await.is_ok(),
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
-                            let note = json!({ "type": "daemon_lagged", "missed": missed });
-                            write_record(&mut write, &note.to_string()).await.is_ok()
+                            write_own(&mut write, FromHub::DaemonLagged { missed }).await.is_ok()
                         }
                         Err(broadcast::error::RecvError::Closed) => false,
                     };
@@ -294,13 +315,12 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 if let (Some(ToHub::Focus { device, cwd }), Some(primary)) = (ToHub::read(&command), &primary) {
                     let answer = match primary.focus(Some(&cwd), device.as_deref()) {
                         Ok(moved) => {
-                            let answer = json!({ "type": "focused", "focus": moved });
-                            focus = Some(moved);
-                            answer
+                            focus = Some(moved.clone());
+                            FromHub::Focused { focus: moved }
                         }
-                        Err(error) => json!({ "type": "hub_refused", "reason": format!("{error:#}") }),
+                        Err(error) => refused(format!("{error:#}")),
                     };
-                    open = write_record(&mut write, &answer.to_string()).await.is_ok();
+                    open = write_own(&mut write, answer).await.is_ok();
                     continue;
                 }
                 hub.note_command(&command);
@@ -318,6 +338,16 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     thread.touch();
     log(&format!("interface detached at {} ({count} there now)", at(&focus)));
+}
+
+/// The next record for an interface that follows the conversation; pends for one that does not.
+async fn next_record(
+    records: &mut Option<broadcast::Receiver<Arc<Outgoing>>>,
+) -> Result<Arc<Outgoing>, broadcast::error::RecvError> {
+    match records {
+        Some(records) => records.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Serve on `listener` until `shutdown`: `home` is the runtime of the hub's one conversation,
@@ -373,6 +403,9 @@ pub struct Network {
     /// The board this hub hosts (decision D127): browsers that came through the entry are
     /// handed to it, and what the user says there reaches the conversation through it.
     pub board: Option<Arc<dyn crate::board_host::HostedBoard>>,
+    /// How the hub runs its commands for the user's own socket and personal machines
+    /// (decision D96), handed in by the program (decision D128).
+    pub admin: Admin,
 }
 
 impl Network {
@@ -387,6 +420,7 @@ impl Network {
             public_address: None,
             port_mapping: false,
             board: None,
+            admin: Admin::default(),
         }
     }
 }
@@ -424,16 +458,28 @@ struct NetworkHeld {
     port_mapping: bool,
 }
 
+/// How long a look at the devices folder waits for a change no writer of this process signals:
+/// one another process made (the board run on its own, `nypi devices` without the hub).
+const DEVICES_LOOK: Duration = Duration::from_secs(30);
+
 /// Tell the user of browsers asking to be admitted, which the board records (decision D94):
-/// the same places a machine's request goes, and never the conversation.
-async fn tell_of_browsers(paths: Paths, primary: Arc<PrimaryStream>) {
+/// the same places a machine's request goes, and never the conversation. The board in this
+/// process records a request through `pairing`, whose write wakes this at once.
+async fn tell_of_browsers(paths: Paths, primary: Arc<PrimaryStream>, notifier: Arc<Notifier>) {
+    let devices = crate::pairing::Devices::of(&paths);
     loop {
-        for request in crate::pairing::untold(&paths) {
+        let change = devices.next_change();
+        let untold = crate::pairing::blocking({
+            let paths = paths.clone();
+            move || crate::pairing::untold(&paths)
+        })
+        .await;
+        for request in untold {
             log(&format!("a browser asks to be admitted, from {}", request.from));
-            let _ = primary.thread().hub.lines.send(request.record().to_string().into());
-            remote::tell(&paths, &request.question()).await;
+            primary.thread().hub.broadcast(remote::join_record(&request));
+            remote::tell(&paths, &notifier, &request.question()).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        crate::pairing::Devices::wait(change, DEVICES_LOOK).await;
     }
 }
 
@@ -447,15 +493,24 @@ pub async fn serve_hub(
     nodes: Option<Arc<crate::nodes::Nodes>>,
     network: Network,
 ) -> Ended {
+    let mut home = home;
     let handover = Arc::new(Handover::default());
+    // Every runtime of this hub sees a move under way the same (decision D95).
+    home.share_handover(handover.flag.clone());
     let paths = home.paths.clone();
     let cwd = home.cwd.clone();
-    let channel_settings = home.settings.clone();
     let review_every = home.settings.goals.review_interval();
+    // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when
+    // it is turned on. Made first, so every notifier of this hub offers its notices to them
+    // (decision D128); they take what comes in once the conversation is open.
+    let channels = crate::channels::Channels::from_settings(&paths, &home.settings, telegram);
+    let outlets = Outlets::default();
+    outlets.set(channels.clone());
     // What the scheduler and the watchdog need of the home runtime, taken before it becomes a thread.
     let (watchdog, dmn, inspector) = (home.settings.watchdog.clone(), home.settings.dmn.clone(), home.inspector());
-    let notifiers = [Notifier::from_runtime(&home), Notifier::from_runtime(&home)];
-    let threads = PrimaryStream::new(home);
+    let notifiers = [Notifier::of_hub(&home, &outlets), Notifier::of_hub(&home, &outlets)];
+    let told = Arc::new(Notifier::of_outlets(&paths, outlets.clone()));
+    let threads = PrimaryStream::new(home, &outlets);
     // The board this process hosts speaks into the conversation from now on (decision D127).
     if let Some(board) = &network.board {
         board.attach(crate::board_host::Voice::new(&threads));
@@ -466,48 +521,27 @@ pub async fn serve_hub(
         threads.with_nodes(nodes);
     }
     // The scheduler and the watchdog are modules of the hub: what they find to do, the hub does
-    // in its own threads (jobs.rs).
+    // in its own threads (jobs.rs). Goal reviews (principle B4) are the scheduler's too.
     let bus = threads.bus();
-    let jobs = crate::jobs::Jobs::new(paths.clone(), Some(threads.clone()), crate::jobs::real_runtimes(), bus.clone());
+    let jobs = crate::jobs::Jobs::new(paths.clone(), Some(threads.clone()), crate::jobs::real_runtimes(), bus.clone())
+        .with_outlets(&outlets)
+        .with_handover(handover.flag.clone());
     let [for_watchdog, for_scheduler] = notifiers;
-    let watching = crate::watchdog::spawn(paths.clone(), watchdog, inspector.clone(), for_watchdog, None, jobs.clone());
+    let watching =
+        crate::watchdog::spawn(paths.clone(), watchdog, inspector.clone(), Some(for_watchdog), None, jobs.clone());
     let scheduling = crate::scheduler::spawn_with(
         paths.clone(),
         dmn,
         inspector,
-        for_scheduler,
+        Some(for_scheduler),
         Some(bus),
         None,
         jobs.clone(),
         devices,
+        review_every,
     );
     let home = threads.thread();
     let port = home.port();
-    // Proactive goal reviews (principle B4), when configured: handed to the home thread like any
-    // prompt that is not the owner's words, so one waits behind a task under way.
-    let reviewing = tokio::spawn({
-        let port = home.port();
-        let prompts = nypi_core::prompt_book::PromptBook::new(&paths);
-        async move {
-            let Some(every) = review_every else { return std::future::pending().await };
-            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-            loop {
-                ticks.tick().await;
-                log("goal review due");
-                port.send(json!({
-                    "type": "prompt",
-                    "message": prompts.get("goal-review"),
-                    "source": nypi_core::pulse::PulseSource::module("goals"),
-                    "origin": "goals",
-                }));
-            }
-        }
-    });
-    // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when
-    // it is turned on. Each hands what comes in to the conversation through the same port.
-    let channels = crate::channels::Channels::from_settings(&paths, &channel_settings, telegram);
-    // Notices of this home go through them too, as long as the daemon runs.
-    let _notices = channels.register(&paths.home);
     let channel = tokio::spawn({
         let running = channels.spawn(&port, &shutdown);
         async move {
@@ -519,10 +553,10 @@ pub async fn serve_hub(
     });
     let live = Arc::new(remote::LivePeers::recorded(&paths));
     let accepting = tokio::spawn({
-        let (threads, live, paths) = (threads.clone(), live.clone(), paths.clone());
+        let (threads, live, paths, admin) = (threads.clone(), live.clone(), paths.clone(), network.admin.clone());
         async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(client(threads.clone(), stream, live.clone(), paths.clone()));
+                tokio::spawn(client(threads.clone(), stream, live.clone(), paths.clone(), admin.clone()));
             }
         }
     });
@@ -531,13 +565,21 @@ pub async fn serve_hub(
     // and nothing is served.
     let pairing = tokio::spawn({
         let (paths, primary, live, handover) = (paths.clone(), threads.clone(), live.clone(), handover.clone());
+        let told = told.clone();
         async move {
             let Some(nodes) = paired_nodes else { return std::future::pending().await };
             handover::ensure_own_peer(&paths);
-            let directions = network.directions.clone();
-            let board = network.board.clone();
-            let made =
-                remote::Remote::new(paths.clone(), primary.clone(), nodes.clone(), live, directions, handover, board);
+            let made = remote::Remote::new(remote::Parts {
+                paths: paths.clone(),
+                primary: primary.clone(),
+                nodes: nodes.clone(),
+                live,
+                directions: network.directions.clone(),
+                handover,
+                board: network.board.clone(),
+                admin: network.admin.clone(),
+                told: told.clone(),
+            });
             let remote = match made {
                 Ok(remote) => remote,
                 Err(error) => {
@@ -555,7 +597,7 @@ pub async fn serve_hub(
             // Dropped with this task, which stops them all.
             let mut tasks = tokio::task::JoinSet::new();
             tasks.spawn(keep_directions(paths.clone(), held.clone(), nodes));
-            tasks.spawn(tell_of_browsers(paths.clone(), primary));
+            tasks.spawn(tell_of_browsers(paths.clone(), primary, told));
             if let Some(lan) = network.lan.clone() {
                 let fingerprint = nypi_node::identity::Identity::load_or_create(&paths.hub_key())
                     .map(|key| key.fingerprint())
@@ -616,7 +658,6 @@ pub async fn serve_hub(
             _ = handover.pause.cancelled(), if !paused => {
                 paused = true;
                 scheduling.abort();
-                reviewing.abort();
                 if let Some(task) = watching.take() {
                     task.abort();
                 }
@@ -624,9 +665,11 @@ pub async fn serve_hub(
             }
         }
     };
-    for task in [accepting, beating, channel, reviewing, scheduling, pairing].into_iter().chain(watching) {
+    for task in [accepting, beating, channel, scheduling, pairing].into_iter().chain(watching) {
         task.abort();
     }
+    // Its channels stop with it: nothing more is offered to them.
+    outlets.clear();
     if !handed {
         // Machines link again when the hub is back.
         live.close_all();
@@ -650,12 +693,14 @@ pub async fn serve_hub(
 /// `telegram` runs the Telegram channel whatever the settings say (`nypi telegram`). `nodes` is
 /// the register of devices `runtime` was made with (`RuntimeOptions::devices`), so that the
 /// conversation reaches the devices whose nodes connect here. `board` is the board the program
-/// hosts in this process (decision D127), started before `runtime` so it hears of it.
+/// hosts in this process (decision D127), started before `runtime` so it hears of it. `admin`
+/// is how the program runs the hub's commands for the user (decision D128).
 pub async fn run(
     runtime: Runtime,
     telegram: bool,
     nodes: Arc<crate::nodes::Nodes>,
     board: Option<Arc<dyn crate::board_host::HostedBoard>>,
+    admin: Admin,
 ) -> anyhow::Result<i32> {
     let paths = runtime.paths.clone();
     let socket = paths.hub_socket();
@@ -709,6 +754,7 @@ pub async fn run(
         public_address: hub.public_address.clone(),
         port_mapping: hub.port_mapping,
         board: board.clone(),
+        admin,
     };
     let telegram = match telegram || runtime.settings.channels.telegram.enabled {
         true => crate::channels::telegram::setup(&paths, &runtime.settings),
@@ -825,6 +871,21 @@ pub(crate) mod tests {
 
     /// The runtime of a hub's conversation: it reaches the devices in `nodes` and works where
     /// each message's sender is.
+    /// The hub's conversation on `runtime`, running no channel.
+    pub(crate) fn primary(runtime: Runtime) -> Arc<PrimaryStream> {
+        PrimaryStream::new(runtime, &Outlets::default())
+    }
+
+    /// A notifier with no way out but the hub's channels, of which there are none.
+    pub(crate) fn nowhere(paths: &Paths) -> Notifier {
+        Notifier::of_outlets(paths, Outlets::default())
+    }
+
+    /// A record as the pump takes it, from the JSON an interface reads.
+    pub(crate) fn typed(record: Value) -> Outgoing {
+        Outgoing::new(serde_json::from_value::<crate::records::HubRecord>(record).unwrap())
+    }
+
     pub(crate) fn routed(home: &Path, work: &Path, faux: &FauxProvider, nodes: &Arc<crate::nodes::Nodes>) -> Runtime {
         Runtime::new(RuntimeOptions {
             cwd: work.to_path_buf(),
@@ -1038,7 +1099,7 @@ pub(crate) mod tests {
         ));
 
         let mut speaker = crate::link::Link::speaker(&paths).await.unwrap().expect("a hub listens");
-        assert_eq!(speaker.hello["clients"], 0, "a speaker is nobody reading");
+        assert_eq!(speaker.hello.clients, 0, "a speaker is nobody reading");
         let hub_folder = speaker.focus().expect("the hub says where its folder is");
         // Its place is checked as any interface's, and it hears the answer.
         let refused = speaker.refocus(&AmbientFocus { device: None, cwd: home.path().join("gone") }).await.unwrap();
@@ -1211,16 +1272,16 @@ pub(crate) mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
         let hub = Hub::new(
-            json!({}),
+            Hello { chat: Some("faux/faux-1".into()), ..Hello::default() },
             runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
             false,
             false,
         );
         let (out, records) = mpsc::unbounded_channel();
-        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), None), None));
+        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
         let mut watching = hub.lines.subscribe();
         let mut feed = async |record: Value| {
-            out.send(record).unwrap();
+            out.send(typed(record)).unwrap();
             watching.recv().await.unwrap();
         };
         // Chat's own turn is not work under way.
@@ -1234,9 +1295,17 @@ pub(crate) mod tests {
         // She answered and nothing runs: that answer is all there is, and nobody was there.
         feed(json!({ "type": "chat_settled", "reply": "The backup ran at 02:00.", "working": false })).await;
         feed(json!({ "type": "chat_failed", "error": "429", "delegated": false, "working": false })).await;
-        // A channel relayed this one itself.
-        feed(json!({ "type": "response", "id": "ch:1", "success": true, "data": { "disposition": "started" } })).await;
+        // A channel relayed this one itself: its command came through the channel's port.
+        hub.relayed.lock().unwrap().insert("tg-1".into());
+        feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
+                     "data": { "disposition": "started" } }))
+        .await;
         feed(json!({ "type": "chat_settled", "reply": "Sent to the chat already.", "working": false })).await;
+        // An id that looks like a channel's is nobody's mark: only the port's commands are relayed.
+        feed(json!({ "type": "response", "command": "prompt", "id": "ch:2", "success": true,
+                     "data": { "disposition": "started" } }))
+        .await;
+        feed(json!({ "type": "chat_settled", "reply": "Typed in a terminal that left.", "working": false })).await;
         // What the Principal had chat say is told even while a task runs.
         feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": true, "stimulus": true }))
             .await;
@@ -1247,6 +1316,7 @@ pub(crate) mod tests {
             [
                 (AlertLevel::Notice, "The backup ran at 02:00.".to_string()),
                 (AlertLevel::Error, "Failed: the chat model did not answer (429)".to_string()),
+                (AlertLevel::Notice, "Typed in a terminal that left.".to_string()),
                 (AlertLevel::Notice, "The report is filed.".to_string()),
             ]
         );
@@ -1258,16 +1328,16 @@ pub(crate) mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
         let hub = Hub::new(
-            json!({}),
+            Hello::default(),
             runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
             false,
             false,
         );
         let (out, records) = mpsc::unbounded_channel();
-        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), None), None));
+        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
         let mut watching = hub.lines.subscribe();
         let mut feed = async |record: Value| {
-            out.send(record).unwrap();
+            out.send(typed(record)).unwrap();
             watching.recv().await.unwrap();
         };
 
@@ -1318,26 +1388,29 @@ pub(crate) mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
         let hub = Hub::new(
-            json!({}),
+            Hello::default(),
             runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
             false,
             false,
         );
-        let mut teller = Teller::new(paths.clone(), None);
+        let mut teller = Teller::new(paths.clone(), nowhere(&paths));
         teller.notify.stall_seconds = 600;
         teller.notify.approval_seconds = 60;
         let mut watching = hub.lines.subscribe();
 
         // A run that has shown nothing for longer than the limit: the interfaces attached are
         // shown, and with nobody attached it goes to the outbox.
-        let mut run = Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)) };
-        run.progress.observe_record(&json!({ "type": "tool_execution_start", "call_id": "c", "tool_name": "bash",
-                                             "arguments": { "command": "sleep 900" } }));
+        let mut run =
+            Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)), relayed: false };
+        let started = json!({ "type": "tool_execution_start", "call_id": "c", "tool_name": "bash",
+                              "arguments": { "command": "sleep 900" } });
+        run.progress.observe_record(&typed(started).record);
         watch(&hub, &teller, Some(&mut run)).await;
         assert!(watching.try_recv().is_err(), "it moved a moment ago");
-        let mut run = Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)) };
+        let mut run =
+            Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)), relayed: false };
         watch(&hub, &teller, Some(&mut run)).await;
-        let shown: Value = serde_json::from_str(&watching.try_recv().unwrap()).unwrap();
+        let shown: Value = serde_json::from_str(&watching.try_recv().unwrap().line()).unwrap();
         assert_eq!((shown["type"].clone(), shown["level"].clone()), (json!("alert"), json!("warning")));
         assert!(shown["message"].as_str().unwrap().starts_with("Continuing: no progress for 10m"), "{shown}");
         let told = Outbox::new(paths.outbox()).load();
@@ -1350,7 +1423,12 @@ pub(crate) mod tests {
         hub.clients.store(1, Ordering::SeqCst);
         hub.answering.store(1, Ordering::SeqCst);
         let ask = |since: Duration| Waiting {
-            record: json!({ "type": "approval_request", "id": "approval-1", "tool": "bash", "summary": "git push" }),
+            asked: crate::records::ApprovalAsked {
+                id: "approval-1".into(),
+                tool: "bash".into(),
+                summary: "git push".into(),
+                ..Default::default()
+            },
             since: Instant::now() - since,
             escalated: false,
             asking: None,
@@ -1369,8 +1447,8 @@ pub(crate) mod tests {
 
         // Whoever answers, the question stops waiting for everyone.
         let (out, records) = mpsc::unbounded_channel();
-        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), None), None));
-        out.send(json!({ "type": "approval_resolved", "id": "approval-1", "approved": true })).unwrap();
+        let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
+        out.send(typed(json!({ "type": "approval_resolved", "id": "approval-1", "approved": true }))).unwrap();
         watching.recv().await.unwrap();
         assert!(hub.approvals.lock().unwrap().is_empty());
         pumping.abort();
@@ -1723,10 +1801,12 @@ pub(crate) mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("invite code is unknown, used, or expired"), "{error:#}");
 
-        // Removing the laptop closes its node and talk links at once (decision D83).
+        // Removing the laptop closes its node and talk links at once (decision D83): a removal
+        // in the hub's process wakes the register's look itself (decision D128), and the word
+        // `nypi devices remove` sends from another process finds them closed or closes them.
         assert_eq!(Peers::open(&paths).remove("laptop").unwrap(), 1);
         let changed = crate::link::peers_changed_at(&socket).await.unwrap();
-        assert!(changed.is_some_and(|closed| closed >= 2), "{changed:?}");
+        assert!(changed.is_some(), "the hub answers: {changed:?}");
         let ended = tokio::time::timeout(Duration::from_secs(10), async {
             while let Ok(Some(_)) = records.next_line().await {}
         });
@@ -1876,7 +1956,8 @@ pub(crate) mod tests {
         assert!(heartbeat(&paths).is_none());
         assert_eq!(working_dir(Some("/srv/lucia")), Path::new("/srv/lucia"));
 
-        let (level, text) = settled_report(&json!({ "status": { "kind": "done", "text": "" } }));
+        let settled = serde_json::from_value(json!({ "status": { "kind": "done", "text": "" } })).unwrap();
+        let (level, text) = crate::records::settled_report(&settled);
         assert_eq!((level, text.as_str()), (AlertLevel::Notice, "Done"));
     }
 
@@ -1916,7 +1997,7 @@ pub(crate) mod tests {
     async fn a_focus_is_a_folder_that_exists_or_a_device_that_is_connected() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let faux = FauxProvider::new(vec![]);
-        let primary = PrimaryStream::new(runtime(home.path(), work.path(), &faux));
+        let primary = primary(runtime(home.path(), work.path(), &faux));
         let own = nypi_core::protected::real_path(work.path());
         assert_eq!(primary.focus(None, None).unwrap(), AmbientFocus { device: None, cwd: own.clone() });
         // One spelling per folder: the real path, without `.` steps.

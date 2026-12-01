@@ -74,7 +74,6 @@ async fn echo_once() -> (String, tokio::task::JoinHandle<String>) {
 
 #[tokio::test]
 async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
-    nypi_hub::protocol::set_admin_runner(crate::admin_runner());
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let hub = Paths { home: home.path().to_path_buf() };
     let settings =
@@ -92,7 +91,7 @@ async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
         shutdown.clone(),
         None,
         Some(nodes),
-        nypi_hub::daemon::Network::direct_only(Some(listener)),
+        nypi_hub::daemon::Network { admin: crate::admin(), ..nypi_hub::daemon::Network::direct_only(Some(listener)) },
     ));
     let (_laptop_home, laptop) = machine(&hub, &address, "laptop", Trust::Personal).await;
     let (_vps_home, vps) = machine(&hub, &address, "vps", Trust::ExecOnly).await;

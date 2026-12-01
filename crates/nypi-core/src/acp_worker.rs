@@ -1090,7 +1090,7 @@ pub async fn check(
                 Ok(endpoint) => {
                     let endpoint = Arc::new(endpoint);
                     let bridge = std::env::current_exe().ok();
-                    let server = endpoint.mcp_server("nypi_check", transport, bridge.as_deref());
+                    let server = endpoint.mcp_server("nypi_check", transport, bridge.as_deref()).to_value();
                     let (answering, seen) = (endpoint.clone(), listed.clone());
                     tokio::spawn(async move {
                         while let Some(request) = asked.recv().await {

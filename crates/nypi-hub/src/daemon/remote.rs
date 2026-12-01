@@ -21,8 +21,10 @@ use crate::pairing::{self, Answer, Hello, JoinAnswer, Peer, PeerKind, Peers, Pur
 use nypi_node::identity::{Identity, peer_fingerprint};
 use std::collections::HashMap;
 
-/// How often the register of paired devices is looked at for a change made by hand.
-const REGISTER_CHECK: Duration = Duration::from_secs(5);
+/// How long the register of paired devices may go unlooked at: a change this process makes
+/// (`nypi devices remove` carried here, a machine leaving) wakes the look at once; this is for
+/// one another process or a hand made.
+const REGISTER_CHECK: Duration = Duration::from_secs(60);
 
 /// How a link reached the hub (decision D94).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,21 +153,43 @@ pub(crate) struct Remote {
     acceptor: tokio_rustls::TlsAcceptor,
     /// The board this hub hosts (decision D127): the entry's browsers go to it, and a move stops it.
     pub(crate) board: Option<Arc<dyn crate::board_host::HostedBoard>>,
+    /// How the hub runs its commands for a personal machine (decision D96).
+    pub(crate) admin: Admin,
+    /// The hub's channels: where a join request and a machine's notice are told.
+    pub(crate) told: Arc<Notifier>,
+}
+
+/// What a `Remote` is made of.
+pub(crate) struct Parts {
+    pub(crate) paths: Paths,
+    pub(crate) primary: Arc<PrimaryStream>,
+    pub(crate) nodes: Arc<crate::nodes::Nodes>,
+    pub(crate) live: Arc<LivePeers>,
+    pub(crate) directions: Arc<crate::direct::Directions>,
+    pub(crate) handover: Arc<super::Handover>,
+    pub(crate) board: Option<Arc<dyn crate::board_host::HostedBoard>>,
+    pub(crate) admin: Admin,
+    pub(crate) told: Arc<Notifier>,
 }
 
 impl Remote {
-    pub(crate) fn new(
-        paths: Paths,
-        primary: Arc<PrimaryStream>,
-        nodes: Arc<crate::nodes::Nodes>,
-        live: Arc<LivePeers>,
-        directions: Arc<crate::direct::Directions>,
-        handover: Arc<super::Handover>,
-        board: Option<Arc<dyn crate::board_host::HostedBoard>>,
-    ) -> std::io::Result<Arc<Remote>> {
+    pub(crate) fn new(parts: Parts) -> std::io::Result<Arc<Remote>> {
+        let Parts { paths, primary, nodes, live, directions, handover, board, admin, told } = parts;
         let acceptor = Identity::load_or_create(&paths.hub_key())?.acceptor()?;
         let relay_kbps = std::sync::atomic::AtomicU64::new(0);
-        Ok(Arc::new(Remote { paths, primary, nodes, live, directions, handover, relay_kbps, acceptor, board }))
+        Ok(Arc::new(Remote {
+            paths,
+            primary,
+            nodes,
+            live,
+            directions,
+            handover,
+            relay_kbps,
+            acceptor,
+            board,
+            admin,
+            told,
+        }))
     }
 
     /// Take one machine's connection, from `from`, that came `via`: its handshake, then `peer`.
@@ -209,16 +233,20 @@ pub(super) async fn serve(listeners: Vec<tokio::net::TcpListener>, remote: Arc<R
             }
         });
     }
-    // `nypi devices remove` says so on the user's socket; a register edited by hand is noticed here.
-    let mut checks = tokio::time::interval(REGISTER_CHECK);
+    // `nypi devices remove` says so on the user's socket, a removal in this process wakes the
+    // look at once, and a register edited by hand is noticed at the next slow look.
+    let devices = pairing::Devices::of(&remote.paths);
     let mut stamp = register_stamp(&remote.paths);
     loop {
-        checks.tick().await;
+        let change = devices.next_change();
         let now = register_stamp(&remote.paths);
         if now != stamp {
             stamp = now;
-            remote.live.close_unpaired(&Peers::open(&remote.paths));
+            let paths = remote.paths.clone();
+            let peers = pairing::blocking(move || Peers::open(&paths)).await;
+            remote.live.close_unpaired(&peers);
         }
+        pairing::Devices::wait(change, REGISTER_CHECK).await;
     }
 }
 
@@ -248,7 +276,10 @@ where
         let _ = write_record(&mut write, &serde_json::to_string(&refused).unwrap_or_default()).await;
         return Err(format!("a machine knows of epoch {}, above this hub's {epoch}", hello.epoch));
     }
-    let peers = Peers::open(paths);
+    let peers = {
+        let paths = paths.clone();
+        pairing::blocking(move || Peers::open(&paths)).await
+    };
     let known = peers.get(&fingerprint).filter(|peer| peer.kind == PeerKind::Machine);
     let outcome: Result<Peer, String> = match (hello.purpose, known) {
         // The epoch is no secret (mDNS says it too), and nothing is registered.
@@ -259,7 +290,12 @@ where
             return Ok(());
         }
         (Purpose::Leave, Some(peer)) => {
-            let _ = peers.remove_key(&fingerprint);
+            let key = fingerprint.clone();
+            let peers = pairing::blocking(move || {
+                let _ = peers.remove_key(&key);
+                peers
+            })
+            .await;
             live.close_unpaired(&peers);
             log(&format!("{} left", peer.name));
             let left = Answer::Refused { reason: "this machine left the hub".into() };
@@ -280,7 +316,7 @@ where
             let code =
                 join_value.map(|value| nypi_node::identity::confirmation_code(&hub_key(paths), &fingerprint, &value));
             match code {
-                Some(code) => admit(paths, primary, &fingerprint, &hello, &from, &code, &mut read, &mut write).await,
+                Some(code) => admit(remote, &fingerprint, &hello, &from, &code, &mut read, &mut write).await,
                 None => Err("no session value to make a code from".into()),
             }
         }
@@ -333,17 +369,11 @@ where
                 // One of the hub's own commands (decision D96): a personal machine only, and only
                 // what the allowlist names; it never reaches the conversation.
                 Some(crate::protocol::HubCommand::Admin { argv, input }) => {
-                    let (output, code) = match crate::protocol::admin_allowed(&argv, input.is_some()) {
-                        Ok(()) if peer.trust == Trust::Personal => {
-                            log(&format!("{} runs nypi {}", peer.name, argv.first().cloned().unwrap_or_default()));
-                            let context = crate::protocol::AdminContext { nodes: Some(nodes.clone()) };
-                            crate::protocol::run_admin(paths, argv, input, context).await
-                        }
-                        Ok(()) => ("the hub's commands are for the user's own machines".to_string(), 1),
-                        Err(why) => (why, 2),
-                    };
-                    let result = json!({ "type": "admin_result", "output": output, "code": code });
-                    let _ = write_record(&mut write, &result.to_string()).await;
+                    log(&format!("{} asks for nypi {}", peer.name, argv.first().cloned().unwrap_or_default()));
+                    let context = AdminContext { nodes: Some(nodes.clone()) };
+                    let personal = peer.trust == Trust::Personal;
+                    let (output, code) = remote.admin.answer(paths, argv, input, context, personal).await;
+                    let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut write).await;
                 }
                 _ if first.is_none() => {}
@@ -370,7 +400,7 @@ where
             if let Ok(Ok(Some(line))) = line {
                 let text: Value = serde_json::from_str(&line).unwrap_or_default();
                 if let Some(text) = text["text"].as_str() {
-                    tell(paths, &format!("From {}: {text}", peer.name)).await;
+                    tell(paths, &remote.told, &format!("From {}: {text}", peer.name)).await;
                 }
             }
         }
@@ -385,8 +415,27 @@ fn hub_key(paths: &Paths) -> String {
     Identity::load_or_create(&paths.hub_key()).map(|key| key.fingerprint()).unwrap_or_default()
 }
 
-/// How often a waiting join looks for the user's answer.
-const ANSWER_LOOK: Duration = Duration::from_millis(200);
+/// How long a waiting join goes without looking for the user's answer: one given in this
+/// process (the board, the conversation's `/admit`, a carried `nypi devices admit`) wakes it at
+/// once; this is for one `nypi devices admit` gave in another process.
+const ANSWER_LOOK: Duration = Duration::from_secs(2);
+
+/// A join request as the record interfaces show (`join_request`).
+pub(super) fn join_record(request: &pairing::JoinRequest) -> FromHub<RunEvent> {
+    FromHub::JoinRequest(crate::records::JoinAsked {
+        id: request.id.clone(),
+        kind: match request.kind {
+            PeerKind::Machine => "machine".into(),
+            PeerKind::Browser => "browser".into(),
+        },
+        name: request.name.clone(),
+        system: request.system.clone(),
+        from: request.from.clone(),
+        code: request.code.clone(),
+        expires: request.expires.clone(),
+        text: request.question(),
+    })
+}
 
 /// A key the hub does not know asks to join (decision D93). An invite code admits it at once;
 /// otherwise a request is recorded (within its limits), the user is asked wherever approvals go,
@@ -394,8 +443,7 @@ const ANSWER_LOOK: Duration = Duration::from_millis(200);
 /// conversation or wakes the Principal: a request is a notice.
 #[allow(clippy::too_many_arguments)]
 async fn admit<R, W>(
-    paths: &Paths,
-    primary: &Arc<PrimaryStream>,
+    remote: &Remote,
     fingerprint: &str,
     hello: &Hello,
     from: &str,
@@ -417,54 +465,53 @@ where
         system: hello.system.chars().take(120).collect(),
         ..Default::default()
     };
-    if let Some(token) = hello.token.as_deref() {
-        return match pairing::redeem(paths, token) {
-            Some((invited, trust)) => Peers::open(paths).add(fingerprint, peer(invited, trust)),
+    let (paths, primary) = (&remote.paths, &remote.primary);
+    if let Some(token) = hello.token.clone() {
+        let (paths, key, invited) = (paths.clone(), fingerprint.to_string(), peer);
+        let hello_peer = invited(String::new(), Trust::Personal);
+        return pairing::blocking(move || match pairing::redeem(&paths, &token) {
+            Some((name, trust)) => Peers::open(&paths).add(&key, Peer { name, trust, ..hello_peer }),
             None => Err("this invite code is unknown, used, or expired".to_string()),
-        };
+        })
+        .await;
     }
-    let request = pairing::open_request(
-        paths,
-        pairing::NewRequest {
-            kind: PeerKind::Machine,
-            name: name.clone(),
-            system: hello.system.chars().take(120).collect(),
-            from: from.to_string(),
-            code: code.to_string(),
-            key: fingerprint.to_string(),
-            instance_id: hello.instance_id.clone(),
-        },
-    );
+    let new = pairing::NewRequest {
+        kind: PeerKind::Machine,
+        name: name.clone(),
+        system: hello.system.chars().take(120).collect(),
+        from: from.to_string(),
+        code: code.to_string(),
+        key: fingerprint.to_string(),
+        instance_id: hello.instance_id.clone(),
+    };
+    let request = {
+        let paths = paths.clone();
+        pairing::blocking(move || pairing::open_request(&paths, new)).await
+    };
     let request = match request {
         Ok(request) => request,
         Err(refusal) => {
             if refusal.tell_user {
                 let text = "Join requests are being refused until tomorrow: more came today than NyPi takes. If you \
                             did not ask for them, someone else is trying the entry.";
-                tell(paths, text).await;
+                tell(paths, &remote.told, text).await;
             }
             return Err(refusal.reason);
         }
     };
     log(&format!("join request from {from}: {name}"));
-    let _ = primary.thread().hub.lines.send(request.record().to_string().into());
-    tell(paths, &request.question()).await;
+    primary.thread().hub.broadcast(join_record(&request));
+    tell(paths, &remote.told, &request.question()).await;
     let waiting = Answer::Waiting { expires: request.expires.clone() };
     write_record(write, &serde_json::to_string(&waiting).unwrap_or_default()).await.map_err(|e| e.to_string())?;
-    let mut look = tokio::time::interval(ANSWER_LOOK);
+    let devices = pairing::Devices::of(paths);
+    let forget = |paths: &Paths, id: &str| {
+        let (paths, id) = (paths.clone(), id.to_string());
+        pairing::blocking(move || pairing::forget_request(&paths, &id))
+    };
     let mut ignored = String::new();
     let answer = loop {
-        tokio::select! {
-            _ = look.tick() => {}
-            // The machine gave up (Ctrl-C): nothing more to wait for.
-            gone = tokio::io::AsyncBufReadExt::read_line(read, &mut ignored) => {
-                if matches!(gone, Ok(0) | Err(_)) {
-                    pairing::forget_request(paths, &request.id);
-                    return Err("the machine went away before an answer".into());
-                }
-                ignored.clear();
-            }
-        }
+        let change = devices.next_change();
         // Read from the file each time: the answer, and the expiry, are what it says now.
         match pairing::request(paths, &request.id) {
             Some(now) if now.answer.is_some() => break now.answer,
@@ -472,12 +519,24 @@ where
             Some(_) => {}
             None => break None,
         }
+        tokio::select! {
+            _ = pairing::Devices::wait(change, ANSWER_LOOK) => {}
+            // The machine gave up (Ctrl-C): nothing more to wait for.
+            gone = tokio::io::AsyncBufReadExt::read_line(read, &mut ignored) => {
+                if matches!(gone, Ok(0) | Err(_)) {
+                    forget(paths, &request.id).await;
+                    return Err("the machine went away before an answer".into());
+                }
+                ignored.clear();
+            }
+        }
     };
-    pairing::forget_request(paths, &request.id);
-    let _ = primary.thread().hub.lines.send(json!({ "type": "join_resolved", "id": request.id }).to_string().into());
+    forget(paths, &request.id).await;
+    primary.thread().hub.broadcast(FromHub::JoinResolved { id: request.id.clone() });
     match answer {
         Some(JoinAnswer::Admit { trust }) => {
-            let admitted = Peers::open(paths).add(fingerprint, peer(name, trust))?;
+            let (paths, key, admitted) = (paths.clone(), fingerprint.to_string(), peer(name, trust));
+            let admitted = pairing::blocking(move || Peers::open(&paths).add(&key, admitted)).await?;
             log(&format!("{} admitted as {}", admitted.name, trust.label()));
             Ok(admitted)
         }
@@ -490,8 +549,8 @@ fn expired(expires: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(expires).map_or(true, |expires| chrono::Utc::now() > expires)
 }
 
-/// Tell the user through the outbox, which every running channel is offered.
-pub(super) async fn tell(paths: &Paths, text: &str) {
+/// Tell the user through the outbox, and the channels the hub runs.
+pub(super) async fn tell(paths: &Paths, told: &Notifier, text: &str) {
     let notice = crate::notify::Notice {
         source: "devices",
         level: nypi_core::inspector::AlertLevel::Warning,
@@ -499,5 +558,5 @@ pub(super) async fn tell(paths: &Paths, text: &str) {
         task: None,
         shown_in: None,
     };
-    crate::notify::post(paths, None, notice).await;
+    crate::notify::post(paths, Some(told), notice).await;
 }

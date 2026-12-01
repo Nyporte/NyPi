@@ -49,22 +49,21 @@ use assembly::{folder_fingerprint, resolve_model_scope};
 use compactor::report_retry;
 use preparation::{TurnPreparation, TurnSettings};
 
-/// NyPi homes whose hub is handing over to another machine (decision D95).
-static HANDING_OVER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Whether the hub these runtimes work for is handing over to another machine (decision D95),
+/// shared by the hub with every runtime it makes (decision D128). While it is, a run stopped
+/// there stays running in the ledger: the hub that takes over finds it interrupted and resumes
+/// it, as after a restart (decision D22), instead of seeing a task the user stopped.
+#[derive(Clone, Debug, Default)]
+pub struct HandingOver(Arc<std::sync::atomic::AtomicBool>);
 
-/// Mark the hub of `home` as handing over, or no longer. While it is, a run stopped there stays
-/// running in the ledger: the hub that takes over finds it interrupted and resumes it, as after
-/// a restart (decision D22), instead of seeing a task the user stopped.
-pub fn handing_over(home: &std::path::Path, on: bool) {
-    let mut homes = HANDING_OVER.lock().unwrap();
-    homes.retain(|held| held != home);
-    if on {
-        homes.push(home.to_path_buf());
+impl HandingOver {
+    pub fn set(&self, on: bool) {
+        self.0.store(on, std::sync::atomic::Ordering::SeqCst);
     }
-}
 
-fn is_handing_over(home: &std::path::Path) -> bool {
-    HANDING_OVER.lock().unwrap().iter().any(|held| held == home)
+    pub fn is_on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Events delivered to front ends.
@@ -145,6 +144,8 @@ pub struct RuntimeOptions {
     /// The model settings as the files say now, shared with the runtime this one was made
     /// beside (decision D106); a runtime of its own without one.
     pub live_settings: Option<Arc<crate::live_settings::LiveSettings>>,
+    /// The hub's flag for a move under way, when a hub made this runtime.
+    pub handing_over: Option<HandingOver>,
     /// How a task's ACP agent is reached (decision D109): starting its program when None, a
     /// connection in memory in the tests.
     pub acp: Option<crate::acp::AcpConnector>,
@@ -370,6 +371,8 @@ pub struct Runtime {
     live_settings: Arc<crate::live_settings::LiveSettings>,
     /// What of `live_settings` this runtime has taken (decision D106).
     live_cursor: crate::live_settings::LiveCursor,
+    /// The hub's flag for a move under way: a run stopped while it is on stays running.
+    handing_over: HandingOver,
     /// The session's tool result references.
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
     /// Reflections running in the background; each yields a summary when it saved something.
@@ -519,10 +522,17 @@ impl Runtime {
             pulses: Some(self.bus.root().scoped(thread)),
             parent_task: None,
             live_settings: Some(self.live_settings.clone()),
+            handing_over: Some(self.handing_over.clone()),
             engine: Engine::Model,
             registry: Some(self.registry.clone()),
             ..self.made_from.clone()
         }
+    }
+
+    /// Share the hub's flag for a move (decision D95): set before the runtime's runs or the
+    /// runtimes made beside it start, so every one of them sees the same.
+    pub fn share_handover(&mut self, flag: HandingOver) {
+        self.handing_over = flag;
     }
 
     /// Record the next task under `id`: whoever starts it has already told someone that name.

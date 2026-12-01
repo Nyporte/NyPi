@@ -210,7 +210,7 @@ impl Runtime {
         let Some(id) = task else { return outcome };
         // Stopped for a move of the hub: left running, for the next hub to take up.
         let stopped = outcome.as_ref().is_ok_and(|o| o.final_stop == Some(StopReason::Aborted));
-        if stopped && super::is_handing_over(&self.paths.home) {
+        if stopped && self.handing_over.is_on() {
             return outcome.map(|mut outcome| {
                 outcome.task = Some(id);
                 outcome
@@ -422,7 +422,7 @@ fn bridge(
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let (ours, theirs) = tokio::io::duplex(1 << 20);
     let (err_ours, err_theirs) = tokio::io::duplex(1 << 14);
-    let mcp_servers = session.mcp_server.clone().into_iter().collect();
+    let mcp_servers = session.mcp_server.iter().map(nypi_node::proto::McpServerConfig::to_value).collect();
     let serving = fabric.as_ref().map(|fabric| {
         let requests = std::mem::replace(&mut session.rx_fabric, tokio::sync::mpsc::unbounded_channel().1);
         // This connection's own: a later connection of the same session is served afresh.

@@ -139,6 +139,17 @@ impl Schedule {
         }
         since >= self.every || (decided && since >= AFTER_A_DECISION)
     }
+
+    /// When the next batch is due, as `due` judges; None when one is due now.
+    pub fn next_due(&self, decided: bool) -> Option<Instant> {
+        let last = self.last?;
+        let wait = match (self.relayed, decided) {
+            (true, _) => RELAYED_EVERY.max(self.every),
+            (false, true) => self.every.min(AFTER_A_DECISION),
+            (false, false) => self.every,
+        };
+        Some(last + wait)
+    }
 }
 
 /// The rate a batch goes at: none on a direct link, half the relay's per-link rate on a relayed

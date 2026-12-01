@@ -9,8 +9,7 @@ use nypi_core::config::Paths;
 use nypi_core::dmn::{Outcome, Pass, PassLog, Why, read_answer};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::TaskId;
-use nypi_core::runtime::Runtime;
-use serde_json::Value;
+use nypi_core::runtime::{RunOutcome, Runtime};
 
 use crate::notify::{Notice, Notifier};
 
@@ -31,24 +30,20 @@ pub struct Ran {
 }
 
 impl Ran {
-    /// From the `agent_settled` record of a pass that ran as a job of the hub. None: it never settled.
-    pub fn of_record(record: Option<&Value>) -> Ran {
-        let Some(record) = record else {
-            return Ran {
-                error: Some("the pass ended without a result".into()),
-                answer: String::new(),
-                tokens: 0,
-                cost: 0.0,
-                task: None,
-            };
-        };
-        Ran {
-            error: record["error"].as_str().map(str::to_string),
-            answer: record["answer"].as_str().unwrap_or_default().to_string(),
-            tokens: record["usage"]["tokens"].as_u64().unwrap_or(0),
-            cost: record["usage"]["cost"].as_f64().unwrap_or(0.0),
-            task: record["task"].as_str().map(|id| TaskId(id.to_string())),
+    /// From how a pass that ran as a job of the hub ended. None: it never settled.
+    pub fn of(ended: Option<Result<RunOutcome, String>>) -> Ran {
+        match ended {
+            None => Ran::failed("the pass ended without a result".into()),
+            Some(Err(error)) => Ran::failed(error),
+            Some(Ok(outcome)) => {
+                let usage = crate::shell::records::usage_of(&outcome);
+                Ran { error: None, answer: outcome.answer, tokens: usage.tokens, cost: usage.cost, task: outcome.task }
+            }
         }
+    }
+
+    fn failed(error: String) -> Ran {
+        Ran { error: Some(error), answer: String::new(), tokens: 0, cost: 0.0, task: None }
     }
 }
 

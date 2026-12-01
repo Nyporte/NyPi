@@ -10,6 +10,8 @@ pub struct Local {
     pub(super) thread: Arc<Thread>,
     /// What the scheduler and the watchdog hand over while this terminal is open.
     pub(super) jobs: crate::jobs::Jobs,
+    /// The watchdog's and the scheduler's rounds, stopped with this hub.
+    rounds: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Local {
@@ -23,16 +25,17 @@ impl Local {
         let bus = runtime.pulses().root();
         bus.tap(runtime.inspector());
         let jobs = crate::jobs::Jobs::here(&runtime.paths, bus.clone());
+        let mut rounds = Vec::new();
         if answers {
-            crate::watchdog::spawn(
+            rounds.extend(crate::watchdog::spawn(
                 runtime.paths.clone(),
                 runtime.settings.watchdog.clone(),
                 runtime.inspector(),
                 Notifier::from_runtime(&runtime),
                 Some("the terminal"),
                 jobs.clone(),
-            );
-            crate::scheduler::spawn(
+            ));
+            rounds.push(crate::scheduler::spawn(
                 runtime.paths.clone(),
                 runtime.settings.dmn.clone(),
                 runtime.inspector(),
@@ -40,13 +43,15 @@ impl Local {
                 Some(bus),
                 Some("the terminal"),
                 jobs.clone(),
-            );
+            ));
         }
-        let thread = Arc::new(Thread::start(runtime, Role::Local(if answers { "cli" } else { "print" })));
+        // A terminal's own hub runs no channel: its notices go out on the notifier's own ways.
+        let role = Role::Local(if answers { "cli" } else { "print" });
+        let thread = Arc::new(Thread::start(runtime, role, &Outlets::default()));
         let (near, far) = tokio::io::duplex(PIPE_BYTES);
         let (read, write) = tokio::io::split(near);
         // Subscribed before the records are let go, so the interface sees the thread from its start.
-        let records = thread.hub.lines.subscribe();
+        let records = Some(thread.hub.lines.subscribe());
         tokio::spawn(converse(
             thread.clone(),
             records,
@@ -58,13 +63,14 @@ impl Local {
             None,
         ));
         thread.release();
-        (Local { thread, jobs }, far)
+        (Local { thread, jobs, rounds }, far)
     }
 
     /// End the conversation: stop what runs, let reflections finish, and hand back what they
     /// said. A job this hub was carrying out ends with the process; it is said, and the
     /// watchdog of whatever hub runs next takes it up again.
-    pub async fn close(self) -> Vec<String> {
+    pub async fn close(mut self) -> Vec<String> {
+        self.stop_rounds();
         let delegated = self.thread.delegated();
         let mut said = self.thread.close().await;
         if delegated > 0 {
@@ -80,6 +86,21 @@ impl Local {
             )),
         }
         said
+    }
+}
+
+impl Local {
+    /// No round of this hub's starts any more work.
+    fn stop_rounds(&mut self) {
+        for round in self.rounds.drain(..) {
+            round.abort();
+        }
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        self.stop_rounds();
     }
 }
 

@@ -168,9 +168,10 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
                 one_line(&format!("Why: {}", view.reason), width * 2),
                 Style::new().fg(Color::DarkGray),
             )),
-            Line::from(Span::styled("y = approve · Enter = deny · or type why not", yellow)),
+            Line::from(Span::styled("y = approve · Enter = deny · or type why not · /commands still work", yellow)),
         ];
-        let block = Block::bordered().title(" Approval needed ").border_style(yellow);
+        // Its id, for `/approve <id>` when several wait.
+        let block = Block::bordered().title(format!(" Approval needed · {} ", view.id)).border_style(yellow);
         frame.render_widget(Paragraph::new(lines).block(block), approval);
     }
 }
@@ -178,7 +179,7 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
 fn task_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let Some(task) = &app.task else {
-        let idle = if app.replying { "Idle · chat is replying" } else { "Idle" };
+        let idle = if app.replying() { "Idle · chat is replying" } else { "Idle" };
         return vec![Line::from(Span::styled(idle, dim))];
     };
     let mut lines = vec![Line::from(Span::styled(

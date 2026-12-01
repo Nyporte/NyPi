@@ -139,6 +139,7 @@ impl TaskBrief {
             thinking: self.thinking,
             lean: self.is_lean(),
             title: Some(self.name()),
+            origin: None,
         }
     }
 

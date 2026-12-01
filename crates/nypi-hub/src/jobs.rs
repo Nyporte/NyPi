@@ -21,12 +21,14 @@ use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::TaskRecord;
 use nypi_core::place::{DeviceFolder, Remote};
 use nypi_core::pulse::{PulseBus, PulseId, PulseSource};
+use nypi_core::runtime::{HandingOver, RunOutcome};
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 
 use crate::daemon::{PrimaryStream, Role, Thread};
-use crate::notify::{self, Notice, Notifier};
+use crate::notify::{self, Notice, Notifier, Outlets};
+use crate::records::FromHub;
 
 /// Something to carry out that no conversation asked for.
 #[derive(Debug)]
@@ -44,6 +46,8 @@ pub enum Order {
     Resume(Box<TaskRecord>),
     /// An idle pass is due.
     IdlePass(Why),
+    /// A review of the goals is due (`goals.reviewEveryHours`, principle B4).
+    GoalReview,
 }
 
 impl Order {
@@ -52,6 +56,7 @@ impl Order {
             Order::Prompt { schedule, .. } => format!("scheduled task {schedule}"),
             Order::Resume(task) => format!("resuming task {}", task.id),
             Order::IdlePass(_) => "an idle pass".into(),
+            Order::GoalReview => "a goal review".into(),
         }
     }
 }
@@ -101,7 +106,14 @@ struct Inner {
     live: Mutex<Vec<std::sync::Weak<Thread>>>,
     /// The hub was handed over (decision D95): no job starts any more.
     halted: AtomicBool,
+    /// The channels of the hub the jobs are part of, which their notices are offered first.
+    outlets: Outlets,
+    /// The hub's flag for a move, shared with every job's runtime.
+    handing_over: HandingOver,
 }
+
+/// How a job's last run ended: the run's own outcome, or why there was none.
+pub(crate) type Ended = Result<RunOutcome, String>;
 
 impl Jobs {
     pub(crate) fn new(paths: Paths, threads: Option<Arc<PrimaryStream>>, make: MakeRuntime, bus: PulseBus) -> Jobs {
@@ -116,7 +128,25 @@ impl Jobs {
             settled: Notify::new(),
             live: Mutex::new(Vec::new()),
             halted: AtomicBool::new(false),
+            outlets: Outlets::default(),
+            handing_over: HandingOver::default(),
         }))
+    }
+
+    /// Its notices go to the hub's channels first. Only before it is first cloned.
+    pub(crate) fn with_outlets(mut self, outlets: &Outlets) -> Jobs {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.outlets = outlets.clone();
+        }
+        self
+    }
+
+    /// Its runtimes see the hub's move under way. Only before it is first cloned.
+    pub(crate) fn with_handover(mut self, flag: HandingOver) -> Jobs {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.handing_over = flag;
+        }
+        self
     }
 
     /// A runner for a process that is not the daemon: a terminal's own hub, the supervisor, a
@@ -137,7 +167,9 @@ impl Jobs {
     /// Make a job's runtime, as a thread of its own on the hub's bus.
     async fn runtime(&self, origin: &str, cwd: PathBuf, session: SessionMode) -> anyhow::Result<Runtime> {
         let pulses = self.0.bus.scoped(&format!("{origin}:{}", cwd.display()));
-        (self.0.make)(cwd, session, pulses, None).await
+        let mut runtime = (self.0.make)(cwd, session, pulses, None).await?;
+        runtime.share_handover(self.0.handing_over.clone());
+        Ok(runtime)
     }
 
     /// A job's runtime at a folder on another device: only the daemon reaches devices, and only
@@ -154,7 +186,9 @@ impl Jobs {
             anyhow::bail!("{} is not connected to this hub", remote.device);
         };
         let pulses = self.0.bus.scoped(&format!("{origin}:{}:{}", remote.device, remote.folder));
-        (self.0.make)(cwd, session, pulses, Some(place)).await
+        let mut runtime = (self.0.make)(cwd, session, pulses, Some(place)).await?;
+        runtime.share_handover(self.0.handing_over.clone());
+        Ok(runtime)
     }
 
     /// Carry out `order` in the background. One that cannot even start is told to the owner
@@ -173,10 +207,10 @@ impl Jobs {
                 crate::daemon::log(&text);
                 let paths = &jobs.0.paths;
                 let settings = Settings::load(paths, &paths.home).unwrap_or_default();
-                let notifier = Notifier::from_settings(&settings, paths, &paths.home, true);
+                let notifier = Notifier::build(&settings, paths, &paths.home, true).with_outlets(&jobs.0.outlets);
                 let notice =
                     Notice { source: "jobs", level: AlertLevel::Error, text: &text, task: None, shown_in: None };
-                notify::post(paths, notifier.as_ref(), notice).await;
+                notify::post(paths, Some(&notifier), notice).await;
             }
             jobs.0.running.fetch_sub(1, Ordering::SeqCst);
             jobs.0.settled.notify_waiters();
@@ -258,6 +292,19 @@ impl Jobs {
                 inner.sessions.lock().unwrap().remove(&session);
                 ran
             }
+            // Handed to the conversation like any prompt that is not the user's words, so one
+            // waits behind a task under way; with chat in front it is the Principal's (D85).
+            Order::GoalReview => {
+                let Some(primary) = &inner.threads else { return Ok(()) };
+                let command = json!({
+                    "type": "prompt",
+                    "message": nypi_core::prompt_book::PromptBook::new(&inner.paths).get("goal-review"),
+                    "source": PulseSource::module("goals"),
+                    "origin": "goals",
+                });
+                anyhow::ensure!(primary.thread().send(command.to_string()), "the conversation is closed");
+                Ok(())
+            }
             Order::IdlePass(why) => {
                 // A pass that takes longer than the gap between rounds is not started twice.
                 if inner.idle_pass.swap(true, Ordering::SeqCst) {
@@ -303,7 +350,7 @@ impl Jobs {
         if let Some(warning) = crate::idle_pass::use_own_model(&mut runtime) {
             crate::daemon::log(&warning);
         }
-        let notifier = Notifier::from_runtime(&runtime);
+        let notifier = Notifier::of_hub(&runtime, &self.0.outlets);
         let agent = runtime.settings.agent_name.clone();
         // The vault's upkeep is part of a pass (decision D81): what needs no judgement is done
         // now, and the rest is in the pass's prompt.
@@ -314,16 +361,17 @@ impl Jobs {
         }
         let text = nypi_core::dmn::build_prompt_with(paths, now, &vault);
         let command = json!({ "type": "prompt", "message": text, "source": PulseSource::Dmn, "origin": "dmn" });
-        let settled = self.job(runtime, Role::Job { origin: "dmn", quiet: true }, Some(command), Some(1)).await;
-        let ran = crate::idle_pass::Ran::of_record(settled.as_ref());
-        crate::idle_pass::record(paths, &agent, notifier.as_ref(), why, ran).await
+        let ended = self.job(runtime, Role::Job { origin: "dmn", quiet: true }, Some(command), Some(1)).await;
+        let ran = crate::idle_pass::Ran::of(ended);
+        crate::idle_pass::record(paths, &agent, Some(&notifier), why, ran).await
     }
 
     /// Run `runtime` as a job thread: give it `command`, if there is one, wait for `settles`
     /// runs to end (without a number: the runs the thread began by itself, the tasks its session
-    /// left unfinished), and close it. Returns how the last run ended.
-    async fn job(&self, runtime: Runtime, role: Role, command: Option<Value>, settles: Option<usize>) -> Option<Value> {
-        let thread = Arc::new(Thread::start(runtime, role));
+    /// left unfinished), and close it. Returns how the last run ended, as the thread's typed
+    /// records say (decision D128).
+    async fn job(&self, runtime: Runtime, role: Role, command: Option<Value>, settles: Option<usize>) -> Option<Ended> {
+        let thread = Arc::new(Thread::start(runtime, role, &self.0.outlets));
         {
             let mut live = self.0.live.lock().unwrap();
             live.retain(|held| held.strong_count() > 0);
@@ -340,24 +388,23 @@ impl Jobs {
         }
         let mut last = None;
         while left > 0 {
-            let line = match records.recv().await {
-                Ok(line) => line,
+            let out = match records.recv().await {
+                Ok(out) => out,
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            // Most records are a run's stream; only two kinds matter here.
-            if !line.contains("\"agent_settled\"") && !line.contains("\"response\"") {
-                continue;
-            }
-            let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
-            match record["type"].as_str() {
-                Some("agent_settled") => {
+            match &out.record.body {
+                FromHub::AgentSettled(settled) => {
                     left -= 1;
-                    last = Some(record);
+                    last = Some(match (&out.outcome, &settled.error) {
+                        (Some(outcome), _) => Ok(outcome.clone()),
+                        (None, Some(error)) => Err(error.clone()),
+                        (None, None) => Err("the run ended without an outcome".into()),
+                    });
                 }
                 // The command was refused: no run will follow.
-                Some("response") if record["success"] != true => {
-                    last = Some(json!({ "type": "agent_settled", "error": record["error"] }));
+                FromHub::Response(response) if !response.success => {
+                    last = Some(Err(response.error.clone().unwrap_or_else(|| "the job was refused".into())));
                     break;
                 }
                 _ => {}
@@ -455,7 +502,8 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let faux = FauxProvider::new(vec![FauxResponse::text("Checked.\n\nDone: the links are fine.")]);
         let nodes = crate::nodes::Nodes::open(&paths);
-        let threads = PrimaryStream::new(crate::daemon::tests::routed(home.path(), home.path(), &faux, &nodes));
+        let threads =
+            crate::daemon::tests::primary(crate::daemon::tests::routed(home.path(), home.path(), &faux, &nodes));
         // No job runtime is made: the hub's conversation is where it runs.
         let none: MakeRuntime = Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("a job runtime was asked for") }));
         let jobs = Jobs::new(paths.clone(), Some(threads.clone()), none, threads.bus());

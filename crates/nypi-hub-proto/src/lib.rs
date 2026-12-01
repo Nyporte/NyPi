@@ -1,16 +1,20 @@
-//! What an interface and the hub say to each other, beyond Pi's RPC command records (decision
-//! D79). The hub holds one conversation, the primary one. An interface attaches to it and says
-//! where its owner is (`AmbientFocus`: a device and a folder), so that what they ask for is done
-//! there; every record of the conversation comes back, whoever asked. Serde only, like
+//! What an interface and the hub say to each other, beyond Pi's RPC command records (decisions
+//! D79, D128). The hub holds one conversation, the primary one. An interface attaches to it and
+//! says where its owner is (`AmbientFocus`: a device and a folder), so that what they ask for is
+//! done there; every record of the conversation comes back, whoever asked. Serde only, like
 //! `nypi-node-proto`: an interface on a phone needs nothing else of NyPi to speak it.
 //!
 //! The framing is one JSON object per line, as before. `ToHub` names the lines that are NyPi's
-//! own (the first line of a connection, a change of focus); every other line is an RPC command
-//! record (`prompt`, `steer`, `abort`, `get_state`, ...), which `Command` reads the common part
-//! of. A line of an older interface that does not say where it is still reads: its focus is the
-//! one its connection attached with.
+//! own (the first line of a connection, a change of focus); every other line an interface sends
+//! is an RPC command record (`prompt`, `steer`, `abort`, `get_state`, ...), which `Command` reads
+//! the common part of. A line of an older interface that does not say where it is still reads:
+//! its focus is the one its connection attached with. What the hub sends back is a `Record`
+//! (`from_hub.rs`): every record the hub makes, typed, and a run's own events as the run said them.
 
 use std::path::PathBuf;
+
+mod from_hub;
+pub use from_hub::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -166,33 +170,6 @@ pub struct TaskSummary {
     pub beside: bool,
 }
 
-/// A line of NyPi's own that the hub sends; every other line is a record of the conversation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum FromHub {
-    /// The greeting: what the conversation is, and where this connection's owner is taken to be.
-    /// The other fields of the record (model, session, channels, ...) are read as they are.
-    DaemonHello {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        focus: Option<AmbientFocus>,
-        #[serde(default)]
-        tasks: Vec<TaskSummary>,
-        #[serde(flatten)]
-        about: serde_json::Map<String, Value>,
-    },
-    DaemonRefused {
-        reason: String,
-    },
-    /// Records were dropped because this interface read too slowly.
-    DaemonLagged {
-        missed: u64,
-    },
-    /// This connection's focus changed, as it asked.
-    Focused {
-        focus: AmbientFocus,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,10 +221,110 @@ mod tests {
     fn a_role_cannot_be_anything_but_the_two() {
         assert!(serde_json::from_value::<ClientRole>(json!("owner")).is_err());
         assert_eq!(serde_json::from_value::<ClientRole>(json!("node")).unwrap(), ClientRole::Node);
-        let hello = json!({ "type": "daemon_hello", "model": "x/y", "focus": { "cwd": "/a" }, "busy": false });
-        let FromHub::DaemonHello { focus, about, tasks } = serde_json::from_value(hello).unwrap() else { panic!() };
-        assert_eq!(focus.unwrap().cwd, PathBuf::from("/a"));
-        assert_eq!(about["model"], "x/y");
-        assert!(tasks.is_empty());
+        let hello =
+            json!({ "type": "daemon_hello", "model": "x/y", "focus": { "cwd": "/a" }, "busy": false, "later": 1 });
+        let record: Record = serde_json::from_value(hello).unwrap();
+        let FromHub::DaemonHello(hello) = record.body else { panic!() };
+        assert_eq!(hello.focus.as_ref().unwrap().cwd, PathBuf::from("/a"));
+        assert_eq!((hello.model(), hello.agent(), hello.has_key), ("x/y", "Lucia", true));
+        assert_eq!(hello.more["later"], 1, "what a newer hub says is kept");
+        assert!(hello.tasks.is_empty());
+    }
+
+    /// Each record as the wire had it before it was typed: read, and written back the same.
+    #[test]
+    fn every_record_keeps_its_wire_shape() {
+        let lines = [
+            json!({ "type": "response", "id": 7, "command": "prompt", "success": true, "data": { "disposition": "started" } }),
+            json!({ "type": "response", "command": "abort", "success": true }),
+            json!({ "type": "response", "command": "cycle_model", "success": true, "data": null }),
+            json!({ "type": "response", "command": "prompt", "success": false, "error": "message is required" }),
+            json!({ "type": "hub_refused", "reason": "no" }),
+            json!({ "type": "daemon_lagged", "missed": 3 }),
+            json!({ "type": "focused", "focus": { "device": "mini", "cwd": "/srv" } }),
+            json!({ "type": "peers_checked", "closed": 1 }),
+            json!({ "type": "admin_result", "output": "ok\n", "code": 0 }),
+            json!({ "type": "user_said", "text": "hi" }),
+            json!({ "type": "sourced_prompt", "origin": "timer", "source": { "type": "timer", "schedule": "s-1" }, "text": "x" }),
+            json!({ "type": "approval_request", "id": "a1", "tool": "bash", "summary": "git push", "reason": "remote", "listened": false }),
+            json!({ "type": "approval_resolved", "id": "a1", "approved": true }),
+            json!({ "type": "alert", "level": "warning", "message": "blocked", "at": "2026-12-01T00:00:00Z" }),
+            json!({ "type": "memory_hint", "pulse": "p-1", "memories": [{ "text": "likes tea", "id": "m-1", "score": 0.5 }] }),
+            json!({ "type": "reflection", "summary": "learned" }),
+            json!({ "type": "compaction_start", "reason": "threshold", "module": "worker" }),
+            json!({ "type": "compaction_end", "tokensBefore": 9000, "error": null }),
+            json!({ "type": "agent_settled", "usage": { "tokens": 10, "cost": 0.5 }, "aborted": false,
+                    "status": { "kind": "done", "text": "ok", "synthesized": false }, "pulse": "p-2",
+                    "citations": { "cited": [], "toolResults": 0 }, "answer": "Done.", "task": "t-1",
+                    "lane": "t-1", "review": "pending", "key": "t-1" }),
+            json!({ "type": "agent_settled", "aborted": false, "error": "no key" }),
+            json!({ "type": "task_report", "aborted": false, "answer": "report", "task": "t-1" }),
+            json!({ "type": "task_started", "task": "count", "pulse": "p-3", "lane": "t-2" }),
+            json!({ "type": "task_reviewed", "key": "t-1", "task": "t-1", "accepted": true, "said": false, "round": 1 }),
+            json!({ "type": "chat_settled", "reply": "Hi.", "pulse": "p-4", "working": false, "stimulus": true }),
+            json!({ "type": "chat_cancelled" }),
+            json!({ "type": "chat_failed", "error": "429", "delegated": true, "working": false }),
+            json!({ "type": "activation_queued", "activation": "a-1", "origin": "timer" }),
+            json!({ "type": "activation_finished", "activationId": "a-1", "summary": "s", "disposition": "d", "seq": 3 }),
+            json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini", "system": "macOS",
+                    "from": "10.0.0.2", "code": "123456", "expires": "e", "text": "mini asks" }),
+            json!({ "type": "join_resolved", "id": "j-1" }),
+        ];
+        for line in lines {
+            let record: Record = serde_json::from_value(line.clone()).unwrap();
+            assert!(!matches!(record.body, FromHub::Event(_) | FromHub::Unknown(_)), "typed: {line}");
+            assert_eq!(serde_json::to_value(&record).unwrap(), line, "written back as it was read");
+        }
+        let lagged: Record = serde_json::from_value(json!({ "type": "daemon_refused", "reason": "old" })).unwrap();
+        assert!(matches!(lagged.body, FromHub::HubRefused { reason } if reason == "old"), "an older hub's word");
+    }
+
+    /// A run's events are the reader's to type; what nobody knows is kept, never an error.
+    #[test]
+    fn events_are_the_readers_and_unknown_records_are_kept() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Event {
+            AgentStart,
+            MessageUpdate { delta: String },
+        }
+        let delta = json!({ "type": "message_update", "delta": "Hel", "module": "chat" });
+        let record: Record<Event> = serde_json::from_value(delta.clone()).unwrap();
+        assert_eq!(
+            (record.module, &record.body),
+            (Some(Module::Chat), &FromHub::Event(Event::MessageUpdate { delta: "Hel".into() }))
+        );
+        assert_eq!(serde_json::to_value(&record).unwrap(), delta);
+        let start = FromHub::Event(Event::AgentStart).record().from_module(Module::Worker).in_lane("t-9");
+        assert_eq!(
+            serde_json::to_value(&start).unwrap(),
+            json!({ "type": "agent_start", "module": "worker", "lane": "t-9" })
+        );
+
+        let newer = json!({ "type": "something_new", "x": 1, "module": "planner" });
+        let record: Record<Event> = serde_json::from_value(newer).unwrap();
+        assert_eq!(record.module, Some(Module::Other));
+        assert!(matches!(record.body, FromHub::Unknown(ref value) if value["x"] == 1));
+        // A known type whose fields do not read is kept too, not taken for something else.
+        let broken: Record<Event> = serde_json::from_value(json!({ "type": "chat_settled", "reply": 5 })).unwrap();
+        assert!(matches!(broken.body, FromHub::Unknown(_)));
+        // Without a reader's type, every event is a plain value.
+        let plain: Record = serde_json::from_value(json!({ "type": "agent_start" })).unwrap();
+        assert_eq!(plain.body, FromHub::Event(json!({ "type": "agent_start" })));
+    }
+
+    #[test]
+    fn a_response_says_how_a_prompt_was_taken() {
+        let taken =
+            Response::ok(Some(json!("c-1")), "prompt", Some(json!({ "disposition": "handled", "output": "Done." })));
+        assert_eq!(
+            (taken.disposition(), taken.output(), taken.answers("c-1")),
+            (Some(Disposition::Handled), Some("Done."), true)
+        );
+        let refused = Response::failed(None, "prompt", "no");
+        assert_eq!(
+            serde_json::to_value(FromHub::<Value>::Response(refused).record()).unwrap(),
+            json!({ "type": "response", "command": "prompt", "success": false, "error": "no" })
+        );
     }
 }

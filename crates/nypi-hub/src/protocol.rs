@@ -4,7 +4,7 @@
 //! handles it, whatever planes are behind it. The runtime's own commands (models, the session
 //! tree, compaction, statistics) are carried out by one function, `RuntimeCommand::run`, on
 //! whichever runtime the planes hold: directly between runs, or on the worker once it is idle.
-//! JSON stays at the edge: records going out are built in `shell`.
+//! JSON stays at the edge: records going out are built, typed, in `shell` (decision D128).
 
 use std::path::Path;
 
@@ -36,6 +36,10 @@ pub(crate) struct Sourced {
     pub(crate) cause: Option<nypi_core::pulse::PulseId>,
     /// Where it works (`"focus"`): the place its schedule or task recorded.
     pub(crate) focus: Option<Focus>,
+    /// The vault note material handed in was saved as (`"note"`, the inbound webhook's).
+    pub(crate) note: Option<String>,
+    /// Why an idle pass is due (`"why"`).
+    pub(crate) why: Option<nypi_core::dmn::Why>,
 }
 
 impl Sourced {
@@ -57,6 +61,8 @@ impl Sourced {
             origin: command["origin"].as_str().map(str::to_string),
             cause,
             focus: focus_of(command),
+            note: command["note"].as_str().map(str::to_string),
+            why: serde_json::from_value(command["why"].clone()).ok(),
         })
     }
 }
@@ -153,7 +159,7 @@ const NOT_CARRIED: &[(&str, &str)] = &[
 ///
 /// A first filter only, on words by position: it turns away what is plainly not one of the hub's
 /// commands before anything is parsed. The check that counts is the program's own, on the
-/// command as parsed (`AdminRunner`): a flag put between these words (`specialists --no-session
+/// command as parsed (`Admin`): a flag put between these words (`specialists --no-session
 /// run`) slips past this one, never past that.
 pub fn admin_allowed(argv: &[String], input: bool) -> Result<(), String> {
     let first = argv.first().map(String::as_str).unwrap_or_default();
@@ -200,23 +206,47 @@ pub type AdminRunner = std::sync::Arc<
         + Sync,
 >;
 
-static ADMIN_RUNNER: std::sync::OnceLock<AdminRunner> = std::sync::OnceLock::new();
+/// How this hub runs its commands for the user (decision D96), handed to it by the program that
+/// starts it (decision D128): this crate cannot see the program's commands. Without a runner
+/// the hub runs none.
+#[derive(Clone, Default)]
+pub struct Admin(Option<AdminRunner>);
 
-/// Register how admin commands run (once, at the program's start).
-pub fn set_admin_runner(runner: AdminRunner) {
-    let _ = ADMIN_RUNNER.set(runner);
-}
+impl Admin {
+    pub fn new(runner: AdminRunner) -> Admin {
+        Admin(Some(runner))
+    }
 
-/// Run an admin command with the hub's home `paths`, after `admin_allowed`.
-pub async fn run_admin(
-    paths: &nypi_core::config::Paths,
-    argv: Vec<String>,
-    input: Option<Hidden>,
-    context: AdminContext,
-) -> (String, i32) {
-    match ADMIN_RUNNER.get() {
-        Some(runner) => runner(paths.clone(), argv, input, context).await,
-        None => ("this hub cannot run commands for other machines".into(), 1),
+    /// Run an admin command with the hub's home `paths`, after `admin_allowed`.
+    pub async fn run(
+        &self,
+        paths: &nypi_core::config::Paths,
+        argv: Vec<String>,
+        input: Option<Hidden>,
+        context: AdminContext,
+    ) -> (String, i32) {
+        match &self.0 {
+            Some(runner) => runner(paths.clone(), argv, input, context).await,
+            None => ("this hub cannot run commands for other machines".into(), 1),
+        }
+    }
+
+    /// One command as the hub answers it, from wherever it came (its own socket, a personal
+    /// machine's talk link): checked by `admin_allowed`, run only when `may_run` (the asker is
+    /// the user's own), its text and exit code.
+    pub async fn answer(
+        &self,
+        paths: &nypi_core::config::Paths,
+        argv: Vec<String>,
+        input: Option<Hidden>,
+        context: AdminContext,
+        may_run: bool,
+    ) -> (String, i32) {
+        match admin_allowed(&argv, input.is_some()) {
+            Ok(()) if may_run => self.run(paths, argv, input, context).await,
+            Ok(()) => ("the hub's commands are for the user's own machines".to_string(), 1),
+            Err(why) => (why, 2),
+        }
     }
 }
 

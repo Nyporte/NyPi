@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nypi_node_proto::{FabricError, FabricTransport, HarnessDeclaration};
+use nypi_node_proto::{FabricError, FabricTransport, HarnessDeclaration, McpServerConfig};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -97,7 +97,7 @@ pub type FabricReply = (String, Option<Value>, Option<FabricError>);
 /// their answers. Dropping it ends the session (the harness is stopped).
 pub struct NodeAcpSession {
     /// The ACP `McpServer` for `session/new`, when the endpoint was asked for.
-    pub mcp_server: Option<Value>,
+    pub mcp_server: Option<McpServerConfig>,
     pub rx_lines: mpsc::UnboundedReceiver<AcpIncoming>,
     pub tx_lines: mpsc::UnboundedSender<String>,
     pub rx_fabric: mpsc::UnboundedReceiver<FabricIncoming>,
@@ -107,7 +107,7 @@ pub struct NodeAcpSession {
 
 impl NodeAcpSession {
     pub fn new(
-        mcp_server: Option<Value>,
+        mcp_server: Option<McpServerConfig>,
         rx_lines: mpsc::UnboundedReceiver<AcpIncoming>,
         tx_lines: mpsc::UnboundedSender<String>,
         rx_fabric: mpsc::UnboundedReceiver<FabricIncoming>,
