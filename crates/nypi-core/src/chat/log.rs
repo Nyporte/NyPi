@@ -86,13 +86,16 @@ pub struct SignalFired {
     pub activation_id: String,
 }
 
-/// Every turn of the log, oldest first.
+/// Every turn of the log, oldest first, as a snapshot shared with other readers: only what was
+/// appended since this process last read it is parsed, and a line torn by a crash costs only
+/// itself (jsonl.rs).
+pub fn turns(paths: &crate::config::Paths) -> std::sync::Arc<Vec<TurnRecord>> {
+    crate::jsonl::records(&paths.chat_turns())
+}
+
+/// Every turn of the log, oldest first, as a copy to keep.
 pub fn read_turns(paths: &crate::config::Paths) -> Vec<TurnRecord> {
-    std::fs::read_to_string(paths.chat_turns())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    turns(paths).as_ref().clone()
 }
 
 /// A new chat turn's id.

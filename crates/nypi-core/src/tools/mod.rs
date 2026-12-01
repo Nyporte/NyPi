@@ -1,5 +1,6 @@
 //! Coding tools: read, write, edit, bash, grep, find, ls (ported from Pi's coding-agent tools).
 
+pub mod assets;
 pub(crate) mod bash;
 pub mod command;
 mod edit;
@@ -13,6 +14,7 @@ mod read;
 pub mod schedule;
 mod self_prompt;
 pub mod truncate;
+pub mod vault;
 pub mod web_fetch;
 mod write;
 
@@ -47,7 +49,7 @@ pub const DEFAULT_TOOLS: [&str; 12] = [
     "web_fetch",
 ];
 /// `memory` needs the runtime (store, task, embedder), so the runtime builds it, not `create_tools`.
-/// `vault` stands for the six `vault_*` tools and `assets` for `asset_manage` (nypi-vault); the
+/// `vault` stands for the six `vault_*` tools (`vault.rs`) and `assets` for `asset_manage`; the
 /// runtime builds those and `http_request` too, since they need its stores, and `web_fetch`,
 /// which scrubs with the secret store of its home.
 pub const ALL_TOOLS: [&str; 15] = [

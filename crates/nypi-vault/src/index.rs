@@ -17,7 +17,7 @@ use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::episodic::{cosine, tokens};
+use crate::ranking::{Blend, Corpus, cosine};
 use crate::vault::{Vault, slug};
 
 /// A chunk longer than this is split at paragraph breaks.
@@ -25,16 +25,6 @@ pub const MAX_CHUNK_CHARS: usize = 1200;
 /// The index's own file inside the vault; no tool may name it.
 pub const INDEX_FILE: &str = ".index.jsonl";
 
-const K1: f64 = 1.2;
-const B: f64 = 0.75;
-/// As for memories: IDF as if this many unrelated chunks existed, so a small vault scores like a
-/// large one, and one solid keyword match is worth about half.
-const IDF_PRIOR_DOCS: f64 = 20.0;
-const KAPPA: f64 = 2.0;
-/// Similarity of unrelated and of clearly related text, for the local model after centering.
-const EMBEDDING_BASELINE: f64 = 0.17;
-const EMBEDDING_FULL: f64 = 0.65;
-const KEYWORD_SHARE: f64 = 0.5;
 /// Below this a chunk does not count as found.
 const FLOOR: f64 = 0.15;
 /// Direct hits whose notes are followed one link out.
@@ -418,80 +408,26 @@ impl VaultIndex {
         }
     }
 
-    /// Embed the chunks that need it with the active source, at most `limit`, and save the
-    /// index. Returns how many were embedded; none without an embedding source.
-    pub async fn embed_missing(
-        &mut self,
-        vault: &Vault,
-        embeddings: &nypi_ai::embeddings::Embeddings,
-        limit: usize,
-    ) -> anyhow::Result<usize> {
-        let Some(model) = embeddings.active().map(|embedder| embedder.reference()) else { return Ok(0) };
-        let todo = self.unembedded(&model, limit);
-        let mut done = 0;
-        for batch in todo.chunks(8) {
-            let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
-            let (reference, vectors) = embeddings.embed(&texts, nypi_ai::embeddings::EmbedKind::Document).await?;
-            for ((id, _), vector) in batch.iter().zip(vectors) {
-                self.set_vector(id, &reference, vector);
-                done += 1;
-            }
-        }
-        if done > 0 {
-            self.save(vault)?;
-        }
-        Ok(done)
-    }
-
     /// The best `limit` chunks for `query`, best first. `query_embedding` is the query's vector
     /// and the model that made it; without one, words alone decide. One chunk per note is
     /// shown, its best, so a long note does not crowd out the others.
     pub fn search(&self, query: &str, limit: usize, query_embedding: Option<(&str, &[f32])>) -> Vec<VaultHit> {
-        let mut terms = tokens(query);
-        terms.sort();
-        terms.dedup();
+        let terms = Corpus::terms(query);
         let chunks: Vec<(&Note, &Chunk)> =
             self.notes.values().flat_map(|note| note.chunks.iter().map(move |chunk| (note, chunk))).collect();
-        let docs: Vec<Vec<String>> = chunks.iter().map(|(note, chunk)| tokens(&embedding_text(note, chunk))).collect();
-        let n = docs.len() as f64;
-        let average = docs.iter().map(Vec::len).sum::<usize>() as f64 / n.max(1.0);
-        let mut frequency: HashMap<&str, usize> = HashMap::new();
-        for doc in &docs {
-            let mut seen: Vec<&str> = doc.iter().map(String::as_str).collect();
-            seen.sort();
-            seen.dedup();
-            for term in seen {
-                *frequency.entry(term).or_default() += 1;
-            }
-        }
+        let texts: Vec<String> = chunks.iter().map(|(note, chunk)| embedding_text(note, chunk)).collect();
+        let corpus = Corpus::new(texts.iter().map(String::as_str));
+        // As for memories, at the default blend: one solid keyword match is worth about half.
+        let blend = Blend::default();
         // Each chunk's relevance, and each note's best chunk.
         let mut best: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
-        for (index, ((note, chunk), doc)) in chunks.iter().zip(&docs).enumerate() {
-            let length = doc.len() as f64;
-            let bm25: f64 = terms
-                .iter()
-                .map(|term| {
-                    let tf = doc.iter().filter(|t| *t == term).count() as f64;
-                    if tf == 0.0 {
-                        return 0.0;
-                    }
-                    let df = *frequency.get(term.as_str()).unwrap_or(&0) as f64;
-                    let idf = (1.0 + (n + IDF_PRIOR_DOCS - df + 0.5) / (df + 0.5)).ln();
-                    idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average.max(1.0)))
-                })
-                .sum();
-            let lexical = bm25 / (bm25 + KAPPA);
+        for (index, (note, chunk)) in chunks.iter().enumerate() {
+            let lexical = blend.lexical(corpus.bm25(index, &terms));
             let semantic = query_embedding.and_then(|(model, vector)| {
                 let kept = self.vectors.get(&chunk.id).filter(|kept| kept.model == model)?;
-                Some(
-                    ((cosine(vector, &kept.vector) - EMBEDDING_BASELINE) / (EMBEDDING_FULL - EMBEDDING_BASELINE))
-                        .clamp(0.0, 1.0),
-                )
+                Some(blend.semantic(cosine(vector, &kept.vector)))
             });
-            let relevance = match semantic {
-                Some(similarity) => similarity + (1.0 - similarity) * KEYWORD_SHARE * lexical,
-                None => lexical,
-            };
+            let relevance = blend.relevance(lexical, semantic);
             let kept = best.entry(note.path.as_str()).or_insert((relevance, index));
             if relevance > kept.0 {
                 *kept = (relevance, index);

@@ -3,6 +3,8 @@
 use anyhow::{anyhow, bail};
 use serde_json::{Value, json};
 
+use super::normalized;
+
 #[derive(Clone)]
 pub struct RemoteEmbedder {
     pub base_url: String,
@@ -31,6 +33,8 @@ impl RemoteEmbedder {
         format!("{}@{}", self.model, self.base_url.trim_end_matches('/'))
     }
 
+    /// Unit vectors, one per input: an endpoint's model need not return them normalized, and a
+    /// centering mean is only meaningful over vectors of one length.
     pub async fn embed(&self, inputs: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -64,6 +68,6 @@ impl RemoteEmbedder {
         if data.len() != inputs.len() || data.iter().any(|(_, v)| v.is_empty()) {
             bail!("embeddings response has {} vectors for {} inputs", data.len(), inputs.len());
         }
-        Ok(data.into_iter().map(|(_, v)| v).collect())
+        Ok(data.into_iter().map(|(_, v)| normalized(v)).collect())
     }
 }

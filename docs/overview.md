@@ -38,7 +38,9 @@ flowchart LR
     end
 
     subgraph Stack["核心运行时栈 (严格自左向右依赖)"]
-        AI["nypi-ai"] --> AG["nypi-agent"] --> VT["nypi-vault"] --> CR["nypi-core"] --> HB["nypi-hub"] --> BD["nypi-board"] --> CLI["nypi-cli"]
+        VT["nypi-vault (不依赖任何 NyPi crate)"] --> CR["nypi-core"]
+        AI["nypi-ai"] --> AG["nypi-agent"] --> CR
+        CR --> HB["nypi-hub"] --> BD["nypi-board"] --> CLI["nypi-cli"]
         CR --> EV["nypi-eval"]
         EV --> CLI
     end
@@ -47,7 +49,6 @@ flowchart LR
     NODE --> CR
     HP --> HB
     HP --> BD
-    HP --> CLI
     BP --> BD
     BP --> BUI
     BUI -. "build-board.sh 静态内嵌" .-> CLI
@@ -57,7 +58,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **nypi-ai** | 统一消息与流事件枚举、零厂商 SDK 的五大模型协议适配（Anthropic、OpenAI Chat、OpenAI Responses、Gemini、Bedrock SigV4 二进制流、测试用 `faux`）、Gemini（`gemini-embedding-2`）与 OpenAI 兼容端点的文本向量（D112，不在本机运行任何模型） | `crates/nypi-ai/src/lib.rs` |
 | **nypi-agent** | 纯粹的多轮状态机：请求模型 → 并行/串行执行工具 → 处理前后钩子（`ToolHooks` / `TurnHooks`）→ 排空插话（`steering`）与追问（`follow_up`）队列 | `crates/nypi-agent/src/agent.rs` |
-| **nypi-vault** | 持久化存储层：追加写 JSONL 增量折叠器 `Folded<S>`、情景记忆库、自带 Markdown 金库与双向链接检索索引、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber` | `crates/nypi-vault/src/lib.rs` |
+| **nypi-vault** | 持久化存储层，不依赖任何其他 NyPi crate、不调用模型（D126）：追加写 JSONL 增量折叠器 `Folded<S: LogFold>` 与进程内按文件共享的写锁、整文件原子写 `atomic.rs`、`SharedByKey`、记忆与金库共用的检索混合排序 `ranking.rs`、向量来源接口 `Embed` 与记忆的居中校准语句、情景记忆库、Markdown 金库与双向链接检索索引（`store.rs` 的 `VaultStore`）、资产台账 `AssetRegistry`、`ChaCha20-Poly1305` 机密库与 `LiveScrubber` | `crates/nypi-vault/src/lib.rs` |
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
 | **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector/` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
 | **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes.rs`、双向 TLS 1.3 确认码准入 `pairing.rs`、跨网中继与直连选路 `relay.rs` / `reach.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度 | `crates/nypi-hub/src/lib.rs` |
@@ -128,7 +129,7 @@ flowchart TB
    每台 `personal` 节点保留一份 Hub 状态的**热备副本**（`~/.nypi/standby/`，任何工具不可读）：即整个 NyPi 主目录去掉只属于单台机器的部分（`run/`、`logs/`、`bin/`、`models/`、`node/`、设备密钥、`instance.json` 等），包含会话、Vault、任务账本、目标、存储、设备注册表、Hub 密钥、加密秘密库及其主密钥、以及设置中列出的环境文件（主目录外的放到 `env/<名称>`）。同步按差量进行：只追加的 `.jsonl` 发送新增尾部，其他文件长度或 SHA-256 变化时整份发送，删除的文件同步删除；节点逐个校验全部通过才应用。直连时每 `hub.standbyMinutes`（默认 5 分钟）以及 `Principal` 做出决定后最快一分钟同步一次；经中继时最多每 30 分钟一次且不超过中继单链路带宽的一半；`exec-only` 节点永远拿不到副本。在个人节点上执行 **`nypi hub here`** 即计划迁移：旧 Hub 暂停调度与空闲反思，等待 `Principal` 当前激活结束（最多 `hub.handoverWaitSeconds` 秒），在下一个工具边界停下正在运行的任务（账本中保留为中断，新 Hub 像重启后一样续跑），发送最后一份差量，确认目标应用后把自己写成 `epoch` N+1 的节点、通知所有节点新地址、关闭链接与中继控制连接、停掉看板，最后才回复 `released`；目标把副本变成正式主目录（自身原有状态移到 `diverged/node-<时间>/`），安装主密钥，写成 N+1 的 Hub 并由 supervisor 启动。迁移在 `released` 之前任何一步失败，则旧 Hub 以原 `epoch` 重启、目标不变。Hub 失联超过 `hub.forceAfterSeconds`（默认 120 秒）时可用 **`nypi hub here --force`** 从热备副本接管（提示副本时间与可能丢失的内容并需确认）。**唯一 Hub** 由 `epoch` 保证：中继只接受更高的 `epoch`（或同一实例的相同 `epoch`），节点拒绝更低的 `epoch`；旧 Hub 一旦从中继拒绝、节点问候或 mDNS 得知更高的 `epoch`，立刻停工，把状态整体移到 `diverged/<旧epoch>-<时间>/`，自己变成节点，并在连上新 Hub 后通过其通知箱告诉用户状态所在位置，绝不自动合并。Hub 密钥随 Hub 迁移，所有机器无需重新加入。
 6. **在任何个人机器上执行 Hub 命令（`protocol.rs`、`output.rs`，D96）**
    各类存储都在 Hub 上，因此在 `personal` 节点上执行 `tasks`、`goals`、`memory`、`portrait`、`schedule`、`specialists`、`reflections`、`dmn`、`rate`、`scorecard`、`notices`、`trace`、`eval --list`、`devices`、`secrets` 时，命令以 `HubCommand::Admin { argv }` 通过 `talk` 链接送到 Hub，由 `daemon/remote.rs` 在进入对话之前、仅对 `personal` 机器、且仅对 `protocol.rs` 白名单内的命令执行；Hub 用与本机终端完全相同的代码运行（输出经 `outln!` 宏收集到该任务自己的缓冲区），再把文本与退出码送回。`nypi secrets set` 在节点上以不回显方式读取值、经固定公钥的 TLS 链接发送，由 Hub 存入秘密库，值绝不出现在输出、日志或审计记录中；`rate` 的逐条评定在节点上询问并逐条发送。会启动运行的子命令（`goals review`、`specialists run`、`schedule tick`、`dmn run`、`tasks resume`、基准测试）不转发；`exec-only` 节点上这些命令直接拒绝，Hub 也会拒绝。
-7. **经签名验证的自我更新（`nypi-core/src/update.rs`、`nypi-cli/src/update.rs`，D98）**
+7. **经签名验证的自我更新（`nypi-cli/src/release.rs`、`nypi-cli/src/update.rs`，D98；D126 起清单与签名校验也归程序本身）**
    每个 GitHub Release 包含各目标平台的 `nypi-<版本>-<目标>.tar.gz`、`SHA256SUMS`、`manifest.json` 以及 `manifest.json.sig`（对清单原始字节的 Ed25519 签名）。发布公钥在构建时通过 `NYPI_RELEASE_PUBKEY` 内置。`nypi update` 先验签名，再比较版本（降级必须用 `--version` 明确指定），下载本机目标的归档并边下载边计算 SHA-256，大小与哈希必须与签名清单一致；只解出其中唯一的 `nypi`（含越界路径或链接的归档整体拒绝），执行 `nypi.new --version` 预检，然后把旧二进制保存为 `nypi.prev`、写入 `run/update-pending.json`、原子重命名替换 `~/.nypi/bin/nypi` 并重启 supervisor。supervisor 在所有服务连续存活 30 秒后确认更新；若服务反复崩溃或 90 秒内未能存活，则停服、恢复 `nypi.prev`、把该版本记为 `blockedVersion`、向通知箱发错误通知并退出由服务管理器以旧二进制重启。后台模式 `update.mode`：`notify`（默认，每 6 小时检查一次，每个版本只提醒一次）、`auto`（仅在空闲且处于 `autoApplyWindow` 内自动更新，运行中继的机器除非 `autoRelay` 否则只提醒）、`off`。Hub 上 `nypi update --node <名称>` / `--all` 可逐台滚动更新节点（每台节点用自己内置的公钥自行验证），最后更新 Hub；`exec-only` 节点无权发起。智能体不能执行 `nypi update`（无论以何种路径调用 `nypi`、子命令前带何种全局参数）。仓库附带 CI、三平台发布工作流与 `scripts/install.sh` 安装脚本。D99 的完善：更新待确认时，supervisor 的第一轮会按各服务文件记录的 PID 停掉所有仍运行旧二进制的进程（包括之前的 supervisor 启动的进程），再用新二进制重新启动，确认计时由此开始；更新待确认期间 supervisor 被启动超过 3 次时，在进入循环前就恢复 `nypi.prev`；`--check` 与交互确认支持 `--allow-unsigned`；自动更新失败会对该版本提醒一次；预发布版本按 SemVer 2.0.0 排序；发布公钥可直接写入源码中的 `DEFAULT_RELEASE_PUBLIC_KEY`。macOS 的 `~/Library/LaunchAgents` 与 Linux 的 `~/.config/systemd/user` 均受 `Protected` 写保护，工具无法植入在沙盒外运行的服务。热备同步缓存每个文件的长度、修改时间与 SHA-256（日志还缓存摘要状态），未变化的文件不再读取，增长的日志只读尾部。中继只在连接来自本机回环（反向代理或 `cloudflared` 所在处）时才信任转发头，并取 `X-Forwarded-For` 的最后一项，或只读 `trustedHeader` 指定的头。看板静态文件带 `ETag`，浏览器已有时返回 `304`，API 仍为 `no-store`。
 8. **断网不丢调用结果（`nypi-node/src/journal.rs`）**
    远端节点对每个调用 ID 记本地追加日志，确保至多执行一次；网络闪断期间正在运行的命令继续保留 120 秒租约，重连后自动补交未确认的执行结果。
@@ -380,10 +381,18 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 
 ### 2q. 安全边界加固与在线正确性修复（D125，Wave 0）
 - **远端管理命令按解析后的命令判定**：`protocol::admin_allowed` 只是按词的初筛；真正的关口是 `nypi-cli` 的 `carried`：`hub_use` 对每个命令与子命令穷举分类，命令行不得带任何运行类旗标（`--no-session`、`--all`、`--model`、提示词……），`secrets set` 必须带上在节点上读取的值，绝不读取 Hub 的标准输入；错误经 `errln!` 输出。`specialists --no-session run`、`schedule --all tick` 这类夹带被拒绝（退出码 2）。
-- **脱敏收口**：`Inspector::after_tool_call` 作为每次运行的第一个钩子，对每个工具结果（文本与 `details`）脱敏，`bash`、`read`、`mcp__*`、命令工具一视同仁；`AuditWriter::write` 与 `SessionStore`（`scrub_with`）写盘前脱敏；外部专家的进度、答案与 `runs/<id>.log` 流式脱敏（仍只清理环境变量，不进沙箱）；无凭证的 `http_request` 响应同样脱敏。记录在序列化之前按值脱敏（`scrub_value`/`scrub_json`、`Board::scrub`），含换行、引号、反斜杠的机密（如 PEM 私钥）不会因 JSON 转义而漏网，也不会把记录弄坏成 `null`。`memory`、`self_prompt`、`goals` 与 `http_request` 的 URL/请求体拒绝原始机密；`find_secret_hit` 检查每一处 "bearer"；Bedrock 的 AWS 密钥加入 `KNOWN_PROVIDER_ENV_VARS`，不再传给子进程与编码代理。
+- **脱敏收口**：`Inspector::after_tool_call` 作为每次运行的第一个钩子，对每个工具结果（文本与 `details`）脱敏，`bash`、`read`、`mcp__*`、命令工具一视同仁；`AuditWriter::write` 与 `SessionStore`（`scrub_with`）写盘前脱敏；外部专家的进度、答案与 `runs/<id>.log` 流式脱敏（仍只清理环境变量，不进沙箱）；无凭证的 `http_request` 响应同样脱敏。记录在序列化之前按值脱敏（`scrub_value`/`scrub_json`、`Board::scrub`），含换行、引号、反斜杠的机密（如 PEM 私钥）不会因 JSON 转义而漏网，也不会把记录弄坏成 `null`。`memory`、`self_prompt`、`goals` 与 `http_request` 的 URL/请求体拒绝原始机密；`find_secret_hit` 检查每一处 "bearer"；Bedrock 的 AWS 密钥加入提供方凭证表（D126 起为 `auth::provider_env_vars`），不再传给子进程与编码代理。
 - **审批只按自己的 ID 关闭**：主 Worker 结束不再批量清空 Shell、泵、Telegram、终端与 TUI 中的待答审批，`Beside` 任务与后台专家的问题照常可答，只有 `Approval::Closed`（作答、超时或提问方停止）才关闭它。
 - **Principal 状态与迁移、更新**：`supervisor` 与 Hub 迁移都通过 `principal::saved_status` 读取（只认存活进程的活跃/挂起/排队激活）；迁移在目标回复 `Have` 之前不做任何改变；节点把进行中的 ACP 会话计入运行中（`acp:<id>`）；`supervisor` 后台异步检查更新、停止子进程 10 秒后 SIGKILL、`down` 按 PID 文件停掉看板与中继、刚启动的 Hub 宽限期内不跑兜底轮次；`NyPi.app` 在 `run/update-pending.json` 十分钟内不自启服务。
 - **其余修复**：Briefing Pack 读尾部时切在多字节字符中间不再丢光；新主目录首个 `chat` 视图立即发送；路径段不再把 `+` 解为空格；令牌链接跳转只到看板自身路径；看板读取失败返回 500；任务故事的调用下标与批量审阅的退回归属修正，任务故事按 D121 拆分用量（`usage`）；合并批次保留账本 ID；三层 Shell 的提醒都带 `at`、`!` 命令带焦点、审阅后释放暂存报告；中继按 16 KiB 分片转发、WebSocket 分片间允许 Ping/Pong；评测 `--three-planes` 计算真实引用并强制 `tasks.defaultRunner: native`；`NYPI_GIT_SHA` 随每次提交更新；CI 增加看板页面检查与 `NyPi.app` 契约检查。
+
+### 2r. 基础层统一（D126，Wave 1）
+- **`nypi-vault` 成为纯存储层**：不再依赖 `nypi-agent` 与 `nypi-ai`。`vault_*` 与 `asset_manage` 工具移到 `nypi-core/src/tools/`（`vault.rs`、`assets.rs`），直接持有 `Protected`，去掉 `ReadGuard` 回调；Chat 查询缩短等待改由 `ToolContext::wait_at_most` 传递，不再把 `queryWaitMs` 塞进模型参数；存储层只通过自己的 `Embed` trait 使用向量来源（`nypi_core::embedding` 适配 `nypi-ai`）；记忆与金库索引共用 `ranking.rs` 的 BM25 + 语义混合；删除无人调用的 `VaultIndex::embed_missing`。居中校准成为可组合的 `Centered` 包装，Gemini 与 OpenAI 兼容端点一视同仁（端点向量也归一化），校准语句归存储层所有；引用带 `/centered`，居中与未居中的向量永不互比。
+- **JSONL 统一且崩溃安全**：折叠器由状态类型的 `LogFold` 决定，缓存键为规范化路径；每次追加都持有该文件在进程内唯一的写锁（`SharedByKey`，随最后持有者释放），删除各存储无效的实例锁；`Folded::append_with` 在锁内读后追加（决策日志序号、资产 upsert）；`chat/turns.jsonl`、`stores/activations.jsonl`、`portrait.jsonl`、`dmn/passes.jsonl` 改为折叠读取（`Records<T>` 共享快照），`DecisionJournal::last_seq` 零拷贝；按行切分后再解码，被截断的多字节字符只损失本行；`Position`（偏移、inode、末尾 64 字节）同时用于读模型缓存与审计尾随；设置、信任、设备注册表、对话历史、Principal 状态改用唯一临时文件名原子写（`atomic.rs`，读改写用 `atomic::update`）。
+- **`nypi-ai` 单一请求管线与单一重试**：五个适配器都经 `transcript::prepare`：领头系统提示永不改写；中途更新只在有对应角色的线路（Chat Completions 的 `system`、Responses 的 `developer`）且目录标明支持时原地发送，其余（Anthropic、Bedrock、Gemini 与未验证模型）作为 `[System update]` 用户轮，且绝不插入工具调用与结果之间。`post_json` 只发一次，不再暗中重试；`Retry-After`/`retry-after-ms` 以统一格式带出，由 `retry::retry_delay`（`RetryState` 与 `retry_assistant_call` 共用，含溢出保护）按上限采纳；溢出判断计入缓存写入；`supportsTemperature` 统一执行；Bedrock 的 Claude 模型从 Anthropic 目录继承 `Compat`，思考预算统一为 Pi 的表；SSE 读取、失败收尾、工具 ID 规范化合并到 `providers/common.rs`。`AuthSnapshot` 一次读取 `auth.json`（变更才重读），环境文件按主目录登记并在修改后生效，不再跨主目录串值；`PROVIDER_ENV_VARS` 为唯一表；合并后的模型目录按文件路径、修改时间与长度缓存（至多 4 份）；预热只针对最近一次请求的服务器。
+- **`SlotId` 实时模型解析**：九个模型槽位由 `LiveSettings::resolve(slot, registry)` 沿同一回退链解析（查询→对话，审查员→规划，规划与各类旁路→工作）；Chat、查询、Principal、审批审查员（不再冻结回退模型）、画像、观察者（实时跟随 `thinking.model`）与 `refresh_live`（覆盖全部九个槽位）都走它。
+- **`ProcessStatus<T>`**：`run/` 下的 `hub.json`、`supervisor.json`、`board.json`、`node.json`、`relay.json`（旧 `relay.pid` 仍可读以便停止）统一为 `{ pid, started, …}`，经唯一临时文件原子写入且仅本人可读，进程在内存中修改自己的记录再整体写出，修复 `node.json` 读改写竞争导致 supervisor 误启第二个节点；`NyPi.app` 按 `supervisor.json` 内的 `lastRound` 判断存活，与 Rust 一致；仍兼容 D100 之前的 `daemon.json` 停止回退。
+- **模块归位**：`update.rs`（现 `nypi-cli/src/release.rs`）与 `scorecard.rs`（现 `nypi-cli/src/scorecard/`）移出 `nypi-core`，默认仓库随 `UpdateSettings::default_repo`，`ScorecardSettings` 留在 `config.rs`；`export_html.rs` 由运行时调用，留在核心；`nypi-node` 只启用实际用到的 Tokio 特性；`nypi-cli` 去掉未用的 `nypi-hub-proto`。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

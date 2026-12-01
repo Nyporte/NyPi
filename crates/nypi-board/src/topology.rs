@@ -1195,8 +1195,6 @@ mod tests {
             // Where the device tools run, and this computer as a node: parts of Devices.
             "place.rs",
             "device.rs",
-            // Releases and their signatures: part of the supervisor, which applies updates (D98).
-            "update.rs",
             // Every prompt by name, and the model settings as the files say now: parts of the
             // system prompt and of each plane, set on the Settings page (D106).
             "prompt_book.rs",
@@ -1204,6 +1202,11 @@ mod tests {
             // What runtimes of one process share by a home or a path while they hold it (D124):
             // part of the Worker, the Inspector, the vault, and the board link that use it.
             "shared.rs",
+            // The embedding sources as Memory and the Vault rank with them (D126): part of both.
+            "embedding.rs",
+            // What the hub, the board, a node, and the relay say of themselves in run/ (D126):
+            // part of each, and of the supervisor that reads them.
+            "process_status.rs",
         ];
         let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
         for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {

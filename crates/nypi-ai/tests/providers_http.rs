@@ -235,3 +235,46 @@ async fn embeddings_over_http_come_back_in_order() {
     assert_eq!(serde_json::from_str::<Value>(&request.body).unwrap()["input"], json!(["first", "second"]));
     assert!(embedder.reference().starts_with("embed-1@http://"));
 }
+
+/// A request is sent once (decision D126): a status the server answered with comes back with
+/// the wait it asked for, for the one retry layer to honor, and a refused connection is not
+/// tried again underneath it.
+#[tokio::test]
+async fn a_failed_request_is_sent_once_and_names_the_servers_wait() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = served.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut chunk = [0u8; 8192];
+            let _ = socket.read(&mut chunk).await;
+            let body = r#"{"error":{"message":"slow down"}}"#;
+            let reply = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let model = model("openai-completions", "openai", "gpt-x", &format!("http://{address}/v1"));
+    let opts = StreamOptions { api_key: Some("k".into()), ..Default::default() };
+    let reply = run(&model, opts.clone()).await;
+    let error = reply.error_message.unwrap_or_default();
+    assert!(error.starts_with("HTTP 429 (retry after 7000 ms):"), "{error}");
+    assert_eq!(nypi_ai::retry::server_wait_ms(&error), Some(7000));
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Nothing listens here: one attempt, failed at once, for the retry layer to decide on.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let model = model_at(&format!("http://{closed}/v1"));
+    let began = std::time::Instant::now();
+    let reply = run(&model, opts).await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(1), "no hidden backoff: {:?}", began.elapsed());
+    assert!(nypi_ai::retry::is_retryable_assistant_error(&reply), "{:?}", reply.error_message);
+}
+
+fn model_at(base_url: &str) -> Model {
+    model("openai-completions", "openai", "gpt-x", base_url)
+}

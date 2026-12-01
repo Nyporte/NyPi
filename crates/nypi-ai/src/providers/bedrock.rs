@@ -22,7 +22,7 @@ use crate::auth::lookup_env;
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::{Model, ThinkingLevel};
 use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_json};
-use crate::transform::prepare_for_model;
+use crate::providers::common;
 use crate::types::{ContentBlock, Context, Message, StopReason};
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
@@ -82,7 +82,7 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
 
     let response = match post_json(&url, &headers, &body, &opts.cancel).await {
         Ok(response) => response,
-        Err(failure) => return finish_failure(builder, failure),
+        Err(failure) => return common::fail(builder, failure),
     };
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
@@ -91,8 +91,8 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
         match next_chunk(&mut stream, &opts.cancel).await {
             Chunk::Data(bytes) => buffer.extend_from_slice(&bytes),
             Chunk::End => break,
-            Chunk::Aborted => return finish_failure(builder, RequestFailure::Aborted),
-            Chunk::Failed(message) => return finish_failure(builder, RequestFailure::Failed(message)),
+            Chunk::Aborted => return common::fail(builder, RequestFailure::Aborted),
+            Chunk::Failed(message) => return common::fail(builder, RequestFailure::Failed(message)),
         }
         let frames = match decode_frames(&mut buffer) {
             Ok(frames) => frames,
@@ -106,11 +106,6 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
         }
     }
     state.finish(builder);
-}
-
-fn finish_failure(builder: MessageBuilder, failure: RequestFailure) {
-    let (stop, message) = failure.into_parts();
-    builder.finish(stop, Some(message));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -131,10 +126,10 @@ pub(crate) fn is_claude(model: &Model) -> bool {
 
 const CLAUDE_5: [&str; 4] = ["opus-5", "sonnet-5", "haiku-5", "fable-5"];
 
-fn supports_adaptive_thinking(model: &Model) -> bool {
-    matches_any(model, &["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"]) || matches_any(model, &CLAUDE_5)
-}
-
+// Block binding and prompt caching are Bedrock's own and not in the catalog, so they are still
+// told by name; how a Claude model thinks and whether it takes a temperature come from its
+// `Compat`, which the catalog gives a Bedrock Claude model from the same Anthropic model's
+// (`models::inherit_claude_compat`, decision D126).
 fn supports_block_binding(model: &Model) -> bool {
     matches_any(model, &["opus-4-7", "opus-4-8"]) || matches_any(model, &CLAUDE_5)
 }
@@ -146,35 +141,10 @@ fn supports_prompt_caching(model: &Model) -> bool {
     matches_any(model, &CLAUDE_5) || matches_any(model, &["-4-", "claude-3-7-sonnet", "claude-3-5-haiku"])
 }
 
-fn claude_effort(model: &Model, level: ThinkingLevel) -> String {
-    if level == ThinkingLevel::Xhigh && (matches_any(model, &["opus-4-7", "opus-4-8"]) || matches_any(model, &CLAUDE_5))
-    {
-        return "xhigh".into();
-    }
-    if let Some(Some(mapped)) = model.thinking_level_map.get(level.as_str()) {
-        return mapped.clone();
-    }
-    match level {
-        ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        _ => "high",
-    }
-    .into()
-}
-
-/// Pi's default budgets for budget-based Claude thinking (simple-options.ts).
-fn thinking_budget(level: ThinkingLevel) -> u64 {
-    match level {
-        ThinkingLevel::Off | ThinkingLevel::Minimal => 1024,
-        ThinkingLevel::Low => 2048,
-        ThinkingLevel::Medium => 8192,
-        _ => 16384,
-    }
-}
-
 pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, region: &str) -> Value {
-    // Converse takes one system block list, not system messages in the conversation.
-    let ctx = &crate::transcript::prepare(ctx, false);
+    // Converse takes one system block list, not system messages in the conversation: the head
+    // stays as cached, and a later update is a `[System update]` user turn (decision D126).
+    let ctx = &crate::transcript::prepare(ctx, model);
     let reasoning = (model.reasoning && opts.thinking != ThinkingLevel::Off).then_some(opts.thinking);
     let claude = is_claude(model);
     let mut max_tokens = crate::provider::requested_max_tokens(model, opts.max_tokens);
@@ -183,7 +153,7 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
         let gov_cloud =
             region.starts_with("us-gov-") || model.id.starts_with("us-gov.") || model.id.starts_with("arn:aws-us-gov:");
         if claude {
-            let mut fields = if supports_adaptive_thinking(model) {
+            let mut fields = if model.compat.force_adaptive_thinking {
                 let binding = !gov_cloud && supports_block_binding(model);
                 let mut thinking = json!({ "type": "adaptive" });
                 if !gov_cloud {
@@ -192,21 +162,16 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
                 if binding {
                     thinking["block_binding"] = json!({ "prefix_mismatch_behavior": "drop_block" });
                 }
-                let mut fields =
-                    json!({ "thinking": thinking, "output_config": { "effort": claude_effort(model, level) } });
+                let effort = model.native_effort(level).unwrap_or_else(|| "high".into());
+                let mut fields = json!({ "thinking": thinking, "output_config": { "effort": effort } });
                 if binding {
                     fields["anthropic_beta"] = json!([THINKING_BINDING_CONTROLS_BETA]);
                 }
                 fields
             } else {
                 // The answer needs room beside the budget, as in Pi's adjustMaxTokensForThinking.
-                let mut budget = thinking_budget(level);
-                let ceiling = match opts.max_tokens {
-                    Some(base) => (base + budget).min(model.max_tokens),
-                    None => model.max_tokens,
-                };
+                let (ceiling, budget) = model.room_for_thinking(opts.max_tokens, level);
                 max_tokens = Some(ceiling);
-                budget = budget.min(ceiling.saturating_sub(1024));
                 let mut thinking = json!({ "type": "enabled", "budget_tokens": budget });
                 if !gov_cloud {
                     thinking["display"] = json!("summarized");
@@ -247,7 +212,8 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
     if let Some(max_tokens) = max_tokens {
         inference.insert("maxTokens".into(), json!(max_tokens));
     }
-    if let Some(temperature) = opts.temperature {
+    // Claude takes no temperature while it thinks, as on Anthropic's own API.
+    if let Some(temperature) = common::temperature(model, opts).filter(|_| !(claude && reasoning.is_some())) {
         inference.insert("temperature".into(), json!(temperature));
     }
     if !inference.is_empty() {
@@ -268,7 +234,7 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
 }
 
 fn normalize_id(id: &str) -> String {
-    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(64).collect()
+    common::safe_tool_id(id)
 }
 
 fn text_block(text: &str) -> Option<Value> {
@@ -298,7 +264,7 @@ fn sanitize_document(value: &Value) -> Value {
 
 fn convert_messages(model: &Model, ctx: &Context, caching: bool) -> Vec<Value> {
     let claude = is_claude(model);
-    let messages = prepare_for_model(&ctx.messages, model);
+    let messages = &ctx.messages;
     let mut out: Vec<Value> = Vec::new();
     let mut index = 0;
     while index < messages.len() {
@@ -317,7 +283,12 @@ fn convert_messages(model: &Model, ctx: &Context, caching: bool) -> Vec<Value> {
                 if content.is_empty() {
                     content.push(json!({ "text": EMPTY_TEXT_PLACEHOLDER }));
                 }
-                out.push(json!({ "role": "user", "content": content }));
+                // Converse wants the roles to alternate: an update after tool results joins the
+                // user turn that holds them.
+                match out.last_mut().filter(|last| last["role"] == "user") {
+                    Some(last) => last["content"].as_array_mut().expect("user content").append(&mut content),
+                    None => out.push(json!({ "role": "user", "content": content })),
+                }
             }
             Message::Assistant(assistant) => {
                 let mut content = Vec::new();
@@ -832,6 +803,8 @@ mod tests {
         }))
         .unwrap();
         model.api = Api::BedrockConverseStream;
+        // As the catalog gives it: the same Claude model's compat on Anthropic's API.
+        crate::models::inherit_claude_compat(std::slice::from_mut(&mut model), crate::ModelRegistry::builtin().all());
         model
     }
 

@@ -99,12 +99,12 @@ impl Economics {
 
     /// What the planes spent from `since` to before `until` (milliseconds since the epoch).
     pub fn over(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Economics {
-        let turns = crate::chat::read_turns(paths);
+        let turns = crate::chat::turns(paths);
         let mut spends = chat_spends(&turns, since, until);
         spends.extend(principal_spends(paths, since, until));
         spends.extend(worker_spends(reads, paths, since, until));
         let mut economics = Economics::of(&spends);
-        for turn in &turns {
+        for turn in turns.iter() {
             if turn.ttft_ms == 0 || !ms_of(&turn.at).is_some_and(|at| at >= since && at < until) {
                 continue;
             }
@@ -126,7 +126,7 @@ impl Economics {
 
 /// Every spend of the three planes from `since` to before `until`.
 pub fn spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
-    let mut spends = chat_spends(&crate::chat::read_turns(paths), since, until);
+    let mut spends = chat_spends(&crate::chat::turns(paths), since, until);
     spends.extend(principal_spends(paths, since, until));
     spends.extend(worker_spends(reads, paths, since, until));
     spends

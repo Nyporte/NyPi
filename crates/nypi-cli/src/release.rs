@@ -3,7 +3,8 @@
 //! SHA-256) and `manifest.json.sig`, an Ed25519 signature over the manifest's exact bytes. A
 //! machine believes a manifest only when the signature is made by the release key built into the
 //! program (`release_public_key`), and an archive only when its size and SHA-256 are the signed
-//! ones. Downloading, unpacking, and putting a binary in place are the program's (`nypi-cli`).
+//! ones. Downloading, unpacking, and putting a binary in place are `update.rs`'s. Only the program
+//! updates itself, so this is the program's too, not the core's (decision D126).
 
 use std::collections::BTreeMap;
 
@@ -21,13 +22,6 @@ pub const DEFAULT_RELEASE_PUBLIC_KEY: Option<&str> = Some("fXOwgtpclR1H86OQ4bLqN
 /// either, no update is taken in the background, and by hand only with `--allow-unsigned`.
 pub fn release_public_key() -> Option<&'static str> {
     option_env!("NYPI_RELEASE_PUBKEY").filter(|key| !key.trim().is_empty()).or(DEFAULT_RELEASE_PUBLIC_KEY)
-}
-
-/// The public repository releases come from, as `Cargo.toml` names it; a fork changes that line,
-/// or `update.repo` in `settings.json`.
-pub fn default_repo() -> String {
-    let url = env!("CARGO_PKG_REPOSITORY");
-    url.trim_end_matches('/').trim_end_matches(".git").trim_start_matches("https://github.com/").to_string()
 }
 
 /// One archive of a release.
@@ -213,7 +207,9 @@ impl Source {
         }
     }
 
-    /// A release server on loopback, for tests: plain HTTP is taken only there.
+    /// A release server on loopback, for tests: plain HTTP is taken only there, and only a test
+    /// build has it.
+    #[cfg(test)]
     pub fn loopback(base: &str) -> Result<Source, String> {
         let base = base.trim_end_matches('/');
         let ok =
@@ -242,6 +238,7 @@ impl Source {
         format!("{}/tag/{tag}", self.base)
     }
 
+    #[cfg(test)]
     pub fn is_https(&self) -> bool {
         self.base.starts_with("https://")
     }
@@ -331,7 +328,7 @@ mod tests {
         assert!(Source::github("alice").is_err() && Source::github("a/b/c").is_err());
         assert!(Source::loopback("http://127.0.0.1:8080").is_ok());
         assert!(Source::loopback("http://example.com").is_err(), "plain HTTP elsewhere");
-        let repo = default_repo();
+        let repo = nypi_core::config::UpdateSettings::default_repo();
         assert!(Source::github(&repo).is_ok(), "the repository in Cargo.toml: {repo}");
     }
 

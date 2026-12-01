@@ -211,12 +211,8 @@ pub(super) fn trim_history(messages: &mut Vec<Message>, limit: usize) {
 /// Write chat's history for `session` into `dir`. It is bounded by `historyMessages`, so the
 /// whole file is written each time, through a draft, never half.
 pub(super) fn write_history(dir: &std::path::Path, session: &str, messages: &[Message]) -> std::io::Result<()> {
-    let path = history_file(dir, session);
-    let draft = path.with_extension("json.tmp");
-    std::fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(messages).map_err(std::io::Error::other)?;
-    std::fs::write(&draft, bytes)?;
-    std::fs::rename(&draft, &path)
+    nypi_vault::atomic::write(&history_file(dir, session), &bytes)
 }
 
 #[cfg(test)]

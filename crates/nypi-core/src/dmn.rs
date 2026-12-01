@@ -101,18 +101,22 @@ impl PassLog {
         crate::jsonl::append(&self.path, pass)
     }
 
+    /// Every pass, oldest first, as a snapshot shared with other readers: only what was
+    /// appended since this process last read the log is parsed (jsonl.rs).
+    pub fn passes(&self) -> std::sync::Arc<Vec<Pass>> {
+        crate::jsonl::records(&self.path)
+    }
+
     pub fn load(&self) -> Vec<Pass> {
-        std::fs::read_to_string(&self.path)
-            .map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
-            .unwrap_or_default()
+        self.passes().as_ref().clone()
     }
 
     /// Passes and tokens since local midnight.
     pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
         let midnight = now.with_timezone(&chrono::Local).date_naive();
-        let today: Vec<Pass> = self
-            .load()
-            .into_iter()
+        let passes = self.passes();
+        let today: Vec<&Pass> = passes
+            .iter()
             .filter(|p| {
                 DateTime::parse_from_rfc3339(&p.at)
                     .is_ok_and(|t| t.with_timezone(&chrono::Local).date_naive() == midnight)

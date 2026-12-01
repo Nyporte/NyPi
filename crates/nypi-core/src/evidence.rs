@@ -317,7 +317,7 @@ pub struct Dossier {
 pub fn dossier(
     reads: &ReadCache,
     paths: &Paths,
-    vault: Option<&nypi_vault::tools::VaultStore>,
+    vault: Option<&nypi_vault::store::VaultStore>,
     task: &TaskId,
     workspace: Option<&str>,
     answer: &str,

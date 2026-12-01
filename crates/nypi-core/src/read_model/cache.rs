@@ -6,7 +6,8 @@
 //! views), keeping what made them correct:
 //!
 //! - An audit file is read again only from where it was left, a line still being written waits,
-//!   and a file that shrank is read whole again (D115).
+//!   and a file that is not the one read before (shrunk, or replaced by another, even a longer
+//!   one) is read whole again: its place is a `jsonl::Position`, the logs' own check (D115, D126).
 //! - A window seeks to its start by marks taken from the raw lines as they are read, a mark every
 //!   `MARK_EVERY` lines counted across appends, each with the newest time before it, so lines
 //!   written out of order are never skipped (D120).
@@ -87,8 +88,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// One audit file read so far, as some kind of item made of its lines.
 struct Appended<T> {
-    /// Bytes read, up to the last whole line.
-    offset: u64,
+    /// Where the reading stopped, up to the last whole line.
+    position: crate::jsonl::Position,
     /// The items, in the chunks they were read in: new lines add a chunk rather than copy what a
     /// reader still holds.
     chunks: Vec<Arc<Vec<T>>>,
@@ -97,7 +98,7 @@ struct Appended<T> {
 
 impl<T> Appended<T> {
     fn new() -> Self {
-        Appended { offset: 0, chunks: Vec::new(), used: Instant::now() }
+        Appended { position: Default::default(), chunks: Vec::new(), used: Instant::now() }
     }
 }
 
@@ -111,18 +112,6 @@ fn evict<T>(files: &mut HashMap<PathBuf, T>, used: impl Fn(&T) -> Instant) {
         };
         files.remove(&oldest);
     }
-}
-
-/// The whole lines of `file` from `offset` on, and how many bytes they took.
-fn read_lines_from(file: &Path, offset: u64) -> Option<(u64, Vec<u8>)> {
-    let mut handle = std::fs::File::open(file).ok()?;
-    handle.seek(SeekFrom::Start(offset)).ok()?;
-    let mut bytes = Vec::new();
-    handle.read_to_end(&mut bytes).ok()?;
-    // A line still being written is left for the next look.
-    let whole = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
-    bytes.truncate(whole);
-    Some((whole as u64, bytes))
 }
 
 /// Where a file's lines start, by time: at every `MARK_EVERY`th line, its offset and the newest
@@ -245,16 +234,13 @@ impl ReadCache {
         evict(&mut kept, |file| file.used);
         let mut out = Vec::new();
         for file in files {
-            let len = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
             let entry = kept.entry(file.clone()).or_insert_with(Appended::new);
-            if len < entry.offset {
-                *entry = Appended::new();
+            let appended = entry.position.advance(&file);
+            if appended.as_ref().is_none_or(|appended| appended.restarted) {
+                entry.chunks.clear();
             }
-            if len > entry.offset
-                && let Some((read, bytes)) = read_lines_from(&file, entry.offset)
-            {
-                self.counters.audit_bytes_read.fetch_add(read, Ordering::Relaxed);
-                entry.offset += read;
+            if let Some(bytes) = appended.map(|appended| appended.lines).filter(|bytes| !bytes.is_empty()) {
+                self.counters.audit_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 let fresh: Vec<Value> = bytes
                     .split(|byte| *byte == b'\n')
                     .filter(|line| !line.is_empty())
@@ -286,34 +272,37 @@ impl ReadCache {
         files.reverse();
         let mut out = Vec::new();
         for file in files {
-            let len = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
-            let offset = {
+            let position = {
                 let mut kept = lock(&self.calls);
                 evict(&mut kept, |file| file.used);
                 let entry = kept.entry(file.clone()).or_insert_with(Appended::new);
-                if len < entry.offset {
-                    *entry = Appended::new();
-                }
                 entry.used = Instant::now();
-                entry.offset
+                entry.position.clone()
             };
             // Read outside the lock: a past day's file is tens of megabytes, and the board's
             // snapshot should not wait for it behind another reader.
-            let fresh = (len > offset).then(|| read_lines_from(&file, offset)).flatten().map(|(read, bytes)| {
+            let mut moved = position.clone();
+            let fresh = moved.advance(&file).map(|appended| {
                 let calls: Vec<LoggedCall> =
-                    String::from_utf8_lossy(&bytes).lines().filter_map(audit::logged_call).collect();
-                (read, calls)
+                    String::from_utf8_lossy(&appended.lines).lines().filter_map(audit::logged_call).collect();
+                (appended.restarted, appended.lines.len() as u64, calls)
             });
             let mut kept = lock(&self.calls);
             let entry = kept.entry(file.clone()).or_insert_with(Appended::new);
             // Another reader took the same lines in meanwhile: theirs stand.
-            if let Some((read, calls)) = fresh
-                && entry.offset == offset
-            {
-                self.counters.audit_bytes_read.fetch_add(read, Ordering::Relaxed);
-                entry.offset += read;
-                if !calls.is_empty() {
-                    entry.chunks.push(Arc::new(calls));
+            if entry.position == position {
+                entry.position = moved;
+                match fresh {
+                    None => entry.chunks.clear(),
+                    Some((restarted, read, calls)) => {
+                        if restarted {
+                            entry.chunks.clear();
+                        }
+                        self.counters.audit_bytes_read.fetch_add(read, Ordering::Relaxed);
+                        if !calls.is_empty() {
+                            entry.chunks.push(Arc::new(calls));
+                        }
+                    }
                 }
             }
             out.extend(entry.chunks.iter().cloned());

@@ -29,6 +29,8 @@ async fn stopped() {
 #[serde(rename_all = "camelCase", default)]
 pub struct NodeStatus {
     pub pid: u32,
+    /// When the node started; empty in a file written before decision D126.
+    pub started: String,
     pub connected: bool,
     /// Where the link goes: an address of the hub's, or the entry.
     pub address: String,
@@ -41,18 +43,20 @@ pub struct NodeStatus {
     pub running: usize,
 }
 
-fn write_status(paths: &Paths, status: &NodeStatus) {
-    let file = paths.node_status();
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_vec_pretty(status) {
-        let _ = std::fs::write(file, text);
+impl nypi_core::process_status::ProcessRecord for NodeStatus {
+    fn pid(&self) -> u32 {
+        self.pid
     }
 }
 
+/// The node's status file (`ProcessStatus`, decision D126): written whole, so the supervisor
+/// never reads half of one, takes the node for gone, and starts a second.
+fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<NodeStatus> {
+    nypi_core::process_status::ProcessStatus::at(paths.node_status())
+}
+
 pub fn read_status(paths: &Paths) -> Option<NodeStatus> {
-    serde_json::from_str(&std::fs::read_to_string(paths.node_status()).ok()?).ok()
+    status_file(paths).read()
 }
 
 /// Serve this machine's node to its hub until stopped: directly when it can, else through the
@@ -79,10 +83,14 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
     let offered: Vec<String> = node.declarations().into_iter().map(|tool| tool.name).collect();
     println!("Node {} ({}): offers {}.", instance.name, instance.trust.label(), offered.join(", "));
     let reach = Reach::local();
+    // Changed in memory and written whole: never read back from the file and written over.
+    let record = status_file(paths);
+    let started = nypi_core::process_status::now_stamp();
     let told_away = std::sync::atomic::AtomicBool::new(false);
     let said = |serving: &Serving, why: Option<&str>| {
         let status = NodeStatus {
             pid: std::process::id(),
+            started: started.clone(),
             connected: serving.connected,
             address: serving.address.clone(),
             path: if serving.connected {
@@ -93,7 +101,8 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
             since: chrono::Utc::now().to_rfc3339(),
             running: 0,
         };
-        write_status(paths, &status);
+        let running = record.own().map_or(0, |old| old.running);
+        let _ = record.write(&NodeStatus { running, ..status.clone() });
         match (serving.connected, why) {
             (true, _) => {
                 told_away.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -110,9 +119,7 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let running = counting.report().running.len();
-            if let Some(status) = read_status(paths).filter(|status| status.running != running) {
-                write_status(paths, &NodeStatus { running, ..status });
-            }
+            let _ = record.update(|status| status.running = running);
         }
     };
     tokio::select! {
@@ -120,8 +127,6 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         _ = count_calls => {}
         _ = stopped() => {}
     }
-    if let Some(status) = read_status(paths) {
-        write_status(paths, &NodeStatus { connected: false, ..status });
-    }
+    let _ = record.update(|status| status.connected = false);
     Ok(0)
 }

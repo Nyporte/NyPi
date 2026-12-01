@@ -372,8 +372,8 @@ pub async fn run(paths: &Paths, host: Host, local: bool, port: u16, new_token: b
     }
     let board = Board::new(paths.clone(), host, token);
     // Where this board serves, for `nypi board --link` and the supervisor's status.
-    let serving = Serving { pid: std::process::id(), port, local };
-    let _ = std::fs::write(serving_file(paths), serde_json::to_vec(&serving).unwrap_or_default());
+    let serving = Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local };
+    let _ = status_file(paths).write(&serving);
     tokio::spawn(web::serve_public(public, board.clone()));
     let served = start(board.clone(), links, listener);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -384,26 +384,35 @@ pub async fn run(paths: &Paths, host: Host, local: bool, port: u16, new_token: b
     }
     let _ = std::fs::remove_file(paths.board_socket());
     let _ = std::fs::remove_file(paths.board_public_socket());
-    let _ = std::fs::remove_file(serving_file(paths));
+    status_file(paths).remove_own();
     Ok(0)
 }
 
-/// Where a running board serves.
+/// Where a running board serves (`run/board.json`, decision D126).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Serving {
     pub pid: u32,
+    /// Empty in a file written before decision D126.
+    #[serde(default)]
+    pub started: String,
     pub port: u16,
     pub local: bool,
 }
 
-fn serving_file(paths: &Paths) -> std::path::PathBuf {
-    paths.home.join("run").join("board.json")
+impl nypi_core::process_status::ProcessRecord for Serving {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+/// The board's status file (`ProcessStatus`, decision D126).
+fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<Serving> {
+    nypi_core::process_status::ProcessStatus::at(paths.home.join("run").join("board.json"))
 }
 
 /// The board that is running now, if one is.
 pub fn running(paths: &Paths) -> Option<Serving> {
-    let serving: Serving = serde_json::from_str(&std::fs::read_to_string(serving_file(paths)).ok()?).ok()?;
-    ledger::process_alive(serving.pid).then_some(serving)
+    status_file(paths).running()
 }
 
 /// The port a board serves on unless told otherwise.

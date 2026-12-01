@@ -80,7 +80,7 @@ pub fn today_across(
     let mut today = today(day);
     let since = now - chrono::Duration::hours(24);
     let at = |text: &str| DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc));
-    for turn in nypi_core::chat::read_turns(paths) {
+    for turn in nypi_core::chat::turns(paths).iter() {
         if at(&turn.at).is_some_and(|at| at >= since) {
             today.errors += turn.tool_calls.iter().filter(|call| call.is_error).count() as u32;
         }

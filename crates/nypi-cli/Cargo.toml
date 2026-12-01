@@ -19,7 +19,6 @@ nypi-vault.workspace = true
 nypi-eval.workspace = true
 nypi-hub.workspace = true
 nypi-node.workspace = true
-nypi-hub-proto.workspace = true
 nypi-board.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
@@ -36,7 +35,7 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tokio-util.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true

@@ -70,9 +70,42 @@ pub async fn back_off(delay_ms: u64, abort: &CancellationToken) -> bool {
     }
 }
 
-/// Make one model call, retrying transient errors (Pi's `retryAssistantCall`). A reply that
-/// comes through, an abort, a deterministic error, or the last allowed failure is returned as
-/// it is. An abort during a wait returns the failed reply as aborted, so callers see one shape.
+/// How a failed HTTP request is told, with the wait its server asked for when it named one: the
+/// one form `post_json` writes and `server_wait_ms` reads (decision D126).
+pub fn http_failure(status: u16, wait_ms: Option<u64>, body: &str) -> String {
+    let wait = wait_ms.map(|ms| format!(" (retry after {ms} ms)")).unwrap_or_default();
+    format!("HTTP {status}{wait}: {body}")
+}
+
+/// The wait the server asked for, as `http_failure` wrote it into a failed reply's error.
+pub fn server_wait_ms(error: &str) -> Option<u64> {
+    static WAIT: OnceLock<Regex> = OnceLock::new();
+    let wait = WAIT.get_or_init(|| Regex::new(r"^HTTP \d{3} \(retry after (\d+) ms\):").expect("pattern compiles"));
+    wait.captures(error)?.get(1)?.as_str().parse().ok()
+}
+
+/// The one decision on a failed reply (decision D126), shared by `retry_assistant_call` and the
+/// runtime's `RetryState`: the wait before retry `attempt` (1-based), or None when it is not
+/// retried. An abort, a reply that did not fail, a context overflow (compaction's to recover
+/// from), a quota or billing error, and anything past the budget are not. The wait is the one the
+/// server asked for when it named one, else the policy's backoff, and never longer than
+/// `max_agent_delay_ms`.
+pub fn retry_delay(message: &AssistantMessage, attempt: u32, policy: &RetryPolicy) -> Option<u64> {
+    if message.stop_reason != StopReason::Error
+        || attempt > policy.budget()
+        || crate::overflow::is_context_overflow(message, None)
+        || !is_retryable_assistant_error(message)
+    {
+        return None;
+    }
+    let asked = message.error_message.as_deref().and_then(server_wait_ms);
+    Some(asked.unwrap_or_else(|| policy.delay_ms(attempt)).min(policy.max_agent_delay_ms))
+}
+
+/// Make one model call, retrying transient errors (Pi's `retryAssistantCall`) as `retry_delay`
+/// decides. A reply that comes through, an abort, a deterministic error, or the last allowed
+/// failure is returned as it is. An abort during a wait returns the failed reply as aborted, so
+/// callers see one shape.
 pub async fn retry_assistant_call<F, Fut>(
     mut produce: F,
     policy: &RetryPolicy,
@@ -86,26 +119,22 @@ where
     let mut attempt = 0;
     loop {
         let response = produce().await;
-        let failed = match response.stop_reason {
-            StopReason::Aborted => Some(None),
-            StopReason::Error if attempt < policy.budget() && is_retryable_assistant_error(&response) => None,
-            StopReason::Error => Some(response.error_message.clone()),
-            _ => {
-                if attempt > 0 {
-                    progress(RetryProgress::Finished { success: true, attempt, final_error: None });
-                }
-                return response;
-            }
-        };
-        if let Some(final_error) = failed {
+        if !matches!(response.stop_reason, StopReason::Error | StopReason::Aborted) {
             if attempt > 0 {
-                progress(RetryProgress::Finished { success: false, attempt, final_error });
+                progress(RetryProgress::Finished { success: true, attempt, final_error: None });
             }
             return response;
         }
+        let Some(delay_ms) = retry_delay(&response, attempt + 1, policy) else {
+            if attempt > 0 {
+                let final_error =
+                    (response.stop_reason == StopReason::Error).then(|| response.error_message.clone()).flatten();
+                progress(RetryProgress::Finished { success: false, attempt, final_error });
+            }
+            return response;
+        };
         attempt += 1;
         let error_message = response.error_message.clone().unwrap_or_else(|| "Unknown error".into());
-        let delay_ms = policy.delay_ms(attempt);
         progress(RetryProgress::Scheduled {
             attempt,
             max_attempts: policy.max_retries,
@@ -348,5 +377,39 @@ mod tests {
         abort.cancel();
         let reply = retry_assistant_call(scripted(vec![failed("fetch failed")]), &quick(2), &abort, |_| {}).await;
         assert_eq!(reply.stop_reason, StopReason::Aborted);
+    }
+
+    /// One rule for every retry (decision D126): a server's wait is honored up to the cap, an
+    /// overflow is left to compaction, and the budget holds.
+    #[test]
+    fn the_one_decision_honors_the_servers_wait_and_leaves_overflow_alone() {
+        let policy = RetryPolicy { max_agent_delay_ms: 30_000, ..RetryPolicy::default() };
+        let asked = failed(&http_failure(429, Some(12_000), "rate limited"));
+        assert_eq!(server_wait_ms(asked.error_message.as_deref().unwrap()), Some(12_000));
+        assert_eq!(retry_delay(&asked, 1, &policy), Some(12_000), "the server's wait, not the backoff");
+        let too_long = failed(&http_failure(503, Some(600_000), "busy"));
+        assert_eq!(retry_delay(&too_long, 1, &policy), Some(30_000), "capped");
+        let plain = failed(&http_failure(503, None, "busy"));
+        assert_eq!(retry_delay(&plain, 2, &policy), Some(policy.delay_ms(2)));
+        assert_eq!(retry_delay(&plain, policy.max_retries + 1, &policy), None, "past the budget");
+        let overflow = failed("HTTP 400: prompt is too long: 250000 tokens > 200000 maximum");
+        assert_eq!(retry_delay(&overflow, 1, &policy), None, "compaction's, not a retry's");
+        assert_eq!(retry_delay(&failed("HTTP 429: insufficient_quota"), 1, &policy), None);
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_call_leaves_an_overflow_to_its_caller() {
+        let mut calls = 0;
+        let reply = retry_assistant_call(
+            || {
+                calls += 1;
+                std::future::ready(failed("HTTP 413: request too large"))
+            },
+            &quick(3),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        assert_eq!((reply.stop_reason, calls), (StopReason::Error, 1));
     }
 }

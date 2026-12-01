@@ -201,16 +201,27 @@ impl Identity {
     }
 }
 
-/// Write `bytes` to `file` so that only its owner can read it, from the first byte on.
+/// Write `bytes` to `file` so that only its owner can read it, from the first byte on, whole: a
+/// draft of this write's own (named for the process and the write, so two writers never share
+/// one, decision D126), synced, then renamed over the file. A node depends on no store, so this
+/// is its own; the hub's stores write through `nypi_vault::atomic`.
 pub fn write_private(file: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let draft = file.with_extension("tmp");
-    let _ = std::fs::remove_file(&draft);
-    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft)?;
-    out.write_all(bytes)?;
-    out.sync_all()?;
-    std::fs::rename(&draft, file)
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let draft = file.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
+    let written = (|| {
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        std::fs::rename(&draft, file)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&draft);
+    }
+    written
 }
 
 /// The fingerprint of the key in a peer's certificate, read as the handshake read it. None for

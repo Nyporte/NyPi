@@ -45,12 +45,24 @@ pub struct Heartbeat {
     pub reports: u64,
 }
 
+impl nypi_core::process_status::ProcessRecord for Heartbeat {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
 fn heartbeat_path(paths: &Paths) -> PathBuf {
     paths.home.join("run").join("supervisor.json")
 }
 
+/// The supervisor's status file (`ProcessStatus`, decision D126). NyPi.app reads its
+/// `lastRound`, as `alive` does.
+fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<Heartbeat> {
+    nypi_core::process_status::ProcessStatus::at(heartbeat_path(paths))
+}
+
 pub fn heartbeat(paths: &Paths) -> Option<Heartbeat> {
-    serde_json::from_str(&std::fs::read_to_string(heartbeat_path(paths)).ok()?).ok()
+    status_file(paths).read()
 }
 
 /// Whether a supervisor is doing its rounds right now.
@@ -766,7 +778,7 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
         notify::flush(paths, notifier.as_ref()).await;
         return Ok(75);
     }
-    let started = Utc::now().to_rfc3339();
+    let started = nypi_core::process_status::now_stamp();
     let mut beat =
         Heartbeat { pid: std::process::id(), started: started.clone(), last_round: started, rounds: 0, reports: 0 };
     if alive(paths, Utc::now()) {
@@ -792,17 +804,14 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
             log(&format!("settings: {error:#}; using defaults this round"));
             Settings::default()
         });
-        nypi_ai::auth::load_env_file(&paths.env_file());
-        for file in &settings.env_files {
-            nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-        }
+        settings.use_env_files(paths);
         let notifier = Notifier::from_settings(&settings, paths, cwd, true);
         for (source, level, message) in round(paths, &settings, notifier.as_ref(), &mut state).await {
             beat.reports += 1;
             log(&format!("{source} [{level:?}] {}", message.split_whitespace().collect::<Vec<_>>().join(" ")));
         }
         beat.rounds += 1;
-        beat.last_round = Utc::now().to_rfc3339();
+        beat.last_round = nypi_core::process_status::now_stamp();
         if let Err(error) = write_heartbeat(paths, &beat) {
             log(&format!("heartbeat not written: {error}"));
         }
@@ -854,15 +863,9 @@ pub fn guard_starts(paths: &Paths) -> Option<String> {
     crate::update::roll_back_failed(paths).ok()
 }
 
+/// Written whole through a draft of its own and renamed, so a reader never sees half of it.
 fn write_heartbeat(paths: &Paths, beat: &Heartbeat) -> std::io::Result<()> {
-    let path = heartbeat_path(paths);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Written whole and renamed, so a reader never sees half of it.
-    let draft = path.with_extension("json.tmp");
-    std::fs::write(&draft, serde_json::to_vec(beat).map_err(std::io::Error::other)?)?;
-    std::fs::rename(draft, path)
+    status_file(paths).write(beat)
 }
 
 /// One timestamped line on stdout, which launchd sends to `logs/supervisor.log`.

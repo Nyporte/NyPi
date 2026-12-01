@@ -10,9 +10,8 @@ use serde_json::{Value, json};
 
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::Model;
-use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_json};
-use crate::sse::SseParser;
-use crate::transform::prepare_for_model;
+use crate::provider::{StreamOptions, post_json};
+use crate::providers::common::{self, Ended, Next};
 use crate::types::{AssistantMessage, ContentBlock, Context, Message, StopReason, text_of};
 
 /// Providers whose tool call ids carry a Responses item id (`call_id|item_id`) worth replaying.
@@ -27,10 +26,7 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
     let has_auth_header = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
     match &opts.api_key {
         Some(key) => headers.push(("authorization".into(), format!("Bearer {key}"))),
-        None if !has_auth_header => {
-            builder.finish(StopReason::Error, Some(format!("No API key for provider \"{}\"", model.provider)));
-            return;
-        }
+        None if !has_auth_header => return common::no_key(builder, &model),
         None => {}
     }
     if let Some(session) = &opts.session_id {
@@ -45,36 +41,22 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
     let url = format!("{}/responses", model.base_url.trim_end_matches('/'));
     let response = match post_json(&url, &headers, &body, &opts.cancel).await {
         Ok(response) => response,
-        Err(failure) => return finish_failure(builder, failure),
+        Err(failure) => return common::fail(builder, failure),
     };
-
-    let mut stream = response.bytes_stream();
-    let mut parser = SseParser::default();
     let mut state = StreamState::default();
-    loop {
-        let (events, ended) = match next_chunk(&mut stream, &opts.cancel).await {
-            Chunk::Data(bytes) => (parser.push(&bytes), false),
-            Chunk::End => (parser.finish().into_iter().collect(), true),
-            Chunk::Aborted => return finish_failure(builder, RequestFailure::Aborted),
-            Chunk::Failed(message) => return finish_failure(builder, RequestFailure::Failed(message)),
-        };
-        for event in events {
-            let Ok(event) = serde_json::from_str::<Value>(&event.data) else { continue };
-            if let Err(message) = state.apply(&mut builder, &event) {
-                builder.finish(StopReason::Error, Some(message));
-                return;
-            }
+    let ended = common::read_sse(response, &opts.cancel, |event| {
+        let Ok(event) = serde_json::from_str::<Value>(&event.data) else { return Next::Continue };
+        match state.apply(&mut builder, &event) {
+            Ok(()) => Next::Continue,
+            Err(message) => Next::Finish(StopReason::Error, Some(message)),
         }
-        if ended {
-            break;
-        }
+    })
+    .await;
+    match ended {
+        Ok(Ended::Finished(stop, error)) => builder.finish(stop, error),
+        Ok(Ended::BodyEnded) => state.finish(builder),
+        Err(failure) => common::fail(builder, failure),
     }
-    state.finish(builder);
-}
-
-fn finish_failure(builder: MessageBuilder, failure: RequestFailure) {
-    let (stop, message) = failure.into_parts();
-    builder.finish(stop, Some(message));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -288,7 +270,7 @@ fn str_of(value: &Value) -> &str {
 }
 
 pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) -> Value {
-    let ctx = &crate::transcript::prepare(ctx, model.compat.supports_mid_convo_system_messages);
+    let ctx = &crate::transcript::prepare(ctx, model);
     let mut body = json!({
         "model": model.id,
         "input": convert_messages(model, ctx),
@@ -301,7 +283,7 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) 
     if let Some(max_tokens) = opts.max_tokens {
         body["max_output_tokens"] = json!(max_tokens.max(MIN_OUTPUT_TOKENS));
     }
-    if let Some(temperature) = opts.temperature {
+    if let Some(temperature) = common::temperature(model, opts) {
         body["temperature"] = json!(temperature);
     }
     if !ctx.tools.is_empty() {
@@ -338,9 +320,11 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
     }
     // Tool call ids as sent, so a result names its call the same way.
     let mut call_ids: HashMap<String, String> = HashMap::new();
-    let messages = prepare_for_model(&ctx.messages, model);
+    let messages = &ctx.messages;
     for (position, message) in messages.iter().enumerate() {
         match message {
+            // Only for a model that takes updates in place (`transcript::prepare`); otherwise an
+            // update is a user turn by now.
             Message::System(system) => {
                 let text = crate::transcript::render_update(system);
                 if !text.is_empty() {

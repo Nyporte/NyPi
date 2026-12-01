@@ -275,13 +275,8 @@ impl Tool for ReadOnly {
                 )));
             }
         }
-        let mut arguments = arguments;
-        if ["vault_search", "memory"].contains(&name.as_str())
-            && let Some(object) = arguments.as_object_mut()
-        {
-            let wait = u64::try_from(QUICK_QUERY_WAIT.as_millis()).unwrap_or(u64::MAX);
-            object.insert(nypi_vault::tools::QUERY_WAIT_ARG.into(), Value::from(wait));
-        }
+        let mut ctx = ctx;
+        ctx.wait_at_most = Some(QUICK_QUERY_WAIT);
         let mut output = self.inner.execute(arguments, ctx).await?;
         if let Some(cap) = self.cap {
             output.content = output.content.into_iter().map(|block| excerpt(block, cap)).collect();

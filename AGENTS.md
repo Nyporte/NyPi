@@ -28,15 +28,19 @@ never edit that tree.
 - Layering: `nypi-ai` <- `nypi-agent` <- `nypi-vault` <- `nypi-core` <- `nypi-hub` <- `nypi-board` <- `nypi-cli`.
   Never depend rightward. `nypi-eval` (the offline benchmark, decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
   and below, and only `nypi-cli` depends on it. `nypi-hub-proto` (what an interface and the hub exchange: the
-  ambient focus, roles, task summaries; serde only, decision D79) is used by `nypi-hub`, `nypi-board`, and
-  `nypi-cli` and depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
-  registry, the secret store, and the append-only logs they are built on); it knows nothing of the runtime. The hub
+  ambient focus, roles, task summaries; serde only, decision D79) is used by `nypi-hub` and `nypi-board` and
+  depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
+  registry, the secret store, and the append-only logs, locks, and whole-file writes they are built on); it knows
+  nothing of the runtime and depends on no NyPi crate (decision D126): no model call, no tool. The stores name an
+  embedding source by `nypi_vault::embed::Embed` (implemented in `nypi_core::embedding`), rank by one blend
+  (`ranking.rs`), and the tools that reach them (`vault_*`, `asset_manage`, `memory`) are `nypi-core/src/tools/`'s. The hub
   (threads, jobs, channels, the protocol) is `nypi-hub`; `nypi-board` is the board service (decision D122): its API,
   live stream, actions, and reads of what the planes keep, with nothing of `nypi-cli`; `nypi-cli` is the program, its
   interfaces, and the supervisor, and it runs the board, handing it a `Host` (the page's files, embedded by
   `nypi-cli/build.rs` from `crates/nypi-cli/assets/board/`, and the supervisor's liveness). The owner-only sockets in
   `~/.nypi/run` are bound through `nypi_hub::owner_socket`. `nypi-node` (what carries out calls on a device) and its wire types `nypi-node-proto` depend on no
-  model, session, or provider code, so they build for a phone: keep it that way. The board's wire types
+  model, session, provider, or store code, so they build for a phone: keep it that way, and keep `nypi-node`'s Tokio
+  features to what it uses (each crate names its own; the workspace names none). The board's wire types
   (`nypi-board-proto`, serde only) sit beside them; the board's page (`crates/nypi-board-ui`, React + TypeScript,
   decision D107) reads them through `src/api/generated.ts`, which `cargo test -p nypi-board-proto` renders from the
   Rust types with `ts-rs` (a dev-dependency only) and fails on when it is stale (decision D123): after changing a
@@ -76,7 +80,8 @@ never edit that tree.
 - What the planes run on stays steady and honest (decision D104): a task the Principal starts runs in a session of
   its own; a failed review is never taken as accepted (one review again, then the user is told); no failed reply is
   kept in chat's history; the leading system prompt never changes mid-run on any provider (updates go into the
-  conversation); `<portrait>` and other cache-stable sections carry no counters; audit records are written whole and
+  conversation, placed by `nypi_ai::transcript::prepare`, the one request pipeline every adapter uses, decision D126:
+  in place only on a wire with a role for them, else `[System update]` user turns, never inside a tool span); `<portrait>` and other cache-stable sections carry no counters; audit records are written whole and
   without partial tool output; and a browser that only looks at the entry asks nothing.
 - How much ceremony a task gets is the model's call (decision D105); what keeps it safe is code. A workspace, a
   `## Done when`, `report.md`, a status line, and a review are chosen, not forced: a quick lookup runs with
@@ -180,13 +185,19 @@ never edit that tree.
   turn, activation, task, or call (decisions D106, D108); never hardcode a prompt in Rust code. `PromptBook` validates
   required placeholders on both save and load (falling back safely to built-in text if a disk override is invalid), and
   renders in a single pass. The worker charter is `worker.md` (not `core.md`). A plane takes its model and thinking
-  level from `LiveSettings` at the start of its turn, activation, task, or call, never only when it starts; a new model
-  setting goes into `MODEL_SLOTS`. Settings about safety (approvals, the sandbox, channels, the hub) stay read once.
+  level from `LiveSettings` at the start of its turn, activation, task, or call, never only when it starts, through
+  `LiveSettings::resolve(SlotId, registry)` (decision D126), which walks the slot's fallback chain; never write a loader
+  of a plane's own. A new model setting is a `SlotId`, a line in `MODEL_SLOTS`, and an arm of `model_setting`. Settings about safety (approvals, the sandbox, channels, the hub) stay read once.
 - Every file starts with a `//!` comment saying what it is for. Comments explain non-obvious reasons, not what the
   next line does.
 - Tagged enums for states and results. Providers never fail out of band: errors are a final message with
   `StopReason::Error`.
-- Tools return errors as results the model can read. Never panic on model input.
+- Tools return errors as results the model can read. Never panic on model input. A tool's behavior the harness sets
+  around a call (how long it may wait) travels in its `ToolContext`, never in the model's arguments.
+- Retries have one authority (decision D126): `nypi_ai::retry::retry_delay` decides for `RetryState` and
+  `retry_assistant_call` alike (a server's `Retry-After` honored up to `maxAgentDelayMs`, overflow left to
+  compaction). `post_json` sends once; never retry underneath. Keys are read through `nypi_ai::auth` (`AuthSnapshot`
+  for many models at once; each home's env files named by `Settings::use_env_files`, read again when they change).
 - Nothing the agent can call may write inside NyPi's home (`~/.nypi`) or a project's `.nypi` folder, or read key
   files. `Protected` (nypi-core/src/protected.rs) is the one definition; the guard and the tool sandbox both use
   it. A new subprocess the agent can start goes through `Sandbox::command`. The vault (`~/.nypi/vault`) is
@@ -237,9 +248,10 @@ never edit that tree.
   `standby/`, `diverged/`, and `env/` are in `Protected`'s secrets. The keys
   (`hub-id.key`, `device-id.key`), invite codes, and join requests are in `Protected`'s secrets, and the guard refuses
   `nypi hub`, `nypi node`, `nypi relay`, and `nypi devices` from the agent.
-- Updates (decision D98): the release manifest, its Ed25519 verification, and versions are `nypi-core/src/update.rs`;
+- Updates (decision D98): the release manifest, its Ed25519 verification, and versions are `nypi-cli/src/release.rs`
+  (decision D126: only the program updates itself; the default repository is `UpdateSettings::default_repo`);
   downloading, unpacking, the pre-flight check, the swap, the commands, and the supervisor's confirmation and rollback
-  are `nypi-cli`. Nothing replaces `~/.nypi/bin/nypi` until the signature, the archive's size and SHA-256, and the new
+  are `nypi-cli/src/update.rs` and the supervisor. Nothing replaces `~/.nypi/bin/nypi` until the signature, the archive's size and SHA-256, and the new
   binary's `--version` have checked out, and every step that changes it is a rename. Releases come over HTTPS only
   (loopback only in tests, through `Source::loopback`), and the release key is built in (`release_public_key()`:
   `NYPI_RELEASE_PUBKEY`, else `DEFAULT_RELEASE_PUBLIC_KEY`); tests use a key of their own. An update is not in place
@@ -249,6 +261,13 @@ never edit that tree.
 - What the runtimes of one process share by a home or a path (a lock, an open store, a connection) is held through
   `nypi_core::shared::SharedByKey` and goes with its last holder (decision D124); never add a process-wide table that
   keeps an entry for every home or file it ever saw. A static is for what never changes once made.
+- Logs and stored files go through `nypi-vault` (decision D126). Append with `jsonl::append`/`append_all`, which take
+  the file's one write lock for the process; never give a store a write lock of its own. A change decided from what a
+  log holds (a next number, an upsert) is `Folded::append_with`. A fold's reducer is its state's `LogFold`; a log
+  whose meaning is its lines is `jsonl::records` (shared snapshots); never read a log with `read_to_string` (a torn
+  character loses the file). A file written whole goes through `nypi_vault::atomic` (a draft of its own, then a
+  rename; `atomic::update` when read and written back), never a fixed `.tmp` name. A process's file in `run/` is a
+  `process_status::ProcessStatus` (`pid`, `started`, its own fields), changed in memory and written whole.
 - A lock that keeps two processes from doing the same round is a `round_lock::RoundLock` (decision D83), never
   `flock`: a child forked while an `flock` is held keeps it until it execs.
 - No secrets in logs, prompts, or URLs. Env files are loaded into a private lookup, never exported to tool

@@ -1,14 +1,27 @@
 //! Transcript-carried system prompt and tools (decision D40), ported from Pi's
 //! `packages/ai/src/utils/transcript.ts`. The leading system message holds the prompt and tools;
 //! later ones patch sections and change the tool set, so a change appends to the transcript
-//! instead of rewriting its start, and the provider's cached prefix survives. Providers that
-//! accept system messages mid-conversation send each update in place; the others, and models
-//! not verified to accept them, get the transcript collapsed into one leading message, which is
-//! exactly the prompt and tools a rebuild would give.
+//! instead of rewriting its start, and the provider's cached prefix survives.
+//!
+//! `prepare` is the one way every adapter turns a transcript into a request (decisions D104,
+//! D126): the leading prompt is the transcript's first system message as it was written, on
+//! every provider, never refolded with later updates (that rewrote the cached head whenever a
+//! section changed); the transcript is made safe to replay (`transform::prepare_for_model`);
+//! and each later update goes where the wire takes it, never between a tool call and its
+//! results: in place as a system message where the API has a role for one there and the
+//! catalog says the model accepts it (Chat Completions' `system`, Responses' `developer`), and
+//! everywhere else as a user turn beginning `[System update]`. Tools always travel as the
+//! current set in the top-level field. Session files are untouched: this shapes the wire only.
 
 use std::collections::BTreeMap;
 
-use crate::types::{Context, Message, Sections, SystemMessage, ToolDefinition, ToolReference};
+use crate::models::{Api, Model};
+use crate::types::{
+    ContentBlock, Context, Message, Sections, SystemMessage, ToolDefinition, ToolReference, UserMessage,
+};
+
+/// What begins an update sent as a user turn, so the model can tell it from the user's words.
+pub const UPDATE_PREFIX: &str = "[System update]";
 
 fn systems(messages: &[Message]) -> impl Iterator<Item = &SystemMessage> {
     messages.iter().filter_map(|m| match m {
@@ -126,35 +139,80 @@ pub fn section_changes(held: &Sections, wanted: &[(String, String)]) -> Sections
     changes
 }
 
-/// The request as a provider sends it. With `in_place`, later system messages stay where they
-/// are (the provider renders them with `render_update`); otherwise they are folded into the
-/// leading prompt. Tools are always the current set in the top-level field: no transport NyPi
-/// speaks is verified to declare tool changes in place. A transcript without a leading system
-/// message takes `system_prompt` and `tools` from the context, as before.
-pub fn prepare(ctx: &Context, in_place: bool) -> Context {
+/// Whether `model`'s wire takes a system update in place: Chat Completions (`system`) and
+/// Responses (`developer`) have a role for one mid-conversation, and only a model the catalog
+/// says accepts it gets one. Anthropic Messages, Bedrock Converse, and Gemini carry the system
+/// prompt outside the conversation, so an update there is a user turn.
+pub fn takes_updates_in_place(model: &Model) -> bool {
+    model.compat.supports_mid_convo_system_messages
+        && matches!(model.api, Api::OpenAiCompletions | Api::OpenAiResponses)
+}
+
+/// The request as a provider sends it to `model` (see the module's comment). A transcript
+/// without a leading system message takes `system_prompt` and `tools` from the context, as
+/// before decision D40, and any system message in it is left out.
+pub fn prepare(ctx: &Context, model: &Model) -> Context {
     if !has_leading_system(&ctx.messages) {
+        let messages: Vec<Message> =
+            ctx.messages.iter().filter(|m| !matches!(m, Message::System(_))).cloned().collect();
         return Context {
             system_prompt: ctx.system_prompt.clone(),
-            messages: ctx.messages.iter().filter(|m| !matches!(m, Message::System(_))).cloned().collect(),
+            messages: crate::transform::prepare_for_model(&messages, model),
             tools: ctx.tools.clone(),
         };
     }
-    let tools = current_tools(&ctx.messages);
-    if in_place {
-        let Some(Message::System(head)) = ctx.messages.first() else { unreachable!() };
-        return Context { system_prompt: render(head), messages: ctx.messages[1..].to_vec(), tools };
-    }
-    let head = current_system(&ctx.messages).map(|s| render(&s)).unwrap_or_default();
+    let Some(Message::System(head)) = ctx.messages.first() else { unreachable!("checked above") };
+    let messages = crate::transform::prepare_for_model(&ctx.messages[1..], model);
     Context {
-        system_prompt: head,
-        messages: ctx.messages.iter().filter(|m| !matches!(m, Message::System(_))).cloned().collect(),
-        tools,
+        system_prompt: render(head),
+        messages: place_updates(messages, takes_updates_in_place(model)),
+        tools: current_tools(&ctx.messages),
     }
+}
+
+/// Each later system message as the wire takes it: rendered (`render_update`), in place or as a
+/// `[System update]` user turn, and held back past an open tool call until its results are in,
+/// since every API wants a call's results right after it. One that only changed tools carries
+/// no text and is left out: the top-level field already holds the current tools.
+fn place_updates(messages: Vec<Message>, in_place: bool) -> Vec<Message> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut held: Vec<Message> = Vec::new();
+    // Whether a tool call's results may still follow.
+    let mut open = false;
+    for message in messages {
+        match message {
+            Message::System(system) => {
+                let text = render_update(&system);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let update = if in_place {
+                    Message::System(SystemMessage { content: text, timestamp: system.timestamp, ..Default::default() })
+                } else {
+                    Message::User(UserMessage {
+                        content: vec![ContentBlock::text(format!("{UPDATE_PREFIX}\n{text}"))],
+                        timestamp: system.timestamp,
+                    })
+                };
+                if open { held.push(update) } else { out.push(update) }
+            }
+            Message::ToolResult(_) => out.push(message),
+            other => {
+                out.append(&mut held);
+                open = matches!(&other, Message::Assistant(reply)
+                    if reply.content.iter().any(|block| matches!(block, ContentBlock::ToolCall { .. })));
+                out.push(other);
+            }
+        }
+    }
+    out.append(&mut held);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::text_of;
     use serde_json::json;
 
     fn tool(name: &str, description: &str) -> ToolDefinition {
@@ -205,17 +263,32 @@ mod tests {
         assert_eq!(names, ["bash", "grep"]);
         assert_eq!(current.tools_added[0].description, "b2", "a redefinition replaces the old one");
 
-        let collapsed =
-            prepare(&Context { system_prompt: "ignored".into(), messages: messages.clone(), tools: vec![] }, false);
-        assert_eq!(collapsed.system_prompt, render(&current));
-        assert!(collapsed.messages.iter().all(|m| !matches!(m, Message::System(_))));
-        let kept = prepare(&Context { system_prompt: String::new(), messages: messages.clone(), tools: vec![] }, true);
-        assert_eq!(kept.system_prompt, "core\n\n<goals>a</goals>\n\n<env>x</env>", "the cached head stays as it was");
-        assert_eq!(kept.messages.len(), 4);
+        // The head is the transcript's first system prompt on every provider (decision D104):
+        // an update is a `[System update]` user turn, or in place where the wire takes one.
+        let mut model = crate::providers::faux::faux_model();
+        let ctx = Context { system_prompt: "ignored".into(), messages: messages.clone(), tools: vec![] };
+        let as_user = prepare(&ctx, &model);
+        assert_eq!(
+            as_user.system_prompt, "core\n\n<goals>a</goals>\n\n<env>x</env>",
+            "the cached head stays as it was"
+        );
+        let names: Vec<&str> = as_user.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["bash", "grep"], "tools travel as the current set");
+        assert!(as_user.messages.iter().all(|m| !matches!(m, Message::System(_))));
+        let Message::User(update) = &as_user.messages[1] else { panic!("{:?}", as_user.messages[1]) };
+        assert!(text_of(&update.content).starts_with("[System update]\nUpdated system prompt section \"goals\""));
+        let Message::User(last) = &as_user.messages[3] else { panic!() };
+        assert_eq!(text_of(&last.content), "[System update]\nRemoved system prompt section \"env\".");
+
+        model.compat.supports_mid_convo_system_messages = true;
+        model.api = crate::models::Api::OpenAiCompletions;
+        let kept = prepare(&ctx, &model);
+        assert_eq!(kept.system_prompt, as_user.system_prompt);
         let Message::System(update) = &kept.messages[1] else { panic!() };
         assert!(render_update(update).starts_with("Updated system prompt section \"goals\":\n\n<goals>b</goals>"));
-        let Message::System(last) = &kept.messages[3] else { panic!() };
-        assert_eq!(render_update(last), "Removed system prompt section \"env\".");
+        // Anthropic's wire has no system turn, whatever the catalog says.
+        model.api = crate::models::Api::AnthropicMessages;
+        assert!(prepare(&ctx, &model).messages.iter().all(|m| !matches!(m, Message::System(_))));
 
         let legacy = prepare(
             &Context {
@@ -223,9 +296,44 @@ mod tests {
                 messages: vec![Message::user_text("x")],
                 tools: vec![tool("ls", "l")],
             },
-            true,
+            &model,
         );
         assert_eq!((legacy.system_prompt.as_str(), legacy.tools.len()), ("old", 1), "old sessions work as before");
+    }
+
+    /// An update never lands between a tool call and its results: it waits until they are in.
+    #[test]
+    fn an_update_waits_until_a_calls_results_are_in() {
+        use crate::types::{AssistantMessage, ToolResultMessage};
+        let mut call = AssistantMessage::empty("faux", "faux", "faux-1");
+        call.stop_reason = crate::types::StopReason::ToolUse;
+        call.content = vec![ContentBlock::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: json!({}),
+            thought_signature: None,
+            arguments_error: None,
+        }];
+        let result = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::text("ok")],
+            details: None,
+            is_error: false,
+            timestamp: 2,
+            duration_ms: None,
+        });
+        let messages = vec![
+            system("core", &[], vec![], &[]),
+            Message::user_text("go"),
+            Message::Assistant(call.clone()),
+            system("", &[("findings", Some("found"))], vec![], &[]),
+            result,
+        ];
+        let model = crate::providers::faux::faux_model();
+        let prepared = prepare(&Context { system_prompt: String::new(), messages, tools: vec![] }, &model);
+        let roles: Vec<&str> = prepared.messages.iter().map(Message::role).collect();
+        assert_eq!(roles, ["user", "assistant", "toolResult", "user"], "the update follows the results");
     }
 
     #[test]

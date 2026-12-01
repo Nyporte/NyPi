@@ -78,6 +78,9 @@ pub struct ObserverOptions {
     pub model: Model,
     pub stream_fn: StreamFn,
     pub api_key: Option<String>,
+    /// The model as the settings say at each look (`thinking.model`, else the work model;
+    /// decision D126); None keeps `model`.
+    pub pick: Option<crate::live_settings::ModelPick>,
     pub retry: nypi_ai::retry::RetryPolicy,
     pub inspector: Arc<Inspector>,
     /// The run's agent: a steer goes into its queue and is read after its current step.
@@ -179,12 +182,15 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
             );
             let system = options.prompts.get("observer-system");
             let prompts = options.prompts.clone();
-            let (bus, inspector, model, stream_fn, api_key, retry, token, cause, agent) = (
+            let (model, api_key) = options
+                .pick
+                .as_ref()
+                .and_then(|pick| pick())
+                .unwrap_or_else(|| (options.model.clone(), options.api_key.clone()));
+            let (bus, inspector, stream_fn, retry, token, cause, agent) = (
                 bus.clone(),
                 options.inspector.clone(),
-                options.model.clone(),
                 options.stream_fn.clone(),
-                options.api_key.clone(),
                 options.retry.clone(),
                 cancel.clone(),
                 pulse.id.clone(),

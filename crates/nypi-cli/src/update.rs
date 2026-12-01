@@ -19,8 +19,8 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use crate::release::{Manifest, Source, Version};
 use nypi_core::config::{Paths, Settings};
-use nypi_core::update::{Manifest, Source, Version};
 use serde::{Deserialize, Serialize};
 
 /// The target triple this binary was built for: which archive of a release is this machine's.
@@ -173,7 +173,7 @@ impl Updater {
     /// This machine's updater: the repository in its settings, the key built into the program.
     pub fn new(paths: &Paths, settings: &Settings) -> anyhow::Result<Updater> {
         let source = Source::github(&settings.update.repo).map_err(anyhow::Error::msg)?;
-        let key = nypi_core::update::release_public_key().map(str::to_string);
+        let key = crate::release::release_public_key().map(str::to_string);
         Ok(Updater {
             paths: paths.clone(),
             source,
@@ -256,11 +256,11 @@ impl Updater {
             Some(key) => {
                 let signature = self.get(&signature_url, MAX_SMALL).await?;
                 let signature = String::from_utf8_lossy(&signature).into_owned();
-                nypi_core::update::verify(&bytes, &signature, key).map_err(anyhow::Error::msg)?
+                crate::release::verify(&bytes, &signature, key).map_err(anyhow::Error::msg)?
             }
             None if allow_unsigned => {
                 eprintln!("Warning: this build has no release key; the manifest's signature is not checked.");
-                nypi_core::update::read_unsigned(&bytes).map_err(anyhow::Error::msg)?
+                crate::release::read_unsigned(&bytes).map_err(anyhow::Error::msg)?
             }
             None => anyhow::bail!(
                 "this build has no release key (NYPI_RELEASE_PUBKEY), so no release can be checked; a development \
@@ -282,7 +282,7 @@ impl Updater {
     /// Put a release in place: see the module's comment. Nothing of the installed binary changes
     /// unless every check passes.
     pub async fn apply(&self, options: &Options, automatic: bool) -> anyhow::Result<Applied> {
-        let tag = options.version.as_deref().map(nypi_core::update::tag_of);
+        let tag = options.version.as_deref().map(crate::release::tag_of);
         let (manifest, _) = self
             .manifest(tag.as_deref(), options.allow_unsigned && !automatic, None)
             .await?
@@ -309,7 +309,7 @@ impl Updater {
     async fn put_in_place(
         &self,
         manifest: &Manifest,
-        asset: &nypi_core::update::Asset,
+        asset: &crate::release::Asset,
         archive: &Path,
         version: &Version,
         automatic: bool,
@@ -357,7 +357,7 @@ impl Updater {
     }
 
     /// Download `url` to `to`, refusing it unless it is exactly `asset`'s size and SHA-256.
-    async fn download(&self, url: &str, to: &Path, asset: &nypi_core::update::Asset) -> anyhow::Result<()> {
+    async fn download(&self, url: &str, to: &Path, asset: &crate::release::Asset) -> anyhow::Result<()> {
         let mut response = self.http.get(url).send().await?;
         anyhow::ensure!(response.status().is_success(), "{url} answered {}", response.status());
         let mut file = std::fs::File::create(to)?;
@@ -660,9 +660,9 @@ async fn relaunch_app(paths: &Paths, target: &Path) {
     if cfg!(test) || !cfg!(target_os = "macos") {
         return;
     }
-    let status: Option<serde_json::Value> =
-        std::fs::read_to_string(paths.app_status()).ok().and_then(|text| serde_json::from_str(&text).ok());
-    if let Some(pid) = status.and_then(|status| status["pid"].as_u64()).and_then(|pid| i32::try_from(pid).ok()) {
+    if let Some(pid) =
+        paths.app_record().read().and_then(|status| i32::try_from(status.pid).ok()).filter(|pid| *pid > 0)
+    {
         // SAFETY: kill takes any pid and signal and reports failure through its return value.
         unsafe { libc::kill(pid, libc::SIGTERM) };
         for _ in 0..30 {
@@ -800,7 +800,7 @@ pub async fn background(
     let window_open = settings.update.auto_apply_window.as_deref().is_none_or(|window| {
         use chrono::Timelike;
         let local = chrono::Local::now();
-        nypi_core::update::in_window(Some(window), local.hour() * 60 + local.minute())
+        crate::release::in_window(Some(window), local.hour() * 60 + local.minute())
     });
     if mode == UpdateMode::Auto && window_open && idle() {
         save_state(paths, &state);
@@ -905,7 +905,7 @@ pub fn can_roll_back(paths: &Paths) -> bool {
 /// the public half is printed, to be built in with `NYPI_RELEASE_PUBKEY`.
 pub fn keygen(out: &Path) -> anyhow::Result<String> {
     anyhow::ensure!(!out.exists(), "{} exists already; it is not overwritten", out.display());
-    let pair = nypi_core::update::generate().map_err(anyhow::Error::msg)?;
+    let pair = crate::release::generate().map_err(anyhow::Error::msg)?;
     use base64::Engine;
     let text = base64::engine::general_purpose::STANDARD.encode(&pair.private_pkcs8);
     use std::os::unix::fs::OpenOptionsExt;
@@ -923,10 +923,10 @@ pub fn sign(manifest: &Path, key: Option<&Path>) -> anyhow::Result<PathBuf> {
             .map_err(|_| anyhow::anyhow!("no key: pass --key <file> or set NYPI_RELEASE_SIGNING_KEY"))?
             .into_bytes(),
     };
-    let private = nypi_core::update::read_private(&private).map_err(anyhow::Error::msg)?;
+    let private = crate::release::read_private(&private).map_err(anyhow::Error::msg)?;
     let bytes = std::fs::read(manifest)?;
-    nypi_core::update::read_unsigned(&bytes).map_err(anyhow::Error::msg)?;
-    let signature = nypi_core::update::sign(&private, &bytes).map_err(anyhow::Error::msg)?;
+    crate::release::read_unsigned(&bytes).map_err(anyhow::Error::msg)?;
+    let signature = crate::release::sign(&private, &bytes).map_err(anyhow::Error::msg)?;
     let out = PathBuf::from(format!("{}.sig", manifest.display()));
     std::fs::write(&out, signature)?;
     Ok(out)
@@ -958,7 +958,7 @@ pub async fn update_all(
     let settings = Settings::load(paths, &paths.home).unwrap_or_default();
     let updater = Updater::new(paths, &settings)?;
     let target = match version {
-        Some(version) => nypi_core::update::tag_of(&version).trim_start_matches('v').to_string(),
+        Some(version) => crate::release::tag_of(&version).trim_start_matches('v').to_string(),
         None => updater.check(false).await?.latest.version,
     };
     nypi_hub::outln!("Updating every machine to NyPi {target}, one by one.");

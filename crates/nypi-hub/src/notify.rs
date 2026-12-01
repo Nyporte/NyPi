@@ -286,12 +286,7 @@ fn desktop_route(home: &Path, installed: Option<PathBuf>) -> DesktopRoute {
 /// Whether NyPi.app runs for this NyPi home: `run/app.json`, which it writes, names a live pid.
 pub fn app_running(home: &Path) -> bool {
     let paths = Paths { home: home.to_path_buf() };
-    let status: Option<Value> =
-        std::fs::read_to_string(paths.app_status()).ok().and_then(|text| serde_json::from_str(&text).ok());
-    status
-        .and_then(|status| status["pid"].as_u64())
-        .and_then(|pid| u32::try_from(pid).ok())
-        .is_some_and(|pid| pid > 0 && nypi_core::ledger::process_alive(pid))
+    paths.app_record().running().is_some_and(|status| status.pid > 0)
 }
 
 /// NyPi.app on this machine: the bundle this `nypi` is inside, else one installed in

@@ -626,9 +626,13 @@ fn reviewed(
     let inspector = Arc::new(Inspector::new(&paths, "s", &approval, alerts, guard));
     let mut registry = ModelRegistry::load(&paths.models()).unwrap();
     registry.add(faux_model());
-    let live = Arc::new(nypi_core::live_settings::LiveSettings::new(&paths, home.path(), &Settings::default()));
+    // The reviewer's model as the settings name it: what the process started with, which the
+    // reviewer resolves at each request (decision D126).
+    let mut settings = Settings::default();
+    settings.approval.guardian = GuardianSettings { model: Some("faux/faux-1".into()), ..Default::default() };
+    let live = Arc::new(nypi_core::live_settings::LiveSettings::new(&paths, home.path(), &settings));
     inspector.set_guardian(Arc::new(Guardian::new(GuardianSetup {
-        settings: GuardianSettings { model: Some("faux/faux-1".into()), ..Default::default() },
+        settings: settings.approval.guardian.clone(),
         registry,
         stream_fn: faux.stream_fn(),
         paths: paths.clone(),

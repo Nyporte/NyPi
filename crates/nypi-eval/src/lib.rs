@@ -788,7 +788,7 @@ fn plane_calls(paths: &Paths) -> Vec<Call> {
 /// none. On three planes the evidence is cited there; chat's reply to the user carries no `[tN]`.
 /// Each task's report (`report.md`, and its final reply) is checked against its own session,
 /// whose references start again at `t1`, and the counts are summed.
-fn plane_citations(paths: &Paths, vault: Option<&nypi_vault::tools::VaultStore>) -> (usize, usize) {
+fn plane_citations(paths: &Paths, vault: Option<&nypi_vault::store::VaultStore>) -> (usize, usize) {
     let reads = nypi_core::read_model::ReadCache::new();
     let (mut cited, mut unverified) = (0, 0);
     for task in nypi_core::ledger::Ledger::new(paths.ledger()).load().into_values() {

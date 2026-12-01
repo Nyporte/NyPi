@@ -23,7 +23,8 @@ NyPi/
   crates/
     nypi-ai/              message model, streaming events, provider adapters, retries, embeddings
     nypi-agent/           the turn loop, the tool trait, hooks, steering and follow-up queues, cancellation
-    nypi-vault/           what NyPi keeps: episodic memory, the Markdown vault and its index, assets, secrets
+    nypi-vault/           what NyPi keeps: episodic memory, the Markdown vault and its index, assets, secrets,
+                          and the append-only logs, locks, and whole-file writes they rest on; no model code
     nypi-core/            tools, sessions, compaction, prompts, skills, settings, the Inspector, the runtime, the planes
     nypi-hub/             the hub: the one conversation, jobs, channels, the protocol, notices, the register of nodes
     nypi-board/           the board service (decision D122): its HTTP API, live stream, actions, and the reads
@@ -49,9 +50,11 @@ NyPi/
 crate never depends on one to its right. `nypi-eval` sits beside `nypi-hub`: it depends on `nypi-core` and below, and
 only `nypi-cli` depends on it. `nypi-board` (decision D122) depends on `nypi-hub` and below and on `nypi-board-proto`;
 what only the program knows (the page's files, embedded by `nypi-cli/build.rs`, and the supervisor's liveness) it is
-handed as a `Host`. `nypi-hub-proto` is used by `nypi-hub`, `nypi-board`, and `nypi-cli` and depends on nothing of
-NyPi.
-`nypi-vault` knows nothing of the runtime. `nypi-node` and `nypi-node-proto` depend on no model, session, or provider
+handed as a `Host`. `nypi-hub-proto` is used by `nypi-hub` and `nypi-board` and depends on nothing of NyPi.
+`nypi-node`'s Tokio is only what it uses (I/O, networking, timers, tasks), named in its own manifest (decision D126).
+`nypi-vault` knows nothing of the runtime and depends on no other NyPi crate (decision D126): it makes no model call,
+names an embedding source by its own `Embed` trait (which `nypi_core::embedding` implements over `nypi-ai`'s
+sources), and leaves the tools that reach it to `nypi-core`. `nypi-node` and `nypi-node-proto` depend on no model, session, or provider
 code, so they build for a phone. The board's page reads `nypi-board-proto` through TypeScript declarations generated from it (`src/api/generated.ts`,
 re-exported by `src/api/types.ts`; decision D123)
 and reaches the board only through its API.
@@ -65,7 +68,9 @@ Notable module folders:
 | `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it) |
 | `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `traces.rs` (the causal graph across the planes), `pulses.rs` (the chain behind a pulse) |
-| `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`) |
+| `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`, the six `vault_*` tools in `vault.rs`, `asset_manage` in `assets.rs`) |
+| `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs` |
+| `nypi-ai/src/providers/` | One adapter per wire, each keeping only what its wire says differently; `common.rs` is what they share (reading an event stream, failing a reply, safe tool ids, the temperature rule; decision D126) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
 | `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `worker_only.rs` (the worker alone), `three_planes.rs` (chat, the Principal, and the workers); `rpc.rs` is its stdio |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, how machines reach the hub), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `peer.rs`, `heartbeat.rs` |
@@ -98,18 +103,23 @@ Responses reasoning item or message id, a Gemini thought signature, or Bedrock's
 `utils/transcript.ts`). `Message::System` holds `content`, ordered named `sections` (`null` removes one), and
 `toolsAdded`/`toolsRemoved`. A new session's first run records a leading system message with every prompt section
 and every tool. Before later runs the runtime appends only the sections that changed, and before each request the
-agent loop appends the difference between the tools the transcript declares and those that can run. Providers then
-prepare the request from the transcript:
+agent loop appends the difference between the tools the transcript declares and those that can run. Every adapter
+then makes its request through one pipeline, `transcript::prepare` (decisions D104, D126):
 
-- With the model's `supportsMidConvoSystemMessages` compat flag, the head stays as it was (the cached prefix) and
-  updates go in place: as instruction-role messages for Chat Completions and Responses, and for Anthropic as `system`
-  messages held until after the next user message (one between a tool call and its result is rejected).
-- Otherwise, and for every model not verified, the transcript is folded into one leading prompt with the same
-  sections (a section new since the head comes last). Bedrock always folds. Gemini keeps its `systemInstruction` the
-  transcript's first system prompt (decision D104): a later section update goes into the conversation as a user part
-  `[System update]`, after any `functionResponse` parts and joined to the user turn there, so user and model turns
-  still alternate and the cached prefix is not broken by a findings note or a task list.
-- Tools always travel as the current set in the top-level field; Pi's in-place tool changes are not ported.
+- The leading prompt is the transcript's first system message as it was written, on every provider: the cached
+  prefix is never rewritten by a findings note, a task list, or a portrait change. (Before D126 every model not
+  verified to take mid-conversation system messages, which was every model in the catalog, folded the updates back
+  into the head, so each section change broke the cache on Anthropic, both OpenAI APIs, and Bedrock.)
+- The transcript is made safe to replay once (`transform::prepare_for_model`): failed replies dropped, thinking kept
+  only for its own model, images replaced for a model without vision, an unanswered tool call closed.
+- A later update goes where the wire takes it, never between a tool call and its results (it waits until they are
+  in): in place, as a `system` (Chat Completions) or `developer` (Responses) message, only for a model whose catalog
+  entry has `supportsMidConvoSystemMessages`; everywhere else (Anthropic Messages, Bedrock Converse, and Gemini, which
+  have no system turn in the conversation, and every unverified model) as a user turn beginning `[System update]`,
+  joined to the user turn there (after any tool results), so the roles still alternate. A change of tools alone
+  carries no text and adds nothing.
+- Tools always travel as the current set in the top-level field; Pi's in-place tool changes are not ported. Session
+  files are untouched: Pi's v3 entries are written and read as before; only the wire changed.
 - Compaction folds the summarized part's system messages into a new head.
 
 ### 3.2 Provider contract
@@ -134,15 +144,28 @@ trait Provider: Send + Sync {
 | `openai-completions` | Chat Completions over SSE; `base_url` makes it any OpenAI-compatible server |
 | `openai-responses` | Stateless Responses API (`store: false`): reasoning items replayed verbatim, message ids and phases in `textSignature`, tool call ids `call_id\|item_id`, `prompt_cache_key` = session id |
 | `google-generative-ai` | Gemini's REST stream, key in `x-goog-api-key`; thought signatures go back only to the same model; Gemini 3 gets `thinkingLevel`, 2.5 a token budget; `off` on a `thinkingLevel` model is its lowest level (`MINIMAL` without a catalog map) unless the catalog maps `off` (decision D113) |
-| `bedrock-converse-stream` | Converse stream REST endpoint, SigV4-signed (or a Bedrock API key as bearer), AWS's binary event stream decoded and CRC-checked here |
+| `bedrock-converse-stream` | Converse stream REST endpoint, SigV4-signed (or a Bedrock API key as bearer), AWS's binary event stream decoded and CRC-checked here; a Claude model thinks (adaptive or by budget) and takes a temperature as its `Compat` says, which the catalog gives it from the same model on Anthropic's API (`inherit_claude_compat`, decision D126) |
 | `faux` | Scripted responses for tests (by order, or chosen from the request so several agents on one model are scripted each) |
 
-- Every adapter shares `post_json`: cancellation, and a request that never reached a server (connection failed or
-  timed out) is sent again up to three times. A status the server answered with (429, 5xx) is returned at once with
-  its `retry-after` named, for the runtime's single retry layer (§3.6) to decide on (decision D73). Streams stall out
-  after 300 s. Provider keys are redacted from `Debug` output.
+- Every adapter sends through `post_json` once (decision D126): cancellation, and nothing retried underneath, a
+  connection that failed included, so the one retry layer (§3.6) sees and shows every attempt (a hidden retry below
+  it multiplied each attempt by four, unseen). A status the server answered with comes back as `HTTP <status> (retry
+  after <ms> ms): <body>`, the wait taken from `retry-after-ms` or `Retry-After` (seconds or an HTTP date), the one
+  form `retry::server_wait_ms` reads. What the adapters do alike is theirs in common (`providers/common.rs`): reading
+  an event stream to its end, failing a reply, refusing one without a key, a tool call id the strict APIs take, and the
+  temperature rule (none for a model whose catalog says `supportsTemperature: false`; none while Claude thinks).
+  Thinking budgets are Pi's one table (`ThinkingLevel::budget_tokens`, `Model::room_for_thinking`) for Anthropic and
+  Bedrock alike. Streams stall out after 300 s. Provider keys are redacted from `Debug` output.
+- While the user types, the connection to the server the last reply came from is warmed (decision D120), that one
+  server only, and only within half an hour of its last use (decision D126).
 - The model catalog is generated from Pi's (`scripts/nypi-gen-models.py` writes `crates/nypi-ai/data/models.json`);
-  user-defined models are added in settings. Keys come from environment variables or `~/.nypi/auth.json`.
+  user-defined models are added in settings, and the catalog merged with them is kept by the file's path,
+  modification time, and size (at most four), so a settings read does not copy 1,360 models again. Keys come from
+  environment variables (the process's own, then the home's env files) or `~/.nypi/auth.json`, through an
+  `AuthSnapshot` that reads `auth.json` once for many models (again only when it changed): listing the catalog reads
+  it once, not once per model. The env files are a home's (`auth::use_env_files`, from `Settings::use_env_files`),
+  each read again when its modification time or size changes, so an edit takes effect at the next lookup and one home
+  never sees another's values. `PROVIDER_ENV_VARS` is the one table of each provider's variable.
 - Not ported from Pi: Vertex AI, Azure OpenAI, Mistral's API, Codex and Copilot sign-in, grammar tools, tool search,
   service tiers.
 
@@ -246,13 +269,15 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   runtime beside the conversation connects its servers in its own task, so a slow server never holds a task's start.
   There is no OAuth for remote servers.
 - **What a process shares** (decision D124). Runtimes of one process share what is costly to hold twice by its key,
-  and only while one of them holds it (`shared::SharedByKey`, weak entries swept as the table is used): an audit
-  folder's lock, the lock of a file being edited, the open vault, and the connection to a board. The folds of the
+  and only while one of them holds it (`SharedByKey`, kept in `nypi-vault` and used as `nypi_core::shared`; weak
+  entries swept as the table is used): an audit folder's lock, the lock of a file being edited, the write lock of a
+  log or a whole-file store (decision D126), the open vault, and the connection to a board. The folds of the
   append-only logs outlive their handles, since stores are made where they are used, but one nobody holds is let go
   when its log's folder is gone, and past 64 the least recently used go. Nothing else process-wide changes, apart from
   what lives only as long as its holder (a round lock, a daemon's channels, a hand-over in progress) and a few
-  bounded notes (the env files' lookup, the model servers used in the last half hour, the agents already warned
-  about); the rest is immutable once made (compiled patterns, the built-in catalog, the release key, probes).
+  bounded notes (each home's env files and `auth.json` as last read, the four catalogs last merged with a user's
+  models, the model servers used in the last half hour, the agents already warned about); the rest is immutable once
+  made (compiled patterns, the built-in catalog, the release key, probes).
 
 ### 3.5 Inspector
 
@@ -325,7 +350,8 @@ file a call really reaches:
 - *A clean environment* (decision D76). `sandbox::scrub_env`, applied by `Sandbox::command` and before an external
   specialist or a stdio MCP server starts, removes the keys NyPi was started with: `AWS_SECRET_ACCESS_KEY`,
   `AWS_SESSION_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `TELEGRAM_BOT_TOKEN`, `HF_TOKEN`, and every `*_API_KEY`,
-  `*_SECRET_KEY`, `NYPI_*_TOKEN`, and every key a provider reads (`KNOWN_PROVIDER_ENV_VARS` in `nypi-ai`, which names
+  `*_SECRET_KEY`, `NYPI_*_TOKEN`, and every key a provider reads (`auth::provider_env_vars` in `nypi-ai`, made from
+  the one table of providers' variables, which with them names
   Bedrock's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_BEARER_TOKEN_BEDROCK`; the same
   list is what `LocalHarnessHost::own_keys` keeps from a coding agent). Ordinary variables are untouched. What a subprocess should have is named:
   `sandbox.allowEnv`, a specialist's `passEnv` or `env`, an MCP server's or command tool's `env`.
@@ -381,9 +407,13 @@ crash loses at most the message in flight.
 
 **Auto-retry** (decisions D42, D43; `nypi_ai::retry`, `retry.rs`). A reply that fails with a transient error
 (overloaded, rate limits, 429/500/502/503/504/520/524, network and stream failures, Gemini's `MALFORMED_FUNCTION_CALL`
-and `MALFORMED_RESPONSE`, plus the wording of NyPi's HTTP stack) is retried as Pi's `AgentSession` does: wait `retry.baseDelayMs * 2^(n-1)` capped at `retry.maxAgentDelayMs`,
+and `MALFORMED_RESPONSE`, plus the wording of NyPi's HTTP stack) is retried as Pi's `AgentSession` does: wait the
+time the server asked for (`Retry-After`), else `retry.baseDelayMs * 2^(n-1)`, either capped at `retry.maxAgentDelayMs`,
 drop the failed reply from the transcript (it stays in the session file), and continue, up to `retry.maxRetries`.
-Quota and billing errors are never retried; a context overflow is left to compaction. An abort cancels the wait; the
+Quota and billing errors are never retried; a context overflow is left to compaction. One function decides
+(`retry::retry_delay`, decision D126) for the runtime's `RetryState` and for `retry_assistant_call` alike, so a
+one-shot call no longer retries an overflow, and nothing below it retries (§3.2). An overflow counts every prompt
+token, cache reads and writes included. An abort cancels the wait; the
 first reply that comes through resets the budget. Each retry is a `RuntimeEvent::Retry` (serialized as Pi's
 `auto_retry_start`, `auto_retry_end`, ...), shown by every interface and recorded in the audit log. The same rules
 retry chat's replies, compaction summaries (around the model call alone, as Pi's `completeSummarization`), and
@@ -1063,16 +1093,22 @@ runs in a single left-to-right pass so substituted user/tool content cannot trig
 Unit tests check 1:1 parity between `crates/nypi-core/prompts/*.md`, `PROMPTS`, and every `{{...}}` placeholder in
 built-in files. Saving goes through the board's actions or the user's editor, never a tool (`Protected`).
 
-**Models as the files say now** (decision D106, `live_settings.rs`). The planes were given their models when the hub
-started; now each asks `LiveSettings` at the start of its next unit of work. It follows every model slot
-(`chat.model`, `principal.model`, `defaultModel`, `reflection.model`, `portrait.model`, `dmn.model`,
-`thinking.model`) and the three thinking levels, reads the settings files again only when one changed (length or
-time), and keeps a file half written from counting. A key the files changed since the process started replaces what
-it started with; one they never changed leaves a flag such as `--model` alone. Chat applies a change before its next
-turn and the Principal before its next activation (both through `live_settings::switch`, which also takes the model's
-key); a runtime takes the work model, its thinking level, and the passes' models at the start of its next run
-(`refresh_live`), and a task started beside it begins on the work model as the settings say now
-(`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
+**Models as the files say now** (decisions D106, D126; `live_settings.rs`). The planes were given their models when
+the hub started; now each asks `LiveSettings` at the start of its next unit of work. Every model a part of NyPi runs
+on is a slot (`SlotId`: the conversation, the lookup, planning, work, reflection, the portrait, idle passes, the
+observer, the approval reviewer; each listed once in `MODEL_SLOTS` with its key and thinking key), and which model a
+slot runs on now is decided in one place, `LiveSettings::resolve(slot, registry)`: the slot's own setting as the files
+say now (or as the process started), else the slot it falls back to, down one chain (the lookup to the conversation,
+the reviewer to planning, planning and the passes to work), with the slot's own thinking level. The settings files are
+read again only when one changed (length or time), and a file half written does not count. A key the files changed
+since the process started replaces what it started with; one they never changed leaves a flag such as `--model`
+alone. Chat applies a change before its next turn (`follow`), its lookups resolve `Lookup`, the Principal resolves
+`Principal` before its next activation, the approval reviewer resolves `Guardian` at each request (its fallback was
+frozen at start before D126), the portrait and the observer resolve theirs at each pass and each look (the observer
+read `thinking.model` once before), and a runtime takes every slot's setting and level at the start of its next run
+(`refresh_live`, which went through five of the nine before; `model_setting` is the one place that knows where each
+slot is kept), moving itself to the work model; a task started beside it begins on the work model as the settings
+say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
 (`/model` in the terminal) is not put back. Unknown models are reported as an alert and the plane stays where it was;
 turning chat on or off still takes a restart, and a specialist or delegated runtime keeps the model it was given.
 
@@ -1081,12 +1117,27 @@ turning chat on or off still takes a restart, and a specialist or delegated runt
 Four stores, apart on purpose (decision D77): single facts in episodic memory, structured notes in the vault, things
 looked after in the asset registry, and values never shown in the secret store. Beside them, the user portrait.
 
-**Append-only logs** (`jsonl.rs`). The ledger, schedules, memories, portrait, and outbox are JSONL event logs, one
-event per line, synced before returning, with a fresh line after a torn one. A store's meaning is the fold of its
-events; `Folded` keeps each fold in memory and at each read takes in only the complete lines appended since (decision
-D67, part 6). It follows the file, not the process's own writes, so another process may append too; it starts over
-when the file is not the one it was reading. Folds are shared per file within a process. Measured: a 16,400-event
-ledger reads in 23 ms the first time and 9 microseconds after.
+**Append-only logs** (`jsonl.rs`). The ledger, schedules, memories, portrait, outbox, assets, chat's turns, the
+Principal's decisions and activation index, and the idle passes are JSONL event logs, one event per line, synced
+before returning, with a fresh line after a torn one. A store's meaning is the fold of its events; `Folded` keeps each
+fold in memory and at each read takes in only the complete lines appended since (decision D67, part 6). How a line
+folds is its state type's (`LogFold`, decision D126), so two handles on one log cannot fold it two ways, and a log
+whose meaning is its lines folds to `Records<T>`, a snapshot readers share that is copied only when a line comes while
+one is held (chat's turns, the decisions, the activation index, the idle passes; `DecisionJournal::last_seq` copies
+nothing). Lines are cut at newlines before they are decoded, so bytes torn inside a character cost only their own
+line (the hot logs read whole as UTF-8 lost everything before D126; an activation's own story is read the same lossy
+way). A fold follows the file, not the process's own writes, so another process may append too; it starts over when
+the file is not the one it was reading, told by `Position` (the offset, the inode, and the last 64 bytes taken in),
+which the read model's audit caches and the board's audit tail use too. Folds are shared per file within a process,
+keyed by the file's canonical path. Every append to a file takes that file's write lock, one per file for the whole
+process (`write_lock`, through `SharedByKey`, so it goes with its last holder): stores are made where they are used,
+so the locks each instance held excluded nothing. A change decided from what the log holds (the decision journal's
+next number, an asset upsert that must see the record it changes) reads and appends under the lock
+(`Folded::append_with`). Files written whole (settings, trust, the register of devices, chat's history, the
+Principal's status) go through `atomic.rs`: a draft named for the process and the write, synced, then renamed; one read
+and written back (`settings.json`, `trust.json`) does so under the same lock (`atomic::update`). A node, which depends
+on no store, writes its own whole files the same way (`identity::write_private`). Measured: a 16,400-event ledger
+reads in 23 ms the first time and 9 microseconds after.
 
 **Episodic memory** (`episodic.rs`, used as `nypi_core::memory`; decisions D30, D31, D33).
 `~/.nypi/memory/memories.jsonl` holds `added`, `updated`, `recalled`, and `forgotten` events; a memory is `{id, text,
@@ -1101,7 +1152,7 @@ its vector by a background task when the embedding arrives (unless the memory wa
 the backfill at the next start covers a process that ended first). A `bash` call reports progress only when its
 output grew.
 
-- **Embeddings** (`nypi-ai/src/embeddings/`, decisions D33, D112). `memory.embeddings` is an ordered list of
+- **Embeddings** (`nypi-ai/src/embeddings/`, decisions D33, D112, D126). `memory.embeddings` is an ordered list of
   sources: the Gemini API (`provider: "gemini"`, `model`, `dimensions`) and OpenAI-compatible endpoints (`baseUrl`,
   `model`); either may name the variable holding its key (`apiKeyEnv`). The first that works is used, and one that
   fails is skipped for 10 minutes. Nothing runs in process. The default is Gemini alone: `gemini-embedding-2` at 768
@@ -1109,10 +1160,17 @@ output grew.
   lookup, or `auth.json`), sent in the `x-goog-api-key` header; without a key the source is skipped and memory is
   searched by words. Retrieval is asymmetric: `gemini-embedding-2` takes the task in the text (`task: search result |
   query: ...` for a query, `title: none | text: ...` for a stored text), the older text models take `taskType`.
-  Gemini's vectors are centered on the mean of 24 generic memory sentences, asked of the API once per process, then
-  normalized, so the relevance scale below holds. Vectors are stored with their source (`gemini/<model>/<size>/centered`),
-  so different models or sizes are never compared, and the backfill at start re-embeds what another source wrote.
-- **Retrieval score** (decision D31) is gated: `score = R x (w_r + w_i*I + w_e*E + w_a*A)`, weights normalized
+  Every source returns unit vectors, and memory's sources, Gemini and OpenAI-compatible endpoints alike, are wrapped
+  in `Centered` (`Embedder::centered`), which subtracts the mean of calibration texts asked of that source once per
+  process and normalizes again, so the relevance scale below holds whichever answers. The calibration is the stores'
+  (`nypi_vault::embed::CENTERING_TEXTS`, 24 generic memory sentences), handed in where the sources are made
+  (`nypi_core::embedding::centered`); `nypi-ai` knows only how to center. Vectors are stored with their source's
+  reference, which says whether they are centered (`gemini/<model>/<size>/centered`, `<model>@<url>/centered`), so
+  different models, sizes, or centerings are never compared, and the backfill at start re-embeds what another source
+  wrote (an endpoint's uncentered vectors from before D126 among them). The stores reach the sources only through the
+  `Embed` trait of `nypi-vault`, which `nypi_core::embedding::StoreEmbeddings` implements.
+- **Retrieval score** (decision D31; the blend of words and meaning is `ranking.rs`'s, which the vault's index uses
+  too, decision D126) is gated: `score = R x (w_r + w_i*I + w_e*E + w_a*A)`, weights normalized
   (defaults 0.55, 0.20, 0.10, 0.15, `memory.weights`). R, relevance, is embedding similarity rescaled
   (`(c - 0.17)/(0.65 - 0.17)`, clamped) with BM25 keyword evidence adding to it (`R = s + (1 - s)*0.5*k`; keywords
   alone give `s/(s+2)`); below 0.15 a memory is dropped, so a vivid or important memory never surfaces for an unrelated
@@ -1145,7 +1203,8 @@ times or more takes no new evidence unless its wording changes; delegated specia
 neither read nor learn it, and sourced prompts never teach it. `nypi portrait` lists, `show`s, and `forget`s traits;
 `portrait.mode` is `auto` or `off`.
 
-**The vault** (`vault.rs`, `index.rs`, `tools.rs`; `~/.nypi/vault/`). Lucia's own Markdown notes, apart from any the
+**The vault** (`vault.rs`, `index.rs`, `store.rs`; its tools are `nypi_core::tools::vault`, decision D126;
+`~/.nypi/vault/`). Lucia's own Markdown notes, apart from any the
 user keeps, in a fixed layout made when it opens:
 
 | Folder | What it holds |
@@ -1161,7 +1220,8 @@ user keeps, in a fixed layout made when it opens:
 - It is inside NyPi's home, closed to every subprocess, so no shell command can damage it. The agent reaches it only
   through six in-process tools: `vault_search`, `vault_read`, `vault_write`, `vault_list`, `vault_attach`,
   `vault_archive`. `Vault::resolve` checks every path: relative to the vault, one component at a time, no `..`, no
-  symlink on the way, never the index's own files. `vault_attach` copies in only what `Protected` lets be read;
+  symlink on the way, never the index's own files. `vault_attach` copies in only what `Protected` lets be read (the
+  tool holds the runtime's `Protected` itself);
   `vault_write` refuses a note that looks like it holds a raw secret, naming the line and a masked form of the value
   (at most its first three and last two characters, and its length; `find_secret_hit`, decision D104). A URL's
   scheme, host, and path are never taken for a key, but a password in it and its query and fragment values are
@@ -1177,9 +1237,11 @@ user keeps, in a fixed layout made when it opens:
   when its text changed. A write through the tool is indexed before the call returns. A search never waits on
   embedding (decision D113): it refreshes the index from the files, starts the embedding of what has no vector yet
   in the background (64 chunks in one request, one such job at a time), and waits at most 3 seconds for its query's
-  vector before ranking by words alone.
+  vector before ranking by words alone; less when the harness says so in the call's context
+  (`ToolContext::wait_at_most`, set by chat's lookups to 800 ms, decision D114), never from the model's arguments
+  (decision D126). Memory's `recall` waits the same way.
 
-**The asset registry** (`assets.rs`, `~/.nypi/assets.jsonl`, tool `asset_manage`): accounts, servers, domains,
+**The asset registry** (`assets.rs`, `~/.nypi/assets.jsonl`, tool `asset_manage` in `nypi_core::tools::assets`): accounts, servers, domains,
 subscriptions, identities, and deliverables Lucia looks after, each with a steward (user or agent), a non-secret
 identifier, renewal date, notes, and `secretRefs`. The model reads it, so it refuses any field that looks like a raw
 secret and any secret reference that is not a handle.
@@ -1347,7 +1409,13 @@ user-only Unix socket, speaking the RPC protocol of §3.8 to any number of clien
 command stream, and every record goes to every client, so a client that leaves stops nothing. A client is greeted with
 `daemon_hello` and shown the approvals still waiting. At start it resumes what its last process left, runs the
 channels (§4.8), the scheduler and watchdog rounds, the register of nodes on `run/nodes.sock`, and machines' links
-directly on `hub.listen` and through the relay at the entry (§4.9), and writes `run/hub.json` (pid, start, beat, clients, busy) every 15 s. `nypi send <text>`
+directly on `hub.listen` and through the relay at the entry (§4.9), and writes `run/hub.json` (pid, start, beat, clients, busy) every 15 s.
+Every long-lived process says what it is in `run/` the same way (`process_status::ProcessStatus`, decision D126): a
+JSON record with its `pid`, when it `started`, and fields of its own, written whole through a draft of its own and
+renamed, readable by the user alone; a process changes its record in memory and writes it, never reading the file
+back. The hub (`hub.json`, with its `beat`), the supervisor (`supervisor.json`, with its `lastRound`), the board
+(`board.json`), a node (`node.json`), and the relay (`relay.json`) write theirs; NyPi.app writes `app.json`, which the
+hub and the updater read as `AppStatus`. `nypi send <text>`
 gives one message; `nypi attach` is a conversation (`/approve`, `/deny`, `/abort`); neither holds a runtime.
 
 Whoever can connect speaks as the user, so the agent's tools must not: the sandbox denies connecting to any socket in
@@ -1357,7 +1425,8 @@ away one it started itself, with an alert (`daemon/peer.rs`; the bridge socket d
 **The supervisor** (decisions D60, D93, `nypi-cli/src/supervisor.rs`). `nypi supervisor` is a process with no model
 and no session that keeps running whatever this machine is: each round it reads `instance.json` (§4.9). On a node it
 keeps `nypi node run` there and does no rounds of its own (they are the hub's); on a stopped instance (`down`) it runs
-nothing; with `relay.enabled` it keeps `nypi relay run` beside whichever it is (decision D94; judged by `run/relay.pid`);
+nothing; with `relay.enabled` it keeps `nypi relay run` beside whichever it is (decision D94; judged by `run/relay.json`,
+or the bare `run/relay.pid` a relay of before D126 wrote);
 on the hub, and on a machine that is neither yet and runs no relay, it keeps the hub there: it waits on the hub as its
 child and reads its heartbeat every round; no process means start it, a process silent for 90 s means kill and start it, an exit is acted on at once. A
 start after the hub was seen running raises a warning; three starts in ten minutes raise an error naming
@@ -1366,7 +1435,8 @@ process named in `run/board.json`). While no hub is alive it also does the round
 scheduler's (and a due idle pass), every watchdog interval the watchdog's, and the outbox's retries; a hub it has just
 started is given its 60 s of startup grace first, so those rounds never run beside a hub that is coming up. A service
 it started and stops gets SIGTERM, then SIGKILL after ten seconds (decision D125). It reads the
-settings again every round and writes `run/supervisor.json`, which `nypi status` reads. When the mode changes between
+settings again every round and writes `run/supervisor.json`, which `nypi status` reads, and NyPi.app too: both take a
+supervisor for alive by its `lastRound` (within three minutes) and a live pid, never by the file's time. When the mode changes between
 rounds, what the old mode ran is stopped before the new mode's services start. `nypi hub up` and `nypi node up` copy
 the binary to `~/.nypi/bin/nypi` and install the service: on macOS the LaunchAgent `dev.nypi.supervisor` (start at
 login, restart on exit, log in `~/.nypi/logs/supervisor.log`, only `PATH` and a non-default `NYPI_HOME` in its
@@ -1383,8 +1453,9 @@ there too, so the first update stops it (`heartbeat::running_pid`).
 `board.enabled: false` to the hub. A terminal says at startup when no supervisor is alive. A hub that beats
 while its run is stuck is not restarted (the stuck-run rule of §3.6 ends such a run instead).
 
-**Updates** (decision D98; `nypi-core/src/update.rs` for the manifest, its signature, and versions;
-`nypi-cli/src/update.rs` for the rest). Each release of the public repository (`update.repo`, by default the
+**Updates** (decision D98; `nypi-cli/src/release.rs` for the manifest, its signature, and versions, there since
+decision D126 because only the program updates itself; `nypi-cli/src/update.rs` for the rest; the default repository
+is `UpdateSettings::default_repo`, with the setting). Each release of the public repository (`update.repo`, by default the
 `repository` of `Cargo.toml`) carries `nypi-<version>-<target>.tar.gz` per target, `SHA256SUMS`, `manifest.json` (the
 version, its tag, and each archive's file, size, and SHA-256), and `manifest.json.sig`, an Ed25519 signature over the
 manifest's exact bytes. They are fetched from the release download URLs (no API, no token), over HTTPS only. The
@@ -1613,8 +1684,9 @@ that device's own rules, and **interfaces** only talk and watch.
   which hub key it leads to and joins that hub on this network when mDNS hears it, else through the entry; with the
   entry out of reach, the one hub heard here. A node linked through the relay probes the direct ways every minute and,
   as soon as one works, opens the direct link and drops the relayed one; calls under way go on and their results reach
-  the hub on the new link (the call journal above). It writes `run/node.json` (direct with the address, or relayed)
-  for `nypi status`.
+  the hub on the new link (the call journal above). It writes `run/node.json` (direct with the address, or relayed,
+  and the calls under way) for `nypi status` and the supervisor, whole (decision D126): a half-written file read as no
+  node once made the supervisor start a second.
 - **The relay** (decision D94, `relay.rs`, `nypi relay up|run|down`, settings `relay`). A plain HTTP/1.1 and WebSocket
   server (default `127.0.0.1:7682`) meant to sit behind a Cloudflare Tunnel, Cloudflare's proxy, or a reverse proxy,
   which serves the entry's certificate; the machine it runs on needs no public port, and its address can stay hidden.
@@ -1946,7 +2018,8 @@ the agent's own `self.md` (a native specialist's in its own), versioned as `self
 Skill proposals are never applied: lessons and proposals go to `~/.nypi/reflections/<date>-<task>.md`, shown by
 `nypi reflections`. The answer never waits for a reflection; a closing thread gives them up to 30 s.
 
-**Verdicts and the scorecard** (decision D63, `scorecard.rs`). The user's judgement of a result is a ledger event,
+**Verdicts and the scorecard** (decision D63, `nypi-cli/src/scorecard/`, the command and its week, the only reader;
+its bars, `ScorecardSettings`, are in `config.rs`). The user's judgement of a result is a ledger event,
 `rated`: `good`, `fixed` (it got there only after the user pushed or corrected it), `wrong` (what it reported was not
 true or usable), or `silent` (it stopped or went quiet without telling them). `nypi rate` walks through tasks without a
 verdict, one key each; `/rate` rates the latest result. Only the user gives one (the guard refuses `nypi rate` in a
@@ -2165,3 +2238,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D123 | One protocol shell for every thread of the hub (`nypi-hub/src/shell/`): it parses lines, answers in Pi's envelope (`data` only when there is some), shows and resolves approvals under the Inspector's id, sends alerts, memory hints, and reflections, publishes drafts as the thread's front end, answers join requests at once, turns a slash or `!` command's outcome into its response, and queues prompts that are not the user's words; what depends on the planes is behind a `Planes` trait with two kinds, the worker alone (the runtime owned by the run while it runs, the run's refusals kept word for word) and chat with the Principal and the workers. `rpc.rs` is the shell's stdio; `chat_loop.rs` is gone. The board's wire types are the page's types by construction: `ts-rs`, derived only in `nypi-board-proto`'s tests, renders them into `nypi-board-ui/src/api/generated.ts`, which `cargo test` keeps current; a golden fixture is read back unchanged by Rust, type-checked by `tsc`, run through the page's code by vitest, and read by NyPi.app's `BoardWire.swift` in `scripts/check-macos-contract.sh`; an inbox item carries its `key`, and an alert's own id is `record` | Principles A1 and A5: two loops of about 600 lines each held the same mechanics (envelopes, approvals, hints, drafts, joins, sourced prompts), so every protocol change was made twice and had already drifted (envelope `data: null` against none, a draft published as `rpc` from the hub, three answers to an admin line); the page's 1,000-line hand mirror and NyPi.app's own key derivation let `cargo test` and `tsc` pass while a renamed field or a new variant broke at run time, and did (NyPi.app keyed blocked tasks without their start, the page dismissed alerts under a key the board did not check) | A second codegen at build time (a build script and a dependency in the shipped binary for what only tests need); JSON Schema with a validator in the page (a runtime cost and a third description of the same types); keeping the two loops and testing them for parity only (the parity test is kept, but it cannot make one change reach both) |
 | D124 | The core's three largest modules split by what each part hides, behind unchanged public paths: the Inspector is a facade over its audit writer, its alerts, a judge (the guard and approval policy of the runtime's own place and of each routed target), and its approval gate, each with its own state, the one gate order (guard, reviewer, user) kept in `inspector/mod.rs`; chat's pure parts (the markers and their streaming filter, its history and the conversation handed up, the turn log, what its model reads) are modules of their own beside the turns and the input loop; the runtime's compaction and turn preparation are modules of their own, and a runtime is put together in two explicit paths on one harness, NyPi's own model (`Engine::Model`) or an ACP agent (`Engine::Acp`), the second fitted only with what the task's fabric offers, reading the conversation's model catalog (now shared by clones until one changes), with no MCP server, skills, specialists, or memory and no compaction. Process-wide tables keyed by a home or a path hold only what is in use: the audit folders' locks, file locks, open vaults, and board connections are shared while held and let go with the last holder (`shared::SharedByKey`; a board connection's task ends and the socket leaves the table when its last link goes), the logs' folds that nobody holds go when their folder does and past 64 by age, and the model servers kept warm go after half an hour unused | Principles A1 and A6, and the code's own legibility: `inspector.rs` held four concerns under eleven locks on one struct, `chat.rs` mixed the marker state machine, history surgery, and log IO into its async loop (2,470 lines), and `Runtime::new` was 540 lines that made an ACP task's runtime as a model's and then skipped parts by flags in its callers (`connect_mcp: bool`, D111's catalog and MCP notes). Tables keyed by home or path grew with every temporary home and every file written: a board connection and its task stayed for as long as a board was connected after the last runtime of a home had gone, and an audit lock, a file lock, and a fold were kept for each folder and file ever used | One registry type for every table (folds must outlive their handles, the rest must not); an explicit owning context passed to every runtime (a constructor argument through every caller, for what a weak table does alone); an ACP runtime with no model at all (the observer, reflection, and the approval reviewer's fallback still use one) |
 | D125 | Wave 0 of the cleanup: the boundaries closed and the live faults fixed, without moving a module. A carried hub command is judged on the parsed command (`hub_use`, an exhaustive match, and `carried`: no run flag, a `secrets set` with its value), `admin_allowed` only a first filter; a trusted folder's `.nypi/settings.json` passes through an allowlist (`PROJECT_SETTINGS`), its approval lists added to the user's, its tools and MCP servers left out when named like the user's or asking for a `${NAME}`; secrets are scrubbed where everything passes (the Inspector's `after_tool_call`, the audit writer, the session store, external specialists' runs, every `http_request` response) and as values before JSON text (`scrub_value`, `scrub_json`, `Board::scrub`), with one `LiveScrubber` per home (`shared::live_scrubber`), the writing tools and `http_request`'s URL and body refusing raw secrets, every "bearer" looked at, and Bedrock's AWS keys kept from subprocesses and coding agents; `/api/live?passive=1` is a stream that is not counted as the user watching, used by NyPi.app's menu bar and by the page while hidden; an approval leaves every interface only by its own `Approval::Closed`, never cleared when a run settles; the Principal's `status.json` read through `saved_status` by the supervisor and the handover; a move changes nothing before the target says `Have`; a node's ACP sessions count as running; and the smaller faults: the Briefing Pack's tail cut inside a character, a fresh home's first chat view, `+` in paths, the token link's redirect, cross-site `/pair`, HTML escaping, 500s for failed reads, story call indices and send-back attribution, the `Usage` split on task stories, coalesced ledger ids, whole alerts, `!` commands' focus, held reports, relay framing and WebSocket fragments, supervisor stops, uninstall, update checks and startup grace, NyPi.app's CSRF race, sessions, 401 and update back-off, three-plane citations in the benchmark, `NYPI_GIT_SHA`, and CI checking the page and NyPi.app's contract | Principles A1, A3, and B6: each was a way for a secret to reach a log, a page, or a coding agent, for a trusted repository or a personal node to reach past what the user allowed, or for a notice, an approval, a handover, or an update to be lost or forced silently. Positional argv checks let `specialists --no-session run` through; a denylist let a pulled `settings.json` turn the sandbox off; scrubbing JSON text missed every PEM key; a menu-bar stream kept the user "watching" forever; and a settling run denied a task beside it its question | A longer denylist of settings (a new key would be unsafe until somebody noticed); dropping a project's MCP servers and command tools (D61 trusts a folder for them); putting MCP servers and external specialists in the sandbox (§3.5 leaves them outside, as programs the user configured); a header or endpoint telling the board the user is away (a passive stream needs no new state); scrubbing JSON text with escaped forms added (every escape of every form, and still no guard against broken syntax) |
+| D126 | Wave 1 of the cleanup: the foundations made one each. `nypi-vault` depends on no NyPi crate: the vault and asset tools are `nypi-core`'s (`tools/vault.rs`, `tools/assets.rs`), holding `Protected` themselves, a lookup's shorter wait is the call's typed context (`ToolContext::wait_at_most`), the stores name an embedding source by their own `Embed` trait, memory and the index rank by one blend (`ranking.rs`), and centering is a wrapper of any source (`Centered`), Gemini's and an endpoint's alike, on calibration texts the stores keep. The logs fold by their state's `LogFold`, keyed by canonical path; every append takes the file's one write lock for the process (`SharedByKey`), a change decided from the log reads and appends under it (`append_with`: the decision journal's numbers, asset upserts), the per-instance locks are gone, the hot logs (chat's turns, activations, the portrait, idle passes) are folds with shared snapshots (`Records`), torn characters cost a line, `Position`'s replacement check is the read model's and the audit tail's too, and whole files go through unique drafts (`atomic.rs`, `atomic::update` for read-modify-write). Every adapter sends through one pipeline (`transcript::prepare`): the head never refolded, updates in place only on a wire with a role for them, else `[System update]` user turns, never inside a tool span; `post_json` sends once and carries `Retry-After`, which `retry_delay`, the one rule for every retry, honors up to the cap and which leaves overflow (now counting cache writes) to compaction; the temperature rule, budgets, SSE reading, failures, and tool ids are shared; Bedrock reads its Claude models' `Compat`, inherited from Anthropic's catalog entries. Keys come through an `AuthSnapshot` (one `auth.json` read per listing, again only when changed) and each home's env files, read again when they change; `PROVIDER_ENV_VARS` is the one table; a merged catalog is kept by its file's stamp; only the last model server is warmed. A slot (`SlotId`) runs on the model `LiveSettings::resolve` gives it, down one fallback chain, for chat, its lookups, the Principal, the reviewer, the observer, the portrait, and `refresh_live`. Each run file is a `ProcessStatus` (`pid`, `started`, its own fields; written whole; changed in memory), the relay's now `relay.json`, and NyPi.app judges the supervisor by `lastRound`. `update.rs` (now `release.rs`) and `scorecard.rs` moved to `nypi-cli`, their only user; `export_html.rs` stays with the runtime that calls it; `nypi-node` names its Tokio features | Principles A1, A5, and A6: every one of these was a second copy that had drifted or a boundary held by a scar. `nypi-vault` reached up to the agent crate for two tools and to the providers for two types, which forced a read-guard callback and a model-visible `queryWaitMs`; two rankers diverged in constants; only Gemini was centered. The per-store locks excluded nothing (stores are made where used) and several logs had none; the hot logs reread whole files and lost all of one to a torn character; fixed `.tmp` drafts collided. With no model flagged for mid-conversation system messages, four providers folded every section update into the cached head; the dormant in-place paths sent Anthropic a `system` role and could split a tool span; a hidden triple retry under the retry layer multiplied attempts by up to sixteen, unseen; `Retry-After` was text nobody read; one-shot retries retried overflows. The `.env` lookup was written once per process and shared by every home; listing models read `auth.json` per model. Six model loaders differed (the reviewer's fallback frozen, the observer blind to `thinking.model`, `refresh_live` missing four slots). Run files had six formats, `node.json` was written in place and read back, and NyPi.app trusted a file's time | A trait object everywhere instead of `Embed` at the stores' edge (core keeps `nypi-ai`'s concrete sources, which it owns); the calibration texts left in `nypi-ai` (they are the stores' domain); keeping the leading prompt refolded for unverified models (it breaks the cache on every change, D104); flock for the write locks (D83: a forked child keeps it); a `retryAfterMs` field on `AssistantMessage` (a Pi v3 session field for transient data); a cross-process lock for `settings.json` (concurrent writers are one process's board actions and settings saves); moving `export_html.rs` (the runtime calls it) |

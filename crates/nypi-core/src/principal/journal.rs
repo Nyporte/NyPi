@@ -3,7 +3,7 @@
 //! (`stores/activations.jsonl`), and the status file the board reads (`principal/status.json`),
 //! all through the secret scrubber.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,57 +46,64 @@ pub struct Decision {
 }
 
 /// `stores/decisions.jsonl`: what the Principal decided, in order. Read through a fold shared
-/// by the process, so a read takes in only what was appended since the last.
+/// by the process, so a read takes in only what was appended since the last, and copies nothing
+/// it does not hand out.
 #[derive(Clone)]
 pub struct DecisionJournal {
     pub(super) path: std::path::PathBuf,
     /// The NyPi home, whose secret store scrubs what is appended.
     home: std::path::PathBuf,
-    pub(super) write: Arc<Mutex<()>>,
+    fold: Arc<crate::jsonl::Folded<crate::jsonl::Records<Decision>>>,
 }
 
 impl DecisionJournal {
     pub fn new(paths: &Paths) -> Self {
-        DecisionJournal { path: paths.decisions(), home: paths.home.clone(), write: Arc::default() }
+        let path = paths.decisions();
+        let fold = Arc::new(crate::jsonl::Folded::shared(&path));
+        DecisionJournal { path, home: paths.home.clone(), fold }
+    }
+
+    /// Every decision, oldest first, as a snapshot shared with other readers.
+    pub fn snapshot(&self) -> Arc<Vec<Decision>> {
+        self.fold.read(crate::jsonl::Records::snapshot)
     }
 
     pub fn load(&self) -> Vec<Decision> {
-        crate::jsonl::Folded::<Vec<Decision>>::shared(&self.path).read(
-            |decisions, line, _| {
-                if let Ok(decision) = serde_json::from_str(line) {
-                    decisions.push(decision);
-                }
-            },
-            Vec::clone,
-        )
+        self.snapshot().as_ref().clone()
     }
 
     pub fn last_seq(&self) -> u64 {
-        self.load().last().map_or(0, |decision| decision.seq)
+        self.fold.read(|decisions| decisions.as_slice().last().map_or(0, |decision| decision.seq))
     }
 
     /// The newest `n`, oldest first.
     pub fn recent(&self, n: usize) -> Vec<Decision> {
-        let all = self.load();
-        all[all.len().saturating_sub(n)..].to_vec()
+        self.fold.read(|decisions| {
+            let all = decisions.as_slice();
+            all[all.len().saturating_sub(n)..].to_vec()
+        })
     }
 
     /// Those after `seq`.
     pub fn after(&self, seq: u64) -> Vec<Decision> {
-        self.load().into_iter().filter(|decision| decision.seq > seq).collect()
+        self.fold.read(|decisions| decisions.as_slice().iter().filter(|decision| decision.seq > seq).cloned().collect())
     }
 
-    /// Append `decision` under the next number; returns it.
-    pub fn append(&self, mut decision: Decision) -> std::io::Result<u64> {
-        let _held = self.write.lock().unwrap();
-        decision.seq = self.last_seq() + 1;
+    /// Append `decision` under the next number; returns it. The number is taken and the line
+    /// written under the journal's write lock, so two writers of this process never take one
+    /// number twice (decision D126).
+    pub fn append(&self, decision: Decision) -> std::io::Result<u64> {
         // Scrubbed whatever its writer took out already: a summary or a topic may quote a
         // tool's result or the user's words.
         let mut clean = serde_json::to_value(&decision).map_err(std::io::Error::other)?;
         crate::shared::live_scrubber(&self.home).scrub_value(&mut clean);
-        crate::jsonl::append(&self.path, &clean)?;
+        let seq = self.fold.append_with(|decisions| {
+            let seq = decisions.as_slice().last().map_or(0, |last| last.seq) + 1;
+            clean["seq"] = serde_json::Value::from(seq);
+            (vec![clean], seq)
+        })?;
         crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Decision, Vec::new());
-        Ok(decision.seq)
+        Ok(seq)
     }
 }
 
@@ -216,9 +223,10 @@ impl ActivationEvent {
     }
 }
 
-/// The story of activation `id`, as its log holds it.
+/// The story of activation `id`, as its log holds it. A line torn by a crash, even inside a
+/// character, costs only itself.
 pub fn read_activation(paths: &Paths, id: &str) -> Vec<ActivationEvent> {
-    std::fs::read_to_string(paths.activation_log(id))
+    crate::jsonl::read(&paths.activation_log(id))
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
@@ -242,13 +250,15 @@ pub struct ActivationLine {
     pub trace_id: Option<String>,
 }
 
-/// Every line of the index, oldest first.
+/// Every line of the index, oldest first, as a snapshot shared with other readers: only what
+/// was appended since this process last read it is parsed (jsonl.rs).
+pub fn activation_index(paths: &Paths) -> Arc<Vec<ActivationLine>> {
+    crate::jsonl::records(&paths.activations_index())
+}
+
+/// Every line of the index, oldest first, as a copy to keep.
 pub fn activation_lines(paths: &Paths) -> Vec<ActivationLine> {
-    std::fs::read_to_string(paths.activations_index())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    activation_index(paths).as_ref().clone()
 }
 
 /// Writes what an activation does, scrubbed of secrets.
@@ -290,11 +300,7 @@ impl Logs {
         let shown = SavedStatus { pid: std::process::id(), at: now(), status: status.clone() };
         let Some(text) = self.clean(&shown).map(|clean| clean.to_string()) else { return };
         let path = self.paths.principal_status();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let partial = path.with_extension("json.part");
-        if std::fs::write(&partial, text).is_ok() && std::fs::rename(&partial, &path).is_ok() {
+        if nypi_vault::atomic::write(&path, text.as_bytes()).is_ok() {
             crate::board_link::committed(&path, crate::board_link::CommittedLog::PrincipalStatus, Vec::new());
         }
     }

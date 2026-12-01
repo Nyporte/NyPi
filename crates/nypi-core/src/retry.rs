@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nypi_agent::{Agent, AgentEvent};
-use nypi_ai::retry::{RetryPolicy, RetryProgress, is_retryable_assistant_error};
+use nypi_ai::retry::{RetryPolicy, RetryProgress, retry_delay};
 use nypi_ai::{AssistantMessage, Message, StopReason};
 use serde::{Deserialize, Serialize};
 
@@ -87,13 +87,10 @@ impl RetryState {
             StopReason::Aborted => Some(RETRY_CANCELLED.to_string()),
             StopReason::Error => {
                 let attempt = self.0.load(Ordering::SeqCst) + 1;
-                // A context overflow is compaction's to recover from, not a retry's.
-                if attempt <= policy.budget()
-                    && !nypi_ai::overflow::is_context_overflow(last, None)
-                    && is_retryable_assistant_error(last)
-                {
+                // The one rule `retry_assistant_call` follows too (decision D126): a context
+                // overflow is compaction's to recover from, and a server's wait is honored.
+                if let Some(delay_ms) = retry_delay(last, attempt, policy) {
                     self.0.store(attempt, Ordering::SeqCst);
-                    let delay_ms = policy.delay_ms(attempt);
                     notify(RetryNotice::AutoRetryStart {
                         attempt,
                         max_attempts: policy.max_retries,

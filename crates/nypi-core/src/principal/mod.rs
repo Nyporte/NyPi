@@ -35,8 +35,8 @@ mod runner;
 mod tools;
 
 pub use journal::{
-    ActivationEvent, ActivationLine, Decision, DecisionJournal, SavedStatus, activation_lines, read_activation,
-    saved_status,
+    ActivationEvent, ActivationLine, Decision, DecisionJournal, SavedStatus, activation_index, activation_lines,
+    read_activation, saved_status,
 };
 
 use journal::Logs;
@@ -531,8 +531,8 @@ impl PrincipalHandle {
 pub struct PrincipalLive {
     pub settings: Arc<crate::live_settings::LiveSettings>,
     pub models: nypi_ai::models::ModelRegistry,
-    /// `principal.model` and the work model when it started.
-    pub started: (Option<String>, String),
+    /// The work model when no setting names one: the runtime's own.
+    pub work: String,
     /// The model it was last put on.
     pub on: String,
     pub cursor: crate::live_settings::LiveCursor,
@@ -541,19 +541,34 @@ pub struct PrincipalLive {
 }
 
 impl PrincipalLive {
-    /// Before an activation: `principal.model` as the settings say now, else the work model
-    /// as they say now; and `principal.thinking`.
+    /// Before an activation: the Planning model as the settings say now (`principal.model`, else
+    /// the work model; `LiveSettings::resolve`), and `principal.thinking` when it changed.
     pub fn follow(&mut self, config: &mut AgentConfig, auth: &std::path::Path) {
-        let own = self.settings.model("principal.model").unwrap_or_else(|| self.started.0.clone());
-        let work = match self.settings.model("defaultModel") {
-            Some(Some(reference)) => reference,
-            _ => self.started.1.clone(),
+        use crate::live_settings::{Resolution, SlotId};
+        let target = match self.settings.resolve(SlotId::Principal, &self.models) {
+            Resolution::Model { model, .. } => Some(Ok(*model)),
+            Resolution::Unknown { by, reference } => Some(Err((by, reference))),
+            Resolution::Unnamed => self.models.find(&self.work).cloned().map(Ok),
         };
-        let target = own.unwrap_or(work);
-        if target != self.on {
-            self.on = target.clone();
-            if let Err(error) = crate::live_settings::switch(config, &self.models, auth, &target) {
-                (self.warn)(format!("principal.model: {error}"));
+        let reference = match &target {
+            Some(Ok(model)) => model.reference(),
+            Some(Err((_, reference))) => reference.clone(),
+            None => self.on.clone(),
+        };
+        if reference != self.on {
+            self.on = reference.clone();
+            match target {
+                Some(Ok(_)) => {
+                    if let Err(error) = crate::live_settings::switch(config, &self.models, auth, &reference) {
+                        (self.warn)(format!("principal.model: {error}"));
+                    }
+                }
+                Some(Err((by, reference))) => (self.warn)(format!(
+                    "{}: unknown model {reference}; staying on {}",
+                    by.key(),
+                    config.model.reference()
+                )),
+                None => {}
             }
         }
         if let Some(level) = self.cursor.thinking(&self.settings, "principal.thinking") {
@@ -583,7 +598,7 @@ pub struct PrincipalParts {
     pub user_ref: String,
     pub self_prompt: String,
     pub place: Arc<crate::place::Place>,
-    pub vault: Option<Arc<nypi_vault::tools::VaultStore>>,
+    pub vault: Option<Arc<nypi_vault::store::VaultStore>>,
     pub scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     /// The user's portrait, for the system prompt; None when it is off.
     pub portrait: Option<crate::portrait::Portrait>,

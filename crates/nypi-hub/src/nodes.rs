@@ -609,14 +609,13 @@ impl Nodes {
         self.known.lock().unwrap().clone()
     }
 
+    /// Write the register whole, through a draft of its own, with the register held: two saves
+    /// at once can never put an older picture over a newer one (decision D126).
     fn save(&self) {
-        let known = self.known.lock().unwrap().clone();
-        let path = self.paths.devices();
-        let draft = path.with_extension("json.tmp");
-        let written = serde_json::to_vec_pretty(&known)
+        let known = self.known.lock().unwrap();
+        let written = serde_json::to_vec_pretty(&*known)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&draft, bytes))
-            .and_then(|()| std::fs::rename(&draft, &path));
+            .and_then(|bytes| nypi_vault::atomic::write(&self.paths.devices(), &bytes));
         if let Err(error) = written {
             log(&format!("the register of devices was not written: {error}"));
         }

@@ -215,13 +215,13 @@ pub struct Delivery {
 pub struct Store<'p> {
     pub paths: &'p Paths,
     pub now: i64,
-    pub turns: Vec<TurnRecord>,
+    pub turns: std::sync::Arc<Vec<TurnRecord>>,
     pub turn_index: HashMap<String, usize>,
     /// The turn whose signal became each activation.
     pub signalled: HashMap<String, usize>,
     /// A user's activation that joined one already running, and that one (decision D84).
     pub joined: HashMap<String, String>,
-    pub lines: Vec<ActivationLine>,
+    pub lines: std::sync::Arc<Vec<ActivationLine>>,
     pub tasks: BTreeMap<TaskId, TaskRecord>,
     pub decisions: Vec<Decision>,
     /// Stimulus turns that carried a `direct` task's answer.
@@ -244,7 +244,7 @@ pub fn turn_start(turn: &TurnRecord) -> i64 {
 impl<'p> Store<'p> {
     /// Everything that links; direct deliveries of logs before D121 matched from `from` on.
     pub fn open(paths: &'p Paths, now: i64, from: i64) -> Store<'p> {
-        let turns = crate::chat::read_turns(paths);
+        let turns = crate::chat::turns(paths);
         let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
         let mut signalled = HashMap::new();
         for (index, turn) in turns.iter().enumerate() {
@@ -252,7 +252,7 @@ impl<'p> Store<'p> {
                 signalled.entry(signal.activation_id.clone()).or_insert(index);
             }
         }
-        let lines = principal::activation_lines(paths);
+        let lines = principal::activation_index(paths);
         let joined = lines
             .iter()
             .filter(|line| line.state == "joined" && line.kind == "userSignal" && !line.summary.is_empty())
@@ -496,7 +496,7 @@ impl<'p> Store<'p> {
             }
         }
         let mut acts: HashSet<&str> = HashSet::new();
-        for line in &self.lines {
+        for line in self.lines.iter() {
             if ms_of(&line.at).is_some_and(|at| at >= cutoff) && acts.insert(&line.id) {
                 nodes.push(Node::Act(line.id.clone()));
             }

@@ -96,7 +96,7 @@ impl Tool for MemoryTool {
         ExecutionMode::Sequential
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         let text = |key: &str| args[key].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         let tags: Option<Vec<String>> =
             args["tags"].as_array().map(|t| t.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
@@ -110,8 +110,7 @@ impl Tool for MemoryTool {
                 let Some(query) = text("query") else { return Ok(ToolOutput::error("recall needs a `query`")) };
                 let limit = args["limit"].as_u64().map_or(DEFAULT_RECALL, |n| n as usize).clamp(1, MAX_RECALL);
                 // A lookup of chat's waits briefly, then matches by words (decision D114).
-                let wait = args[nypi_vault::tools::QUERY_WAIT_ARG].as_u64().map(std::time::Duration::from_millis);
-                let (vector, note) = match wait {
+                let (vector, note) = match ctx.wait_at_most {
                     Some(wait) => match tokio::time::timeout(wait, self.embed(&query, EmbedKind::Query)).await {
                         Ok(embedded) => embedded,
                         Err(_) => (None, Some("embedding took too long".to_string())),

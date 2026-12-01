@@ -117,7 +117,7 @@ fn client() -> &'static reqwest::Client {
 
 /// The servers this process asked for a model lately: when each was last used, and when a
 /// connection to it was last opened ahead of a request (decision D120). A server unused for
-/// `WARM_FOR` is warmed no more and let go (decision D124).
+/// `WARM_FOR` is let go (decision D124); only the latest is ever warmed (decision D126).
 type Origins = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Option<std::time::Instant>)>>;
 
 /// How long after its last request a server is kept warm.
@@ -137,25 +137,28 @@ fn origin_of(url: &str) -> Option<String> {
     })
 }
 
-/// Have a connection open to each server a model was asked of in the last half hour, so the
-/// next request does not wait for a TLS handshake: called while the user is typing (decision
-/// D120). A bare HEAD to the server's root, with no key; at most once in 20 s per server. Does
-/// nothing outside a tokio runtime.
+/// Have a connection open to the server the last model request went to, if that was in the
+/// last half hour, so the next request does not wait for a TLS handshake: called while the user
+/// is typing (decision D120), when the reply most likely goes where the last one did. Only that
+/// one server (decision D126): every other one this process ever asked (a task's model, one
+/// tried once) is left alone. A bare HEAD to the server's root, with no key; at most once in
+/// 20 s. Does nothing outside a tokio runtime.
 pub fn warm() {
     let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
     let now = std::time::Instant::now();
-    let mut due = Vec::new();
-    {
+    let due = {
         let mut origins = origins().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         origins.retain(|_, (used, _)| now.duration_since(*used) < WARM_FOR);
-        for (origin, (_, warmed)) in origins.iter_mut() {
-            if warmed.is_none_or(|at| now.duration_since(at) > Duration::from_secs(20)) {
+        let latest = origins.iter_mut().max_by_key(|(_, (used, _))| *used);
+        match latest {
+            Some((origin, (_, warmed))) if warmed.is_none_or(|at| now.duration_since(at) > Duration::from_secs(20)) => {
                 *warmed = Some(now);
-                due.push(origin.clone());
+                Some(origin.clone())
             }
+            _ => None,
         }
-    }
-    for origin in due {
+    };
+    if let Some(origin) = due {
         handle.spawn(async move {
             let _ = client().head(origin).timeout(Duration::from_secs(10)).send().await;
         });
@@ -177,14 +180,12 @@ impl RequestFailure {
     }
 }
 
-const MAX_RETRIES: u32 = 3;
-
-/// POST `body` to `url` with `headers`. A request that never reached a server (the connection
-/// failed or timed out) is sent again here, up to `MAX_RETRIES` times with backoff. A status the
-/// server answered with (429, 5xx) is returned at once: the one retry layer above (`retry.rs`,
-/// Pi's `retryAssistantCall`) decides on it, where the user sees each retry and can stop it, and
-/// where quota and billing errors are known not to be worth a wait. Retrying statuses here as
-/// well multiplied the attempts (up to sixteen) and slept through quota errors unseen.
+/// POST `body` to `url` with `headers`, once. Nothing is retried here (decision D126): the one
+/// retry layer (`retry.rs`, Pi's `retryAssistantCall`, and the runtime's `RetryState` on the same
+/// rule) decides on every failure, a connection that failed included, where the user sees each
+/// retry and can stop it, and where quota and billing errors are known not to be worth a wait. A
+/// status the server answered with is returned with the wait it asked for (`Retry-After`, or
+/// `retry-after-ms`), in the one form `retry::server_wait_ms` reads back.
 pub(crate) async fn post_json(
     url: &str,
     headers: &[(String, String)],
@@ -197,42 +198,42 @@ pub(crate) async fn post_json(
         origins.retain(|_, (used, _)| now.duration_since(*used) < WARM_FOR);
         origins.entry(origin).or_insert((now, None)).0 = now;
     }
-    let mut attempt = 0;
-    loop {
-        let mut request = client().post(url).json(body);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let outcome = tokio::select! {
-            _ = cancel.cancelled() => return Err(RequestFailure::Aborted),
-            result = request.send() => result,
-        };
-        let message = match outcome {
-            Ok(response) if response.status().is_success() => return Ok(response),
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let retry_after = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok());
-                let body = response.text().await.unwrap_or_default();
-                let after = retry_after.map(|seconds| format!(" (retry after {seconds} s)")).unwrap_or_default();
-                return Err(RequestFailure::Failed(format!("HTTP {status}{after}: {}", truncate(&body, 2000))));
-            }
-            Err(error) if (error.is_connect() || error.is_timeout()) && attempt < MAX_RETRIES => {
-                format!("Request failed: {error}")
-            }
-            Err(error) => return Err(RequestFailure::Failed(format!("Request failed: {error}"))),
-        };
-        let _ = message;
-        let wait = Duration::from_secs(1 << attempt);
-        attempt += 1;
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(RequestFailure::Aborted),
-            _ = tokio::time::sleep(wait) => {}
-        }
+    let mut request = client().post(url).json(body);
+    for (name, value) in headers {
+        request = request.header(name, value);
     }
+    let outcome = tokio::select! {
+        _ = cancel.cancelled() => return Err(RequestFailure::Aborted),
+        result = request.send() => result,
+    };
+    match outcome {
+        Ok(response) if response.status().is_success() => Ok(response),
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let wait = server_wait(response.headers());
+            let body = tokio::select! {
+                _ = cancel.cancelled() => return Err(RequestFailure::Aborted),
+                body = response.text() => body.unwrap_or_default(),
+            };
+            Err(RequestFailure::Failed(crate::retry::http_failure(status, wait, &truncate(&body, 2000))))
+        }
+        Err(error) => Err(RequestFailure::Failed(format!("Request failed: {error}"))),
+    }
+}
+
+/// The wait a server asked for before the next request, in milliseconds: `retry-after-ms`
+/// (OpenAI's), else `Retry-After` in seconds or as an HTTP date (Pi's `getRetryDelayMs`).
+fn server_wait(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim);
+    if let Some(ms) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()).filter(|ms| *ms >= 0.0) {
+        return Some(ms.ceil() as u64);
+    }
+    let value = header("retry-after")?;
+    if let Ok(seconds) = value.parse::<f64>() {
+        return (seconds >= 0.0).then(|| (seconds * 1000.0).ceil() as u64);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(u64::try_from((at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_milliseconds()).unwrap_or(0))
 }
 
 /// A body chunk, or why there are no more.

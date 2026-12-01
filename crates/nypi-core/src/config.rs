@@ -260,7 +260,8 @@ pub struct Settings {
     pub steering_mode: nypi_agent::QueueMode,
     /// How many follow-up messages one drain point takes (Pi's setting).
     pub follow_up_mode: nypi_agent::QueueMode,
-    /// Extra `KEY=value` files loaded into the environment at startup (never overriding).
+    /// Extra `KEY=value` files read into the private lookup after `~/.nypi/.env` (never into the
+    /// environment, never over a variable already set), and again whenever one changes.
     pub env_files: Vec<String>,
     /// Extra skill directories.
     pub skill_paths: Vec<String>,
@@ -316,7 +317,7 @@ pub struct Settings {
     /// The observer of working runs, which steers one that goes wrong (decision D78); off by default.
     pub thinking: crate::thinking::ThinkingSettings,
     /// The bars `nypi scorecard` judges a week against (decision D63).
-    pub scorecard: crate::scorecard::ScorecardSettings,
+    pub scorecard: ScorecardSettings,
     /// The hub: whether the supervisor keeps it running, where it works, and how machines reach
     /// it directly (decisions D64, D80, D94, D100).
     pub hub: HubSettings,
@@ -524,6 +525,28 @@ pub enum UpdateMode {
     Auto,
 }
 
+/// The bars the week is judged against. Silent stops have no setting: the bar is zero
+/// (principle B6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScorecardSettings {
+    /// Of the tasks you asked for and rated: the least share that must be good without you
+    /// stepping in.
+    pub right_without_help: f64,
+    /// Of the rated tasks that reported Done: the largest share that may be wrong.
+    pub false_done: f64,
+    /// Of the rated work NyPi started itself: the least share that must be good.
+    pub useful_self_started: f64,
+    /// Verdicts a share needs behind it before it is judged at all.
+    pub min_rated: u32,
+}
+
+impl Default for ScorecardSettings {
+    fn default() -> Self {
+        ScorecardSettings { right_without_help: 0.8, false_done: 0.05, useful_self_started: 0.5, min_rated: 5 }
+    }
+}
+
 /// `update` in `settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -541,7 +564,7 @@ pub struct UpdateSettings {
 impl Default for UpdateSettings {
     fn default() -> Self {
         UpdateSettings {
-            repo: crate::update::default_repo(),
+            repo: UpdateSettings::default_repo(),
             mode: UpdateMode::Notify,
             check_interval_hours: 6.0,
             auto_apply_window: None,
@@ -551,6 +574,14 @@ impl Default for UpdateSettings {
 }
 
 impl UpdateSettings {
+    /// The public repository releases come from, as `Cargo.toml` names it; a fork changes that
+    /// line, or `update.repo` in `settings.json`. Kept with the setting it is the default of; the
+    /// updater itself is the program's (`nypi-cli`, decision D126).
+    pub fn default_repo() -> String {
+        let url = env!("CARGO_PKG_REPOSITORY");
+        url.trim_end_matches('/').trim_end_matches(".git").trim_start_matches("https://github.com/").to_string()
+    }
+
     /// The mode in effect on a machine that runs the relay when `relay` is true: a relay never
     /// restarts by itself mid-rollout unless `autoRelay` says it may.
     pub fn effective_mode(&self, relay: bool) -> UpdateMode {
@@ -708,12 +739,13 @@ impl EmbeddingSource {
 }
 
 impl MemorySettings {
-    /// The usable sources, in order, and a note for each one skipped.
+    /// The usable sources, in order and centered for memory (decision D126), and a note for
+    /// each one skipped.
     pub fn embeddings(&self, paths: &Paths) -> (Option<nypi_ai::embeddings::Embeddings>, Vec<String>) {
         let (mut sources, mut skipped) = (Vec::new(), Vec::new());
         for source in &self.embeddings {
             match source.embedder(paths) {
-                Ok(embedder) => sources.push(embedder),
+                Ok(embedder) => sources.push(crate::embedding::centered(embedder)),
                 Err(note) => skipped.push(note),
             }
         }
@@ -1261,32 +1293,38 @@ impl Settings {
 
     /// Set one key, such as `["retry", "enabled"]`, in the global settings file and leave the
     /// rest of it as it is, as Pi's settings manager does for a toggle changed at runtime.
+    /// Name this home's env files for key lookups (`nypi_ai::auth::use_env_files`): its own
+    /// `.env`, then `envFiles` in order. Each is read again when it changes (decision D126).
+    pub fn use_env_files(&self, paths: &Paths) {
+        let files = std::iter::once(paths.env_file()).chain(self.env_files.iter().map(|file| expand_home(file)));
+        nypi_ai::auth::use_env_files(&paths.home, files);
+    }
+
     pub fn save_global(paths: &Paths, key: &[&str], value: Value) -> anyhow::Result<()> {
         let file = paths.settings();
-        let mut root = match std::fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| anyhow::anyhow!("invalid settings file {}: {e}", file.display()))?,
-            Err(_) => Value::Object(Default::default()),
-        };
-        if !root.is_object() {
-            anyhow::bail!("settings file {} is not a JSON object", file.display());
-        }
         let Some((last, parents)) = key.split_last() else { return Ok(()) };
-        let mut node = &mut root;
-        for part in parents {
-            if !node[*part].is_object() {
-                node[*part] = Value::Object(Default::default());
+        // Read and written under the file's lock, whole and through a draft of its own, so a
+        // crash never leaves half a file and two changes made at once never lose one (D126).
+        nypi_vault::atomic::update(&file, false, |before| {
+            let invalid = |why: String| std::io::Error::other(format!("settings file {}: {why}", file.display()));
+            let mut root = match before {
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| invalid(format!("invalid: {e}")))?,
+                None => Value::Object(Default::default()),
+            };
+            if !root.is_object() {
+                return Err(invalid("not a JSON object".into()));
             }
-            node = &mut node[*part];
-        }
-        node[*last] = value;
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Written whole beside the file, then moved over it, so a crash never leaves half a file.
-        let partial = file.with_extension("json.tmp");
-        std::fs::write(&partial, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
-        std::fs::rename(&partial, &file)?;
+            let mut node = &mut root;
+            for part in parents {
+                if !node[*part].is_object() {
+                    node[*part] = Value::Object(Default::default());
+                }
+                node = &mut node[*part];
+            }
+            node[*last] = value;
+            let text = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
+            Ok((Some(format!("{text}\n").into_bytes()), ()))
+        })?;
         Ok(())
     }
 }
@@ -1477,7 +1515,8 @@ mod embedding_source_tests {
         assert!(skipped[0].contains("no Gemini key"), "{skipped:?}");
         assert!(skipped[1].contains("unknown embeddings provider"), "{skipped:?}");
         let embeddings = embeddings.expect("the endpoint is used");
-        assert!(matches!(embeddings.sources(), [Embedder::Remote(_)]));
+        assert!(matches!(embeddings.sources(), [Embedder::Centered(c)] if matches!(c.inner(), Embedder::Remote(_))));
+        assert!(embeddings.sources()[0].reference().ends_with("/centered"), "memory's sources are centered alike");
     }
 }
 

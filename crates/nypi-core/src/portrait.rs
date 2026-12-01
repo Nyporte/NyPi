@@ -126,12 +126,49 @@ pub struct Trait {
 
 pub struct Portrait {
     path: PathBuf,
-    write: Mutex<()>,
+    /// The live traits as the log's events leave them, kept in step with the file (jsonl.rs).
+    traits: crate::jsonl::Folded<Traits>,
+}
+
+/// The live traits, in the order they were added.
+#[derive(Default)]
+struct Traits(Vec<Trait>);
+
+impl crate::jsonl::LogFold for Traits {
+    fn apply(&mut self, line: &str, _: u64) {
+        let Ok(event) = serde_json::from_str::<PortraitEvent>(line) else { return };
+        let traits = &mut self.0;
+        match event {
+            PortraitEvent::Added { id, at, category, text, evidence } => traits.push(Trait {
+                id,
+                category,
+                text,
+                shown: evidence.len(),
+                evidence,
+                created: at.clone(),
+                updated: at,
+            }),
+            PortraitEvent::Revised { id, at, text, evidence } => {
+                if let Some(t) = traits.iter_mut().find(|t| t.id == id) {
+                    if let Some(text) = text {
+                        t.text = text;
+                    }
+                    t.shown += evidence.len();
+                    t.evidence.extend(evidence);
+                    let excess = t.evidence.len().saturating_sub(MAX_EVIDENCE);
+                    t.evidence.drain(..excess);
+                    t.updated = at;
+                }
+            }
+            PortraitEvent::Removed { id, .. } => traits.retain(|t| t.id != id),
+        }
+    }
 }
 
 impl Portrait {
     pub fn new(path: PathBuf) -> Self {
-        Portrait { path, write: Mutex::new(()) }
+        let traits = crate::jsonl::Folded::shared(&path);
+        Portrait { path, traits }
     }
 
     pub fn path(&self) -> &Path {
@@ -139,41 +176,13 @@ impl Portrait {
     }
 
     pub fn append(&self, event: &PortraitEvent) -> std::io::Result<()> {
-        let _guard = self.write.lock().unwrap();
         crate::jsonl::append(&self.path, event)
     }
 
-    /// Live traits, most shown first.
+    /// Live traits, most shown first. Only what was appended to the log since the last look is
+    /// read, and a line torn by a crash costs only itself.
     pub fn load(&self) -> Vec<Trait> {
-        let mut traits: Vec<Trait> = Vec::new();
-        let Ok(text) = std::fs::read_to_string(&self.path) else { return traits };
-        for line in text.lines() {
-            let Ok(event) = serde_json::from_str::<PortraitEvent>(line) else { continue };
-            match event {
-                PortraitEvent::Added { id, at, category, text, evidence } => traits.push(Trait {
-                    id,
-                    category,
-                    text,
-                    shown: evidence.len(),
-                    evidence,
-                    created: at.clone(),
-                    updated: at,
-                }),
-                PortraitEvent::Revised { id, at, text, evidence } => {
-                    if let Some(t) = traits.iter_mut().find(|t| t.id == id) {
-                        if let Some(text) = text {
-                            t.text = text;
-                        }
-                        t.shown += evidence.len();
-                        t.evidence.extend(evidence);
-                        let excess = t.evidence.len().saturating_sub(MAX_EVIDENCE);
-                        t.evidence.drain(..excess);
-                        t.updated = at;
-                    }
-                }
-                PortraitEvent::Removed { id, .. } => traits.retain(|t| t.id != id),
-            }
-        }
+        let mut traits = self.traits.read(|traits| traits.0.clone());
         traits.sort_by(|a, b| b.shown.cmp(&a.shown).then(a.created.cmp(&b.created)));
         traits
     }

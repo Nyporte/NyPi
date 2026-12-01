@@ -169,7 +169,7 @@ struct Fitting {
     quiet_reads: Vec<Arc<dyn nypi_agent::Tool>>,
     place: Arc<crate::place::Place>,
     valve: Option<crate::valve::MemoryValve>,
-    vault: Option<Arc<nypi_vault::tools::VaultStore>>,
+    vault: Option<Arc<nypi_vault::store::VaultStore>>,
     specialists: Vec<crate::specialist::Specialist>,
     roster: Option<Arc<std::sync::RwLock<Vec<crate::specialist::Specialist>>>>,
     delegate_tool: Option<Arc<dyn nypi_agent::Tool>>,
@@ -203,14 +203,16 @@ impl Runtime {
     fn shared_vault(
         root: &std::path::Path,
         embeddings: Option<Arc<nypi_ai::embeddings::Embeddings>>,
-    ) -> Result<Arc<nypi_vault::tools::VaultStore>, nypi_vault::vault::VaultError> {
+    ) -> Result<Arc<nypi_vault::store::VaultStore>, nypi_vault::vault::VaultError> {
         let key = (root.to_path_buf(), embeddings.is_some());
-        OPEN_VAULTS.get_or_try_insert_with(key, || nypi_vault::tools::VaultStore::open(root, embeddings))
+        OPEN_VAULTS.get_or_try_insert_with(key, || {
+            nypi_vault::store::VaultStore::open(root, embeddings.as_ref().map(crate::embedding::for_stores))
+        })
     }
 }
 
 /// The vaults runtimes of this process hold open, by root and whether they are embedded.
-static OPEN_VAULTS: crate::shared::SharedByKey<(PathBuf, bool), nypi_vault::tools::VaultStore> =
+static OPEN_VAULTS: crate::shared::SharedByKey<(PathBuf, bool), nypi_vault::store::VaultStore> =
     crate::shared::SharedByKey::new();
 
 /// Whether a runtime of this process holds the vault at `root` open now.
@@ -271,10 +273,7 @@ impl Harness {
             settings.compaction.enabled = false;
             settings.mcp_servers.clear();
         }
-        load_env_file(&paths.env_file());
-        for file in &settings.env_files {
-            load_env_file(&expand_home(file));
-        }
+        settings.use_env_files(&paths);
         // The catalog of the runtime this one was made beside, when there is one: read once.
         let mut registry = match &options.registry {
             Some(registry) => registry.clone(),
@@ -302,9 +301,9 @@ impl Harness {
         // specialist or delegated runtime keeps the default model; the scope is for cycling.
         let own = options.agent_name.is_none() && options.parent_task.is_none();
         let scope_start = if own && options.model.is_none() && restored.model.is_none() {
-            let auth = paths.auth();
+            let auth = nypi_ai::auth::AuthSnapshot::read(&paths.auth());
             let (scope, _) = resolve_model_scope(&settings.enabled_models, &registry);
-            let usable: Vec<_> = scope.into_iter().filter(|(m, _)| resolve_model_key(m, &auth).is_some()).collect();
+            let usable: Vec<_> = scope.into_iter().filter(|(m, _)| auth.model_key(m).is_some()).collect();
             let default = settings.default_model.as_deref().and_then(|r| registry.find(r));
             let in_scope = |m: &Model| default.is_some_and(|d| d.provider == m.provider && d.id == m.id);
             usable.iter().find(|(m, _)| in_scope(m)).or(usable.first()).cloned()
@@ -527,7 +526,7 @@ impl Harness {
         place: &Arc<crate::place::Place>,
         tool_names: &[String],
         tools: &mut Vec<Arc<dyn nypi_agent::Tool>>,
-    ) -> (Option<crate::valve::MemoryValve>, Option<Arc<nypi_vault::tools::VaultStore>>) {
+    ) -> (Option<crate::valve::MemoryValve>, Option<Arc<nypi_vault::store::VaultStore>>) {
         let (paths, settings, inspector) = (&self.paths, &self.settings, &self.inspector);
         let mut valve = None;
         let wants = |name: &str| tool_names.iter().any(|t| t == name);
@@ -549,7 +548,7 @@ impl Harness {
                 // Cover memories that have no vector from the active source yet (decision D33).
                 let (embeddings, store, inspector) = (embeddings.clone(), store.clone(), inspector.clone());
                 handle.spawn(async move {
-                    match store.backfill(&embeddings, BACKFILL_PER_START).await {
+                    match store.backfill(&crate::embedding::StoreEmbeddings(embeddings), BACKFILL_PER_START).await {
                         Ok(0) => {}
                         Ok(count) => inspector.record("memory", json!({ "embedded": count })),
                         Err(error) => inspector.record("memory", json!({ "backfillError": format!("{error:#}") })),
@@ -575,10 +574,7 @@ impl Harness {
         if wants("vault") {
             match Runtime::shared_vault(&paths.vault(), embeddings.clone()) {
                 Ok(store) => {
-                    let guard = self.protected.clone();
-                    let read_guard: nypi_vault::tools::ReadGuard =
-                        Arc::new(move |path| guard.read_denied(&crate::protected::real_path(path)));
-                    tools.extend(nypi_vault::tools::vault_tools(&store, read_guard, &self.cwd));
+                    tools.extend(crate::tools::vault::vault_tools(&store, &self.protected, &self.cwd));
                     vault = Some(store);
                 }
                 Err(error) => {
@@ -588,7 +584,7 @@ impl Harness {
         }
         if wants("assets") {
             let registry = Arc::new(nypi_vault::assets::AssetRegistry::new(paths.assets()));
-            tools.push(Arc::new(nypi_vault::tools::AssetTool { registry }));
+            tools.push(Arc::new(crate::tools::assets::AssetTool { registry }));
         }
         if wants("http_request") {
             tools.push(Arc::new(crate::tools::http_request::HttpRequestTool { home: paths.home.clone(), store: None }));
@@ -774,19 +770,10 @@ impl Runtime {
             session_id: Some(session.header.id.clone()),
         };
         // The approval reviewer (decision D109) runs on its own model when one is named, else on
-        // the Planning model, else on the Work model.
+        // the Planning model, else on the Work model, as the settings say at each request
+        // (decision D126); on the runtime's own model when no setting names one.
         {
-            let fallback = settings
-                .principal
-                .model
-                .as_deref()
-                .and_then(|reference| registry.find(reference).cloned())
-                .unwrap_or_else(|| config.model.clone());
-            let fallback_key = if fallback == config.model {
-                config.api_key.clone()
-            } else {
-                resolve_model_key(&fallback, &paths.auth())
-            };
+            let (fallback, fallback_key) = (config.model.clone(), config.api_key.clone());
             inspector.set_guardian(Arc::new(crate::guardian::Guardian::new(crate::guardian::GuardianSetup {
                 settings: settings.approval.guardian.clone(),
                 registry: registry.clone(),
@@ -831,12 +818,10 @@ impl Runtime {
                         session: session.header.id.clone(),
                         inspector: inspector.clone(),
                         prompts: crate::prompt_book::PromptBook::new(&paths),
-                        pick: Some(crate::live_settings::model_pick(
+                        pick: Some(crate::live_settings::picker(
                             live_settings.clone(),
                             registry.clone(),
-                            paths.auth(),
-                            "portrait.model",
-                            (settings.portrait.model.clone(), config.model.reference()),
+                            crate::live_settings::SlotId::Portrait,
                         )),
                     },
                 ))

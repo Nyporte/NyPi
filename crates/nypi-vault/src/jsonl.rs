@@ -1,12 +1,21 @@
-//! Append-only JSONL logs (ledger, schedules, memory, portrait, outbox): one event per line,
-//! synced before returning, and a fresh line when a crash left the last one partial, so one torn
-//! write never swallows the next event.
+//! Append-only JSONL logs (ledger, schedules, memory, portrait, outbox, chat's turns, the
+//! Principal's activations and decisions, the idle passes, assets): one event per line, synced
+//! before returning, and a fresh line when a crash left the last one partial, so one torn write
+//! never swallows the next event.
+//!
+//! Writes to one log are serialized within the process by a lock per file (`write_lock`), held
+//! by whoever appends, whatever store instance they came through (decision D126): a store is made
+//! anew where it is used, so a lock of its own excluded nothing. A change that depends on what the
+//! log holds (the next sequence number, an upsert that must see the record it changes) reads and
+//! appends under that lock (`Folded::append_with`). The locks go with their last holder (D124).
 //!
 //! A log's meaning is the fold of its events, and the hub asks for that many times a minute
 //! (decision D67, part 6). `Folded` keeps the fold in memory and, on each read, takes in only
 //! what was appended to the file since the last one. It follows the file, not this process's
 //! own writes, so it stays right when another process appends too (a terminal with a session of
-//! its own, `nypi rate`), and it starts over when the file is not the one it was reading.
+//! its own, `nypi rate`), and it starts over when the file is not the one it was reading
+//! (`Position`, which the read model's caches and the audit tail use too). How a line folds is the
+//! state type's own (`LogFold`), so two handles on one log can never fold it two ways.
 //!
 //! A fold outlives the handles on it, since stores are made anew where they are used and the
 //! next one should not read the log from the start again; but a process keeps no fold for good
@@ -19,7 +28,87 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::shared::SharedByKey;
+
+/// A state a log folds to: each line appended is taken in, with its place in the log. Unreadable
+/// lines (a crash mid-write) are skipped by the state, never an error.
+pub trait LogFold: Default + Send + 'static {
+    fn apply(&mut self, line: &str, order: u64);
+}
+
+/// Every line of a log that reads as a `T`, oldest first, as a snapshot its readers share: the
+/// list is copied only when a line arrives while someone still holds the last snapshot. For the
+/// logs whose meaning is their lines (chat's turns, the Principal's decisions and activations,
+/// the idle passes), read many times a minute by the board and the planes.
+pub struct Records<T>(Arc<Vec<T>>);
+
+impl<T> Default for Records<T> {
+    fn default() -> Self {
+        Records(Arc::new(Vec::new()))
+    }
+}
+
+impl<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static> LogFold for Records<T> {
+    fn apply(&mut self, line: &str, _: u64) {
+        if let Ok(record) = serde_json::from_str(line) {
+            Arc::make_mut(&mut self.0).push(record);
+        }
+    }
+}
+
+impl<T> Records<T> {
+    pub fn snapshot(&self) -> Arc<Vec<T>> {
+        self.0.clone()
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+}
+
+/// The records of the log at `path` as they stand now: only what was appended since the last
+/// read of this process is parsed.
+pub fn records<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static>(path: &Path) -> Arc<Vec<T>> {
+    Folded::<Records<T>>::shared(path).read(Records::snapshot)
+}
+
+/// The same file named another way (a symlinked folder, `..`, a relative path) is one key: the
+/// nearest existing ancestor is resolved, and any not-yet-created tail is kept on top, so a path
+/// hashes to the same key both before and after its folder is first created.
+pub fn canonical(path: &Path) -> PathBuf {
+    let mut cur = path;
+    let mut tail = Vec::new();
+    while let Some(name) = cur.file_name() {
+        let Some(parent) = cur.parent() else { break };
+        tail.push(name);
+        let probe = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        if let Ok(mut resolved) = probe.canonicalize() {
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// The write locks of the files this process writes, while anyone holds one.
+static WRITE_LOCKS: SharedByKey<PathBuf, Mutex<()>> = SharedByKey::new();
+
+/// The lock every writer of `path` in this process takes: the same for every store instance and
+/// every spelling of the path. Hold it with `hold`.
+pub fn write_lock(path: &Path) -> Arc<Mutex<()>> {
+    WRITE_LOCKS.get_or_insert_with(canonical(path), || Mutex::new(()))
+}
+
+/// Take a write lock; a writer that panicked left the file whole or with a torn last line, which
+/// the next append closes.
+pub fn hold(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn append(path: &Path, event: &impl serde::Serialize) -> std::io::Result<()> {
     append_all(path, std::slice::from_ref(event))
@@ -28,6 +117,13 @@ pub fn append(path: &Path, event: &impl serde::Serialize) -> std::io::Result<()>
 /// Several events as one write and one sync: a sync on this Mac costs milliseconds, and events
 /// written together (a task's start, a turn's recalls) need not pay it for each line.
 pub fn append_all<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::Result<()> {
+    let lock = write_lock(path);
+    let _held = hold(&lock);
+    append_unlocked(path, events)
+}
+
+/// `append_all` for a caller that holds the file's write lock.
+fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
@@ -63,21 +159,37 @@ pub fn read(path: &Path) -> Option<String> {
 /// How much of the end of what was read is remembered, to tell an append from another file.
 const FINGERPRINT: usize = 64;
 
-/// A log folded into a state `S`, kept in step with its file.
-struct Fold<S> {
-    state: S,
-    /// Bytes of the file taken in: always the end of a complete line.
+/// Where a reader of an append-only file stopped: the bytes taken in (always the end of a whole
+/// line), the file's inode, and the last bytes taken in. A file that is not the one read
+/// (replaced by a restored copy, even a longer one, or truncated) is told apart from one that
+/// was appended to, and the reader starts over.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Position {
     offset: u64,
-    /// Lines taken in, the order an event has in the log.
-    lines: u64,
     inode: u64,
-    /// The last bytes taken in.
     tail: Vec<u8>,
 }
 
-impl<S: Default> Fold<S> {
-    fn new() -> Self {
-        Fold { state: S::default(), offset: 0, lines: 0, inode: 0, tail: Vec::new() }
+/// What was appended since a `Position`.
+#[derive(Debug, Default)]
+pub struct Appended {
+    /// The file was not the one read before: everything taken in so far is void, and `lines`
+    /// starts from its beginning.
+    pub restarted: bool,
+    /// Whole lines, each ending in a newline; a line still being written waits for the next look.
+    pub lines: Vec<u8>,
+}
+
+impl Position {
+    /// At `offset` of a file met before, by name alone (an audit mark): its inode is taken at
+    /// the first look, and only its length can show it replaced until then.
+    pub fn at(offset: u64) -> Position {
+        Position { offset, inode: 0, tail: Vec::new() }
+    }
+
+    /// Bytes taken in.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     /// Whether `file` still begins with what was taken in: the same file, at least as long, and
@@ -86,7 +198,7 @@ impl<S: Default> Fold<S> {
         if self.offset == 0 {
             return true;
         }
-        if inode != self.inode || length < self.offset {
+        if (self.inode != 0 && inode != self.inode) || length < self.offset {
             return false;
         }
         let mut seen = vec![0u8; self.tail.len()];
@@ -94,37 +206,77 @@ impl<S: Default> Fold<S> {
         file.seek(SeekFrom::Start(from)).and_then(|_| file.read_exact(&mut seen)).is_ok() && seen == self.tail
     }
 
-    fn refresh(&mut self, path: &Path, apply: impl Fn(&mut S, &str, u64)) {
+    /// Read what was appended to `path` since, and move past its whole lines. None when there
+    /// is no file (yet, or any more), with the position back at its start.
+    pub fn advance(&mut self, path: &Path) -> Option<Appended> {
         let Ok(mut file) = std::fs::File::open(path) else {
-            // No log (yet, or any more): nothing happened.
-            *self = Fold::new();
-            return;
+            *self = Position::default();
+            return None;
         };
-        let Ok(meta) = file.metadata() else { return };
+        let meta = file.metadata().ok()?;
         let (inode, length) = (meta.ino(), meta.len());
+        let mut appended = Appended::default();
         if !self.continues(&mut file, inode, length) {
-            *self = Fold::new();
+            *self = Position::default();
+            appended.restarted = true;
         }
         self.inode = inode;
         if length == self.offset {
-            return;
+            return Some(appended);
         }
         let mut added = Vec::new();
-        if file.seek(SeekFrom::Start(self.offset)).and_then(|_| file.read_to_end(&mut added)).is_err() {
-            return;
+        if file
+            .seek(SeekFrom::Start(self.offset))
+            .and_then(|_| file.take(length - self.offset).read_to_end(&mut added))
+            .is_err()
+        {
+            return Some(appended);
         }
         // A line still being written, or torn by a crash, waits: the writer after a crash starts
         // a fresh line, and then the torn one is a line that does not parse.
-        let Some(end) = added.iter().rposition(|byte| *byte == b'\n') else { return };
-        let complete = &added[..=end];
-        for line in String::from_utf8_lossy(complete).lines() {
-            apply(&mut self.state, line, self.lines);
-            self.lines += 1;
-        }
-        self.offset += complete.len() as u64;
-        self.tail.extend_from_slice(complete);
+        let Some(end) = added.iter().rposition(|byte| *byte == b'\n') else { return Some(appended) };
+        added.truncate(end + 1);
+        self.offset += added.len() as u64;
+        self.tail.extend_from_slice(&added[added.len().saturating_sub(FINGERPRINT)..]);
         let keep = self.tail.len().saturating_sub(FINGERPRINT);
         self.tail.drain(..keep);
+        appended.lines = added;
+        Some(appended)
+    }
+}
+
+/// A log folded into a state `S`, kept in step with its file.
+struct Fold<S> {
+    state: S,
+    position: Position,
+    /// Lines taken in, the order an event has in the log.
+    lines: u64,
+}
+
+impl<S: LogFold> Fold<S> {
+    fn new() -> Self {
+        Fold { state: S::default(), position: Position::default(), lines: 0 }
+    }
+
+    fn refresh(&mut self, path: &Path) {
+        let Some(appended) = self.position.advance(path) else {
+            // No log (yet, or any more): nothing happened.
+            if self.lines > 0 || self.position.offset() > 0 {
+                *self = Fold::new();
+            }
+            return;
+        };
+        if appended.restarted {
+            let position = std::mem::take(&mut self.position);
+            *self = Fold::new();
+            self.position = position;
+        }
+        // Lines are cut at newlines before decoding, so bytes torn inside a character spoil
+        // only their own line.
+        for line in appended.lines.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+            self.state.apply(&String::from_utf8_lossy(line), self.lines);
+            self.lines += 1;
+        }
     }
 }
 
@@ -162,39 +314,60 @@ impl Folds {
     }
 }
 
-/// A handle on the fold of one log. Every handle of the same state type on the same path in this
+/// A handle on the fold of one log. Every handle of the same state type on the same file in this
 /// process shares one fold, so a store made anew at each call site still reads only what is new.
 pub struct Folded<S> {
     path: PathBuf,
     fold: Arc<Mutex<Fold<S>>>,
 }
 
-impl<S: Default + Send + 'static> Folded<S> {
+impl<S: LogFold> Folded<S> {
     pub fn shared(path: &Path) -> Self {
+        let path = canonical(path);
         let mut table = FOLDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let folds = table.get_or_insert_with(Folds::default);
         folds.clock += 1;
-        let (clock, key) = (folds.clock, (TypeId::of::<S>(), path.to_path_buf()));
+        let (clock, key) = (folds.clock, (TypeId::of::<S>(), path.clone()));
         let made = !folds.entries.contains_key(&key);
         let (entry, used) = folds
             .entries
             .entry(key)
             .or_insert_with(|| (Arc::new(Mutex::new(Fold::<S>::new())) as Arc<dyn Any + Send + Sync>, clock));
         *used = clock;
-        let fold = entry.clone().downcast::<Mutex<Fold<S>>>().expect("one state type per key");
+        let fold = entry.clone().downcast::<Mutex<Fold<S>>>().expect("the key holds its state type");
         // Only a new fold grows the table, so only then is what it no longer needs let go.
         if made {
             folds.reclaim();
         }
-        Folded { path: path.to_path_buf(), fold }
+        Folded { path, fold }
     }
 
-    /// Bring the state up to date with the file, then read it. `apply` takes in one line that
-    /// was appended, with its place in the log; `read` must not come back to this store.
-    pub fn read<R>(&self, apply: impl Fn(&mut S, &str, u64), read: impl FnOnce(&S) -> R) -> R {
-        let mut fold = self.fold.lock().unwrap();
-        fold.refresh(&self.path, apply);
-        read(&fold.state)
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn fold(&self) -> MutexGuard<'_, Fold<S>> {
+        self.fold.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Bring the state up to date with the file, then look at it. `look` must not come back to
+    /// this log.
+    pub fn read<R>(&self, look: impl FnOnce(&S) -> R) -> R {
+        let mut fold = self.fold();
+        fold.refresh(&self.path);
+        look(&fold.state)
+    }
+
+    /// Decide what to append from the state as it is, and append it, with the log's write lock
+    /// held throughout, so no writer of this process appends in between (decision D126).
+    /// `decide` returns the events and what the caller gets back; it must not come back to this
+    /// log.
+    pub fn append_with<E: serde::Serialize, R>(&self, decide: impl FnOnce(&S) -> (Vec<E>, R)) -> std::io::Result<R> {
+        let lock = write_lock(&self.path);
+        let _held = hold(&lock);
+        let (events, out) = self.read(decide);
+        append_unlocked(&self.path, &events)?;
+        Ok(out)
     }
 }
 
@@ -202,57 +375,75 @@ impl<S: Default + Send + 'static> Folded<S> {
 mod tests {
     use super::*;
 
+    /// The lines of a log, with the place each had.
+    #[derive(Default)]
+    struct Lines(Vec<(u64, String)>);
+
+    impl LogFold for Lines {
+        fn apply(&mut self, line: &str, order: u64) {
+            self.0.push((order, line.to_string()));
+        }
+    }
+
+    /// A count of lines taken in, by every fold of this type.
+    #[derive(Default)]
+    struct Counted(usize);
+
+    static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    impl LogFold for Counted {
+        fn apply(&mut self, _: &str, _: u64) {
+            TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0 += 1;
+        }
+    }
+
     /// Whether this process keeps a fold of `S` for the log at `path`.
     fn kept<S: 'static>(path: &Path) -> bool {
         let table = FOLDS.lock().unwrap();
-        table.as_ref().is_some_and(|folds| folds.entries.contains_key(&(TypeId::of::<S>(), path.to_path_buf())))
+        table.as_ref().is_some_and(|folds| folds.entries.contains_key(&(TypeId::of::<S>(), canonical(path))))
     }
 
     /// A fold outlives its handles, so the next store reads only what is new; it is let go
     /// once its log's folder is gone, or when too many nobody holds pile up (decision D124).
     #[test]
     fn a_fold_outlives_its_handles_but_not_its_home() {
-        type Count = Vec<(u64, String)>;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.jsonl");
         write(&path, b"one\ntwo\n");
-        let taken = std::sync::atomic::AtomicUsize::new(0);
-        let read = |folded: &Folded<Count>| {
-            folded.read(
-                |state, line, order| {
-                    taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    state.push((order, line.to_string()))
-                },
-                |state| state.len(),
-            )
-        };
+        let read = |folded: &Folded<Counted>| folded.read(|state| state.0);
         assert_eq!(read(&Folded::shared(&path)), 2);
         assert_eq!(read(&Folded::shared(&path)), 2, "a new handle after the last one went");
-        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2, "nothing was read twice");
+        assert_eq!(TAKEN.load(std::sync::atomic::Ordering::SeqCst), 2, "nothing was read twice");
+        // Another spelling of the same file is the same fold (decision D126).
+        let roundabout = dir.path().join("sub/../log.jsonl");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(read(&Folded::shared(&roundabout)), 2);
+        assert_eq!(TAKEN.load(std::sync::atomic::Ordering::SeqCst), 2, "one fold for both spellings");
 
         // A home removed takes its idle folds with it; one still held stays.
         let gone = tempfile::tempdir().unwrap();
         let (idle, held_path) = (gone.path().join("idle.jsonl"), gone.path().join("held.jsonl"));
-        drop(Folded::<Count>::shared(&idle));
-        let held = Folded::<Count>::shared(&held_path);
+        drop(Folded::<Lines>::shared(&idle));
+        let idle_key = canonical(&idle);
+        let held = Folded::<Lines>::shared(&held_path);
         drop(gone);
-        drop(Folded::<Count>::shared(&dir.path().join("another.jsonl")));
-        assert!(!kept::<Count>(&idle), "its folder is gone and nobody holds it");
-        assert!(kept::<Count>(&held_path), "held, whatever happened to its file");
+        drop(Folded::<Lines>::shared(&dir.path().join("another.jsonl")));
+        assert!(!kept::<Lines>(&idle_key), "its folder is gone and nobody holds it");
+        assert!(kept::<Lines>(held.path()), "held, whatever happened to its file");
         drop(held);
 
         // Too many idle folds: the least recently used go first.
         let first = dir.path().join("first.jsonl");
-        drop(Folded::<Count>::shared(&first));
+        drop(Folded::<Lines>::shared(&first));
         for n in 0..IDLE_FOLDS + 8 {
-            drop(Folded::<Count>::shared(&dir.path().join(format!("f{n}.jsonl"))));
+            drop(Folded::<Lines>::shared(&dir.path().join(format!("f{n}.jsonl"))));
         }
-        assert!(!kept::<Count>(&first), "the oldest idle fold went");
+        assert!(!kept::<Lines>(&first), "the oldest idle fold went");
     }
 
-    /// The lines of a log, with the place each had.
-    fn lines(folded: &Folded<Vec<(u64, String)>>) -> Vec<(u64, String)> {
-        folded.read(|state, line, order| state.push((order, line.to_string())), |state| state.clone())
+    fn lines(folded: &Folded<Lines>) -> Vec<(u64, String)> {
+        folded.read(|state| state.0.clone())
     }
 
     fn write(path: &Path, bytes: &[u8]) {
@@ -264,13 +455,13 @@ mod tests {
     fn a_fold_takes_in_only_what_was_appended_and_starts_over_for_another_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.jsonl");
-        let folded = Folded::<Vec<(u64, String)>>::shared(&path);
+        let folded = Folded::<Lines>::shared(&path);
         assert!(lines(&folded).is_empty(), "no file is an empty log");
 
         write(&path, b"one\ntwo\n");
         assert_eq!(lines(&folded), [(0, "one".to_string()), (1, "two".to_string())]);
         // Another handle on the same path is the same fold: nothing is taken in twice.
-        let again = Folded::<Vec<(u64, String)>>::shared(&path);
+        let again = Folded::<Lines>::shared(&path);
         assert_eq!(lines(&again).len(), 2);
 
         // A line that is still being written waits for its end.
@@ -289,5 +480,82 @@ mod tests {
         // Gone altogether: an empty log again.
         std::fs::remove_file(&path).unwrap();
         assert!(lines(&folded).is_empty());
+    }
+
+    /// A write torn inside a multibyte character costs only its own line (decision D126: the
+    /// hot logs used to read the whole file as UTF-8 and lose all of it).
+    #[test]
+    fn a_line_torn_inside_a_character_spoils_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        write(&path, "{\"a\":\"汉字\"}\n".as_bytes());
+        write(&path, &"{\"b\":\"汉字\"}\n".as_bytes()[..8]);
+        append(&path, &serde_json::json!({ "c": "日本" })).unwrap();
+        let folded = Folded::<Lines>::shared(&path);
+        let all = lines(&folded);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].1, "{\"a\":\"汉字\"}");
+        assert!(serde_json::from_str::<serde_json::Value>(&all[1].1).is_err(), "the torn line does not parse");
+        assert_eq!(all[2].1, "{\"c\":\"日本\"}");
+    }
+
+    /// Writers through different handles of one process never interleave a read-and-append:
+    /// each sees what the one before it appended (decision D126).
+    #[test]
+    fn appends_decided_from_the_log_are_serialized_across_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seq.jsonl");
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        // A handle made anew each time, as a store is where it is used.
+                        let folded = Folded::<Lines>::shared(&path);
+                        folded.append_with(|state| (vec![state.0.len()], ())).unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        let all = lines(&Folded::<Lines>::shared(&path));
+        let numbers: Vec<usize> = all.iter().map(|(_, line)| line.parse().unwrap()).collect();
+        assert_eq!(numbers, (0..200).collect::<Vec<_>>(), "no two writers decided from the same state");
+    }
+
+    /// A position started from a mark knows the file by its length until its first look, then by
+    /// its inode and tail as well.
+    #[test]
+    fn a_position_tells_an_append_from_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        write(&path, b"a\nb\n");
+        let mut position = Position::at(2);
+        let appended = position.advance(&path).unwrap();
+        assert!(!appended.restarted);
+        assert_eq!(appended.lines, b"b\n");
+        write(&path, b"c\nd");
+        assert_eq!(position.advance(&path).unwrap().lines, b"c\n", "a line being written waits");
+        std::fs::write(&path, b"x\ny\nz\nw\n").unwrap();
+        let replaced = position.advance(&path).unwrap();
+        assert!(replaced.restarted, "same length or longer, but another file");
+        assert_eq!(replaced.lines, b"x\ny\nz\nw\n");
+        std::fs::remove_file(&path).unwrap();
+        assert!(position.advance(&path).is_none());
+        assert_eq!(position.offset(), 0);
+    }
+
+    #[test]
+    fn canonical_matches_before_and_after_nested_parent_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("alias");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let before = canonical(&link.join("nested/stores/decisions.jsonl"));
+        std::fs::create_dir_all(real.join("nested/stores")).unwrap();
+        let after = canonical(&link.join("nested/stores/decisions.jsonl"));
+        assert_eq!(before, after);
+        assert_eq!(before, canonical(&real.join("nested/stores/decisions.jsonl")));
     }
 }

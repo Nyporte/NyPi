@@ -106,14 +106,28 @@ struct NyPiHome {
 
     static let updatePendingStale: TimeInterval = 600
 
-    /// Whether a supervisor is doing its rounds: its heartbeat names a live process and was
-    /// written within three minutes.
+    /// Whether a supervisor is doing its rounds: its heartbeat names a live process and its last
+    /// round (`lastRound`) was within three minutes, the test the supervisor's own `alive` makes
+    /// (decision D126). The file's time is not the round's: a copy or a restore changes it.
     var supervisorAlive: Bool {
-        let file = run.appendingPathComponent("supervisor.json")
-        guard let beat = json(file), let pid = beat["pid"] as? Int, alive(pid),
-              let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        guard let beat = json(run.appendingPathComponent("supervisor.json")),
+              let pid = beat["pid"] as? Int, alive(pid),
+              let stamp = beat["lastRound"] as? String, let round = NyPiHome.instant(stamp)
         else { return false }
-        return Date().timeIntervalSince(written) < 180
+        return Date().timeIntervalSince(round) < NyPiHome.supervisorStale
+    }
+
+    static let supervisorStale: TimeInterval = 180
+
+    /// An RFC 3339 time as the records write it: to the second (`2026-12-01T09:30:00Z`), or, in a
+    /// file written before decision D126, with up to nine digits of fraction and an offset.
+    static func instant(_ stamp: String) -> Date? {
+        let plain = ISO8601DateFormatter()
+        if let date = plain.date(from: stamp) { return date }
+        // Drop the fraction, which the formatter reads only to the millisecond.
+        guard let dot = stamp.firstIndex(of: ".") else { return nil }
+        let rest = stamp[stamp.index(after: dot)...].drop(while: { $0.isNumber })
+        return plain.date(from: String(stamp[..<dot]) + rest)
     }
 
     /// Write `run/app.json` (owner-only): the app runs, with this pid.

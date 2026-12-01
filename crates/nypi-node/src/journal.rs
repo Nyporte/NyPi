@@ -104,8 +104,7 @@ impl Journal {
         for event in self.ended.values() {
             lines.push(serde_json::to_string(&Entry::Ended { event: event.clone() }).unwrap_or_default());
         }
-        let draft = file.with_extension("jsonl.tmp");
-        let written = std::fs::write(&draft, lines.join("\n") + "\n").and_then(|()| std::fs::rename(&draft, file));
+        let written = crate::identity::write_private(file, (lines.join("\n") + "\n").as_bytes());
         if written.is_ok() {
             self.written = lines.len();
         }

@@ -7,9 +7,8 @@ use serde_json::{Value, json};
 
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::Model;
-use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_json};
-use crate::sse::SseParser;
-use crate::transform::prepare_for_model;
+use crate::provider::{StreamOptions, post_json};
+use crate::providers::common::{self, Ended, Next};
 use crate::types::{ContentBlock, Context, Message, StopReason, text_of};
 
 /// Fields different servers use for streamed reasoning text. The field a block arrived in is
@@ -22,51 +21,35 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
     match &opts.api_key {
         Some(key) => headers.push(("authorization".into(), format!("Bearer {key}"))),
         // Local servers (Ollama, llama.cpp) usually need no key.
-        None if !is_local(&model.base_url) => {
-            builder.finish(StopReason::Error, Some(format!("No API key for provider \"{}\"", model.provider)));
-            return;
-        }
+        None if !is_local(&model.base_url) => return common::no_key(builder, &model),
         None => {}
     }
     let body = build_request(&model, &ctx, &opts);
     let url = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
     let response = match post_json(&url, &headers, &body, &opts.cancel).await {
         Ok(response) => response,
-        Err(failure) => return finish_failure(builder, failure),
+        Err(failure) => return common::fail(builder, failure),
     };
-
-    let mut stream = response.bytes_stream();
-    let mut parser = SseParser::default();
     let mut state = StreamState::default();
-    loop {
-        let (events, ended) = match next_chunk(&mut stream, &opts.cancel).await {
-            Chunk::Data(bytes) => (parser.push(&bytes), false),
-            Chunk::End => (parser.finish().into_iter().collect(), true),
-            Chunk::Aborted => return finish_failure(builder, RequestFailure::Aborted),
-            Chunk::Failed(message) => return finish_failure(builder, RequestFailure::Failed(message)),
-        };
-        for event in events {
-            if event.data.trim() == "[DONE]" {
-                return state.finish(builder);
-            }
-            let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else { continue };
-            if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
-                let message = error["message"].as_str().map(str::to_string).unwrap_or_else(|| error.to_string());
-                builder.finish(StopReason::Error, Some(message));
-                return;
-            }
-            state.apply(&mut builder, &chunk);
+    let ended = common::read_sse(response, &opts.cancel, |event| {
+        if event.data.trim() == "[DONE]" {
+            return Next::Finish(StopReason::Stop, None);
         }
-        if ended {
-            break;
+        let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else { return Next::Continue };
+        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            let message = error["message"].as_str().map(str::to_string).unwrap_or_else(|| error.to_string());
+            return Next::Finish(StopReason::Error, Some(message));
         }
+        state.apply(&mut builder, &chunk);
+        Next::Continue
+    })
+    .await;
+    match ended {
+        Ok(Ended::Finished(StopReason::Error, error)) => builder.finish(StopReason::Error, error),
+        // `[DONE]`, or a body that ended without it: the reply is what the chunks said.
+        Ok(_) => state.finish(builder),
+        Err(failure) => common::fail(builder, failure),
     }
-    state.finish(builder);
-}
-
-fn finish_failure(builder: MessageBuilder, failure: RequestFailure) {
-    let (stop, message) = failure.into_parts();
-    builder.finish(stop, Some(message));
 }
 
 fn is_local(base_url: &str) -> bool {
@@ -154,14 +137,14 @@ impl StreamState {
 }
 
 pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) -> Value {
-    let ctx = &crate::transcript::prepare(ctx, model.compat.supports_mid_convo_system_messages);
+    let ctx = &crate::transcript::prepare(ctx, model);
     let compat = &model.compat;
     let mut messages = Vec::new();
     if !ctx.system_prompt.is_empty() {
         let role = if model.reasoning && compat.supports_developer_role { "developer" } else { "system" };
         messages.push(json!({ "role": role, "content": ctx.system_prompt }));
     }
-    messages.extend(convert_messages(&prepare_for_model(&ctx.messages, model), model));
+    messages.extend(convert_messages(&ctx.messages, model));
 
     let mut body = json!({ "model": model.id, "messages": messages, "stream": true });
     if compat.supports_usage_in_streaming != Some(false) {
@@ -180,7 +163,7 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) 
             })
             .collect();
     }
-    if let Some(temperature) = opts.temperature {
+    if let Some(temperature) = common::temperature(model, opts) {
         body["temperature"] = json!(temperature);
     }
     apply_reasoning(&mut body, model, opts);
@@ -248,6 +231,8 @@ fn convert_messages(messages: &[Message], model: &Model) -> Vec<Value> {
     };
     for message in messages {
         match message {
+            // Only for a model that takes updates in place (`transcript::prepare`); otherwise an
+            // update is a user turn by now.
             Message::System(system) => {
                 flush_images(&mut out, &mut pending_images);
                 let text = crate::transcript::render_update(system);
@@ -394,10 +379,14 @@ mod tests {
             tools: vec![],
         };
         let opts = StreamOptions::default();
+        // Not verified to take them: the head stays as cached all the same (decision D104), and
+        // the update is a user turn.
         model.compat.supports_mid_convo_system_messages = false;
-        let collapsed = build_request(&model, &ctx, &opts);
-        assert_eq!(collapsed["messages"][0]["content"], "<goals>b</goals>");
-        assert_eq!(collapsed["messages"].as_array().unwrap().len(), 3, "one leading prompt, then the turns");
+        let as_user = build_request(&model, &ctx, &opts);
+        assert_eq!(as_user["messages"][0]["content"], "<goals>a</goals>", "the head is never refolded");
+        assert_eq!(as_user["messages"][2]["role"], "user");
+        let update = as_user["messages"][2]["content"].as_str().unwrap_or_default();
+        assert!(update.starts_with("[System update]\n") && update.contains("<goals>b</goals>"), "{update}");
 
         model.compat.supports_mid_convo_system_messages = true;
         let in_place = build_request(&model, &ctx, &opts);

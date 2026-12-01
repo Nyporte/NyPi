@@ -38,7 +38,7 @@ pub struct Sources {
     pub principal: PrincipalHandle,
     pub inspector: Arc<crate::inspector::Inspector>,
     pub scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
-    pub vault: Option<Arc<nypi_vault::tools::VaultStore>>,
+    pub vault: Option<Arc<nypi_vault::store::VaultStore>>,
     pub place: Arc<crate::place::Place>,
     pub paths: Paths,
     /// The folder whose `.nypi/settings.json` counts with the user's.

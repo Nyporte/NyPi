@@ -46,7 +46,7 @@ pub fn planes(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Planes 
 }
 
 fn chat_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> ChatCard {
-    let turns = nypi_core::chat::read_turns(paths);
+    let turns = nypi_core::chat::turns(paths);
     let start = midnight(now);
     let mut card = ChatCard {
         on: settings.chat.model.is_some(),
@@ -117,7 +117,7 @@ fn chat_view_reading(
     inputs: &mut Inputs,
 ) -> ChatView {
     inputs.read(paths.chat_turns());
-    let turns = nypi_core::chat::read_turns(paths);
+    let turns = nypi_core::chat::turns(paths);
     let from = turns.len().saturating_sub(limit);
     inputs.read(paths.ledger());
     let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).load();
@@ -348,7 +348,7 @@ fn activation_rows(paths: &Paths) -> Vec<ActivationRow> {
     };
     let mut rows: BTreeMap<String, ActivationRow> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for line in principal::activation_lines(paths) {
+    for line in principal::activation_index(paths).iter() {
         let row = rows.entry(line.id.clone()).or_insert_with(|| {
             order.push(line.id.clone());
             ActivationRow { id: line.id.clone(), created: line.at.clone(), ..Default::default() }

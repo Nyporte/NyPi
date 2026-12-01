@@ -239,13 +239,37 @@ impl Relay {
     }
 }
 
-fn pid_file(paths: &Paths) -> PathBuf {
+/// What a running relay says of itself (`run/relay.json`, decision D126).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayStatus {
+    pub pid: u32,
+    pub started: String,
+    pub listen: String,
+}
+
+impl nypi_core::process_status::ProcessRecord for RelayStatus {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<RelayStatus> {
+    nypi_core::process_status::ProcessStatus::at(paths.home.join("run").join("relay.json"))
+}
+
+/// The bare pid a relay of before decision D126 wrote: what an upgraded supervisor still has to
+/// stop once.
+fn legacy_pid_file(paths: &Paths) -> PathBuf {
     paths.home.join("run").join("relay.pid")
 }
 
 /// The running relay's process, if one runs.
 pub fn running(paths: &Paths) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(pid_file(paths)).ok()?.trim().parse().ok()?;
+    if let Some(status) = status_file(paths).running() {
+        return Some(status.pid);
+    }
+    let pid: u32 = std::fs::read_to_string(legacy_pid_file(paths)).ok()?.trim().parse().ok()?;
     nypi_core::ledger::process_alive(pid).then_some(pid)
 }
 
@@ -253,11 +277,12 @@ pub fn running(paths: &Paths) -> Option<u32> {
 pub async fn run(paths: &Paths, settings: RelaySettings) -> anyhow::Result<i32> {
     let listener =
         tokio::net::TcpListener::bind(&settings.listen).await.map_err(|error| bind_error(&settings.listen, error))?;
-    let file = pid_file(paths);
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&file, std::process::id().to_string())?;
+    let status = status_file(paths);
+    status.write(&RelayStatus {
+        pid: std::process::id(),
+        started: nypi_core::process_status::now_stamp(),
+        listen: settings.listen.clone(),
+    })?;
     let relay = Relay::new(paths, settings.clone());
     match settings.hub_key.as_deref().or(relay.state().hub_key.as_deref()) {
         Some(key) => log(&format!("listening on {}, for the hub key {key}", settings.listen)),
@@ -270,7 +295,7 @@ pub async fn run(paths: &Paths, settings: RelaySettings) -> anyhow::Result<i32> 
         _ = tokio::signal::ctrl_c() => {}
     }
     log("stopped");
-    let _ = std::fs::remove_file(file);
+    status.remove_own();
     Ok(0)
 }
 

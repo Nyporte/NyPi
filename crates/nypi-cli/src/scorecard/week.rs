@@ -1,4 +1,5 @@
-//! The scorecard (decision D63): how well NyPi served the user in one week, worked out from its
+//! The scorecard's week (decision D63; with its command since decision D126, the only reader):
+//! how well NyPi served the user in one week, worked out from its
 //! own records and nothing else: the task ledger (what ran, how it ended, and the user's verdict
 //! on it), the notice outbox (what reached them), and the audit log (how often they stepped in
 //! while it worked). The numbers that are judged against a bar rest on the user's verdicts,
@@ -8,11 +9,12 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-use crate::ledger::{TaskId, TaskRecord, TaskState, Verdict};
-use crate::outbox::Notice;
+use nypi_core::config::ScorecardSettings;
+use nypi_core::ledger::{TaskId, TaskRecord, TaskState, Verdict};
+use nypi_core::outbox::Notice;
 
 /// Channels whose tasks nobody asked for at that moment: NyPi started them itself.
 const SELF_STARTED: [&str; 3] = ["dmn", "goals", "timer"];
@@ -21,28 +23,6 @@ const SELF_STARTED: [&str; 3] = ["dmn", "goals", "timer"];
 const STOPPED_AFTER_MINUTES: i64 = 30;
 /// A notice still neither delivered nor shown after this long did not reach the user.
 const UNHEARD_AFTER_MINUTES: i64 = 60;
-
-/// The bars the week is judged against. Silent stops have no setting: the bar is zero
-/// (principle B6).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ScorecardSettings {
-    /// Of the tasks you asked for and rated: the least share that must be good without you
-    /// stepping in.
-    pub right_without_help: f64,
-    /// Of the rated tasks that reported Done: the largest share that may be wrong.
-    pub false_done: f64,
-    /// Of the rated work NyPi started itself: the least share that must be good.
-    pub useful_self_started: f64,
-    /// Verdicts a share needs behind it before it is judged at all.
-    pub min_rated: u32,
-}
-
-impl Default for ScorecardSettings {
-    fn default() -> Self {
-        ScorecardSettings { right_without_help: 0.8, false_done: 0.05, useful_self_started: 0.5, min_rated: 5 }
-    }
-}
 
 /// A message the user sent into a running task.
 #[derive(Clone, Debug)]
@@ -358,8 +338,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::inspector::AlertLevel;
-    use crate::ledger::Rating;
+    use nypi_core::inspector::AlertLevel;
+    use nypi_core::ledger::Rating;
 
     /// A pid that cannot exist stands for a process that is gone.
     const DEAD: u32 = i32::MAX as u32 - 7;

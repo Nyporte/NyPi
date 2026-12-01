@@ -30,7 +30,7 @@ pub(super) struct PromptSources {
     active_tasks: Option<String>,
     devices: Option<String>,
     /// The task's workspace in the vault, read again on every turn.
-    vault: Option<Arc<nypi_vault::tools::VaultStore>>,
+    vault: Option<Arc<nypi_vault::store::VaultStore>>,
     workspace: Arc<Mutex<Option<String>>>,
     campaign: Arc<Mutex<(Option<String>, Option<String>)>>,
     /// What the folder of a run on another device says about itself, read there when the run began.
@@ -164,7 +164,7 @@ impl nypi_agent::TurnHooks for TurnPreparation {
 impl Runtime {
     /// The brief and findings of the workspace the runtime is on, as they read now.
     pub(super) fn workspace_view(
-        vault: Option<&Arc<nypi_vault::tools::VaultStore>>,
+        vault: Option<&Arc<nypi_vault::store::VaultStore>>,
         workspace: &Mutex<Option<String>>,
     ) -> Option<crate::prompt::TaskWorkspace> {
         let path = workspace.lock().unwrap().clone()?;

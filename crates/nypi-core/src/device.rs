@@ -96,7 +96,7 @@ impl LocalHarnessHost {
             return keys.clone();
         }
         let mut keys: std::collections::HashSet<String> =
-            nypi_ai::auth::KNOWN_PROVIDER_ENV_VARS.iter().map(|name| name.to_string()).collect();
+            nypi_ai::auth::provider_env_vars().map(str::to_string).collect();
         if let Some(models) =
             std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok())
         {

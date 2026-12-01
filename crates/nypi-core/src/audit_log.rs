@@ -1,7 +1,6 @@
 //! Reading the audit log without touching it: whole days of records, and the records appended
 //! since the last look (the board, decision D56). Only the Inspector writes the log.
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -36,13 +35,13 @@ pub fn load(audit_dir: &Path, days: usize) -> Vec<Value> {
 }
 
 /// Follows the newest audit file from where it was last read. Opens the file read-only for
-/// each look and keeps nothing open, so the writer is never held up.
+/// each look and keeps nothing open, so the writer is never held up. Where it stopped is a
+/// `jsonl::Position`: a line still being written waits, and a file replaced by another is read
+/// from its start (decision D126).
 pub struct AuditTail {
     dir: PathBuf,
     file: Option<PathBuf>,
-    offset: u64,
-    /// The start of a line whose end has not been written yet.
-    partial: Vec<u8>,
+    position: crate::jsonl::Position,
 }
 
 impl AuditTail {
@@ -50,7 +49,7 @@ impl AuditTail {
     pub fn from_now(dir: &Path) -> Self {
         let file = audit_files(dir, 1).into_iter().next();
         let offset = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
-        AuditTail { dir: dir.to_path_buf(), file, offset, partial: Vec::new() }
+        AuditTail { dir: dir.to_path_buf(), file, position: crate::jsonl::Position::at(offset) }
     }
 
     /// Start in the audit file named `name` at `offset`: where an earlier read stopped. Only a
@@ -62,8 +61,7 @@ impl AuditTail {
         (plain && file.is_file()).then(|| AuditTail {
             dir: dir.to_path_buf(),
             file: Some(file),
-            offset,
-            partial: Vec::new(),
+            position: crate::jsonl::Position::at(offset),
         })
     }
 
@@ -85,8 +83,7 @@ impl AuditTail {
         let newest = audit_files(&self.dir, 1).into_iter().next();
         if newest.is_some() && newest != self.file {
             self.file = newest.clone();
-            self.offset = 0;
-            self.partial.clear();
+            self.position = crate::jsonl::Position::default();
             if let Some(file) = newest {
                 self.read_from(&file, &mut records);
             }
@@ -95,26 +92,10 @@ impl AuditTail {
     }
 
     fn read_from(&mut self, file: &Path, records: &mut Vec<Value>) {
-        let Ok(mut handle) = std::fs::File::open(file) else { return };
-        let len = handle.metadata().map_or(0, |m| m.len());
-        if len < self.offset {
-            // Not an append-only file any more (replaced by hand): start over.
-            self.offset = 0;
-            self.partial.clear();
-        }
-        if len == self.offset || handle.seek(SeekFrom::Start(self.offset)).is_err() {
-            return;
-        }
-        let mut bytes = Vec::new();
-        if handle.take(len - self.offset).read_to_end(&mut bytes).is_err() {
-            return;
-        }
-        self.offset += bytes.len() as u64;
-        self.partial.extend_from_slice(&bytes);
-        let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else { return };
-        let complete: Vec<u8> = self.partial.drain(..=end).collect();
+        let Some(appended) = self.position.advance(file) else { return };
         records.extend(
-            complete
+            appended
+                .lines
                 .split(|b| *b == b'\n')
                 .filter(|line| !line.is_empty())
                 .filter_map(|line| serde_json::from_slice::<Value>(line).ok()),

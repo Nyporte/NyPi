@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc};
@@ -223,8 +222,14 @@ struct All {
     place: std::collections::HashMap<String, usize>,
 }
 
+impl crate::jsonl::LogFold for All {
+    fn apply(&mut self, line: &str, _: u64) {
+        take_in(self, line);
+    }
+}
+
 /// Take one line of the log into the fold. Unreadable lines are skipped.
-fn take_in(all: &mut All, line: &str, _: u64) {
+fn take_in(all: &mut All, line: &str) {
     let Ok(event) = serde_json::from_str::<ScheduleEvent>(line) else { return };
     let known = |all: &mut All, id: &str| all.place.get(id).copied();
     match event {
@@ -286,7 +291,6 @@ fn take_in(all: &mut All, line: &str, _: u64) {
 
 pub struct ScheduleStore {
     path: PathBuf,
-    write: Mutex<()>,
     schedules: crate::jsonl::Folded<All>,
     /// Command conditions run under this: the agent wrote them, and they run unattended.
     sandbox: crate::sandbox::Sandbox,
@@ -298,7 +302,7 @@ pub struct ScheduleStore {
 impl ScheduleStore {
     pub fn new(path: PathBuf) -> Self {
         let schedules = crate::jsonl::Folded::shared(&path);
-        ScheduleStore { path, write: Mutex::new(()), schedules, sandbox: Default::default(), devices: None }
+        ScheduleStore { path, schedules, sandbox: Default::default(), devices: None }
     }
 
     /// Check command conditions set at another device on that device.
@@ -317,14 +321,13 @@ impl ScheduleStore {
     }
 
     pub fn append(&self, event: &ScheduleEvent) -> std::io::Result<()> {
-        let _guard = self.write.lock().unwrap();
         crate::jsonl::append(&self.path, event)
     }
 
     /// Look at every schedule ever added, finished ones included, oldest first, without copying
     /// them. Only what was appended to the log since the last look is read.
     fn read<R>(&self, look: impl FnOnce(&[Schedule]) -> R) -> R {
-        self.schedules.read(take_in, |all| look(&all.list))
+        self.schedules.read(|all| look(&all.list))
     }
 
     /// Every schedule ever added, finished ones included, oldest first.

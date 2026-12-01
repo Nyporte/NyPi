@@ -18,10 +18,7 @@ fn registry(paths: &Paths) -> nypi_ai::models::ModelRegistry {
 /// itself never leaves this function.
 pub fn view(paths: &Paths) -> SettingsView {
     let settings = Settings::load(paths, &paths.home).unwrap_or_default();
-    nypi_ai::auth::load_env_file(&paths.env_file());
-    for file in &settings.env_files {
-        nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-    }
+    settings.use_env_files(paths);
     let value = serde_json::to_value(&settings).unwrap_or_default();
     let text = |key: &str| value_at(&value, key).as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     let models = MODEL_SLOTS
@@ -36,7 +33,7 @@ pub fn view(paths: &Paths) -> SettingsView {
             thinking: slot.thinking.and_then(text),
         })
         .collect();
-    let auth = paths.auth();
+    let auth = nypi_ai::auth::AuthSnapshot::read(&paths.auth());
     let mut catalog: Vec<ModelChoice> = registry(paths)
         .all()
         .iter()
@@ -44,7 +41,7 @@ pub fn view(paths: &Paths) -> SettingsView {
             reference: model.reference(),
             name: model.name.clone(),
             provider: model.provider.clone(),
-            ready: nypi_ai::auth::resolve_model_key(model, &auth).is_some(),
+            ready: auth.model_key(model).is_some(),
             reasoning: model.reasoning,
             context_window: model.context_window,
         })

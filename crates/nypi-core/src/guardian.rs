@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Paths;
-use crate::live_settings::LiveSettings;
+use crate::live_settings::{LiveSettings, Resolution, SlotId};
 
 /// `approval.guardian`. `model` and `thinking` follow the settings files as they change; the
 /// rest are safety settings, read from the user's settings once (decision D109).
@@ -219,8 +219,8 @@ pub struct Guardian {
     stream_fn: StreamFn,
     paths: Paths,
     live: Arc<LiveSettings>,
-    /// The model it runs on when none is named (the Planning model, else the Work model), and
-    /// its key.
+    /// The model it runs on when no setting names one down its chain (`SlotId::Guardian`): the
+    /// runtime's own, which no setting chose, and its key.
     fallback: Model,
     fallback_key: Option<String>,
     retry: nypi_ai::retry::RetryPolicy,
@@ -263,21 +263,6 @@ impl Guardian {
         &self.settings
     }
 
-    /// The model named for it now: the settings' current choice, else the one it started with.
-    fn named_model(&self) -> Option<String> {
-        match self.live.model("approval.guardian.model") {
-            Some(named) => named,
-            None => self.settings.model.clone(),
-        }
-    }
-
-    fn thinking(&self) -> ThinkingLevel {
-        self.live
-            .thinking("approval.guardian.thinking")
-            .or_else(|| self.settings.thinking.as_deref().and_then(ThinkingLevel::parse))
-            .unwrap_or(ThinkingLevel::Off)
-    }
-
     /// Review one request. None when the reviewer is not consulted: it is turned off, or the
     /// runtime runs on a scripted test model and no model is named for the reviewer (its reply
     /// would take a scripted turn meant for the work).
@@ -286,26 +271,32 @@ impl Guardian {
             return None;
         }
         let started = Instant::now();
-        let (model, key) = match self.named_model() {
-            Some(reference) => match self.registry.find(&reference) {
-                Some(model) => {
-                    let key = nypi_ai::auth::resolve_model_key(model, &self.paths.auth());
-                    (model.clone(), key)
+        // Its own model, else the Planning model, else the Work model, as the settings say now
+        // (decision D126); the runtime's own model when no setting names one.
+        let (model, key, thinking) = match self.live.resolve(SlotId::Guardian, &self.registry) {
+            Resolution::Model { by, model, thinking } => {
+                // A scripted test model with no reviewer named: its reply would take a turn
+                // scripted for the work.
+                if by != SlotId::Guardian && model.api == nypi_ai::Api::Faux {
+                    return None;
                 }
-                None => {
-                    return Some(Reviewed {
-                        verdict: Verdict::Escalated {
-                            risk: None,
-                            reason: format!("the approval reviewer's model {reference} is not one NyPi knows"),
-                        },
-                        model: reference,
-                        duration_ms: 0,
-                    });
-                }
-            },
-            None if self.fallback.api == nypi_ai::Api::Faux => return None,
-            None => (self.fallback.clone(), self.fallback_key.clone()),
+                let key = nypi_ai::auth::resolve_model_key(&model, &self.paths.auth());
+                (*model, key, thinking)
+            }
+            Resolution::Unknown { reference, .. } => {
+                return Some(Reviewed {
+                    verdict: Verdict::Escalated {
+                        risk: None,
+                        reason: format!("the approval reviewer's model {reference} is not one NyPi knows"),
+                    },
+                    model: reference,
+                    duration_ms: 0,
+                });
+            }
+            Resolution::Unnamed if self.fallback.api == nypi_ai::Api::Faux => return None,
+            Resolution::Unnamed => (self.fallback.clone(), self.fallback_key.clone(), None),
         };
+        let thinking = thinking.unwrap_or(ThinkingLevel::Off);
         let book = crate::prompt_book::PromptBook::new(&self.paths);
         let system = format!("{}\n\n{}", book.get("guardian-system").trim_end(), book.get("guardian-policy").trim());
         let prompt = self.render(&book, input);
@@ -317,7 +308,7 @@ impl Guardian {
             key,
             &system,
             prompt,
-            self.thinking(),
+            thinking,
             &self.retry,
             cancel.clone(),
         );

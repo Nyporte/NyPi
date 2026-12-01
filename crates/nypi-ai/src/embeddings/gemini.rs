@@ -5,8 +5,7 @@
 use anyhow::{anyhow, bail};
 use serde_json::{Value, json};
 
-use super::EmbedKind;
-use super::centering::{Centroid, center};
+use super::{EmbedKind, normalized};
 
 pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-embedding-2";
@@ -23,7 +22,6 @@ pub struct GeminiEmbedder {
     pub model: String,
     pub dimensions: u32,
     pub api_key: Option<String>,
-    centroid: Centroid,
     client: reqwest::Client,
 }
 
@@ -46,15 +44,13 @@ impl GeminiEmbedder {
             model: model.into(),
             dimensions,
             api_key,
-            centroid: Centroid::default(),
             client: super::http_client(),
         }
     }
 
-    /// The model, the size, and the centering: vectors of one model cut to another size are not
-    /// comparable.
+    /// The model and the size: vectors of one model cut to another size are not comparable.
     pub fn reference(&self) -> String {
-        format!("gemini/{}/{}/centered", self.model, self.dimensions)
+        format!("gemini/{}/{}", self.model, self.dimensions)
     }
 
     /// The models before `gemini-embedding-2` take the retrieval task as a field.
@@ -83,17 +79,11 @@ impl GeminiEmbedder {
         request
     }
 
+    /// Unit vectors, one per input.
     pub async fn embed(&self, inputs: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let centroid =
-            self.centroid.get(|texts| async move { self.embed_raw(&texts, EmbedKind::Document).await }).await?;
-        let vectors = self.embed_raw(inputs, kind).await?;
-        Ok(vectors.into_iter().map(|vector| center(vector, centroid)).collect())
-    }
-
-    async fn embed_raw(&self, inputs: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         let Some(key) = &self.api_key else { bail!("no Gemini key (GEMINI_API_KEY)") };
         let url = format!("{}/models/{}:batchEmbedContents", self.base_url.trim_end_matches('/'), self.model);
         let mut vectors = Vec::with_capacity(inputs.len());
@@ -130,13 +120,4 @@ impl GeminiEmbedder {
         }
         Ok(vectors)
     }
-}
-
-/// Unit length: a vector cut below the model's full size is not normalized by every model.
-fn normalized(mut vector: Vec<f32>) -> Vec<f32> {
-    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        vector.iter_mut().for_each(|x| *x /= norm);
-    }
-    vector
 }

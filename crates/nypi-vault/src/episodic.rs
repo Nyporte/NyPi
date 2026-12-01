@@ -2,24 +2,24 @@
 //! decision D77, used by the runtime as `nypi_core::memory`): durable facts, preferences,
 //! decisions, and events that outlive sessions, kept in `~/.nypi/memory/memories.jsonl` as an
 //! append-only event log (added, recalled, updated, forgotten). Relevance is semantic first: the
-//! cosine similarity of embeddings (a local model by default, decision D33), with BM25 keyword
-//! evidence over the text and the agent's tags adding to it, so names and numbers still match
-//! exactly. Without a vector, keywords alone decide, so memory works with no model. Ranking is gated: relevance
+//! cosine similarity of centered embeddings (decisions D33, D112), with BM25 keyword evidence
+//! over the text and the agent's tags adding to it, so names and numbers still match exactly
+//! (the blend is `ranking.rs`'s, shared with the vault's index). Without a vector, keywords alone
+//! decide, so memory works with no model. Ranking is gated: relevance
 //! decides whether a memory counts, and importance, emotional intensity, and activation (how
 //! recently and often it was used) only re-rank relevant ones (decision D31). Only the harness
 //! writes the log; the agent goes through the `memory` tool.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-/// BM25 parameters (the usual defaults).
-const K1: f64 = 1.2;
-const B: f64 = 0.75;
-/// Background documents assumed in IDF, so a small store scores matches like a large one would.
-const IDF_PRIOR_DOCS: f64 = 20.0;
+use crate::embed::{Embed, EmbedKind};
+pub use crate::ranking::tokens;
+use crate::ranking::{Blend, Corpus};
+
 /// Recalls kept per memory for activation; older ones add almost nothing.
 const RECALLS_KEPT: usize = 100;
 /// Activation treats anything more recent than this as this old, so a fresh memory is not infinite.
@@ -78,13 +78,11 @@ impl Default for RetrievalWeights {
             importance: 0.20,
             emotion: 0.10,
             activation: 0.15,
-            kappa: 2.0,
+            kappa: Blend::default().kappa,
             floor: 0.15,
-            // Calibrated on the centered local model: relevant memories score 0.27 to 0.6,
-            // the best unrelated one at most 0.23 (decision D33).
-            embedding_baseline: 0.17,
-            embedding_full: 0.65,
-            keywords: 0.5,
+            embedding_baseline: Blend::default().baseline,
+            embedding_full: Blend::default().full,
+            keywords: Blend::default().keywords,
             tau_days: BTreeMap::new(),
         }
     }
@@ -96,6 +94,16 @@ impl RetrievalWeights {
         let raw = [self.relevance, self.importance, self.emotion, self.activation].map(|w| w.max(0.0));
         let sum: f64 = raw.iter().sum();
         if sum <= 0.0 { [1.0, 0.0, 0.0, 0.0] } else { raw.map(|w| w / sum) }
+    }
+
+    /// How words and meaning make relevance, by these weights.
+    fn blend(&self) -> Blend {
+        Blend {
+            kappa: self.kappa,
+            baseline: self.embedding_baseline,
+            full: self.embedding_full,
+            keywords: self.keywords,
+        }
     }
 
     fn tau(&self, kind: MemoryKind) -> f64 {
@@ -130,18 +138,6 @@ impl Factors {
         format!("R {:.2} · I {:.2} · E {:.2} · A {:.2}", self.relevance, self.importance, self.emotion, self.activation)
     }
 }
-/// Chinese particles and pronouns that, alone, match almost any sentence ("的" joined a question
-/// about a dentist to a memory about a cat). Pairs containing them are still indexed.
-const CJK_STOP_CHARS: [char; 20] = [
-    '的', '了', '是', '我', '你', '他', '她', '在', '吗', '呢', '吧', '啊', '和', '有', '也', '都', '就', '这', '那',
-    '个',
-];
-
-const STOPWORDS: [&str; 32] = [
-    "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are", "was", "were", "be", "it",
-    "that", "this", "at", "by", "as", "from", "i", "my", "me", "you", "your", "we", "our", "do", "does",
-];
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryKind {
@@ -283,7 +279,6 @@ pub struct Hit {
 
 pub struct MemoryStore {
     path: PathBuf,
-    write: Mutex<()>,
     live: crate::jsonl::Folded<Live>,
 }
 
@@ -311,8 +306,14 @@ impl Live {
     }
 }
 
+impl crate::jsonl::LogFold for Live {
+    fn apply(&mut self, line: &str, _: u64) {
+        take_in(self, line);
+    }
+}
+
 /// Take one line of the log into the fold. Unreadable lines are skipped.
-fn take_in(live: &mut Live, line: &str, _: u64) {
+fn take_in(live: &mut Live, line: &str) {
     let Ok(event) = serde_json::from_str::<MemoryEvent>(line) else { return };
     match event {
         MemoryEvent::Added { id, at, text, tags, kind, importance, provenance, emotion, sensitive, embedding } => {
@@ -379,7 +380,7 @@ pub fn now() -> String {
 impl MemoryStore {
     pub fn new(path: PathBuf) -> Self {
         let live = crate::jsonl::Folded::shared(&path);
-        MemoryStore { path, write: Mutex::new(()), live }
+        MemoryStore { path, live }
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -388,7 +389,6 @@ impl MemoryStore {
 
     /// Append one event, synced to disk; a partial last line from a crash is closed first.
     pub fn append(&self, event: &MemoryEvent) -> std::io::Result<()> {
-        let _guard = self.write.lock().unwrap();
         crate::jsonl::append(&self.path, event)
     }
 
@@ -396,7 +396,7 @@ impl MemoryStore {
     /// every message and on every pause in typing, and each memory carries a vector. Only what
     /// was appended to the log since the last look is read (jsonl.rs).
     pub fn snapshot(&self) -> Arc<Vec<Memory>> {
-        self.live.read(take_in, |live| live.list.clone())
+        self.live.read(|live| live.list.clone())
     }
 
     /// Every live memory, oldest first, as a copy to keep.
@@ -405,7 +405,7 @@ impl MemoryStore {
     }
 
     pub fn get(&self, id: &str) -> Option<Memory> {
-        self.live.read(take_in, |live| live.place.get(id).map(|index| live.list[*index].clone()))
+        self.live.read(|live| live.place.get(id).map(|index| live.list[*index].clone()))
     }
 
     /// Store a memory; returns its id.
@@ -444,8 +444,8 @@ impl MemoryStore {
     /// Embed memories that have no vector from the active embedding model (none yet, or another
     /// model's), at most `limit`, so a new or changed model covers the whole store. Returns how
     /// many were embedded.
-    pub async fn backfill(&self, embeddings: &nypi_ai::embeddings::Embeddings, limit: usize) -> anyhow::Result<usize> {
-        let Some(active) = embeddings.active().map(|e| e.reference()) else { return Ok(0) };
+    pub async fn backfill(&self, embeddings: &dyn Embed, limit: usize) -> anyhow::Result<usize> {
+        let Some(active) = embeddings.active() else { return Ok(0) };
         let stale: Vec<Memory> = self
             .snapshot()
             .iter()
@@ -456,7 +456,7 @@ impl MemoryStore {
         let mut done = 0;
         for batch in stale.chunks(8) {
             let texts: Vec<String> = batch.iter().map(|m| embedding_text(&m.text, &m.tags)).collect();
-            let (reference, vectors) = embeddings.embed(&texts, nypi_ai::embeddings::EmbedKind::Document).await?;
+            let (reference, vectors) = embeddings.embed(&texts, EmbedKind::Document).await?;
             for (memory, vector) in batch.iter().zip(vectors) {
                 self.append(&MemoryEvent::Updated {
                     id: memory.id.clone(),
@@ -479,117 +479,8 @@ impl MemoryStore {
         let at = now();
         let events: Vec<MemoryEvent> =
             ids.into_iter().map(|id| MemoryEvent::Recalled { id: id.to_string(), at: at.clone() }).collect();
-        let _guard = self.write.lock().unwrap();
         let _ = crate::jsonl::append_all(&self.path, &events);
     }
-}
-
-/// Words for the index: lowercase alphanumeric runs (stopwords dropped, English words stemmed),
-/// and every CJK character plus each pair of neighbors, since CJK text has no spaces between words.
-pub fn tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut cjk: Vec<char> = Vec::new();
-    let flush_word = |word: &mut String, out: &mut Vec<String>| {
-        if !word.is_empty() && !STOPWORDS.contains(&word.as_str()) {
-            out.push(stem(word));
-        }
-        word.clear();
-    };
-    let flush_cjk = |cjk: &mut Vec<char>, out: &mut Vec<String>| {
-        for (i, c) in cjk.iter().enumerate() {
-            if !CJK_STOP_CHARS.contains(c) {
-                out.push(c.to_string());
-            }
-            if let Some(next) = cjk.get(i + 1) {
-                out.push(format!("{c}{next}"));
-            }
-        }
-        cjk.clear();
-    };
-    for c in text.chars().flat_map(char::to_lowercase) {
-        if is_cjk(c) {
-            flush_word(&mut word, &mut out);
-            cjk.push(c);
-        } else if c.is_alphanumeric() {
-            flush_cjk(&mut cjk, &mut out);
-            word.push(c);
-        } else {
-            flush_word(&mut word, &mut out);
-            flush_cjk(&mut cjk, &mut out);
-        }
-    }
-    flush_word(&mut word, &mut out);
-    flush_cjk(&mut cjk, &mut out);
-    out
-}
-
-/// Fold English inflections (plurals, -ed, -ing) so "bikes" finds "bike" and "booked" finds
-/// "book". Porter's step 1, without its later steps: those merge words of different meaning
-/// ("editor" and "edit"), which hurts a small personal store more than a missed match. Both the
-/// memories and the query go through it, so a stem only has to be consistent, not a real word.
-pub fn stem(word: &str) -> String {
-    if word.len() <= 3 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
-        return word.to_string();
-    }
-    let w = word;
-    // Plurals and third person.
-    let w = if let Some(base) = w.strip_suffix("sses") {
-        format!("{base}ss")
-    } else if let Some(base) = w.strip_suffix("ies").filter(|b| b.len() >= 2) {
-        format!("{base}y")
-    } else if w.ends_with("ss") || w.ends_with("us") || w.ends_with("is") {
-        w.to_string()
-    } else if let Some(base) = ["ches", "shes", "xes", "zes"].iter().find_map(|s| w.strip_suffix(s).map(|b| (b, s))) {
-        format!("{}{}", base.0, &base.1[..base.1.len() - 2])
-    } else if let Some(base) = w.strip_suffix('s') {
-        base.to_string()
-    } else {
-        w.to_string()
-    };
-    // Past tense and participles.
-    if w.ends_with("eed") {
-        return w;
-    }
-    if let Some(base) = w.strip_suffix("ied").filter(|b| b.len() >= 2) {
-        return format!("{base}y");
-    }
-    let base = w.strip_suffix("ing").filter(|b| b.len() >= 3).or_else(|| w.strip_suffix("ed").filter(|b| b.len() >= 3));
-    match base {
-        Some(base) if base.bytes().any(is_vowel) => restore(base),
-        _ => w,
-    }
-}
-
-fn is_vowel(b: u8) -> bool {
-    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
-}
-
-/// Undo what removing -ed or -ing leaves behind: a doubled consonant ("running"), or a missing
-/// silent e ("making", "loved").
-fn restore(base: &str) -> String {
-    let b = base.as_bytes();
-    let n = b.len();
-    if ["at", "bl", "iz"].iter().any(|s| base.ends_with(s)) {
-        return format!("{base}e");
-    }
-    if n >= 2 && b[n - 1] == b[n - 2] && !is_vowel(b[n - 1]) && !matches!(b[n - 1], b'l' | b's' | b'z') {
-        return base[..n - 1].to_string();
-    }
-    // A short stem, consonant-vowel-consonant ("mak", "lov"), had an e; "w", "x", "y" never end one.
-    let cvc = n >= 3
-        && !is_vowel(b[n - 3])
-        && is_vowel(b[n - 2])
-        && !is_vowel(b[n - 1])
-        && !matches!(b[n - 1], b'w' | b'x' | b'y');
-    if cvc && b[..n - 2].iter().filter(|c| is_vowel(**c)).count() == 0 {
-        return format!("{base}e");
-    }
-    base.to_string()
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff)
 }
 
 /// What a memory's vector is computed from: its sentence and its tags.
@@ -597,8 +488,9 @@ pub fn embedding_text(text: &str, tags: &[String]) -> String {
     if tags.is_empty() { text.to_string() } else { format!("{text} ({})", tags.join(", ")) }
 }
 
-fn document(memory: &Memory) -> Vec<String> {
-    tokens(&format!("{} {}", memory.text, memory.tags.join(" ")))
+/// What a memory is found by in words: its sentence and its tags.
+fn document(memory: &Memory) -> String {
+    format!("{} {}", memory.text, memory.tags.join(" "))
 }
 
 /// Rank memories for `query` (decision D31): `score = R × (wr + wi·I + we·E + wa·A)`, with the
@@ -613,55 +505,21 @@ pub fn rank(
     weights: &RetrievalWeights,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Hit> {
-    let query_terms: Vec<String> = {
-        let mut terms = tokens(query);
-        terms.sort();
-        terms.dedup();
-        terms
-    };
-    let docs: Vec<Vec<String>> = memories.iter().map(document).collect();
-    let n = docs.len() as f64;
-    let average = docs.iter().map(Vec::len).sum::<usize>() as f64 / n.max(1.0);
-    let mut frequency: HashMap<&str, usize> = HashMap::new();
-    for doc in &docs {
-        let mut seen: Vec<&str> = doc.iter().map(String::as_str).collect();
-        seen.sort();
-        seen.dedup();
-        for term in seen {
-            *frequency.entry(term).or_default() += 1;
-        }
-    }
+    let terms = Corpus::terms(query);
+    let texts: Vec<String> = memories.iter().map(document).collect();
+    let corpus = Corpus::new(texts.iter().map(String::as_str));
+    let blend = weights.blend();
     let [wr, wi, we, wa] = weights.normalized();
     let mut hits: Vec<Hit> = memories
         .iter()
-        .zip(&docs)
-        .filter_map(|(memory, doc)| {
-            let length = doc.len() as f64;
-            let bm25: f64 = query_terms
-                .iter()
-                .map(|term| {
-                    let tf = doc.iter().filter(|t| *t == term).count() as f64;
-                    if tf == 0.0 {
-                        return 0.0;
-                    }
-                    let df = *frequency.get(term.as_str()).unwrap_or(&0) as f64;
-                    let idf = (1.0 + (n + IDF_PRIOR_DOCS - df + 0.5) / (df + 0.5)).ln();
-                    idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average.max(1.0)))
-                })
-                .sum();
-            let lexical = bm25 / (bm25 + weights.kappa.max(0.01));
+        .enumerate()
+        .filter_map(|(index, memory)| {
+            let lexical = blend.lexical(corpus.bm25(index, &terms));
             let semantic = query_embedding.and_then(|(model, vector)| match &memory.embedding {
-                Some((m, v)) if m == model => {
-                    let baseline = weights.embedding_baseline.clamp(-1.0, 0.99);
-                    let full = weights.embedding_full.clamp(baseline + 0.01, 1.0);
-                    Some(((cosine(vector, v) - baseline) / (full - baseline)).clamp(0.0, 1.0))
-                }
+                Some((m, v)) if m == model => Some(blend.semantic(crate::ranking::cosine(vector, v))),
                 _ => None,
             });
-            let relevance = match semantic {
-                Some(similarity) => similarity + (1.0 - similarity) * weights.keywords.clamp(0.0, 1.0) * lexical,
-                None => lexical,
-            };
+            let relevance = blend.relevance(lexical, semantic);
             if relevance < weights.floor {
                 return None;
             }
@@ -699,55 +557,9 @@ pub fn activation(memory: &Memory, tau_days: f64, now: chrono::DateTime<chrono::
     raw / (raw + 1.0)
 }
 
-pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let dot: f64 = a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
-    let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-    let denominator = norm(a) * norm(b);
-    if denominator == 0.0 { 0.0 } else { dot / denominator }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tokens_split_words_and_cjk() {
-        assert_eq!(tokens("The user prefers Rust, not Go."), ["user", "prefer", "rust", "not", "go"]);
-        assert_eq!(tokens("喜欢 Rust"), ["喜", "喜欢", "欢", "rust"]);
-        assert_eq!(tokens("我的猫"), ["我的", "的猫", "猫"], "particles alone are not keywords");
-    }
-
-    #[test]
-    fn stems_fold_inflections_consistently() {
-        let pairs = [
-            ("bikes", "bike"),
-            ("grandmothers", "grandmother"),
-            ("tyres", "tyre"),
-            ("boxes", "box"),
-            ("matches", "match"),
-            ("stories", "story"),
-            ("classes", "class"),
-            ("booked", "book"),
-            ("running", "run"),
-            ("making", "make"),
-            ("loved", "love"),
-            ("biking", "bike"),
-            ("studied", "study"),
-            ("hopped", "hop"),
-            ("hoped", "hope"),
-            ("related", "relate"),
-        ];
-        for (word, base) in pairs {
-            assert_eq!(stem(word), stem(base), "{word} and {base}");
-        }
-        for unchanged in ["bus", "virus", "analysis", "need", "thing", "sing", "editor", "rust", "café"] {
-            assert_eq!(stem(unchanged), unchanged);
-        }
-        assert_ne!(stem("editor"), stem("edit"), "derivations that change meaning stay apart");
-    }
 
     #[test]
     fn stores_ranks_and_forgets() {

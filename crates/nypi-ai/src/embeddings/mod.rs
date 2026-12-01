@@ -1,7 +1,8 @@
 //! Text embeddings for long-term memory and the vault's index (decisions D33, D112): from the
-//! Gemini API, or from any OpenAI-compatible `/embeddings` endpoint. Nothing runs in-process.
-//! Sources are tried in order. Errors are returned, not raised: memory still works by keywords when
-//! no source does.
+//! Gemini API, or from any OpenAI-compatible `/embeddings` endpoint, both as unit vectors. Nothing
+//! runs in-process. Sources are tried in order. Any source may be wrapped in `Centered`, which
+//! subtracts the mean of calibration texts the caller names (decision D126). Errors are returned,
+//! not raised: memory still works by keywords when no source does.
 
 mod centering;
 mod gemini;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
+pub use centering::Centered;
 pub use gemini::{DEFAULT_GEMINI_DIMENSIONS, DEFAULT_GEMINI_MODEL, GEMINI_BASE_URL, GeminiEmbedder};
 pub use remote::RemoteEmbedder;
 
@@ -30,17 +32,26 @@ pub enum EmbedKind {
 pub enum Embedder {
     Gemini(GeminiEmbedder),
     Remote(RemoteEmbedder),
+    Centered(Centered),
 }
 
 impl Embedder {
-    /// Stored with each vector, so vectors from different models are never compared.
+    /// Stored with each vector, so vectors from different models, sizes, or centerings are never
+    /// compared.
     pub fn reference(&self) -> String {
         match self {
             Embedder::Gemini(gemini) => gemini.reference(),
             Embedder::Remote(remote) => remote.reference(),
+            Embedder::Centered(centered) => centered.reference(),
         }
     }
 
+    /// This source centered on the mean of `calibration`'s vectors (centering.rs).
+    pub fn centered(self, calibration: impl IntoIterator<Item = impl Into<String>>) -> Embedder {
+        Embedder::Centered(Centered::new(self, calibration.into_iter().map(Into::into).collect()))
+    }
+
+    /// Unit vectors, one per input.
     pub async fn embed(&self, inputs: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         match self {
             Embedder::Gemini(gemini) => gemini.embed(inputs, kind).await,
@@ -49,6 +60,7 @@ impl Embedder {
                 let _ = kind;
                 remote.embed(inputs).await
             }
+            Embedder::Centered(centered) => centered.embed(inputs, kind).await,
         }
     }
 }
@@ -111,6 +123,16 @@ fn http_client() -> reqwest::Client {
         .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Unit length: a vector cut below the model's full size is not normalized by every model, and
+/// an endpoint's need not be at all.
+pub(crate) fn normalized(mut vector: Vec<f32>) -> Vec<f32> {
+    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        vector.iter_mut().for_each(|x| *x /= norm);
+    }
+    vector
 }
 
 fn recently(failed: &Option<Instant>) -> bool {

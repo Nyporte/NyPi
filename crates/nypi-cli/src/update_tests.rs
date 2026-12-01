@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use crate::release::{Keypair, Source, Version};
 use nypi_core::config::{Paths, Settings, UpdateMode};
-use nypi_core::update::{Keypair, Source, Version};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::update::{self, Applied, Options, Updater, Verdict};
@@ -107,7 +107,7 @@ fn publish(server: &Server, pair: &Keypair, version: &str, archive: &[u8], signe
         "notesUrl": "", "assets": { TARGET: { "file": file, "sha256": sha, "size": archive.len() } },
     }))
     .unwrap();
-    let signature = nypi_core::update::sign(&pair.private_pkcs8, &manifest).unwrap().into_bytes();
+    let signature = crate::release::sign(&pair.private_pkcs8, &manifest).unwrap().into_bytes();
     for at in ["/latest/download".to_string(), format!("/download/v{version}")] {
         server.put(&format!("{at}/manifest.json"), manifest.clone());
         server.put(&format!("{at}/manifest.json.sig"), signature.clone());
@@ -136,7 +136,7 @@ fn installed(paths: &Paths) -> Vec<u8> {
 /// The happy path, then a rollback by hand.
 #[tokio::test]
 async fn a_signed_release_is_checked_and_put_in_place_and_can_be_rolled_back() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
@@ -163,8 +163,8 @@ async fn a_signed_release_is_checked_and_put_in_place_and_can_be_rolled_back() {
 /// archive, a binary that does not say the version.
 #[tokio::test]
 async fn nothing_unchecked_replaces_the_installed_binary() {
-    let pair = nypi_core::update::generate().unwrap();
-    let other = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
+    let other = crate::release::generate().unwrap();
     // What is wrong, the archive, the hash the manifest names (None: its own), who signs, what is said.
     type Case<'a> = (&'a str, Vec<u8>, Option<&'a str>, &'a Keypair, &'a str);
     let cases: Vec<Case> = vec![
@@ -198,7 +198,7 @@ async fn nothing_unchecked_replaces_the_installed_binary() {
 /// An older release is not taken unless named.
 #[tokio::test]
 async fn a_downgrade_needs_the_version_named() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
@@ -215,7 +215,7 @@ async fn a_downgrade_needs_the_version_named() {
 /// a service stays down past the deadline, the version then blocked for background updates.
 #[tokio::test]
 async fn the_supervisor_keeps_an_update_that_stays_up_and_puts_back_one_that_does_not() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
@@ -269,7 +269,7 @@ async fn the_supervisor_keeps_an_update_that_stays_up_and_puts_back_one_that_doe
 /// machine in auto mode is updated; a busy one waits.
 #[tokio::test]
 async fn background_checks_tell_once_and_leave_a_relay_alone() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
@@ -321,7 +321,7 @@ async fn background_checks_tell_once_and_leave_a_relay_alone() {
 /// an error that goes to the outbox, and ends so it is started again on the old binary.
 #[tokio::test]
 async fn the_supervisor_rolls_back_an_update_whose_service_stays_down() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
@@ -357,7 +357,7 @@ fn keygen_and_sign_make_a_signature_the_release_key_verifies() {
     let signed = update::sign(&manifest, Some(&key)).unwrap();
     let signature = std::fs::read_to_string(signed).unwrap();
     let bytes = std::fs::read(&manifest).unwrap();
-    assert_eq!(nypi_core::update::verify(&bytes, &signature, &public).unwrap().version, "0.4.1");
+    assert_eq!(crate::release::verify(&bytes, &signature, &public).unwrap().version, "0.4.1");
 }
 
 /// Decision D99: once an update is in place, what an earlier supervisor left running on the old
@@ -365,7 +365,7 @@ fn keygen_and_sign_make_a_signature_the_release_key_verifies() {
 /// started without getting to its rounds puts the old binary back after three starts.
 #[tokio::test]
 async fn a_new_binary_restarts_what_ran_the_old_one_and_a_supervisor_that_cannot_start_rolls_back() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
@@ -410,7 +410,7 @@ async fn a_new_binary_restarts_what_ran_the_old_one_and_a_supervisor_that_cannot
 /// checks an unsigned release only when asked to by hand.
 #[tokio::test]
 async fn a_failed_automatic_update_is_told_and_an_unsigned_check_needs_asking() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), Some("00"));
@@ -498,7 +498,7 @@ fn app_says(paths: &Paths) -> String {
 /// `~/.nypi/bin/nypi`, kept as `NyPi.app.prev` by the next update, and put back by a rollback.
 #[tokio::test]
 async fn an_app_release_is_put_in_place_whole_and_can_be_rolled_back() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);
@@ -539,7 +539,7 @@ async fn an_app_release_is_put_in_place_whole_and_can_be_rolled_back() {
 #[tokio::test]
 async fn nothing_unchecked_replaces_the_installed_app() {
     use tar::EntryType::{Regular, Symlink};
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let plist = || b"<plist/>".to_vec();
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
         (
@@ -583,7 +583,7 @@ async fn nothing_unchecked_replaces_the_installed_app() {
 /// blocks the version; the first app on a machine that ran a single binary goes back to it.
 #[tokio::test]
 async fn the_supervisor_puts_back_the_previous_app_or_the_binary_before_it() {
-    let pair = nypi_core::update::generate().unwrap();
+    let pair = crate::release::generate().unwrap();
     let server = Server::default();
     let base = server.start().await;
     publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);

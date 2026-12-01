@@ -30,8 +30,9 @@ impl Runtime {
     /// one model with a key, else through every model with a key. Returns the model, its
     /// thinking level, and whether the scope was used; None when there is nothing to move to.
     pub fn cycle_model(&mut self) -> anyhow::Result<Option<(Model, ThinkingLevel, bool)>> {
-        let auth = self.paths.auth();
-        let available = |m: &Model| resolve_model_key(m, &auth).is_some();
+        // One reading of the keys for every model looked at (decision D126).
+        let auth = nypi_ai::auth::AuthSnapshot::read(&self.paths.auth());
+        let available = |m: &Model| auth.model_key(m).is_some();
         let scope = self.model_scope();
         // As in Pi, patterns that name no model at all leave every model with a key to cycle.
         let is_scoped = !scope.is_empty();

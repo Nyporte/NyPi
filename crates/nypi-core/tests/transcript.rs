@@ -1,6 +1,7 @@
 //! The system prompt carried in the transcript (decision D40): a new session leads with every
 //! section, a changed section is appended as an update instead of rewriting the head, the
-//! collapsed request equals the full prompt, and a reopened session carries on.
+//! replayed transcript equals the full prompt while the request keeps the head as it was
+//! (decisions D104, D126), and a reopened session carries on.
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::transcript::{current_system, has_leading_system, prepare, render};
@@ -52,15 +53,30 @@ async fn prompt_changes_append_to_the_transcript() {
     assert_eq!(updates.len(), 2);
     let names: Vec<&str> = updates[1].sections.0.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["goals"], "only the changed section is sent");
-    let collapsed = prepare(&Context { messages: second.messages.clone(), ..Default::default() }, false);
-    // Folded, it holds the full prompt; a section that is new since the head comes last.
+    // Replayed, it holds the full prompt; a section that is new since the head comes last.
+    let replayed = render(&current_system(&second.messages).unwrap());
     let sorted = |text: &str| {
         let mut parts: Vec<String> = text.split("\n\n<").map(str::to_string).collect();
         parts.sort();
         parts
     };
-    assert_eq!(sorted(&collapsed.system_prompt), sorted(&first.agent.config.system_prompt));
-    assert!(collapsed.system_prompt.trim_end().ends_with("</goals>"));
+    assert_eq!(sorted(&replayed), sorted(&first.agent.config.system_prompt));
+    assert!(replayed.trim_end().ends_with("</goals>"));
+    // On the wire the head stays as it was cached, and the update is a user turn.
+    let request = prepare(&Context { messages: second.messages.clone(), ..Default::default() }, &faux_model());
+    let Message::System(head) = &second.messages[0] else { unreachable!() };
+    assert_eq!(request.system_prompt, render(head));
+    let update = request.messages.iter().rev().find_map(|m| match m {
+        Message::User(user) => Some(nypi_ai::text_of(&user.content)),
+        _ => None,
+    });
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::User(u) if nypi_ai::text_of(&u.content).starts_with("[System update]"))),
+        "{update:?}"
+    );
     let session = first.session_path();
     drop(first);
 

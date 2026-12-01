@@ -72,7 +72,9 @@ similar = "2"
 tar = { version = "0.4", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
-tokio = { version = "1", features = ["full"] }
+# No features here: each crate names its own, so a node built alone for a phone (decision D126)
+# takes only what it uses.
+tokio = { version = "1" }
 tokio-util = "0.7"
 unicode-normalization = "0.1"
 unicode-width = "0.2"

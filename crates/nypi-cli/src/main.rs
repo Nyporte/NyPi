@@ -15,6 +15,7 @@ mod node;
 mod portrait;
 mod rate;
 mod reflections;
+mod release;
 mod render;
 mod run_once;
 mod scorecard;
@@ -1027,10 +1028,7 @@ async fn hub_command(
             let paths = paths.clone();
             let settings = nypi_core::config::Settings::load(&paths, cwd)?;
             // The embedding key, if any, lives in the env files.
-            nypi_ai::auth::load_env_file(&paths.env_file());
-            for file in &settings.env_files {
-                nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-            }
+            settings.use_env_files(&paths);
             return match action {
                 None => memory::list(&paths, &settings, 20),
                 Some(MemoryCommand::Search { query, limit, explain }) => {
@@ -1084,10 +1082,7 @@ async fn hub_command(
                 Some(ScheduleCommand::Cancel { id }) => scheduler::cancel(&paths, id),
                 Some(ScheduleCommand::Tick) => {
                     let settings = nypi_core::config::Settings::load(&paths, cwd)?;
-                    nypi_ai::auth::load_env_file(&paths.env_file());
-                    for file in &settings.env_files {
-                        nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-                    }
+                    settings.use_env_files(&paths);
                     let notifier = notify::Notifier::from_settings(&settings, &paths, cwd, true);
                     scheduler::tick(&paths, &settings.dmn, notifier).await
                 }
@@ -1199,10 +1194,7 @@ async fn report_unattended_failure(error: &anyhow::Error) {
     let paths = Paths::discover();
     let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
     let settings = nypi_core::config::Settings::load(&paths, &cwd).unwrap_or_default();
-    nypi_ai::auth::load_env_file(&paths.env_file());
-    for file in &settings.env_files {
-        nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-    }
+    settings.use_env_files(&paths);
     // The arguments name a task or a schedule by id; a prompt is never among them.
     let what: Vec<String> = std::env::args().skip(1).filter(|a| a != "--unattended").collect();
     let text = format!("Failed: a background run could not finish (nypi {}): {error:#}.", what.join(" "));
@@ -1282,20 +1274,14 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             let paths = Paths::discover();
             let settings = nypi_core::config::Settings::load(&paths, &cwd)?;
             // Env files hold webhook secrets and the bot token.
-            nypi_ai::auth::load_env_file(&paths.env_file());
-            for file in &settings.env_files {
-                nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-            }
+            settings.use_env_files(&paths);
             let text = if text.is_empty() { "This is a test notice from NyPi.".to_string() } else { text.join(" ") };
             return Ok(notify::test(&settings, &paths, &cwd, &text).await);
         }
         Some(Command::Watchdog) => {
             let paths = Paths::discover();
             let settings = nypi_core::config::Settings::load(&paths, &cwd)?;
-            nypi_ai::auth::load_env_file(&paths.env_file());
-            for file in &settings.env_files {
-                nypi_ai::auth::load_env_file(&nypi_core::config::expand_home(file));
-            }
+            settings.use_env_files(&paths);
             let notifier = notify::Notifier::from_settings(&settings, &paths, &cwd, true);
             let round = watchdog::run_once(&paths, &settings.watchdog).await;
             if round.reports.is_empty() {

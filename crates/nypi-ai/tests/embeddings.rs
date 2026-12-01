@@ -61,7 +61,8 @@ async fn a_failing_source_falls_through_and_is_skipped() {
     assert_eq!(embeddings.active().unwrap().reference(), format!("embed-1@{gateway}"));
 
     let (reference, vector) = embeddings.embed_one("hello", EmbedKind::Query).await.unwrap();
-    assert_eq!((reference.as_str(), vector), (format!("embed-1@{fallback}").as_str(), vec![0.6, 0.8]));
+    assert_eq!(reference, format!("embed-1@{fallback}"));
+    assert!(vector.iter().zip([0.6, 0.8]).all(|(x, y)| (x - y).abs() < 1e-6), "{vector:?}");
     assert_eq!(embeddings.active().unwrap().reference(), format!("embed-1@{fallback}"), "the failed one steps aside");
 
     embeddings.embed_one("again", EmbedKind::Document).await.unwrap();
@@ -144,8 +145,8 @@ async fn serve_gemini(mut socket: tokio::net::TcpStream, kept: Arc<std::sync::Mu
 
 /// Gemini (decision D112): one `batchEmbedContents` per batch, the key in a header and never the
 /// URL, the retrieval task as a prefix for `gemini-embedding-2` and as `taskType` for the older
-/// model, the size asked for, the generic memories asked once for the centroid, one connection per
-/// embedder for all its calls, and unit vectors back.
+/// model, the size asked for, the calibration texts asked once for the centroid when centered
+/// (decision D126), one connection per embedder for all its calls, and unit vectors back.
 #[tokio::test]
 async fn gemini_embeds_queries_and_documents_for_retrieval() {
     use nypi_ai::embeddings::GeminiEmbedder;
@@ -155,7 +156,8 @@ async fn gemini_embeds_queries_and_documents_for_retrieval() {
         embedder.base_url = base_url.clone();
         Embedder::Gemini(embedder)
     };
-    let current = Embeddings::new(vec![gemini("gemini-embedding-2")]).unwrap();
+    let calibration = ["The user likes jazz.", "The user is vegetarian.", "用户在学习钢琴。"];
+    let current = Embeddings::new(vec![gemini("gemini-embedding-2").centered(calibration)]).unwrap();
     let (reference, vector) = current.embed_one("where do I keep receipts", EmbedKind::Query).await.unwrap();
     assert_eq!(reference, "gemini/gemini-embedding-2/768/centered");
     let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -163,14 +165,14 @@ async fn gemini_embeds_queries_and_documents_for_retrieval() {
     let (_, vectors) = current.embed(&["a".into(), "b".into()], EmbedKind::Document).await.unwrap();
     assert_eq!(vectors.len(), 2);
 
-    let older = Embeddings::new(vec![gemini("gemini-embedding-001")]).unwrap();
+    let older = Embeddings::new(vec![gemini("gemini-embedding-001").centered(calibration)]).unwrap();
     older.embed_one("receipts", EmbedKind::Query).await.unwrap();
 
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 5, "the centroid once per source, then each call");
     assert_eq!(connections.load(Ordering::SeqCst), 2, "each embedder keeps its connection between calls");
     let centering: serde_json::Value = serde_json::from_str(seen[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(centering["requests"].as_array().unwrap().len(), 24);
+    assert_eq!(centering["requests"].as_array().unwrap().len(), calibration.len());
     assert!(
         centering["requests"][0]["content"]["parts"][0]["text"].as_str().unwrap().starts_with("title: none | text: ")
     );
@@ -190,8 +192,28 @@ async fn gemini_embeds_queries_and_documents_for_retrieval() {
     assert_eq!(older["requests"][0]["taskType"], "RETRIEVAL_QUERY");
     assert_eq!(older["requests"][0]["content"]["parts"][0]["text"], "receipts");
 
+    assert_eq!(gemini("gemini-embedding-2").reference(), "gemini/gemini-embedding-2/768", "uncentered is told apart");
+
     let keyless = GeminiEmbedder::new("gemini-embedding-2", 768, None);
     assert!(!format!("{:?}", gemini("gemini-embedding-2")).contains("test-gemini-key"), "Debug hides the key");
     let error = Embeddings::new(vec![Embedder::Gemini(keyless)]).unwrap().embed_one("x", EmbedKind::Query).await;
     assert!(format!("{:#}", error.unwrap_err()).contains("no Gemini key"));
+}
+
+/// An OpenAI-compatible endpoint is centered like Gemini when wrapped (decision D126): its
+/// vectors come back at unit length, its reference says it is centered, and the calibration is
+/// asked of it once.
+#[tokio::test]
+async fn a_remote_source_is_centered_and_normalized_like_gemini() {
+    let (base_url, calls) = server("200 OK", r#"{"data":[{"index":0,"embedding":[3.0,4.0]}]}"#).await;
+    let plain = remote(base_url.clone());
+    let (_, vector) = Embeddings::new(vec![plain.clone()]).unwrap().embed_one("x", EmbedKind::Query).await.unwrap();
+    assert!((vector[0] - 0.6).abs() < 1e-6 && (vector[1] - 0.8).abs() < 1e-6, "normalized: {vector:?}");
+
+    // The mock answers one vector whatever is asked, so a one-text calibration is that vector.
+    let centered = Embeddings::new(vec![plain.centered(["The user likes jazz."])]).unwrap();
+    let (reference, _) = centered.embed_one("x", EmbedKind::Query).await.unwrap();
+    assert_eq!(reference, format!("embed-1@{base_url}/centered"));
+    centered.embed_one("y", EmbedKind::Query).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1 + 1 + 2, "the calibration once, then each call");
 }

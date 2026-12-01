@@ -53,12 +53,16 @@ pub struct ToolContext {
     pub call_id: String,
     pub tool_name: String,
     pub cancel: CancellationToken,
+    /// How long the tool may wait on a slow helper (an embedding) before it answers with what it
+    /// has; None leaves it to the tool. Set by the harness around a call (chat's lookups,
+    /// decision D114), never from the model's arguments.
+    pub wait_at_most: Option<std::time::Duration>,
     sink: EventSink,
 }
 
 impl ToolContext {
     pub fn new(call_id: String, tool_name: String, cancel: CancellationToken, sink: EventSink) -> Self {
-        ToolContext { call_id, tool_name, cancel, sink }
+        ToolContext { call_id, tool_name, cancel, wait_at_most: None, sink }
     }
 
     /// Stream a partial result to observers (UI, Inspector).

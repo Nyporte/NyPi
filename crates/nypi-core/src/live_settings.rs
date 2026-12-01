@@ -9,6 +9,12 @@
 //!
 //! The files are read again only when one of them changed (its length or modification time),
 //! so asking costs two `stat` calls.
+//!
+//! Every model a part of NyPi runs on is a slot (`SlotId`), and which model a slot runs on now is
+//! decided in one place, `LiveSettings::resolve` (decision D126): the slot's own setting as the
+//! files say now (or as the process started), else the slot it falls back to, down its chain
+//! (the lookup to the conversation, the approval reviewer to planning, planning and the passes
+//! to work). The planes, the reviewer, the observer, and the one-shot passes all ask it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,9 +25,67 @@ use serde_json::Value;
 
 use crate::config::{Paths, Settings};
 
+/// A model a part of NyPi runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SlotId {
+    /// The conversation: chat's first reply.
+    Chat,
+    /// Chat's read-only lookups.
+    Lookup,
+    /// The Principal: planning, starting, and reviewing work.
+    Principal,
+    /// The workers: tasks, and a terminal's runs.
+    Work,
+    Reflection,
+    Portrait,
+    /// The idle passes (the DMN).
+    Idle,
+    /// The observer of a long run (Thinking).
+    Observer,
+    /// The approval reviewer.
+    Guardian,
+}
+
+impl SlotId {
+    pub const ALL: [SlotId; 9] = [
+        SlotId::Chat,
+        SlotId::Lookup,
+        SlotId::Principal,
+        SlotId::Work,
+        SlotId::Reflection,
+        SlotId::Portrait,
+        SlotId::Idle,
+        SlotId::Observer,
+        SlotId::Guardian,
+    ];
+
+    pub fn slot(self) -> &'static ModelSlot {
+        MODEL_SLOTS.iter().find(|slot| slot.id == self).expect("every slot is listed in MODEL_SLOTS")
+    }
+
+    /// The settings key of its model.
+    pub fn key(self) -> &'static str {
+        self.slot().key
+    }
+
+    /// The slot whose model runs when this one names none. The conversation and the work need
+    /// one of their own (the work's is the runtime's own model when no setting names one).
+    pub fn falls_back_to(self) -> Option<SlotId> {
+        match self {
+            SlotId::Lookup => Some(SlotId::Chat),
+            SlotId::Guardian => Some(SlotId::Principal),
+            SlotId::Principal | SlotId::Reflection | SlotId::Portrait | SlotId::Idle | SlotId::Observer => {
+                Some(SlotId::Work)
+            }
+            SlotId::Chat | SlotId::Work => None,
+        }
+    }
+}
+
 /// One model a part of NyPi runs on, as the Settings page lists them.
 #[derive(Clone, Copy, Debug)]
 pub struct ModelSlot {
+    pub id: SlotId,
     /// The settings key, as `chat.model`.
     pub key: &'static str,
     /// Its thinking level's key, for the planes that have one.
@@ -35,6 +99,7 @@ pub struct ModelSlot {
 
 pub const MODEL_SLOTS: &[ModelSlot] = &[
     ModelSlot {
+        id: SlotId::Chat,
         key: "chat.model",
         thinking: Some("chat.thinking"),
         title: "Conversation",
@@ -42,6 +107,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: None,
     },
     ModelSlot {
+        id: SlotId::Lookup,
         key: "chat.lookupModel",
         thinking: Some("chat.lookupThinking"),
         title: "Looking things up",
@@ -50,6 +116,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: Some("the Conversation model"),
     },
     ModelSlot {
+        id: SlotId::Principal,
         key: "principal.model",
         thinking: Some("principal.thinking"),
         title: "Planning",
@@ -58,6 +125,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: Some("the Work model"),
     },
     ModelSlot {
+        id: SlotId::Work,
         key: "defaultModel",
         thinking: Some("defaultThinking"),
         title: "Work",
@@ -65,6 +133,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: None,
     },
     ModelSlot {
+        id: SlotId::Reflection,
         key: "reflection.model",
         thinking: None,
         title: "Looking back",
@@ -72,6 +141,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: Some("the Work model"),
     },
     ModelSlot {
+        id: SlotId::Portrait,
         key: "portrait.model",
         thinking: None,
         title: "Learning about you",
@@ -79,6 +149,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: Some("the Work model"),
     },
     ModelSlot {
+        id: SlotId::Idle,
         key: "dmn.model",
         thinking: None,
         title: "Idle time",
@@ -86,6 +157,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: Some("the Work model"),
     },
     ModelSlot {
+        id: SlotId::Observer,
         key: "thinking.model",
         thinking: None,
         title: "Watching work",
@@ -93,6 +165,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         fallback: Some("the Work model"),
     },
     ModelSlot {
+        id: SlotId::Guardian,
         key: "approval.guardian.model",
         thinking: Some("approval.guardian.thinking"),
         title: "Approval reviewer",
@@ -171,6 +244,62 @@ impl LiveSettings {
         state.changed.get(key).cloned()
     }
 
+    /// What `key` says now: the files' value since they changed it, else what the process
+    /// started with (a flag given at start included).
+    fn current(&self, key: &str) -> Value {
+        match self.changed(key) {
+            Some(value) => value,
+            None => self.state.lock().unwrap().started.get(key).cloned().unwrap_or(Value::Null),
+        }
+    }
+
+    /// The model `slot`'s own setting names now, if any.
+    pub fn named(&self, slot: SlotId) -> Option<String> {
+        as_model(&self.current(slot.key()))
+    }
+
+    /// The thinking level `slot`'s own setting names now, for a slot that has one.
+    pub fn thinking_of(&self, slot: SlotId) -> Option<nypi_ai::ThinkingLevel> {
+        let key = slot.slot().thinking?;
+        self.current(key).as_str().and_then(nypi_ai::ThinkingLevel::parse)
+    }
+
+    /// The model `slot` runs on now (decision D126): the first slot down its chain whose setting
+    /// names a model, and the thinking level the slot's own setting names, clamped to that model.
+    pub fn resolve(&self, slot: SlotId, registry: &nypi_ai::models::ModelRegistry) -> Resolution {
+        let mut at = Some(slot);
+        while let Some(by) = at {
+            if let Some(reference) = self.named(by) {
+                return match registry.find(&reference) {
+                    Some(model) => Resolution::Model {
+                        by,
+                        thinking: self.thinking_of(slot).map(|level| model.clamp_thinking(level)),
+                        model: Box::new(model.clone()),
+                    },
+                    None => Resolution::Unknown { by, reference },
+                };
+            }
+            at = by.falls_back_to();
+        }
+        Resolution::Unnamed
+    }
+
+    /// `resolve`, with the key the home has for the model; None when no setting names a model
+    /// NyPi knows.
+    pub fn pick(
+        &self,
+        slot: SlotId,
+        registry: &nypi_ai::models::ModelRegistry,
+    ) -> Option<(nypi_ai::Model, Option<String>)> {
+        match self.resolve(slot, registry) {
+            Resolution::Model { model, .. } => {
+                let key = nypi_ai::auth::resolve_model_key(&model, &self.paths.auth());
+                Some((*model, key))
+            }
+            Resolution::Unknown { .. } | Resolution::Unnamed => None,
+        }
+    }
+
     /// The model `key` names now, when the files changed it: `Some(None)` when they took it out.
     pub fn model(&self, key: &str) -> Option<Option<String>> {
         self.changed(key).map(|value| as_model(&value))
@@ -179,6 +308,55 @@ impl LiveSettings {
     /// The thinking level `key` names now, when the files changed it to one.
     pub fn thinking(&self, key: &str) -> Option<nypi_ai::ThinkingLevel> {
         self.changed(key).and_then(|value| value.as_str().and_then(nypi_ai::ThinkingLevel::parse))
+    }
+}
+
+/// Which model a slot runs on now (`LiveSettings::resolve`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Resolution {
+    /// The model the setting of slot `by` names, with the asked slot's own thinking level.
+    Model { by: SlotId, model: Box<nypi_ai::Model>, thinking: Option<nypi_ai::ThinkingLevel> },
+    /// Slot `by` names a model NyPi does not know.
+    Unknown { by: SlotId, reference: String },
+    /// No slot down the chain names a model: the caller keeps the one it has.
+    Unnamed,
+}
+
+impl Resolution {
+    /// Why the model named cannot be used, for a warning.
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Resolution::Unknown { by, reference } => Some(format!("{}: unknown model {reference}", by.key())),
+            _ => None,
+        }
+    }
+}
+
+/// The setting that names `slot`'s model, in `settings` as a process holds them: the one place
+/// that knows where each slot is kept, so a runtime that follows the files misses none.
+pub fn model_setting(settings: &mut Settings, slot: SlotId) -> &mut Option<String> {
+    match slot {
+        SlotId::Chat => &mut settings.chat.model,
+        SlotId::Lookup => &mut settings.chat.lookup_model,
+        SlotId::Principal => &mut settings.principal.model,
+        SlotId::Work => &mut settings.default_model,
+        SlotId::Reflection => &mut settings.reflection.model,
+        SlotId::Portrait => &mut settings.portrait.model,
+        SlotId::Idle => &mut settings.dmn.model,
+        SlotId::Observer => &mut settings.thinking.model,
+        SlotId::Guardian => &mut settings.approval.guardian.model,
+    }
+}
+
+/// Put the thinking level `text` names into `settings` for `slot`, when it has one.
+pub fn set_thinking_setting(settings: &mut Settings, slot: SlotId, text: String) {
+    match slot {
+        SlotId::Chat => settings.chat.thinking = text,
+        SlotId::Lookup => settings.chat.lookup_thinking = Some(text),
+        SlotId::Principal => settings.principal.thinking = text,
+        SlotId::Work => settings.default_thinking = text,
+        SlotId::Guardian => settings.approval.guardian.thinking = Some(text),
+        SlotId::Reflection | SlotId::Portrait | SlotId::Idle | SlotId::Observer => {}
     }
 }
 
@@ -221,13 +399,15 @@ pub fn follow(
     cursor: &mut LiveCursor,
     models: &nypi_ai::models::ModelRegistry,
     auth: &Path,
-    (model_key, thinking_key): (&str, &str),
+    slot: SlotId,
 ) -> Option<String> {
     let mut warning = None;
-    if let Some(Some(reference)) = cursor.model(live, model_key) {
-        warning = switch(config, models, auth, &reference).err().map(|error| format!("{model_key}: {error}"));
+    if let Some(Some(reference)) = cursor.model(live, slot.key()) {
+        warning = switch(config, models, auth, &reference).err().map(|error| format!("{}: {error}", slot.key()));
     }
-    if let Some(level) = cursor.thinking(live, thinking_key) {
+    if let Some(thinking_key) = slot.slot().thinking
+        && let Some(level) = cursor.thinking(live, thinking_key)
+    {
         config.thinking = config.model.clamp_thinking(level);
     }
     warning
@@ -251,28 +431,13 @@ pub fn switch(
     Ok(())
 }
 
-/// The model a one-shot pass (the portrait's) runs on now, with its key: the one its key names
-/// as the settings say now, else the work model as they say now. None when that is not a model
-/// NyPi knows: the pass then keeps the one it was given.
+/// The model a one-shot pass (the portrait's, the observer's) runs on now, with its key, as
+/// `LiveSettings::pick` resolves its slot. None keeps the one the pass was given.
 pub type ModelPick = Arc<dyn Fn() -> Option<(nypi_ai::Model, Option<String>)> + Send + Sync>;
 
-pub fn model_pick(
-    live: Arc<LiveSettings>,
-    models: nypi_ai::models::ModelRegistry,
-    auth: PathBuf,
-    key: &'static str,
-    started: (Option<String>, String),
-) -> ModelPick {
-    Arc::new(move || {
-        let own = live.model(key).unwrap_or_else(|| started.0.clone());
-        let work = match live.model("defaultModel") {
-            Some(Some(reference)) => reference,
-            _ => started.1.clone(),
-        };
-        let model = models.find(&own.unwrap_or(work))?.clone();
-        let api_key = nypi_ai::auth::resolve_model_key(&model, &auth);
-        Some((model, api_key))
-    })
+/// `slot`'s pick, read again at every call.
+pub fn picker(live: Arc<LiveSettings>, registry: nypi_ai::models::ModelRegistry, slot: SlotId) -> ModelPick {
+    Arc::new(move || live.pick(slot, &registry))
 }
 
 fn as_model(value: &Value) -> Option<String> {
@@ -360,6 +525,61 @@ mod tests {
         assert_eq!(live.model("defaultModel"), Some(Some("a/two".into())));
         write(&paths, r#"{"defaultModel": "a/three"}"#);
         assert_eq!(live.model("defaultModel"), Some(Some("a/three".into())));
+    }
+
+    /// Each slot runs on its own model, else down its chain, as the files say now (decision
+    /// D126): the reviewer follows planning, planning follows work, the lookup follows chat.
+    #[test]
+    fn a_slot_resolves_down_its_chain_as_the_files_say_now() {
+        let (dir, paths) = home();
+        let mut registry = nypi_ai::models::ModelRegistry::builtin();
+        for id in ["work", "plan", "chat", "review"] {
+            let mut model = nypi_ai::providers::faux::faux_model();
+            model.id = id.into();
+            registry.add(model);
+        }
+        write(&paths, r#"{"defaultModel": "faux/work"}"#);
+        let live = LiveSettings::new(&paths, dir.path(), &Settings::load(&paths, dir.path()).unwrap());
+        let on = |slot| match live.resolve(slot, &registry) {
+            Resolution::Model { model, by, .. } => format!("{}<-{}", model.id, by.key()),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(on(SlotId::Guardian), "work<-defaultModel");
+        assert_eq!(on(SlotId::Observer), "work<-defaultModel");
+        assert_eq!(on(SlotId::Lookup), "Unnamed", "chat names none");
+        write(
+            &paths,
+            r#"{"defaultModel": "faux/work", "principal": {"model": "faux/plan"}, "chat": {"model": "faux/chat"}}"#,
+        );
+        assert_eq!(on(SlotId::Guardian), "plan<-principal.model", "the reviewer follows planning, live");
+        assert_eq!(on(SlotId::Lookup), "chat<-chat.model");
+        write(
+            &paths,
+            r#"{"defaultModel": "faux/work", "approval": {"guardian": {"model": "faux/review", "thinking": "high"}}}"#,
+        );
+        assert!(matches!(live.resolve(SlotId::Guardian, &registry), Resolution::Model { by: SlotId::Guardian, .. }));
+        write(&paths, r#"{"defaultModel": "faux/none", "thinking": {"model": "faux/gone-too"}}"#);
+        assert_eq!(
+            live.resolve(SlotId::Observer, &registry).problem().as_deref(),
+            Some("thinking.model: unknown model faux/gone-too")
+        );
+        assert!(live.pick(SlotId::Observer, &registry).is_none());
+    }
+
+    #[test]
+    fn every_slot_is_listed_once_and_kept_somewhere() {
+        for id in SlotId::ALL {
+            assert_eq!(MODEL_SLOTS.iter().filter(|slot| slot.id == id).count(), 1, "{id:?}");
+            assert_eq!(
+                id.falls_back_to().is_some(),
+                id.slot().fallback.is_some(),
+                "{id:?}: the page says what it falls back to"
+            );
+            let mut settings = Settings::default();
+            *model_setting(&mut settings, id) = Some("a/b".into());
+            let value = serde_json::to_value(&settings).unwrap();
+            assert_eq!(value_at(&value, id.key()), "a/b", "{id:?} is kept where its key says");
+        }
     }
 
     #[test]

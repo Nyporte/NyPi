@@ -303,7 +303,7 @@ pub struct TaskView {
 struct Inner {
     own: WorkerHandle,
     max: usize,
-    vault: Option<Arc<nypi_vault::tools::VaultStore>>,
+    vault: Option<Arc<nypi_vault::store::VaultStore>>,
     runs: Mutex<BTreeMap<String, Run>>,
     /// Where the last task the pool ran on the conversation's own worker worked; None before
     /// the first (what the worker held then is the conversation's own).
@@ -316,7 +316,7 @@ pub struct TaskPool(Arc<Inner>);
 impl TaskPool {
     /// The pool of the conversation whose own worker is `own`. `max` tasks run at once; `vault`
     /// is where workspaces are made, when the conversation has one.
-    pub fn new(own: WorkerHandle, max: usize, vault: Option<Arc<nypi_vault::tools::VaultStore>>) -> TaskPool {
+    pub fn new(own: WorkerHandle, max: usize, vault: Option<Arc<nypi_vault::store::VaultStore>>) -> TaskPool {
         TaskPool(Arc::new(Inner { own, max: max.max(1), vault, runs: Mutex::default(), own_place: Mutex::default() }))
     }
 

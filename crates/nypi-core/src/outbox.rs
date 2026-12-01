@@ -6,7 +6,6 @@
 //! outbox; the Inspector guard keeps the agent's tools away from it.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,15 +98,24 @@ fn age_seconds(at: &str, now: DateTime<Utc>) -> i64 {
 
 pub struct Outbox {
     path: PathBuf,
-    write: Mutex<()>,
     /// Every notice as the log's events leave it, kept in step with the file (jsonl.rs).
-    notices: crate::jsonl::Folded<Vec<Notice>>,
+    notices: crate::jsonl::Folded<Notices>,
+}
+
+/// Every notice, oldest first, as the outbox's events leave them.
+#[derive(Default)]
+struct Notices(Vec<Notice>);
+
+impl crate::jsonl::LogFold for Notices {
+    fn apply(&mut self, line: &str, _: u64) {
+        take_in(&mut self.0, line);
+    }
 }
 
 impl Outbox {
     pub fn new(path: PathBuf) -> Self {
         let notices = crate::jsonl::Folded::shared(&path);
-        Outbox { path, write: Mutex::new(()), notices }
+        Outbox { path, notices }
     }
 
     pub fn path(&self) -> &Path {
@@ -115,7 +123,6 @@ impl Outbox {
     }
 
     fn append(&self, event: &OutboxEvent) -> std::io::Result<()> {
-        let _guard = self.write.lock().unwrap();
         crate::jsonl::append(&self.path, event)
     }
 
@@ -150,7 +157,7 @@ impl Outbox {
     /// Look at every notice, oldest first, without copying them. Only what was appended to the
     /// log since the last look is read. Unreadable lines (a crash mid-write) are skipped.
     fn read<R>(&self, look: impl FnOnce(&[Notice]) -> R) -> R {
-        self.notices.read(take_in, |notices| look(notices))
+        self.notices.read(|notices| look(&notices.0))
     }
 
     /// Every notice, oldest first.
@@ -165,7 +172,7 @@ impl Outbox {
 }
 
 /// Take one line of the log into the fold.
-fn take_in(notices: &mut Vec<Notice>, line: &str, _: u64) {
+fn take_in(notices: &mut Vec<Notice>, line: &str) {
     let Ok(event) = serde_json::from_str::<OutboxEvent>(line) else { return };
     match event {
         OutboxEvent::Queued { notice, at, level, source, text, task } => notices.push(Notice {

@@ -12,9 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::{Model, ThinkingLevel};
-use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_json};
-use crate::sse::SseParser;
-use crate::transform::prepare_for_model;
+use crate::provider::{StreamOptions, post_json};
+use crate::providers::common::{self, Ended, Next, safe_tool_id};
 use crate::types::{ContentBlock, Context, Message, StopReason, text_of};
 
 /// Makes generated tool call ids unique within the process, as Pi's counter does.
@@ -22,48 +21,31 @@ static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: EventSender) {
     let mut builder = MessageBuilder::start(&model, tx);
-    let Some(key) = &opts.api_key else {
-        builder.finish(StopReason::Error, Some(format!("No API key for provider \"{}\"", model.provider)));
-        return;
-    };
+    let Some(key) = &opts.api_key else { return common::no_key(builder, &model) };
     let mut headers: Vec<(String, String)> = model.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     headers.push(("x-goog-api-key".into(), key.clone()));
     let body = build_request(&model, &ctx, &opts);
     let url = format!("{}/models/{}:streamGenerateContent?alt=sse", model.base_url.trim_end_matches('/'), model.id);
     let response = match post_json(&url, &headers, &body, &opts.cancel).await {
         Ok(response) => response,
-        Err(failure) => return finish_failure(builder, failure),
+        Err(failure) => return common::fail(builder, failure),
     };
-
-    let mut stream = response.bytes_stream();
-    let mut parser = SseParser::default();
     let mut state = StreamState::default();
-    loop {
-        let (events, ended) = match next_chunk(&mut stream, &opts.cancel).await {
-            Chunk::Data(bytes) => (parser.push(&bytes), false),
-            Chunk::End => (parser.finish().into_iter().collect(), true),
-            Chunk::Aborted => return finish_failure(builder, RequestFailure::Aborted),
-            Chunk::Failed(message) => return finish_failure(builder, RequestFailure::Failed(message)),
-        };
-        for event in events {
-            let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else { continue };
-            if let Some(error) = chunk.get("error").filter(|e| e.is_object()) {
-                let message = error["message"].as_str().map(str::to_string).unwrap_or_else(|| error.to_string());
-                builder.finish(StopReason::Error, Some(message));
-                return;
-            }
-            state.apply(&mut builder, &chunk);
+    let ended = common::read_sse(response, &opts.cancel, |event| {
+        let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else { return Next::Continue };
+        if let Some(error) = chunk.get("error").filter(|e| e.is_object()) {
+            let message = error["message"].as_str().map(str::to_string).unwrap_or_else(|| error.to_string());
+            return Next::Finish(StopReason::Error, Some(message));
         }
-        if ended {
-            break;
-        }
+        state.apply(&mut builder, &chunk);
+        Next::Continue
+    })
+    .await;
+    match ended {
+        Ok(Ended::Finished(stop, error)) => builder.finish(stop, error),
+        Ok(Ended::BodyEnded) => state.finish(builder),
+        Err(failure) => common::fail(builder, failure),
     }
-    state.finish(builder);
-}
-
-fn finish_failure(builder: MessageBuilder, failure: RequestFailure) {
-    let (stop, message) = failure.into_parts();
-    builder.finish(stop, Some(message));
 }
 
 #[derive(Default)]
@@ -151,8 +133,9 @@ impl StreamState {
 
 pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) -> Value {
     // The leading instruction stays the transcript's first system prompt, so the cached prefix
-    // holds; later section updates go into the conversation as user parts (`convert_messages`).
-    let ctx = &crate::transcript::prepare(ctx, true);
+    // holds; later section updates come as `[System update]` user turns after any function
+    // responses (`transcript::prepare`), joined to the user turn there (`push_user_parts`).
+    let ctx = &crate::transcript::prepare(ctx, model);
     let mut body = json!({ "contents": convert_messages(model, ctx) });
     if !ctx.system_prompt.is_empty() {
         body["systemInstruction"] = json!({ "parts": [{ "text": ctx.system_prompt }] });
@@ -168,7 +151,7 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) 
         body["tools"] = json!([{ "functionDeclarations": declarations }]);
     }
     let mut generation = Map::new();
-    if let Some(temperature) = opts.temperature {
+    if let Some(temperature) = common::temperature(model, opts) {
         generation.insert("temperature".into(), json!(temperature));
     }
     if let Some(max_tokens) = opts.max_tokens {
@@ -294,7 +277,7 @@ fn normalize_id(model: &Model, id: &str) -> String {
     if !requires_tool_call_id(&model.id) {
         return id.to_string();
     }
-    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(64).collect()
+    safe_tool_id(id)
 }
 
 /// Signatures are bytes on Google's side, so anything that is not base64 is dropped.
@@ -312,26 +295,10 @@ fn valid_signature(signature: &Option<String>) -> Option<&str> {
 fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
     let mut contents: Vec<Value> = Vec::new();
     let multimodal_responses = gemini_major(&model.id).is_none_or(|major| major >= 3);
-    let messages = prepare_for_model(&ctx.messages, model);
-    // Updates that came between calls and their responses wait until the responses are in:
-    // Gemini wants the responses right after the calls.
-    let mut held: Vec<Value> = Vec::new();
-    for (position, message) in messages.iter().enumerate() {
-        if !held.is_empty() && !matches!(message, Message::System(_) | Message::ToolResult(_)) {
-            push_user_parts(&mut contents, std::mem::take(&mut held));
-        }
+    for message in &ctx.messages {
         match message {
-            Message::System(system) => {
-                let text = crate::transcript::render_update(system);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                held.push(json!({ "text": format!("[System update]\n{text}") }));
-                let next = messages[position + 1..].iter().find(|m| !matches!(m, Message::System(_)));
-                if !matches!(next, Some(Message::ToolResult(_))) {
-                    push_user_parts(&mut contents, std::mem::take(&mut held));
-                }
-            }
+            // Gemini has no system turn: `transcript::prepare` made each update a user turn.
+            Message::System(_) => {}
             Message::User(user) => {
                 let parts: Vec<Value> = user
                     .content
@@ -440,7 +407,6 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
             }
         }
     }
-    push_user_parts(&mut contents, held);
     contents
 }
 

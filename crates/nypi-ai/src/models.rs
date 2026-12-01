@@ -79,7 +79,22 @@ impl ThinkingLevel {
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == text)
     }
+
+    /// The thinking budget for a model that takes one in tokens rather than an effort level:
+    /// Pi's `DEFAULT_THINKING_BUDGETS`, one table for Anthropic and Bedrock alike (decision
+    /// D126); `xhigh` and `max` take `high`'s.
+    pub fn budget_tokens(self) -> u64 {
+        match self {
+            ThinkingLevel::Off | ThinkingLevel::Minimal => 1024,
+            ThinkingLevel::Low => 2048,
+            ThinkingLevel::Medium => 8192,
+            ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16384,
+        }
+    }
 }
+
+/// Tokens always left for the answer when a thinking budget shares the response's ceiling.
+pub const MIN_ANSWER_TOKENS: u64 = 1024;
 
 /// Price per million tokens, in USD.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -210,6 +225,19 @@ impl Model {
         }
     }
 
+    /// The response's ceiling and the thinking budget inside it, for a model that takes a budget
+    /// (Pi's `adjustMaxTokensForThinking`): the caller's `max_tokens` with the budget added, at
+    /// most the model's own limit, or that limit when the caller named none; and the budget cut
+    /// to leave `MIN_ANSWER_TOKENS` for the answer.
+    pub fn room_for_thinking(&self, max_tokens: Option<u64>, level: ThinkingLevel) -> (u64, u64) {
+        let budget = level.budget_tokens();
+        let ceiling = match max_tokens {
+            Some(base) => base.saturating_add(budget).min(self.max_tokens),
+            None => self.max_tokens,
+        };
+        (ceiling, budget.min(ceiling.saturating_sub(MIN_ANSWER_TOKENS)))
+    }
+
     /// False when the catalog marks "off" as unsupported (the model always reasons).
     pub fn thinking_can_be_disabled(&self) -> bool {
         !matches!(self.thinking_level_map.get("off"), Some(None))
@@ -228,6 +256,50 @@ impl Model {
 
 const BUILTIN_MODELS: &str = include_str!("../data/models.json");
 
+/// A file's modification time and size, as last read.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+/// The catalogs merged with a user's model file, newest first (`ModelRegistry::load`).
+/// A catalog merged with a user's model file: the file, its stamp, and the models.
+type Loaded = (std::path::PathBuf, Stamp, std::sync::Arc<Vec<Model>>);
+
+static LOADED: std::sync::Mutex<Vec<Loaded>> = std::sync::Mutex::new(Vec::new());
+const KEPT_CATALOGS: usize = 4;
+
+/// A Claude model as Anthropic's own catalog names it, from however a provider names it:
+/// `us.anthropic.claude-opus-4-6-v1:0` and `claude-opus-4-6-20260101` are both `claude-opus-4-6`.
+fn claude_family(id: &str) -> Option<String> {
+    let id = id.to_lowercase();
+    let start = id.find("claude-")?;
+    let mut family = id[start..].split(':').next().unwrap_or_default().to_string();
+    if let Some(at) = family.rfind("-v").filter(|at| family[at + 2..].chars().all(|c| c.is_ascii_digit())) {
+        family.truncate(at);
+    }
+    if let Some(at) =
+        family.rfind('-').filter(|at| family.len() - at == 9 && family[at + 1..].chars().all(|c| c.is_ascii_digit()))
+    {
+        family.truncate(at);
+    }
+    Some(family)
+}
+
+/// Bedrock's Claude models come into Pi's catalog without the `compat` of the same model on
+/// Anthropic's API, which says how it thinks (adaptive or by budget) and whether it takes a
+/// temperature. Each is given that model's (decision D126), so the Bedrock adapter reads the
+/// model rather than its name.
+pub(crate) fn inherit_claude_compat<'a>(models: &mut [Model], catalog: impl IntoIterator<Item = &'a Model>) {
+    let first_party: std::collections::HashMap<String, Compat> = catalog
+        .into_iter()
+        .filter(|m| m.api == Api::AnthropicMessages && m.provider == "anthropic")
+        .filter_map(|m| Some((claude_family(&m.id)?, m.compat.clone())))
+        .collect();
+    for model in models.iter_mut().filter(|m| m.api == Api::BedrockConverseStream) {
+        let Some(compat) = claude_family(&model.id).and_then(|family| first_party.get(&family)) else { continue };
+        model.compat.force_adaptive_thinking |= compat.force_adaptive_thinking;
+        model.compat.supports_temperature = model.compat.supports_temperature.or(compat.supports_temperature);
+    }
+}
+
 /// Built-in catalog plus user models. User models with the same reference replace built-ins.
 /// Clones share one catalog until one of them adds a model (decision D124): a task's runtime
 /// is handed the conversation's, and reads and copies no catalog of its own.
@@ -242,22 +314,39 @@ impl ModelRegistry {
         // Parsed once for the process (decision D120): every runtime, a task's too, starts from
         // this catalog, over half a megabyte of JSON.
         static BUILTIN: std::sync::LazyLock<std::sync::Arc<Vec<Model>>> = std::sync::LazyLock::new(|| {
-            std::sync::Arc::new(serde_json::from_str(BUILTIN_MODELS).expect("built-in model catalog is valid JSON"))
+            let mut models: Vec<Model> =
+                serde_json::from_str(BUILTIN_MODELS).expect("built-in model catalog is valid JSON");
+            let catalog = models.clone();
+            inherit_claude_compat(&mut models, &catalog);
+            std::sync::Arc::new(models)
         });
         ModelRegistry { models: BUILTIN.clone() }
     }
 
-    /// Built-in catalog plus the models in `path` (a JSON array of models), if it exists.
+    /// Built-in catalog plus the models in `path` (a JSON array of models), if it exists. The
+    /// merged catalog is kept by the file's path, modification time, and size (decision D126):
+    /// the board and the runtimes ask for it on every settings read, and the file seldom
+    /// changes. At most `KEPT_CATALOGS` are kept, and one whose file is gone is let go.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let mut registry = Self::builtin();
-        if path.exists() {
-            let text = std::fs::read_to_string(path)?;
-            let user: Vec<Model> = serde_json::from_str(&text)
-                .map_err(|e| anyhow::anyhow!("invalid model file {}: {e}", path.display()))?;
-            for model in user {
-                registry.add(model);
-            }
+        let Some(stamp) = std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len())) else {
+            return Ok(Self::builtin());
+        };
+        let mut kept = LOADED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, _, models)) = kept.iter().find(|(file, seen, _)| file == path && *seen == stamp) {
+            return Ok(ModelRegistry { models: models.clone() });
         }
+        let mut registry = Self::builtin();
+        let text = std::fs::read_to_string(path)?;
+        let mut user: Vec<Model> =
+            serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("invalid model file {}: {e}", path.display()))?;
+        let catalog: Vec<Model> = registry.all().iter().chain(&user).cloned().collect();
+        inherit_claude_compat(&mut user, &catalog);
+        for model in user {
+            registry.add(model);
+        }
+        kept.retain(|(file, _, _)| file != path && file.exists());
+        kept.insert(0, (path.to_path_buf(), stamp, registry.models.clone()));
+        kept.truncate(KEPT_CATALOGS);
         Ok(registry)
     }
 
@@ -336,6 +425,39 @@ mod tests {
         let again = copy.clone();
         copy.ensure(faux);
         assert!(copy.shares_catalog(&again), "a model it holds already changes nothing");
+    }
+
+    /// A Bedrock Claude model thinks and takes a temperature as the same model on Anthropic's
+    /// API says (decision D126), whatever its region prefix, version, or date.
+    #[test]
+    fn bedrock_claude_models_take_the_anthropic_models_compat() {
+        assert_eq!(claude_family("us.anthropic.claude-opus-4-6-v1:0").as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(claude_family("anthropic.claude-haiku-4-5-20251001-v1:0").as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(claude_family("claude-sonnet-5-5").as_deref(), Some("claude-sonnet-5-5"));
+        let registry = ModelRegistry::builtin();
+        let bedrock = |id: &str| registry.find(&format!("amazon-bedrock/{id}")).unwrap().compat.clone();
+        assert!(bedrock("global.anthropic.claude-opus-4-6-v1").force_adaptive_thinking);
+        assert_eq!(bedrock("anthropic.claude-opus-5-5").supports_temperature, Some(false));
+        assert!(!bedrock("global.anthropic.claude-sonnet-4-5-20250929-v1:0").force_adaptive_thinking);
+    }
+
+    /// A user's model file is merged once for each state of the file, and read again when it
+    /// changes (decision D126).
+    #[test]
+    fn a_merged_catalog_is_kept_until_its_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let mut faux = crate::providers::faux::faux_model();
+        std::fs::write(&path, serde_json::to_string(&[&faux]).unwrap()).unwrap();
+        let first = ModelRegistry::load(&path).unwrap();
+        let again = ModelRegistry::load(&path).unwrap();
+        assert!(first.shares_catalog(&again), "not merged twice");
+        faux.id = "faux-renamed-and-longer".into();
+        std::fs::write(&path, serde_json::to_string(&[&faux]).unwrap()).unwrap();
+        let changed = ModelRegistry::load(&path).unwrap();
+        assert!(!changed.shares_catalog(&first));
+        assert!(changed.find(&faux.reference()).is_some());
+        assert!(ModelRegistry::load(&dir.path().join("none.json")).unwrap().shares_catalog(&ModelRegistry::builtin()));
     }
 
     #[test]

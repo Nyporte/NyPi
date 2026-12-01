@@ -8,10 +8,7 @@
 //! Inspector guard keeps the agent's tools away from it.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -484,9 +481,21 @@ pub fn process_alive(pid: u32) -> bool {
 
 pub struct Ledger {
     path: PathBuf,
-    write: Mutex<()>,
     /// Every task as the log's events leave it, kept in step with the file (jsonl.rs).
-    tasks: crate::jsonl::Folded<BTreeMap<TaskId, TaskRecord>>,
+    tasks: crate::jsonl::Folded<Tasks>,
+}
+
+/// Every task, by id, as the ledger's events leave them.
+#[derive(Default)]
+pub struct Tasks(BTreeMap<TaskId, TaskRecord>);
+
+impl crate::jsonl::LogFold for Tasks {
+    /// Unreadable lines (a crash mid-write) are skipped.
+    fn apply(&mut self, line: &str, _: u64) {
+        if let Ok(event) = serde_json::from_str::<LedgerEvent>(line) {
+            apply(&mut self.0, event);
+        }
+    }
 }
 
 pub fn now() -> String {
@@ -636,7 +645,7 @@ fn fit(text: &str, width: usize) -> String {
 impl Ledger {
     pub fn new(path: PathBuf) -> Self {
         let tasks = crate::jsonl::Folded::shared(&path);
-        Ledger { path, write: Mutex::new(()), tasks }
+        Ledger { path, tasks }
     }
 
     pub fn path(&self) -> &Path {
@@ -655,28 +664,9 @@ impl Ledger {
         if events.is_empty() {
             return Ok(());
         }
-        let mut line = Vec::new();
-        for event in events {
-            serde_json::to_writer(&mut line, event).map_err(std::io::Error::other)?;
-            line.push(b'\n');
-        }
-        let _guard = self.write.lock().unwrap();
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut file = OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
-        // A crash mid-write leaves a partial last line; start a fresh one so this event survives.
-        let length = file.metadata()?.len();
-        if length > 0 {
-            let mut last = [0u8; 1];
-            file.seek(SeekFrom::Start(length - 1))?;
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                line.insert(0, b'\n');
-            }
-        }
-        file.write_all(&line)?;
-        file.sync_data()?;
+        // One write of whole lines after a fresh line when a crash left a partial one, under the
+        // file's write lock (jsonl.rs).
+        crate::jsonl::append_all(&self.path, events)?;
         // The board reads the tasks now rather than at its next look (decision D122).
         let mut ids: Vec<String> = Vec::new();
         for event in events {
@@ -692,12 +682,7 @@ impl Ledger {
     /// the last look is read. Unreadable lines (a crash mid-write) are skipped. `look` must not
     /// come back to the ledger.
     pub fn read<R>(&self, look: impl FnOnce(&BTreeMap<TaskId, TaskRecord>) -> R) -> R {
-        let take_in = |tasks: &mut BTreeMap<TaskId, TaskRecord>, line: &str, _: u64| {
-            if let Ok(event) = serde_json::from_str::<LedgerEvent>(line) {
-                apply(tasks, event);
-            }
-        };
-        self.tasks.read(take_in, look)
+        self.tasks.read(|tasks| look(&tasks.0))
     }
 
     /// Every task, by id, as a copy to keep.
@@ -838,6 +823,8 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     /// A task's name is one line: its first sentence, cut at a word, CJK counting double.
@@ -1061,14 +1048,10 @@ mod tests {
             assert_eq!(ledger.read(|tasks| tasks.len()), 400);
         }
         let later = started.elapsed() / 100;
-        // What another process appends (its own Ledger, the same file) is taken in by the next look.
-        let other = Ledger {
-            path: ledger.path.clone(),
-            write: Mutex::new(()),
-            tasks: crate::jsonl::Folded::shared(dir.path()),
-        };
+        // What another process appends (to the same file, past this process's fold) is taken in
+        // by the next look.
         let done = LedgerEvent::State { task: ids[7].clone(), at: now(), state: TaskState::Done, note: "built".into() };
-        other.append(&done).unwrap();
+        crate::jsonl::append(ledger.path(), &done).unwrap();
         assert_eq!(ledger.get(&ids[7]).unwrap().state, TaskState::Done);
         assert_eq!(ledger.get(&ids[8]).unwrap().state, TaskState::Planned);
         eprintln!("16,400 events: first read {first:?}, each later read {later:?}");

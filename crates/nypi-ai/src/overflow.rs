@@ -72,7 +72,9 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
         return true;
     }
     let Some(window) = context_window.filter(|w| *w > 0) else { return false };
-    let input = message.usage.input + message.usage.cache_read;
+    // Every token of the prompt counts against the window, whether it was read from the cache,
+    // written to it, or neither.
+    let input = message.usage.input + message.usage.cache_read + message.usage.cache_write;
     match message.stop_reason {
         StopReason::Stop => input > window,
         StopReason::Length => message.usage.output == 0 && input as f64 >= window as f64 * 0.99,
@@ -143,6 +145,10 @@ mod tests {
         assert!(!is_context_overflow(&silent, None));
         assert!(is_context_overflow(&silent, Some(128_000)));
         assert!(!is_context_overflow(&reply(StopReason::Stop, 100_000, 50), Some(128_000)));
+        // Tokens written to the cache are prompt tokens too (decision D126).
+        let mut cached = reply(StopReason::Stop, 1_000, 50);
+        cached.usage.cache_write = 130_000;
+        assert!(is_context_overflow(&cached, Some(128_000)));
 
         assert!(is_context_overflow(&reply(StopReason::Length, 127_500, 0), Some(128_000)));
         assert!(!is_context_overflow(&reply(StopReason::Length, 127_500, 10), Some(128_000)));

@@ -56,7 +56,7 @@ mod marker;
 mod render;
 mod turn;
 
-pub use log::{SignalFired, ToolStep, TurnRecord, read_turns};
+pub use log::{SignalFired, ToolStep, TurnRecord, read_turns, turns};
 
 use history::load_history;
 use render::{BasePrompt, settled_note, user_ref};
@@ -305,7 +305,7 @@ pub fn start(
         crate::principal::PrincipalLive {
             settings: runtime.live_settings(),
             models: runtime.registry.clone(),
-            started: (settings.principal.model.clone(), runtime.model().reference()),
+            work: runtime.model().reference(),
             on: principal_config.model.reference(),
             cursor: Default::default(),
             warn: Arc::new(move |warning| {
@@ -348,7 +348,7 @@ pub fn start(
         .iter()
         .filter(|tool| {
             let name = tool.definition().name;
-            nypi_vault::tools::VAULT_TOOLS.contains(&name.as_str())
+            crate::tools::vault::VAULT_TOOLS.contains(&name.as_str())
                 || ["goals", "memory", "asset_manage", "schedule"].contains(&name.as_str())
         })
         .cloned()
@@ -526,7 +526,6 @@ pub fn start(
         live_cursor: Default::default(),
         models,
         lookup_tools,
-        lookup_started: (settings.chat.lookup_model.clone(), settings.chat.lookup_thinking.clone()),
         pending_lookup: None,
     };
     tokio::spawn(async move {
@@ -745,8 +744,6 @@ struct Module {
     /// What a lookup reads with (decision D114): NyPi's own state, the stores, the devices, and
     /// the web, all read-only.
     lookup_tools: Vec<Arc<dyn Tool>>,
-    /// `chat.lookupModel` and `chat.lookupThinking` when the hub started.
-    lookup_started: (Option<String>, Option<String>),
     /// The lookup the last reply promised, run next.
     pending_lookup: Option<LookupRequest>,
 }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
 use nypi_agent::{Agent, AgentConfig, AgentEvent, AgentHandle, Block, ExecutionMode, ToolHooks, ToolOutput};
-use nypi_ai::auth::{load_env_file, resolve_model_key};
+use nypi_ai::auth::resolve_model_key;
 use nypi_ai::{
     ContentBlock, Message, Model, ModelRegistry, StopReason, StreamFn, ThinkingLevel, ToolCall, ToolResultMessage,
     default_stream_fn, text_of,
@@ -350,7 +350,7 @@ pub struct Runtime {
     /// Specialists the `delegate` tool can reach; listed in the system prompt.
     specialists: Vec<crate::specialist::Specialist>,
     /// Lucia's vault of notes, when the runtime offers it.
-    vault: Option<Arc<nypi_vault::tools::VaultStore>>,
+    vault: Option<Arc<nypi_vault::store::VaultStore>>,
     /// The `delegate` tool's roster, when it has one: reloaded with the folder's profiles.
     roster: Option<Arc<std::sync::RwLock<Vec<crate::specialist::Specialist>>>>,
     /// The `delegate` tool, offered while the roster has someone in it.
@@ -571,6 +571,11 @@ impl Runtime {
                 model,
                 stream_fn: self.agent.config.stream_fn.clone(),
                 api_key,
+                pick: Some(crate::live_settings::picker(
+                    self.live_settings.clone(),
+                    self.registry.clone(),
+                    crate::live_settings::SlotId::Observer,
+                )),
                 retry: self.settings.retry.clone(),
                 inspector: self.inspector.clone(),
                 agent: self.agent.handle(),
@@ -587,7 +592,7 @@ impl Runtime {
         self.board.clone()
     }
 
-    pub fn vault(&self) -> Option<&Arc<nypi_vault::tools::VaultStore>> {
+    pub fn vault(&self) -> Option<&Arc<nypi_vault::store::VaultStore>> {
         self.vault.as_ref()
     }
 
@@ -805,29 +810,23 @@ impl Runtime {
         if self.made_from.agent_name.is_some() || self.made_from.parent_task.is_some() {
             return;
         }
+        use crate::live_settings::SlotId;
         let live = self.live_settings.clone();
-        let cursor = &mut self.live_cursor;
-        let mut fresh = |key: &str| cursor.model(&live, key);
-        if let Some(model) = fresh("chat.model") {
-            self.settings.chat.model = model;
+        // Every slot's model and level, so what this runtime starts (the passes, the observer,
+        // a chat or Principal it makes) sees what the files say; the work model also moves the
+        // runtime itself.
+        for slot in SlotId::ALL.into_iter().filter(|slot| *slot != SlotId::Work) {
+            if let Some(model) = self.live_cursor.model(&live, slot.key()) {
+                *crate::live_settings::model_setting(&mut self.settings, slot) = model;
+            }
+            if let Some(key) = slot.slot().thinking
+                && self.live_cursor.thinking(&live, key).is_some()
+                && let Some(text) = live.changed(key).and_then(|value| value.as_str().map(str::to_string))
+            {
+                crate::live_settings::set_thinking_setting(&mut self.settings, slot, text);
+            }
         }
-        if let Some(model) = fresh("principal.model") {
-            self.settings.principal.model = model;
-        }
-        if let Some(model) = fresh("reflection.model") {
-            self.settings.reflection.model = model;
-        }
-        if let Some(model) = fresh("portrait.model") {
-            self.settings.portrait.model = model;
-        }
-        if let Some(model) = fresh("dmn.model") {
-            self.settings.dmn.model = model;
-        }
-        if let Some(model) = fresh("thinking.model") {
-            self.settings.thinking.model = model;
-        }
-        let work = fresh("defaultModel");
-        if let Some(Some(reference)) = work {
+        if let Some(Some(reference)) = self.live_cursor.model(&live, SlotId::Work.key()) {
             self.settings.default_model = Some(reference.clone());
             if reference != self.model().reference()
                 && let Err(error) = self.set_model(&reference)

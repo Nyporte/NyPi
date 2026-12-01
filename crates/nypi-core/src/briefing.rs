@@ -94,7 +94,7 @@ impl BriefingPack {
 /// Where a pack is looked up.
 pub struct Sources<'a> {
     pub paths: &'a Paths,
-    pub vault: Option<&'a nypi_vault::tools::VaultStore>,
+    pub vault: Option<&'a nypi_vault::store::VaultStore>,
     pub valve: Option<&'a crate::valve::MemoryValve>,
     pub dmn: &'a crate::dmn::DmnSettings,
 }

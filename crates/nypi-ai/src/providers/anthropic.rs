@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::{Model, ThinkingLevel};
-use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_json};
-use crate::sse::{SseEvent, SseParser};
-use crate::transform::prepare_for_model;
+use crate::provider::{StreamOptions, post_json};
+use crate::providers::common::{self, Ended, Next, safe_tool_id};
+use crate::sse::SseEvent;
 use crate::types::{ContentBlock, Context, Message, StopReason};
 
 const API_VERSION: &str = "2023-06-01";
@@ -17,10 +17,7 @@ const ERROR_IMAGE_PLACEHOLDER: &str = "(image omitted: images are not accepted i
 
 pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: EventSender) {
     let mut builder = MessageBuilder::start(&model, tx);
-    let Some(api_key) = opts.api_key.clone() else {
-        builder.finish(StopReason::Error, Some(format!("No API key for provider \"{}\"", model.provider)));
-        return;
-    };
+    let Some(api_key) = opts.api_key.clone() else { return common::no_key(builder, &model) };
     let (body, uses_budget_thinking) = build_request(&model, &ctx, &opts);
     let mut headers =
         vec![("x-api-key".to_string(), api_key), ("anthropic-version".to_string(), API_VERSION.to_string())];
@@ -32,39 +29,21 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
 
     let response = match post_json(&url, &headers, &body, &opts.cancel).await {
         Ok(response) => response,
-        Err(failure) => {
-            let (stop, message) = failure.into_parts();
-            builder.finish(stop, Some(message));
-            return;
-        }
+        Err(failure) => return common::fail(builder, failure),
     };
-
-    let mut body = response.bytes_stream();
-    let mut parser = SseParser::default();
     let mut state = StreamState::default();
-    loop {
-        let (events, ended) = match next_chunk(&mut body, &opts.cancel).await {
-            Chunk::Data(bytes) => (parser.push(&bytes), false),
-            Chunk::End => (parser.finish().into_iter().collect(), true),
-            Chunk::Aborted => return finish_failure(builder, RequestFailure::Aborted),
-            Chunk::Failed(message) => return finish_failure(builder, RequestFailure::Failed(message)),
-        };
-        for event in events {
-            if let Some((stop, error)) = state.handle(&mut builder, &event) {
-                builder.finish(stop, error);
-                return;
-            }
+    let ended = common::read_sse(response, &opts.cancel, |event| match state.handle(&mut builder, &event) {
+        Some((stop, error)) => Next::Finish(stop, error),
+        None => Next::Continue,
+    })
+    .await;
+    match ended {
+        Ok(Ended::Finished(stop, error)) => builder.finish(stop, error),
+        Ok(Ended::BodyEnded) => {
+            builder.finish(StopReason::Error, Some("Stream ended before message_stop".into()));
         }
-        if ended {
-            break;
-        }
+        Err(failure) => common::fail(builder, failure),
     }
-    builder.finish(StopReason::Error, Some("Stream ended before message_stop".into()));
-}
-
-fn finish_failure(builder: MessageBuilder, failure: RequestFailure) {
-    let (stop, message) = failure.into_parts();
-    builder.finish(stop, Some(message));
 }
 
 #[derive(Default)]
@@ -167,26 +146,15 @@ fn map_stop_reason(reason: Option<&str>) -> (StopReason, Option<String>) {
     }
 }
 
-/// Budget for models that take `thinking.budget_tokens` instead of an effort level.
-fn thinking_budget(level: ThinkingLevel) -> u64 {
-    match level {
-        ThinkingLevel::Off | ThinkingLevel::Minimal => 1024,
-        ThinkingLevel::Low => 4096,
-        ThinkingLevel::Medium => 10_000,
-        ThinkingLevel::High => 20_000,
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => 32_000,
-    }
-}
-
 /// Build the request body. Returns whether budget-based thinking is used (needs a beta header).
 pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) -> (Value, bool) {
-    let ctx = &crate::transcript::prepare(ctx, model.compat.supports_mid_convo_system_messages);
+    let ctx = &crate::transcript::prepare(ctx, model);
     let cache = json!({ "type": "ephemeral" });
     let mut body = json!({
         "model": model.id,
         "max_tokens": crate::provider::requested_max_tokens(model, opts.max_tokens).unwrap_or(model.max_tokens),
         "stream": true,
-        "messages": convert_messages(&prepare_for_model(&ctx.messages, model)),
+        "messages": convert_messages(&ctx.messages),
     });
     if !ctx.system_prompt.is_empty() {
         body["system"] = json!([{ "type": "text", "text": ctx.system_prompt, "cache_control": cache }]);
@@ -227,8 +195,8 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) 
                 thinking_on = true;
             }
             (Some(_), false) => {
-                let max_tokens = body["max_tokens"].as_u64().unwrap_or(model.max_tokens);
-                let budget = thinking_budget(level).min(max_tokens.saturating_sub(1024).max(1024));
+                let (max_tokens, budget) = model.room_for_thinking(opts.max_tokens, level);
+                body["max_tokens"] = json!(max_tokens);
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
                 thinking_on = true;
                 uses_budget = true;
@@ -237,20 +205,12 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions) 
             (None, false) => {}
         }
     }
-    if let Some(temperature) = opts.temperature
+    if let Some(temperature) = common::temperature(model, opts)
         && !thinking_on
-        && model.compat.supports_temperature != Some(false)
     {
         body["temperature"] = json!(temperature);
     }
     (body, uses_budget)
-}
-
-/// Anthropic requires tool ids matching `^[a-zA-Z0-9_-]{1,64}$`; ids from other providers may not.
-fn normalize_tool_id(id: &str) -> String {
-    let cleaned: String =
-        id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(64).collect();
-    if cleaned.is_empty() { "tool_call".to_string() } else { cleaned }
 }
 
 fn convert_messages(messages: &[Message]) -> Vec<Value> {
@@ -261,17 +221,12 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
             out.push(json!({ "role": "user", "content": std::mem::take(tool_results) }));
         }
     };
-    // A system message between a tool call and its result is rejected, so updates wait until
-    // after the next user message, as in Pi.
-    let mut held_system: Vec<Value> = Vec::new();
+    // The Messages API has no system role in the conversation: `transcript::prepare` makes a
+    // later update a `[System update]` user turn after any tool results, which joins the user
+    // turn there (the results first, as the API wants).
     for message in messages {
         match message {
-            Message::System(system) => {
-                let text = crate::transcript::render_update(system);
-                if !text.is_empty() {
-                    held_system.push(json!({ "role": "system", "content": [{ "type": "text", "text": text }] }));
-                }
-            }
+            Message::System(_) => {}
             Message::ToolResult(result) => {
                 let mut content = convert_blocks(&result.content);
                 if result.is_error {
@@ -286,18 +241,25 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                 }
                 tool_results.push(json!({
                     "type": "tool_result",
-                    "tool_use_id": normalize_tool_id(&result.tool_call_id),
+                    "tool_use_id": safe_tool_id(&result.tool_call_id),
                     "content": content,
                     "is_error": result.is_error,
                 }));
             }
             Message::User(user) => {
                 flush(&mut out, &mut tool_results);
-                let content = convert_blocks(&user.content);
-                if !content.is_empty() {
-                    out.push(json!({ "role": "user", "content": content }));
+                let mut content = convert_blocks(&user.content);
+                if content.is_empty() {
+                    continue;
                 }
-                out.append(&mut held_system);
+                match out.last_mut().filter(|last| last["role"] == "user") {
+                    Some(Value::Object(last)) => {
+                        if let Some(Value::Array(blocks)) = last.get_mut("content") {
+                            blocks.append(&mut content);
+                        }
+                    }
+                    _ => out.push(json!({ "role": "user", "content": content })),
+                }
             }
             Message::Assistant(assistant) => {
                 flush(&mut out, &mut tool_results);
@@ -317,7 +279,7 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                         ContentBlock::ToolCall { id, name, arguments, .. } => {
                             content.push(json!({
                                 "type": "tool_use",
-                                "id": normalize_tool_id(id),
+                                "id": safe_tool_id(id),
                                 "name": name,
                                 "input": arguments,
                             }));
@@ -332,7 +294,6 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
         }
     }
     flush(&mut out, &mut tool_results);
-    out.append(&mut held_system);
     out
 }
 
@@ -411,6 +372,6 @@ mod tests {
 
     #[test]
     fn normalizes_foreign_tool_ids() {
-        assert_eq!(normalize_tool_id("call:abc|1"), "call_abc_1");
+        assert_eq!(safe_tool_id("call:abc|1"), "call_abc_1");
     }
 }

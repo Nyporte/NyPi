@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::jsonl::Folded;
+use crate::jsonl::{Folded, LogFold};
 use crate::secrets::{Handle, find_secret_hit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,16 +87,18 @@ struct All {
     records: BTreeMap<String, AssetRecord>,
 }
 
-fn take_in(all: &mut All, line: &str, _: u64) {
-    match serde_json::from_str::<AssetEvent>(line) {
-        Ok(AssetEvent::Upserted { record }) => {
-            all.records.insert(record.id.clone(), record);
+impl LogFold for All {
+    fn apply(&mut self, line: &str, _: u64) {
+        match serde_json::from_str::<AssetEvent>(line) {
+            Ok(AssetEvent::Upserted { record }) => {
+                self.records.insert(record.id.clone(), record);
+            }
+            Ok(AssetEvent::Removed { id, .. }) => {
+                self.records.remove(&id);
+            }
+            // A line that does not read is skipped; the rest of the log still does.
+            Err(_) => {}
         }
-        Ok(AssetEvent::Removed { id, .. }) => {
-            all.records.remove(&id);
-        }
-        // A line that does not read is skipped; the rest of the log still does.
-        Err(_) => {}
     }
 }
 
@@ -140,7 +142,7 @@ impl AssetRegistry {
     }
 
     fn read<R>(&self, look: impl FnOnce(&All) -> R) -> R {
-        self.all.read(take_in, look)
+        self.all.read(look)
     }
 
     /// Every record, by id.
@@ -155,9 +157,20 @@ impl AssetRegistry {
     /// Add a record, or change the one `change.id` names. A new record needs a kind and a name.
     /// Refused when any field holds what looks like a raw secret, or a secret reference is not
     /// a handle: the registry is read by the model, and a secret in it would be in every prompt
-    /// that lists it.
+    /// that lists it. The record is read and written under the log's write lock, so two changes
+    /// to one record never start from the same version and lose one (decision D126).
     pub fn upsert(&self, change: AssetChange) -> Result<AssetRecord, String> {
-        let existing = change.id.as_deref().and_then(|id| self.get(id));
+        self.all
+            .append_with(|all| match Self::changed(all, change) {
+                Ok(record) => (vec![AssetEvent::Upserted { record: record.clone() }], Ok(record)),
+                Err(error) => (Vec::new(), Err(error)),
+            })
+            .map_err(|error| format!("the registry could not be written: {error}"))?
+    }
+
+    /// The record `change` makes of what the registry holds, or why it may not be kept.
+    fn changed(all: &All, change: AssetChange) -> Result<AssetRecord, String> {
+        let existing = change.id.as_deref().and_then(|id| all.records.get(id).cloned());
         if let (Some(id), None) = (&change.id, &existing) {
             return Err(format!("no asset {id}; leave `id` out to add a new one"));
         }
@@ -219,19 +232,17 @@ impl AssetRegistry {
             }
         }
         record.updated_at = now();
-        crate::jsonl::append(&self.path, &AssetEvent::Upserted { record: record.clone() })
-            .map_err(|error| format!("the registry could not be written: {error}"))?;
         Ok(record)
     }
 
     /// Take a record out. False when there was none.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        if self.get(id).is_none() {
-            return Ok(false);
-        }
-        crate::jsonl::append(&self.path, &AssetEvent::Removed { id: id.to_string(), at: now() })
-            .map_err(|error| format!("the registry could not be written: {error}"))?;
-        Ok(true)
+        self.all
+            .append_with(|all| match all.records.contains_key(id) {
+                true => (vec![AssetEvent::Removed { id: id.to_string(), at: now() }], true),
+                false => (Vec::new(), false),
+            })
+            .map_err(|error| format!("the registry could not be written: {error}"))
     }
 
     /// The records that renew or expire within `days` of `today` (those already past included),

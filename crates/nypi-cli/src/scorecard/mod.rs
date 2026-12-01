@@ -1,12 +1,15 @@
 //! `nypi scorecard`: the week against its bars (decision D63), and the weeks before it for the
 //! trend. Reads the ledger, the outbox, and the audit log; writes nothing.
 
+mod week;
+
 use chrono::{DateTime, Local, Utc};
+use nypi_core::config::ScorecardSettings;
 use nypi_core::config::{Paths, Settings};
 use nypi_core::ledger::{Ledger, TaskRecord};
 use nypi_core::outbox::Outbox;
 use nypi_core::read_model::{ReadCache, audit};
-use nypi_core::scorecard::{Judgement, Measure, Ratio, ScorecardSettings, Week, Window, steers, week};
+use week::{Judgement, Measure, Ratio, Week, Window, steers, week};
 
 /// The weeks, newest first, each with its judged lines.
 pub fn weeks(

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nypi_agent::{Agent, AgentConfig, AgentEvent, EventSink, ExecutionMode};
-use nypi_ai::{ContentBlock, Message, StopReason, ThinkingLevel};
+use nypi_ai::{ContentBlock, Message, StopReason};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -209,7 +209,7 @@ impl Module {
             &mut self.live_cursor,
             &self.models,
             &self.paths.auth(),
-            ("chat.model", "chat.thinking"),
+            crate::live_settings::SlotId::Chat,
         ) {
             self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
         }
@@ -292,21 +292,30 @@ impl Module {
             session_id: None,
             ..chat.config.clone()
         };
-        let model = self.live_settings.model("chat.lookupModel").unwrap_or_else(|| self.lookup_started.0.clone());
-        if let Some(reference) = model
-            && let Err(error) = crate::live_settings::switch(&mut config, &self.models, &self.paths.auth(), &reference)
-        {
-            self.inspector.alert(crate::inspector::Alert::new(
+        // Its own model, else the conversation's (`SlotId::Lookup` falls back to `Chat`), as the
+        // settings say now; the level only when its own setting names one.
+        use crate::live_settings::{Resolution, SlotId};
+        match self.live_settings.resolve(SlotId::Lookup, &self.models) {
+            Resolution::Model { by: SlotId::Lookup, model, thinking } => {
+                if model.reference() != config.model.reference() {
+                    config.api_key = nypi_ai::auth::resolve_model_key(&model, &self.paths.auth());
+                    config.thinking = model.clamp_thinking(config.thinking);
+                    config.model = *model;
+                }
+                if let Some(level) = thinking {
+                    config.thinking = level;
+                }
+            }
+            Resolution::Model { model, thinking, .. } => {
+                if let Some(level) = thinking {
+                    config.thinking = model.clamp_thinking(level);
+                }
+            }
+            unknown @ Resolution::Unknown { .. } => self.inspector.alert(crate::inspector::Alert::new(
                 crate::inspector::AlertLevel::Warning,
-                format!("chat.lookupModel: {error}"),
-            ));
-        }
-        let thinking = match self.live_settings.changed("chat.lookupThinking") {
-            Some(value) => value.as_str().map(str::to_string),
-            None => self.lookup_started.1.clone(),
-        };
-        if let Some(level) = thinking.as_deref().and_then(ThinkingLevel::parse) {
-            config.thinking = config.model.clamp_thinking(level);
+                format!("{}; staying on {}", unknown.problem().unwrap_or_default(), config.model.reference()),
+            )),
+            Resolution::Unnamed => {}
         }
         Agent::new(config, Vec::new())
     }

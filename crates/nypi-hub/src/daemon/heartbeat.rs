@@ -28,12 +28,23 @@ pub struct Heartbeat {
     pub threads: usize,
 }
 
+impl nypi_core::process_status::ProcessRecord for Heartbeat {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
 pub(super) fn heartbeat_path(paths: &Paths) -> PathBuf {
     paths.home.join("run").join("hub.json")
 }
 
+/// The hub's status file (`ProcessStatus`, decision D126).
+fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<Heartbeat> {
+    nypi_core::process_status::ProcessStatus::at(heartbeat_path(paths))
+}
+
 pub fn heartbeat(paths: &Paths) -> Option<Heartbeat> {
-    serde_json::from_str(&std::fs::read_to_string(heartbeat_path(paths)).ok()?).ok()
+    status_file(paths).read()
 }
 
 /// The process a hub of before decision D100 recorded in `run/daemon.json`, when there is no
@@ -62,15 +73,9 @@ pub fn alive(paths: &Paths, now: DateTime<Utc>) -> bool {
     })
 }
 
+/// Written whole through a draft of its own and renamed, so a reader never sees half of it.
 pub(super) fn write_heartbeat(paths: &Paths, beat: &Heartbeat) -> std::io::Result<()> {
-    let path = heartbeat_path(paths);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Written whole and renamed, so a reader never sees half of it.
-    let draft = path.with_extension("json.tmp");
-    std::fs::write(&draft, serde_json::to_vec(beat).map_err(std::io::Error::other)?)?;
-    std::fs::rename(draft, path)
+    status_file(paths).write(beat)
 }
 
 /// Take away what says the hub is there.

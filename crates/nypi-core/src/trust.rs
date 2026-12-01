@@ -75,9 +75,7 @@ impl TrustStore {
 
     /// The decisions on file. A store that cannot be read counts as empty: nothing is trusted.
     fn read(&self) -> BTreeMap<PathBuf, bool> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else { return BTreeMap::new() };
-        let entries: BTreeMap<String, Option<bool>> = serde_json::from_str(&text).unwrap_or_default();
-        entries.into_iter().filter_map(|(path, decision)| Some((PathBuf::from(path), decision?))).collect()
+        decisions_of(std::fs::read(&self.path).ok().as_deref())
     }
 
     /// The decision that applies to `cwd` and the folder it was made for: its own, or the
@@ -104,23 +102,29 @@ impl TrustStore {
 
     /// Record (or with `None`, forget) the user's decision for `dir`.
     pub fn set(&self, dir: &Path, decision: Option<bool>) -> anyhow::Result<()> {
-        let mut decisions = self.read();
         let dir = canonical(dir);
-        match decision {
-            Some(decision) => decisions.insert(dir, decision),
-            None => decisions.remove(&dir),
-        };
-        let entries: BTreeMap<String, bool> =
-            decisions.into_iter().map(|(path, decision)| (path.display().to_string(), decision)).collect();
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Written whole and renamed, so a crash never leaves half a trust store.
-        let draft = self.path.with_extension("json.tmp");
-        std::fs::write(&draft, format!("{}\n", serde_json::to_string_pretty(&entries)?))?;
-        std::fs::rename(draft, &self.path)?;
+        // Read and written under the file's lock, whole and through a draft of its own, so a crash
+        // never leaves half a trust store and two decisions made at once never lose one (D126).
+        nypi_vault::atomic::update(&self.path, false, |before| {
+            let mut decisions = decisions_of(before.as_deref());
+            match decision {
+                Some(decision) => decisions.insert(dir, decision),
+                None => decisions.remove(&dir),
+            };
+            let entries: BTreeMap<String, bool> =
+                decisions.into_iter().map(|(path, decision)| (path.display().to_string(), decision)).collect();
+            let text = serde_json::to_string_pretty(&entries).map_err(std::io::Error::other)?;
+            Ok((Some(format!("{text}\n").into_bytes()), ()))
+        })?;
         Ok(())
     }
+}
+
+/// The decisions a trust store's bytes hold; none for no file or one that does not read.
+fn decisions_of(bytes: Option<&[u8]>) -> BTreeMap<PathBuf, bool> {
+    let entries: BTreeMap<String, Option<bool>> =
+        bytes.and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default();
+    entries.into_iter().filter_map(|(path, decision)| Some((PathBuf::from(path), decision?))).collect()
 }
 
 #[cfg(test)]

@@ -374,7 +374,7 @@ pub fn schedules(paths: &Paths, now: DateTime<Utc>) -> SchedulesView {
     all.sort_by_key(|schedule| schedule.finished);
     // The newest activation each schedule's prompt started, from the activations' own triggers.
     let mut started: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let lines = nypi_core::principal::activation_lines(paths);
+    let lines = nypi_core::principal::activation_index(paths);
     for line in lines.iter().rev().filter(|line| line.kind == "schedulePrompt" && line.state == "created") {
         let events = nypi_core::principal::read_activation(paths, &line.id);
         let Some(nypi_core::principal::ActivationEvent::Created { trigger, .. }) = events.first() else { continue };

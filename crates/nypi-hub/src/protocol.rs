@@ -9,7 +9,6 @@
 use std::path::Path;
 
 use nypi_agent::QueueMode;
-use nypi_ai::auth::resolve_model_key;
 use nypi_ai::{Message, ThinkingLevel};
 use nypi_core::place::Focus;
 use nypi_core::runtime::Runtime;
@@ -277,9 +276,9 @@ impl RuntimeCommand {
                 }
             }
             RuntimeCommand::GetAvailableModels => {
-                let auth = runtime.paths.auth();
-                let models: Vec<_> =
-                    runtime.registry.all().iter().filter(|m| resolve_model_key(m, &auth).is_some()).collect();
+                // One reading of the keys for the whole catalog (decision D126).
+                let auth = nypi_ai::auth::AuthSnapshot::read(&runtime.paths.auth());
+                let models: Vec<_> = runtime.registry.all().iter().filter(|m| auth.model_key(m).is_some()).collect();
                 Ok(Some(json!({ "models": models })))
             }
             RuntimeCommand::SetThinkingLevel(Some(level)) => runtime.set_thinking(level).map(|_| None).map_err(failed),

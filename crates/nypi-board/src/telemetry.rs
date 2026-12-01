@@ -168,7 +168,7 @@ pub fn build(
         }
     }
     // Chat's reads.
-    for turn in nypi_core::chat::read_turns(paths) {
+    for turn in nypi_core::chat::turns(paths).iter() {
         let Some(day) = window.of_text(&turn.at) else { continue };
         for call in &turn.tool_calls {
             tools.entry(call.name.clone()).or_default().call(
@@ -185,7 +185,7 @@ pub fn build(
 
     // ... and its model calls, tools, nudges, and reviews, from the activations' own logs.
     let mut read = std::collections::HashSet::new();
-    for line in principal::activation_lines(paths) {
+    for line in principal::activation_index(paths).iter() {
         let recent = ms_of(&line.at).is_some_and(|at| at >= window.start_ms);
         if line.state != "created" || !recent || !read.insert(line.id.clone()) {
             continue;

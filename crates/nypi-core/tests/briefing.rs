@@ -13,10 +13,10 @@ use nypi_core::principal::{Settled, Trigger};
 use nypi_core::task_pool::TaskBrief;
 use nypi_vault::vault::WriteMode;
 
-fn home() -> (tempfile::TempDir, Paths, Arc<nypi_vault::tools::VaultStore>) {
+fn home() -> (tempfile::TempDir, Paths, Arc<nypi_vault::store::VaultStore>) {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
-    let vault = nypi_vault::tools::VaultStore::open(&paths.vault(), None).unwrap();
+    let vault = nypi_vault::store::VaultStore::open(&paths.vault(), None).unwrap();
     std::fs::write(
         paths.goals(),
         "## Short term\n- [ ] Launch the Atlas shop · due: 2026-12-01 · vault: 10-projects/atlas-shop <!-- g-a71a50 -->\n",

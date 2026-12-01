@@ -119,6 +119,7 @@ pub async fn reembed(paths: &Paths, settings: &Settings) -> anyhow::Result<i32> 
     let reference = embeddings.active().map(|e| e.reference()).unwrap_or_default();
     let store = MemoryStore::new(paths.memory());
     let started = std::time::Instant::now();
+    let embeddings = nypi_core::embedding::StoreEmbeddings(std::sync::Arc::new(embeddings));
     let count = store.backfill(&embeddings, usize::MAX).await?;
     nypi_hub::outln!("Embedded {count} memories with {reference} in {:.1} s.", started.elapsed().as_secs_f64());
     Ok(0)
