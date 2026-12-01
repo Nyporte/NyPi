@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use nypi_node_proto::FromNode;
@@ -49,6 +50,13 @@ impl Journal {
                 journal.written += 1;
             }
         }
+        // A journal an earlier version made readable by others is made the user's alone.
+        if let Ok(meta) = std::fs::metadata(&file) {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            }
+        }
         journal.file = Some(file);
         journal
     }
@@ -84,11 +92,13 @@ impl Journal {
             self.rewrite();
             return;
         }
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file)
-            .and_then(|mut handle| writeln!(handle, "{line}"));
+        // Owner-only (call arguments and results are the user's), and on disk before the call
+        // goes on: an id taken but lost to a crash could be carried out a second time.
+        let appended =
+            std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file).and_then(|mut handle| {
+                writeln!(handle, "{line}")?;
+                handle.sync_data()
+            });
         if appended.is_ok() {
             self.written += 1;
         }
@@ -168,6 +178,9 @@ mod tests {
             [FromNode::Finished { id: "c-1".into(), result: CallResult::text("built") }]
         );
         assert!(again.result("c-2").is_none(), "an acknowledged result is let go");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("journal.jsonl")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the journal is the user's alone");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

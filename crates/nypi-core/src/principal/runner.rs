@@ -382,12 +382,12 @@ impl Runner {
                 .or_else(|| (activation.priority != Priority::P0).then_some(usize::MAX));
             match drop_at {
                 Some(usize::MAX) => {
-                    self.finish_unrun(&activation, "dropped: the queue was full");
+                    self.drop_full(&activation);
                     return;
                 }
                 Some(at) => {
                     let dropped = self.queued.remove(at);
-                    self.finish_unrun(&dropped, "dropped: the queue was full");
+                    self.drop_full(&dropped);
                 }
                 None => {}
             }
@@ -395,6 +395,22 @@ impl Runner {
         let at = self.queued.iter().position(|waiting| waiting.priority > activation.priority);
         self.queued.insert(at.unwrap_or(self.queued.len()), activation);
         self.publish(None);
+    }
+
+    /// An activation the full queue has no room for (decision D131). A settlement among them is
+    /// not left in the pool unreviewed and unsaid: its tasks are let go and the user is told what
+    /// they reported, as when a review fails twice (principle B6).
+    fn drop_full(&self, activation: &Activation) {
+        self.finish_unrun(activation, "dropped: the queue was full");
+        let tasks: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
+        if !tasks.is_empty() {
+            self.let_go_unreviewed(
+                activation,
+                tasks,
+                "A task finished, but the Principal had too much queued to review it",
+                "The Principal's queue was full, so it was let go without a review.".into(),
+            );
+        }
     }
 
     pub(super) fn finish_unrun(&self, activation: &Activation, why: &str) {
@@ -530,9 +546,8 @@ impl Runner {
             let body = prompts.render("portrait-intro", &[("portrait", &portrait)]);
             prompt.push_str(&format!("\n\n<portrait>\n{body}\n</portrait>"));
         }
-        if !self.parts.self_prompt.trim().is_empty() {
-            prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self.parts.self_prompt.trim()));
-        }
+        // `self.md` as it reads now (decision D131): unchanged, the prompt is the same text.
+        prompt.push_str(&crate::chat::self_section(&self.parts.paths.self_prompt(&self.parts.agent_name)));
         prompt
     }
 
@@ -1055,19 +1070,25 @@ impl Runner {
             },
         );
         self.index(&activation, "finished", &summary);
-        let settled = activation.trigger.settled_tasks();
-        let sent_back = settled.iter().any(|settled| self.parts.pool.is_working(&settled.task));
-        if let Some(error) = failed.as_deref()
-            && !settled.is_empty()
-            && !stimulated
-            && !sent_back
-        {
-            return self.review_failed(&activation, error);
-        }
+        let settled: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
+        // A review whose model call failed keeps what it did: a task it sent back is the next
+        // round's. Every task it had not handled yet is reviewed again or told as it stands, never
+        // taken as accepted (decision D131).
+        let (sent_back, unhandled): (Vec<Settled>, Vec<Settled>) =
+            settled.into_iter().partition(|settled| self.parts.pool.is_working(&settled.task));
+        let said = stimulated || concluded;
+        let settled = match failed.as_deref() {
+            Some(error) if !unhandled.is_empty() && !stimulated => {
+                for settled in &sent_back {
+                    (self.parts.reviewed)(settled.task.clone(), false, said, settled.round + 1);
+                }
+                return self.review_failed(&activation, unhandled, error);
+            }
+            _ => sent_back.into_iter().chain(unhandled),
+        };
         // A review ends with each of its tasks through or sent back. One the Principal concluded
         // explicitly (holding its result to tell together with others, say) is not passed on to
         // the user as the worker's raw report either.
-        let said = stimulated || concluded;
         for settled in settled {
             let sent_back = self.parts.pool.is_working(&settled.task);
             if !sent_back {
@@ -1082,9 +1103,9 @@ impl Runner {
     /// in the pool and is reviewed again after a short hold; one whose second review failed too
     /// is let go, and chat tells the user what it reported and that it went unreviewed, so the
     /// chain never ends in silence (principle B6).
-    fn review_failed(&mut self, activation: &Activation, error: &str) {
+    fn review_failed(&mut self, activation: &Activation, tasks: Vec<Settled>, error: &str) {
         let (again, through): (Vec<Settled>, Vec<Settled>) =
-            activation.trigger.settled_tasks().into_iter().cloned().partition(|settled| settled.review_attempts == 0);
+            tasks.into_iter().partition(|settled| settled.review_attempts == 0);
         if !again.is_empty() {
             let tasks: Vec<Settled> = again
                 .into_iter()
@@ -1114,21 +1135,32 @@ impl Runner {
         if through.is_empty() {
             return;
         }
+        self.let_go_unreviewed(
+            activation,
+            through,
+            "A task finished, but reviewing it failed with a model or network error",
+            format!("The Principal could not review it, twice: {error}"),
+        );
+    }
+
+    /// Let `tasks` go without a review, and have chat tell the user what each reported and
+    /// `why` it went unreviewed, so the chain never ends in silence (principle B6).
+    fn let_go_unreviewed(&self, activation: &Activation, tasks: Vec<Settled>, headline: &str, why: String) {
         let mut must_convey = Vec::new();
-        for settled in &through {
+        for settled in &tasks {
             must_convey.push(format!("Task {} ({}) finished: {}", settled.task, settled.brief.name(), settled.status));
             let answer = one_line(&self.logs.scrubber.scrub(&settled.answer), 600);
             if !answer.is_empty() {
                 must_convey.push(format!("What the worker reported: {answer}"));
             }
         }
-        must_convey.push(format!("The Principal could not review it, twice: {error}"));
+        must_convey.push(why);
         // Their reports and evidence open beneath chat's message (decision D114).
-        let task_ids = through.iter().map(|settled| settled.ledger_id().to_string()).collect();
+        let task_ids = tasks.iter().map(|settled| settled.ledger_id().to_string()).collect();
         (self.parts.stimulate)(Stimulus {
             activation: activation.id.clone(),
             kind: "update".into(),
-            headline: "A task finished, but reviewing it failed with a model or network error".into(),
+            headline: headline.into(),
             must_convey,
             ask_user: None,
             vault_ref: None,
@@ -1137,7 +1169,7 @@ impl Runner {
             trace_id: Some(activation.trace_id.clone()),
             direct: None,
         });
-        for settled in through {
+        for settled in tasks {
             self.parts.pool.release(&settled.task);
             (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
         }
@@ -1150,33 +1182,12 @@ pub(super) fn upcoming_schedules(
     now: chrono::DateTime<chrono::Utc>,
     within: chrono::Duration,
 ) -> Vec<String> {
-    use crate::schedule::Trigger as When;
     let mut soon: Vec<(chrono::DateTime<chrono::Utc>, String)> = ScheduleStore::new(paths.schedules())
         .active()
         .into_iter()
         .filter_map(|schedule| {
-            let next = match &schedule.trigger {
-                When::At { at } => chrono::DateTime::parse_from_rfc3339(at)
-                    .ok()
-                    .map(|at| at.with_timezone(&chrono::Utc))
-                    .or_else(|| {
-                        chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M")
-                            .ok()
-                            .and_then(|local| local.and_local_timezone(chrono::Local).single())
-                            .map(|at| at.with_timezone(&chrono::Utc))
-                    }),
-                When::Every { minutes } => {
-                    let last = schedule
-                        .last_fired
-                        .as_deref()
-                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                        .map(|at| at.with_timezone(&chrono::Utc))
-                        .unwrap_or(now);
-                    Some((last + chrono::Duration::minutes(*minutes as i64)).max(now))
-                }
-                When::Daily { time, weekdays } => crate::schedule::next_daily(now, time, weekdays),
-                _ => None,
-            }?;
+            // When it fires is read one way, as the scheduler and the board read it (D127).
+            let next = schedule.next_fire(now)?;
             (next <= now + within).then(|| {
                 let goal = schedule.goal.as_deref().map(|goal| format!(" (goal {goal})")).unwrap_or_default();
                 (
@@ -1205,11 +1216,15 @@ pub(super) async fn log_steps(
     mut plane: crate::board_link::PlaneReporter,
 ) -> crate::board_link::PlaneReporter {
     let counted = |count: usize| {
-        let mut status = status.lock().unwrap();
-        if let Some(active) = status.active.as_mut().filter(|active| active.id == id) {
+        // Counted under the lock, written after it: `status()` is read by chat's every turn and
+        // must not wait on the disk.
+        let shown = {
+            let mut status = status.lock().unwrap();
+            let Some(active) = status.active.as_mut().filter(|active| active.id == id) else { return };
             active.steps = count;
-            logs.status(&status);
-        }
+            status.clone()
+        };
+        logs.status(&shown);
     };
     let mut arguments: HashMap<String, Value> = HashMap::new();
     while let Some(event) = events.recv().await {

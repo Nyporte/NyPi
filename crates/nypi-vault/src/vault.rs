@@ -158,37 +158,39 @@ impl Vault {
         if path.is_dir() {
             return Err(VaultError::Refused(format!("{} is a folder", self.relative(&path))));
         }
-        let text = match mode {
-            WriteMode::Replace => content.to_string(),
-            WriteMode::Append => {
-                let mut existing = match std::fs::read(&path) {
-                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                    Err(_) => String::new(),
-                };
-                if !existing.is_empty() && !existing.ends_with('\n') {
-                    existing.push('\n');
-                }
-                existing.push_str(content);
-                existing
-            }
-        };
-        if text.len() > MAX_NOTE_BYTES {
-            return Err(VaultError::Refused(format!(
-                "the note would be {} bytes; split it into notes under {} bytes each",
-                text.len(),
-                MAX_NOTE_BYTES
-            )));
-        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| io("create", parent, error))?;
         }
-        // Through a draft, so a crash never leaves half a note.
-        let draft = path.with_extension(format!(
-            "{}.tmp",
-            path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
-        ));
-        std::fs::write(&draft, text).map_err(|error| io("write", &draft, error))?;
-        std::fs::rename(&draft, &path).map_err(|error| io("write", &path, error))?;
+        // Read, changed, and written whole through a draft of its own under the file's write
+        // lock: a crash never leaves half a note, and two appends in one process keep both.
+        let mut refused = None;
+        let written = crate::atomic::update(&path, false, |before| {
+            let text = match mode {
+                WriteMode::Replace => content.to_string(),
+                WriteMode::Append => {
+                    let mut existing =
+                        before.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+                    if !existing.is_empty() && !existing.ends_with('\n') {
+                        existing.push('\n');
+                    }
+                    existing.push_str(content);
+                    existing
+                }
+            };
+            if text.len() > MAX_NOTE_BYTES {
+                refused = Some(VaultError::Refused(format!(
+                    "the note would be {} bytes; split it into notes under {} bytes each",
+                    text.len(),
+                    MAX_NOTE_BYTES
+                )));
+                return Ok((None, ()));
+            }
+            Ok((Some(text.into_bytes()), ()))
+        });
+        if let Some(refused) = refused {
+            return Err(refused);
+        }
+        written.map_err(|error| io("write", &path, error))?;
         Ok(self.relative(&path))
     }
 
@@ -237,7 +239,7 @@ impl Vault {
             candidate = format!("{ATTACHMENTS}/{stem}-{number}{extension}");
         }
         let path = self.resolve(&candidate)?;
-        std::fs::write(&path, bytes).map_err(|error| io("write", &path, error))?;
+        crate::atomic::write(&path, bytes).map_err(|error| io("write", &path, error))?;
         Ok(candidate)
     }
 
@@ -322,6 +324,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(&dir.path().join("vault")).unwrap();
         (dir, vault)
+    }
+
+    /// Appends to one note from many threads keep every line, and leave no draft beside it.
+    #[test]
+    fn concurrent_appends_to_a_note_lose_none() {
+        let (_dir, vault) = vault();
+        let vault = std::sync::Arc::new(vault);
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let vault = vault.clone();
+                std::thread::spawn(move || {
+                    for m in 0..10 {
+                        vault.write("00-inbox/log.md", &format!("{n}-{m}"), WriteMode::Append).unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        assert_eq!(vault.read("00-inbox/log.md").unwrap().lines().count(), 80);
+        let left: Vec<_> = std::fs::read_dir(vault.root().join("00-inbox")).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no draft left");
+        // A note past the limit is refused and the note is kept as it was.
+        let big = "x".repeat(MAX_NOTE_BYTES);
+        assert!(matches!(vault.write("00-inbox/log.md", &big, WriteMode::Append), Err(VaultError::Refused(_))));
+        assert_eq!(vault.read("00-inbox/log.md").unwrap().lines().count(), 80);
     }
 
     #[test]

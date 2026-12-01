@@ -387,7 +387,8 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                     response["id"] = json!(normalize_id(model, &result.tool_call_id));
                 }
                 let part = json!({ "functionResponse": response });
-                // All responses to one batch of calls go in a single user turn.
+                // All responses to one batch of calls go in a single user turn, before anything
+                // else in it.
                 match contents.last_mut() {
                     Some(last)
                         if last["role"] == "user"
@@ -395,14 +396,21 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                                 .as_array()
                                 .is_some_and(|p| p.iter().any(|p| p.get("functionResponse").is_some())) =>
                     {
-                        last["parts"].as_array_mut().expect("checked array").push(part);
+                        let parts = last["parts"].as_array_mut().expect("checked array");
+                        let after =
+                            parts.iter().rposition(|p| p.get("functionResponse").is_some()).map_or(0, |i| i + 1);
+                        parts.insert(after, part);
                     }
                     _ => contents.push(json!({ "role": "user", "parts": [part] })),
                 }
+                // A model before Gemini 3 takes no images inside a response: they follow the
+                // responses in the same user turn. Pi opens a second user turn for them, which
+                // breaks Gemini's alternation and splits the batch's later responses into a turn
+                // of their own.
                 if !images.is_empty() && !multimodal_responses {
                     let mut parts = vec![json!({ "text": "Tool result image:" })];
                     parts.extend(images);
-                    contents.push(json!({ "role": "user", "parts": parts }));
+                    push_user_parts(&mut contents, parts);
                 }
             }
         }
@@ -674,6 +682,65 @@ mod tests {
             body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["mode"],
             json!({ "enum": ["fast"] })
         );
+    }
+
+    /// Before Gemini 3 a tool result's images follow the batch's responses in the same user
+    /// turn: no two user turns in a row, and every response stays in one turn.
+    #[test]
+    fn images_of_older_models_stay_in_the_responses_turn() {
+        let model = model("gemini-2.5-flash");
+        let mut assistant = AssistantMessage::empty("google-generative-ai", "google", "gemini-2.5-flash");
+        assistant.stop_reason = StopReason::ToolUse;
+        let call = |id: &str| ContentBlock::ToolCall {
+            id: id.into(),
+            name: "screenshot".into(),
+            arguments: json!({}),
+            arguments_error: None,
+            thought_signature: None,
+        };
+        assistant.content = vec![call("a"), call("b")];
+        let result = |id: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "screenshot".into(),
+                content: vec![ContentBlock::Image { data: "AAAA".into(), mime_type: "image/png".into() }],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+                duration_ms: None,
+            })
+        };
+        let ctx = Context {
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("look"),
+                Message::Assistant(assistant),
+                result("a"),
+                result("b"),
+                Message::user_text("and?"),
+            ],
+            tools: vec![],
+        };
+        let body = build_request(&model, &ctx, &StreamOptions::default());
+        let contents = body["contents"].as_array().unwrap();
+        let roles: Vec<&str> = contents.iter().map(|c| c["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "model", "user"], "turns alternate");
+        let parts = contents[2]["parts"].as_array().unwrap();
+        let kinds: Vec<&str> = parts
+            .iter()
+            .map(|p| {
+                if p.get("functionResponse").is_some() {
+                    "response"
+                } else if p.get("inlineData").is_some() {
+                    "image"
+                } else {
+                    "text"
+                }
+            })
+            .collect();
+        assert_eq!(kinds, ["response", "response", "text", "image", "text", "image", "text"]);
+        assert!(parts[0]["functionResponse"].get("parts").is_none(), "no images inside a response before Gemini 3");
+        assert_eq!(parts[6]["text"], "and?");
     }
 
     #[test]

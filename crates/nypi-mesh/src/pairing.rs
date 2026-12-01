@@ -107,7 +107,9 @@ fn devices_folder(paths: &Paths) -> std::path::PathBuf {
 impl Devices {
     /// This process's handle on `paths`' devices folder, to wait on its changes.
     pub fn of(paths: &Paths) -> std::sync::Arc<Devices> {
-        DEVICES.get_or_insert_with(devices_folder(paths), || Devices {
+        // Keyed by the folder's real path: two spellings of one home (a symlink, `..`) must take
+        // one turn and wake one set of waiters.
+        DEVICES.get_or_insert_with(nypi_vault::home::real_path(&devices_folder(paths)), || Devices {
             turn: std::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
         })
@@ -392,14 +394,6 @@ impl JoinRequest {
             self.code
         )
     }
-
-    /// The record interfaces show (`join_request`).
-    pub fn record(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "join_request", "id": self.id, "kind": self.kind, "name": self.name, "system": self.system,
-            "from": self.from, "code": self.code, "expires": self.expires, "text": self.question(),
-        })
-    }
 }
 
 /// `devices/requests.json`: the requests, and the day's counts that limit them.
@@ -451,10 +445,13 @@ pub fn open_request(paths: &Paths, new: NewRequest) -> Result<JoinRequest, Refus
         if file.day != today {
             file = RequestsFile { requests: file.requests, day: today, ..Default::default() };
         }
-        file.requests.retain(|request| request.live(now) && request.answer.is_none());
+        // An answered request stays until its joiner takes the answer (`forget_request`) or it
+        // expires: dropping it here would leave a machine or browser waiting on an answer the
+        // user gave. Only the unanswered ones are waiting on the user.
+        file.requests.retain(|request| request.live(now));
         let address = address_of(&new.from);
         let from_here = file.per_address.get(&address).copied().unwrap_or(0);
-        let full = file.requests.len() >= MAX_WAITING;
+        let full = file.requests.iter().filter(|request| request.answer.is_none()).count() >= MAX_WAITING;
         let over = from_here >= MAX_PER_ADDRESS || file.total >= MAX_PER_DAY;
         if full || over {
             let tell_user = over && !file.told;
@@ -960,6 +957,45 @@ mod tests {
         };
         assert!(last.reason.contains("today"), "{last:?}");
         assert_eq!(n, 30 - 10 - 3 + 1, "thirty requests in all today");
+    }
+
+    /// An answered request stays on the file until its joiner takes the answer, however many
+    /// new requests come meanwhile, and only the unanswered ones count toward the waiting limit
+    /// (decision D131).
+    #[test]
+    fn an_answered_request_waits_for_its_joiner_and_does_not_count_as_waiting() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let first = open_request(&paths, new("203.0.113.8:5000", "111111")).unwrap();
+        answer(&paths, "111111", JoinAnswer::Admit { trust: Trust::Personal }).unwrap();
+        for (n, code) in ["222222", "333333", "444444"].into_iter().enumerate() {
+            open_request(&paths, new(&format!("203.0.113.{}:1", 20 + n), code)).unwrap();
+        }
+        assert_eq!(
+            request(&paths, &first.id).unwrap().answer,
+            Some(JoinAnswer::Admit { trust: Trust::Personal }),
+            "the joiner still finds its answer"
+        );
+        assert_eq!(pending(&paths).len(), 3);
+        let full = open_request(&paths, new("203.0.113.40:1", "555555")).unwrap_err();
+        assert!(full.reason.contains("waiting"), "{full:?}");
+        forget_request(&paths, &first.id);
+        assert!(request(&paths, &first.id).is_none(), "gone once taken");
+    }
+
+    /// One handle for one devices folder, however its home is spelled.
+    #[test]
+    fn devices_of_one_folder_is_one_handle_for_every_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        let plain = Paths { home: home.path().to_path_buf() };
+        let roundabout = Paths { home: home.path().join("sub/..") };
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(home.path(), &link).unwrap();
+        let linked = Paths { home: link };
+        let one = Devices::of(&plain);
+        assert!(std::sync::Arc::ptr_eq(&one, &Devices::of(&roundabout)));
+        assert!(std::sync::Arc::ptr_eq(&one, &Devices::of(&linked)));
     }
 
     #[test]

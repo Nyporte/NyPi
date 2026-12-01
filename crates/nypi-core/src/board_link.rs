@@ -177,7 +177,7 @@ impl Desk {
     /// receiver while the board holds the desk. None when another board of this process holds it.
     pub fn open(home: &Path) -> Option<(Arc<Desk>, mpsc::Receiver<Report>)> {
         let mut opened = None;
-        let desk = DESKS.get_or_insert_with(home.to_path_buf(), || {
+        let desk = DESKS.get_or_insert_with(nypi_vault::home::real_path(home), || {
             let (reports, receiver) = mpsc::channel(QUEUE);
             opened = Some(receiver);
             Desk { reports, viewed: Arc::default(), next: AtomicU64::new(0), dropped: AtomicU64::new(0) }
@@ -187,7 +187,8 @@ impl Desk {
 
     /// The desk of `home`, when a board of this process holds it.
     pub fn of(home: &Path) -> Option<Arc<Desk>> {
-        DESKS.find(|open| open == home).filter(|desk| !desk.reports.is_closed())
+        let home = nypi_vault::home::real_path(home);
+        DESKS.find(|open| *open == home).filter(|desk| !desk.reports.is_closed())
     }
 
     /// The flag that says whether someone has the board's live stream open, shared.
@@ -236,7 +237,13 @@ impl Desk {
 /// D122). Never waits: dropped when the board's queue is full (its next look finds the record).
 /// Nothing when no board of this process holds that home.
 pub fn committed(written: &Path, log: CommittedLog, ids: Vec<String>) {
-    if let Some(desk) = DESKS.find(|home| written.starts_with(home)) {
+    // Desks are keyed by the home's real path (`/private/var/…` on macOS for `/var/…`), so a path
+    // that does not match as written is resolved the same way before it is given up on.
+    let desk = DESKS.find(|home| written.starts_with(home)).or_else(|| {
+        let written = nypi_vault::home::real_path(written);
+        DESKS.find(|home| written.starts_with(home))
+    });
+    if let Some(desk) = desk {
         desk.send(Report::Committed { log, ids });
     }
 }
@@ -617,6 +624,27 @@ mod tests {
         .unwrap()
     }
 
+    /// The next report, failing the test instead of hanging when none comes.
+    async fn next(reports: &mut mpsc::Receiver<Report>) -> Option<Report> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), reports.recv()).await.expect("a report within 10 s")
+    }
+
+    /// A desk is the home's whatever way it is named: a record written under a link to the home
+    /// (or under `/var` for `/private/var` on macOS) reaches the board that opened it by the other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_written_under_another_spelling_of_the_home_reaches_its_board() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let linked = base.path().join("linked");
+        std::os::unix::fs::symlink(&home, &linked).unwrap();
+        let (_desk, mut reports) = Desk::open(&linked).unwrap();
+        assert!(Desk::of(&home).is_some(), "one desk for both spellings");
+        committed(&home.join("stores/decisions.jsonl"), CommittedLog::Decision, Vec::new());
+        assert!(matches!(next(&mut reports).await, Some(Report::Committed { log: CommittedLog::Decision, .. })));
+    }
+
     /// Without a board in the process a runtime has no link; with one, it joins, reports, and
     /// leaves, and a hint of what a plane wrote reaches the board of that home only.
     #[tokio::test]
@@ -627,16 +655,16 @@ mod tests {
         assert!(Desk::open(home.path()).is_none(), "one board per home in a process");
         let only = runtime(home.path());
         let link = only.board_link().expect("a board holds the desk");
-        let Some(Report::Joined { run, control, .. }) = reports.recv().await else { panic!("a join first") };
+        let Some(Report::Joined { run, control, .. }) = next(&mut reports).await else { panic!("a join first") };
         assert_eq!(run, 1);
         assert!(control.upgrade().is_some());
         committed(&home.path().join("chat/turns.jsonl"), CommittedLog::ChatTurn, Vec::new());
         let elsewhere = tempfile::tempdir().unwrap();
         committed(&elsewhere.path().join("chat/turns.jsonl"), CommittedLog::ChatTurn, Vec::new());
-        assert!(matches!(reports.recv().await, Some(Report::Committed { log: CommittedLog::ChatTurn, .. })));
+        assert!(matches!(next(&mut reports).await, Some(Report::Committed { log: CommittedLog::ChatTurn, .. })));
         drop((link, only));
         loop {
-            match reports.recv().await {
+            match next(&mut reports).await {
                 Some(Report::Left { run: 1 }) => break,
                 Some(_) => continue,
                 None => panic!("the runtime's leaving is told"),

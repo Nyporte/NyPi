@@ -365,19 +365,26 @@ impl Place {
     }
 
     /// The node a coding harness for a run at `focus` runs on, the folder there, and the target
-    /// its own actions are judged against (None: this computer, judged as the place's own folder
-    /// is). For a harness on another device, the folder is the focus's.
+    /// its own actions are judged against (None: the place's own folder on this computer). A
+    /// harness in another folder here is judged against that folder (its relative paths are its
+    /// working directory's), one on another device against that device's home and folder.
     pub fn node_for(&self, focus: Option<&Focus>) -> Result<HarnessSite, String> {
         let device = focus.and_then(|focus| focus.device.as_deref());
         let route = self.route(focus, device)?;
         let name = route.node.report().identity.name;
         let here = self.here_name();
         let remote = here.as_deref() != Some(name.as_str()) && !(self.local && Arc::ptr_eq(&route.node, &self.node));
-        let target = remote.then(|| CallTarget {
-            device: Some(name.clone()),
-            home: route.node.report().identity.home.map(PathBuf::from),
-            folder: PathBuf::from(&route.folder),
-        });
+        let target = match remote {
+            true => Some(CallTarget {
+                device: Some(name.clone()),
+                home: route.node.report().identity.home.map(PathBuf::from),
+                folder: PathBuf::from(&route.folder),
+            }),
+            false if !(self.local && route.folder == self.folder) => {
+                Some(CallTarget { device: None, home: None, folder: PathBuf::from(&route.folder) })
+            }
+            false => None,
+        };
         Ok(HarnessSite { node: route.node, folder: route.folder, target })
     }
 
@@ -775,6 +782,22 @@ mod tests {
     fn context(cancel: CancellationToken) -> (ToolContext, mpsc::UnboundedReceiver<AgentEvent>) {
         let (sink, events) = mpsc::unbounded_channel();
         (ToolContext::new("t1".into(), "ls".into(), cancel, sink), events)
+    }
+
+    /// A coding harness here in another folder than the place's own carries that folder as its
+    /// target, so its actions are judged against its working directory; at the place's own
+    /// folder it needs none.
+    #[test]
+    fn a_harness_in_another_folder_here_is_judged_at_that_folder() {
+        let task = Arc::new(Mutex::new(None));
+        let place = Place::local(Path::new("/site"), Arc::new(Node::this_computer()), task);
+        let own = place.node_for(None).unwrap();
+        assert_eq!((own.folder.as_str(), own.target), ("/site", None));
+        let own = place.node_for(Some(&Focus { device: None, folder: "/site".into() })).unwrap();
+        assert_eq!(own.target, None);
+        let other = place.node_for(Some(&Focus { device: None, folder: "/elsewhere".into() })).unwrap();
+        assert_eq!(other.folder, "/elsewhere");
+        assert_eq!(other.target, Some(CallTarget { device: None, home: None, folder: "/elsewhere".into() }));
     }
 
     #[tokio::test]

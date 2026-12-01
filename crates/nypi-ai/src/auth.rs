@@ -133,6 +133,34 @@ struct EnvFiles {
 
 static ENV_FILES: Mutex<Option<EnvFiles>> = Mutex::new(None);
 
+/// The key a home or a file is kept under: the path as it is really reached, symlinks followed,
+/// so `~/.nypi` named through a link and by its target is one entry. This is the meaning of
+/// `nypi_vault::home::real_path`, which every other table keyed by a path uses; `nypi-ai` sits
+/// below `nypi-vault` and cannot call it, so the part that exists is resolved by the system and
+/// the part that does not is kept as spelled.
+fn path_key(path: &Path) -> PathBuf {
+    let absolute = if path.is_relative() {
+        std::env::current_dir().map(|dir| dir.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(existing) {
+            resolved.extend(missing.iter().rev());
+            return resolved;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
 fn with_env_files<R>(look: impl FnOnce(&mut EnvFiles) -> R) -> R {
     let mut table = ENV_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     look(table.get_or_insert_with(EnvFiles::default))
@@ -143,22 +171,24 @@ fn with_env_files<R>(look: impl FnOnce(&mut EnvFiles) -> R) -> R {
 /// only those that exist.
 pub fn use_env_files(home: &Path, files: impl IntoIterator<Item = PathBuf>) {
     let files: Vec<PathBuf> = files.into_iter().collect();
+    let home = path_key(home);
     with_env_files(|table| {
         table.homes.retain(|kept, _| kept.exists());
-        let kept = table.homes.entry(home.to_path_buf()).or_default();
+        let kept = table.homes.entry(home.clone()).or_default();
         let same = kept.len() == files.len() && kept.iter().zip(&files).all(|((path, _), file)| path == file);
         if !same {
             *kept = files.into_iter().map(|path| (path, EnvFile { stamp: None, values: HashMap::new() })).collect();
         }
-        table.latest = Some(home.to_path_buf());
+        table.latest = Some(home);
     });
 }
 
 /// A value from the env files of `home` (None: those of the home that named its files last),
 /// each read again if it changed.
 fn from_env_files(home: Option<&Path>, name: &str) -> Option<String> {
+    let home = home.map(path_key);
     with_env_files(|table| {
-        let home = home.map(Path::to_path_buf).or_else(|| table.latest.clone())?;
+        let home = home.or_else(|| table.latest.clone())?;
         let files = table.homes.get_mut(&home)?;
         files.iter_mut().find_map(|(path, file)| {
             file.refreshed(path);
@@ -192,6 +222,7 @@ const KEPT_AUTH_FILES: usize = 16;
 
 /// The `{ "provider": "key" }` map of `auth_file`, parsed again only when it changed.
 fn auth_map(auth_file: &Path) -> Arc<BTreeMap<String, String>> {
+    let auth_file = &path_key(auth_file);
     let stamp = stamp_of(auth_file);
     let mut table = AUTH_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let table = table.get_or_insert_with(HashMap::new);
@@ -298,5 +329,22 @@ mod tests {
         let snapshot = auth(&one);
         assert_eq!(snapshot.provider_key("nypi-test-provider").as_deref(), Some("from-auth"));
         assert_eq!(auth(&two).provider_key("nypi-test-provider"), None);
+    }
+
+    /// A home named through a symlink and by its target is one home: its env files are found
+    /// whichever way a lookup names it.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_named_through_a_link_is_the_same_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let var = "NYPI_TEST_AUTH_LINKED_HOME_KEY";
+        std::fs::write(home.join(".env"), format!("{var}=linked\n")).unwrap();
+        use_env_files(&link, [home.join(".env")]);
+        assert_eq!(AuthSnapshot::read(&home.join("auth.json")).env(var).as_deref(), Some("linked"));
+        assert_eq!(path_key(&link.join("missing/auth.json")), path_key(&home).join("missing/auth.json"));
     }
 }

@@ -152,6 +152,9 @@ struct Harness {
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
     /// The device the place is on, when it is not this computer.
     device: Option<String>,
+    /// The hub's flag for a move, as the runtime holds it now: `share_handover` changes it after
+    /// the runtime is made, and a delegation reads it when it starts.
+    handing_over: Arc<Mutex<HandingOver>>,
 }
 
 /// What an engine is fitted with on the harness: its tools, where they run, and the parts of
@@ -203,7 +206,8 @@ impl Runtime {
         root: &std::path::Path,
         embeddings: Option<Arc<nypi_ai::embeddings::Embeddings>>,
     ) -> Result<Arc<nypi_vault::store::VaultStore>, nypi_vault::vault::VaultError> {
-        let key = (root.to_path_buf(), embeddings.is_some());
+        // By the root's real path: two spellings of one vault are one store, never two indexes.
+        let key = (nypi_vault::home::real_path(root), embeddings.is_some());
         OPEN_VAULTS.get_or_try_insert_with(key, || {
             nypi_vault::store::VaultStore::open(root, embeddings.as_ref().map(crate::embedding::for_stores))
         })
@@ -217,7 +221,7 @@ static OPEN_VAULTS: crate::shared::SharedByKey<(PathBuf, bool), nypi_vault::stor
 /// Whether a runtime of this process holds the vault at `root` open now.
 #[cfg(test)]
 pub(super) fn vault_held(root: &std::path::Path, embedded: bool) -> bool {
-    OPEN_VAULTS.holds(&(root.to_path_buf(), embedded))
+    OPEN_VAULTS.holds(&(nypi_vault::home::real_path(root), embedded))
 }
 
 /// When the files that make a folder's configuration last changed: the trust store, the
@@ -405,6 +409,7 @@ impl Harness {
             task: Arc::new(Mutex::new(None)),
             citations,
             device,
+            handing_over: Arc::new(Mutex::new(options.handing_over.clone().unwrap_or_default())),
         })
     }
 
@@ -694,6 +699,10 @@ impl Fitting {
                 model: harness.model.reference(),
                 bus: harness.bus.clone(),
                 place: place.is_routed().then(|| place.clone()),
+                registry: harness.registry.clone(),
+                live_settings: harness.live_settings.clone(),
+                harness_host: options.harness_host.clone(),
+                handing_over: harness.handing_over.clone(),
             });
             delegate_tool = Some(tool.clone());
             if !specialists.is_empty() {
@@ -749,6 +758,7 @@ impl Runtime {
             task,
             citations,
             device,
+            handing_over,
             ..
         } = harness;
         let task_observer =
@@ -797,9 +807,11 @@ impl Runtime {
             .clone()
             .or_else(|| std::env::var(crate::ledger::PARENT_TASK_ENV).ok().filter(|v| !v.is_empty()).map(TaskId));
         // The portrait is of the user, so only the agent the user talks to keeps it, not a
-        // specialist working on a delegated task.
+        // specialist working on a delegated task or a pool task's runtime beside it (each would
+        // hear the user's messages on the bus and look at them again).
         let portrait = (parent_task.is_none()
             && options.agent_name.is_none()
+            && !options.beside
             && settings.portrait.mode != crate::portrait::PortraitMode::Off)
             .then(|| {
                 let model = settings
@@ -836,6 +848,7 @@ impl Runtime {
         let owner = settings.agent_name.to_lowercase();
         let folder_seen = folder_fingerprint(&paths, &cwd);
         let engine = options.engine;
+        let flag = handing_over.lock().unwrap().clone();
         let mut runtime = Runtime {
             agent: Agent::new(config, restored),
             driver: Driver::Model,
@@ -866,7 +879,8 @@ impl Runtime {
             folder_seen,
             live_settings,
             live_cursor: Default::default(),
-            handing_over: options.handing_over.clone().unwrap_or_default(),
+            handing_over: flag,
+            shared_handover: handing_over,
             citations,
             reflections: Vec::new(),
             valve: fitting.valve,
@@ -992,10 +1006,13 @@ mod tests {
         assert!(acp.connect_mcp().await.is_empty(), "no server is started for an agent");
         assert_eq!(model.connect_mcp().await.len(), 1, "the model's runtime tries the configured server");
 
-        // A task's model runtime is the model's whole fitting, on the same shared catalog.
+        // A task's model runtime is the model's whole fitting, on the same shared catalog; the
+        // portrait stays the conversation's.
         let task = Runtime::new(beside).unwrap();
         assert_eq!(task.engine(), Engine::Model);
         assert!(task.registry.shares_catalog(&model.registry));
+        assert!(model.portrait.is_some(), "the conversation's runtime keeps the portrait");
+        assert!(task.portrait.is_none() && acp.portrait.is_none(), "a pool task's keeps none");
         assert!(made(&task).iter().any(|name| name == "memory"));
     }
 

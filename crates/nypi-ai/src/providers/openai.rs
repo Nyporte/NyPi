@@ -52,8 +52,18 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
     }
 }
 
+/// Whether `base_url` names a server on this machine (a local model needs no key): its host as
+/// the URL parses it, so `http://localhost.example.com` or a path holding `://127.0.0.1` is not.
 fn is_local(base_url: &str) -> bool {
-    ["://localhost", "://127.0.0.1", "://[::1]", "://0.0.0.0"].iter().any(|host| base_url.contains(host))
+    let Ok(url) = reqwest::Url::parse(base_url) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => false,
+    }
 }
 
 #[derive(Default)]
@@ -393,5 +403,28 @@ mod tests {
         assert_eq!(in_place["messages"][0]["content"], "<goals>a</goals>", "the head stays as cached");
         assert_eq!(in_place["messages"][2]["content"], "Updated system prompt section \"goals\":\n\n<goals>b</goals>");
         assert_eq!(in_place["messages"][3]["role"], "user");
+    }
+
+    #[test]
+    fn local_is_decided_by_the_parsed_host() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.0.0.2/v1",
+            "http://[::1]:1234",
+            "http://0.0.0.0:8000",
+        ] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in [
+            "http://localhost.evil.example.com",
+            "https://api.example.com/v1?next=http://127.0.0.1",
+            "https://api.example.com/://localhost",
+            "http://user@api.example.com",
+            "not a url",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
     }
 }

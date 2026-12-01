@@ -36,8 +36,9 @@ const OVERFLOW: &[&str] = &[
     r"context[_ ]length[_ ]exceeded",
     r"too many tokens",
     r"token limit exceeded",
-    // HTTP 413 is a request-size overflow whatever the body says: Pi's SDK prefixes, and NyPi's.
-    r"^(?:[\w -]+ API error \(413\):|413(?:\s|:|$)|HTTP 413:)",
+    // HTTP 413 is a request-size overflow whatever the body says: Pi's SDK prefixes, and NyPi's,
+    // which may carry the server's wait (`HTTP 413 (retry after 2000 ms):`, retry.rs, D126).
+    r"^(?:[\w -]+ API error \(413\):|413(?:\s|:|$)|HTTP 413(?: \(retry after \d+ ms\))?:)",
 ];
 
 /// Errors that match an overflow pattern by accident, such as Bedrock's "Too many tokens, please
@@ -45,7 +46,8 @@ const OVERFLOW: &[&str] = &[
 const NOT_OVERFLOW: &[&str] = &[r"^(?:Throttling error|Service unavailable):", r"rate limit", r"too many requests"];
 
 /// Cerebras answers an oversized request with a 400 or 413 and no body.
-const CEREBRAS_BODYLESS: &str = r"^(?:4(?:00|13)\s*(?:status code)?\s*\(no body\)|HTTP 4(?:00|13):\s*$)";
+const CEREBRAS_BODYLESS: &str =
+    r"^(?:4(?:00|13)\s*(?:status code)?\s*\(no body\)|HTTP 4(?:00|13)(?: \(retry after \d+ ms\))?:\s*$)";
 
 fn pattern(cell: &'static OnceLock<Regex>, alternatives: &[&str]) -> &'static Regex {
     cell.get_or_init(|| Regex::new(&format!("(?i){}", alternatives.join("|"))).expect("overflow patterns compile"))
@@ -136,6 +138,23 @@ mod tests {
         let mut cerebras = failed("HTTP 400: ");
         assert!(!is_context_overflow(&cerebras, None));
         cerebras.provider = "cerebras".into();
+        assert!(is_context_overflow(&cerebras, None));
+    }
+
+    /// A server's wait is put between the status and the body (retry.rs, decision D126); the
+    /// status still decides.
+    #[test]
+    fn a_server_wait_in_the_prefix_keeps_413_an_overflow() {
+        assert!(is_context_overflow(&failed("HTTP 413 (retry after 2000 ms): {\"error\":\"payload\"}"), None));
+        assert!(!is_context_overflow(
+            &failed("HTTP 429 (retry after 2000 ms): rate limit reached: too many tokens per minute"),
+            None
+        ));
+        let mut cerebras = failed("HTTP 400 (retry after 500 ms): ");
+        assert!(!is_context_overflow(&cerebras, None), "a bodiless 400 is Cerebras's alone");
+        cerebras.provider = "cerebras".into();
+        assert!(is_context_overflow(&cerebras, None));
+        cerebras.error_message = Some("HTTP 413 (retry after 500 ms):".into());
         assert!(is_context_overflow(&cerebras, None));
     }
 

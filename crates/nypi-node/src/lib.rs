@@ -126,11 +126,15 @@ impl NodeLink for Node {
 
 /// An ACP session a link carries, as the node keeps it: from before its harness starts, so a
 /// close that comes meanwhile is not lost (decision D111).
+/// `serial` tells one opening of a session id from a later one under the same id, so the task
+/// carrying a replaced session never takes its successor's entry away.
 pub(crate) enum ActiveAcp {
     Opening {
+        serial: u64,
         stop: CancellationToken,
     },
     Running {
+        serial: u64,
         tx_lines: mpsc::UnboundedSender<String>,
         tx_fabric: mpsc::UnboundedSender<FabricReply>,
         stop: CancellationToken,
@@ -141,8 +145,29 @@ impl ActiveAcp {
     /// Ends the session: its harness is stopped.
     pub(crate) fn stop(&self) -> &CancellationToken {
         match self {
-            ActiveAcp::Opening { stop } | ActiveAcp::Running { stop, .. } => stop,
+            ActiveAcp::Opening { stop, .. } | ActiveAcp::Running { stop, .. } => stop,
         }
+    }
+
+    pub(crate) fn serial(&self) -> u64 {
+        match self {
+            ActiveAcp::Opening { serial, .. } | ActiveAcp::Running { serial, .. } => *serial,
+        }
+    }
+}
+
+/// A call's place in `Node::running`, taken out when the call ends or is dropped.
+struct Running<'a> {
+    node: &'a Node,
+    id: &'a str,
+    cancel: CancellationToken,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        // What a dropped call's tool spawned is told to stop as well.
+        self.cancel.cancel();
+        self.node.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(self.id);
     }
 }
 
@@ -344,7 +369,12 @@ impl Node {
                 let _ = events.send(result);
                 return;
             }
-            return refuse("this call was already taken; a call is carried out at most once".into());
+            // Still running, or ended and acknowledged: refused, but not journaled as this id's
+            // last word, which would stand for a run still under way (or come back as an
+            // unacknowledged result of one the hub already has).
+            let reason = "this call was already taken; a call is carried out at most once".to_string();
+            let _ = events.send(FromNode::Refused { id: call.id.clone(), reason });
+            return;
         }
         let Some(tool) = self.tool(&call.tool) else {
             return refuse(format!("{} is not a tool of {}", call.tool, self.identity.name));
@@ -354,11 +384,14 @@ impl Node {
         }
         let cancel = CancellationToken::new();
         self.running.lock().unwrap().insert(call.id.clone(), cancel.clone());
+        // Taken out however the call ends, the future dropped mid-run included, so the report
+        // never names a call nothing runs and `update` never waits on one.
+        let running = Running { node: self, id: &call.id, cancel: cancel.clone() };
         let _ = events.send(FromNode::Started { id: call.id.clone() });
         let context = CallContext { id: call.id.clone(), folder: call.folder.clone(), cancel, events: events.clone() };
         // The hub may not have known this tool's fix-ups (a newer node, a phone's own tool).
         let result = tool.run(tool.prepare(call.arguments.clone()), context).await;
-        self.running.lock().unwrap().remove(&call.id);
+        drop(running);
         last(FromNode::Finished { id: call.id.clone(), result });
     }
 
@@ -508,13 +541,60 @@ mod tests {
         );
     }
 
+    /// A call whose future is dropped mid-run (the hub's process gave up on it) leaves nothing
+    /// named as running.
+    #[tokio::test]
+    async fn a_call_dropped_mid_run_is_no_longer_running() {
+        let mut node = Node::this_computer();
+        node.register(Arc::new(Echo));
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let mut call = Box::pin(node.call(call("c-1", "echo", json!({ "wait": true })), events));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut call).await.is_err());
+        assert_eq!(heard.recv().await, Some(FromNode::Started { id: "c-1".into() }));
+        assert_eq!(node.report().running, ["c-1"]);
+        drop(call);
+        assert!(node.report().running.is_empty(), "the dropped call is let go");
+    }
+
+    /// The same id sent while its call still runs is refused, and the refusal is not journaled:
+    /// the run's own result is what the hub gets, once, and nothing stale is handed over later.
+    #[tokio::test]
+    async fn a_repeated_id_of_a_running_call_is_refused_without_a_journal_entry() {
+        let mut node = Node::this_computer();
+        node.register(Arc::new(Echo));
+        let node = Arc::new(node);
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let running = tokio::spawn({
+            let node = node.clone();
+            async move { node.call(call("c-1", "echo", json!({ "wait": true })), events).await }
+        });
+        assert_eq!(heard.recv().await, Some(FromNode::Started { id: "c-1".into() }));
+        let again = all(&node, call("c-1", "echo", json!({ "text": "twice" }))).await;
+        assert!(matches!(&again[..], [FromNode::Refused { reason, .. }] if reason.contains("at most once")));
+        assert!(node.unacknowledged().is_empty(), "no refusal stands as the call's result");
+        node.cancel("c-1");
+        running.await.unwrap();
+        assert_eq!(
+            node.unacknowledged(),
+            [FromNode::Finished { id: "c-1".into(), result: CallResult::error("cancelled") }]
+        );
+        // Acknowledged, then asked again: refused, and still nothing left to hand over.
+        node.ack("c-1");
+        let again = all(&node, call("c-1", "echo", json!({}))).await;
+        assert!(matches!(&again[..], [FromNode::Refused { .. }]));
+        assert!(node.unacknowledged().is_empty());
+    }
+
     /// An ACP session the node hosts is work under way: the report counts it, so the machine is
     /// not taken for idle and updated under a running harness.
     #[test]
     fn an_acp_session_counts_as_running() {
         let node = Node::this_computer();
         assert!(node.report().running.is_empty());
-        node.acp_sessions.lock().unwrap().insert("a-1".into(), ActiveAcp::Opening { stop: CancellationToken::new() });
+        node.acp_sessions
+            .lock()
+            .unwrap()
+            .insert("a-1".into(), ActiveAcp::Opening { serial: 1, stop: CancellationToken::new() });
         assert_eq!(node.report().running, ["acp:a-1"]);
         node.acp_sessions.lock().unwrap().remove("a-1");
         assert!(node.report().running.is_empty());

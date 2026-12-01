@@ -224,3 +224,30 @@ async fn a_resumed_campaign_task_still_sees_its_plan_and_workspace() {
     // What the resumed run was given is its own: nothing of it is left for the next run (D129).
     assert_eq!((runtime.workspace(), runtime.focus()), (None, None));
 }
+
+/// What the approval reviewer is told the task is (decision D131): the run's own prompt while it
+/// runs, a resumed run's too, and nothing once a run is over, so a later approval asked outside
+/// any run is never judged against an old task.
+#[tokio::test]
+async fn the_reviewers_task_context_is_the_runs_own_and_cleared_after() {
+    use std::sync::{Arc, Mutex, OnceLock};
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, id) = crashed_session(home.path(), work.path(), "deploy the site", true);
+    let inspector: Arc<OnceLock<Arc<nypi_core::inspector::Inspector>>> = Arc::default();
+    let during: Arc<Mutex<Vec<String>>> = Arc::default();
+    let faux = FauxProvider::answering({
+        let (inspector, during) = (inspector.clone(), during.clone());
+        move |_| {
+            during.lock().unwrap().push(inspector.get().unwrap().task_context());
+            Some(FauxResponse::text("Checked.\n\nDone: verified."))
+        }
+    });
+    let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::Open(path));
+    inspector.set(runtime.inspector()).ok().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    runtime.resume_task(&id, &tx).await.unwrap();
+    assert_eq!(runtime.inspector().task_context(), "", "kept after the resumed run");
+    runtime.prompt("count the files", &tx).await.unwrap();
+    assert_eq!(runtime.inspector().task_context(), "", "kept after the run");
+    assert_eq!(*during.lock().unwrap(), ["deploy the site", "count the files"]);
+}

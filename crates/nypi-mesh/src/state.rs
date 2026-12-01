@@ -10,8 +10,11 @@
 //! and `instance.json`.
 //!
 //! A copy is brought up to date by differences: an append-only `.jsonl` file by the bytes after
-//! the length the copy has, any other file whole when its length or SHA-256 differs, and files
-//! gone are deleted. The copy applies a batch only when every file checks out.
+//! the length the copy has (only when it is still the file the copy was made from: the same
+//! inode, ending where the copy ends in the same bytes, or a prefix with the copy's SHA-256), any
+//! other file whole when its length or SHA-256 differs, and files gone are deleted. The vault's
+//! index (`vault/.index.jsonl`) is rewritten whole, so it always goes whole. The copy applies a
+//! batch only when every file checks out.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -168,14 +171,37 @@ pub fn difference(paths: &Paths, settings: &MeshSettings, have: &Manifest) -> Ve
     difference_cached(paths, settings, have, &mut StateCache::default())
 }
 
-/// What the hub knew of a file when it last sent it (decision D99): its length and time, its
-/// SHA-256, and, for a log, the digest so far, so that a tail is hashed on from where it was.
+/// What the hub knew of a file when it last sent it (decision D99): its length, time, and inode,
+/// its SHA-256, and, for a log, the digest so far and its last bytes, so that a tail is hashed on
+/// from where it was, and only when the file still ends there in the same bytes.
 #[derive(Clone)]
 pub struct CachedFile {
     pub len: u64,
     pub modified: std::time::SystemTime,
     pub sha: String,
+    inode: u64,
     digest: Option<ring::digest::Context>,
+    /// The last bytes (up to `FINGERPRINT`) before `len`.
+    tail: Vec<u8>,
+}
+
+/// How much of a log's end is remembered, to tell an append from a file written anew.
+const FINGERPRINT: usize = 64;
+
+/// Whether a `.jsonl` file of the state only ever grows by appends. The vault's index is a log in
+/// form only: `VaultIndex::save` writes it whole, in sorted order, so a longer one is not an
+/// append to the shorter.
+fn append_only(path: &str) -> bool {
+    path.ends_with(".jsonl") && path.rsplit('/').next() != Some(nypi_vault::index::INDEX_FILE)
+}
+
+fn inode_of(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+fn fingerprint(bytes: &[u8]) -> Vec<u8> {
+    bytes[bytes.len().saturating_sub(FINGERPRINT)..].to_vec()
 }
 
 /// What the hub keeps between a copy's batches, so a batch reads only what changed.
@@ -197,14 +223,24 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The bytes of `file` from `offset` on.
-fn tail_of(file: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
+/// The bytes of `file` after `known.len`, when it is still the file `known` describes: the same
+/// inode, and the bytes just before `known.len` still the ones it ended in. None when it was
+/// replaced or written anew (then it is read whole).
+fn tail_of(file: &Path, known: &CachedFile) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut handle = std::fs::File::open(file)?;
-    handle.seek(SeekFrom::Start(offset))?;
-    let mut tail = Vec::new();
-    handle.read_to_end(&mut tail)?;
-    Ok(tail)
+    let mut handle = std::fs::File::open(file).ok()?;
+    let meta = handle.metadata().ok()?;
+    if inode_of(&meta) != known.inode || meta.len() < known.len {
+        return None;
+    }
+    let from = known.len - known.tail.len() as u64;
+    handle.seek(SeekFrom::Start(from)).ok()?;
+    let mut read = Vec::new();
+    handle.read_to_end(&mut read).ok()?;
+    if read.len() < known.tail.len() || read[..known.tail.len()] != known.tail[..] {
+        return None;
+    }
+    Some(read.split_off(known.tail.len()))
 }
 
 /// `difference`, with what the hub knew of each file from its last batch (decision D99): a file
@@ -226,7 +262,7 @@ pub fn difference_cached(
     for file in carried(paths, settings) {
         let Ok(meta) = std::fs::metadata(&file.source) else { continue };
         present.insert(file.path.clone());
-        let (len, modified) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+        let (len, modified, inode) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), inode_of(&meta));
         let held = have.files.get(&file.path);
         let known = cache.files.get(&file.source).cloned();
         let copy_has_known =
@@ -234,22 +270,33 @@ pub fn difference_cached(
         if let Some(known) = &known
             && known.len == len
             && known.modified == modified
+            && known.inode == inode
             && copy_has_known(known)
         {
             continue;
         }
-        if file.path.ends_with(".jsonl")
+        let log = append_only(&file.path);
+        if log
             && let Some(known) = known.as_ref().filter(|known| copy_has_known(known) && len > known.len)
             && let Some(mut digest) = known.digest.clone()
-            && let Ok(tail) = tail_of(&file.source, known.len)
+            && let Some(tail) = tail_of(&file.source, known)
         {
             cache.tail_reads += 1;
             digest.update(&tail);
             let sha = hex(digest.clone().finish().as_ref());
             let size = known.len + tail.len() as u64;
+            let mut last = known.tail.clone();
+            last.extend_from_slice(&tail);
             cache.files.insert(
                 file.source.clone(),
-                CachedFile { len: size, modified, sha: sha.clone(), digest: Some(digest) },
+                CachedFile {
+                    len: size,
+                    modified,
+                    sha: sha.clone(),
+                    inode,
+                    digest: Some(digest),
+                    tail: fingerprint(&last),
+                },
             );
             put(&mut pieces, &file.path, Change::Append { offset: known.len }, size, sha, tail);
             continue;
@@ -258,10 +305,16 @@ pub fn difference_cached(
         cache.whole_reads += 1;
         let (sha, digest) = hash(&bytes);
         let size = bytes.len() as u64;
-        let log = file.path.ends_with(".jsonl");
         cache.files.insert(
             file.source.clone(),
-            CachedFile { len: size, modified, sha: sha.clone(), digest: log.then_some(digest) },
+            CachedFile {
+                len: size,
+                modified,
+                sha: sha.clone(),
+                inode,
+                digest: log.then_some(digest),
+                tail: if log { fingerprint(&bytes) } else { Vec::new() },
+            },
         );
         if held.is_some_and(|held| held.size == size && held.sha == sha) {
             continue;
@@ -342,9 +395,7 @@ impl Standby {
     /// Written whole and renamed, so the copy always has a manifest to read.
     fn save(&self, manifest: &Manifest) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
-        let draft = self.root.join("manifest.json.draft");
-        nypi_node::identity::write_private(&draft, &serde_json::to_vec_pretty(manifest)?)?;
-        std::fs::rename(draft, self.root.join("manifest.json"))
+        nypi_vault::atomic::write_private(&self.root.join("manifest.json"), &serde_json::to_vec_pretty(manifest)?)
     }
 
     pub fn exists(&self) -> bool {
@@ -399,10 +450,11 @@ impl Standby {
                         let mut handle =
                             std::fs::OpenOptions::new().append(true).open(&file).map_err(|e| e.to_string())?;
                         handle.write_all(&bytes).map_err(|e| e.to_string())?;
+                        // The manifest written next says the copy has these bytes: they are on
+                        // disk before it does.
+                        handle.sync_data().map_err(|e| e.to_string())?;
                     } else {
-                        let draft = file.with_extension("standby-tmp");
-                        nypi_node::identity::write_private(&draft, &bytes).map_err(|e| e.to_string())?;
-                        std::fs::rename(&draft, &file).map_err(|e| e.to_string())?;
+                        nypi_vault::atomic::write_private(&file, &bytes).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -476,7 +528,7 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
             }
         }
         settings["envFiles"] = serde_json::json!(env_files);
-        std::fs::write(paths.settings(), serde_json::to_vec_pretty(&settings)?)?;
+        nypi_vault::atomic::write(&paths.settings(), &serde_json::to_vec_pretty(&settings)?)?;
     }
     if let Some(key) = std::fs::read_to_string(standby.root.join("master.key"))
         .ok()
@@ -484,7 +536,6 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
     {
         nypi_vault::secrets::install_master_key(&paths.home, &key)?;
     }
-    standby.forget();
     let instance = crate::instance::Instance {
         mode: crate::instance::Mode::Hub,
         epoch,
@@ -493,7 +544,10 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
         down: false,
         ..own
     };
+    // The machine says it is the hub before the copy it became one from is gone: a crash between
+    // the two leaves a hub with a stale standby folder, never a node whose copy was spent.
     instance.save(paths)?;
+    standby.forget();
     Ok(instance)
 }
 
@@ -662,6 +716,73 @@ mod tests {
             "{\"a\":1}\n{\"b\":2}\n"
         );
         assert!(difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache).is_empty());
+    }
+
+    /// A log written anew in place, longer than before (decision D131): its first bytes are not
+    /// the copy's, so it goes whole, never as a bogus tail that checks out against the cache's
+    /// digest, and the copy ends byte for byte as the hub's file.
+    #[test]
+    fn a_log_rewritten_whole_and_longer_is_sent_whole() {
+        let (_home, paths) = hub_home();
+        let (_node, node) = hub_home();
+        let standby = Standby::at(&node);
+        write(&paths, "stores/x.jsonl", "{\"b\":2}\n");
+        let mut cache = StateCache::default();
+        standby.apply(1, difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache)).unwrap();
+
+        // The same inode (truncated and written), sorted anew and longer.
+        let rewritten = "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n";
+        write(&paths, "stores/x.jsonl", rewritten);
+        let pieces = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
+        let entry = &pieces.iter().find(|piece| piece.entry.path == "stores/x.jsonl").unwrap().entry;
+        assert_eq!(entry.change, Change::Whole, "not a tail of the old file");
+        assert_eq!(entry.sha, sha(rewritten.as_bytes()));
+        assert_eq!(cache.tail_reads, 0);
+        standby.apply(1, pieces).unwrap();
+        assert_eq!(std::fs::read_to_string(node.standby().join("home/stores/x.jsonl")).unwrap(), rewritten);
+
+        // And the cache now describes the new file: a real append after it is a tail again.
+        let mut log = std::fs::OpenOptions::new().append(true).open(paths.home.join("stores/x.jsonl")).unwrap();
+        log.write_all(b"{\"d\":4}\n").unwrap();
+        drop(log);
+        let pieces = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
+        assert_eq!(pieces[0].entry.change, Change::Append { offset: rewritten.len() as u64 });
+        standby.apply(1, pieces).unwrap();
+        assert_eq!(
+            std::fs::read(node.standby().join("home/stores/x.jsonl")).unwrap(),
+            std::fs::read(paths.home.join("stores/x.jsonl")).unwrap()
+        );
+    }
+
+    /// A log replaced by another file (a rename, as a whole-file write does) whose bytes at the
+    /// old end happen to match is not read as a tail of the old inode; and the vault's index,
+    /// rewritten whole by its saver, always goes whole even when it grew from the same start.
+    #[test]
+    fn a_replaced_log_and_the_vault_index_are_never_taken_as_appends() {
+        let (_home, paths) = hub_home();
+        let (_node, node) = hub_home();
+        let standby = Standby::at(&node);
+        // Longer than the bytes the cache remembers of its end, so only the inode tells.
+        let old = format!("{{\"a\":\"{}\"}}\n", "z".repeat(80));
+        write(&paths, "stores/y.jsonl", &old);
+        write(&paths, "vault/.index.jsonl", "{\"path\":\"a.md\"}\n");
+        let mut cache = StateCache::default();
+        standby.apply(1, difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache)).unwrap();
+
+        // A different file renamed into place: a different start, the same bytes at the old end.
+        let replaced = format!("{{\"b\":\"{}\"}}\n{{\"more\":1}}\n", "z".repeat(80));
+        assert_eq!(replaced.as_bytes()[old.len() - 64..old.len()], old.as_bytes()[old.len() - 64..]);
+        nypi_vault::atomic::write(&paths.home.join("stores/y.jsonl"), replaced.as_bytes()).unwrap();
+        let index = "{\"path\":\"a.md\"}\n{\"path\":\"b.md\"}\n";
+        nypi_vault::atomic::write(&paths.home.join("vault/.index.jsonl"), index.as_bytes()).unwrap();
+        let pieces = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
+        let change = |path: &str| pieces.iter().find(|piece| piece.entry.path == path).unwrap().entry.change.clone();
+        assert_eq!(change("stores/y.jsonl"), Change::Whole);
+        assert_eq!(change("vault/.index.jsonl"), Change::Whole, "the index is never appended to");
+        assert_eq!(cache.tail_reads, 0);
+        standby.apply(1, pieces).unwrap();
+        assert_eq!(std::fs::read_to_string(node.standby().join("home/stores/y.jsonl")).unwrap(), replaced);
+        assert_eq!(std::fs::read_to_string(node.standby().join("home/vault/.index.jsonl")).unwrap(), index);
     }
 
     /// Env files outside the hub's home land under `env/`, the settings name them there, the

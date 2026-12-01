@@ -86,9 +86,16 @@ impl<T: ProcessRecord> ProcessStatus<T> {
 
 /// Whether a process with this pid exists now (and may be another user's).
 pub fn process_alive(pid: u32) -> bool {
+    // `kill(0, _)` names the caller's own process group and a pid past `pid_t`'s range wraps
+    // negative (another group, or every process for -1): neither is one process, so neither is
+    // alive as a record's pid.
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
     // Signal 0 checks existence without delivering anything. EPERM means it exists but is not ours.
     // SAFETY: kill with signal 0 sends nothing; it only asks whether the pid exists.
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    let result = unsafe { libc::kill(pid, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
@@ -135,6 +142,21 @@ mod tests {
         fn pid(&self) -> u32 {
             self.pid
         }
+    }
+
+    /// Only a real, positive pid is a process: 0 (the caller's group) and a pid past `pid_t`
+    /// (wrapping negative) never are, and a pid nothing runs under is not either.
+    #[test]
+    fn only_a_positive_running_pid_is_alive() {
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(0));
+        assert!(!process_alive(u32::MAX));
+        assert!(!process_alive(i32::MAX as u32 + 1));
+        // A child that has exited and been reaped leaves its pid unused.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_alive(pid));
     }
 
     /// A record is written whole and private, changed from what this process wrote (not from the

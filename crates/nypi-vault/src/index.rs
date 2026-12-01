@@ -369,7 +369,8 @@ impl VaultIndex {
         near
     }
 
-    /// Write the fingerprints and vectors to the vault's index file, through a draft.
+    /// Write the fingerprints and vectors to the vault's index file, whole, through a draft of
+    /// its own (two saves at once never share one) and a rename.
     pub fn save(&self, vault: &Vault) -> std::io::Result<()> {
         let mut lines = Vec::new();
         for (path, print) in &self.prints {
@@ -381,9 +382,7 @@ impl VaultIndex {
             lines.push(serde_json::to_string(&Line::Chunk { id: id.clone(), vector: self.vectors[id].clone() })?);
         }
         let path = vault.root().join(INDEX_FILE);
-        let draft = vault.root().join(".index.jsonl.tmp");
-        std::fs::write(&draft, lines.join("\n") + "\n")?;
-        std::fs::rename(&draft, &path)
+        crate::atomic::write(&path, (lines.join("\n") + "\n").as_bytes())
     }
 
     /// The chunks that have no vector from `model` for their present text, at most `limit`:

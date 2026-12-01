@@ -272,7 +272,9 @@ pub const PIECE: usize = 16 * 1024;
 
 /// A WebSocket as a byte stream (decision D94): binary frames in, bytes out, and the other way.
 /// What runs over it (a TLS session) sees an ordinary connection. Pings are answered; a close,
-/// or the end of either side, ends the stream.
+/// or the end of either side, ends the stream. Dropping the stream ends both tasks: the writer
+/// sees the end of what it sends, and the reader, which may be waiting on a peer that says
+/// nothing, hears the writer go, so the socket is let go with them.
 pub fn into_stream<R, W>(mut reader: Reader<R>, mut writer: Writer<W>) -> tokio::io::DuplexStream
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -281,8 +283,17 @@ where
     let (ours, theirs) = tokio::io::duplex(4 * PIECE);
     let (mut from_us, mut to_us) = tokio::io::split(ours);
     let (pong, mut pongs) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // Dropped when the writing task ends, however it ends.
+    let (writing, mut written) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        while let Ok(Some(message)) = reader.next().await {
+        loop {
+            let message = tokio::select! {
+                next = reader.next() => match next {
+                    Ok(Some(message)) => message,
+                    _ => break,
+                },
+                _ = &mut written => break,
+            };
             match message {
                 Message::Binary(bytes) => {
                     if to_us.write_all(&bytes).await.is_err() {
@@ -299,6 +310,7 @@ where
         let _ = to_us.shutdown().await;
     });
     tokio::spawn(async move {
+        let _writing = writing;
         let mut buffer = vec![0u8; PIECE];
         loop {
             tokio::select! {
@@ -528,5 +540,24 @@ mod tests {
         let mut rest = Vec::new();
         server_stream.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty(), "the close ends the other side");
+    }
+
+    /// Dropping the stream lets the socket go even when the peer says nothing more: the reading
+    /// task, waiting on the peer, ends with the writing one (decision D131).
+    #[tokio::test]
+    async fn a_dropped_stream_lets_its_socket_go_with_a_silent_peer() {
+        let (ours, mut peer) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(ours);
+        let stream = into_stream(Reader::new(read), Writer::new(write, false));
+        drop(stream);
+        let gone = async {
+            loop {
+                if peer.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), gone).await.expect("the socket was let go");
     }
 }

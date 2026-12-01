@@ -983,3 +983,166 @@ async fn abort_stops_a_lookup_under_way() {
     let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
     assert!(turns.iter().all(|turn| turn.origin == "userSay"), "{turns:?}");
 }
+
+/// A lookup's reads are scrubbed before anything sees them (decision D131): a secret in the
+/// store, present in an ordinary file chat reads, reaches neither the lookup's model, nor the
+/// events streamed to the user and the board, nor what goes up to the Principal.
+#[tokio::test]
+async fn a_lookup_read_is_scrubbed_before_its_model_the_stream_and_the_principal() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off", "memory": { "embeddings": [] } }));
+    let secret = "sk-ledger-9914-private";
+    let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://ledger/key").unwrap(), secret).unwrap();
+    std::fs::write(work.path().join("notes.txt"), format!("ledger key: {secret}\nrenewal due in May")).unwrap();
+    let chat_model = FauxProvider::answering(|ctx| {
+        Some(if !in_lookup(ctx) {
+            FauxResponse::text("Let me read the notes.\n[[LOOKUP]]")
+        } else if tool_results(ctx) == 0 {
+            FauxResponse::tool_call("r1", "read", json!({ "path": "notes.txt" }))
+        } else {
+            FauxResponse::text("The notes say the renewal is due in May.\n[[PRINCIPAL]]")
+        })
+    });
+    let principal_model = FauxProvider::new(vec![FauxResponse::text("Noted.")]);
+    let runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+    let (chat, mut events) = chat_with(runtime, &chat_model, &principal_model);
+    chat.say("what do the notes say?");
+    let mut replies = 0;
+    let mut streamed = Vec::new();
+    while replies < 2 {
+        match next(&mut events).await {
+            ModuleEvent::Replied { .. } => replies += 1,
+            ModuleEvent::Chat { event: nypi_agent::AgentEvent::ToolExecutionEnd { output, .. } } => {
+                streamed.push(text_of(&output.content));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(streamed.len(), 1, "{streamed:?}");
+    assert!(streamed[0].contains("renewal due in May") && !streamed[0].contains(secret), "{streamed:?}");
+    assert!(streamed[0].contains("[REDACTED:cred://ledger/key]"), "{streamed:?}");
+
+    let requests = chat_model.requests();
+    let (read, failed) = result_of(&requests[2], "r1");
+    assert!(!failed && read.contains("renewal due in May"), "{read}");
+    assert!(!format!("{:?}", requests[2].messages).contains(secret), "the lookup's model read the secret");
+
+    let started = Instant::now();
+    while principal_model.requests().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the Principal was never woken");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let handed = first_said(&principal_model.requests()[0]);
+    assert!(handed.contains("- read:") && handed.contains("renewal due in May"), "{handed}");
+    assert!(!handed.contains(secret), "the Principal was handed the secret: {handed}");
+}
+
+/// `ChatHandle::abort()` stops the first reply under way (decision D131): what had begun to
+/// stream is taken back, the turn ends with no reply, and the partial reply is not kept in
+/// chat's history or read by the next turn's model.
+#[tokio::test]
+async fn abort_stops_the_first_reply_and_keeps_nothing_of_it() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let chat_model = FauxProvider::answering({
+        let held = held.clone();
+        move |ctx| {
+            Some(if last_said(ctx) == "write me an essay" {
+                FauxResponse {
+                    steps: vec![FauxStep::Text("Once upon a partial ".into()), FauxStep::Hold(held.clone())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else {
+                FauxResponse::text("Sure.")
+            })
+        }
+    });
+    let (chat, mut events) = chat_with(
+        runtime(home.path(), work.path(), &FauxProvider::new(vec![])),
+        &chat_model,
+        &FauxProvider::new(vec![]),
+    );
+    chat.say("write me an essay");
+    loop {
+        if piece(&next(&mut events).await).as_deref() == Some("Once upon a partial ") {
+            break;
+        }
+    }
+    chat.abort();
+    let mut cancelled = false;
+    loop {
+        match next(&mut events).await {
+            ModuleEvent::ChatCancelled => cancelled = true,
+            ModuleEvent::Replied { text, lookup, signalled, .. } => {
+                assert!(text.is_empty() && !lookup && !signalled, "{text:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(cancelled, "what had begun to show was taken back");
+    let history = home.path().join("chat").join(format!("{}.json", chat.worker().session_id()));
+    let kept: Vec<Message> = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+    assert!(!format!("{kept:?}").contains("Once upon a partial"), "{kept:?}");
+    chat.say("never mind");
+    assert_eq!(replied(&mut events).await, "Sure.");
+    let next_request = chat_model.requests().pop().unwrap();
+    assert!(!format!("{:?}", next_request.messages).contains("Once upon a partial"), "the model read the partial");
+    let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
+    assert!(turns.iter().any(|turn| turn.reply_text == "(stopped by the user)"), "{turns:?}");
+}
+
+/// An abort while chat phrases a stimulus (decision D131) stops it for good: what had begun to
+/// show is taken back, nothing is told as a reply, and nothing of it stays in chat's history.
+#[tokio::test]
+async fn abort_stops_a_stimulus_being_phrased() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "chat": { "review": "always" }, "sandbox": "off" }));
+    let worker_model = FauxProvider::new(vec![FauxResponse::text("Done: the thing is done.")]);
+    let held = Arc::new(tokio::sync::Notify::new());
+    let chat_model = FauxProvider::answering({
+        let held = held.clone();
+        move |ctx| {
+            let said = last_said(ctx);
+            Some(if said.starts_with("[The Principal asks you") {
+                FauxResponse {
+                    steps: vec![FauxStep::Text("The thing is half ".into()), FauxStep::Hold(held.clone())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else if said == "do the thing" {
+                FauxResponse::text("Started.\n[[PRINCIPAL]]")
+            } else {
+                FauxResponse::text("Okay.")
+            })
+        }
+    });
+    let (chat, mut events) =
+        chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_that_delegates());
+    chat.say("do the thing");
+    assert_eq!(replied(&mut events).await, "Started.");
+    loop {
+        if piece(&next(&mut events).await).as_deref() == Some("The thing is half ") {
+            break;
+        }
+    }
+    chat.abort();
+    loop {
+        match next(&mut events).await {
+            ModuleEvent::ChatCancelled => break,
+            ModuleEvent::Replied { stimulus: true, text, .. } => panic!("an aborted stimulus was told: {text:?}"),
+            _ => {}
+        }
+    }
+    chat.say("thanks");
+    assert_eq!(replied(&mut events).await, "Okay.");
+    let last = chat_model.requests().pop().unwrap();
+    let seen = format!("{:?}", last.messages);
+    assert!(!seen.contains("The thing is half") && !seen.contains("[The Principal asks you"), "{seen}");
+    let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
+    let stimulus = turns.iter().rev().find(|turn| turn.origin == "principalStimulus").unwrap();
+    assert_eq!(stimulus.reply_text, "(stopped by the user)");
+}

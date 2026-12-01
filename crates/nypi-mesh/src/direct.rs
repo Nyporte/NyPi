@@ -265,21 +265,106 @@ pub fn add_port_mapping(service: &str, port: u16, client: IpAddr) -> String {
     )
 }
 
+/// The longest answer taken from a router: a description is a few kilobytes.
+const MAX_ROUTER_ANSWER: usize = 256 * 1024;
+/// How long one exchange with the router may take, connection and answer together.
+const ROUTER_WAIT: Duration = Duration::from_secs(3);
+
+/// Where a UPnP URL points: `http://<private IPv4>[:port]/path`, the router's address and the
+/// path asked there. Anything else (a name, which a lookup could turn anywhere; HTTPS; loopback;
+/// a public address) is refused: an SSDP answer is anyone's on the LAN, and the mesh speaks
+/// only to a router on it.
+pub fn lan_url(url: &str) -> Option<(SocketAddr, String)> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], rest[at..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (authority, 80),
+    };
+    let ip: Ipv4Addr = host.parse().ok()?;
+    (ip.is_private() && port != 0).then(|| (SocketAddr::new(IpAddr::V4(ip), port), path))
+}
+
+/// An HTTP/1.1 exchange with the router at `at`: its status and its body (at most
+/// `MAX_ROUTER_ANSWER` bytes, plain or chunked). One request, no redirect followed, no proxy.
+async fn router_exchange(
+    at: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: &str,
+) -> Option<(u16, Vec<u8>)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let exchange = async {
+        let mut stream = tokio::net::TcpStream::connect(at).await.ok()?;
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let head = crate::ws::read_head(&mut reader, false).await.ok()??;
+        let limit = MAX_ROUTER_ANSWER as u64;
+        let mut answer = Vec::new();
+        if head.get("transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked")) {
+            loop {
+                let mut line = Vec::new();
+                (&mut reader).take(64).read_until(b'\n', &mut line).await.ok()?;
+                let size = String::from_utf8_lossy(&line);
+                let size = usize::from_str_radix(size.trim().split(';').next()?.trim(), 16).ok()?;
+                if size == 0 {
+                    break;
+                }
+                if answer.len().checked_add(size).is_none_or(|total| total > MAX_ROUTER_ANSWER) {
+                    return None;
+                }
+                let start = answer.len();
+                answer.resize(start + size + 2, 0);
+                reader.read_exact(&mut answer[start..]).await.ok()?;
+                answer.truncate(start + size);
+            }
+        } else if let Some(length) = head.get("content-length") {
+            let length: u64 = length.parse().ok()?;
+            if length > limit {
+                return None;
+            }
+            answer.resize(length as usize, 0);
+            reader.read_exact(&mut answer).await.ok()?;
+        } else {
+            (&mut reader).take(limit + 1).read_to_end(&mut answer).await.ok()?;
+            if answer.len() > MAX_ROUTER_ANSWER {
+                return None;
+            }
+        }
+        Some((head.status, answer))
+    };
+    tokio::time::timeout(ROUTER_WAIT, exchange).await.ok()?
+}
+
 /// Ask the router for `port` by UPnP-IGD, from this machine's address `client`.
 async fn upnp(port: u16, client: IpAddr) -> Option<u16> {
     let location = ssdp().await?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
-    let description = http.get(&location).send().await.ok()?.text().await.ok()?;
-    let (url, service) = control_url(&description, &location)?;
-    let answer = http
-        .post(url)
-        .header("Content-Type", "text/xml; charset=\"utf-8\"")
-        .header("SOAPAction", format!("\"{service}#AddPortMapping\""))
-        .body(add_port_mapping(&service, port, client))
-        .send()
-        .await
-        .ok()?;
-    answer.status().is_success().then_some(port)
+    let (router, path) = lan_url(&location)?;
+    let (status, description) = router_exchange(router, "GET", &path, &[], "").await?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let (url, service) = control_url(&String::from_utf8_lossy(&description), &location)?;
+    let (control, path) = lan_url(&url)?;
+    let headers = [
+        ("Content-Type", "text/xml; charset=\"utf-8\"".to_string()),
+        ("SOAPAction", format!("\"{service}#AddPortMapping\"")),
+    ];
+    let (status, _) =
+        router_exchange(control, "POST", &path, &headers, &add_port_mapping(&service, port, client)).await?;
+    (200..300).contains(&status).then_some(port)
 }
 
 /// Map `port` on the router, NAT-PMP first, then UPnP-IGD.
@@ -347,6 +432,64 @@ mod tests {
         assert_eq!(url, "http://192.168.1.1:5000/ctl/IPConn");
         let body = add_port_mapping(&service, 7681, "192.168.1.9".parse().unwrap());
         assert!(body.contains("<NewExternalPort>7681</NewExternalPort>") && body.contains("192.168.1.9"));
+    }
+
+    /// Only plain HTTP to a private IPv4 literal is a router's URL (decision D131).
+    #[test]
+    fn only_a_private_address_is_taken_for_a_router() {
+        assert_eq!(
+            lan_url("http://192.168.1.1:5000/rootDesc.xml"),
+            Some(("192.168.1.1:5000".parse().unwrap(), "/rootDesc.xml".into()))
+        );
+        assert_eq!(lan_url("http://10.0.0.1"), Some(("10.0.0.1:80".parse().unwrap(), "/".into())));
+        for refused in [
+            "http://127.0.0.1:5000/desc.xml",
+            "http://8.8.8.8/desc.xml",
+            "http://router.example.com/desc.xml",
+            "https://192.168.1.1/desc.xml",
+            "http://[fd00::1]:5000/desc.xml",
+            "http://169.254.1.1/desc.xml",
+            "http://0.0.0.0/desc.xml",
+            "file:///etc/passwd",
+            "http://192.168.1.1/a HTTP/1.1\r\nX-Inject: 1",
+            "http://192.168.1.1/a\nb",
+        ] {
+            assert_eq!(lan_url(refused), None, "{refused}");
+        }
+    }
+
+    /// One exchange with a router simulated on loopback: a chunked body is read whole, a
+    /// redirect is not followed, and an answer past the limit is refused.
+    #[tokio::test]
+    async fn a_router_exchange_reads_bounded_answers_and_follows_no_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn router(answer: Vec<u8>) -> SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(&answer).await;
+            });
+            at
+        }
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let at = router(chunked.to_vec()).await;
+        assert_eq!(router_exchange(at, "GET", "/", &[], "").await, Some((200, b"hello world".to_vec())));
+
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://203.0.113.5/\r\nContent-Length: 0\r\n\r\n";
+        let at = router(redirect.to_vec()).await;
+        assert_eq!(router_exchange(at, "GET", "/", &[], "").await, Some((302, Vec::new())), "not followed");
+
+        let huge = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", MAX_ROUTER_ANSWER + 1);
+        let at = router(huge.into_bytes()).await;
+        assert_eq!(router_exchange(at, "GET", "/", &[], "").await, None);
+
+        let mut endless = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        endless.extend(std::iter::repeat_n(b'x', MAX_ROUTER_ANSWER + 10));
+        let at = router(endless).await;
+        assert_eq!(router_exchange(at, "GET", "/", &[], "").await, None);
     }
 
     #[test]

@@ -601,7 +601,6 @@ pub struct PrincipalParts {
     pub agent_name: String,
     /// How the prompts name the user: "Ana's", or "the user's" without a name.
     pub user_ref: String,
-    pub self_prompt: String,
     pub place: Arc<crate::place::Place>,
     pub vault: Option<Arc<nypi_vault::store::VaultStore>>,
     pub scrubber: Arc<nypi_vault::secrets::LiveScrubber>,

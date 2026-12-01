@@ -6,14 +6,16 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
 use nypi_ai::{Context, Message, StopReason, text_of};
 use nypi_core::chat::{self, ChatOptions, ModuleEvent};
 use nypi_core::config::Paths;
+use nypi_core::pulse::PulseSource;
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use nypi_core::status::StatusKind;
+use nypi_core::task_pool::{TaskBrief, TaskPool};
 use nypi_core::worker::WorkerEvent;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -731,4 +733,56 @@ async fn a_specialist_task_runs_natively_even_when_default_runner_is_acp() {
     };
     assert_eq!(settled.status.kind, StatusKind::Done);
     assert!(settled.answer.contains("numbers verified by analyst"));
+}
+
+/// A task whose run settles the moment it starts is still known to the pool when its settlement
+/// comes (decision D131), so its review is never lost and its `tasks.maxConcurrent` slot is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_that_settles_at_once_is_reviewed_and_frees_its_slot() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("Done: done.")));
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: work.path().to_path_buf(),
+        paths: Some(Paths { home: home.path().to_path_buf() }),
+        model: Some("faux/faux-1".into()),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(model.stream_fn()),
+        session: SessionMode::New,
+        ..Default::default()
+    })
+    .unwrap();
+    runtime.set_channel("test");
+    let (worker, mut events) = nypi_core::worker::spawn(runtime);
+    // One slot: a task whose settlement were lost would hold it, and the next start be refused.
+    let pool = TaskPool::new(worker, 1, None);
+    let (reviewed_tx, mut reviewed) = tokio::sync::mpsc::unbounded_channel();
+    // Settlements are taken as they come, beside the starts, as chat's loop takes them.
+    tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            while let Some(event) = events.recv().await {
+                if let WorkerEvent::Settled { task: Some(task), outcome, .. } = event {
+                    let review = pool.settled(&task, &outcome);
+                    if let Some(review) = &review {
+                        pool.release(&review.task.0);
+                    }
+                    let _ = reviewed_tx.send((task, review.is_some()));
+                }
+            }
+        }
+    });
+    for round in 0..25 {
+        let brief = TaskBrief { instruction: format!("task {round}"), ..Default::default() };
+        let started = pool.start(brief, PulseSource::module("test"), None).await.unwrap();
+        let (task, known) =
+            tokio::time::timeout(Duration::from_secs(20), reviewed.recv()).await.expect("settled in time").unwrap();
+        assert_eq!(task, started.task);
+        assert!(known, "round {round}: the settlement found no task in the pool");
+        let since = Instant::now();
+        while pool.running() > 0 {
+            assert!(since.elapsed() < Duration::from_secs(5), "round {round}: the slot was never freed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }

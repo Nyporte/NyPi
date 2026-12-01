@@ -163,6 +163,9 @@ pub struct RuntimeOptions {
     /// The model catalog of the runtime this one is made beside (`beside`), read instead of
     /// loading one; loaded from the built-in catalog and `models.json` when None.
     pub registry: Option<ModelRegistry>,
+    /// Made by `beside`: the runtime of one pool task, working beside the conversation's. The
+    /// user does not talk to it, so it keeps no portrait of them.
+    pub beside: bool,
 }
 
 /// How a prompt ended, for front ends that report status.
@@ -360,6 +363,8 @@ pub struct Runtime {
     live_cursor: crate::live_settings::LiveCursor,
     /// The hub's flag for a move under way: a run stopped while it is on stays running.
     handing_over: HandingOver,
+    /// The same flag, where the `delegate` tool reads it when a delegation starts.
+    shared_handover: Arc<Mutex<HandingOver>>,
     /// The session's tool result references.
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
     /// Reflections running in the background; each yields a summary when it saved something.
@@ -494,6 +499,7 @@ impl Runtime {
             handing_over: Some(self.handing_over.clone()),
             engine: Engine::Model,
             registry: Some(self.registry.clone()),
+            beside: true,
             ..self.made_from.clone()
         }
     }
@@ -501,6 +507,7 @@ impl Runtime {
     /// Share the hub's flag for a move (decision D95): set before the runtime's runs or the
     /// runtimes made beside it start, so every one of them sees the same.
     pub fn share_handover(&mut self, flag: HandingOver) {
+        *self.shared_handover.lock().unwrap() = flag.clone();
         self.handing_over = flag;
     }
 

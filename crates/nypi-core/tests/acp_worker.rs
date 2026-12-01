@@ -462,6 +462,103 @@ async fn stopping_a_task_withdraws_its_open_question() {
     assert!(matches!(closed, Some(Approval::Closed { approved: false, .. })));
 }
 
+/// The events of a task's run until it settles, and its settlement.
+async fn run_events(
+    events: &mut mpsc::UnboundedReceiver<WorkerEvent>,
+) -> (Vec<nypi_agent::AgentEvent>, nypi_core::ledger::TaskId, nypi_core::runtime::RunOutcome) {
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("open");
+        match event {
+            WorkerEvent::Runtime { event: nypi_core::runtime::RuntimeEvent::Agent { event }, .. } => seen.push(event),
+            WorkerEvent::Settled { task, text, outcome, .. } => {
+                return (seen, task.unwrap_or(nypi_core::ledger::TaskId(text)), outcome.expect("settled"));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every turn the run shows is opened once and closed once, never nested; the results each
+/// closed turn carries, by call id.
+fn turns(events: &[nypi_agent::AgentEvent]) -> Vec<Vec<String>> {
+    let mut open = false;
+    let mut closed = Vec::new();
+    for event in events {
+        match event {
+            nypi_agent::AgentEvent::TurnStart => {
+                assert!(!open, "a turn opened inside another");
+                open = true;
+            }
+            nypi_agent::AgentEvent::TurnEnd { tool_results, .. } => {
+                assert!(open, "a turn closed that was never opened");
+                open = false;
+                closed.push(tool_results.iter().map(|result| result.tool_call_id.clone()).collect());
+            }
+            _ => {}
+        }
+    }
+    assert!(!open, "every turn is closed by the end of the run");
+    closed
+}
+
+/// Calls an agent runs side by side make one turn that ends, with every result, when the last
+/// of them ends; what it writes afterwards is a turn of its own.
+#[tokio::test]
+async fn calls_run_side_by_side_end_one_turn_with_all_their_results() {
+    let faux = FauxProvider::new(vec![]);
+    let agent = Agent::new(vec![vec![
+        said("Reading both."),
+        Step::Update(call("c1", "read_file", "read", json!({ "Path": "a.txt" }), None)),
+        Step::Update(call("c2", "read_file", "read", json!({ "Path": "b.txt" }), None)),
+        done("c2", "b"),
+        said("One is in."),
+        done("c1", "a"),
+        said("Done: both read [t1] [t2]"),
+        Step::End("end_turn"),
+    ]]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    s.pool.start(brief("Read a.txt and b.txt"), PulseSource::module("test"), None).await.unwrap();
+    let (events, _, outcome) = run_events(&mut s.events).await;
+    assert_eq!(outcome.status.kind, StatusKind::Done, "{:?}", outcome.status);
+    let turns = turns(&events);
+    assert_eq!(turns.first(), Some(&vec!["c2".to_string(), "c1".to_string()]), "{turns:?}");
+    assert_eq!(turns.len(), 2, "the calls' turn, then the reply's: {turns:?}");
+}
+
+/// A call the prompt ends without finishing is recorded as aborted, through the run's observers
+/// like every other call (scrubbed, referenced, in the evidence), and its turn is closed.
+#[tokio::test]
+async fn a_call_left_open_when_the_prompt_ends_goes_through_the_observers() {
+    let faux = FauxProvider::new(vec![]);
+    let agent = Agent::new(vec![vec![
+        Step::Update(call("c1", "run_command", "execute", json!({ "CommandLine": "make" }), None)),
+        Step::Update(call("c2", "read_file", "read", json!({ "Path": "a.txt" }), None)),
+        done("c2", &format!("a holds {SECRET}")),
+        said("Stopping here."),
+        Step::End("end_turn"),
+    ]]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    s.pool.start(brief("Build it"), PulseSource::module("test"), None).await.unwrap();
+    let (events, task, _) = run_events(&mut s.events).await;
+    let turns = turns(&events);
+    assert!(turns.iter().any(|turn| turn.contains(&"c1".to_string())), "{turns:?}");
+    let ended: Vec<&nypi_agent::ToolOutput> = events
+        .iter()
+        .filter_map(|event| match event {
+            nypi_agent::AgentEvent::ToolExecutionEnd { call_id, output, .. } if call_id == "c1" => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0].is_error && text_of(&ended[0].content).contains("Operation aborted"));
+    let paths = Paths { home: s.home.path().to_path_buf() };
+    let steps = nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &task).unwrap();
+    let aborted = steps.steps.iter().find(|step| step.tool == "run_command").expect("the aborted call is evidence");
+    assert!(aborted.is_error && !aborted.reference.is_empty(), "{:?}", aborted.reference);
+    assert!(steps.steps.iter().all(|step| !step.output.contains(SECRET)));
+}
+
 /// An error a live agent answers the prompt with (here, a spent quota) is how the turn ended: the
 /// session is not taken for lost, nothing is sent again, and the agent's words are kept.
 #[tokio::test]

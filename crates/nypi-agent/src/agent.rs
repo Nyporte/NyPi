@@ -232,6 +232,39 @@ impl AgentHandle {
     }
 }
 
+/// Clears the handle's `running` flag when a run ends, however it ends (dropped included).
+struct RunningGuard(AgentHandle);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.set_running(false);
+    }
+}
+
+/// Ends the tool batch a turn opened, however the turn ends. When the turn's future is dropped
+/// before its calls settled, the batch is cancelled too, so what the calls started (a spawned
+/// command, a node's call) is told to stop instead of running on under a token nobody holds.
+struct ToolBatchGuard {
+    handle: AgentHandle,
+    batch: CancellationToken,
+    settled: bool,
+}
+
+impl ToolBatchGuard {
+    fn settle(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for ToolBatchGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.batch.cancel();
+        }
+        self.handle.end_tools();
+    }
+}
+
 /// The in-process turn loop: a model's requests and the tool calls of its replies.
 pub struct Agent {
     pub config: AgentConfig,
@@ -261,6 +294,9 @@ impl Agent {
 
     async fn run(&mut self, prompts: Vec<Message>, scope: &RunScope, sink: &EventSink) -> Vec<Message> {
         self.handle.set_running(true);
+        // Dropping this future mid-run (its caller cancelled) must not leave the handle saying a
+        // run is under way: a later run, an abort, or a steer would read a stale flag.
+        let _running = RunningGuard(self.handle.clone());
         let mut new_messages = Vec::new();
         emit(sink, AgentEvent::AgentStart);
         emit(sink, AgentEvent::TurnStart);
@@ -268,7 +304,7 @@ impl Agent {
             self.append(message, &mut new_messages, sink);
         }
         self.run_loop(&mut new_messages, scope, sink).await;
-        self.handle.set_running(false);
+        drop(_running);
         emit(sink, AgentEvent::AgentEnd { new_messages: new_messages.clone() });
         new_messages
     }
@@ -318,9 +354,11 @@ impl Agent {
                         (self.fail_truncated_calls(&calls, sink), false)
                     } else {
                         let batch = self.handle.begin_tools(cancel);
+                        let guard =
+                            ToolBatchGuard { handle: self.handle.clone(), batch: batch.clone(), settled: false };
                         let batch = RunScope { cancel: batch, focus: scope.focus.clone() };
                         let executed = self.execute_tool_calls(&calls, &batch, sink).await;
-                        self.handle.end_tools();
+                        guard.settle();
                         executed
                     };
                     has_more_tool_calls = !terminate;

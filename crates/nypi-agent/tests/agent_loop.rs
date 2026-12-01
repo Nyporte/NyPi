@@ -376,3 +376,62 @@ fn calls_open_at_once_share_one_token() {
     handle.abort();
     assert!(third.is_cancelled(), "an abort reaches the calls");
 }
+
+/// Hands its call's token out, then waits until it is cancelled.
+struct Hold(tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio_util::sync::CancellationToken>>>);
+
+#[async_trait]
+impl Tool for Hold {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "hold".into(),
+            description: "Wait until cancelled".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn execute(&self, _arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+        if let Some(tx) = self.0.lock().await.take() {
+            let _ = tx.send(ctx.cancel.clone());
+        }
+        ctx.cancel.cancelled().await;
+        Ok(ToolOutput::text("stopped"))
+    }
+}
+
+/// A run whose future is dropped mid-call (its caller gave up on it) leaves no run marked as
+/// under way and no tool batch open, cancels the calls it started, and the next run goes on.
+#[tokio::test]
+async fn dropping_a_run_mid_call_leaves_no_stale_state() {
+    let faux = FauxProvider::new(vec![
+        FauxResponse {
+            steps: vec![FauxStep::ToolCall { id: "c1".into(), name: "hold".into(), arguments: json!({}) }],
+            stop_reason: StopReason::ToolUse,
+            error: None,
+        },
+        FauxResponse::text("second run"),
+    ]);
+    let (token_tx, token_rx) = tokio::sync::oneshot::channel();
+    let mut agent = agent(&faux, vec![]);
+    agent.config.tools = vec![Arc::new(Hold(tokio::sync::Mutex::new(Some(token_tx))))];
+    let handle = agent.handle();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let run_scope = scope(&agent);
+    let call_token = {
+        let run = agent.prompt(vec![Message::user_text("go")], &run_scope, &tx);
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the held call never ends by itself"),
+            token = token_rx => token.unwrap(),
+        }
+    };
+    assert!(call_token.is_cancelled(), "the dropped run's calls are told to stop");
+    assert!(!handle.is_running(), "no run is under way after the drop");
+    assert!(!handle.interrupt_tool(), "no tool batch is left open");
+    assert!(!run_scope.cancel.is_cancelled(), "only the batch was cancelled, not the scope");
+
+    let added = agent.prompt(vec![Message::user_text("again")], &scope(&agent), &tx).await;
+    let Some(Message::Assistant(last)) = added.last() else { panic!() };
+    assert_eq!(last.text(), "second run");
+    assert!(!handle.is_running());
+}

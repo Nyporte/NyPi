@@ -34,7 +34,7 @@
 //! talk through and the loop that orders what comes in.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use nypi_agent::{Agent, AgentConfig, AgentEvent, ExecutionMode, Tool};
@@ -58,6 +58,7 @@ mod state;
 mod turn;
 
 pub use log::{SignalFired, ToolStep, TurnRecord, read_turns, turns};
+pub(crate) use render::self_section;
 
 use history::load_history;
 use render::{BasePrompt, settled_note, user_ref};
@@ -282,7 +283,6 @@ pub fn start(
             }),
         }
     };
-    let self_prompt = std::fs::read_to_string(runtime.paths.self_prompt(&settings.agent_name)).unwrap_or_default();
     let channel = runtime.channel().to_string();
     let bus = runtime.pulses().clone();
     let inspector = runtime.inspector();
@@ -371,7 +371,6 @@ pub fn start(
         paths: paths.clone(),
         agent_name: settings.agent_name.clone(),
         user_ref: user_ref(&settings),
-        self_prompt: self_prompt.clone(),
         place: place.clone(),
         vault,
         scrubber: scrubber.clone(),
@@ -453,14 +452,13 @@ pub fn start(
             book: crate::prompt_book::PromptBook::new(&paths),
             agent_name: settings.agent_name.clone(),
             user_ref: user_ref(&settings),
-            self_prompt,
+            self_file: paths.self_prompt(&settings.agent_name),
         },
         history: settings.chat.history_messages.max(4),
         channel,
         bus,
         inspector,
         worker,
-        cause: Arc::default(),
         out,
         valve,
         portrait,
@@ -504,9 +502,10 @@ pub fn start(
                         }
                         module.live.set_focus(focus);
                         let left = module.turn(&mut agent, &texts.join("\n\n")).await;
-                        // What joined the answer too late for it is the next turn.
-                        for text in left.into_iter().rev() {
-                            pending.push_front(ChatInput::Say(text, None));
+                        // What joined the answer too late for it is the next turn, from where
+                        // it was said.
+                        for (text, focus) in left.into_iter().rev() {
+                            pending.push_front(ChatInput::Say(text, focus));
                         }
                         // The lookup the reply promised runs next, unless the user already
                         // said more, reset the session, or aborted (decision D114).
@@ -654,7 +653,6 @@ struct Module {
     bus: PulseBus,
     inspector: Arc<Inspector>,
     worker: WorkerHandle,
-    cause: Arc<Mutex<Option<PulseId>>>,
     out: mpsc::UnboundedSender<ModuleEvent>,
     /// Chat is where conversation happens, so it gets relevant memories too (decision D32).
     valve: Option<crate::valve::MemoryValve>,

@@ -124,6 +124,11 @@ impl Inspector {
         self.gate.set_task_context(task);
     }
 
+    /// The task the reviewer is shown now: the run's under way, empty between runs.
+    pub fn task_context(&self) -> String {
+        self.gate.task_context()
+    }
+
     pub fn approval_timeout(&self) -> Duration {
         self.gate.timeout()
     }
@@ -333,8 +338,9 @@ impl Inspector {
                 "reason": request.policy_reason,
             } }),
         );
-        // An agent on another device is judged against that device: its home, its folder.
-        let judges = self.judge.at_device(request.target.as_ref());
+        // An agent is judged where it runs: another device's home and folder, or the folder
+        // here it works in, so its relative paths are its working directory's.
+        let judges = self.judge.at(request.target.as_ref());
         let (guard, policy) = (&judges.0, &judges.1);
         if let Some(why) = guard.check_external(&kind, &request.arguments, &request.locations) {
             let message = format!("Inspector blocked {} {} call: {why}", request.origin.tag(), request.tool);
@@ -392,7 +398,8 @@ impl Inspector {
         self.judge.home().0.check_external(kind, arguments, locations)
     }
 
-    /// `refused_unasked`, for an agent that runs at `target` (another device): judged there.
+    /// `refused_unasked`, for an agent that runs at `target` (another device, or another folder
+    /// here): judged there.
     pub fn refused_unasked_at(
         &self,
         target: Option<&crate::place::CallTarget>,
@@ -400,7 +407,7 @@ impl Inspector {
         arguments: &Value,
         locations: &[String],
     ) -> Option<String> {
-        self.judge.at_device(target).0.check_external(kind, arguments, locations)
+        self.judge.at(target).0.check_external(kind, arguments, locations)
     }
 }
 
@@ -652,5 +659,47 @@ mod tests {
         let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
         let text = std::fs::read_to_string(audit).unwrap();
         assert!(text.contains("\"source\":\"alert\"") && text.contains("the disk is full"));
+    }
+
+    /// A local agent working in a folder other than the runtime's own is judged against its
+    /// working directory: its relative paths mean what they mean there, both when it asks and
+    /// when it ran a call without asking.
+    #[tokio::test]
+    async fn a_local_agent_in_another_folder_is_judged_against_its_working_directory() {
+        let user = tempfile::tempdir().unwrap();
+        let work = user.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(user.path().join(".env"), "KEY=1").unwrap();
+        let paths = Paths { home: user.path().to_path_buf() };
+        let (alerts, _alerts_rx) = mpsc::unbounded_channel();
+        // The runtime's own folder is the user's home; the agent works in `work`.
+        let guard = guard_in(user.path(), user.path(), false);
+        let inspector = Inspector::new(&paths, "s", &ApprovalSettings::default(), alerts, guard);
+        let target = crate::place::CallTarget { device: None, home: None, folder: work.clone() };
+        let read = json!({ "path": "../.env" });
+        assert!(
+            inspector.refused_unasked("read", &read, &[]).is_none(),
+            "from the runtime's folder, ../.env is outside the user's home"
+        );
+        let why = inspector.refused_unasked_at(Some(&target), "read", &read, &[]);
+        assert!(why.is_some_and(|why| why.contains("keys or tokens")), "from work, ../.env is the user's .env");
+
+        let request = |target| ExternalApprovalRequest {
+            origin: ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into(), device: None },
+            call_id: "c1".into(),
+            tool: "read_file".into(),
+            kind: Some("read".into()),
+            summary: "read ../.env".into(),
+            arguments: read.clone(),
+            locations: Vec::new(),
+            policy_reason: "agy asks before this read action".into(),
+            cwd: work.clone(),
+            target,
+        };
+        let decision = inspector.approve_external(request(Some(target.clone()))).await;
+        assert!(
+            matches!(&decision, ExternalDecision::Deny(why) if why.contains("Inspector blocked")),
+            "the guard refuses at once, judged where the agent runs"
+        );
     }
 }

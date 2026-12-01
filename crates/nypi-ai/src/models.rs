@@ -259,10 +259,10 @@ const BUILTIN_MODELS: &str = include_str!("../data/models.json");
 /// A file's modification time and size, as last read.
 type Stamp = (Option<std::time::SystemTime>, u64);
 
-/// The catalogs merged with a user's model file, newest first (`ModelRegistry::load`).
 /// A catalog merged with a user's model file: the file, its stamp, and the models.
 type Loaded = (std::path::PathBuf, Stamp, std::sync::Arc<Vec<Model>>);
 
+/// The catalogs merged with a user's model file, newest first (`ModelRegistry::load`).
 static LOADED: std::sync::Mutex<Vec<Loaded>> = std::sync::Mutex::new(Vec::new());
 const KEPT_CATALOGS: usize = 4;
 

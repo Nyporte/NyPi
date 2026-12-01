@@ -509,6 +509,9 @@ impl AcpWorker {
                         {
                             refused = Some(why);
                             client.notify("session/cancel", json!({ "sessionId": id }));
+                            // Nothing the stopped run started through the fabric may go on
+                            // while the agent winds down.
+                            cancel_fabric();
                             questions.cancel();
                             cancel_sent = Some(Instant::now());
                         }
@@ -537,7 +540,7 @@ impl AcpWorker {
         questions.cancel();
         // The turn is over: nothing it started through the fabric goes on.
         cancel_fabric();
-        tr.abort_open_tools(turn);
+        tr.abort_open_tools(turn).await;
         let aborted = turn.cancel.is_cancelled();
         // Gone before a word came back: nothing of this prompt happened, and it may go again.
         if let Err(error) = &result
@@ -718,6 +721,9 @@ struct Translate {
     open: Option<AssistantMessage>,
     last: Option<AssistantMessage>,
     tools: HashMap<String, ToolRun>,
+    /// The results of the calls of the turn under way: the turn ends, with all of them, when
+    /// the last call open at once has ended (an agent may run calls side by side).
+    results: Vec<ToolResultMessage>,
     /// Cancelled by `interrupt_tool` while calls run: one for every call open at once.
     tool_token: Option<CancellationToken>,
     /// The session's Fabric server name and the calls the hub carried out through it.
@@ -732,6 +738,7 @@ impl Translate {
             open: None,
             last: None,
             tools: HashMap::new(),
+            results: Vec::new(),
             tool_token: None,
             fabric: None,
         }
@@ -798,7 +805,8 @@ impl Translate {
         scrubber: &nypi_vault::secrets::LiveScrubber,
     ) {
         let name = tool_name(update);
-        let arguments = scrub_value(&arguments_of(update), scrubber);
+        let mut arguments = arguments_of(update);
+        scrubber.scrub_value(&mut arguments);
         let run = ToolRun {
             name: name.clone(),
             kind: update["kind"].as_str().unwrap_or("other").to_string(),
@@ -891,6 +899,13 @@ impl Translate {
         };
         let mut output = if failed { ToolOutput::error(text) } else { ToolOutput::text(text) };
         output.details = Some(details);
+        self.finish_tool(turn, id, run, output).await;
+    }
+
+    /// End one call: its result goes through the run's observers (the Inspector's scrubbing,
+    /// the ledger, the `[tN]` reference) as every call's does, then into the transcript. When it
+    /// was the last call open, the turn ends with every result it had.
+    async fn finish_tool(&mut self, turn: &mut AcpTurn<'_>, id: &str, run: ToolRun, mut output: ToolOutput) {
         let call = ToolCall {
             id: id.to_string(),
             name: run.name.clone(),
@@ -900,10 +915,6 @@ impl Translate {
         for observer in turn.observers.clone() {
             output = observer.finished(&call, &run.arguments, output).await;
         }
-        self.finish_tool(turn, id, run, output);
-    }
-
-    fn finish_tool(&mut self, turn: &mut AcpTurn<'_>, id: &str, run: ToolRun, output: ToolOutput) {
         let duration = Some(run.started.elapsed().as_millis() as u64);
         turn.emit(AgentEvent::ToolExecutionEnd {
             call_id: id.to_string(),
@@ -921,23 +932,41 @@ impl Translate {
             duration_ms: duration,
         };
         turn.append(Message::ToolResult(result.clone()));
-        if let Some(message) = self.last.clone() {
-            turn.end_turn(message, vec![result]);
-        }
+        self.results.push(result);
         if self.tools.is_empty() {
-            turn.handle.end_tools();
-            self.tool_token = None;
+            self.end_step(turn);
+        }
+    }
+
+    /// The calls of a step have all ended: its turn ends with their results, and what the agent
+    /// writes from here on opens the next one.
+    fn end_step(&mut self, turn: &mut AcpTurn<'_>) {
+        let results = std::mem::take(&mut self.results);
+        if let Some(message) = self.last.clone()
+            && turn.turn_open
+        {
+            turn.end_turn(message, results);
+        }
+        turn.handle.end_tools();
+        self.tool_token = None;
+        // A message the agent began while its calls ran belongs to the next turn.
+        if self.open.is_some() {
+            turn.open_turn();
         }
     }
 
     /// Calls the prompt ended without finishing are recorded as aborted, so every call has its
-    /// result.
-    fn abort_open_tools(&mut self, turn: &mut AcpTurn<'_>) {
-        let open: Vec<String> = self.tools.keys().cloned().collect();
-        for id in open {
+    /// result, and the observers see each one end, as they saw it start.
+    async fn abort_open_tools(&mut self, turn: &mut AcpTurn<'_>) {
+        let mut open: Vec<(String, Instant)> = self.tools.iter().map(|(id, run)| (id.clone(), run.started)).collect();
+        open.sort_by_key(|(_, started)| *started);
+        for (id, _) in open {
             if let Some(run) = self.tools.remove(&id) {
-                self.finish_tool(turn, &id, run, ToolOutput::error("Operation aborted"));
+                self.finish_tool(turn, &id, run, ToolOutput::error("Operation aborted")).await;
             }
+        }
+        if !self.results.is_empty() {
+            self.end_step(turn);
         }
         turn.handle.end_tools();
         self.tool_token = None;
@@ -1078,17 +1107,6 @@ fn usage_of(usage: &Value) -> nypi_ai::Usage {
         total_tokens: usage["totalTokens"].as_u64().unwrap_or(input + output + read + write),
         // The agent's own plan pays; NyPi records no price for it.
         cost: Default::default(),
-    }
-}
-
-fn scrub_value(value: &Value, scrubber: &nypi_vault::secrets::LiveScrubber) -> Value {
-    match value {
-        Value::String(text) => Value::String(scrubber.scrub(text)),
-        Value::Array(items) => Value::Array(items.iter().map(|item| scrub_value(item, scrubber)).collect()),
-        Value::Object(map) => {
-            Value::Object(map.iter().map(|(key, value)| (key.clone(), scrub_value(value, scrubber))).collect())
-        }
-        other => other.clone(),
     }
 }
 

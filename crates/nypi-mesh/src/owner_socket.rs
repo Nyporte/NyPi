@@ -1,6 +1,6 @@
 //! The owner-only Unix sockets in `~/.nypi/run/` that NyPi's long-lived processes listen on: the
-//! hub's own (`hub.sock`, `nodes.sock`), the Telegram bridge's, and the board's (`board.sock`,
-//! `board-public.sock`, in `nypi-board`, decision D122). One way to bind them, so each refuses a
+//! hub's own (`hub.sock`, `nodes.sock`) and the Telegram bridge's. The board has no socket of its
+//! own since it runs inside the hub (decision D127). One way to bind them, so each refuses a
 //! second listener and replaces only a stale file.
 
 use std::os::unix::fs::PermissionsExt;

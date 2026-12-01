@@ -13,12 +13,15 @@
 //!   hub's: the relay cannot read it, and does not look.
 //! - Any other path: a browser, for the board. The relay asks the hub for a data WebSocket of
 //!   kind `board` and passes the request and the streamed answer (server-sent events included,
-//!   unbuffered) to the hub, which hands them to the board's public socket.
+//!   unbuffered) to the hub, which hands them in process to the board it hosts
+//!   (`HostedBoard::serve_public`, decision D127).
 //!
-//! The relay keeps one small file (`relay/state.json`): the hub key it takes, the epoch, and
-//! the instance registered at that epoch. Nothing in it is secret. Its limits: connections per
-//! address per minute, connections waiting for the hub, the size of a request it holds, and
-//! `maxKbpsPerLink`. With no hub registered it refuses links and answers browsers 503.
+//! The relay keeps one small file (`relay/state.json`, written whole): the hub key it takes, the
+//! epoch, and the instance registered at that epoch. Nothing in it is secret. Its limits:
+//! connections per address per minute (registrations of a hub and machines' links and browsers
+//! alike), registrations being proven at once, connections waiting for the hub, the size of a
+//! request it holds, and `maxKbpsPerLink`. With no hub registered it refuses links and answers
+//! browsers 503.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -48,6 +51,9 @@ pub const CLIENT_HEADER: &str = "X-NyPi-Client";
 const DATA_WAIT: Duration = Duration::from_secs(10);
 /// How long a request's head may take to arrive.
 const HEAD_WAIT: Duration = Duration::from_secs(15);
+/// Control connections proving the hub key at once. A hub registers rarely; anyone can open the
+/// path, and each holds a challenge for up to ten seconds, so a crowd of them is refused.
+const REGISTERING_AT_ONCE: usize = 4;
 /// The largest request body passed to the board.
 const MAX_BODY: usize = 1 << 20;
 /// Both ends of the control connection say something this often; one silent for three times as
@@ -107,8 +113,8 @@ struct HubLink {
     gone: CancellationToken,
 }
 
-/// What the relay is told of its settings (`relay` in `settings.json`, read by `nypi-core`;
-/// `nypi_hub::mesh::relay` hands them over).
+/// What the relay is told of its settings (`relay` in `settings.json`, which the runtime's
+/// settings read; `nypi_hub::mesh::relay` hands them over).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelayConfig {
     pub listen: String,
@@ -137,14 +143,18 @@ pub struct Relay {
     hub: Mutex<Option<HubLink>>,
     waiting: Mutex<HashMap<String, Waiting>>,
     per_address: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    registering: Arc<tokio::sync::Semaphore>,
     next: AtomicU64,
     /// Data connections the hub opened, for tests and the log: how much went through here.
     pub carried: AtomicU64,
 }
 
+/// Random bytes as hex, for a challenge, a waiting connection's id, and its one-time token. The
+/// system's random source failing is not survivable here: zeros would be a token anyone knows.
 fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buffer);
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buffer)
+        .expect("the system's random source failed");
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -170,6 +180,7 @@ impl Relay {
             hub: Mutex::default(),
             waiting: Mutex::default(),
             per_address: Mutex::default(),
+            registering: Arc::new(tokio::sync::Semaphore::new(REGISTERING_AT_ONCE)),
             next: AtomicU64::new(1),
             carried: AtomicU64::new(0),
         })
@@ -183,12 +194,16 @@ impl Relay {
         self.hub.lock().unwrap().is_some()
     }
 
+    /// Written whole and renamed: a relay stopped mid-write still finds the epoch it held, never
+    /// an empty file that would let a lower epoch in.
     fn save(&self, state: &State) {
         if let Some(dir) = self.state_file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) = serde_json::to_vec_pretty(state) {
-            let _ = std::fs::write(&self.state_file, text);
+        if let Ok(text) = serde_json::to_vec_pretty(state)
+            && let Err(error) = nypi_vault::atomic::write(&self.state_file, &text)
+        {
+            log(&format!("the relay's state was not saved: {error}"));
         }
     }
 
@@ -355,7 +370,13 @@ async fn connection(relay: Arc<Relay>, stream: TcpStream, peer: SocketAddr) {
     let client = relay.client(&head, peer);
     let path = head.path.split('?').next().unwrap_or_default().to_string();
     if path == HUB_PATH && head.is_upgrade() {
-        return control(relay, head, read, write, client).await;
+        if !relay.within_rate(client) {
+            return answer(&mut write, 429, "Too Many Requests", "").await;
+        }
+        let Ok(proving) = relay.registering.clone().try_acquire_owned() else {
+            return answer(&mut write, 503, "Service Unavailable", "").await;
+        };
+        return control(relay, head, read, write, client, proving).await;
     }
     if let Some(id) = path.strip_prefix(DATA_PATH)
         && head.is_upgrade()
@@ -383,6 +404,7 @@ async fn control(
     read: BufReader<OwnedReadHalf>,
     mut write: OwnedWriteHalf,
     seen: IpAddr,
+    proving: tokio::sync::OwnedSemaphorePermit,
 ) {
     if write.write_all(&ws::upgrade_response(&head)).await.is_err() {
         return;
@@ -401,6 +423,7 @@ async fn control(
         }
         _ => Err(("the first message was not a registration".to_string(), None)),
     };
+    drop(proving);
     if let Err((reason, epoch)) = decision {
         log(&format!("refused a hub from {seen}: {reason}"));
         let refused = serde_json::to_string(&Control::Refused { reason, epoch }).unwrap_or_default();
@@ -746,5 +769,56 @@ mod tests {
         sending.await.unwrap();
         assert_eq!(got.len(), request.len());
         assert!(got == request, "the request arrives byte for byte");
+    }
+
+    /// The hub's path counts toward the per-address limit, and only a few registrations are
+    /// proven at once: a crowd opening `/_nypi/hub` is refused, never held (decision D131).
+    #[tokio::test]
+    async fn the_hubs_path_is_limited_per_address_and_at_once() {
+        use tokio::io::AsyncWriteExt;
+        async fn ask(at: SocketAddr) -> u16 {
+            let mut stream = TcpStream::connect(at).await.unwrap();
+            let request = format!(
+                "GET {HUB_PATH} HTTP/1.1\r\nHost: relay.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut read = BufReader::new(stream);
+            ws::read_head(&mut read, false).await.unwrap().unwrap().status
+        }
+        let start = |settings: RelayConfig| async move {
+            let (home, relay) = relay(settings);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            tokio::spawn(serve(listener, relay.clone()));
+            (home, relay, at)
+        };
+
+        let (_home, _relay, at) = start(RelayConfig { per_ip_per_minute: 2, ..config() }).await;
+        assert_eq!(ask(at).await, 101);
+        assert_eq!(ask(at).await, 101);
+        assert_eq!(ask(at).await, 429, "the third in a minute from one address");
+
+        let (_home, relay, at) = start(config()).await;
+        let held = relay.registering.clone().try_acquire_many_owned(REGISTERING_AT_ONCE as u32).unwrap();
+        assert_eq!(ask(at).await, 503, "every registration slot is taken");
+        drop(held);
+        assert_eq!(ask(at).await, 101);
+    }
+
+    /// The state is written whole, and read back as written.
+    #[test]
+    fn the_relays_state_is_written_whole() {
+        let (home, relay) = relay(config());
+        let state = State { hub_key: Some("ab".into()), epoch: 7, instance_id: "i".into() };
+        relay.save(&state);
+        let again = Relay::new(&Paths { home: home.path().to_path_buf() }, config());
+        assert_eq!(again.state(), state);
+        let leftovers: Vec<_> = std::fs::read_dir(home.path().join("relay"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "state.json")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

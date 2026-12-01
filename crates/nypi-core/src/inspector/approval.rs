@@ -188,6 +188,10 @@ impl ApprovalGate {
         *self.guardian.write().unwrap() = Some(guardian);
     }
 
+    pub(super) fn task_context(&self) -> String {
+        self.task_context.lock().unwrap().clone()
+    }
+
     pub(super) fn set_task_context(&self, task: &str) {
         *self.task_context.lock().unwrap() = task.trim().to_string();
         self.recent.lock().unwrap().clear();

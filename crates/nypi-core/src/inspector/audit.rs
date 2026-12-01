@@ -44,7 +44,8 @@ impl AuditWriter {
         failures: mpsc::UnboundedSender<Alert>,
         scrubber: Arc<LiveScrubber>,
     ) -> AuditWriter {
-        let file_lock = LOCKS.get_or_insert_with(dir.clone(), Mutex::default);
+        // By the folder's real path: two spellings of one folder take one lock.
+        let file_lock = LOCKS.get_or_insert_with(nypi_vault::home::real_path(&dir), Mutex::default);
         AuditWriter {
             dir,
             session_id: Mutex::new(session_id.to_string()),
@@ -107,7 +108,7 @@ impl AuditWriter {
 /// Whether an Inspector of this process writes the audit folder `dir` now.
 #[cfg(test)]
 pub(super) fn locked(dir: &std::path::Path) -> bool {
-    LOCKS.holds(&dir.to_path_buf())
+    LOCKS.holds(&nypi_vault::home::real_path(dir))
 }
 
 /// An agent event as the audit log keeps it, or None when another record holds it whole
@@ -195,6 +196,10 @@ mod tests {
         for home in &homes {
             let (a, b) = (writer(home.path(), "a"), writer(home.path(), "b"));
             assert!(Arc::ptr_eq(&a.file_lock, &b.file_lock), "one lock per folder");
+            std::fs::create_dir_all(home.path().join("sub")).unwrap();
+            let spelled = writer(&home.path().join("sub").join(".."), "c");
+            assert!(Arc::ptr_eq(&a.file_lock, &spelled.file_lock), "one lock however the folder is spelled");
+            drop(spelled);
             assert!(locked(home.path()));
             drop(a);
             assert!(locked(home.path()), "still written by the other");

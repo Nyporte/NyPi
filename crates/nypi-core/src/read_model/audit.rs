@@ -167,7 +167,7 @@ pub(super) fn logged_call(line: &str) -> Option<LoggedCall> {
         model: model_name(message),
         usage: Usage::of_message(&message["usage"]),
         error: message["stopReason"] == "error",
-        latency_ms: started.map(|started| (at - started) as u64).filter(|ms| *ms < 3_600_000),
+        latency_ms: started.map(|started| at.saturating_sub(started) as u64).filter(|ms| *ms < 3_600_000),
     })
 }
 
@@ -359,7 +359,9 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                             model: model_name(message),
                             usage: Usage::of_message(&message["usage"]),
                             error: message["stopReason"] == "error",
-                            latency_ms: started.map(|started| (at - started) as u64).filter(|ms| *ms < 3_600_000),
+                            latency_ms: started
+                                .map(|started| at.saturating_sub(started) as u64)
+                                .filter(|ms| *ms < 3_600_000),
                         });
                         for block in message["content"].as_array().into_iter().flatten() {
                             if block["type"] != "toolCall" {
@@ -465,7 +467,10 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
         }
     }
     for tool in &mut audit.tools {
-        tool.duration_ms = durations.get(&tool.call_id).copied().or(tool.ended.map(|ended| (ended - tool.at) as u64));
+        tool.duration_ms = durations
+            .get(&tool.call_id)
+            .copied()
+            .or(tool.ended.map(|ended| ended.saturating_sub(tool.at).max(0) as u64));
     }
     audit
 }
@@ -510,5 +515,19 @@ mod tests {
         assert_eq!((found.model.as_str(), found.usage.cache_read_tokens, found.usage.cost), ("faux/m", 15, 0.5));
         assert_eq!(found.latency_ms, Some(500));
         assert!(logged_call(&caused).is_none());
+    }
+
+    /// A result stamped before its call (another process's clock behind) has no length rather
+    /// than one of half a billion years.
+    #[test]
+    fn a_result_stamped_before_its_call_takes_no_time() {
+        let call = json!({ "ts": "2026-11-25T10:00:05+00:00", "source": "agent", "payload": { "type": "message_end",
+            "message": { "role": "assistant", "content": [ { "type": "toolCall", "id": "c1", "name": "bash",
+                "arguments": {} } ], "stopReason": "toolUse", "timestamp": 1 } } });
+        let result = json!({ "ts": "2026-11-25T10:00:01+00:00", "source": "agent", "payload": { "type": "message_end",
+            "message": { "role": "toolResult", "toolCallId": "c1", "content": [], "isError": false } } });
+        let scanned = scan([&call, &result], 0);
+        assert_eq!(scanned.tools.len(), 1);
+        assert_eq!(scanned.tools[0].duration_ms, Some(0));
     }
 }

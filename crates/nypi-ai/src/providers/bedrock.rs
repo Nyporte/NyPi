@@ -145,7 +145,11 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
     // Converse takes one system block list, not system messages in the conversation: the head
     // stays as cached, and a later update is a `[System update]` user turn (decision D126).
     let ctx = &crate::transcript::prepare(ctx, model);
-    let reasoning = (model.reasoning && opts.thinking != ThinkingLevel::Off).then_some(opts.thinking);
+    // Clamped to what the model accepts, as on Anthropic's own API: a model that always thinks
+    // takes `Off` up to its lowest level instead of being sent no thinking settings at all, and
+    // a level it lacks (`xhigh` without a mapping) comes down to the nearest it has.
+    let level = if model.reasoning { model.clamp_thinking(opts.thinking) } else { ThinkingLevel::Off };
+    let reasoning = (level != ThinkingLevel::Off).then_some(level);
     let claude = is_claude(model);
     let mut max_tokens = crate::provider::requested_max_tokens(model, opts.max_tokens);
     let mut extra: Option<Value> = None;
@@ -153,7 +157,7 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
         let gov_cloud =
             region.starts_with("us-gov-") || model.id.starts_with("us-gov.") || model.id.starts_with("arn:aws-us-gov:");
         if claude {
-            let mut fields = if model.compat.force_adaptive_thinking {
+            let fields = if model.compat.force_adaptive_thinking {
                 let binding = !gov_cloud && supports_block_binding(model);
                 let mut thinking = json!({ "type": "adaptive" });
                 if !gov_cloud {
@@ -178,9 +182,6 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
                 }
                 json!({ "thinking": thinking, "anthropic_beta": ["interleaved-thinking-2025-05-14"] })
             };
-            if fields.get("anthropic_beta").is_none() {
-                fields.as_object_mut().expect("object").remove("anthropic_beta");
-            }
             extra = Some(fields);
         } else if matches_any(model, &["gpt-oss"]) {
             let effort = match level {
@@ -553,6 +554,11 @@ impl Frame {
     }
 }
 
+/// The largest frame the event stream may send (AWS's own limit, 16 MiB). A prelude naming more
+/// is refused before the bytes are waited for, so a corrupt or hostile length cannot make the
+/// buffer grow without end.
+const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
 /// Take every complete frame off the front of `buffer`. Each frame is
 /// `total_len | headers_len | prelude_crc | headers | payload | message_crc`, big-endian.
 pub(crate) fn decode_frames(buffer: &mut Vec<u8>) -> Result<Vec<Frame>, String> {
@@ -568,6 +574,9 @@ pub(crate) fn decode_frames(buffer: &mut Vec<u8>) -> Result<Vec<Frame>, String> 
         }
         if total < 16 + headers_len {
             return Err("Bedrock event stream is corrupt (frame length)".into());
+        }
+        if total > MAX_FRAME_LEN {
+            return Err(format!("Bedrock event stream frame of {total} bytes is over the {MAX_FRAME_LEN}-byte limit"));
         }
         if buffer.len() < total {
             return Ok(frames);
@@ -1008,5 +1017,41 @@ mod tests {
         assert_eq!(extra["output_config"]["effort"], "high");
         assert!(extra.get("anthropic_beta").is_none(), "Sonnet 4.6 rejects block binding");
         assert_eq!(body["inferenceConfig"]["maxTokens"], 64000);
+    }
+
+    /// A prelude naming a frame over the limit is refused at once, not waited for.
+    #[test]
+    fn an_oversized_frame_is_refused_before_it_is_buffered() {
+        let mut prelude = Vec::new();
+        prelude.extend(((MAX_FRAME_LEN + 1) as u32).to_be_bytes());
+        prelude.extend(0u32.to_be_bytes());
+        let crc = crc32(&prelude);
+        prelude.extend(crc.to_be_bytes());
+        let error = decode_frames(&mut prelude).err().expect("refused");
+        assert!(error.contains("limit"), "{error}");
+    }
+
+    /// `Off` on a model that cannot stop thinking is clamped up, as Anthropic's adapter does; on
+    /// one that can, it sends no thinking settings.
+    #[test]
+    fn thinking_off_is_clamped_to_what_the_model_accepts() {
+        let ctx = Context { system_prompt: String::new(), messages: vec![Message::user_text("go")], tools: vec![] };
+        let off = StreamOptions { thinking: ThinkingLevel::Off, ..Default::default() };
+        let mut can_stop = model("us.anthropic.claude-3-7-sonnet-20250219-v1:0");
+        can_stop.compat.force_adaptive_thinking = false;
+        can_stop.thinking_level_map.clear();
+        assert!(build_request(&can_stop, &ctx, &off, "us-east-1").get("additionalModelRequestFields").is_none());
+
+        let mut always = can_stop.clone();
+        always.thinking_level_map.insert("off".into(), None);
+        let body = build_request(&always, &ctx, &off, "us-east-1");
+        let thinking = &body["additionalModelRequestFields"]["thinking"];
+        assert_eq!(thinking["type"], "enabled");
+        assert_eq!(thinking["budget_tokens"], ThinkingLevel::Minimal.budget_tokens());
+
+        let mut plain = can_stop.clone();
+        plain.reasoning = false;
+        let high = StreamOptions { thinking: ThinkingLevel::High, ..Default::default() };
+        assert!(build_request(&plain, &ctx, &high, "us-east-1").get("additionalModelRequestFields").is_none());
     }
 }

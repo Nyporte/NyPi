@@ -122,8 +122,9 @@ pub struct ExternalApprovalRequest {
     /// Why it is asked: the asking agent's own rule, as NyPi words it.
     pub policy_reason: String,
     pub cwd: PathBuf,
-    /// Where the action is carried out when that is another device than the hub's (decision
-    /// D110): judged against that device's home and folder.
+    /// Where the action is carried out when that is not the runtime's own folder: another
+    /// device (decision D110), judged against that device's home and folder, or another folder
+    /// here, judged against that folder.
     pub target: Option<crate::place::CallTarget>,
 }
 

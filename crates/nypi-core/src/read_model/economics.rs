@@ -158,8 +158,8 @@ fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec
 /// An activation that spent nothing (one never run, a direct task's delivery) is no spend.
 fn principal_spends(paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
     crate::principal::DecisionJournal::new(paths)
-        .load()
-        .into_iter()
+        .snapshot()
+        .iter()
         .filter(|d| !d.model.is_empty() || d.cost > 0.0 || d.tokens > 0)
         .filter_map(|d| {
             let at = ms_of(&d.at).filter(|at| *at >= since && *at < until)?;

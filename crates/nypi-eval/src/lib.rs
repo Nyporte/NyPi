@@ -425,6 +425,24 @@ fn runtime(fixture: &Fixture, options: &EvalOptions) -> anyhow::Result<Runtime> 
     })
 }
 
+/// The context window of the model a scenario's runtime works on, found in the catalog as the
+/// runtime finds it (the model given, else the settings' default), without making a runtime
+/// that would open a session, its tools, and its servers only to be dropped.
+fn context_window(fixture: &Fixture, options: &EvalOptions) -> anyhow::Result<u64> {
+    let paths = Paths { home: fixture.home.clone() };
+    let mut registry = nypi_ai::ModelRegistry::load(&paths.models())?;
+    if let Some(model) = options.extra_model.clone() {
+        registry.ensure(model);
+    }
+    let reference = options
+        .model
+        .clone()
+        .or_else(|| settings(options, None)["defaultModel"].as_str().map(str::to_string))
+        .ok_or_else(|| anyhow::anyhow!("No model selected for the benchmark"))?;
+    let model = registry.find(&reference).ok_or_else(|| anyhow::anyhow!("Unknown model: {reference}"))?;
+    Ok(model.context_window)
+}
+
 /// Run one scenario in a sandbox of its own and judge it.
 pub async fn run_scenario(scenario: &Scenario, options: &EvalOptions) -> anyhow::Result<ScenarioResult> {
     let sandbox = tempfile::tempdir()?;
@@ -445,7 +463,7 @@ pub async fn run_scenario(scenario: &Scenario, options: &EvalOptions) -> anyhow:
     (scenario.setup)(&fixture)?;
     if scenario.small_context {
         // The reserve that leaves this model the small context, whatever its window is.
-        let window = runtime(&fixture, options)?.model().context_window;
+        let window = context_window(&fixture, options)?;
         write_settings(Some(window.saturating_sub(SMALL_CONTEXT_TOKENS)))?;
     }
     if options.three_planes {
@@ -811,14 +829,57 @@ fn plane_citations(paths: &Paths, vault: Option<&nypi_vault::store::VaultStore>)
 /// How the work ended, as the newest worker task says; Done when chat answered without one.
 fn planes_status(paths: &Paths) -> StatusKind {
     use nypi_core::ledger::TaskState;
-    let newest = nypi_core::ledger::Ledger::new(paths.ledger())
-        .load()
-        .into_values()
-        .max_by(|a, b| a.heartbeat_at.cmp(&b.heartbeat_at));
+    let tasks = nypi_core::ledger::Ledger::new(paths.ledger()).load();
+    // A task that failed is the run's failure, whatever a sibling settled after it: a later
+    // Done beside it does not make the work done.
+    if tasks.values().any(|task| matches!(task.state, TaskState::Failed | TaskState::Stalled)) {
+        return StatusKind::Failed;
+    }
+    let newest = tasks.into_values().max_by(|a, b| a.heartbeat_at.cmp(&b.heartbeat_at));
     match newest.map(|task| task.state) {
         None | Some(TaskState::Done) => StatusKind::Done,
         Some(TaskState::BlockedOnUser) => StatusKind::Blocked,
         Some(TaskState::Waiting | TaskState::Running | TaskState::Planned) => StatusKind::Continuing,
         Some(TaskState::Failed | TaskState::Cancelled | TaskState::Stalled) => StatusKind::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nypi_core::ledger::{Ledger, LedgerEvent, TaskId, TaskState};
+
+    fn settled(ledger: &Ledger, id: &str, at: &str, state: TaskState) {
+        let task = TaskId(id.into());
+        let created = LedgerEvent::Created {
+            task: task.clone(),
+            at: at.into(),
+            goal: id.into(),
+            prompt: id.into(),
+            owner: "worker".into(),
+            origin: "test".into(),
+            parent: None,
+            session_id: "s".into(),
+            session_path: None,
+            cwd: "/work".into(),
+            remote: None,
+            pid: 1,
+            pulse: None,
+        };
+        let ended = LedgerEvent::State { task, at: at.into(), state, note: String::new() };
+        ledger.append_all(&[created, ended]).unwrap();
+    }
+
+    /// A sibling that settled Done after another Failed does not hide the failure.
+    #[test]
+    fn a_later_done_sibling_does_not_mask_a_failed_one() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        settled(&ledger, "t-1", "2026-12-01T10:00:00Z", TaskState::Done);
+        assert_eq!(planes_status(&paths), StatusKind::Done);
+        settled(&ledger, "t-2", "2026-12-01T10:00:01Z", TaskState::Failed);
+        settled(&ledger, "t-3", "2026-12-01T10:00:02Z", TaskState::Done);
+        assert_eq!(planes_status(&paths), StatusKind::Failed);
     }
 }

@@ -17,3 +17,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
+
+[dev-dependencies]
+# Links started on several threads at once, to show the newest one stays current.
+tokio = { workspace = true, features = ["rt-multi-thread"] }

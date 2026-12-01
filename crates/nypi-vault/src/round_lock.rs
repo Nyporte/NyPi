@@ -36,6 +36,8 @@ impl RoundLock {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // One file named two ways (a symlinked home, `..`) is one lock of this process's.
+        let path = &crate::home::real_path(path);
         let mut ours = held().lock().unwrap();
         // Before the file is opened: closing a second handle on it here would release the lock.
         if ours.contains(path) {
@@ -87,5 +89,20 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(taken.is_some(), "the child's copy of the file kept the lock");
+    }
+
+    /// The lock named through a symlinked folder is the same lock of this process's.
+    #[test]
+    fn one_lock_whatever_way_it_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let first = RoundLock::try_take(&real.join("run/scheduler.lock")).expect("free");
+        assert!(RoundLock::try_take(&alias.join("run/scheduler.lock")).is_none());
+        assert!(RoundLock::try_take(&real.join("run/../run/scheduler.lock")).is_none());
+        drop(first);
+        assert!(RoundLock::try_take(&alias.join("run/scheduler.lock")).is_some());
     }
 }

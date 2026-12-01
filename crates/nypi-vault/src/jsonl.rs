@@ -75,24 +75,11 @@ pub fn records<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static>(p
 }
 
 /// The same file named another way (a symlinked folder, `..`, a relative path) is one key: the
-/// nearest existing ancestor is resolved, and any not-yet-created tail is kept on top, so a path
-/// hashes to the same key both before and after its folder is first created.
+/// home's one canonical form (`home::real_path`), which keeps a not-yet-created tail as spelled
+/// on top of the deepest existing folder, so a path is the same key before and after its folder
+/// is first created.
 pub fn canonical(path: &Path) -> PathBuf {
-    let mut cur = path;
-    let mut tail = Vec::new();
-    while let Some(name) = cur.file_name() {
-        let Some(parent) = cur.parent() else { break };
-        tail.push(name);
-        let probe = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        if let Ok(mut resolved) = probe.canonicalize() {
-            for part in tail.into_iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
+    crate::home::real_path(path)
 }
 
 /// The write locks of the files this process writes, while anyone holds one.

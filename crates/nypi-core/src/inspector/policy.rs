@@ -258,7 +258,8 @@ fn recursive_delete_outside_project(command: &str) -> Option<String> {
         if words.next().is_none() {
             continue;
         }
-        let words: Vec<&str> = words.collect();
+        // A quoted path is the same path to the shell: `rm -rf "/usr/local/foo"` deletes it.
+        let words: Vec<&str> = words.map(|w| w.trim_matches(['"', '\''])).collect();
         let recursive = words
             .iter()
             .any(|w| (w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R'])) || *w == "--recursive");
@@ -283,6 +284,20 @@ fn recursive_delete_outside_project(command: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quotes around a path do not hide where a recursive delete goes.
+    #[test]
+    fn a_quoted_path_outside_the_project_still_asks_before_a_recursive_delete() {
+        for command in
+            ["rm -rf \"/usr/local/foo\"", "rm -rf '~/x'", "rm -r \"$HOME/notes\"", "cd /tmp && rm -rf '/opt/app'"]
+        {
+            assert!(recursive_delete_outside_project(command).is_some(), "{command}");
+        }
+        assert_eq!(recursive_delete_outside_project("rm -rf \"/usr/local/foo\"").as_deref(), Some("/usr/local/foo"));
+        for command in ["rm -rf \"build\"", "rm -rf '/tmp/scratch'", "rm \"/etc/hosts\""] {
+            assert!(recursive_delete_outside_project(command).is_none(), "{command}");
+        }
+    }
 
     #[test]
     fn approval_policy_flags_risky_calls_only() {

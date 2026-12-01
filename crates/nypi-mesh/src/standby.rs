@@ -23,6 +23,11 @@ use crate::state::{Entry, Manifest, Piece};
 const MAX_LINE: usize = 32 << 20;
 /// The largest single file a batch carries.
 const MAX_FILE: u64 = 1 << 30;
+/// The most files one batch carries: a header's `count` is the hub's word, and a batch is held
+/// in memory before it is applied, so neither its count nor its size is taken unchecked.
+const MAX_PIECES: usize = 1_000_000;
+/// The most bytes one batch carries, all its files together.
+const MAX_BATCH: u64 = 4 << 30;
 /// Between two batches over a relayed link, at least.
 pub const RELAYED_EVERY: Duration = Duration::from_secs(30 * 60);
 /// A decision of the Principal brings a batch forward, but not sooner than this after the last.
@@ -102,15 +107,34 @@ pub async fn send_batch<W: AsyncWrite + Unpin>(
 
 /// Read the `count` files of a batch whose header was heard.
 pub async fn read_batch<R: AsyncBufRead + Unpin>(read: &mut R, count: usize) -> std::io::Result<Vec<Piece>> {
-    let mut pieces = Vec::with_capacity(count);
+    read_batch_within(read, count, MAX_PIECES, MAX_BATCH).await
+}
+
+/// `read_batch`, refusing a batch of more than `most_pieces` files or `most_bytes` bytes before
+/// it holds them.
+async fn read_batch_within<R: AsyncBufRead + Unpin>(
+    read: &mut R,
+    count: usize,
+    most_pieces: usize,
+    most_bytes: u64,
+) -> std::io::Result<Vec<Piece>> {
+    let invalid = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    if count > most_pieces {
+        return Err(invalid("a batch of more files than a copy takes"));
+    }
+    let mut pieces = Vec::with_capacity(count.min(1024));
+    let mut total = 0u64;
     for _ in 0..count {
         let line = nypi_node::link::read_line(read, 64 * 1024)
             .await?
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the batch ended early"))?;
-        let entry: Entry =
-            serde_json::from_str(&line).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let entry: Entry = serde_json::from_str(&line).map_err(|error| invalid(&error.to_string()))?;
         if entry.bytes > MAX_FILE {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a file larger than a copy takes"));
+            return Err(invalid("a file larger than a copy takes"));
+        }
+        total = total.saturating_add(entry.bytes);
+        if total > most_bytes {
+            return Err(invalid("a batch larger than a copy takes"));
         }
         let mut bytes = vec![0u8; entry.bytes as usize];
         read.read_exact(&mut bytes).await?;
@@ -334,5 +358,40 @@ mod tests {
         let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
         let pieces = read_batch(&mut read, count).await.unwrap();
         assert_eq!(pieces[0].bytes.len(), 20_000);
+    }
+
+    fn piece(n: usize) -> Piece {
+        let bytes = vec![7u8; n];
+        let entry = Entry {
+            path: format!("f{n}"),
+            change: crate::state::Change::Whole,
+            size: n as u64,
+            sha: crate::state::sha(&bytes),
+            bytes: n as u64,
+        };
+        Piece { entry, bytes }
+    }
+
+    /// A header's count and a batch's size are the hub's word: a count past the limit is refused
+    /// before anything is allocated for it, and a batch whose files together pass the limit is
+    /// refused before the file that passes it is read (decision D131).
+    #[tokio::test]
+    async fn a_batch_past_its_limits_is_refused_before_it_is_held() {
+        let (mut write, read) = tokio::io::duplex(1 << 20);
+        let mut read = tokio::io::BufReader::new(read);
+        let refused = read_batch(&mut read, usize::MAX).await.err().expect("refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("more files"), "{refused}");
+
+        send_batch(&mut write, 1, false, vec![piece(600), piece(600)], 0).await.unwrap();
+        let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
+        let refused = read_batch_within(&mut read, count, 10, 1_000).await.err().expect("refused");
+        assert!(refused.to_string().contains("larger than a copy takes"), "{refused}");
+
+        let (mut write, read) = tokio::io::duplex(1 << 20);
+        let mut read = tokio::io::BufReader::new(read);
+        send_batch(&mut write, 1, false, vec![piece(600), piece(300)], 0).await.unwrap();
+        let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
+        assert!(read_batch_within(&mut read, count, 1, 1_000).await.is_err(), "two files, one allowed");
     }
 }

@@ -1084,3 +1084,125 @@ async fn an_urgent_user_signal_interrupts_a_running_user_activation_and_runs_fir
     );
     assert!(story.iter().any(|e| matches!(e, ActivationEvent::Resumed { delta_summary, .. } if delta_summary.contains("stopped per user request"))));
 }
+
+/// A batch review that sent one task back and then failed (decision D131): the task sent back
+/// is the next round's, and the one it had not handled yet is not taken as accepted; it is
+/// reviewed again, and only that review lets it go, with the user told.
+#[tokio::test]
+async fn a_batch_review_that_fails_after_sending_one_back_reviews_the_rest_again() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let gate = Arc::new(Notify::new());
+    // The first round of each task waits until both are working, so they settle as a batch.
+    let worker = FauxProvider::answering({
+        let gate = gate.clone();
+        move |ctx| {
+            Some(if format!("{:?}", ctx.messages).contains("[Review of your report") {
+                FauxResponse::text("Done: checked again.")
+            } else {
+                held(&gate, "Done: first round.")
+            })
+        }
+    });
+    let principal_model = FauxProvider::answering(|ctx| {
+        let opened = first_said(ctx);
+        Some(if opened.starts_with("[2 tasks settled") {
+            if after_a_tool(ctx) {
+                FauxResponse::error("the request was rejected: bad schema")
+            } else {
+                let task = opened.lines().find_map(|line| line.strip_prefix("Task: ")).unwrap_or_default();
+                let task = task.split_whitespace().next().unwrap_or_default().to_string();
+                FauxResponse::tool_call("p2", "continue_task", json!({ "task_id": task, "critique": "Check again." }))
+            }
+        } else if after_a_tool(ctx) {
+            FauxResponse::text("Handled.")
+        } else if opened.starts_with("[A task settled") {
+            tell_the_user()
+        } else {
+            let start = |topic: &str| json!({ "topic": topic, "review_policy": "batch_unless_failed" });
+            FauxResponse {
+                steps: vec![
+                    FauxStep::ToolCall { id: "s1".into(), name: "start_task".into(), arguments: start("Count A") },
+                    FauxStep::ToolCall { id: "s2".into(), name: "start_task".into(), arguments: start("Count B") },
+                ],
+                stop_reason: StopReason::ToolUse,
+                error: None,
+            }
+        })
+    });
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    chat.principal().wake(signal("Count both", None));
+    until("both tasks working", || chat.pool().running() == 2).await;
+    // Let both first rounds finish, however late each began to wait.
+    let release = tokio::spawn({
+        let (gate, pool) = (gate.clone(), chat.pool().clone());
+        async move {
+            while pool.views().iter().any(|view| view.settled.is_none() && view.round == 0) {
+                gate.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+    let mut verdicts: Vec<(String, bool, bool, u32)> = Vec::new();
+    while verdicts.iter().filter(|(_, accepted, _, _)| *accepted).count() < 2 {
+        if let ModuleEvent::Reviewed { task, accepted, said, round } = next(&mut events).await {
+            verdicts.push((task, accepted, said, round));
+        }
+    }
+    release.abort();
+    let sent_back: Vec<_> = verdicts.iter().filter(|(_, accepted, _, _)| !accepted).collect();
+    assert_eq!(sent_back.len(), 1, "{verdicts:?}");
+    let other = verdicts.iter().find(|(task, ..)| *task != sent_back[0].0).unwrap().0.clone();
+    let of_other: Vec<_> = verdicts.iter().filter(|(task, ..)| *task == other).collect();
+    assert_eq!(of_other, [&(other.clone(), true, true, 0)], "let go only by a review that told the user: {verdicts:?}");
+    let decisions = DecisionJournal::new(&Paths { home: home.path().to_path_buf() }).load();
+    let again = format!("Review task {other} again");
+    assert!(decisions.iter().any(|d| d.topic.starts_with(&again)), "it was reviewed again: {decisions:#?}");
+}
+
+/// A settlement the full queue has no room for (decision D131) is not left in the pool unsaid:
+/// its task is let go and the user is told what it reported.
+#[tokio::test]
+async fn a_settlement_dropped_from_a_full_queue_is_let_go_and_told() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let settings = json!({
+        "sandbox": "off",
+        "chat": { "review": "always" },
+        "principal": { "maxActivationsQueued": 1 },
+    });
+    std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: counted 3 files.")));
+    let busy = Arc::new(Notify::new());
+    let principal_model = FauxProvider::answering({
+        let busy = busy.clone();
+        move |ctx| Some(if after_a_tool(ctx) { FauxResponse::text("Handled.") } else { held(&busy, "Noted.") })
+    });
+    let chat_model = phrasing_chat();
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    // The Principal is busy with one request, and material that came in fills its queue.
+    chat.principal().wake(signal("First thing", None));
+    until("the Principal busy", || principal_model.requests().len() == 1).await;
+    let inbound = Trigger::Inbound { source: "webhook".into(), note: "a note".into(), text: "news".into() };
+    chat.principal().wake(inbound);
+    until("the queue full", || chat.principal().status().queued.len() == 1).await;
+    // A task settles now: its review has no room.
+    let brief = nypi_core::task_pool::TaskBrief { instruction: "count the files".into(), ..Default::default() };
+    let started = chat.pool().start(brief, nypi_core::pulse::PulseSource::module("test"), None).await.unwrap();
+    let (mut reviewed, mut told) = (None, None);
+    while reviewed.is_none() || told.is_none() {
+        match next(&mut events).await {
+            ModuleEvent::Reviewed { task, accepted, said, round } => {
+                assert_eq!(task, started.task.0);
+                reviewed = Some((accepted, said, round));
+            }
+            ModuleEvent::Replied { text, stimulus: true, .. } => told = Some(text),
+            _ => {}
+        }
+    }
+    assert_eq!(reviewed, Some((true, true, 0)));
+    assert!(told.unwrap().contains("too much queued"));
+    assert!(chat.pool().views().is_empty(), "the task was let go");
+    busy.notify_waiters();
+}

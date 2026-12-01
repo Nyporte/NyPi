@@ -115,10 +115,13 @@ fn evict<T>(files: &mut HashMap<PathBuf, T>, used: impl Fn(&T) -> Instant) {
 }
 
 /// Where a file's lines start, by time: at every `MARK_EVERY`th line, its offset and the newest
-/// time of any line before it, taken from the raw text, up to `scanned` bytes. Several processes
+/// time of any line before it, taken from the raw text, up to `scanned` bytes, read as the log's
+/// `Position` (so a file replaced by another, even a longer one, is marked again from its start,
+/// never past what was there before). Several processes
 /// append at once, so times step back now and then; the newest so far never does, which keeps
 /// the marks sorted and a window from skipping a line.
 struct Marks {
+    position: nypi_vault::jsonl::Position,
     scanned: u64,
     lines: usize,
     newest: String,
@@ -128,7 +131,14 @@ struct Marks {
 
 impl Marks {
     fn new() -> Self {
-        Marks { scanned: 0, lines: 0, newest: String::new(), marks: Vec::new(), used: Instant::now() }
+        Marks {
+            position: Default::default(),
+            scanned: 0,
+            lines: 0,
+            newest: String::new(),
+            marks: Vec::new(),
+            used: Instant::now(),
+        }
     }
 
     /// Take in the whole lines of `bytes`, which start at `scanned`; what follows the last newline
@@ -313,20 +323,18 @@ impl ReadCache {
     /// Where a window of `file` from `from` may begin, its marks brought up to date by scanning
     /// only what was appended.
     pub fn window_start(&self, file: &Path, from: &str) -> u64 {
-        let len = std::fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
         let mut all = lock(&self.marks);
         evict(&mut all, |marks| marks.used);
         let kept = all.entry(file.to_path_buf()).or_insert_with(Marks::new);
-        if len < kept.scanned {
-            *kept = Marks::new();
-        }
-        if len > kept.scanned
-            && let Ok(mut handle) = std::fs::File::open(file)
-            && handle.seek(SeekFrom::Start(kept.scanned)).is_ok()
-        {
-            let mut bytes = Vec::new();
-            if handle.read_to_end(&mut bytes).is_ok() {
-                kept.scan(&bytes);
+        match kept.position.advance(file) {
+            None => *kept = Marks::new(),
+            Some(appended) => {
+                if appended.restarted {
+                    let position = std::mem::take(&mut kept.position);
+                    *kept = Marks::new();
+                    kept.position = position;
+                }
+                kept.scan(&appended.lines);
             }
         }
         kept.used = Instant::now();
@@ -677,5 +685,29 @@ mod tests {
         assert!(held.upgrade().is_some(), "kept while its cache lives");
         drop(one);
         assert!(held.upgrade().is_none(), "let go with its cache");
+    }
+
+    /// A file replaced by another, here a longer one of shorter lines, is marked again from its
+    /// start: no mark of the old file points into the new one.
+    #[test]
+    fn a_replaced_file_is_marked_again_from_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let file = dir.path().join("2026-11-25.jsonl");
+        let pad = "x".repeat(120);
+        let old: String = (0..300)
+            .map(|i| format!("{}\n", json!({ "payload": { "n": i, "pad": pad }, "source": "agent", "ts": second(i) })))
+            .collect();
+        std::fs::write(&file, &old).unwrap();
+        assert!(cache.window_start(&file, &second(260)) > 0, "marked");
+        let new: String = (0..900).map(|i| timed(i, &second(i))).collect();
+        assert!(new.len() > old.len());
+        let draft = dir.path().join("draft");
+        std::fs::write(&draft, &new).unwrap();
+        std::fs::rename(&draft, &file).unwrap();
+        let kept = cache.load_window(dir.path(), 2, &second(260), audit::parse);
+        assert_eq!(kept.len(), 640, "every line of the window");
+        assert_eq!(kept[0]["payload"]["n"], 260);
+        assert_eq!(lock(&cache.marks).get(&file).unwrap().lines, 900);
     }
 }

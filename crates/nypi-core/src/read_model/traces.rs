@@ -223,7 +223,8 @@ pub struct Store<'p> {
     pub joined: HashMap<String, String>,
     pub lines: std::sync::Arc<Vec<ActivationLine>>,
     pub tasks: BTreeMap<TaskId, TaskRecord>,
-    pub decisions: Vec<Decision>,
+    /// The journal's shared snapshot: read, never copied.
+    pub decisions: std::sync::Arc<Vec<Decision>>,
     /// Stimulus turns that carried a `direct` task's answer.
     pub delivered: HashMap<usize, Delivery>,
     acts: RefCell<HashMap<String, Option<Rc<Act>>>>,
@@ -281,7 +282,7 @@ impl<'p> Store<'p> {
             joined,
             lines,
             tasks: Ledger::new(paths.ledger()).load(),
-            decisions: DecisionJournal::new(paths).load(),
+            decisions: DecisionJournal::new(paths).snapshot(),
             delivered: HashMap::new(),
             acts: RefCell::default(),
             alive,

@@ -540,12 +540,13 @@ async fn the_relay_holds_to_its_key_its_limits_and_the_address_it_is_given() {
     assert!(request.starts_with("GET /board HTTP/1.1\r\n"), "{request}");
     assert!(request.contains("X-NyPi-Client: 203.0.113.9") && request.contains("Connection: close"), "{request}");
 
-    // Four connections a minute from one address, then 429.
+    // Four connections a minute from one address, then 429. A hub's registration counts too
+    // (decision D131): the stranger's, from here, was the third.
     let mut statuses = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         statuses.push(http.get(format!("{entry}/_nypi/none")).send().await.unwrap().status().as_u16());
     }
-    assert_eq!(statuses, [404, 404, 429], "after the link and the page from here, two more, then refused");
+    assert_eq!(statuses, [404, 429], "after the link, the page, and the stranger's registration, one more");
 
     // Without trusting the proxy, the header is not believed.
     let (relay, entry, _home) = start_relay(RelaySettings { trust_proxy: false, ..Default::default() }).await;

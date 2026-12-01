@@ -131,27 +131,45 @@ impl SecretStore {
 
     fn load(&self) -> anyhow::Result<File> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} is not a secret store this version reads", self.path.display())),
+            Ok(bytes) => self.parse(&bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
             Err(error) => Err(error).with_context(|| format!("cannot read {}", self.path.display())),
         }
     }
 
-    /// Write the whole store through a draft, owner-only, so a crash never leaves half of it.
-    fn save(&self, file: &File) -> anyhow::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
+    fn parse(&self, bytes: &[u8]) -> anyhow::Result<File> {
+        serde_json::from_slice(bytes)
+            .with_context(|| format!("{} is not a secret store this version reads", self.path.display()))
+    }
+
+    /// Read the store, change it, and write it whole (owner-only, through a draft of its own and
+    /// a rename), under the file's write lock, so two changes in one process never start from
+    /// the same version and lose one. `change` says whether it changed anything.
+    fn change<T>(&self, change: impl FnOnce(&mut File) -> (bool, T)) -> anyhow::Result<T> {
+        let mut failed = None;
+        let out = crate::atomic::update(&self.path, true, |before| {
+            let mut file = match before {
+                None => File::default(),
+                Some(bytes) => match self.parse(&bytes) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        failed = Some(error);
+                        return Err(std::io::Error::other("unreadable store"));
+                    }
+                },
+            };
+            let (changed, out) = change(&mut file);
+            if !changed {
+                return Ok((None, Some(out)));
+            }
+            let bytes = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
+            Ok((Some(bytes), Some(out)))
+        });
+        match (out, failed) {
+            (_, Some(error)) => Err(error),
+            (Ok(out), None) => Ok(out.expect("given back whenever the change ran")),
+            (Err(error), None) => Err(error).with_context(|| format!("cannot write {}", self.path.display())),
         }
-        let draft = self.path.with_extension("enc.tmp");
-        let _ = std::fs::remove_file(&draft);
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true).mode(0o600);
-        let mut handle = options.open(&draft).with_context(|| format!("cannot write {}", draft.display()))?;
-        std::io::Write::write_all(&mut handle, &serde_json::to_vec_pretty(file)?)?;
-        handle.sync_all()?;
-        std::fs::rename(&draft, &self.path).with_context(|| format!("cannot write {}", self.path.display()))
     }
 
     /// Keep `value` under `handle`, replacing what was there.
@@ -170,12 +188,11 @@ impl SecretStore {
                 &mut sealed,
             )
             .map_err(|_| anyhow!("the secret could not be sealed"))?;
-        let mut file = self.load()?;
-        file.entries.insert(
-            format!("{}/{}", handle.scope, handle.name),
-            Sealed { nonce: STANDARD.encode(nonce), sealed: STANDARD.encode(sealed), updated: now() },
-        );
-        self.save(&file)
+        let entry = Sealed { nonce: STANDARD.encode(nonce), sealed: STANDARD.encode(sealed), updated: now() };
+        self.change(|file| {
+            file.entries.insert(format!("{}/{}", handle.scope, handle.name), entry);
+            (true, ())
+        })
     }
 
     fn open_entry(&self, handle: &Handle, entry: &Sealed) -> anyhow::Result<Secret> {
@@ -203,12 +220,10 @@ impl SecretStore {
 
     /// Take the secret under `handle` away. False when there was none.
     pub fn remove(&self, handle: &Handle) -> anyhow::Result<bool> {
-        let mut file = self.load()?;
-        let removed = file.entries.remove(&format!("{}/{}", handle.scope, handle.name)).is_some();
-        if removed {
-            self.save(&file)?;
-        }
-        Ok(removed)
+        self.change(|file| {
+            let removed = file.entries.remove(&format!("{}/{}", handle.scope, handle.name)).is_some();
+            (removed, removed)
+        })
     }
 
     /// Every handle and when it was last set. Never a value.
@@ -224,15 +239,22 @@ impl SecretStore {
     /// Every secret that opens, for the scrubber: output is searched for all of them, not only
     /// the one a call used.
     pub fn all(&self) -> Vec<(Handle, Secret)> {
-        let Ok(file) = self.load() else { return Vec::new() };
-        file.entries
+        self.all_read().unwrap_or_default()
+    }
+
+    /// Every secret that opens, or why the store could not be read at all (so a reader that
+    /// keeps what it knew can tell a store that cannot be read now from one that holds none).
+    fn all_read(&self) -> anyhow::Result<Vec<(Handle, Secret)>> {
+        let file = self.load()?;
+        Ok(file
+            .entries
             .iter()
             .filter_map(|(name, entry)| {
                 let handle = Handle::parse(name).ok()?;
                 let secret = self.open_entry(&handle, entry).ok()?;
                 Some((handle, secret))
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -280,8 +302,15 @@ pub fn master_key(home: &Path) -> anyhow::Result<[u8; 32]> {
         }
     }
     let key = new_key()?;
-    write_key_file(&file, &key)?;
-    Ok(key)
+    // Two processes (or threads) making the first key at once: one key is published whole, and
+    // the other takes it rather than sealing secrets under a key nobody keeps.
+    match write_key_file(&file, &key) {
+        Ok(()) => Ok(key),
+        Err(error) => match std::fs::read_to_string(&file) {
+            Ok(text) => key_from_hex(&text).ok_or_else(|| anyhow!("{} does not hold a master key", file.display())),
+            Err(_) => Err(error),
+        },
+    }
 }
 
 /// Keep `key` as the master key of the NyPi home `home`, where `master_key` will find it: the
@@ -294,11 +323,12 @@ pub fn install_master_key(home: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
         && default_home.as_deref() == Some(home)
         && !matches!(std::env::var("NYPI_SECRETS_KEYCHAIN").as_deref(), Ok("off"));
     if keychain && keychain_write(key) {
+        // The keychain holds the new key durably (it read back), so the file may go now.
         let _ = std::fs::remove_file(&file);
         return Ok(());
     }
-    let _ = std::fs::remove_file(&file);
-    write_key_file(&file, key)
+    // Renamed over the old file whole, so the old key stays until the new one is on disk.
+    crate::atomic::write_private(&file, hex(key).as_bytes()).with_context(|| format!("cannot write {}", file.display()))
 }
 
 /// The key as 64 hex characters and back, for carrying it between machines.
@@ -316,16 +346,27 @@ fn new_key() -> anyhow::Result<[u8; 32]> {
     Ok(key)
 }
 
+/// Publish a first key at `file`, whole, only when there is none: written and synced in a draft
+/// of its own, then linked into place, which fails when another writer got there first (a reader
+/// never sees an empty or half-written key, and no key is replaced).
 fn write_key_file(file: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true).mode(0o600);
-    let mut handle = options.open(file).with_context(|| format!("cannot write {}", file.display()))?;
-    std::io::Write::write_all(&mut handle, hex(key).as_bytes())?;
-    Ok(())
+    let mut bytes = [0u8; 8];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| anyhow!("the system gave no random bytes"))?;
+    let draft = file.with_file_name(format!(".secrets.key.{}-{}.tmp", std::process::id(), u64::from_le_bytes(bytes)));
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true).mode(0o600);
+        let mut handle = options.open(&draft)?;
+        std::io::Write::write_all(&mut handle, hex(key).as_bytes())?;
+        handle.sync_all()?;
+        std::fs::hard_link(&draft, file)
+    })();
+    let _ = std::fs::remove_file(&draft);
+    written.with_context(|| format!("cannot write {}", file.display()))
 }
 
 fn keychain_read() -> Option<[u8; 32]> {
@@ -514,7 +555,21 @@ impl StreamScrub {
 pub struct LiveScrubber {
     path: PathBuf,
     home: PathBuf,
-    held: std::sync::Mutex<(Option<FileSeen>, std::sync::Arc<SecretScrubber>)>,
+    held: std::sync::Mutex<Held>,
+    /// How long a store that could not be opened waits before it is tried again.
+    retry: std::time::Duration,
+}
+
+/// What a live scrubber knows of its store.
+#[derive(Default)]
+struct Held {
+    /// The file as it was when `scrubber` was made from it.
+    seen: Option<FileSeen>,
+    scrubber: std::sync::Arc<SecretScrubber>,
+    /// When the store last failed to open: tried again after `retry`, not at every scrub (on a
+    /// Mac each try may ask the keychain), and not only once the file changes (the failure may
+    /// have been the keychain's, or a read's, and pass).
+    failed: Option<std::time::Instant>,
 }
 
 /// A file's modification time and size, as last seen.
@@ -529,7 +584,12 @@ impl std::fmt::Debug for LiveScrubber {
 impl LiveScrubber {
     /// The scrubber of the store in the NyPi home `home` (`secrets.enc`).
     pub fn new(home: &Path) -> LiveScrubber {
-        LiveScrubber { path: home.join("secrets.enc"), home: home.to_path_buf(), held: Default::default() }
+        LiveScrubber {
+            path: home.join("secrets.enc"),
+            home: home.to_path_buf(),
+            held: Default::default(),
+            retry: std::time::Duration::from_secs(5),
+        }
     }
 
     /// One that never reloads: for a store opened elsewhere, and for tests.
@@ -537,32 +597,38 @@ impl LiveScrubber {
         LiveScrubber {
             path: PathBuf::new(),
             home: PathBuf::new(),
-            held: std::sync::Mutex::new((None, std::sync::Arc::new(scrubber))),
+            held: std::sync::Mutex::new(Held { scrubber: std::sync::Arc::new(scrubber), ..Held::default() }),
+            retry: std::time::Duration::ZERO,
         }
     }
 
     /// The scrubber as the store reads now.
     pub fn current(&self) -> std::sync::Arc<SecretScrubber> {
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.path.as_os_str().is_empty() {
-            return held.1.clone();
+            return held.scrubber.clone();
         }
         let seen = std::fs::metadata(&self.path)
             .ok()
             .map(|meta| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len()));
-        if seen != held.0 {
-            // Gone: nothing is left to scrub. Changed: read it again; a store that cannot be
-            // opened keeps what was known, and is not asked again until it changes once more.
+        let waiting = held.failed.is_some_and(|failed| failed.elapsed() < self.retry);
+        if seen != held.seen && !waiting {
+            // Gone: nothing is left to scrub. Changed: read it again. A store that cannot be
+            // opened now keeps what was known and is not taken as seen, so it is tried again.
             let fresh = match seen {
-                None => Some(SecretScrubber::default()),
-                Some(_) => SecretStore::open(&self.home).ok().map(|store| SecretScrubber::new(store.all())),
+                None => Ok(SecretScrubber::default()),
+                Some(_) => SecretStore::open(&self.home).and_then(|store| store.all_read()).map(SecretScrubber::new),
             };
-            if let Some(fresh) = fresh {
-                held.1 = std::sync::Arc::new(fresh);
+            match fresh {
+                Ok(fresh) => {
+                    held.scrubber = std::sync::Arc::new(fresh);
+                    held.seen = seen;
+                    held.failed = None;
+                }
+                Err(_) => held.failed = Some(std::time::Instant::now()),
             }
-            held.0 = seen;
         }
-        held.1.clone()
+        held.scrubber.clone()
     }
 
     pub fn scrub(&self, text: &str) -> String {
@@ -1022,5 +1088,80 @@ mod tests {
         assert!(!clean.contains("tok_live") && !clean.contains("hunter2"), "{clean}");
         // Unchanged, the store is not read again.
         assert!(std::sync::Arc::ptr_eq(&live.current(), &live.current()));
+    }
+
+    /// A store that cannot be opened for a moment (its key unreadable) keeps what was known and
+    /// is tried again later, not only once the file changes again.
+    #[test]
+    fn the_live_scrubber_tries_a_store_that_failed_to_open_again() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SecretStore::open(home.path()).unwrap();
+        store.set(&Handle::parse("cred://shop/token").unwrap(), "tok_live_9f8e7d6c5b").unwrap();
+        let key = std::fs::read(home.path().join("secrets.key")).unwrap();
+        std::fs::write(home.path().join("secrets.key"), b"not a key").unwrap();
+        let mut live = LiveScrubber::new(home.path());
+        live.retry = std::time::Duration::ZERO;
+        assert_eq!(live.scrub("tok_live_9f8e7d6c5b"), "tok_live_9f8e7d6c5b", "nothing known yet");
+        std::fs::write(home.path().join("secrets.key"), key).unwrap();
+        // The store file did not change, yet the failure is not remembered as its state.
+        assert_eq!(live.scrub("tok_live_9f8e7d6c5b"), "[REDACTED:cred://shop/token]");
+    }
+
+    /// Changes from many threads of one process are all kept: each starts from the last one.
+    #[test]
+    fn concurrent_changes_to_the_store_lose_none() {
+        let (_dir, store) = store();
+        let store = std::sync::Arc::new(store);
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for m in 0..5 {
+                        store.set(&Handle::parse(&format!("cred://t{n}/s{m}")).unwrap(), "value-123456").unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        assert_eq!(store.list().unwrap().len(), 40);
+        let left: Vec<_> = std::fs::read_dir(_dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no draft left: {left:?}");
+    }
+
+    /// Many first uses of a home at once agree on one master key, and every one of them can
+    /// open what another sealed.
+    #[test]
+    fn a_first_master_key_made_at_once_is_one_key() {
+        let home = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..8)
+            .map(|_| {
+                let home = home.path().to_path_buf();
+                std::thread::spawn(move || master_key(&home).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(keys.iter().all(|key| *key == keys[0]), "every caller holds the one key");
+        assert_eq!(master_key(home.path()).unwrap(), keys[0]);
+        let left: Vec<_> = std::fs::read_dir(home.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no draft left: {left:?}");
+    }
+
+    /// Installing a key replaces the file whole and owner-only: the old key is there until the
+    /// new one is, and a store sealed under the new key opens.
+    #[test]
+    fn an_installed_key_replaces_the_old_one_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let old = master_key(home.path()).unwrap();
+        let new = [42u8; 32];
+        assert_ne!(old, new);
+        install_master_key(home.path(), &new).unwrap();
+        assert_eq!(master_key(home.path()).unwrap(), new);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home.path().join("secrets.key")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let left: Vec<_> = std::fs::read_dir(home.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no draft left: {left:?}");
     }
 }

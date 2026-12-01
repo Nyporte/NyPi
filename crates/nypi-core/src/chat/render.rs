@@ -137,7 +137,9 @@ pub(super) struct BasePrompt {
     pub(super) book: crate::prompt_book::PromptBook,
     pub(super) agent_name: String,
     pub(super) user_ref: String,
-    pub(super) self_prompt: String,
+    /// Lucia's `self.md`, read again at every turn like the charter, so a lesson written since
+    /// the last turn is in the next one's prompt (decision D131).
+    pub(super) self_file: std::path::PathBuf,
 }
 
 impl BasePrompt {
@@ -146,10 +148,19 @@ impl BasePrompt {
             .book
             .render_checked(name, &[("agent_name", self.agent_name.as_str()), ("user_ref", self.user_ref.as_str())]);
         let mut prompt = rendered.trim().to_string();
-        if !self.self_prompt.trim().is_empty() {
-            prompt.push_str(&format!("\n\n<self>\n{}\n</self>", self.self_prompt.trim()));
-        }
+        prompt.push_str(&self_section(&self.self_file));
         (prompt, warning)
+    }
+}
+
+/// The `<self>` section of a plane's system prompt, from `self.md` as it reads now: empty when
+/// there is none. The same text gives the same section, so the cached prompt holds until the
+/// file changes.
+pub(crate) fn self_section(file: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    match text.trim() {
+        "" => String::new(),
+        text => format!("\n\n<self>\n{text}\n</self>"),
     }
 }
 
@@ -211,8 +222,9 @@ mod tests {
             book: crate::prompt_book::PromptBook::new(&crate::config::Paths { home: home.path().to_path_buf() }),
             agent_name: "Lucia".into(),
             user_ref: "the user's".into(),
-            self_prompt: "I keep things short.".into(),
+            self_file: home.path().join("self.md"),
         };
+        std::fs::write(home.path().join("self.md"), "I keep things short.\n").unwrap();
         let (before, warning) = stable_prompt(&base, "chat", None);
         assert!(warning.is_none());
         let idle = status("Idle.", "idle");

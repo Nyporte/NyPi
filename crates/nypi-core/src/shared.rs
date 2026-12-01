@@ -14,7 +14,9 @@ static LIVE_SCRUBBERS: SharedByKey<std::path::PathBuf, nypi_vault::secrets::Live
 
 /// The live scrubber of the NyPi home `home`, shared with every other holder of it.
 pub fn live_scrubber(home: &std::path::Path) -> Arc<nypi_vault::secrets::LiveScrubber> {
-    LIVE_SCRUBBERS.get_or_insert_with(home.to_path_buf(), || nypi_vault::secrets::LiveScrubber::new(home))
+    // Keyed by the home's real path, so two spellings of one home (a symlink, `..`) share one.
+    let key = nypi_vault::home::real_path(home);
+    LIVE_SCRUBBERS.get_or_insert_with(key, || nypi_vault::secrets::LiveScrubber::new(home))
 }
 
 #[cfg(test)]

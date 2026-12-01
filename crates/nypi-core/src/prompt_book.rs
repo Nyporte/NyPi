@@ -181,13 +181,6 @@ pub const PROMPTS: &[PromptInfo] = &[
         placeholders: &["{{goal}}", "{{path}}", "{{text}}", "{{note}}"],
     },
     PromptInfo {
-        name: "specialist-external",
-        title: "Specialist: external CLI preamble",
-        reads: "Prepended to every task handed to an external specialist CLI (Codex, Claude Code, etc.).",
-        builtin: include_str!("../prompts/specialist-external.md"),
-        placeholders: &["{{briefing}}", "{{task}}"],
-    },
-    PromptInfo {
         name: "portrait-intro",
         title: "Portrait: section intro",
         reads: "Introduces `<portrait>` in Chat, Principal, and Worker system prompts.",
@@ -665,12 +658,10 @@ impl PromptBook {
         if text.trim() == prompt.builtin_text().trim() {
             return self.reset(name);
         }
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|error| format!("could not make {}: {error}", self.dir.display()))?;
-        let file = self.file(name);
-        let partial = self.dir.join(format!(".{name}.md.partial"));
-        std::fs::write(&partial, text).map_err(|error| format!("could not write the prompt: {error}"))?;
-        std::fs::rename(&partial, &file).map_err(|error| format!("could not save the prompt: {error}"))
+        // A draft of this write's own, then a rename: two saves at once never share a draft, and
+        // a reader never sees half a prompt.
+        nypi_vault::atomic::write(&self.file(name), text.as_bytes())
+            .map_err(|error| format!("could not save the prompt: {error}"))
     }
 
     /// Go back to the built-in text.

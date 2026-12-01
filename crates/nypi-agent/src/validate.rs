@@ -40,6 +40,17 @@ fn check(schema: &Value, value: &mut Value, path: &str, errors: &mut Vec<String>
 }
 
 fn check_object(schema: &Value, object: &mut Map<String, Value>, path: &str, errors: &mut Vec<String>) {
+    let properties = schema.get("properties").and_then(Value::as_object);
+    // Models often send null for omitted optional fields. It is taken out before `required` is
+    // checked, so a null for a required field that does not allow null counts as missing rather
+    // than passing the check and reaching the tool as an absent key.
+    if let Some(properties) = properties {
+        for (name, property_schema) in properties {
+            if object.get(name).is_some_and(Value::is_null) && !schema_types(property_schema).contains(&"null") {
+                object.remove(name);
+            }
+        }
+    }
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
             if !object.contains_key(name) {
@@ -47,14 +58,9 @@ fn check_object(schema: &Value, object: &mut Map<String, Value>, path: &str, err
             }
         }
     }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+    if let Some(properties) = properties {
         for (name, property_schema) in properties {
             if let Some(value) = object.get_mut(name) {
-                // Models often send null for omitted optional fields.
-                if value.is_null() && !schema_types(property_schema).contains(&"null") {
-                    object.remove(name);
-                    continue;
-                }
                 check(property_schema, value, &join(path, name), errors);
             }
         }
@@ -143,5 +149,21 @@ mod tests {
         let error = validate_arguments(&schema(), &mut args).unwrap_err();
         assert!(error.contains("path: missing required property"), "{error}");
         assert!(error.contains("edits[0].oldText: missing required property"), "{error}");
+    }
+
+    #[test]
+    fn null_for_a_required_field_is_missing() {
+        let mut args = json!({ "path": null });
+        let error = validate_arguments(&schema(), &mut args).unwrap_err();
+        assert!(error.contains("path: missing required property"), "{error}");
+    }
+
+    #[test]
+    fn null_stays_for_a_required_field_that_allows_it() {
+        let schema =
+            json!({ "type": "object", "required": ["note"], "properties": { "note": { "type": ["string", "null"] } } });
+        let mut args = json!({ "note": null });
+        validate_arguments(&schema, &mut args).unwrap();
+        assert_eq!(args, json!({ "note": null }));
     }
 }

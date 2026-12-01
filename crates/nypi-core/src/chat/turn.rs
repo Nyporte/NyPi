@@ -330,8 +330,12 @@ impl Module {
             tools: self.lookup_tools.clone(),
             tool_execution: ExecutionMode::Parallel,
             system_prompt: self.stable_prompt("chat-lookup"),
+            // No gate: chat's reads never wait on an approval (`allowed_unasked` judges each).
+            // The Inspector still follows every read that ran and scrubs its result, so nothing
+            // of a secret reaches the lookup's model, the board's flight, or what goes up to the
+            // Principal (decision D131).
             gates: Vec::new(),
-            observers: Vec::new(),
+            observers: vec![self.inspector.clone() as Arc<dyn nypi_agent::ToolObserver>],
             turn_hooks: None,
             session_id: None,
             ..chat.config.clone()
@@ -365,24 +369,15 @@ impl Module {
     }
 
     /// A turn the user sees. Messages that arrive meanwhile join it; what arrived too late for
-    /// it is returned, to be the next turn.
-    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str) -> Vec<String> {
+    /// it is returned, each with where it was said, to be the next turn.
+    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str) -> Vec<(String, Option<crate::place::Focus>)> {
         let mut conversation = agent.messages.clone();
         conversation.push(Message::user_text(text));
         self.live.begin_answer(conversation);
         self.answer(agent, text).await;
         // What joined after the answer's last request is taken here, once nothing joins any more.
         self.live.end_answer();
-        agent
-            .handle()
-            .steering
-            .take_all()
-            .iter()
-            .filter_map(|message| match message {
-                Message::User(user) => Some(nypi_ai::text_of(&user.content)),
-                _ => None,
-            })
-            .collect()
+        self.live.left_over(agent.handle().steering.take_all())
     }
 
     /// The first reply to the user's message (decision D114): at once, with no tools and
@@ -395,7 +390,6 @@ impl Module {
             None,
             PulsePayload::UserMessage { delivery: Delivery::Prompt, text: text.to_string() },
         );
-        *self.cause.lock().unwrap() = Some(pulse.clone());
         let mut prompts: Vec<Message> = Vec::new();
         let mut message = Message::user_text(text);
         let mut recalled = Vec::new();
@@ -421,19 +415,19 @@ impl Module {
         let shown = shown.clone().of(None, Some(shown.turn_id.clone()));
         let (mut added, seen) = self.run_turn(agent, prompts, None, &pulse, &shown).await;
         let ttft_ms = shown.ttft_ms(began);
+        if self.live.answer_aborted() || ended_aborted(&added) {
+            return self.answer_stopped(agent, text, &pulse, &shown, (&added, &seen), recalled, ttft_ms);
+        }
         let action = strip_reply(&mut added);
         strip_reply(&mut agent.messages);
         // A reply that failed is never kept or sent again (decision D104): in its place, a plain
         // note of where the message went, so the history reads as it happened.
         if drop_failed_turn(&mut agent.messages) {
-            let model = &agent.config.model;
-            let mut note = nypi_ai::AssistantMessage::empty(model.api.as_str(), &model.provider, &model.id);
-            note.content = vec![ContentBlock::text(
+            let note = assistant_note(
+                agent,
                 "(My reply failed; the message went to the Principal as it was said, which takes it from here.)",
-            )];
-            note.stop_reason = StopReason::Stop;
-            note.timestamp = nypi_ai::now_ms();
-            agent.messages.push(Message::Assistant(note));
+            );
+            agent.messages.push(note);
         }
         let last = added.iter().rev().find_map(|m| match m {
             Message::Assistant(a) => Some(a),
@@ -550,6 +544,56 @@ impl Module {
         );
     }
 
+    /// The user aborted the first reply (decision D131): what it had begun is not kept in chat's
+    /// history (a plain note stands in its place, so every provider still reads one reply for
+    /// each message), interfaces take back what they showed of it, and the turn ends with no
+    /// reply, lookup, or request handed up.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_stopped(
+        &mut self,
+        agent: &mut Agent,
+        text: &str,
+        pulse: &PulseId,
+        shown: &Shown,
+        (added, seen): (&[Message], &[AgentEvent]),
+        recalled: Vec<String>,
+        ttft_ms: u64,
+    ) {
+        drop_unfinished_turn(&mut agent.messages);
+        if matches!(agent.messages.last(), Some(Message::User(_))) {
+            let note = assistant_note(agent, "(The user stopped this reply before it was finished.)");
+            agent.messages.push(note);
+        }
+        strip_tool_turns(&mut agent.messages);
+        trim_history(&mut agent.messages, self.history);
+        self.keep(&agent.messages);
+        if shown.showed_text() {
+            let _ = self.out.send(ModuleEvent::ChatCancelled);
+        }
+        let _ = self.out.send(ModuleEvent::Replied {
+            text: String::new(),
+            pulse: pulse.clone(),
+            signalled: false,
+            lookup: false,
+            stimulus: false,
+        });
+        self.log_turn(
+            TurnRecord {
+                trace_id: Some(shown.turn_id.clone()),
+                turn_id: shown.turn_id.clone(),
+                origin: "userSay".into(),
+                focus: self.live.focus(),
+                user_text: Some(text.to_string()),
+                recalled_memories: recalled,
+                reply_text: "(stopped by the user)".into(),
+                ttft_ms,
+                ..Default::default()
+            },
+            added,
+            seen,
+        );
+    }
+
     /// Hand the user's request to the Principal as a new activation of its own.
     fn signal(&self, trigger: Trigger, pulse: &PulseId) -> SignalFired {
         let activation = crate::principal::new_activation_id();
@@ -568,7 +612,6 @@ impl Module {
     /// `[[PRINCIPAL]]`, it hands the request up with what it read.
     pub(super) async fn investigate(&mut self, chat: &mut Agent, lookup: &mut Agent, request: LookupRequest) {
         let began = Instant::now();
-        *self.cause.lock().unwrap() = Some(request.pulse.clone());
         let conversation = conversation_slice(&chat.messages).unwrap_or_default();
         let status = self.runtime_status();
         let opening = self.base_prompt.book.render(
@@ -696,7 +739,6 @@ impl Module {
             None,
             PulsePayload::Delegated { delivery: Delivery::Prompt, text: stimulus.headline.clone() },
         );
-        *self.cause.lock().unwrap() = Some(cause.clone());
         self.prepare(agent);
         let before = agent.messages.clone();
         let mut note =
@@ -719,6 +761,27 @@ impl Module {
                 let _ = self.out.send(ModuleEvent::ChatCancelled);
             }
             return Some(stimulus);
+        }
+        // The user aborted it (decision D131): nothing of it is kept or told, and it is not
+        // phrased again; the Principal's record of what it asked stays in the turn log.
+        if self.live.stopped() == Some(Stop::Abort) || ended_aborted(&added) {
+            agent.messages = before;
+            if shown.open() {
+                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            }
+            self.log_turn(
+                TurnRecord {
+                    turn_id: shown.turn_id.clone(),
+                    origin: "principalStimulus".into(),
+                    trace_id: stimulus.trace_id.clone(),
+                    stimulus: Some(stimulus),
+                    reply_text: "(stopped by the user)".into(),
+                    ..Default::default()
+                },
+                &added,
+                &seen,
+            );
+            return None;
         }
         // A phrasing that failed leaves nothing behind, its note included (decision D104): a
         // failed reply is never kept or sent again.
@@ -804,6 +867,28 @@ impl Module {
         record.take_steps(added, seen);
         super::log::append(&self.paths, &self.scrubber, &record);
     }
+}
+
+/// Whether a turn's run ended stopped: its last reply was aborted.
+fn ended_aborted(added: &[Message]) -> bool {
+    added
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant(reply) => Some(reply.stop_reason == StopReason::Aborted),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// A plain reply of chat's own, standing where a reply that failed or was stopped would be.
+fn assistant_note(agent: &Agent, text: &str) -> Message {
+    let model = &agent.config.model;
+    let mut note = nypi_ai::AssistantMessage::empty(model.api.as_str(), &model.provider, &model.id);
+    note.content = vec![ContentBlock::text(text)];
+    note.stop_reason = StopReason::Stop;
+    note.timestamp = nypi_ai::now_ms();
+    Message::Assistant(note)
 }
 
 /// Approvals and alerts the status shows, at most.

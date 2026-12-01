@@ -48,6 +48,14 @@ pub struct DelegateTool {
     pub(crate) bus: PulseBus,
     /// The delegating runtime's place, when it is routed: a delegation works at its run's focus.
     pub(crate) place: Option<Arc<crate::place::Place>>,
+    /// What the delegating runtime stands on, handed to the specialist's as `beside` hands it
+    /// to a task's: the models it knows (one catalog, not a second read of it), the settings
+    /// files as they are now, the coding harnesses this computer hosts, and the hub's flag for
+    /// a move.
+    pub(crate) registry: nypi_ai::ModelRegistry,
+    pub(crate) live_settings: Arc<crate::live_settings::LiveSettings>,
+    pub(crate) harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
+    pub(crate) handing_over: Arc<Mutex<crate::runtime::HandingOver>>,
 }
 
 #[async_trait]
@@ -132,6 +140,10 @@ impl DelegateTool {
             bus: self.bus.clone(),
             devices: self.place.as_ref().and_then(|place| place.lookup()),
             focus,
+            registry: self.registry.clone(),
+            live_settings: self.live_settings.clone(),
+            harness_host: self.harness_host.clone(),
+            handing_over: self.handing_over.lock().unwrap().clone(),
         })
     }
 }
@@ -151,6 +163,10 @@ struct Work {
     /// How the delegating run reaches the hub's devices, and where it works (decision D83).
     devices: Option<Arc<dyn crate::place::DeviceLookup>>,
     focus: Option<crate::place::Focus>,
+    registry: nypi_ai::ModelRegistry,
+    live_settings: Arc<crate::live_settings::LiveSettings>,
+    harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
+    handing_over: crate::runtime::HandingOver,
 }
 
 struct Report {
@@ -179,6 +195,10 @@ impl Work {
         options.pulses = Some(self.bus.root().scoped(&format!("delegate:{}", self.cwd.display())));
         // It works where the delegating run works, on another device too, through the same tools.
         options.devices = self.devices.clone();
+        options.registry = Some(self.registry.clone());
+        options.live_settings = Some(self.live_settings.clone());
+        options.harness_host = self.harness_host.clone();
+        options.handing_over = Some(self.handing_over.clone());
         let mut runtime = Runtime::new(options)?;
         runtime.set_task_owner(&specialist.name);
         runtime.set_channel("delegate");

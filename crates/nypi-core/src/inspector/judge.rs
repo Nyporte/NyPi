@@ -29,11 +29,45 @@ pub(super) struct Judge {
     approval: ApprovalSettings,
     /// Says where a call goes when that is not the runtime's own place (decision D79).
     router: Mutex<Option<CallRouter>>,
-    /// The guard and policy for each target a call was routed to so far.
-    elsewhere: Mutex<HashMap<CallTarget, Judges>>,
+    /// The guard and policy for the targets calls were routed to lately, each with when it was
+    /// last used: at most `ELSEWHERE_LIMIT`, the least recently used let go first, so a hub
+    /// that runs for months does not keep one for every folder it ever worked in.
+    elsewhere: Mutex<Elsewhere>,
     /// Tools a trusted folder on another device asks approval for while the run works there
     /// (decision D91): added to the hub's list, never taking anything from it.
     added_tools: RwLock<globset::GlobSet>,
+}
+
+/// How many targets' judges are kept at once.
+const ELSEWHERE_LIMIT: usize = 32;
+
+/// The judges made for targets other than the runtime's own place, by when each was last used.
+#[derive(Default)]
+struct Elsewhere {
+    judges: HashMap<CallTarget, (Judges, u64)>,
+    clock: u64,
+}
+
+impl Elsewhere {
+    fn get(&mut self, target: &CallTarget) -> Option<Judges> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.judges.get_mut(target).map(|(judges, used)| {
+            *used = clock;
+            judges.clone()
+        })
+    }
+
+    fn insert(&mut self, target: CallTarget, judges: Judges) {
+        if self.judges.len() >= ELSEWHERE_LIMIT
+            && let Some(oldest) =
+                self.judges.iter().min_by_key(|(_, (_, used))| *used).map(|(target, _)| target.clone())
+        {
+            self.judges.remove(&oldest);
+        }
+        self.clock += 1;
+        self.judges.insert(target, (judges, self.clock));
+    }
 }
 
 /// The approval policy for the tools `guard` judges: their folder, and the home and disk of
@@ -60,7 +94,7 @@ impl Judge {
             paths: paths.clone(),
             approval: approval.clone(),
             router: Mutex::new(None),
-            elsewhere: Mutex::new(HashMap::new()),
+            elsewhere: Mutex::new(Elsewhere::default()),
             added_tools: RwLock::new(globset::GlobSet::empty()),
         };
         (judge, invalid)
@@ -87,7 +121,7 @@ impl Judge {
         let Some(target) = target else { return self.home.clone() };
         let mut elsewhere = self.elsewhere.lock().unwrap();
         if let Some(judges) = elsewhere.get(target) {
-            return judges.clone();
+            return judges;
         }
         let home = &self.home.0;
         let mut guard = Guard::new(&self.paths, &target.folder, home.protected.clone(), home.sandboxed);
@@ -98,11 +132,6 @@ impl Judge {
         let made = Arc::new((guard, policy));
         elsewhere.insert(target.clone(), made.clone());
         made
-    }
-
-    /// The judges for an agent that runs at `target`: another device's, else the runtime's own.
-    pub(super) fn at_device(&self, target: Option<&CallTarget>) -> Judges {
-        self.at(target.filter(|target| target.device.is_some()))
     }
 
     /// Ask approval for these tool globs too, until the next call replaces them (an empty list
@@ -169,12 +198,47 @@ mod tests {
         let first = judge.at(Some(&target));
         assert!(Arc::ptr_eq(&first, &judge.at(Some(&target))));
         assert!(Arc::ptr_eq(&judge.at(None), judge.home()));
+        // A folder here is judged as itself: this computer's disk, at that folder.
         let here = CallTarget { device: None, ..target };
-        assert!(Arc::ptr_eq(&judge.at_device(Some(&here)), judge.home()), "a folder here is judged as home");
+        let at_here = judge.at(Some(&here));
+        assert!(!Arc::ptr_eq(&at_here, judge.home()));
+        assert_eq!(at_here.0.cwd, std::path::Path::new("/srv/site"));
+        assert!(matches!(at_here.0.disk, super::super::guard::Disk::Here));
         assert!(judge.added_reason("mcp__mail__send").is_none());
         judge.set_added_tools(&["mcp__mail__*".into(), "[".into()]);
         assert!(judge.added_reason("mcp__mail__send").is_some());
         judge.set_added_tools(&[]);
         assert!(judge.added_reason("mcp__mail__send").is_none());
+    }
+
+    /// Only the targets used lately keep their judges: past the limit, the least recently used
+    /// one is let go and made again when a call goes there next.
+    #[test]
+    fn the_judges_kept_for_other_places_are_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (judge, _) = Judge::new(
+            &paths,
+            &ApprovalSettings::default(),
+            super::super::guard::guard_in(home.path(), home.path(), false),
+        );
+        let target = |n: usize| CallTarget { device: None, home: None, folder: format!("/work/{n}").into() };
+        let first = judge.at(Some(&target(0)));
+        for n in 1..ELSEWHERE_LIMIT {
+            judge.at(Some(&target(n)));
+        }
+        // Using the first again makes the second the least recently used.
+        assert!(Arc::ptr_eq(&first, &judge.at(Some(&target(0)))));
+        let second = judge.at(Some(&target(1)));
+        judge.at(Some(&target(1)));
+        judge.at(Some(&target(0)));
+        for n in 2..ELSEWHERE_LIMIT {
+            judge.at(Some(&target(n)));
+        }
+        judge.at(Some(&target(ELSEWHERE_LIMIT)));
+        assert_eq!(judge.elsewhere.lock().unwrap().judges.len(), ELSEWHERE_LIMIT);
+        assert!(Arc::ptr_eq(&first, &judge.at(Some(&target(0)))), "recently used, kept");
+        assert!(!Arc::ptr_eq(&second, &judge.at(Some(&target(1)))), "least recently used, made again");
+        assert_eq!(judge.elsewhere.lock().unwrap().judges.len(), ELSEWHERE_LIMIT);
     }
 }

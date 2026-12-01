@@ -37,7 +37,7 @@ impl Runtime {
         let crate::place::HarnessSite { node, folder, target } = self.place.node_for(focus.as_ref())?;
         // How the agent reaches the fabric is its device's to say (decision D111): a harness on
         // another device follows that device's own profile; one here, this computer's.
-        let transport = match &target {
+        let transport = match target.as_ref().and_then(|target| target.device.as_ref()) {
             Some(_) => None,
             None => local.as_ref().map(|profile| profile.mcp_transport),
         };

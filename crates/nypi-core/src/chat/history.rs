@@ -182,6 +182,19 @@ pub(super) fn append_marker(messages: &mut [Message], marker: &str) {
     }
 }
 
+/// Take off the last reply when it was stopped or failed: what the user aborted is not kept
+/// (decision D131). Says whether there was one.
+pub(super) fn drop_unfinished_turn(messages: &mut Vec<Message>) -> bool {
+    let unfinished = matches!(
+        messages.last(),
+        Some(Message::Assistant(reply)) if matches!(reply.stop_reason, StopReason::Aborted | StopReason::Error)
+    );
+    if unfinished {
+        messages.pop();
+    }
+    unfinished
+}
+
 /// Take a reply that failed (`StopReason::Error`) off the end of the transcript. True when
 /// there was one.
 pub(super) fn drop_failed_turn(messages: &mut Vec<Message>) -> bool {

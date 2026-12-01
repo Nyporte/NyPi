@@ -56,14 +56,21 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let generation = node.links.fetch_add(1, Ordering::SeqCst) + 1;
     let (events, mut outgoing) = mpsc::unbounded_channel::<FromNode>();
     let _ = events.send(FromNode::Hello { report: node.report() });
     // What ended while no link was up, or before the hub acknowledged it.
     for result in node.unacknowledged() {
         let _ = events.send(result);
     }
-    *node.current.lock().unwrap() = Some(events.clone());
+    // Numbered and made current under one lock: two links starting at once can never leave the
+    // older one current with the newer number, which would send everything into the old link
+    // and let its end take the newer one away.
+    let generation = {
+        let mut current = node.current.lock().unwrap();
+        let generation = node.links.fetch_add(1, Ordering::SeqCst) + 1;
+        *current = Some(events.clone());
+        generation
+    };
     // One writer, so two calls' messages never interleave within a line.
     let writing = tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
@@ -74,8 +81,11 @@ where
             }
         }
     });
+    // Whatever way serving ends (the link closed, or this future dropped by whoever awaited it),
+    // the link stops being current, its writer stops, and the calls' lease starts.
+    let _end = LinkEnd { node: node.clone(), generation, writing, lease };
     let mut reader = BufReader::new(read);
-    let ended = loop {
+    loop {
         let line = match read_line(&mut reader, MAX_LINE).await {
             Ok(Some(line)) => line,
             Ok(None) => break Ok(()),
@@ -155,23 +165,60 @@ where
                 });
             }
         }
-    };
-    {
-        let mut current = node.current.lock().unwrap();
-        if node.links.load(Ordering::SeqCst) == generation {
-            *current = None;
+    }
+}
+
+/// The end of one link's serving, done when it is dropped.
+struct LinkEnd {
+    node: Arc<Node>,
+    generation: u64,
+    writing: tokio::task::JoinHandle<()>,
+    lease: Duration,
+}
+
+impl Drop for LinkEnd {
+    fn drop(&mut self) {
+        {
+            let mut current = self.node.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.node.links.load(Ordering::SeqCst) == self.generation {
+                *current = None;
+            }
+        }
+        self.writing.abort();
+        // Calls go on for the lease; withdrawn after it unless another link took this one's
+        // place. With no runtime left to wait on, nothing can collect them: withdrawn now.
+        let (waiting, generation, lease) = (self.node.clone(), self.generation, self.lease);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    tokio::time::sleep(lease).await;
+                    if waiting.links.load(Ordering::SeqCst) == generation {
+                        waiting.cancel_all();
+                    }
+                });
+            }
+            Err(_) => {
+                if waiting.links.load(Ordering::SeqCst) == generation {
+                    waiting.cancel_all();
+                }
+            }
         }
     }
-    writing.abort();
-    // Calls go on for the lease; withdrawn after it unless another link took this one's place.
-    let waiting = node.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(lease).await;
-        if waiting.links.load(Ordering::SeqCst) == generation {
-            waiting.cancel_all();
-        }
-    });
-    ended
+}
+
+/// Numbers each opening of an ACP session, so a session opened again under the same id is told
+/// from the one it replaces.
+static ACP_OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Take session `id` off the node's list when the entry is still this opening's (`serial`); a
+/// later opening under the same id keeps its own. True when it was this opening's.
+fn forget_acp(node: &Node, id: &str, serial: u64) -> bool {
+    let mut sessions = node.acp_sessions.lock().unwrap();
+    if sessions.get(id).is_some_and(|session| session.serial() == serial) {
+        sessions.remove(id);
+        return true;
+    }
+    false
 }
 
 /// Say `event` on whichever link is up.
@@ -191,13 +238,27 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
     };
     // Known before its harness starts: a close that comes while it starts stops it.
     let stop = tokio_util::sync::CancellationToken::new();
-    node.acp_sessions.lock().unwrap().insert(id.clone(), crate::ActiveAcp::Opening { stop: stop.clone() });
+    let serial = ACP_OPENINGS.fetch_add(1, Ordering::SeqCst) + 1;
+    let replaced =
+        node.acp_sessions.lock().unwrap().insert(id.clone(), crate::ActiveAcp::Opening { serial, stop: stop.clone() });
+    // The hub opened this id again: the harness of the earlier opening is stopped, never left
+    // running unreachable beside the new one.
+    if let Some(replaced) = replaced {
+        replaced.stop().cancel();
+    }
+    // Said only when the entry was still this opening's: one replaced by a later opening of
+    // the same id ends quietly, so the hub does not take the new session for closed.
     let closed = |node: &Node| {
-        node.acp_sessions.lock().unwrap().remove(&id);
-        tell(
-            node,
-            FromNode::AcpClosed { id: id.clone(), reason: Some("the session was closed".into()), stderr_tail: None },
-        );
+        if forget_acp(node, &id, serial) {
+            tell(
+                node,
+                FromNode::AcpClosed {
+                    id: id.clone(),
+                    reason: Some("the session was closed".into()),
+                    stderr_tail: None,
+                },
+            );
+        }
     };
     let opened = tokio::select! {
         biased;
@@ -207,14 +268,16 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
     let mut session = match opened {
         None => return closed(&node),
         Some(Err(reason)) => {
-            node.acp_sessions.lock().unwrap().remove(&id);
-            return tell(&node, FromNode::AcpOpenFailed { id, reason });
+            if forget_acp(&node, &id, serial) {
+                tell(&node, FromNode::AcpOpenFailed { id, reason });
+            }
+            return;
         }
         Some(Ok(session)) => session,
     };
     {
         let mut sessions = node.acp_sessions.lock().unwrap();
-        if stop.is_cancelled() || !sessions.contains_key(&id) {
+        if stop.is_cancelled() || sessions.get(&id).is_none_or(|session| session.serial() != serial) {
             drop(sessions);
             // Closed as it started: the harness it started is stopped at once.
             drop(session);
@@ -223,6 +286,7 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
         sessions.insert(
             id.clone(),
             crate::ActiveAcp::Running {
+                serial,
                 tx_lines: session.tx_lines.clone(),
                 tx_fabric: session.tx_fabric.clone(),
                 stop: stop.clone(),
@@ -235,11 +299,16 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
             line = session.rx_lines.recv() => match line {
                 Some(crate::AcpIncoming::Line(line)) => tell(&node, FromNode::AcpRecv { id: id.clone(), line }),
                 Some(crate::AcpIncoming::Closed { reason, stderr_tail }) => {
-                    tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail });
+                    if forget_acp(&node, &id, serial) {
+                        tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail });
+                    }
                     break;
                 }
                 None => {
-                    tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some("the harness ended".into()), stderr_tail: None });
+                    if forget_acp(&node, &id, serial) {
+                        let reason = Some("the harness ended".into());
+                        tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail: None });
+                    }
                     break;
                 }
             },
@@ -250,12 +319,12 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
                 params: request.params,
             }),
             _ = stop.cancelled() => {
-                tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some("the session was closed".into()), stderr_tail: None });
+                closed(&node);
                 break;
             }
         }
     }
-    node.acp_sessions.lock().unwrap().remove(&id);
+    forget_acp(&node, &id, serial);
     drop(session);
 }
 
@@ -590,6 +659,82 @@ mod tests {
         }
         assert_eq!(killed.load(Ordering::SeqCst), 2);
         assert!(node.acp_sessions.lock().unwrap().is_empty());
+    }
+
+    /// The hub opens a session id that is already open: the earlier harness is stopped, the new
+    /// one carries the id, and the earlier one's end says nothing that would close the new one.
+    #[tokio::test]
+    async fn a_session_opened_again_under_its_id_stops_the_earlier_harness() {
+        let killed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let node = Node::this_computer().named("vps").with_harnesses(Arc::new(EchoHost { killed: killed.clone() }));
+        let node = Arc::new(node);
+        let (hub, device) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(device);
+        tokio::spawn(serve_with_lease(node.clone(), read, write, Duration::from_secs(10)));
+        let (from_node, mut to_node) = tokio::io::split(hub);
+        let mut heard = BufReader::new(from_node).lines();
+        let say = |message: ToNode| format!("{}\n", serde_json::to_string(&message).unwrap());
+        async fn next(heard: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>) -> FromNode {
+            let line = tokio::time::timeout(Duration::from_secs(5), heard.next_line()).await.unwrap();
+            serde_json::from_str::<FromNode>(&line.unwrap().unwrap()).unwrap()
+        }
+        assert!(matches!(next(&mut heard).await, FromNode::Hello { .. }));
+        let open = || ToNode::AcpOpen {
+            id: "a-1".into(),
+            agent: "echo".into(),
+            cwd: "/srv/app".into(),
+            task: None,
+            fabric_server_name: None,
+            fabric_transport: None,
+        };
+        to_node.write_all(say(open()).as_bytes()).await.unwrap();
+        assert!(matches!(next(&mut heard).await, FromNode::AcpOpened { .. }));
+        to_node.write_all(say(open()).as_bytes()).await.unwrap();
+        assert!(matches!(next(&mut heard).await, FromNode::AcpOpened { .. }), "no close of the earlier one");
+        for _ in 0..100 {
+            if killed.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(killed.load(Ordering::SeqCst), 1, "the earlier harness was stopped");
+        // The id still reaches the new harness.
+        to_node.write_all(say(ToNode::AcpSend { id: "a-1".into(), line: "hi".into() }).as_bytes()).await.unwrap();
+        assert_eq!(next(&mut heard).await, FromNode::AcpRecv { id: "a-1".into(), line: "echo: hi in /srv/app".into() });
+        assert_eq!(node.acp_sessions.lock().unwrap().len(), 1);
+    }
+
+    /// Links that start at the same moment leave the newest one current, whatever order their
+    /// steps interleave in; and a link whose serving is dropped (not ended) is no longer current.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_newest_link_is_current_and_a_dropped_serve_lets_go() {
+        let node = Arc::new(Node::this_computer().named("laptop"));
+        let mut kept = Vec::new();
+        let mut serving = Vec::new();
+        for _ in 0..16 {
+            let (hub, device) = tokio::io::duplex(1 << 16);
+            let (read, write) = tokio::io::split(device);
+            serving.push(tokio::spawn(serve_with_lease(node.clone(), read, write, Duration::from_secs(10))));
+            kept.push(hub);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The current link is the one with the last number: a pong-less `tell` reaches only it.
+        tell(&node, FromNode::Pong);
+        let mut reached = 0;
+        for hub in &mut kept {
+            let mut lines = BufReader::new(hub).lines();
+            while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_millis(50), lines.next_line()).await {
+                if line.contains("pong") {
+                    reached += 1;
+                }
+            }
+        }
+        assert_eq!(reached, 1, "exactly one link is current");
+        for task in serving {
+            task.abort();
+            let _ = task.await;
+        }
+        assert!(node.current.lock().unwrap().is_none(), "a dropped serve is no longer current");
     }
 
     /// A harness that takes a while to start: its process exists before it is handed back.

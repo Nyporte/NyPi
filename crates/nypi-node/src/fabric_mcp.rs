@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::harness::FabricIncoming;
 
@@ -28,6 +29,11 @@ pub const MAX_FABRIC_BODY: usize = 2 << 20;
 const MAX_HEAD: usize = 16 << 10;
 /// How long a `tools/call` waits for the hub: long enough for the user to answer an approval.
 pub const FABRIC_CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a kept-alive connection may sit without sending a whole request (its head and body)
+/// before it is closed: an idle or stalled client does not hold a task for the session's life.
+const IDLE: Duration = Duration::from_secs(120);
+/// How long an answer may take to be written to a client that does not read it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The MCP protocol version answered when the client names none.
 const DEFAULT_PROTOCOL: &str = "2025-11-25";
 /// The environment variable a stdio bridge reads the token from: not named like a key or token,
@@ -42,10 +48,14 @@ pub struct FabricEndpoint {
     token: String,
     waiting: Waiting,
     task: tokio::task::JoinHandle<()>,
+    /// Ends every connection the endpoint took: an idle one at once, one in the middle of a
+    /// request once it has answered it.
+    stop: CancellationToken,
 }
 
 impl Drop for FabricEndpoint {
     fn drop(&mut self) {
+        self.stop.cancel();
         self.task.abort();
         // Whoever still waits is answered: the session is over.
         for (_, waiter) in self.waiting.lock().unwrap().drain() {
@@ -66,6 +76,7 @@ impl FabricEndpoint {
         let rng = ring::rand::SystemRandom::new();
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng).map_err(|_| std::io::Error::other("no randomness"))?;
         let expected = hmac::sign(&key, token.as_bytes());
+        let stop = CancellationToken::new();
         let state = Arc::new(State {
             session_id: session_id.to_string(),
             key,
@@ -73,6 +84,7 @@ impl FabricEndpoint {
             requests,
             waiting: Waiting::default(),
             next: AtomicU64::new(1),
+            stop: stop.child_token(),
         });
         let waiting = state.waiting.clone();
         let task = tokio::spawn(async move {
@@ -83,7 +95,7 @@ impl FabricEndpoint {
                 });
             }
         });
-        Ok(FabricEndpoint { url: format!("http://127.0.0.1:{port}/mcp"), token, waiting, task })
+        Ok(FabricEndpoint { url: format!("http://127.0.0.1:{port}/mcp"), token, waiting, task, stop })
     }
 
     /// Answer request `req_id` with the hub's result or error.
@@ -130,6 +142,8 @@ struct State {
     requests: mpsc::UnboundedSender<FabricIncoming>,
     waiting: Waiting,
     next: AtomicU64,
+    /// Cancelled when the endpoint is dropped.
+    stop: CancellationToken,
 }
 
 fn random_hex(bytes: usize) -> Result<String, ring::error::Unspecified> {
@@ -139,9 +153,12 @@ fn random_hex(bytes: usize) -> Result<String, ring::error::Unspecified> {
     Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// A short random hex name part, such as a session's server name nonce.
+/// A short random hex name part, such as a session's server name nonce. A permission request
+/// naming it is answered without asking the user, so it must not be guessable: with no
+/// randomness from the system there is no safe nonce, and this panics rather than fall back to
+/// a predictable one.
 pub fn nonce(bytes: usize) -> String {
-    random_hex(bytes).unwrap_or_else(|_| format!("{:x}", std::process::id()))
+    random_hex(bytes).expect("the system gave no random bytes for a nonce")
 }
 
 /// One HTTP response.
@@ -165,38 +182,80 @@ async fn serve_connection(stream: TcpStream, state: &State) -> std::io::Result<(
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     loop {
-        let (method, path, headers) = match read_head(&mut reader).await {
-            Ok(Some(head)) => head,
-            Ok(None) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                return send(&mut write, Reply::status("431 Request Header Fields Too Large"), true).await;
-            }
-            Err(error) => return Err(error),
+        // A whole request within `IDLE`, unless the endpoint ends first.
+        let request = tokio::select! {
+            biased;
+            _ = state.stop.cancelled() => return Ok(()),
+            request = tokio::time::timeout(IDLE, read_request(&mut reader)) => match request {
+                Ok(request) => request,
+                Err(_) => return Ok(()),
+            },
         };
-        let chunked = header(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let body = if chunked {
-            match read_chunked(&mut reader).await {
-                Ok(body) => body,
-                Err(Framing::TooLarge) => return send(&mut write, Reply::status("413 Payload Too Large"), true).await,
-                Err(Framing::Malformed) => return send(&mut write, Reply::status("400 Bad Request"), true).await,
-                Err(Framing::Io(error)) => return Err(error),
-            }
-        } else {
-            let length: usize = header(&headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            if length > MAX_FABRIC_BODY {
-                return send(&mut write, Reply::status("413 Payload Too Large"), true).await;
-            }
-            let mut body = vec![0u8; length];
-            reader.read_exact(&mut body).await?;
-            body
+        let (method, path, headers, body) = match request {
+            Ok(Request::Ready { method, path, headers, body }) => (method, path, headers, body),
+            Ok(Request::Ended) => return Ok(()),
+            Ok(Request::Refused(status)) => return send_timed(&mut write, Reply::status(status), true).await,
+            Err(error) => return Err(error),
         };
         let close = header(&headers, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
         let reply = handle(state, &method, &path, &headers, &body).await;
-        send(&mut write, reply, close).await?;
+        // Once the endpoint has ended, its last answer is the connection's last.
+        let close = close || state.stop.is_cancelled();
+        send_timed(&mut write, reply, close).await?;
         if close {
             return Ok(());
         }
     }
+}
+
+/// `send`, given up on when the client does not read it in time.
+async fn send_timed<W: tokio::io::AsyncWrite + Unpin>(write: &mut W, reply: Reply, close: bool) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, send(write, reply, close))
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the client did not read")))
+}
+
+/// One request as read from a connection.
+enum Request {
+    Ready {
+        method: String,
+        path: String,
+        headers: Headers,
+        body: Vec<u8>,
+    },
+    /// The client closed the connection.
+    Ended,
+    /// The request is answered with this status and the connection closed.
+    Refused(&'static str),
+}
+
+async fn read_request<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Request> {
+    let (method, path, headers) = match read_head(&mut *reader).await {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(Request::Ended),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return Ok(Request::Refused("431 Request Header Fields Too Large"));
+        }
+        Err(error) => return Err(error),
+    };
+    let chunked = header(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = if chunked {
+        match read_chunked(&mut *reader).await {
+            Ok(body) => body,
+            Err(Framing::TooLarge) => return Ok(Request::Refused("413 Payload Too Large")),
+            Err(Framing::Malformed) => return Ok(Request::Refused("400 Bad Request")),
+            Err(Framing::Io(error)) => return Err(error),
+        }
+    } else {
+        let length: usize = header(&headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if length > MAX_FABRIC_BODY {
+            return Ok(Request::Refused("413 Payload Too Large"));
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).await?;
+        body
+    };
+    Ok(Request::Ready { method, path, headers, body })
 }
 
 type Headers = Vec<(String, String)>;
@@ -381,7 +440,12 @@ async fn rpc(state: &State, message: Value) -> Reply {
                 state.waiting.lock().unwrap().remove(&req_id);
                 return Reply::json(rpc_error(id, -32000, "the session ended"));
             }
-            let answered = tokio::time::timeout(FABRIC_CALL_TIMEOUT, answer).await;
+            // The endpoint's end answers whoever waits; one that registered as it ended is
+            // answered by the cancellation instead of waiting out the timeout.
+            let answered = tokio::select! {
+                answered = tokio::time::timeout(FABRIC_CALL_TIMEOUT, answer) => answered,
+                _ = state.stop.cancelled() => return Reply::json(rpc_error(id, -32000, "the session ended")),
+            };
             state.waiting.lock().unwrap().remove(&req_id);
             match answered {
                 Ok(Ok(Ok(result))) => Reply::json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
@@ -523,6 +587,32 @@ mod tests {
         drop(endpoint);
         let (_, _, body) = pending.await.unwrap();
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"], "the session ended");
+    }
+
+    /// A connection kept alive with no request in it ends with its endpoint, not with the
+    /// process: dropping the endpoint closes it.
+    #[tokio::test]
+    async fn an_idle_connection_ends_with_its_endpoint() {
+        let (requests, _asked) = mpsc::unbounded_channel();
+        let endpoint = FabricEndpoint::start("a-4", requests).await.unwrap();
+        let address = endpoint.url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        // A request that keeps the connection open, answered; then nothing more is sent.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n",
+            endpoint.token(),
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        let mut first = vec![0u8; 512];
+        let read = stream.read(&mut first).await.unwrap();
+        assert!(String::from_utf8_lossy(&first[..read]).contains("keep-alive"));
+        drop(endpoint);
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "the connection was closed when the endpoint ended");
     }
 
     /// One raw request over a fresh connection: the whole answer.

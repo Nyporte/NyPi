@@ -74,9 +74,6 @@ impl Runtime {
         }
         let task = self.begin_task(&text, &pulse, sink);
         self.inspector.set_cause(Some(pulse.clone()));
-        // What the approval reviewer reads as the task the user wants (decision D109).
-        let context: String = text.chars().take(4000).collect();
-        self.inspector.set_task_context(&context);
         let outcome = self.run_prompt(Some(message), &pulse, &scope, sink).await;
         self.inspector.set_cause(None);
         let outcome = self.end_task(task, outcome, sink);
@@ -96,12 +93,18 @@ impl Runtime {
         let focus = self.place.focus_of(request.focus.clone());
         let request = RunRequest { focus: focus.clone(), ..request };
         *self.run.lock().unwrap() = RunState { request, asked: asked.to_string(), ..Default::default() };
+        // What the approval reviewer reads as the task the user wants (decision D109), for this
+        // run alone, a resumed one included (decision D131).
+        let context: String = asked.chars().take(4000).collect();
+        self.inspector.set_task_context(&context);
         RunScope { cancel: self.agent.handle().begin_scope(), focus }
     }
 
-    /// The run is over: nothing of its request is left for the next.
+    /// The run is over: nothing of its request is left for the next, nor its prompt for an
+    /// approval asked outside any run.
     pub(super) fn end_run(&mut self) {
         *self.run.lock().unwrap() = RunState::default();
+        self.inspector.set_task_context("");
     }
 
     /// The portrait keeper, for a conversational module in front of this runtime (chat).
@@ -272,7 +275,10 @@ impl Runtime {
             // scope is cancelled, and its request ends aborted.
             self.compact_if_needed("context nearly full", &scope.cancel, sink).await;
         }
-        self.sync_transcript();
+        // An ACP agent keeps its own prompt (decision D111): NyPi's sections are not its transcript.
+        if model {
+            self.sync_transcript();
+        }
         let schedules_before = self.active_schedules();
         let mut new_messages = self.run_agent(message, scope, sink).await;
         if let Some(recovery) = self.recovery_for(&new_messages) {

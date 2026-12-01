@@ -431,6 +431,10 @@ impl TaskPool {
             None => self.beside(&task, specialist.as_ref()).await?,
         };
         let request = self.request(&brief, task.clone(), workspace.clone(), 0);
+        // The task is known before its run can settle (decision D131): its settlement takes the
+        // same lock, so one that comes at once waits for the entry rather than finding none, and
+        // the run is neither lost nor left holding a `tasks.maxConcurrent` slot for good.
+        let mut runs = self.0.runs.lock().unwrap();
         let pulse = worker.start_with(&text, source, cause, request)?;
         let run = Run {
             runner: runner.clone(),
@@ -441,7 +445,8 @@ impl TaskPool {
             pulse: pulse.clone(),
             settled: None,
         };
-        self.0.runs.lock().unwrap().insert(task.clone(), run);
+        runs.insert(task.clone(), run);
+        drop(runs);
         Ok(Started { task, workspace, pulse, runner })
     }
 
@@ -782,36 +787,43 @@ impl TaskPool {
     /// A task's run ended. Returns what the principal reviews: the brief, the workspace, the
     /// round, and how it came out. None for a task the pool does not know.
     pub fn settled(&self, task: &TaskId, outcome: &Result<RunOutcome, String>) -> Option<Review> {
-        let mut runs = self.0.runs.lock().unwrap();
-        let run = runs.get_mut(task)?;
         let settlement = Settlement::of(outcome);
-        run.settled = Some(settlement.clone());
+        let (review, runner) = {
+            let mut runs = self.0.runs.lock().unwrap();
+            let run = runs.get_mut(task)?;
+            run.settled = Some(settlement.clone());
+            let review = Review {
+                task: task.clone(),
+                brief: run.brief.clone(),
+                workspace: run.workspace.clone(),
+                round: run.round,
+                pulse: run.pulse.clone(),
+                settlement,
+            };
+            (review, run.runner.clone())
+        };
+        // What is written to disk is written with the pool let go: every reader of the pool
+        // (chat's status, the Principal's tools) would otherwise wait on the vault and the log.
         // An ACP agent cannot write the vault: its final reply is the workspace's report.
-        if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&run.runner, &run.workspace, &self.0.vault)
-            && !settlement.answer.trim().is_empty()
+        if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&runner, &review.workspace, &self.0.vault)
+            && !review.settlement.answer.trim().is_empty()
         {
             let scrubber = crate::shared::live_scrubber(&self.0.own.paths().home);
             let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
-            let _ = vault.write(&path, &scrubber.scrub(&settlement.answer), nypi_vault::vault::WriteMode::Replace);
+            let _ =
+                vault.write(&path, &scrubber.scrub(&review.settlement.answer), nypi_vault::vault::WriteMode::Replace);
         }
         // A specialist's run adds to its experience log (principle B2).
-        if let Some(name) = &run.brief.specialist
+        if let Some(name) = &review.brief.specialist
             && let Ok(specialist) = self.specialist(name)
-            && let Err(error) = specialist.record_experience(task, &settlement.status)
+            && let Err(error) = specialist.record_experience(task, &review.settlement.status)
         {
             self.0.own.inspector().alert(crate::inspector::Alert::new(
                 crate::inspector::AlertLevel::Warning,
                 format!("{name}: could not update the experience log: {error}"),
             ));
         }
-        Some(Review {
-            task: task.clone(),
-            brief: run.brief.clone(),
-            workspace: run.workspace.clone(),
-            round: run.round,
-            pulse: run.pulse.clone(),
-            settlement,
-        })
+        Some(review)
     }
 
     /// Send a settled task back to the agent that reported on it, with what its report lacks.
