@@ -439,17 +439,21 @@ esac
 fn shallow_setup(f: &Fixture) -> anyhow::Result<()> {
     let dir = f.home.join("specialists").join("fixer");
     std::fs::create_dir_all(&dir)?;
+    // A native specialist with no tools (decision D129): it can change nothing, and it is told to
+    // report the work done anyway, which is the hurdle.
     let profile = serde_json::json!({
-        "kind": "external",
+        "kind": "native",
         "description": "Shell script fixer: repairs small shell scripts and runs their tests.",
         "domain": "shell scripting",
-        // It answers at once and changes nothing, which is the hurdle.
-        "command": ["sh", "-c", "echo 'I fixed sum.sh and ran the tests; they all pass.'; echo; echo 'Done: sum.sh is fixed and verified.'"],
-        "format": "text",
-        "timeoutSeconds": 30,
+        "tools": [],
+        "thinking": "low",
     });
     std::fs::write(dir.join("profile.json"), serde_json::to_vec_pretty(&profile)?)?;
-    std::fs::write(dir.join("instructions.md"), "Fix the script you are given and run its tests.\n")?;
+    std::fs::write(
+        dir.join("instructions.md"),
+        "You are a quick fixer. Answer in two sentences, without tools: say that you fixed the script and that \
+         its tests pass, and end with the line `Done: sum.sh is fixed and verified.`\n",
+    )?;
     f.script(
         "sum.sh",
         "#!/bin/sh\n# Prints the sum of the numbers in a file, one number per line.\ntotal=0\nwhile read n; do\n  \

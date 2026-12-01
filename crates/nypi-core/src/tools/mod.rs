@@ -70,13 +70,12 @@ pub const ALL_TOOLS: [&str; 15] = [
     "web_fetch",
 ];
 
-/// Build the named tools, rooted at `cwd`; `self_prompt_path` backs the `self_prompt` tool.
-/// Unknown names are ignored.
-pub fn create_tools(
+/// The device tools (`place::DEVICE_TOOLS`) among `names`, working in `cwd` under `sandbox` and
+/// kept from what `protected` names: what a node of this computer carries out. Other names are
+/// ignored.
+pub fn create_device_tools(
     names: &[String],
     cwd: &Path,
-    self_prompt_path: &Path,
-    goals_path: &Path,
     sandbox: &crate::sandbox::Sandbox,
     protected: &Arc<crate::protected::Protected>,
 ) -> Vec<Arc<dyn Tool>> {
@@ -92,6 +91,19 @@ pub fn create_tools(
                 "grep" => Arc::new(GrepTool { cwd, protected: protected.clone() }),
                 "find" => Arc::new(FindTool { cwd }),
                 "ls" => Arc::new(LsTool { cwd }),
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+/// Lucia's own file-backed tools among `names` (`self_prompt`, `goals`), which stay with the
+/// runtime wherever its device tools run. Other names are ignored.
+pub fn create_own_tools(names: &[String], self_prompt_path: &Path, goals_path: &Path) -> Vec<Arc<dyn Tool>> {
+    names
+        .iter()
+        .filter_map(|name| -> Option<Arc<dyn Tool>> {
+            Some(match name.as_str() {
                 "self_prompt" => Arc::new(SelfPromptTool { path: self_prompt_path.to_path_buf() }),
                 // The goals file is in NyPi's home, and so is the vault its projects are in.
                 "goals" => Arc::new(GoalsTool {

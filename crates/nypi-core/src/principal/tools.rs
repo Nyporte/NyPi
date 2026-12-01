@@ -132,20 +132,13 @@ pub(super) fn default_review(args: &Value, done_when: &str, goal: Option<&str>) 
     }
 }
 
-pub(super) fn task_tools(
-    pool: &TaskPool,
-    started: &Started,
-    max_rounds: u32,
-    current: &CurrentSlot,
-    paths: &Paths,
-) -> Vec<Arc<dyn Tool>> {
+pub(super) fn task_tools(pool: &TaskPool, max_rounds: u32, current: &CurrentSlot, paths: &Paths) -> Vec<Arc<dyn Tool>> {
     [TaskAction::Start, TaskAction::Steer, TaskAction::Cancel, TaskAction::Status, TaskAction::Continue]
         .into_iter()
         .map(|action| {
             Arc::new(TaskTool {
                 action,
                 pool: pool.clone(),
-                started: started.clone(),
                 max_rounds,
                 current: current.clone(),
                 goals: paths.goals(),
@@ -167,7 +160,6 @@ pub(super) enum TaskAction {
 pub(super) struct TaskTool {
     pub(super) action: TaskAction,
     pub(super) pool: TaskPool,
-    pub(super) started: Started,
     pub(super) max_rounds: u32,
     pub(super) current: CurrentSlot,
     /// The goals file, to check the goal a task is started for.
@@ -179,7 +171,7 @@ impl Tool for TaskTool {
     fn definition(&self) -> ToolDefinition {
         let task_id =
             json!({ "type": "string", "description": "The task (t-...); may be left out when only one is working" });
-        let (name, description, parameters) = match self.action {
+        let (name, description, mut parameters) = match self.action {
             TaskAction::Start => (
                 "start_task",
                 "Hand a task to a worker, which has a strong model and every tool (files, the shell, the network, \
@@ -265,6 +257,26 @@ impl Tool for TaskTool {
                 }),
             ),
         };
+        // A native specialist may carry a task out (principle B2, decision D129): offered while
+        // the user has one, so the definition stays the same for everyone else.
+        if matches!(self.action, TaskAction::Start) {
+            let own = self.pool.own();
+            let (roster, _) = crate::specialist::load_all(&own.paths(), &own.cwd());
+            if !roster.is_empty() {
+                let names: Vec<&str> = roster.iter().map(|s| s.name.as_str()).collect();
+                let who: Vec<String> =
+                    roster.iter().map(|s| format!("{}: {}", s.name, s.profile.description)).collect();
+                parameters["properties"]["specialist"] = json!({
+                    "type": "string",
+                    "enum": names,
+                    "description": format!(
+                        "The specialist who carries it out, with its own model, tools, instructions, and experience, \
+                         when the work is in its domain; NyPi's own worker without one. Specialists: {}",
+                        who.join("; ")
+                    ),
+                });
+            }
+        }
         ToolDefinition { name: name.into(), description: description.into(), parameters }
     }
 
@@ -338,6 +350,7 @@ impl Tool for TaskTool {
                         instruction: instruction.unwrap_or_default(),
                         done_when,
                         thinking,
+                        specialist: text("specialist"),
                         bounds: text("bounds"),
                         place: match (text("device"), text("folder")) {
                             (device, Some(folder)) => Some(Focus { device, folder }),
@@ -352,7 +365,6 @@ impl Tool for TaskTool {
                     let name = brief.name();
                     match self.pool.start(brief, source, current.cause.clone()).await {
                         Ok(begun) => {
-                            self.started.lock().unwrap().insert(begun.pulse.clone());
                             touched(&begun.task.0);
                             {
                                 let mut work = current.work.lock().unwrap();
@@ -366,14 +378,12 @@ impl Tool for TaskTool {
                                 .as_ref()
                                 .map(|w| format!(" Its workspace is {w}/ in the vault."))
                                 .unwrap_or_default();
-                            let beside = if begun.beside { " It works beside the task already running." } else { "" };
-                            let runner = match &begun.runner {
+                            let beside = match &begun.runner {
                                 crate::config::WorkerRunner::Acp(agent) => {
                                     format!(" The coding agent {agent} carries it out.")
                                 }
                                 _ => String::new(),
                             };
-                            let beside = format!("{beside}{runner}");
                             let review = if direct {
                                 "If it settles Done, chat tells the user its answer; you review it only if it is \
                                  Blocked or Failed."
@@ -445,16 +455,13 @@ impl Tool for TaskTool {
             TaskAction::Continue => match (task_id, text("critique")) {
                 (Some(task), Some(critique)) => {
                     match self.pool.continue_task(&task, &critique, self.max_rounds, source, current.cause.clone()) {
-                        Ok((round, pulse)) => {
-                            // Its settlement is this Principal's to review, like a task it started.
-                            self.started.lock().unwrap().insert(pulse);
+                        Ok((round, _)) => {
                             touched(&task);
-                            if let Some(ledger) = self.pool.ledger_task(&task) {
-                                let mut work = current.work.lock().unwrap();
-                                if !work.ledger_tasks.contains(&ledger.0) {
-                                    work.ledger_tasks.push(ledger.0);
-                                }
+                            let mut work = current.work.lock().unwrap();
+                            if !work.ledger_tasks.contains(&task) {
+                                work.ledger_tasks.push(task.clone());
                             }
+                            drop(work);
                             ToolOutput::text(format!("Sent back (round {round}). You review it when it settles again."))
                         }
                         Err(error) => ToolOutput::error(error),

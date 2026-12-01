@@ -151,10 +151,6 @@ pub enum PulsePayload {
         schedule: String,
         text: String,
     },
-    /// The Thinking module's deeper look at a user message (its causation).
-    Thought {
-        thought: crate::thinking::Thought,
-    },
     /// A turn of a run ended: what its tool calls were and how they came out, for whoever
     /// watches the run's course (the Thinking observer, decision D78).
     TurnCompleted {
@@ -163,14 +159,6 @@ pub enum PulsePayload {
         recent_calls_digest: Vec<String>,
         /// The context was compacted since the turn before.
         compacted: bool,
-    },
-    /// A specialist that was working in the background has finished (its source names its
-    /// task). `text` is the report as the delegating agent is to read it.
-    Reported {
-        delegation: String,
-        specialist: String,
-        status: RunStatus,
-        text: String,
     },
 }
 
@@ -188,9 +176,7 @@ pub enum PulseKind {
     Typing,
     MemoryHint,
     Triggered,
-    Thought,
     TurnCompleted,
-    Reported,
 }
 
 impl PulsePayload {
@@ -207,9 +193,7 @@ impl PulsePayload {
             PulsePayload::Typing { .. } => PulseKind::Typing,
             PulsePayload::MemoryHint { .. } => PulseKind::MemoryHint,
             PulsePayload::Triggered { .. } => PulseKind::Triggered,
-            PulsePayload::Thought { .. } => PulseKind::Thought,
             PulsePayload::TurnCompleted { .. } => PulseKind::TurnCompleted,
-            PulsePayload::Reported { .. } => PulseKind::Reported,
         }
     }
 }

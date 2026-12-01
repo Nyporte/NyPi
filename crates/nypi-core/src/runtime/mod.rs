@@ -4,13 +4,19 @@
 //! How one is put together is `assembly` (the harness every runtime stands on, then NyPi's own
 //! model or an ACP agent fitted on it); what its model is told each turn is `preparation`;
 //! compaction is `compactor`; a prompt becomes a run in `run`.
+//!
+//! A runtime holds what lasts from run to run. What one run is (its task's id, workspace,
+//! campaign, focus, thinking level, origin) is its `RunRequest`, given to the run that it
+//! shapes and gone with it (decision D129): no setter leaves a value for whichever run comes
+//! next. The turns run on one of two drivers (`Driver`): NyPi's own loop on a model, or an ACP
+//! coding agent, which drives the same handle and reports the same events.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
-use nypi_agent::{Agent, AgentConfig, AgentEvent, AgentHandle, Block, ExecutionMode, ToolHooks, ToolOutput};
+use nypi_agent::{Agent, AgentConfig, AgentEvent, AgentHandle, ExecutionMode, RunScope, ToolObserver, ToolOutput};
 use nypi_ai::auth::resolve_model_key;
 use nypi_ai::{
     ContentBlock, Message, Model, ModelRegistry, StopReason, StreamFn, ThinkingLevel, ToolCall, ToolResultMessage,
@@ -32,8 +38,6 @@ use crate::retry::{Next, RetryNotice, RetryState};
 use crate::session::SessionStore;
 use crate::skills::{Skill, default_skill_dirs, load_skills};
 use crate::status::{self, RunStatus};
-use crate::tools::command::create_command_tools;
-use crate::tools::create_tools;
 
 mod assembly;
 mod compactor;
@@ -48,6 +52,7 @@ pub use assembly::Engine;
 use assembly::{folder_fingerprint, resolve_model_scope};
 use compactor::report_retry;
 use preparation::{TurnPreparation, TurnSettings};
+pub use run::{RunRequest, RunThinking};
 
 /// Whether the hub these runtimes work for is handing over to another machine (decision D95),
 /// shared by the hub with every runtime it makes (decision D128). While it is, a run stopped
@@ -290,13 +295,23 @@ impl InputHandle {
     }
 }
 
+/// What a runtime's turns run on (decision D129): NyPi's own loop on a model, or an ACP coding
+/// agent that holds its own model and tools. Either drives the agent's handle (steering, follow
+/// ups, the abort scope, `interrupt_tool`) and reports the same events.
+enum Driver {
+    Model,
+    Acp(Arc<crate::acp_worker::AcpWorker>),
+}
+
 pub struct Runtime {
     pub paths: Paths,
     pub settings: Settings,
     pub cwd: PathBuf,
     pub registry: ModelRegistry,
     pub skills: Vec<Skill>,
+    /// The transcript, the model and tools, and the run control every driver shares.
     pub agent: Agent,
+    driver: Driver,
     session: Arc<Mutex<SessionStore>>,
     inspector: Arc<Inspector>,
     alerts: Option<mpsc::UnboundedReceiver<Alert>>,
@@ -308,40 +323,22 @@ pub struct Runtime {
     /// Ends this runtime's thread on the bus when the runtime goes.
     #[allow(dead_code)]
     thread_end: ThreadEnd,
-    /// Delegations that outlive the run that started them (decision D67, part 4).
-    delegations: Arc<crate::delegate::Background>,
     /// Where this thread's device tools run: a node, and this folder on it.
     place: Arc<crate::place::Place>,
     /// The device read tools the worker was not given, which chat reads with (decision D84).
     quiet_reads: Vec<Arc<dyn nypi_agent::Tool>>,
     /// The device the place is on, when it is not this computer.
     device: Option<String>,
-    /// The vault workspace of the task this runtime is on (relative to the vault): its brief
-    /// and findings are pinned into the prompt on every turn (decision D78).
-    workspace: Arc<Mutex<Option<String>>>,
-    /// The goal the task serves and the activation that started it (decision D85): the goal's
-    /// project plan is pinned above the workspace.
-    campaign: Arc<Mutex<(Option<String>, Option<String>)>>,
-    /// The causal trace the next task is of (decision D121), recorded with its campaign.
-    trace: Mutex<Option<String>>,
-    /// What the folder of a run on another device says about itself, read there when the run began.
-    place_context: Arc<Mutex<Option<nypi_node::proto::PlaceContext>>>,
+    /// The run under way, as its request shaped it: read by the turn hook, the observer, and
+    /// the prompt while it runs, and empty between runs.
+    run: Arc<Mutex<RunState>>,
     /// What this runtime was made from, so a task run beside it can be made alike (`beside`).
     made_from: RuntimeOptions,
-    /// The id the next task is recorded under, when whoever starts it has already named it.
-    next_task: Option<TaskId>,
-    /// The next task's name in lists, when whoever starts it gave one (decision D116).
-    next_title: Option<String>,
-    /// What the running task was asked to do, turns of it so far, and whether its context was
-    /// compacted since the last turn: what the observer of its course goes by.
-    goal: Arc<Mutex<String>>,
-    turns: Arc<std::sync::atomic::AtomicU32>,
-    compacted: Arc<std::sync::atomic::AtomicBool>,
     observing: bool,
-    /// Front end named on user pulses.
+    /// Front end named on user pulses, and the ledger's origin of runs that name none.
     channel: String,
     ledger: Arc<Ledger>,
-    /// The task being run, shared with the ledger's tool hooks.
+    /// The task being run, shared with the ledger's observer, the place, and Lucia's own tools.
     task: Arc<Mutex<Option<TaskId>>>,
     /// Who owns this runtime's tasks in the ledger (the agent, or "worker" behind chat).
     owner: String,
@@ -356,16 +353,6 @@ pub struct Runtime {
     roster: Option<Arc<std::sync::RwLock<Vec<crate::specialist::Specialist>>>>,
     /// The `delegate` tool, offered while the roster has someone in it.
     delegate_tool: Option<Arc<dyn nypi_agent::Tool>>,
-    /// The skills and specialists of a device's folder added for the current run (decision
-    /// D83), by name: taken out again before the next run's are added.
-    remote_added: (Vec<String>, Vec<String>),
-    /// The hub's own per-run settings while a trusted device folder's replace them (decision
-    /// D91): put back before the next run's place is applied.
-    place_base: Option<PlaceBase>,
-    /// How the next task's run sets its thinking level (decision D113), and the level it found,
-    /// put back when the run settles.
-    run_thinking: Option<RunThinking>,
-    thinking_before_run: Option<ThinkingLevel>,
     /// What the folder's own configuration looked like when last loaded (`refresh_folder`).
     folder_seen: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     live_settings: Arc<crate::live_settings::LiveSettings>,
@@ -385,7 +372,7 @@ pub struct Runtime {
     prompt_parts: crate::prompt::PromptParts,
     /// Retries of the reply that keeps failing (crate::retry).
     retry: RetryState,
-    /// The current run's settings for the turn hook (`TurnPreparation`).
+    /// The current request's settings for the turn hook (`TurnPreparation`).
     turn_run: Arc<Mutex<Option<TurnSettings>>>,
     /// Set when the run was stopped for making no progress (`stuckMinutes`): how long it was quiet.
     stuck: Arc<Mutex<Option<std::time::Duration>>>,
@@ -393,6 +380,29 @@ pub struct Runtime {
     board: Option<Arc<crate::board_link::BoardLink>>,
     /// What its turns run on (decision D124).
     engine: Engine,
+}
+
+/// The run under way: its request, and what it learned as it went.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunState {
+    pub(crate) request: RunRequest,
+    /// What the task was asked, for the observer of its course.
+    pub(crate) asked: String,
+    /// What the folder of a run on another device says about itself, read there when it began.
+    pub(crate) place_context: Option<nypi_node::proto::PlaceContext>,
+    /// Turns of it so far, and whether its context was compacted since the last turn.
+    pub(crate) turns: u32,
+    pub(crate) compacted: bool,
+}
+
+/// What a run changed of the runtime for its own sake, put back when it ends: a device folder's
+/// skills and specialists, and the settings a trusted folder or the request set (decision D91).
+#[derive(Default)]
+struct RunChanges {
+    skills: Vec<String>,
+    specialists: Vec<String>,
+    base: Option<PlaceBase>,
+    thinking: Option<ThinkingLevel>,
 }
 
 impl Runtime {
@@ -438,78 +448,37 @@ impl Runtime {
         self.inspector.clone()
     }
 
-    /// The pulse bus; subscribe to follow runs, tools, and alerts.
-    /// This runtime is a conversation, and whoever holds it brings a background specialist's
-    /// report back to it (a `reported` pulse on its bus): `delegate` may return at once.
-    /// Returns the count of delegations started and not reported yet.
-    pub fn allow_background_delegation(&self) -> Arc<std::sync::atomic::AtomicUsize> {
-        self.delegations.allow();
-        self.delegations.pending()
-    }
-
     /// The device this thread's place is on, when it is not this computer.
     pub fn device(&self) -> Option<&str> {
         self.device.as_deref()
     }
 
-    /// The folder on another device this thread works at, when its place is not this computer.
-    pub fn remote(&self) -> Option<crate::place::DeviceFolder> {
-        if let Some(focus) = self.place.focus() {
-            return focus.remote();
+    /// The folder on another device a run at `focus` works at, when that is not this computer.
+    pub fn remote_at(&self, focus: Option<&crate::place::Focus>) -> Option<crate::place::DeviceFolder> {
+        if let Some(focus) = focus {
+            return crate::place::DeviceFolder::of(focus);
         }
         let device = self.device.clone()?;
         Some(crate::place::DeviceFolder { device, folder: self.place.folder().to_string() })
     }
 
-    /// Work at `focus` from the next run on: where the owner was when they asked, or what a
-    /// brief names (decision D79). None, or a runtime that was not given the hub's devices,
-    /// works at its own place.
-    pub fn set_focus(&self, focus: Option<crate::place::Focus>) {
-        self.place.set_focus(focus);
-    }
-
-    /// Where the next run works, when that is not the runtime's own place.
-    pub fn focus(&self) -> Option<crate::place::Focus> {
-        self.place.focus()
-    }
-
-    /// The folder on this computer the run works in: the focus when it is here, else the
-    /// runtime's own (for a focus on another device, where the hub keeps the conversation).
-    pub fn working_folder(&self) -> PathBuf {
-        match self.place.focus() {
+    /// The folder on this computer a run at `focus` works in: the focus when it is here, else
+    /// the runtime's own (for a focus on another device, where the hub keeps the conversation).
+    pub fn folder_at(&self, focus: Option<&crate::place::Focus>) -> PathBuf {
+        match focus {
             Some(crate::place::Focus { device: None, folder }) => PathBuf::from(folder),
             _ => self.cwd.clone(),
         }
     }
 
-    /// Put the runtime on a task's workspace in the vault (None takes it off): `brief.md` and
-    /// `findings.md` there are shown to the agent on every turn, whatever was compacted away.
-    pub fn set_workspace(&self, workspace: Option<String>) {
-        *self.workspace.lock().unwrap() = workspace;
+    /// Where the run under way works, when that is not the runtime's own place.
+    pub fn focus(&self) -> Option<crate::place::Focus> {
+        self.run.lock().unwrap().request.focus.clone()
     }
 
-    /// Put the runtime's next task on a goal and an activation (None, None takes it off).
-    pub fn set_campaign(&self, goal: Option<String>, activation: Option<String>) {
-        *self.campaign.lock().unwrap() = (goal, activation);
-    }
-
-    /// The goal and activation the runtime's task is on.
-    pub fn campaign(&self) -> (Option<String>, Option<String>) {
-        self.campaign.lock().unwrap().clone()
-    }
-
-    /// Put the runtime's next task in a causal trace (decision D121); None leaves it to begin
-    /// one of its own.
-    pub fn set_trace(&self, trace: Option<String>) {
-        *self.trace.lock().unwrap() = trace;
-    }
-
-    pub fn trace(&self) -> Option<String> {
-        self.trace.lock().unwrap().clone()
-    }
-
+    /// The workspace of the run under way.
     pub fn workspace(&self) -> Option<String> {
-        self.workspace.lock().unwrap().clone()
+        self.run.lock().unwrap().request.workspace.clone()
     }
 
     /// The options for a runtime that works beside this one on a task of its own (decision
@@ -535,16 +504,6 @@ impl Runtime {
         self.handing_over = flag;
     }
 
-    /// Record the next task under `id`: whoever starts it has already told someone that name.
-    pub fn preassign_task(&mut self, id: TaskId) {
-        self.next_task = Some(id);
-    }
-
-    /// Name the next task in lists (decision D116); without one, its name is made from its text.
-    pub fn preassign_title(&mut self, title: Option<String>) {
-        self.next_title = title.filter(|t| !t.trim().is_empty());
-    }
-
     /// Start the observer of this runtime's runs, once, where Thinking is on (decision D78).
     pub(super) fn ensure_observer(&mut self) {
         let thinking = &self.settings.thinking;
@@ -565,11 +524,15 @@ impl Runtime {
         } else {
             resolve_model_key(&model, &self.paths.auth())
         };
-        let (goal, vault, workspace) = (self.goal.clone(), self.vault.clone(), self.workspace.clone());
+        let (run, vault) = (self.run.clone(), self.vault.clone());
         let task = Arc::new(move || {
-            let view = Runtime::workspace_view(vault.as_ref(), &workspace);
+            let (asked, workspace) = {
+                let run = run.lock().unwrap();
+                (run.asked.clone(), run.request.workspace.clone())
+            };
+            let view = Runtime::workspace_view(vault.as_ref(), workspace.as_deref());
             crate::thinking::ObservedTask {
-                goal: goal.lock().unwrap().clone(),
+                goal: asked,
                 brief: view.as_ref().map(|view| view.brief.clone()),
                 findings: view.map(|view| view.findings),
             }
@@ -633,13 +596,6 @@ impl Runtime {
     }
 
     /// Name the front end on user pulses (cli, print, telegram, rpc).
-    /// Name where the runs that follow come from (a fired schedule's `timer`), for the ledger
-    /// and their pulses, without renaming this conversation on the board: it is the same
-    /// conversation, and a name that changed for one run would relabel it mid-flight.
-    pub fn set_origin(&mut self, origin: impl Into<String>) {
-        self.channel = origin.into();
-    }
-
     pub fn set_channel(&mut self, channel: impl Into<String>) {
         self.channel = channel.into();
         if let Some(board) = &self.board {
@@ -652,35 +608,25 @@ impl Runtime {
         InputHandle { handle: self.agent.handle(), bus: self.bus.clone(), channel: self.channel.clone() }
     }
 
-    /// Rebuild the system prompt (re-reads self prompt, context files, and skills index).
-    /// Pick up what changed in this folder's configuration since it was loaded: a trust answer
-    /// given after the conversation opened, skills or specialist profiles added or removed.
-    /// Skills and the roster apply at once; settings that made the tools and the approval
-    /// policy apply when the conversation opens again, and the user is told so.
     /// What a trusted folder on another device offers, for the run working there (decision
     /// D83): its skills, read at the device, and its native specialists, which work through
-    /// this runtime's tools at that folder. What the last run added is taken out first, and an
-    /// external specialist's command is never run here. One of this machine's own of the same
-    /// name keeps its place.
-    pub(super) fn apply_place_context(&mut self) {
-        if let Some(base) = self.place_base.take() {
-            self.agent.config.thinking = base.thinking;
-            self.settings.compaction = base.compaction;
-            self.settings.retry = base.retry;
-        }
-        self.inspector.set_added_approval_tools(&[]);
-        let (skills, specialists) = std::mem::take(&mut self.remote_added);
-        self.skills.retain(|skill| !skills.contains(&skill.name));
-        self.specialists.retain(|specialist| !specialists.contains(&specialist.name));
-        let context = self.place_context.lock().unwrap().clone();
-        let device = self.place.focus().and_then(|focus| focus.device);
+    /// this runtime's tools at that folder; and the settings it may set (decision D91). One of
+    /// this machine's own of the same name keeps its place. Then the request's thinking level
+    /// (decision D113). Returns what to put back when the run ends (`restore_run`).
+    fn apply_run(&mut self) -> RunChanges {
+        let mut changes = RunChanges::default();
+        let (context, request) = {
+            let run = self.run.lock().unwrap();
+            (run.place_context.clone(), run.request.clone())
+        };
+        let device = request.focus.as_ref().and_then(|focus| focus.device.clone());
         if let (Some(context), Some(device)) = (context, device) {
             if let Some(trusted) = &context.trusted_settings {
-                self.apply_trusted_settings(trusted);
+                changes.base = Some(self.apply_trusted_settings(trusted));
             }
             for note in context.skills {
                 if !self.skills.iter().any(|skill| skill.name == note.name) && !note.path.is_empty() {
-                    self.remote_added.0.push(note.name.clone());
+                    changes.skills.push(note.name.clone());
                     self.skills.push(crate::skills::Skill {
                         name: note.name,
                         description: format!("{} (on {device})", note.description),
@@ -702,7 +648,7 @@ impl Runtime {
                 if std::fs::create_dir_all(&dir).is_err() {
                     continue;
                 }
-                self.remote_added.1.push(name.clone());
+                changes.specialists.push(name.clone());
                 self.specialists.push(crate::specialist::Specialist {
                     name,
                     dir,
@@ -717,10 +663,43 @@ impl Runtime {
                 });
             }
         }
+        self.offer_delegation();
+        if let Some(thinking) = request.thinking {
+            let before = self.agent.config.thinking;
+            let model = &self.agent.config.model;
+            self.agent.config.thinking = match thinking {
+                RunThinking::Set(level) => model.clamp_thinking(level),
+                RunThinking::AtMost(level) => before.min(model.clamp_thinking(level)),
+            };
+            changes.thinking = Some(before);
+        }
+        changes
+    }
+
+    /// Put back what `apply_run` changed for the run that ended.
+    fn restore_run(&mut self, changes: RunChanges) {
+        if let Some(before) = changes.thinking {
+            self.agent.config.thinking = before;
+        }
+        if let Some(base) = changes.base {
+            self.agent.config.thinking = base.thinking;
+            self.settings.compaction = base.compaction;
+            self.settings.retry = base.retry;
+            self.inspector.set_added_approval_tools(&[]);
+        }
+        self.skills.retain(|skill| !changes.skills.contains(&skill.name));
+        self.specialists.retain(|specialist| !changes.specialists.contains(&specialist.name));
+        if !changes.specialists.is_empty() {
+            self.offer_delegation();
+        }
+    }
+
+    /// Give the `delegate` tool the roster as it stands, and offer it while there is someone to
+    /// delegate to.
+    fn offer_delegation(&mut self) {
         if let Some(roster) = &self.roster {
             *roster.write().unwrap() = self.specialists.clone();
         }
-        // `delegate` is offered while there is someone to delegate to.
         let wanted = !self.specialists.is_empty() && self.delegate_tool.is_some();
         let offered = self.agent.config.tools.iter().any(|tool| tool.definition().name == "delegate");
         match (wanted, offered) {
@@ -736,31 +715,6 @@ impl Runtime {
         }
     }
 
-    /// How the next task's run sets its thinking level; None leaves it to the settings.
-    pub fn set_run_thinking(&mut self, thinking: Option<RunThinking>) {
-        self.run_thinking = thinking;
-    }
-
-    /// Take the run's thinking level from `run_thinking`, after the place and the settings have
-    /// set theirs, remembering what it was.
-    pub(super) fn apply_run_thinking(&mut self) {
-        let Some(thinking) = self.run_thinking else { return };
-        let before = self.agent.config.thinking;
-        let model = &self.agent.config.model;
-        self.agent.config.thinking = match thinking {
-            RunThinking::Set(level) => model.clamp_thinking(level),
-            RunThinking::AtMost(level) => before.min(model.clamp_thinking(level)),
-        };
-        self.thinking_before_run = Some(before);
-    }
-
-    /// Put back the thinking level `apply_run_thinking` replaced.
-    pub(super) fn restore_run_thinking(&mut self) {
-        if let Some(before) = self.thinking_before_run.take() {
-            self.agent.config.thinking = before;
-        }
-    }
-
     /// The thinking level the next request is made at.
     pub fn thinking(&self) -> ThinkingLevel {
         self.agent.config.thinking
@@ -771,12 +725,12 @@ impl Runtime {
     /// model supports), compaction, retries, and tools to ask approval for, added to the hub's.
     /// The approval mode, env files, MCP servers, the sandbox, channels, the hub, the board,
     /// and command tools are the hub's own and are never read from a device.
-    fn apply_trusted_settings(&mut self, trusted: &serde_json::Value) {
-        self.place_base = Some(PlaceBase {
+    fn apply_trusted_settings(&mut self, trusted: &serde_json::Value) -> PlaceBase {
+        let base = PlaceBase {
             thinking: self.agent.config.thinking,
             compaction: self.settings.compaction.clone(),
             retry: self.settings.retry.clone(),
-        });
+        };
         if let Some(level) = trusted["defaultThinking"].as_str().and_then(ThinkingLevel::parse) {
             self.agent.config.thinking = self.agent.config.model.clamp_thinking(level);
         }
@@ -797,6 +751,7 @@ impl Runtime {
             .map(|tools| tools.iter().filter_map(|tool| tool.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         self.inspector.set_added_approval_tools(&tools);
+        base
     }
 
     /// The model settings as the files say now (decision D106).
@@ -951,16 +906,6 @@ fn last_text(messages: &[Message]) -> String {
 }
 
 /// The hub's own values of the settings a trusted device folder may set for its runs.
-/// How one task's run sets its thinking level, for that run only (decision D113).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunThinking {
-    /// The level the Principal chose for the task.
-    Set(ThinkingLevel),
-    /// At most this level: a quick lookup whose answer goes to the user unreviewed, for which no
-    /// level was chosen. A level already lower is kept.
-    AtMost(ThinkingLevel),
-}
-
 struct PlaceBase {
     thinking: ThinkingLevel,
     compaction: crate::config::CompactionSettings,

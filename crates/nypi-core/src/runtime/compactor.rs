@@ -12,8 +12,8 @@ pub(super) struct Compactor {
     pub(super) inspector: Arc<Inspector>,
     bus: PulseBus,
     board: Option<Arc<crate::board_link::BoardLink>>,
-    /// Set when a compaction went through, for the observer of the run's course.
-    compacted: Arc<std::sync::atomic::AtomicBool>,
+    /// The run under way, told when a compaction went through, for the observer of its course.
+    run: Arc<Mutex<RunState>>,
     /// The user's versions of the summary prompts (decision D106).
     prompts: crate::prompt_book::PromptBook,
 }
@@ -73,7 +73,7 @@ impl Compactor {
                     json!({ "compaction": { "tokensBefore": plan.tokens_before, "reason": reason } }),
                 );
                 self.emit(sink, RuntimeEvent::CompactionEnd { tokens_before: plan.tokens_before, error: None });
-                self.compacted.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.run.lock().unwrap().compacted = true;
                 Ok(messages)
             }
             Err(error) => {
@@ -120,23 +120,31 @@ pub(super) fn report_retry(
 }
 
 impl Runtime {
-    /// Compact when the context is nearly full. True when an abort stopped it.
-    pub(super) async fn compact_if_needed(&mut self, reason: &str, sink: &RuntimeSink) -> bool {
+    /// Compact when the context is nearly full, within the run's abort scope `cancel`.
+    pub(super) async fn compact_if_needed(&mut self, reason: &str, cancel: &CancellationToken, sink: &RuntimeSink) {
         let tokens = compaction::context_tokens(&self.agent.messages);
-        if !compaction::should_compact(tokens, &self.agent.config.model, &self.settings.compaction) {
-            return false;
+        if compaction::should_compact(tokens, &self.agent.config.model, &self.settings.compaction) {
+            let _ = self.compact_within(reason, cancel, sink).await;
         }
-        // `compact` opens its abort scope first, so this is its own, never a stale one.
-        self.compact(reason, sink).await.is_err() && self.agent.abort_signal().is_cancelled()
     }
 
-    /// Summarize older history now. Errors are reported as alerts and returned.
+    /// Summarize older history now, as a job of its own: an abort from now on stops it. Errors
+    /// are reported as alerts and returned.
     pub async fn compact(&mut self, reason: &str, sink: &RuntimeSink) -> anyhow::Result<()> {
-        let abort = self.agent.new_abort_scope();
-        let messages = self
-            .compactor()
-            .compact(&self.agent.config, &self.settings.compaction, &self.settings.retry, reason, sink, abort)
-            .await?;
+        let abort = self.agent.handle().begin_scope();
+        self.compact_within(reason, &abort, sink).await
+    }
+
+    /// Summarize older history within the abort scope `cancel`.
+    pub(super) async fn compact_within(
+        &mut self,
+        reason: &str,
+        cancel: &CancellationToken,
+        sink: &RuntimeSink,
+    ) -> anyhow::Result<()> {
+        let settings = (&self.settings.compaction, &self.settings.retry);
+        let messages =
+            self.compactor().compact(&self.agent.config, settings.0, settings.1, reason, sink, cancel.clone()).await?;
         self.agent.messages = messages;
         Ok(())
     }
@@ -147,7 +155,7 @@ impl Runtime {
             inspector: self.inspector.clone(),
             bus: self.bus.clone(),
             board: self.board.clone(),
-            compacted: self.compacted.clone(),
+            run: self.run.clone(),
             prompts: crate::prompt_book::PromptBook::new(&self.paths),
         }
     }

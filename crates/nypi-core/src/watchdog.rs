@@ -54,9 +54,6 @@ pub enum Finding {
     GiveUp { reason: String },
     /// A waiting task's schedule fired: the work went on as that schedule's own task.
     Continued { schedule: String },
-    /// A waiting task's race was won (`WaitPredicate::AnyOf`, decision D79): the work goes on
-    /// with `by`, and the tasks still running for the others are stopped.
-    Raced { by: String, superseded: Vec<crate::ledger::WaitToken> },
     /// A waiting task's schedules are all gone without having fired: nothing will bring it back.
     Abandoned,
 }
@@ -75,17 +72,16 @@ impl Wake {
 }
 
 /// What to do about a task that waits, given what became of each wake (in the order of
-/// `task.wake`). A schedule that fired brings the agent back at once. Specialists working in the
-/// background are a join (decision D75): the task is through waiting when every one of them has
-/// reported, not at the first, so a fan-out to several is followed to its end. While one is
-/// pending, nothing: the scheduler or the specialist owns the next step.
+/// `task.wake`). A schedule that fired brings the agent back at once. A join (decision D75) is
+/// through waiting when every one of its tokens has come through, not at the first. While one is
+/// pending, nothing: the scheduler owns the next step. Specialists that worked in the background
+/// (ledgers written before decision D129) are read as a join of their own.
 pub fn check_waiting(task: &TaskRecord, wakes: &[Wake]) -> Option<Finding> {
     if task.state != TaskState::Waiting {
         return None;
     }
     // A line that says exactly what it waits on is judged by that (decision D79).
     if let Some(predicate) = &task.waits {
-        let tokens = predicate.tokens();
         let state = |token: &crate::ledger::WaitToken| {
             let at = task.wake.iter().position(|id| id == token.id());
             at.and_then(|at| wakes.get(at)).copied().unwrap_or(Wake::Gone)
@@ -96,12 +92,7 @@ pub fn check_waiting(task: &TaskRecord, wakes: &[Wake]) -> Option<Finding> {
         return match predicate.judge(state) {
             crate::ledger::Waited::Pending => None,
             crate::ledger::Waited::Abandoned => Some(Finding::Abandoned),
-            crate::ledger::Waited::Met { by, superseded }
-                if matches!(predicate, crate::ledger::WaitPredicate::AnyOf { .. }) && tokens.len() > 1 =>
-            {
-                Some(Finding::Raced { by: ids(&by), superseded })
-            }
-            crate::ledger::Waited::Met { by, .. } => Some(Finding::Continued { schedule: ids(&by) }),
+            crate::ledger::Waited::Met { by } => Some(Finding::Continued { schedule: ids(&by) }),
         };
     }
     let mut delegations = Vec::new();
@@ -207,6 +198,7 @@ mod tests {
             spawned_by_activation: None,
             title: None,
             trace_id: None,
+            round: 0,
         }
     }
 
@@ -307,17 +299,6 @@ mod tests {
         let probes = [WaitToken::Task(TaskId("t-a".into())), WaitToken::Task(TaskId("t-b".into()))];
         waiting.wake = vec!["t-a".into(), "t-b".into()];
 
-        // A race: the first probe that comes through wins, and the one still at work is named
-        // so it can be stopped; a failed probe does not win, and all failed is the end.
-        waiting.waits = Some(WaitPredicate::AnyOf { tokens: probes.to_vec() });
-        assert_eq!(check_waiting(&waiting, &[Wake::Pending, Wake::Pending]), None);
-        assert_eq!(check_waiting(&waiting, &[Wake::Gone, Wake::Pending]), None, "the other may still come through");
-        assert_eq!(
-            check_waiting(&waiting, &[Wake::Pending, Wake::Fired]),
-            Some(Finding::Raced { by: "t-b".into(), superseded: vec![probes[0].clone()] })
-        );
-        assert_eq!(check_waiting(&waiting, &[Wake::Gone, Wake::Gone]), Some(Finding::Abandoned));
-
         // A join: every one, and one that never will ends the wait.
         waiting.waits = Some(WaitPredicate::AllOf { tokens: probes.to_vec() });
         assert_eq!(check_waiting(&waiting, &[Wake::Fired, Wake::Pending]), None);
@@ -340,7 +321,11 @@ mod tests {
         assert_eq!(WaitPredicate::of_wakes(&[]), None);
         let approval = WaitPredicate::Approval { id: "a1".into() };
         assert_eq!(approval.judge(|_| Wake::Pending), Waited::Pending);
-        let line = serde_json::to_string(&WaitPredicate::AnyOf { tokens: probes.to_vec() }).unwrap();
-        assert_eq!(line, r#"{"type":"anyOf","tokens":[{"kind":"task","id":"t-a"},{"kind":"task","id":"t-b"}]}"#);
+        // A race of background delegations from before decision D129 reads as a join: none of
+        // them can come through now, and the wait ends with nothing.
+        let line = r#"{"type":"anyOf","tokens":[{"kind":"delegation","id":"d-1"},{"kind":"delegation","id":"d-2"}]}"#;
+        let legacy: WaitPredicate = serde_json::from_str(line).unwrap();
+        assert!(matches!(&legacy, WaitPredicate::AllOf { tokens } if tokens.len() == 2));
+        assert_eq!(legacy.judge(|_| Wake::Gone), Waited::Abandoned);
     }
 }

@@ -18,6 +18,7 @@ use super::history::*;
 use super::log::{SignalFired, TurnRecord, new_turn_id};
 use super::marker::{HandoffAction, MarkerFilter, strip_reply};
 use super::render::*;
+use super::state::Stop;
 use super::{CHAT_MODULE, Module, ModuleEvent};
 use crate::principal::{Stimulus, Trigger};
 use crate::pulse::{Delivery, PulseId, PulsePayload, PulseSource};
@@ -111,10 +112,15 @@ fn may_be_skip(text: &str) -> bool {
         && "SKIP".starts_with(&word.to_ascii_uppercase())
 }
 
-async fn run_agent(agent: &mut Agent, prompts: Option<Vec<Message>>, tx: &EventSink) -> Vec<Message> {
+async fn run_agent(
+    agent: &mut Agent,
+    prompts: Option<Vec<Message>>,
+    scope: &nypi_agent::RunScope,
+    tx: &EventSink,
+) -> Vec<Message> {
     match prompts {
-        Some(prompts) => agent.prompt(prompts, tx).await,
-        None => agent.continue_run(tx).await,
+        Some(prompts) => agent.prompt(prompts, scope, tx).await,
+        None => agent.continue_run(scope, tx).await,
     }
 }
 
@@ -127,12 +133,15 @@ impl Module {
         &self,
         agent: &mut Agent,
         prompts: Vec<Message>,
+        focus: Option<crate::place::Focus>,
         cause: &PulseId,
         shown: &Shown,
     ) -> (Vec<Message>, Vec<AgentEvent>) {
         let retry = RetryState::default();
         let mut seen = Vec::new();
-        let mut added = self.run_once(agent, Some(prompts), cause, shown, &mut seen).await;
+        // One abort scope for the turn and its retries: an abort stops the wait between them too.
+        let scope = nypi_agent::RunScope { cancel: agent.handle().begin_scope(), focus };
+        let mut added = self.run_once(agent, Some(prompts), &scope, cause, shown, &mut seen).await;
         let mut batch = 0;
         loop {
             let live = shown.open();
@@ -142,7 +151,7 @@ impl Module {
                 }
             };
             let Next::Retry { delay_ms } = retry.after_run(&self.retry, &added[batch..], notify) else { break };
-            if !nypi_ai::retry::back_off(delay_ms, &agent.abort_signal()).await {
+            if !nypi_ai::retry::back_off(delay_ms, &scope.cancel).await {
                 if let Some(notice) = retry.cancelled().filter(|_| shown.open()) {
                     self.retry_notice(notice, cause);
                 }
@@ -150,7 +159,7 @@ impl Module {
             }
             crate::retry::drop_failed_reply(agent);
             batch = added.len();
-            added.extend(self.run_once(agent, None, cause, shown, &mut seen).await);
+            added.extend(self.run_once(agent, None, &scope, cause, shown, &mut seen).await);
         }
         (added, seen)
     }
@@ -162,13 +171,14 @@ impl Module {
         &self,
         agent: &mut Agent,
         prompts: Option<Vec<Message>>,
+        scope: &nypi_agent::RunScope,
         cause: &PulseId,
         shown: &Shown,
         seen: &mut Vec<AgentEvent>,
     ) -> Vec<Message> {
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (out, inspector, cause) = (self.out.clone(), self.inspector.clone(), cause.clone());
-        let (shown, preempted) = (shown.clone(), self.preempted.clone());
+        let (shown, live) = (shown.clone(), self.live.clone());
         let mut plane =
             crate::board_link::PlaneReporter::new(self.board.as_deref(), shown.flight(&cause, &agent.config.model.id));
         let forwarder = tokio::spawn(async move {
@@ -199,7 +209,7 @@ impl Module {
                             text.push_str(delta);
                         }
                         held.push(event);
-                        if may_be_skip(&text) || preempted.load(Ordering::SeqCst) {
+                        if may_be_skip(&text) || live.stopped_by_message() {
                             continue;
                         }
                         gate.store(true, Ordering::SeqCst);
@@ -214,14 +224,14 @@ impl Module {
                 let aborted = kept.iter().rev().any(|event| {
                     matches!(event, AgentEvent::TurnEnd { message, .. } if message.stop_reason == StopReason::Aborted)
                 });
-                match preempted.load(Ordering::SeqCst) || aborted {
+                match live.stopped_by_message() || aborted {
                     true => plane.cancel(),
                     false => plane.finish(),
                 }
             }
             kept
         });
-        let added = run_agent(agent, prompts, &tx).await;
+        let added = run_agent(agent, prompts, scope, &tx).await;
         drop(tx);
         seen.extend(forwarder.await.unwrap_or_default());
         added
@@ -269,7 +279,7 @@ impl Module {
     /// What changes from turn to turn, attached to the turn's message (decision D113): the date,
     /// where the user is, the devices, the tasks, and what the Principal is doing.
     fn runtime_status(&self) -> String {
-        let focus = self.focus.lock().unwrap().clone();
+        let focus = self.live.focus();
         let here = self.place.here_name().unwrap_or_else(|| "this computer".into());
         let devices = crate::place::devices_section(&here, &self.place.devices());
         let approvals: Vec<String> = self
@@ -320,7 +330,8 @@ impl Module {
             tools: self.lookup_tools.clone(),
             tool_execution: ExecutionMode::Parallel,
             system_prompt: self.stable_prompt("chat-lookup"),
-            hooks: Vec::new(),
+            gates: Vec::new(),
+            observers: Vec::new(),
             turn_hooks: None,
             session_id: None,
             ..chat.config.clone()
@@ -356,16 +367,12 @@ impl Module {
     /// A turn the user sees. Messages that arrive meanwhile join it; what arrived too late for
     /// it is returned, to be the next turn.
     pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str) -> Vec<String> {
-        {
-            let mut running = self.live.running.lock().unwrap();
-            let mut conversation = agent.messages.clone();
-            conversation.push(Message::user_text(text));
-            *self.live.conversation.lock().unwrap() = conversation;
-            *running = true;
-        }
+        let mut conversation = agent.messages.clone();
+        conversation.push(Message::user_text(text));
+        self.live.begin_answer(conversation);
         self.answer(agent, text).await;
-        let mut running = self.live.running.lock().unwrap();
-        *running = false;
+        // What joined after the answer's last request is taken here, once nothing joins any more.
+        self.live.end_answer();
         agent
             .handle()
             .steering
@@ -389,14 +396,7 @@ impl Module {
             PulsePayload::UserMessage { delivery: Delivery::Prompt, text: text.to_string() },
         );
         *self.cause.lock().unwrap() = Some(pulse.clone());
-        // A settlement the Principal reviews comes to the user through its stimulus.
-        let reviewed = |pulse: &crate::pulse::Pulse| {
-            self.reviews && pulse.causation.as_ref().is_some_and(|cause| self.started.lock().unwrap().contains(cause))
-        };
-        let mut prompts: Vec<Message> = std::iter::from_fn(|| self.settled.try_recv())
-            .filter(|pulse| !reviewed(pulse))
-            .filter_map(result_note)
-            .collect();
+        let mut prompts: Vec<Message> = Vec::new();
         let mut message = Message::user_text(text);
         let mut recalled = Vec::new();
         if let Some(valve) = &self.valve
@@ -419,7 +419,7 @@ impl Module {
         // the turn's record name the same turn (decision D127).
         let shown = Shown::new("the user", crate::flight::FlightOrigin::UserSay, None);
         let shown = shown.clone().of(None, Some(shown.turn_id.clone()));
-        let (mut added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
+        let (mut added, seen) = self.run_turn(agent, prompts, None, &pulse, &shown).await;
         let ttft_ms = shown.ttft_ms(began);
         let action = strip_reply(&mut added);
         strip_reply(&mut agent.messages);
@@ -439,7 +439,7 @@ impl Module {
             Message::Assistant(a) => Some(a),
             _ => None,
         });
-        let focus = self.focus.lock().unwrap().clone();
+        let focus = self.live.focus();
         let turn_id = shown.turn_id.clone();
         if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
             strip_tool_turns(&mut agent.messages);
@@ -448,7 +448,7 @@ impl Module {
             // The chat model being down must not cost the user their request (principle B6):
             // it goes up to the Principal as it was said.
             let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
-            let conversation = conversation_slice(&self.live.conversation.lock().unwrap()).unwrap_or_default();
+            let conversation = conversation_slice(&self.live.conversation()).unwrap_or_default();
             let activation = crate::principal::new_activation_id();
             let trigger =
                 Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone()).with_trace(&turn_id);
@@ -503,8 +503,7 @@ impl Module {
         );
         let lookup = action == HandoffAction::Lookup;
         if lookup {
-            self.live.lookup_aborted.store(false, Ordering::SeqCst);
-            self.live.lookup.store(true, Ordering::SeqCst);
+            self.live.promise_lookup();
             self.pending_lookup = Some(LookupRequest {
                 parent_turn_id: turn_id.clone(),
                 user_text: text.to_string(),
@@ -583,10 +582,12 @@ impl Module {
         )
         // A lookup is of the trace its turn began.
         .of(None, Some(request.parent_turn_id.clone()));
-        let (mut added, seen) = self.run_turn(lookup, vec![Message::user_text(opening)], &request.pulse, &shown).await;
-        self.live.lookup.store(false, Ordering::SeqCst);
-        let user_aborted = self.live.lookup_aborted.swap(false, Ordering::SeqCst);
-        if self.preempted.load(Ordering::SeqCst) {
+        let (mut added, seen) = self
+            .run_turn(lookup, vec![Message::user_text(opening)], request.focus.clone(), &request.pulse, &shown)
+            .await;
+        let stopped = self.live.finish();
+        let user_aborted = stopped == Some(Stop::Abort);
+        if stopped == Some(Stop::Message) {
             // What had begun to show is not the answer: interfaces take it away (decision D101).
             if shown.showed_text() {
                 let _ = self.out.send(ModuleEvent::ChatCancelled);
@@ -707,11 +708,11 @@ impl Module {
             Some(Arc::default()),
         )
         .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
-        let (mut added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
+        let (mut added, seen) = self.run_turn(agent, vec![note], None, &cause, &shown).await;
         // A marker means nothing here: what the Principal sent is the Principal's already.
         strip_reply(&mut added);
         strip_reply(&mut agent.messages);
-        if self.preempted.load(Ordering::SeqCst) {
+        if self.live.stopped_by_message() {
             agent.messages = before;
             // What had begun to show is not the reply: interfaces take it away (decision D101).
             if shown.open() {

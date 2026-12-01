@@ -47,10 +47,11 @@ Specialists are long-lived and get better over time. They are never disposable. 
 methods in its field (state-of-the-art agent designs, the skills they use, distilled professional literature) and keeps
 improving through its own experience log.
 
-Status: since M3 specialists exist as profiles (`nypi specialists`): native NyPi agents with their own model, tools, and
-self-prompt, or external agent CLIs such as Codex and Claude Code. Every run is a ledger task and adds to the
-specialist's experience log. Lucia sees the roster and hands work to them with the `delegate` tool, as child tasks
-of her own, and reviews their reports before reporting.
+Status: since M3 specialists exist as profiles (`nypi specialists`): NyPi agents with their own model, tools, and
+self-prompt. Every run is a ledger task and adds to the specialist's experience log. Lucia sees the roster and hands
+work to them with the `delegate` tool, as child tasks of her own, and reviews their reports before reporting; since
+decision D129 the Principal may also start a task on a specialist. Coding agents such as agy carry tasks over ACP
+(decisions D109 to D111), inside NyPi's sandbox and gate; agent CLIs are no longer run as specialists (decision D129).
 
 ### B3. Method before execution
 

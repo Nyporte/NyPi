@@ -1,9 +1,13 @@
 //! A task carried out by a coding agent that speaks the Agent Client Protocol (decision D109):
 //! the Antigravity CLI (`agy acp`) by default, or any agent the user sets up under
-//! `tasks.acpAgents`. It runs as the turn loop of a NyPi runtime (`ExternalLoop`), so the task
-//! is NyPi's in every other way: its ledger record and session file, the `[tN]` reference each
-//! tool result gets, the evidence manifest the Principal reviews by, the board's live card,
-//! steering, stopping, and a send-back that goes on in the same agent session.
+//! `tasks.acpAgents`. It is a runtime's driver (decision D129): it takes the run's prompts, drives
+//! the agent's handle (steering, follow-ups, the run's abort scope, `interrupt_tool`), and reports
+//! what happens as the in-process loop's events and messages, so the task is NyPi's in every
+//! other way: its ledger record and session file, the `[tN]` reference each tool result gets, the
+//! evidence manifest the Principal reviews by, the board's live card, steering, stopping, and a
+//! send-back that goes on in the same agent session. The run's observers (the Inspector's
+//! scrubbing, the ledger's record, the citations) follow its calls; its gate does not, since the
+//! agent's own questions already went through the Inspector (`ask`).
 //!
 //! The agent holds its own model, context, and tools. NyPi keeps it safe in three places:
 //! - The operating system: the agent and everything it starts run inside NyPi's tool sandbox,
@@ -23,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nypi_agent::{AgentEvent, ExternalLoop, ExternalTurn, ToolHooks, ToolOutput};
+use nypi_agent::{Agent, AgentEvent, AgentHandle, EventSink, RunScope, ToolObserver, ToolOutput};
 use nypi_ai::{AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, ToolCall, ToolResultMessage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -107,7 +111,7 @@ pub fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
     }
     // Its children are the task's: the hub refuses them its sockets as it refuses NyPi's own.
     if let Some(task) = inputs.task {
-        launch.env.push((crate::specialist::PARENT_TASK_ENV.to_string(), task.0.clone()));
+        launch.env.push((crate::ledger::PARENT_TASK_ENV.to_string(), task.0.clone()));
     }
     Ok(launch)
 }
@@ -290,14 +294,96 @@ enum Ended {
     Over,
 }
 
-#[async_trait::async_trait]
-impl ExternalLoop for AcpWorker {
-    async fn run(&self, mut turn: ExternalTurn<'_>) {
-        // The prompts are the user messages the run began with.
-        let mut text = prompt_text(turn.new_messages);
+/// One run of the agent, as the runtime's events and transcript see it.
+struct AcpTurn<'a> {
+    messages: &'a mut Vec<Message>,
+    new_messages: Vec<Message>,
+    cancel: &'a CancellationToken,
+    sink: &'a EventSink,
+    handle: &'a AgentHandle,
+    observers: Vec<Arc<dyn ToolObserver>>,
+    /// A turn was opened (`TurnStart`) and not closed yet: one owner of every turn's bounds.
+    turn_open: bool,
+}
+
+impl AcpTurn<'_> {
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.sink.send(event);
+    }
+
+    /// Open a turn unless one is open.
+    fn open_turn(&mut self) {
+        if !self.turn_open {
+            self.emit(AgentEvent::TurnStart);
+            self.turn_open = true;
+        }
+    }
+
+    /// Close the open turn with `message` and its results.
+    fn end_turn(&mut self, message: AssistantMessage, tool_results: Vec<ToolResultMessage>) {
+        self.emit(AgentEvent::TurnEnd { message, tool_results });
+        self.turn_open = false;
+    }
+
+    /// Add a message to the transcript and the run, as the loop's own messages are added.
+    fn append(&mut self, message: Message) {
+        self.emit(AgentEvent::MessageStart { message: message.clone() });
+        self.emit(AgentEvent::MessageEnd { message: message.clone() });
+        self.messages.push(message.clone());
+        self.new_messages.push(message);
+    }
+
+    /// Add a message that was already shown streaming (its start and updates were emitted).
+    fn finish(&mut self, message: Message) {
+        self.emit(AgentEvent::MessageEnd { message: message.clone() });
+        self.messages.push(message.clone());
+        self.new_messages.push(message);
+    }
+}
+
+impl AcpWorker {
+    /// Carry out `prompts` and anything steered or queued as a follow-up meanwhile, within
+    /// `scope`, on `agent`'s transcript and handle. Returns every message the run added.
+    pub async fn run(
+        &self,
+        agent: &mut Agent,
+        prompts: Vec<Message>,
+        scope: &RunScope,
+        sink: &EventSink,
+    ) -> Vec<Message> {
+        let (handle, observers) = (agent.handle(), agent.config.observers.clone());
+        handle.set_running(true);
+        let mut turn = AcpTurn {
+            messages: &mut agent.messages,
+            new_messages: Vec::new(),
+            cancel: &scope.cancel,
+            sink,
+            handle: &handle,
+            observers,
+            turn_open: false,
+        };
+        turn.emit(AgentEvent::AgentStart);
+        turn.open_turn();
+        for message in prompts {
+            turn.append(message);
+        }
+        self.drive(&mut turn).await;
+        let new_messages = std::mem::take(&mut turn.new_messages);
+        handle.set_running(false);
+        let _ = sink.send(AgentEvent::AgentEnd { new_messages: new_messages.clone() });
+        new_messages
+    }
+
+    async fn drive(&self, turn: &mut AcpTurn<'_>) {
+        // The prompts are the user messages the run began with. A run continued with none (a
+        // retry, a resume) sends the transcript's last prompt again: the agent holds the rest.
+        let mut text = prompt_text(&turn.new_messages);
+        if text.trim().is_empty() {
+            text = last_prompt(turn.messages);
+        }
         if let Err(error) = self.connect().await {
             self.setup.inspector.alert(Alert::new(AlertLevel::Error, error.clone()));
-            finish_failed(&mut turn, &self.model(), &error);
+            finish_failed(turn, &self.model(), &error);
             return;
         }
         let mut live = self.live.lock().await;
@@ -307,7 +393,7 @@ impl ExternalLoop for AcpWorker {
                 break;
             }
             let Some(session) = live.as_mut() else { break };
-            let ended = self.prompt(session, &text, &mut turn).await;
+            let ended = self.prompt(session, &text, turn).await;
             if let Ended::Lost(why) = &ended {
                 // Its harness ended since the last turn: once, a new session takes the prompt.
                 *live = None;
@@ -324,7 +410,7 @@ impl ExternalLoop for AcpWorker {
                         continue;
                     }
                     Err(error) => {
-                        finish_failed(&mut turn, &self.model(), &error);
+                        finish_failed(turn, &self.model(), &error);
                         break;
                     }
                 }
@@ -336,9 +422,9 @@ impl ExternalLoop for AcpWorker {
                 break;
             }
             // What was steered meanwhile goes next, then what was queued to follow.
-            let mut next = turn.steered();
+            let mut next = turn.handle.steering.drain();
             if next.is_empty() && matches!(ended, Ended::Done) {
-                next = turn.follow_ups();
+                next = turn.handle.follow_up.drain();
             }
             text = next.iter().map(message_text).collect::<Vec<_>>().join("\n\n");
             for message in next {
@@ -349,11 +435,9 @@ impl ExternalLoop for AcpWorker {
             }
         }
     }
-}
 
-impl AcpWorker {
     /// Send one prompt and follow what the agent does until it answers.
-    async fn prompt(&self, session: &mut Live, text: &str, turn: &mut ExternalTurn<'_>) -> Ended {
+    async fn prompt(&self, session: &mut Live, text: &str, turn: &mut AcpTurn<'_>) -> Ended {
         let client = session.client.clone();
         let id = session.id.clone();
         let params = json!({ "sessionId": id, "prompt": [{ "type": "text", "text": text }] });
@@ -453,7 +537,7 @@ impl AcpWorker {
         questions.cancel();
         // The turn is over: nothing it started through the fabric goes on.
         cancel_fabric();
-        tr.abort_open_tools(turn, &self.scrubber);
+        tr.abort_open_tools(turn);
         let aborted = turn.cancel.is_cancelled();
         // Gone before a word came back: nothing of this prompt happened, and it may go again.
         if let Err(error) = &result
@@ -576,7 +660,7 @@ impl AcpWorker {
         &self,
         tr: &mut Translate,
         update: &Value,
-        turn: &mut ExternalTurn<'_>,
+        turn: &mut AcpTurn<'_>,
         asked: &Arc<Mutex<HashSet<String>>>,
     ) -> Option<String> {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
@@ -585,7 +669,7 @@ impl AcpWorker {
             "tool_call" | "tool_call_update" => {
                 let id = update["toolCallId"].as_str().map(str::to_string)?;
                 if !tr.tools.contains_key(&id) {
-                    tr.start_tool(turn, &id, update, &self.scrubber, hooks(turn, &self.setup.inspector)).await;
+                    tr.start_tool(turn, &id, update, &self.scrubber).await;
                 } else {
                     tr.refresh_tool(&id, update);
                 }
@@ -594,15 +678,7 @@ impl AcpWorker {
                     let ran = tr.tools.get(&id).map(|tool| {
                         (tool.kind.clone(), tool.arguments.clone(), tool.locations.clone(), tool.name.clone())
                     });
-                    tr.end_tool(
-                        turn,
-                        &id,
-                        update,
-                        status == "failed",
-                        &self.scrubber,
-                        hooks(turn, &self.setup.inspector),
-                    )
-                    .await;
+                    tr.end_tool(turn, &id, update, status == "failed", &self.scrubber).await;
                     let fabric = ran.as_ref().is_some_and(|(_, _, _, name)| self.is_fabric(name));
                     if !asked.lock().unwrap().contains(&id)
                         && status == "completed"
@@ -623,13 +699,6 @@ impl AcpWorker {
     }
 }
 
-/// The run's hooks other than the Inspector's: the agent's own question already went through
-/// it, so only the ledger's record and the `[tN]` reference are added, as for NyPi's calls.
-fn hooks(turn: &ExternalTurn<'_>, inspector: &Arc<Inspector>) -> Vec<Arc<dyn ToolHooks>> {
-    let gate = Arc::as_ptr(inspector) as *const u8;
-    turn.config.hooks.iter().filter(|hook| Arc::as_ptr(hook) as *const u8 != gate).cloned().collect()
-}
-
 /// A tool call the agent is carrying out.
 struct ToolRun {
     name: String,
@@ -647,11 +716,9 @@ struct Translate {
     agent: String,
     /// The assistant message being written, shown streaming.
     open: Option<AssistantMessage>,
-    /// The run's first turn was opened by the agent loop; each later one is opened here.
-    needs_turn_start: bool,
     last: Option<AssistantMessage>,
     tools: HashMap<String, ToolRun>,
-    /// Cancelled by `interrupt_tool` while a call runs.
+    /// Cancelled by `interrupt_tool` while calls run: one for every call open at once.
     tool_token: Option<CancellationToken>,
     /// The session's Fabric server name and the calls the hub carried out through it.
     fabric: Option<(String, crate::fabric::FabricCallLog)>,
@@ -663,7 +730,6 @@ impl Translate {
             model: model.to_string(),
             agent: agent.to_string(),
             open: None,
-            needs_turn_start: false,
             last: None,
             tools: HashMap::new(),
             tool_token: None,
@@ -683,12 +749,9 @@ impl Translate {
         self
     }
 
-    fn open(&mut self, turn: &ExternalTurn<'_>) -> &mut AssistantMessage {
+    fn open(&mut self, turn: &mut AcpTurn<'_>) -> &mut AssistantMessage {
         if self.open.is_none() {
-            if self.needs_turn_start {
-                turn.emit(AgentEvent::TurnStart);
-                self.needs_turn_start = false;
-            }
+            turn.open_turn();
             let message = AssistantMessage::empty("acp", &self.agent, &self.model);
             turn.emit(AgentEvent::MessageStart { message: Message::Assistant(message.clone()) });
             self.open = Some(message);
@@ -696,7 +759,7 @@ impl Translate {
         self.open.as_mut().unwrap()
     }
 
-    fn delta(&mut self, turn: &ExternalTurn<'_>, thinking: bool, text: &str) {
+    fn delta(&mut self, turn: &mut AcpTurn<'_>, thinking: bool, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -729,11 +792,10 @@ impl Translate {
 
     async fn start_tool(
         &mut self,
-        turn: &mut ExternalTurn<'_>,
+        turn: &mut AcpTurn<'_>,
         id: &str,
         update: &Value,
         scrubber: &nypi_vault::secrets::LiveScrubber,
-        hooks: Vec<Arc<dyn ToolHooks>>,
     ) {
         let name = tool_name(update);
         let arguments = scrub_value(&arguments_of(update), scrubber);
@@ -764,11 +826,12 @@ impl Translate {
             arguments: arguments.clone(),
         });
         let call = ToolCall { id: id.to_string(), name, arguments: arguments.clone(), arguments_error: None };
-        for hook in hooks {
-            let _ = hook.before_tool_call(&call, &arguments).await;
+        for observer in turn.observers.clone() {
+            observer.started(&call, &arguments).await;
         }
         self.tools.insert(id.to_string(), run);
-        self.tool_token = Some(turn.begin_tool());
+        // Calls open at once share one token (decision D129): a second never replaces the first's.
+        self.tool_token = Some(turn.handle.begin_tools(turn.cancel));
     }
 
     /// Later updates may fill in what the first left out.
@@ -786,7 +849,7 @@ impl Translate {
         }
     }
 
-    fn progress(&mut self, turn: &ExternalTurn<'_>, id: &str, partial: &str) {
+    fn progress(&mut self, turn: &AcpTurn<'_>, id: &str, partial: &str) {
         let Some(run) = self.tools.get(id) else { return };
         turn.emit(AgentEvent::ToolExecutionUpdate {
             call_id: id.to_string(),
@@ -797,12 +860,11 @@ impl Translate {
 
     async fn end_tool(
         &mut self,
-        turn: &mut ExternalTurn<'_>,
+        turn: &mut AcpTurn<'_>,
         id: &str,
         update: &Value,
         failed: bool,
         scrubber: &nypi_vault::secrets::LiveScrubber,
-        hooks: Vec<Arc<dyn ToolHooks>>,
     ) {
         let Some(run) = self.tools.remove(id) else { return };
         let reported = output_text(update).filter(|text| !text.trim().is_empty());
@@ -835,13 +897,13 @@ impl Translate {
             arguments: run.arguments.clone(),
             arguments_error: None,
         };
-        for hook in hooks {
-            output = hook.after_tool_call(&call, &run.arguments, output).await;
+        for observer in turn.observers.clone() {
+            output = observer.finished(&call, &run.arguments, output).await;
         }
         self.finish_tool(turn, id, run, output);
     }
 
-    fn finish_tool(&mut self, turn: &mut ExternalTurn<'_>, id: &str, run: ToolRun, output: ToolOutput) {
+    fn finish_tool(&mut self, turn: &mut AcpTurn<'_>, id: &str, run: ToolRun, output: ToolOutput) {
         let duration = Some(run.started.elapsed().as_millis() as u64);
         turn.emit(AgentEvent::ToolExecutionEnd {
             call_id: id.to_string(),
@@ -860,36 +922,33 @@ impl Translate {
         };
         turn.append(Message::ToolResult(result.clone()));
         if let Some(message) = self.last.clone() {
-            turn.emit(AgentEvent::TurnEnd { message, tool_results: vec![result] });
+            turn.end_turn(message, vec![result]);
         }
-        self.needs_turn_start = true;
         if self.tools.is_empty() {
-            turn.end_tool();
+            turn.handle.end_tools();
             self.tool_token = None;
         }
     }
 
     /// Calls the prompt ended without finishing are recorded as aborted, so every call has its
     /// result.
-    fn abort_open_tools(&mut self, turn: &mut ExternalTurn<'_>, _scrubber: &nypi_vault::secrets::LiveScrubber) {
+    fn abort_open_tools(&mut self, turn: &mut AcpTurn<'_>) {
         let open: Vec<String> = self.tools.keys().cloned().collect();
         for id in open {
             if let Some(run) = self.tools.remove(&id) {
                 self.finish_tool(turn, &id, run, ToolOutput::error("Operation aborted"));
             }
         }
-        turn.end_tool();
+        turn.handle.end_tools();
         self.tool_token = None;
     }
 
     /// End the prompt's last message.
-    fn close(&mut self, turn: &mut ExternalTurn<'_>, reason: StopReason, error: Option<String>, usage: nypi_ai::Usage) {
+    fn close(&mut self, turn: &mut AcpTurn<'_>, reason: StopReason, error: Option<String>, usage: nypi_ai::Usage) {
         let mut message = match self.open.take() {
             Some(message) => message,
             None => {
-                if self.needs_turn_start {
-                    turn.emit(AgentEvent::TurnStart);
-                }
+                turn.open_turn();
                 let message = AssistantMessage::empty("acp", &self.agent, &self.model);
                 turn.emit(AgentEvent::MessageStart { message: Message::Assistant(message.clone()) });
                 message
@@ -899,12 +958,11 @@ impl Translate {
         message.error_message = error;
         message.usage = usage;
         turn.finish(Message::Assistant(message.clone()));
-        turn.emit(AgentEvent::TurnEnd { message, tool_results: vec![] });
-        self.needs_turn_start = true;
+        turn.end_turn(message, vec![]);
     }
 }
 
-fn finish_failed(turn: &mut ExternalTurn<'_>, model: &str, error: &str) {
+fn finish_failed(turn: &mut AcpTurn<'_>, model: &str, error: &str) {
     let mut tr = Translate::new(model, model);
     tr.close(turn, StopReason::Error, Some(error.to_string()), nypi_ai::Usage::default());
 }
@@ -917,6 +975,11 @@ fn prompt_text(messages: &[Message]) -> String {
         .map(message_text)
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// The text of the transcript's last user message.
+fn last_prompt(messages: &[Message]) -> String {
+    messages.iter().rev().find(|message| matches!(message, Message::User(_))).map(message_text).unwrap_or_default()
 }
 
 fn message_text(message: &Message) -> String {
@@ -1241,6 +1304,18 @@ mod tests {
         assert_eq!(output_text(&json!({ "rawOutput": "plain" })).as_deref(), Some("plain"));
         assert!(output_text(&json!({ "rawOutput": { "exit": 0 } })).unwrap().contains("\"exit\""));
         assert_eq!(output_text(&json!({})), None);
+    }
+
+    #[test]
+    fn a_continued_run_sends_the_last_prompt_again() {
+        let messages = vec![
+            Message::user_text("Fix the importer."),
+            Message::Assistant(AssistantMessage::empty("acp", "agy", "m")),
+            Message::user_text("And add a test."),
+            Message::Assistant(AssistantMessage::empty("acp", "agy", "m")),
+        ];
+        assert_eq!(last_prompt(&messages), "And add a test.");
+        assert_eq!(last_prompt(&[]), "");
     }
 
     #[test]

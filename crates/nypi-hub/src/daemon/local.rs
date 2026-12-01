@@ -71,14 +71,7 @@ impl Local {
     /// watchdog of whatever hub runs next takes it up again.
     pub async fn close(mut self) -> Vec<String> {
         self.stop_rounds();
-        let delegated = self.thread.delegated();
         let mut said = self.thread.close().await;
-        if delegated > 0 {
-            said.push(format!(
-                "{delegated} specialist(s) were still working in the background and were stopped; their tasks are \
-                 taken up again when NyPi next runs"
-            ));
-        }
         match self.jobs.running() {
             0 => {}
             cut => said.push(format!(

@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nypi_agent::{Agent, AgentConfig, AgentEvent, Block, ExecutionMode, Tool, ToolContext, ToolHooks, ToolOutput};
+use nypi_agent::{
+    Agent, AgentConfig, AgentEvent, Block, ExecutionMode, Focus, RunScope, Tool, ToolContext, ToolGate, ToolObserver,
+    ToolOutput,
+};
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
 use nypi_ai::{Message, StopReason, ThinkingLevel, ToolCall, ToolDefinition, text_of};
 use serde_json::{Value, json};
@@ -37,20 +40,30 @@ impl Tool for Echo {
 struct BlockAll;
 
 #[async_trait]
-impl ToolHooks for BlockAll {
-    async fn before_tool_call(&self, _call: &ToolCall, _arguments: &Value) -> Option<Block> {
+impl ToolGate for BlockAll {
+    async fn check(&self, _call: &ToolCall, _arguments: &Value, _focus: Option<&Focus>) -> Option<Block> {
         Some(Block { reason: "blocked by policy".into(), terminate: false })
     }
 }
 
-fn agent(faux: &FauxProvider, hooks: Vec<Arc<dyn ToolHooks>>) -> Agent {
+/// A run's scope, begun as a runtime begins it: what the agent's handle aborts.
+fn scope(agent: &Agent) -> RunScope {
+    RunScope { cancel: agent.handle().begin_scope(), focus: None }
+}
+
+fn agent(faux: &FauxProvider, gates: Vec<Arc<dyn ToolGate>>) -> Agent {
+    agent_with(faux, gates, Vec::new())
+}
+
+fn agent_with(faux: &FauxProvider, gates: Vec<Arc<dyn ToolGate>>, observers: Vec<Arc<dyn ToolObserver>>) -> Agent {
     Agent::new(
         AgentConfig {
             model: faux_model(),
             thinking: ThinkingLevel::Off,
             system_prompt: "test".into(),
             tools: vec![Arc::new(Echo)],
-            hooks,
+            gates,
+            observers,
             turn_hooks: None,
             stream_fn: faux.stream_fn(),
             api_key: None,
@@ -89,7 +102,7 @@ async fn tool_round_trip_then_final_answer() {
     let faux = FauxProvider::new(vec![calls(vec![("c1", json!({ "text": "hi" }))]), FauxResponse::text("done")]);
     let mut agent = agent(&faux, vec![]);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     let roles: Vec<&str> = added.iter().map(Message::role).collect();
     assert_eq!(roles, ["user", "assistant", "toolResult", "assistant"]);
     assert_eq!(tool_texts(&added), ["hi"]);
@@ -118,7 +131,7 @@ async fn parallel_results_keep_source_order() {
     let mut agent = agent(&faux, vec![]);
     let (tx, _rx) = mpsc::unbounded_channel();
     let started = std::time::Instant::now();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     assert_eq!(tool_texts(&added), ["slow", "fast"]);
     assert!(started.elapsed() < Duration::from_millis(500));
 }
@@ -128,12 +141,12 @@ async fn invalid_arguments_and_blocked_calls_become_error_results() {
     let faux = FauxProvider::new(vec![calls(vec![("c1", json!({}))]), FauxResponse::text("ok")]);
     let mut agent1 = agent(&faux, vec![]);
     let (tx, _rx) = mpsc::unbounded_channel();
-    let added = agent1.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent1.prompt(vec![Message::user_text("go")], &scope(&agent1), &tx).await;
     assert!(tool_texts(&added)[0].contains("text: missing required property"));
 
     let faux = FauxProvider::new(vec![calls(vec![("c1", json!({ "text": "x" }))]), FauxResponse::text("ok")]);
     let mut agent2 = agent(&faux, vec![Arc::new(BlockAll)]);
-    let added = agent2.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent2.prompt(vec![Message::user_text("go")], &scope(&agent2), &tx).await;
     assert_eq!(tool_texts(&added), ["blocked by policy"]);
 }
 
@@ -149,7 +162,7 @@ async fn steering_is_injected_before_the_next_request_and_follow_up_after_stop()
     handle.steer(Message::user_text("STEER"));
     handle.follow_up(Message::user_text("FOLLOW"));
     let (tx, _rx) = mpsc::unbounded_channel();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     let users: Vec<String> = added
         .iter()
         .filter_map(|m| match m {
@@ -169,7 +182,7 @@ async fn length_stop_fails_tool_calls_and_error_ends_run() {
     let faux = FauxProvider::new(vec![truncated, FauxResponse::error("boom")]);
     let mut agent = agent(&faux, vec![]);
     let (tx, _rx) = mpsc::unbounded_channel();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     assert!(tool_texts(&added)[0].contains("output token limit"));
     let Some(Message::Assistant(last)) = added.last() else { panic!() };
     assert_eq!(last.stop_reason, StopReason::Error);
@@ -187,7 +200,7 @@ async fn abort_cancels_running_tools_after_the_grace_period() {
         handle.abort();
     });
     let started = std::time::Instant::now();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     aborter.await.unwrap();
     // Echo ignores cancellation, so it is dropped after the 2 s grace period instead of running 5 s.
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -219,7 +232,7 @@ async fn interrupting_the_running_tool_keeps_the_run_and_takes_up_the_steer() {
         }
     });
     let started = std::time::Instant::now();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     assert!(steering.await.unwrap(), "a running tool was interrupted");
     assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     assert_eq!(tool_texts(&added), ["Operation aborted"]);
@@ -238,11 +251,11 @@ async fn a_tool_added_mid_session_is_declared_as_a_change() {
     // A transcript that declares its own (empty) tool set.
     agent.messages.push(Message::System(nypi_ai::SystemMessage { content: "test".into(), ..Default::default() }));
     let (tx, _rx) = mpsc::unbounded_channel();
-    agent.prompt(vec![Message::user_text("a")], &tx).await;
+    agent.prompt(vec![Message::user_text("a")], &scope(&agent), &tx).await;
     assert!(!agent.messages.iter().skip(1).any(|m| matches!(m, Message::System(_))), "no change, no message");
 
     agent.config.tools = vec![Arc::new(Echo)];
-    let added = agent.prompt(vec![Message::user_text("b")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("b")], &scope(&agent), &tx).await;
     let Some(Message::System(update)) = added.iter().find(|m| matches!(m, Message::System(_))) else {
         panic!("a tool declaration: {added:?}")
     };
@@ -258,15 +271,18 @@ async fn a_tool_added_mid_session_is_declared_as_a_change() {
 struct WaitForOther(Arc<tokio::sync::Notify>);
 
 #[async_trait]
-impl ToolHooks for WaitForOther {
-    async fn before_tool_call(&self, call: &ToolCall, _arguments: &Value) -> Option<Block> {
+impl ToolGate for WaitForOther {
+    async fn check(&self, call: &ToolCall, _arguments: &Value, _focus: Option<&Focus>) -> Option<Block> {
         if call.id == "wait" {
             tokio::time::timeout(Duration::from_secs(5), self.0.notified()).await.ok()?;
         }
         None
     }
+}
 
-    async fn after_tool_call(&self, call: &ToolCall, _arguments: &Value, output: ToolOutput) -> ToolOutput {
+#[async_trait]
+impl ToolObserver for WaitForOther {
+    async fn finished(&self, call: &ToolCall, _arguments: &Value, output: ToolOutput) -> ToolOutput {
         if call.id == "go" {
             self.0.notify_one();
         }
@@ -280,11 +296,83 @@ async fn a_call_waiting_for_approval_holds_up_none_of_the_others() {
         calls(vec![("wait", json!({ "text": "pushed" })), ("go", json!({ "text": "read" }))]),
         FauxResponse::text("ok"),
     ]);
-    let mut agent = agent(&faux, vec![Arc::new(WaitForOther(Arc::default()))]);
+    let waiting = Arc::new(WaitForOther(Arc::default()));
+    let mut agent = agent_with(&faux, vec![waiting.clone()], vec![waiting]);
     let (tx, _rx) = mpsc::unbounded_channel();
     let started = std::time::Instant::now();
-    let added = agent.prompt(vec![Message::user_text("go")], &tx).await;
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
     // Had the second call waited for the first one's answer, the first would have timed out.
     assert_eq!(tool_texts(&added), ["pushed", "read"], "results keep the reply's order");
     assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// Tells which folder its call was made for, as its context said.
+struct Where;
+
+#[async_trait]
+impl Tool for Where {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "where".into(),
+            description: "Where the run works".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn execute(&self, _arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+        Ok(ToolOutput::text(ctx.focus.map(|focus| focus.to_string()).unwrap_or_else(|| "own".into())))
+    }
+}
+
+/// Keeps the focus each call was judged at.
+#[derive(Default)]
+struct Seen(std::sync::Mutex<Vec<Option<Focus>>>);
+
+#[async_trait]
+impl ToolGate for Seen {
+    async fn check(&self, _call: &ToolCall, _arguments: &Value, focus: Option<&Focus>) -> Option<Block> {
+        self.0.lock().unwrap().push(focus.cloned());
+        None
+    }
+}
+
+/// Where a run works reaches its gates and its tools with each call, and the next run of the same
+/// agent works where it is told, never where the last one did (decision D129).
+#[tokio::test]
+async fn each_run_carries_its_own_focus_to_gates_and_tools() {
+    let call = |id: &str| FauxResponse {
+        steps: vec![FauxStep::ToolCall { id: id.into(), name: "where".into(), arguments: json!({}) }],
+        stop_reason: StopReason::ToolUse,
+        error: None,
+    };
+    let faux = FauxProvider::new(vec![call("a"), FauxResponse::text("ok"), call("b"), FauxResponse::text("ok")]);
+    let seen = Arc::new(Seen::default());
+    let mut agent = agent(&faux, vec![seen.clone()]);
+    agent.config.tools = vec![Arc::new(Where)];
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let site = Focus { device: Some("mini".into()), folder: "/srv/site".into() };
+    let scoped = RunScope { cancel: agent.handle().begin_scope(), focus: Some(site.clone()) };
+    let added = agent.prompt(vec![Message::user_text("one")], &scoped, &tx).await;
+    assert_eq!(tool_texts(&added), ["/srv/site on mini"]);
+    let added = agent.prompt(vec![Message::user_text("two")], &scope(&agent), &tx).await;
+    assert_eq!(tool_texts(&added), ["own"]);
+    assert_eq!(*seen.0.lock().unwrap(), [Some(site), None]);
+}
+
+/// Calls open at once share one token: `interrupt_tool` stops them all, and a second call that
+/// starts while one runs never replaces the first's (decision D129).
+#[test]
+fn calls_open_at_once_share_one_token() {
+    let handle = nypi_agent::AgentHandle::default();
+    let scope = handle.begin_scope();
+    let first = handle.begin_tools(&scope);
+    let second = handle.begin_tools(&scope);
+    assert!(handle.interrupt_tool());
+    assert!(first.is_cancelled() && second.is_cancelled());
+    assert!(!scope.is_cancelled(), "the run goes on");
+    handle.end_tools();
+    assert!(!handle.interrupt_tool());
+    let third = handle.begin_tools(&scope);
+    handle.abort();
+    assert!(third.is_cancelled(), "an abort reaches the calls");
 }

@@ -205,7 +205,7 @@ impl Policy {
                 if let Some(target) = recursive_delete_outside_project(command) {
                     return Some(format!("recursively deleting {target}, outside the working directory"));
                 }
-                if !writes_to(command) {
+                if !super::shell::may_write(command) {
                     return None;
                 }
                 self.sensitive_files
@@ -248,10 +248,6 @@ impl Policy {
         }
         Some(format!("using the secret {handle} in a request to {host}"))
     }
-}
-
-fn writes_to(command: &str) -> bool {
-    [">", "rm ", "mv ", "cp ", "tee ", "sed -i", "truncate ", "chmod ", "ln "].iter().any(|w| command.contains(w))
 }
 
 /// The first target of an `rm -r` that leaves the project: absolute (other than temp

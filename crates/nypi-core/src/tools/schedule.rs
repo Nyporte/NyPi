@@ -24,11 +24,12 @@ pub struct ScheduleTool {
 }
 
 impl ScheduleTool {
-    /// Where a schedule set now belongs: the run's focus, else the tool's own place.
-    fn at(&self) -> (PathBuf, Option<crate::place::DeviceFolder>) {
-        match self.place.as_ref().and_then(|place| place.focus()) {
+    /// Where a schedule set by a run at `focus` belongs: the focus, else the tool's own place.
+    fn at(&self, focus: Option<&crate::place::Focus>) -> (PathBuf, Option<crate::place::DeviceFolder>) {
+        let focus = self.place.as_ref().and_then(|place| place.focus_of(focus.cloned()));
+        match focus {
             Some(crate::place::Focus { device: None, folder }) => (PathBuf::from(folder), None),
-            Some(focus) => (self.cwd.clone(), focus.remote()),
+            Some(focus) => (self.cwd.clone(), crate::place::DeviceFolder::of(&focus)),
             None => (self.cwd.clone(), self.remote.clone()),
         }
     }
@@ -76,7 +77,7 @@ impl Tool for ScheduleTool {
         ExecutionMode::Sequential
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         Ok(match args["action"].as_str().unwrap_or_default() {
             "list" => {
                 let active = self.store.active();
@@ -99,7 +100,7 @@ impl Tool for ScheduleTool {
                 };
                 let repeat = args["repeat"].as_bool().unwrap_or(false);
                 let note = cost_note(&trigger, &action, repeat).map(|n| format!("\n{n}")).unwrap_or_default();
-                let (cwd, remote) = self.at();
+                let (cwd, remote) = self.at(ctx.focus.as_ref());
                 match self.store.add_at(trigger.clone(), action, &self.agent, &cwd, remote.as_ref(), repeat) {
                     Ok(id) => ToolOutput::text(format!("Scheduled {id}: {}.{note}", trigger.describe())),
                     Err(error) => ToolOutput::error(format!("Not scheduled: {error:#}")),

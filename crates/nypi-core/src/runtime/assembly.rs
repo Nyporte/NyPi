@@ -76,18 +76,13 @@ pub(super) fn resolve_model_scope(
 }
 
 /// Gives every finished tool result its reference (`[t7]`), which the model cites.
-struct CitationHooks {
+struct CitationObserver {
     index: Arc<Mutex<crate::citations::CitationIndex>>,
 }
 
 #[async_trait]
-impl ToolHooks for CitationHooks {
-    async fn after_tool_call(
-        &self,
-        call: &ToolCall,
-        arguments: &serde_json::Value,
-        mut output: ToolOutput,
-    ) -> ToolOutput {
+impl ToolObserver for CitationObserver {
+    async fn finished(&self, call: &ToolCall, arguments: &serde_json::Value, mut output: ToolOutput) -> ToolOutput {
         let summary = call_summary(&call.name, arguments);
         let reference = self.index.lock().unwrap().assign(&call.id, &call.name, summary, output.is_error);
         crate::citations::mark(&mut output.content, &reference);
@@ -97,13 +92,13 @@ impl ToolHooks for CitationHooks {
 
 /// Writes tool intents to the ledger after the Inspector allowed them and before they run, and
 /// their completion after (decision D22).
-struct TaskHooks {
+struct TaskObserver {
     ledger: Arc<Ledger>,
     task: Arc<Mutex<Option<TaskId>>>,
     inspector: Arc<Inspector>,
 }
 
-impl TaskHooks {
+impl TaskObserver {
     fn write(&self, event: impl FnOnce(TaskId) -> LedgerEvent) {
         let Some(task) = self.task.lock().unwrap().clone() else { return };
         if let Err(error) = self.ledger.append(&event(task)) {
@@ -113,8 +108,8 @@ impl TaskHooks {
 }
 
 #[async_trait]
-impl ToolHooks for TaskHooks {
-    async fn before_tool_call(&self, call: &ToolCall, arguments: &serde_json::Value) -> Option<Block> {
+impl ToolObserver for TaskObserver {
+    async fn started(&self, call: &ToolCall, arguments: &serde_json::Value) {
         let summary: String = call_summary(&call.name, arguments).chars().take(200).collect();
         self.write(|task| LedgerEvent::ToolStarted {
             task,
@@ -123,10 +118,9 @@ impl ToolHooks for TaskHooks {
             tool: call.name.clone(),
             summary,
         });
-        None
     }
 
-    async fn after_tool_call(&self, call: &ToolCall, _arguments: &serde_json::Value, output: ToolOutput) -> ToolOutput {
+    async fn finished(&self, call: &ToolCall, _arguments: &serde_json::Value, output: ToolOutput) -> ToolOutput {
         self.write(|task| LedgerEvent::ToolFinished {
             task,
             at: ledger::now(),
@@ -173,17 +167,22 @@ struct Fitting {
     specialists: Vec<crate::specialist::Specialist>,
     roster: Option<Arc<std::sync::RwLock<Vec<crate::specialist::Specialist>>>>,
     delegate_tool: Option<Arc<dyn nypi_agent::Tool>>,
-    delegations: Arc<crate::delegate::Background>,
 }
 
-/// The device tools as made here: the tools wanted and those kept for chat's reads.
+/// A place, the agent's tools of it, and the device reads kept apart for chat.
+type Placed = (Arc<crate::place::Place>, Vec<Arc<dyn nypi_agent::Tool>>, Vec<Arc<dyn nypi_agent::Tool>>);
+
+/// The tools wanted of a place, by name, before they are made.
 struct DeviceTools {
+    /// What the agent is given, in order: device tools, command tools, and Lucia's own
+    /// file-backed tools (`self_prompt`, `goals`).
     tool_names: Vec<String>,
     /// What `--tools` or the settings asked for, before the device tools of another device left.
     wanted: Vec<String>,
-    tools: Vec<Arc<dyn nypi_agent::Tool>>,
-    /// The names of command tools, which are this device's too.
-    command_names: std::collections::HashSet<String>,
+    /// The device reads the agent was not given, kept for chat's reads (decision D84).
+    quiet: Vec<String>,
+    /// The command tools this computer's node offers, by name (decision D129).
+    command: std::collections::BTreeMap<String, crate::tools::command::CommandToolConfig>,
 }
 
 impl Runtime {
@@ -420,8 +419,8 @@ impl Harness {
             tool_names.retain(|name| !crate::place::DEVICE_TOOLS.contains(&name.as_str()));
         }
         // Chat reads files on the devices whatever the worker is given (decision D84): the read
-        // tools are always made for the node, and those the worker was not given are kept apart.
-        let quiet_reads: Vec<String> = match &options.place {
+        // tools are always offered by the node, and those the worker was not given are kept apart.
+        let quiet: Vec<String> = match &options.place {
             None => crate::introspect::DEVICE_READS
                 .iter()
                 .filter(|name| !tool_names.iter().any(|wanted| wanted == *name))
@@ -429,92 +428,114 @@ impl Harness {
                 .collect(),
             Some(_) => Vec::new(),
         };
-        let tools = create_tools(
-            &[tool_names.clone(), quiet_reads].concat(),
-            &self.cwd,
-            &self.paths.self_prompt(&self.settings.agent_name),
-            &self.paths.goals(),
-            &self.sandbox,
-            &self.protected,
-        );
-        DeviceTools { tool_names, wanted, tools, command_names: Default::default() }
+        DeviceTools { tool_names, wanted, quiet, command: Default::default() }
     }
 
-    /// The place the device tools run at, holding them: this computer's node, or another
-    /// device's, routed when the hub's devices are known. The read tools the worker was not
-    /// given are returned apart, for chat alone.
-    fn place(
+    /// This computer as a node (decision D129): one for the runtime's own folder and every other
+    /// folder here, offering `tools` and `command`, judged by this machine's guard.
+    fn local_node(
         &self,
         options: &RuntimeOptions,
-        made: &mut DeviceTools,
-    ) -> (Arc<crate::place::Place>, Vec<Arc<dyn nypi_agent::Tool>>) {
+        tools: Vec<String>,
+        command: std::collections::BTreeMap<String, crate::tools::command::CommandToolConfig>,
+    ) -> Arc<dyn nypi_node::NodeLink> {
+        let (node, errors) = crate::device::local_node(crate::device::LocalNode {
+            paths: self.paths.clone(),
+            sandbox: self.sandbox.clone(),
+            protected: self.protected.clone(),
+            tools,
+            command_tools: command,
+            shape_folder: self.cwd.clone(),
+            harnesses: options.harness_host.clone(),
+            name: None,
+        });
+        for error in errors {
+            self.inspector.alert(Alert::new(AlertLevel::Warning, error));
+        }
+        Arc::new(node)
+    }
+
+    /// The place the device tools run at, and the agent's tools of it in the order `made`
+    /// names them (with Lucia's own file-backed tools among them): this computer's node, or
+    /// another device's, routed when the hub's devices are known. The read tools the worker was
+    /// not given are returned apart, for chat alone.
+    fn place(&self, options: &RuntimeOptions, made: &mut DeviceTools) -> Placed {
         let (paths, inspector, task) = (&self.paths, &self.inspector, &self.task);
-        let (tool_names, tools) = (&mut made.tool_names, &mut made.tools);
-        // The tools made so far are this device's (files, the shell, its command tools). They
-        // belong to this computer's node; the agent calls them through the place (D67, part 5).
-        // What is added from here on is Lucia's own.
-        let place = match options.place.clone() {
+        let own = crate::tools::create_own_tools(
+            &made.tool_names,
+            &paths.self_prompt(&self.settings.agent_name),
+            &paths.goals(),
+        );
+        let in_order = |names: &[String], at_place: Vec<Arc<dyn nypi_agent::Tool>>| -> Vec<Arc<dyn nypi_agent::Tool>> {
+            names
+                .iter()
+                .filter_map(|name| at_place.iter().chain(&own).find(|tool| tool.definition().name == *name).cloned())
+                .collect()
+        };
+        // The device's tools are its node's; the agent calls them through the place (D67,
+        // part 5). Lucia's own stay with the runtime.
+        let (place, mut tools, quiet) = match options.place.clone() {
             None => {
-                // This computer's node hosts its coding harnesses, as `nypi node` does elsewhere.
-                let host = options.harness_host.clone().unwrap_or_else(|| {
-                    Arc::new(crate::device::LocalHarnessHost::new(paths.clone())) as Arc<dyn nypi_node::HarnessHost>
-                });
-                crate::place::Place::local_hosting(&self.cwd, tools, &made.command_names, task.clone(), Some(host))
+                let device: Vec<String> = made
+                    .tool_names
+                    .iter()
+                    .chain(&made.quiet)
+                    .filter(|name| crate::place::DEVICE_TOOLS.contains(&name.as_str()))
+                    .cloned()
+                    .collect();
+                let node = self.local_node(options, device, std::mem::take(&mut made.command));
+                let place = crate::place::Place::local(&self.cwd, node, task.clone());
+                let tools = in_order(&made.tool_names, place.tools(&made.tool_names));
+                let quiet = place.tools(&made.quiet);
+                (place, tools, quiet)
             }
             Some(remote) => {
                 let (place, declared) = crate::place::Place::remote(remote.node, &remote.folder, task.clone());
+                let mut offered = Vec::new();
+                let mut quiet = Vec::new();
                 for tool in declared {
                     // A computer's tools are offered as this machine's would be (settings,
                     // `--tools`); what only that device has (a phone's) is offered as declared.
                     let name = tool.definition().name;
                     let known = crate::place::DEVICE_TOOLS.contains(&name.as_str());
                     if !known || made.wanted.contains(&name) {
-                        tool_names.push(name);
-                        tools.push(tool);
+                        made.tool_names.push(name);
+                        offered.push(tool);
                     } else if crate::introspect::DEVICE_READS.contains(&name.as_str()) {
                         // Kept for chat's reads, like a local node's.
-                        tools.push(tool);
+                        quiet.push(tool);
                     }
                 }
-                place
+                let tools = in_order(&made.tool_names, offered);
+                (place, tools, quiet)
             }
         };
         // With the hub's devices the place is routed (decision D79): it follows the focus of
         // each run, and a call may name another device. This computer is then a node for any
-        // folder, under this machine's own rules; without it only the place's own folder is here.
+        // folder, under this machine's own rules.
         let place = match options.devices.clone() {
             None => place,
             Some(devices) => {
-                let here = match crate::device::this_computer(paths, None) {
-                    Ok(node) => {
-                        let node = match options.harness_host.clone() {
-                            Some(host) => node.with_harnesses(host),
-                            None => node,
-                        };
-                        Some(Arc::new(node) as Arc<dyn nypi_node::NodeLink>)
-                    }
-                    Err(error) => {
-                        inspector.record("place", json!({ "thisComputerUnavailable": format!("{error:#}") }));
-                        None
-                    }
-                };
-                let (place, on_device) = place.routed(tools, devices, here);
-                if !tool_names.iter().any(|name| name == crate::place::ON_DEVICE) {
-                    tool_names.push(crate::place::ON_DEVICE.to_string());
+                // A place here is this computer's node already; one elsewhere gets it.
+                let here = options.place.is_some().then(|| {
+                    let device: Vec<String> = crate::place::DEVICE_TOOLS.iter().map(|name| name.to_string()).collect();
+                    self.local_node(options, device, Default::default())
+                });
+                let given = tools.len();
+                let mut all: Vec<Arc<dyn nypi_agent::Tool>> = tools.drain(..).chain(quiet).collect();
+                let (place, on_device) = place.routed(&mut all, devices, here);
+                let quiet = all.split_off(given);
+                tools = all;
+                if !made.tool_names.iter().any(|name| name == crate::place::ON_DEVICE) {
+                    made.tool_names.push(crate::place::ON_DEVICE.to_string());
                     tools.push(on_device);
                 }
                 let judged = place.clone();
-                inspector.set_router(Arc::new(move |tool, arguments| judged.judged(tool, arguments)));
-                place
+                inspector.set_router(Arc::new(move |focus, tool, arguments| judged.judged(focus, tool, arguments)));
+                return (place, tools, quiet);
             }
         };
-        // The read tools the worker was not given leave its list, for chat alone.
-        let (quiet, offered): (Vec<_>, Vec<_>) = std::mem::take(tools).into_iter().partition(|tool| {
-            let name = tool.definition().name;
-            crate::introspect::DEVICE_READS.contains(&name.as_str()) && !tool_names.contains(&name)
-        });
-        *tools = offered;
-        (place, quiet)
+        (place, tools, quiet)
     }
 
     /// Lucia's own tools among those wanted (decision D77): memory and its valve, the vault,
@@ -587,7 +608,7 @@ impl Harness {
             tools.push(Arc::new(crate::tools::assets::AssetTool { registry }));
         }
         if wants("http_request") {
-            tools.push(Arc::new(crate::tools::http_request::HttpRequestTool { home: paths.home.clone(), store: None }));
+            tools.push(Arc::new(crate::tools::http_request::HttpRequestTool::new(paths.home.clone(), None)));
         }
         if wants("web_fetch") {
             let scrubber = crate::shared::live_scrubber(&paths.home);
@@ -627,29 +648,28 @@ impl Fitting {
         };
         let mut made = harness.device_tools(options, Engine::Model);
         // An explicit --tools list restricts command tools too (read-only runs stay read-only).
-        // Command tools are this machine's settings: they are not offered at another device.
-        let (command_tools, command_errors) = match &options.place {
-            None => create_command_tools(&settings.command_tools, cwd, &harness.sandbox),
-            Some(_) => (Vec::new(), Vec::new()),
-        };
-        for tool in command_tools {
-            let name = tool.definition().name;
-            if options.tools.as_ref().is_none_or(|only| only.contains(&name)) {
-                if !made.tool_names.contains(&name) {
-                    made.tool_names.push(name.clone());
+        // Command tools are this machine's settings, offered by its node: not at another device.
+        if options.place.is_none() {
+            for (name, config) in settings.command_tools.iter().filter(|(_, config)| !config.disabled) {
+                if options.tools.as_ref().is_none_or(|only| only.contains(name)) {
+                    if !made.tool_names.contains(name) {
+                        made.tool_names.push(name.clone());
+                    }
+                    made.command.insert(name.clone(), config.clone());
                 }
-                made.command_names.insert(name);
-                made.tools.push(tool);
             }
         }
-        let (place, quiet_reads) = harness.place(options, &mut made);
-        let DeviceTools { mut tool_names, mut tools, .. } = made;
+        let (place, mut tools, quiet_reads) = harness.place(options, &mut made);
+        let mut tool_names = made.tool_names;
+        // A command tool its node could not make is not offered.
+        tool_names.retain(|name| {
+            !settings.command_tools.contains_key(name) || tools.iter().any(|tool| tool.definition().name == *name)
+        });
         let (valve, vault) = harness.own_tools(options, &place, &tool_names, &mut tools);
         let (specialists, specialist_errors) = crate::specialist::load_all(paths, cwd);
         for error in specialist_errors {
             inspector.alert(Alert::new(AlertLevel::Warning, format!("Specialist profile skipped: {error}")));
         }
-        let delegations = crate::delegate::Background::new();
         let wants_delegate = options.tools.as_ref().is_none_or(|only| only.iter().any(|t| t == "delegate"));
         let device = harness.device.as_ref();
         // A specialist would work in this machine's stand-in folder, not at the device: not offered there yet.
@@ -671,8 +691,8 @@ impl Fitting {
                 inspector: inspector.clone(),
                 stream_fn: options.stream_fn.clone(),
                 extra_model: options.extra_model.clone(),
+                model: harness.model.reference(),
                 bus: harness.bus.clone(),
-                background: delegations.clone(),
                 place: place.is_routed().then(|| place.clone()),
             });
             delegate_tool = Some(tool.clone());
@@ -683,30 +703,15 @@ impl Fitting {
                 }
             }
         }
-        for error in command_errors {
-            inspector.alert(Alert::new(AlertLevel::Warning, error));
-        }
-        Fitting {
-            skills,
-            tool_names,
-            tools,
-            quiet_reads,
-            place,
-            valve,
-            vault,
-            specialists,
-            roster,
-            delegate_tool,
-            delegations,
-        }
+        Fitting { skills, tool_names, tools, quiet_reads, place, valve, vault, specialists, roster, delegate_tool }
     }
 
     /// An ACP coding agent: what the task's fabric offers it, and nothing only NyPi's own model
     /// uses (decision D124).
     fn for_acp(harness: &Harness, options: &RuntimeOptions) -> Fitting {
         let mut made = harness.device_tools(options, Engine::Acp);
-        let (place, quiet_reads) = harness.place(options, &mut made);
-        let DeviceTools { tool_names, mut tools, .. } = made;
+        let (place, mut tools, quiet_reads) = harness.place(options, &mut made);
+        let tool_names = made.tool_names;
         let (valve, vault) = harness.own_tools(options, &place, &tool_names, &mut tools);
         Fitting {
             skills: Vec::new(),
@@ -719,7 +724,6 @@ impl Fitting {
             specialists: Vec::new(),
             roster: None,
             delegate_tool: None,
-            delegations: crate::delegate::Background::new(),
         }
     }
 }
@@ -747,19 +751,22 @@ impl Runtime {
             device,
             ..
         } = harness;
-        let task_hooks =
-            Arc::new(TaskHooks { ledger: ledger.clone(), task: task.clone(), inspector: inspector.clone() });
+        let task_observer =
+            Arc::new(TaskObserver { ledger: ledger.clone(), task: task.clone(), inspector: inspector.clone() });
         let config = AgentConfig {
             api_key: resolve_model_key(&model, &paths.auth()),
             model,
             thinking,
             system_prompt: String::new(),
             tools: fitting.tools,
-            // The Inspector decides first; only calls it lets through are recorded as intents.
-            hooks: vec![
-                inspector.clone() as Arc<dyn ToolHooks>,
-                task_hooks,
-                Arc::new(CitationHooks { index: citations.clone() }),
+            // The Inspector decides; only calls it lets through are recorded as intents.
+            gates: vec![inspector.clone() as Arc<dyn nypi_agent::ToolGate>],
+            // It scrubs every result first, so the ledger, the citations, and whatever follows
+            // see it scrubbed (decision D125).
+            observers: vec![
+                inspector.clone() as Arc<dyn ToolObserver>,
+                task_observer,
+                Arc::new(CitationObserver { index: citations.clone() }),
             ],
             // Installed once the runtime exists: it compacts the runtime's session.
             turn_hooks: None,
@@ -788,7 +795,7 @@ impl Runtime {
         let parent_task = options
             .parent_task
             .clone()
-            .or_else(|| std::env::var(crate::specialist::PARENT_TASK_ENV).ok().filter(|v| !v.is_empty()).map(TaskId));
+            .or_else(|| std::env::var(crate::ledger::PARENT_TASK_ENV).ok().filter(|v| !v.is_empty()).map(TaskId));
         // The portrait is of the user, so only the agent the user talks to keeps it, not a
         // specialist working on a delegated task.
         let portrait = (parent_task.is_none()
@@ -831,6 +838,7 @@ impl Runtime {
         let engine = options.engine;
         let mut runtime = Runtime {
             agent: Agent::new(config, restored),
+            driver: Driver::Model,
             paths,
             settings,
             cwd,
@@ -844,7 +852,6 @@ impl Runtime {
             mcp_prompts: Vec::new(),
             thread_end: ThreadEnd(bus.clone()),
             bus,
-            delegations: fitting.delegations,
             place: fitting.place,
             quiet_reads: fitting.quiet_reads,
             channel: "cli".into(),
@@ -856,10 +863,6 @@ impl Runtime {
             vault: fitting.vault,
             roster: fitting.roster,
             delegate_tool: fitting.delegate_tool,
-            remote_added: Default::default(),
-            place_base: None,
-            run_thinking: None,
-            thinking_before_run: None,
             folder_seen,
             live_settings,
             live_cursor: Default::default(),
@@ -876,16 +879,8 @@ impl Runtime {
             parent_task,
             active_tasks: options.active_tasks,
             device,
-            workspace: Arc::default(),
-            campaign: Arc::default(),
-            trace: Mutex::default(),
-            place_context: Arc::default(),
+            run: Arc::default(),
             made_from: options,
-            next_task: None,
-            next_title: None,
-            goal: Arc::default(),
-            turns: Arc::default(),
-            compacted: Arc::default(),
             observing: false,
             engine,
         };

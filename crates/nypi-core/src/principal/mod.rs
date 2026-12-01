@@ -17,7 +17,6 @@
 //! `principal/activations/<id>.jsonl` as they happen, its life to `stores/activations.jsonl`,
 //! and its outcome to `stores/decisions.jsonl`, all through the secret scrubber.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use nypi_agent::{Agent, AgentConfig, Tool};
@@ -127,8 +126,12 @@ pub enum Trigger {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settled {
+    /// The task, in the pool and the ledger alike (decision D129).
     pub task: String,
-    pub ledger_task: String,
+    /// The ledger task of the round that settled, when it was another than `task`: what a
+    /// record written before decision D129 says, when each round was a ledger task of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_task: Option<String>,
     pub round: u32,
     pub workspace: Option<String>,
     pub brief: TaskBrief,
@@ -146,6 +149,11 @@ fn is_zero(n: &u8) -> bool {
 }
 
 impl Settled {
+    /// The ledger task of the round that settled.
+    pub fn ledger_id(&self) -> &str {
+        self.ledger_task.as_deref().unwrap_or(&self.task)
+    }
+
     /// The worker reported Done.
     pub fn done(&self) -> bool {
         self.status.starts_with("Done")
@@ -248,8 +256,8 @@ impl Trigger {
     /// From a task's settlement, for review.
     pub fn settled(review: &Review) -> Trigger {
         Trigger::TaskSettled(Box::new(Settled {
-            task: review.task.clone(),
-            ledger_task: review.ledger_task.0.clone(),
+            task: review.task.0.clone(),
+            ledger_task: None,
             round: review.round,
             workspace: review.workspace.clone(),
             brief: review.brief.clone(),
@@ -484,9 +492,6 @@ struct Current {
 
 type CurrentSlot = Arc<Mutex<Option<Current>>>;
 
-/// The pulses of the runs the Principal started: their settlements are its to review.
-pub type Started = Arc<Mutex<HashSet<PulseId>>>;
-
 /// How the rest of the conversation reaches the Principal.
 #[derive(Clone)]
 pub struct PrincipalHandle {
@@ -586,7 +591,6 @@ pub struct PrincipalParts {
     /// Lucia's own stores, in full: vault, goals, memory, assets, schedules.
     pub store_tools: Vec<Arc<dyn Tool>>,
     pub pool: TaskPool,
-    pub started: Started,
     /// Hands a stimulus to the chat module.
     pub stimulate: Arc<dyn Fn(Stimulus) + Send + Sync>,
     /// Says that a task's review ended (accepted, whether chat was asked to tell the user, round).
@@ -646,7 +650,7 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
             }) as Arc<dyn Tool>
         })
         .collect();
-    tools.extend(task_tools(&parts.pool, &parts.started, parts.max_rounds, &current, &parts.paths));
+    tools.extend(task_tools(&parts.pool, parts.max_rounds, &current, &parts.paths));
     tools.push(Arc::new(StimulateChat { stimulate: parts.stimulate.clone(), current: current.clone() }));
     tools.push(Arc::new(ConcludeActivation { current: current.clone() }));
     tools.push(Arc::new(InspectTaskEvidence {
@@ -680,7 +684,8 @@ fn review_note(
     max_rounds: u32,
     dossier: Option<&crate::evidence::Dossier>,
 ) -> String {
-    let Settled { task, ledger_task, round, workspace, brief, status, answer, evidence, .. } = settled;
+    let ledger_task = settled.ledger_id().to_string();
+    let Settled { task, round, workspace, brief, status, answer, evidence, .. } = settled;
     let set_since = dossier.and_then(|dossier| dossier.brief.as_deref()).and_then(crate::task_pool::done_when_in);
     let done_when = match (&set_since, brief.done_when.trim()) {
         (Some(set), _) => set.as_str(),

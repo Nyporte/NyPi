@@ -73,7 +73,6 @@ pub fn section(
             TaskState::Waiting => {
                 let on = match &task.waits {
                     Some(crate::ledger::WaitPredicate::AllOf { tokens }) => format!("{} to finish", tokens.len()),
-                    Some(crate::ledger::WaitPredicate::AnyOf { tokens }) => format!("the first of {}", tokens.len()),
                     Some(crate::ledger::WaitPredicate::Approval { .. }) => "an approval".to_string(),
                     _ => "a schedule".to_string(),
                 };
@@ -134,6 +133,7 @@ mod tests {
             spawned_by_activation: None,
             title: None,
             trace_id: None,
+            round: 0,
         }
     }
 

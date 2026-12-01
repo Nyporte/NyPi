@@ -52,6 +52,24 @@ never edit that tree.
   Content-Security-Policy allows only its own scripts, styles, and fonts.
 - A tool that touches the device (files, the shell) is the node's: the agent calls it through the thread's `Place`
   (nypi-core/src/place.rs). A tool that is Lucia's own (memory, schedules, goals, delegation) stays with the runtime.
+  This computer is one node per runtime (`device::local_node`, decision D129) for the runtime's folder and every
+  other folder here: never build a second local node, and make a device tool with `create_device_tools`, never with
+  Lucia's own (`create_own_tools`). The place holds no focus: where a run works travels in each call's `ToolContext`
+  (`focus`) and is given to every gate; never keep a run's focus on something two planes share.
+- Around a tool call are two roles, kept apart (decision D129): a gate (`nypi_agent::ToolGate`, the Inspector's guard,
+  reviewer, and user) may refuse it before it runs; an observer (`ToolObserver`: the Inspector's scrubbing, the
+  ledger's record, the `[tN]` reference) follows the calls that ran and may rewrite their results. Never tell one
+  hook from another by its address. `nypi_agent::Agent` is NyPi's own in-process loop alone; another way a run's turns
+  are taken (an ACP agent) is a `runtime::Driver` that drives the same `AgentHandle` and reports the same events.
+- What one run is (its task id and send-back round, workspace, campaign, trace, focus, thinking level, origin) is a
+  `RunRequest` given to the run (decision D129); never add a setter that leaves a value on the `Runtime` for the next
+  run, and put back what a run changed for its own sake when it ends. A run's abort scope is begun once, by whoever
+  prepares it (`AgentHandle::begin_scope`), and covers its preparation (a compaction) and every request of it. A task
+  keeps one `TaskId` across its send-back rounds (`LedgerEvent::Reopened`); never mint another id for a round.
+- A specialist is native (decision D129): delegated to synchronously (`delegate` waits for the report) or carrying a
+  pool task (`TaskBrief::specialist`). Never run an agent CLI as a specialist again (a profile saying `external` is
+  refused): a coding agent is an ACP runner, a program a command tool. Parallel work and racing are the Principal's,
+  through the pool.
 - Three planes, kept apart (decision D84). Chat (`nypi-core/src/chat/`) is the only module that speaks to the
   user; it reads everything and changes nothing. It answers in two stages, inside the one plane (decision D114): a
   first reply with no tools that never waits (recall by words through `MemoryValve::consider_now`, no embedding), and,
@@ -63,7 +81,9 @@ never edit that tree.
   a bubble, `chat/turns.jsonl`, or `conversation_slice` handed to the Principal or a lookup. Stage 1's own private
   history (`agent.messages`) strips legacy/stray tool calls and keeps only a Principal handoff's trailing
   `[[PRINCIPAL]]` / `[[INTERRUPT]]` marker so the model sees positive examples of its own format. Only a lookup's
-  reply joins chat's history, as text appended to the reply it follows, never its tool calls or results. The Principal
+  reply joins chat's history, as text appended to the reply it follows, never its tool calls or results. What chat
+  is doing (answering, a lookup promised or running, a stimulus phrased, the user's focus) is one state behind one
+  lock (`chat/state.rs`, decision D129); never add a flag of its own beside it. The Principal
   (`nypi-core/src/principal/`) decides: it holds the stores' tools, the task pool's, and `stimulate_chat`, its
   only way to the user, and no shell, device, network, or MCP tool. The task pool's workers act. A tool that
   changes a store is the Principal's or a worker's; one that touches a device or the network is a worker's, with one
@@ -139,7 +159,7 @@ never edit that tree.
   `channels.telegram.botTokenSecret`) is read from the secret store by handle, with the old environment variable only
   as a fallback; a handle that is named but holds nothing keeps the channel off (decision D91).
 - A task may run on a coding agent over the Agent Client Protocol (decisions D109, D110): agy by default, others by name
-  under `tasks.acpAgents`, as the task runtime's turn loop (`nypi_agent::ExternalLoop`, `nypi-core/src/acp_worker.rs`),
+  under `tasks.acpAgents`, as the task runtime's driver (`runtime::Driver::Acp`, `nypi-core/src/acp_worker.rs`),
   so its ledger, session, `[tN]`, and review stay the harness's. A harness is a node's: every computer's node (the hub's
   own included) hosts it through `device::LocalHarnessHost`, from that device's own settings, and the hub only names it
   (`NodeLink::open_acp`); never send a program or a flag to a node. Start it only through `acp_worker::launch` (inside
@@ -212,7 +232,7 @@ never edit that tree.
 - A secret's value never appears in a prompt, a tool result, the session, the audit log, or a `Debug` impl: the
   agent names it by handle (`cred://scope/name`), the harness uses it (`http_request`), and what comes back goes
   through `SecretScrubber` first. That is enforced where everything passes (decision D125): the Inspector's
-  `after_tool_call` scrubs every tool result, `AuditWriter::write` every record, and a `SessionStore` given the home's
+  observer (`ToolObserver::finished`) scrubs every tool result, `AuditWriter::write` every record, and a `SessionStore` given the home's
   scrubber (`scrub_with`) every entry. A record is scrubbed as a value (`scrub_value`, `scrub_json`) before it is
   serialized, never by scrubbing its JSON text, where an escaped secret no longer matches. A tool that writes what
   Lucia keeps (`memory`, `self_prompt`, `goals`, the vault, assets) or sends a request (`http_request`'s URL and body)

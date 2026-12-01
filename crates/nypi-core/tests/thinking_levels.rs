@@ -167,8 +167,7 @@ async fn run_at(
     thinking: Option<nypi_core::runtime::RunThinking>,
 ) -> ThinkingLevel {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    runtime.set_run_thinking(thinking);
-    runtime.prompt("look it up", &tx).await.unwrap();
-    runtime.set_run_thinking(None);
+    let request = nypi_core::runtime::RunRequest { thinking, ..Default::default() };
+    runtime.run_job(&nypi_core::runtime::Job::Prompt("look it up".into()), request, &tx).await.unwrap();
     asked.lock().unwrap().pop().unwrap()
 }

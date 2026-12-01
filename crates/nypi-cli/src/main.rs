@@ -644,9 +644,7 @@ enum AcpCommand {
 enum SpecialistsCommand {
     /// A specialist's profile, instructions, and recent experience.
     Show { name: String },
-    /// Find installed agent CLIs (Codex, Claude Code) and whether they are ready to work.
-    Detect,
-    /// Create a specialist in ~/.nypi/specialists from a template: native, codex, or claude.
+    /// Create a native specialist in ~/.nypi/specialists (coding agents are tasks.acpAgents).
     New {
         name: String,
         #[arg(long, default_value = "native")]
@@ -830,9 +828,7 @@ fn hub_use(cli: &Cli) -> HubUse {
         Command::Specialists {
             action: None | Some(SpecialistsCommand::Show { name: _ } | SpecialistsCommand::New { name: _, from: _ }),
         } => Carried,
-        Command::Specialists {
-            action: Some(SpecialistsCommand::Detect | SpecialistsCommand::Run { name: _, task: _ }),
-        } => HereOnly,
+        Command::Specialists { action: Some(SpecialistsCommand::Run { name: _, task: _ }) } => HereOnly,
         Command::Devices {
             action:
                 None
@@ -1133,7 +1129,6 @@ async fn hub_command(
             return match action {
                 None => specialists::list(&paths, cwd),
                 Some(SpecialistsCommand::Show { name }) => specialists::show(&paths, cwd, name),
-                Some(SpecialistsCommand::Detect) => specialists::detect(&paths, cwd),
                 Some(SpecialistsCommand::New { name, from }) => specialists::new(&paths, name, from),
                 Some(SpecialistsCommand::Run { name, task }) => {
                     specialists::run(&paths, cwd, name, &task.join(" "), cli.json).await

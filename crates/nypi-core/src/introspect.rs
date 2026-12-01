@@ -90,7 +90,7 @@ impl Tool for Unasked {
 
     async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         let name = self.inner.definition().name;
-        match self.inspector.allowed_unasked(&name, &arguments) {
+        match self.inspector.allowed_unasked(&name, &arguments, ctx.focus.as_ref()) {
             Ok(()) => self.inner.execute(arguments, ctx).await,
             Err(why) if why.contains("requires approval") => Ok(ToolOutput::error(format!(
                 "{name} would need the user's approval here; to have a worker do it, escalate to the Principal (end \
@@ -101,26 +101,26 @@ impl Tool for Unasked {
     }
 }
 
+/// Where chat's reads work now: the user's focus as chat holds it for the turn under way.
+pub type FocusNow = Arc<dyn Fn() -> Option<crate::place::Focus> + Send + Sync>;
+
 /// Chat's time-boxed reads of `tools` (the worker's device tools), judged by `inspector`, at
-/// the owner's `focus` (decision D84). `here` is the name of the computer the hub runs on, when
-/// the place is routed: a call names its device, so it never follows the worker's focus.
+/// the user's focus (decision D84). Each call carries that focus in its context (decision D129),
+/// so it goes where the user is whatever the worker's tasks work on, and is judged there.
 pub fn device_reads(
     tools: &[Arc<dyn Tool>],
     inspector: Arc<crate::inspector::Inspector>,
-    focus: Arc<std::sync::Mutex<Option<crate::place::Focus>>>,
-    here: Option<String>,
+    place: Arc<crate::place::Place>,
+    focus: FocusNow,
 ) -> Vec<Arc<dyn Tool>> {
     DEVICE_READS
         .iter()
         .filter_map(|name| {
             let inner = tools.iter().find(|tool| tool.definition().name == *name)?.clone();
-            let routed = inner.definition().parameters["properties"]["device"].is_object();
-            Some(Arc::new(TimeBoxed {
-                inner,
-                inspector: inspector.clone(),
-                focus: focus.clone(),
-                here: here.clone().filter(|_| routed),
-            }) as Arc<dyn Tool>)
+            Some(
+                Arc::new(TimeBoxed { inner, inspector: inspector.clone(), place: place.clone(), focus: focus.clone() })
+                    as Arc<dyn Tool>,
+            )
         })
         .collect()
 }
@@ -128,34 +128,8 @@ pub fn device_reads(
 struct TimeBoxed {
     inner: Arc<dyn Tool>,
     inspector: Arc<crate::inspector::Inspector>,
-    focus: Arc<std::sync::Mutex<Option<crate::place::Focus>>>,
-    here: Option<String>,
-}
-
-impl TimeBoxed {
-    /// The call as it is carried out: at the owner's focus, a relative path made absolute
-    /// against it, and the device named.
-    fn placed(&self, mut arguments: Value) -> Value {
-        let Some(object) = arguments.as_object_mut() else { return arguments };
-        let focus = self.focus.lock().unwrap().clone();
-        let named = object.get("device").and_then(Value::as_str).is_some_and(|device| !device.trim().is_empty());
-        if let Some(focus) = focus.filter(|_| !named) {
-            let folder = std::path::Path::new(&focus.folder);
-            let path = object.get("path").and_then(Value::as_str).map(str::to_string);
-            let absolute = match path {
-                Some(path) if std::path::Path::new(&path).is_absolute() || path.starts_with('~') => path,
-                Some(path) => folder.join(path).display().to_string(),
-                None => focus.folder.clone(),
-            };
-            object.insert("path".into(), Value::String(absolute));
-            if let Some(device) = focus.device.or_else(|| self.here.clone()) {
-                object.insert("device".into(), Value::String(device));
-            }
-        } else if !named && let Some(here) = &self.here {
-            object.insert("device".into(), Value::String(here.clone()));
-        }
-        arguments
-    }
+    place: Arc<crate::place::Place>,
+    focus: FocusNow,
 }
 
 #[async_trait]
@@ -178,14 +152,16 @@ impl Tool for TimeBoxed {
 
     async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         let name = self.inner.definition().name;
-        let arguments = self.placed(arguments);
-        // Judged before the call, never asked about: a read never waits on the owner.
-        if let Err(why) = self.inspector.allowed_unasked(&name, &arguments) {
+        let focus = self.place.focus_of(ctx.focus.clone().or_else(|| (self.focus)()));
+        // Judged before the call where it goes, never asked about: a read never waits on the user.
+        if let Err(why) = self.inspector.allowed_unasked(&name, &arguments, focus.as_ref()) {
             return Ok(ToolOutput::error(why));
         }
-        // Its own stop, so a read that runs over ends without ending chat's turn.
+        // Its own stop, so a read that runs over ends without ending chat's turn; and it works
+        // where the user is.
         let mut ctx = ctx;
         ctx.cancel = ctx.cancel.child_token();
+        ctx.focus = focus;
         let cancel = ctx.cancel.clone();
         let run = self.inner.execute(arguments, ctx);
         tokio::pin!(run);
@@ -346,7 +322,8 @@ mod tests {
         let inspector = Arc::new(Inspector::new(&paths, "s", &ApprovalSettings::default(), alerts, guard));
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slow: Arc<dyn Tool> = Arc::new(SlowRead { takes, stopped: stopped.clone() });
-        let tool = device_reads(&[slow], inspector, Arc::default(), None).remove(0);
+        let place = crate::place::Place::local(home.path(), Arc::new(nypi_node::Node::this_computer()), Arc::default());
+        let tool = device_reads(&[slow], inspector, place, Arc::new(|| None)).remove(0);
         (tool, stopped, home)
     }
 

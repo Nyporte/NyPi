@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
-use nypi_core::ledger::{self, Ledger, LedgerEvent, RESTART_LIMIT, TaskId, TaskRecord, TaskState, process_alive};
+use nypi_core::ledger::{self, Ledger, LedgerEvent, RESTART_LIMIT, TaskRecord, TaskState, process_alive};
 use nypi_core::schedule::ScheduleStore;
 use nypi_core::watchdog::{Finding, Wake, WatchdogSettings, check, check_waiting};
 
@@ -74,12 +74,13 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings) -> Round {
         let finding = if task.state == TaskState::Waiting {
             let all = schedules.get_or_insert_with(|| ScheduleStore::new(paths.schedules()).load_all());
             // What a line names exactly is read as named (decision D79); a plain id is a
-            // specialist's (`d-…`) or a schedule's.
+            // schedule's, or a background specialist's of a ledger written before decision D129.
             let named = task.waits.as_ref().map(|predicate| predicate.tokens()).unwrap_or_default();
             let wake = |id: &String| {
                 let token = named.iter().find(|token| token.id() == id).cloned();
                 match token.unwrap_or_else(|| nypi_core::ledger::WaitToken::of(id)) {
-                    nypi_core::ledger::WaitToken::Delegation(id) => delegation_wake(&id, task, &tasks),
+                    // No process runs background delegations any more (decision D129).
+                    nypi_core::ledger::WaitToken::Delegation(_) => Wake::Gone,
                     nypi_core::ledger::WaitToken::Schedule(id) => Wake::of(all.iter().find(|s| s.id == id)),
                     nypi_core::ledger::WaitToken::Task(id) => match tasks.get(&id).map(|other| other.state) {
                         Some(TaskState::Done) => Wake::Fired,
@@ -119,56 +120,11 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings) -> Round {
     Round { reports, orders }
 }
 
-/// What became of the specialist a task waits on (decision D67, part 4). Its report comes back to
-/// the conversation as a task of its own, with origin `report`, which says the delegation's id.
-fn delegation_wake(id: &str, waiting: &TaskRecord, tasks: &std::collections::BTreeMap<TaskId, TaskRecord>) -> Wake {
-    // The report reached the conversation: reviewing it is a task that reports for itself.
-    if tasks.values().any(|task| task.origin == "report" && task.prompt.contains(id)) {
-        return Wake::Fired;
-    }
-    let children: Vec<&TaskRecord> = tasks.values().filter(|task| task.parent.as_ref() == Some(&waiting.id)).collect();
-    // Still at work. One whose process died is taken up again by its own finding.
-    if children.iter().any(|task| !task.state.is_terminal()) {
-        return Wake::Pending;
-    }
-    // Taken up again after a restart, it ran as a job and told the owner its result itself.
-    if children.iter().any(|task| task.attempts > 1) {
-        return Wake::Fired;
-    }
-    // The hub that started it is still there: it is starting, or its report is waiting its turn.
-    // Otherwise the hub went away with the report unread, and nothing will bring this task back.
-    if process_alive(waiting.pid) { Wake::Pending } else { Wake::Gone }
-}
-
 /// Record a finding in the ledger, and return what to tell the user, if anything.
 fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<Option<(AlertLevel, String)>> {
     let goal: String = task.goal.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
     let state = |state, note: String| LedgerEvent::State { task: task.id.clone(), at: ledger::now(), state, note };
     Ok(Some(match finding {
-        Finding::Raced { by, superseded } => {
-            // The race is decided: what still runs for the others is no longer needed. Their
-            // tasks are closed here; a process still on one finds its task cancelled.
-            let all = ledger.load();
-            for token in &superseded {
-                let stopped: Vec<&TaskRecord> = match token {
-                    nypi_core::ledger::WaitToken::Task(id) => all.get(id).into_iter().collect(),
-                    nypi_core::ledger::WaitToken::Delegation(_) => {
-                        all.values().filter(|other| other.parent.as_ref() == Some(&task.id)).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                for other in stopped.into_iter().filter(|other| !other.state.is_terminal()) {
-                    ledger.append(&LedgerEvent::State {
-                        task: other.id.clone(),
-                        at: ledger::now(),
-                        state: TaskState::Cancelled,
-                        note: format!("superseded: {by} came through first for task {}", task.id),
-                    })?;
-                }
-            }
-            ledger.append(&state(TaskState::Done, format!("continued with the first to come through ({by})")))?;
-            return Ok(None);
-        }
         Finding::Continued { schedule } => {
             // The work went on as a task of its own (the schedule's, or the review of the
             // specialist's report), which reports for itself.
@@ -303,47 +259,53 @@ mod tests {
         task
     }
 
+    /// A task that waits on a join of tasks goes on once every one of them came through, and
+    /// a race left by a ledger from before decision D129 is read as one.
     #[tokio::test]
-    async fn a_race_is_won_by_the_first_probe_through_and_the_others_are_closed() {
+    async fn a_join_of_tasks_is_waited_through_and_an_old_race_reads_as_one() {
         use nypi_core::ledger::{WaitPredicate, WaitToken};
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         let ledger = Ledger::new(paths.ledger());
         let me = std::process::id();
         let dead = i32::MAX as u32 - 7;
-        // Three probes of one question, started by a task that then waits for the first.
-        let (slow, quick, failed) = (add(&ledger, me, 0, None), add(&ledger, me, 0, None), add(&ledger, me, 0, None));
+        let (first, second) = (add(&ledger, me, 0, None), add(&ledger, me, 0, None));
         let parent = add(&ledger, dead, 1, None);
-        let tokens: Vec<WaitToken> = [&slow, &quick, &failed].map(|task| WaitToken::Task(task.clone())).to_vec();
+        let tokens: Vec<WaitToken> = [&first, &second].map(|task| WaitToken::Task(task.clone())).to_vec();
         ledger
             .append(&LedgerEvent::Waiting {
                 task: parent.clone(),
                 at: ledger::now(),
                 schedules: tokens.iter().map(|token| token.id().to_string()).collect(),
-                note: "Continuing: three ways are being tried".into(),
-                on: Some(WaitPredicate::AnyOf { tokens }),
+                note: "Continuing: two parts are being done".into(),
+                on: Some(WaitPredicate::AllOf { tokens }),
             })
             .unwrap();
         let end = |task: &TaskId, state| {
             ledger.append(&LedgerEvent::State { task: task.clone(), at: ledger::now(), state, note: String::new() })
         };
         let settings = WatchdogSettings::default();
-
-        // A probe that failed decides nothing while others still work.
-        end(&failed, TaskState::Failed).unwrap();
+        end(&first, TaskState::Done).unwrap();
         run_once(&paths, &settings).await;
-        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Waiting);
-
-        // The first one through wins: the parent goes on, and the probe still at work is closed.
-        end(&quick, TaskState::Done).unwrap();
+        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Waiting, "one of two is not through");
+        end(&second, TaskState::Done).unwrap();
         run_once(&paths, &settings).await;
-        let parent = ledger.get(&parent).unwrap();
-        assert_eq!(parent.state, TaskState::Done);
-        assert!(parent.note.contains(&quick.0), "{}", parent.note);
-        let slow = ledger.get(&slow).unwrap();
-        assert_eq!(slow.state, TaskState::Cancelled);
-        assert!(slow.note.contains("superseded"), "{}", slow.note);
-        assert_eq!(ledger.get(&failed).unwrap().state, TaskState::Failed, "what had ended stays as it ended");
+        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Done);
+
+        // An old line's race of background delegations: nobody runs them now.
+        let old = add(&ledger, dead, 1, None);
+        let line = format!(
+            r#"{{"event":"waiting","task":"{}","at":"{}","schedules":["d-1","d-2"],"note":"Continuing: racing","on":{{"type":"anyOf","tokens":[{{"kind":"delegation","id":"d-1"}},{{"kind":"delegation","id":"d-2"}}]}}}}"#,
+            old.0,
+            ledger::now()
+        );
+        let mut file = std::fs::OpenOptions::new().append(true).open(paths.ledger()).unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+        drop(file);
+        assert_eq!(ledger.get(&old).unwrap().state, TaskState::Waiting, "the old line reads");
+        let reports = run_once(&paths, &settings).await.reports;
+        assert!(reports.iter().any(|(_, m)| m.contains(&old.0) && m.starts_with("Blocked:")), "{reports:?}");
+        assert_eq!(ledger.get(&old).unwrap().state, TaskState::BlockedOnUser);
     }
 
     #[tokio::test]
@@ -434,66 +396,27 @@ mod tests {
         assert!(run_once(&paths, &settings).await.reports.is_empty(), "each finding is reported once");
     }
 
+    /// A task of a ledger from before decision D129 that waits on a specialist working in the
+    /// background goes to the user: no process runs one any more.
     #[tokio::test]
-    async fn a_task_waiting_on_a_specialist_is_left_alone_while_it_works_and_goes_to_the_user_when_the_report_is_lost()
-    {
+    async fn a_task_waiting_on_a_background_specialist_goes_to_the_user() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         let ledger = Ledger::new(paths.ledger());
+        let task = add(&ledger, std::process::id(), 1, None);
+        let waiting = LedgerEvent::Waiting {
+            task: task.clone(),
+            at: ledger::now(),
+            schedules: vec!["d-builder".into()],
+            note: "Continuing: the builder is building the site".into(),
+            on: None,
+        };
+        ledger.append(&waiting).unwrap();
         let settings = WatchdogSettings::default();
-        let child_of = |parent: &TaskId, pid: u32, state: TaskState| {
-            let (task, at) = (new_task_id(), ledger::now());
-            ledger
-                .append(&LedgerEvent::Created {
-                    task: task.clone(),
-                    at: at.clone(),
-                    goal: "build the site".into(),
-                    prompt: "build the site".into(),
-                    owner: "builder".into(),
-                    origin: "specialist".into(),
-                    parent: Some(parent.clone()),
-                    session_id: "external:builder".into(),
-                    session_path: None,
-                    cwd: "/".into(),
-                    remote: None,
-                    pid,
-                    pulse: None,
-                })
-                .unwrap();
-            ledger.append(&LedgerEvent::State { task: task.clone(), at, state, note: String::new() }).unwrap();
-            task
-        };
-        let waiting_on = |pid: u32, delegation: &str| {
-            let task = add(&ledger, pid, 1, None);
-            let waiting = LedgerEvent::Waiting {
-                task: task.clone(),
-                at: ledger::now(),
-                schedules: vec![delegation.into()],
-                note: "Continuing: the builder is building the site".into(),
-                on: None,
-            };
-            ledger.append(&waiting).unwrap();
-            task
-        };
-        let (here, gone) = (std::process::id(), i32::MAX as u32 - 6);
-
-        // Its specialist is still working, in a hub that is still there: nothing to do.
-        let working = waiting_on(here, "d-working");
-        child_of(&working, here, TaskState::Running);
-        // Its specialist finished and the hub holds the report: the review waits its turn.
-        let queued = waiting_on(here, "d-queued");
-        child_of(&queued, here, TaskState::Done);
-        // Its specialist finished, and the hub went away before the report was reviewed.
-        let lost = waiting_on(gone, "d-lost");
-        child_of(&lost, gone, TaskState::Done);
-
         let reports = run_once(&paths, &settings).await.reports;
         assert_eq!(reports.len(), 1, "{reports:?}");
-        assert!(reports[0].1.starts_with("Blocked:") && reports[0].1.contains(&lost.0), "{reports:?}");
-        assert!(reports[0].1.contains("before Lucia reviewed it"), "{reports:?}");
-        assert_eq!(ledger.get(&working).unwrap().state, TaskState::Waiting);
-        assert_eq!(ledger.get(&queued).unwrap().state, TaskState::Waiting);
-        assert_eq!(ledger.get(&lost).unwrap().state, TaskState::BlockedOnUser);
+        assert!(reports[0].1.starts_with("Blocked:") && reports[0].1.contains(&task.0), "{reports:?}");
+        assert_eq!(ledger.get(&task).unwrap().state, TaskState::BlockedOnUser);
         assert!(run_once(&paths, &settings).await.reports.is_empty(), "said once");
     }
 }

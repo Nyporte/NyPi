@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// What one run is (decision D129): given to the run it shapes, and gone with it. Every field
+/// left at its default leaves the runtime's own: its place, its thinking level, its channel as
+/// the ledger's origin, and a task of its own.
+#[derive(Clone, Debug, Default)]
+pub struct RunRequest {
+    /// The id the run's task is recorded under, when whoever starts it has already named it.
+    pub task: Option<TaskId>,
+    /// A send-back round of `task` (decision D129): the task is in the ledger already, and this
+    /// run is round `round` of it, under the same id.
+    pub round: u32,
+    /// The task's name in lists (decision D116); made from its text without one.
+    pub title: Option<String>,
+    /// The task's workspace in the vault, pinned into the prompt on every turn (decision D78).
+    pub workspace: Option<String>,
+    /// Where the run works, when not at the runtime's own place (decision D79).
+    pub focus: Option<crate::place::Focus>,
+    /// The goal the task serves, and the Principal's activation that started it (D85).
+    pub goal: Option<String>,
+    pub activation: Option<String>,
+    /// The causal trace the task is of (decision D121).
+    pub trace_id: Option<String>,
+    /// How the run sets its thinking level (decision D113).
+    pub thinking: Option<RunThinking>,
+    /// Where the run comes from in the ledger (a fired schedule's `timer`), when it is not the
+    /// runtime's own front end.
+    pub origin: Option<String>,
+}
+
+/// How one task's run sets its thinking level, for that run only (decision D113).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunThinking {
+    /// The level the Principal chose for the task.
+    Set(ThinkingLevel),
+    /// At most this level: a quick lookup whose answer goes to the user unreviewed, for which no
+    /// level was chosen. A level already lower is kept.
+    AtMost(ThinkingLevel),
+}
+
 impl Runtime {
     /// Run one user prompt to completion, persisting and auditing every message.
     pub async fn prompt(&mut self, text: &str, sink: &RuntimeSink) -> anyhow::Result<RunOutcome> {
@@ -15,20 +53,23 @@ impl Runtime {
             None,
             PulsePayload::UserMessage { delivery: Delivery::Prompt, text: message_text(&message) },
         );
-        self.prompt_caused(message, pulse, sink).await
+        self.prompt_caused(message, pulse, RunRequest::default(), sink).await
     }
 
-    /// Run a prompt whose pulse the caller already published (a module delegating to this runtime).
+    /// Run a prompt whose pulse the caller already published (a module delegating to this
+    /// runtime), as `request` says.
     pub async fn prompt_caused(
         &mut self,
         message: Message,
         pulse: PulseId,
+        request: RunRequest,
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
         let text = message_text(&message);
         let mut message = message;
-        // An external agent was given its brief whole: no memories are added to it (D111).
-        if !self.agent.is_external() {
+        let scope = self.begin_run(request, &text);
+        // An ACP agent is given its brief whole: no memories are added to it (D111).
+        if matches!(self.driver, Driver::Model) {
             self.open_valve(&mut message, &text, &pulse).await;
         }
         let task = self.begin_task(&text, &pulse, sink);
@@ -36,9 +77,10 @@ impl Runtime {
         // What the approval reviewer reads as the task the user wants (decision D109).
         let context: String = text.chars().take(4000).collect();
         self.inspector.set_task_context(&context);
-        let outcome = self.run_prompt(Some(message), &pulse, sink).await;
+        let outcome = self.run_prompt(Some(message), &pulse, &scope, sink).await;
         self.inspector.set_cause(None);
         let outcome = self.end_task(task, outcome, sink);
+        self.end_run();
         if let Ok(outcome) = &outcome {
             self.reflect_on(&text, outcome);
         }
@@ -46,6 +88,20 @@ impl Runtime {
             portrait.after_turn();
         }
         outcome
+    }
+
+    /// Take up `request` as the run under way, and begin its abort scope: an abort from now on
+    /// stops whatever prepares the run (a compaction) and the run itself.
+    pub(super) fn begin_run(&mut self, request: RunRequest, asked: &str) -> RunScope {
+        let focus = self.place.focus_of(request.focus.clone());
+        let request = RunRequest { focus: focus.clone(), ..request };
+        *self.run.lock().unwrap() = RunState { request, asked: asked.to_string(), ..Default::default() };
+        RunScope { cancel: self.agent.handle().begin_scope(), focus }
+    }
+
+    /// The run is over: nothing of its request is left for the next.
+    pub(super) fn end_run(&mut self) {
+        *self.run.lock().unwrap() = RunState::default();
     }
 
     /// The portrait keeper, for a conversational module in front of this runtime (chat).
@@ -164,10 +220,19 @@ impl Runtime {
         summaries
     }
 
-    /// Run a front end's job: a prompt, or the resumption of an interrupted task.
-    pub async fn run_job(&mut self, job: &Job, sink: &RuntimeSink) -> anyhow::Result<RunOutcome> {
+    /// Run a front end's job as `request` says: a prompt, or the resumption of an interrupted
+    /// task (which goes on as its own record says).
+    pub async fn run_job(&mut self, job: &Job, request: RunRequest, sink: &RuntimeSink) -> anyhow::Result<RunOutcome> {
         match job {
-            Job::Prompt(text) => self.prompt(text, sink).await,
+            Job::Prompt(text) => {
+                let message = Message::user_text(text);
+                let pulse = self.bus.publish(
+                    PulseSource::user(&self.channel),
+                    None,
+                    PulsePayload::UserMessage { delivery: Delivery::Prompt, text: text.clone() },
+                );
+                self.prompt_caused(message, pulse, request, sink).await
+            }
             Job::Resume(task) => self.resume_task(task, sink).await,
             Job::Sourced { text, source, cause } => {
                 let pulse = self.bus.publish(
@@ -175,7 +240,7 @@ impl Runtime {
                     cause.clone(),
                     PulsePayload::UserMessage { delivery: Delivery::Prompt, text: text.clone() },
                 );
-                self.prompt_caused(Message::user_text(text), pulse, sink).await
+                self.prompt_caused(Message::user_text(text), pulse, request, sink).await
             }
         }
     }
@@ -184,33 +249,34 @@ impl Runtime {
         &mut self,
         message: Option<Message>,
         pulse: &PulseId,
+        scope: &RunScope,
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
-        // An external agent (decision D109) holds its own prompt, tools, and context: what only a
+        // An ACP agent (decision D109) holds its own prompt, tools, and context: what only a
         // model NyPi prompts itself needs is skipped for it (decision D111).
-        let external = self.agent.is_external();
-        if !external {
+        let model = matches!(self.driver, Driver::Model);
+        if model {
             self.refresh_mcp_tools(sink).await;
         }
         self.ensure_observer();
         self.refresh_folder(sink);
         self.refresh_live(sink);
-        if !external {
+        let mut changes = RunChanges::default();
+        if model {
             // A run at a folder on another device reads that folder's context files there.
-            *self.place_context.lock().unwrap() = self.place.remote_context().await;
-            self.apply_place_context();
-            self.apply_run_thinking();
+            let context = self.place.remote_context(scope.focus.as_ref()).await;
+            self.run.lock().unwrap().place_context = context;
+            changes = self.apply_run();
             self.refresh_system_prompt();
-            // As in Pi, an abort during this compaction is an abort of the prompt.
-            if self.compact_if_needed("context nearly full", sink).await {
-                self.agent.abort_next_run();
-            }
+            // As in Pi, an abort during this compaction is an abort of the prompt: the run's
+            // scope is cancelled, and its request ends aborted.
+            self.compact_if_needed("context nearly full", &scope.cancel, sink).await;
         }
         self.sync_transcript();
         let schedules_before = self.active_schedules();
-        let mut new_messages = self.run_agent(message, sink).await;
+        let mut new_messages = self.run_agent(message, scope, sink).await;
         if let Some(recovery) = self.recovery_for(&new_messages) {
-            new_messages.extend(self.recover(recovery, sink).await);
+            new_messages.extend(self.recover(recovery, scope, sink).await);
         }
         let main_answer = last_text(&new_messages);
         let mut answer = main_answer.clone();
@@ -222,12 +288,8 @@ impl Runtime {
             && last_assistant(&new_messages).is_some_and(|a| a.stop_reason == StopReason::Stop)
         {
             self.inspector.record("harness", json!({ "statusNudge": true }));
-            let nudged = self
-                .run_agent(
-                    Some(Message::user_text(crate::prompt_book::PromptBook::new(&self.paths).get("status-nudge"))),
-                    sink,
-                )
-                .await;
+            let nudge = Message::user_text(crate::prompt_book::PromptBook::new(&self.paths).get("status-nudge"));
+            let nudged = self.run_agent(Some(nudge), scope, sink).await;
             if let Some(reply) = last_assistant(&nudged).filter(|a| a.stop_reason == StopReason::Stop) {
                 status = status::parse(&reply.text());
                 let reply = reply.text();
@@ -244,9 +306,6 @@ impl Runtime {
         let mut nudges = 0;
         while let Some(promise) = status.clone().filter(|s| s.kind == status::StatusKind::Continuing) {
             wake = self.active_schedules().difference(&schedules_before).cloned().collect();
-            // A specialist working in the background brings the agent back as surely as a schedule,
-            // whichever run started it.
-            wake.extend(self.delegations.working());
             if !wake.is_empty() || self.settings.max_continuations == 0 {
                 break;
             }
@@ -260,7 +319,7 @@ impl Runtime {
             self.inspector.record("harness", json!({ "continueNudge": nudges, "promise": &promise.text }));
             let prompts = crate::prompt_book::PromptBook::new(&self.paths);
             let nudge = Message::user_text(status::continue_nudge_with(&prompts, self.can_schedule()));
-            let continued = self.run_agent(Some(nudge), sink).await;
+            let continued = self.run_agent(Some(nudge), scope, sink).await;
             let reply = last_assistant(&continued).cloned();
             new_messages.extend(continued);
             match reply {
@@ -280,7 +339,7 @@ impl Runtime {
         // without a report.md that cites what the run did is sent back to write it.
         if let Some(nudge) = self.report_missing(status.as_ref(), &new_messages) {
             self.inspector.record("harness", json!({ "reportNudge": true }));
-            let written = self.run_agent(Some(Message::user_text(nudge)), sink).await;
+            let written = self.run_agent(Some(Message::user_text(nudge)), scope, sink).await;
             if let Some(reply) = last_assistant(&written).filter(|a| a.stop_reason == StopReason::Stop) {
                 let text = reply.text();
                 if let Some(again) = status::parse(&text) {
@@ -294,7 +353,7 @@ impl Runtime {
         }
         // As in Pi, an aborted run is not followed by compaction: the user asked for a stop.
         if last_assistant(&new_messages).is_none_or(|a| a.stop_reason != StopReason::Aborted) {
-            self.compact_if_needed("context nearly full", sink).await;
+            self.compact_if_needed("context nearly full", &scope.cancel, sink).await;
         }
 
         let last = last_assistant(&new_messages).cloned();
@@ -347,7 +406,7 @@ impl Runtime {
                 Alert::new(AlertLevel::Error, format!("Run failed: {}", outcome.error.clone().unwrap_or_default())),
             );
         }
-        self.restore_run_thinking();
+        self.restore_run(changes);
         Ok(outcome)
     }
 
@@ -355,8 +414,8 @@ impl Runtime {
     /// wait with exponential backoff (an abort ends the wait), drop the failed reply from the
     /// transcript, and continue from where it stopped. The failed reply stays in the session file
     /// and in the returned messages; providers never replay an errored reply (transform.rs).
-    async fn run_agent(&mut self, prompt: Option<Message>, sink: &RuntimeSink) -> Vec<Message> {
-        let mut added = self.run_agent_once(prompt, sink).await;
+    async fn run_agent(&mut self, prompt: Option<Message>, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
+        let mut added = self.run_agent_once(prompt, scope, sink).await;
         let mut batch = 0;
         loop {
             let retry = self.retry.clone();
@@ -365,7 +424,7 @@ impl Runtime {
             });
             let Next::Retry { delay_ms } = next else { break };
             let heartbeat = self.spawn_heartbeat();
-            let waited = nypi_ai::retry::back_off(delay_ms, &self.agent.abort_signal()).await;
+            let waited = nypi_ai::retry::back_off(delay_ms, &scope.cancel).await;
             if let Some(heartbeat) = heartbeat {
                 heartbeat.abort();
             }
@@ -377,7 +436,7 @@ impl Runtime {
             }
             crate::retry::drop_failed_reply(&mut self.agent);
             batch = added.len();
-            added.extend(self.run_agent_once(None, sink).await);
+            added.extend(self.run_agent_once(None, scope, sink).await);
         }
         added
     }
@@ -435,7 +494,7 @@ impl Runtime {
         })
     }
 
-    async fn run_agent_once(&mut self, prompt: Option<Message>, sink: &RuntimeSink) -> Vec<Message> {
+    async fn run_agent_once(&mut self, prompt: Option<Message>, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         let session = self.session.clone();
         let inspector = self.inspector.clone();
@@ -446,7 +505,7 @@ impl Runtime {
         let board = self.board.clone();
         let retry = self.retry.clone();
         let heartbeat = self.spawn_heartbeat();
-        let (task, turns, compacted) = (self.task.clone(), self.turns.clone(), self.compacted.clone());
+        let (task, run) = (self.task.clone(), self.run.clone());
         let progress = Arc::new(Mutex::new(tokio::time::Instant::now()));
         let stuck = self.spawn_stuck_watch(&progress);
         *self.turn_run.lock().unwrap() = Some(TurnSettings { sink: sink.clone(), prompt: self.prompt_sources() });
@@ -472,7 +531,11 @@ impl Runtime {
                         digest.push(format!("- {call} -> {state}: {came}"));
                     }
                     AgentEvent::TurnEnd { .. } => {
-                        let turn_index = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let (turn_index, compacted) = {
+                            let mut run = run.lock().unwrap();
+                            run.turns += 1;
+                            (run.turns, std::mem::take(&mut run.compacted))
+                        };
                         bus.publish(
                             PulseSource::module(RUNTIME_MODULE),
                             cause.clone(),
@@ -480,7 +543,7 @@ impl Runtime {
                                 task: task.lock().unwrap().as_ref().map(|task| task.0.clone()),
                                 turn_index,
                                 recent_calls_digest: std::mem::take(&mut digest),
-                                compacted: compacted.swap(false, std::sync::atomic::Ordering::SeqCst),
+                                compacted,
                             },
                         );
                     }
@@ -526,9 +589,10 @@ impl Runtime {
                 }
             }
         });
-        let added = match prompt {
-            Some(message) => self.agent.prompt(vec![message], &tx).await,
-            None => self.agent.continue_run(&tx).await,
+        let prompts: Vec<Message> = prompt.into_iter().collect();
+        let added = match &self.driver {
+            Driver::Model => self.agent.prompt(prompts, scope, &tx).await,
+            Driver::Acp(worker) => worker.clone().run(&mut self.agent, prompts, scope, &tx).await,
         };
         *self.turn_run.lock().unwrap() = None;
         drop(tx);
@@ -604,10 +668,10 @@ impl Runtime {
     /// overflowed silently cannot be continued, so it is only compacted. The failed reply leaves
     /// model context for good through a context edit, as Pi's `_omitRecoveryAttempt` does, so a
     /// cut-off reply is never replayed; it stays in the session file.
-    async fn recover(&mut self, recovery: Recovery, sink: &RuntimeSink) -> Vec<Message> {
+    async fn recover(&mut self, recovery: Recovery, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
         let reason = if recovery.overflow { "context overflow" } else { "truncated reply" };
         if recovery.failed.stop_reason == StopReason::Stop {
-            let _ = self.compact(reason, sink).await;
+            let _ = self.compact_within(reason, &scope.cancel, sink).await;
             return Vec::new();
         }
         let failed = Message::Assistant(recovery.failed);
@@ -619,10 +683,10 @@ impl Runtime {
             self.raise(sink, Alert::new(AlertLevel::Error, format!("Session write failed: {error:#}")));
         }
         self.agent.messages.retain(|m| *m != failed);
-        if self.compact(reason, sink).await.is_err() {
+        if self.compact_within(reason, &scope.cancel, sink).await.is_err() {
             return Vec::new();
         }
-        let added = self.run_agent(None, sink).await;
+        let added = self.run_agent(None, scope, sink).await;
         if self.recovery_for(&added).is_some_and(|again| again.failed.stop_reason != StopReason::Stop) {
             let message = if recovery.overflow {
                 "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or \

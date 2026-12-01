@@ -31,10 +31,9 @@ pub(super) struct PromptSources {
     devices: Option<String>,
     /// The task's workspace in the vault, read again on every turn.
     vault: Option<Arc<nypi_vault::store::VaultStore>>,
-    workspace: Arc<Mutex<Option<String>>>,
-    campaign: Arc<Mutex<(Option<String>, Option<String>)>>,
-    /// What the folder of a run on another device says about itself, read there when the run began.
-    place_context: Arc<Mutex<Option<nypi_node::proto::PlaceContext>>>,
+    /// The run under way: its workspace and campaign, and what the folder of a run on another
+    /// device says about itself, read there when the run began.
+    run: Arc<Mutex<RunState>>,
 }
 
 impl PromptSources {
@@ -42,7 +41,11 @@ impl PromptSources {
     fn parts(&self) -> crate::prompt::PromptParts {
         // At a folder on another device: the user's own global file from here, and the folder's
         // files as its device read them. Otherwise the files on the way down to the folder.
-        let context_files = match self.place_context.lock().unwrap().as_ref() {
+        let (place_context, workspace, goal) = {
+            let run = self.run.lock().unwrap();
+            (run.place_context.clone(), run.request.workspace.clone(), run.request.goal.clone())
+        };
+        let context_files = match place_context.as_ref() {
             Some(context) => {
                 let home = crate::protected::real_path(&self.paths.home);
                 let mut files: Vec<crate::prompt::ContextFile> = load_context_files(&self.paths, &self.paths.home)
@@ -57,9 +60,8 @@ impl PromptSources {
             }
             None => load_context_files(&self.paths, &self.cwd),
         };
-        let workspace = Runtime::workspace_view(self.vault.as_ref(), &self.workspace);
+        let workspace = Runtime::workspace_view(self.vault.as_ref(), workspace.as_deref());
         // A task for a goal sees the goal's plan as it reads now; an errand carries nothing.
-        let goal = self.campaign.lock().unwrap().0.clone();
         let plan = goal.and_then(|goal| crate::campaign::project_plan(&self.paths, &goal));
         crate::prompt::build_prompt_parts(&PromptInputs {
             workspace: workspace.as_ref(),
@@ -165,9 +167,9 @@ impl Runtime {
     /// The brief and findings of the workspace the runtime is on, as they read now.
     pub(super) fn workspace_view(
         vault: Option<&Arc<nypi_vault::store::VaultStore>>,
-        workspace: &Mutex<Option<String>>,
+        workspace: Option<&str>,
     ) -> Option<crate::prompt::TaskWorkspace> {
-        let path = workspace.lock().unwrap().clone()?;
+        let path = workspace?.to_string();
         let vault = vault?;
         let read = |name: &str| vault.read(&format!("{path}/{name}")).unwrap_or_default();
         Some(crate::prompt::TaskWorkspace {
@@ -213,7 +215,8 @@ impl Runtime {
 
     pub(super) fn prompt_sources(&self) -> PromptSources {
         // The prompt names where the run works: the focus when there is one, else the place.
-        let shown = match self.place.focus() {
+        let focus = self.focus();
+        let shown = match focus.clone() {
             Some(crate::place::Focus { device: Some(device), folder }) => {
                 let system = self.place.devices().into_iter().find(|known| known.name == device);
                 Some(Shown {
@@ -232,7 +235,7 @@ impl Runtime {
         PromptSources {
             settings: self.settings.clone(),
             paths: self.paths.clone(),
-            cwd: self.working_folder(),
+            cwd: self.folder_at(focus.as_ref()),
             shown,
             tool_names: self.tool_names.clone(),
             skills: self.skills.clone(),
@@ -240,9 +243,7 @@ impl Runtime {
             active_tasks: self.active_tasks.then(|| self.active_tasks_now()).flatten(),
             devices: self.devices_now(),
             vault: self.vault.clone(),
-            workspace: self.workspace.clone(),
-            campaign: self.campaign.clone(),
-            place_context: self.place_context.clone(),
+            run: self.run.clone(),
         }
     }
 

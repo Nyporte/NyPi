@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::inspector::Inspector;
-use crate::pulse::{PulseBus, PulseKind, PulsePayload, PulseSource};
+use crate::pulse::{PulseBus, PulseKind, PulsePayload};
 
 /// How much of a task's goal the observer quotes.
 const TURN_CHARS: usize = 1500;
@@ -35,15 +35,6 @@ impl Default for ThinkingSettings {
     fn default() -> Self {
         ThinkingSettings { enabled: false, model: None, level: "high".into(), worker_cadence_turns: 5 }
     }
-}
-
-/// What the observer published when it steered a run: its reading of the course, and what
-/// it told the working agent.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Thought {
-    pub approach: String,
-    pub say: String,
 }
 
 fn clip(text: &str) -> String {
@@ -138,7 +129,6 @@ pub fn parse_observation(reply: &str) -> anyhow::Result<Observation> {
 /// look still under way when the run settles is cancelled. Returns when the bus closes.
 pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::JoinHandle<()> {
     let mut heard = bus.subscribe("observer", &[PulseKind::TurnCompleted, PulseKind::RunSettled]);
-    let bus = bus.clone();
     let level = ThinkingLevel::parse(&options.settings.level).unwrap_or(ThinkingLevel::High);
     let cadence = options.settings.worker_cadence_turns.max(1);
     tokio::spawn(async move {
@@ -187,8 +177,7 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                 .as_ref()
                 .and_then(|pick| pick())
                 .unwrap_or_else(|| (options.model.clone(), options.api_key.clone()));
-            let (bus, inspector, stream_fn, retry, token, cause, agent) = (
-                bus.clone(),
+            let (inspector, stream_fn, retry, token, cause, agent) = (
                 options.inspector.clone(),
                 options.stream_fn.clone(),
                 options.retry.clone(),
@@ -213,18 +202,14 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                 }
                 match reply.and_then(|r| parse_observation(&r)) {
                     Ok(observation) => {
+                        // Its reading of the course and what it told the working agent are kept
+                        // in the audit log, with the run's pulse they follow (decision D129).
                         let steered = !observation.steer.is_empty();
                         inspector.record(
                             "thinking",
-                            json!({ "observed": { "turn": turn, "cause": cause, "assessment": observation.assessment, "steered": steered } }),
+                            json!({ "observed": { "turn": turn, "cause": cause, "assessment": observation.assessment, "steered": steered, "steer": observation.steer } }),
                         );
                         if steered {
-                            let thought = Thought { approach: observation.assessment, say: observation.steer.clone() };
-                            bus.publish(
-                                PulseSource::module("thinking"),
-                                Some(cause),
-                                PulsePayload::Thought { thought },
-                            );
                             let note = prompts.render("observer-steer", &[("steer", &observation.steer)]);
                             agent.steer(nypi_ai::Message::user_text(note));
                         }

@@ -155,8 +155,8 @@ impl Activation {
         for settled in wake.trigger.settled_tasks() {
             let mut work = work.lock().unwrap();
             work.tasks.push(settled.task.clone());
-            if !work.ledger_tasks.contains(&settled.ledger_task) {
-                work.ledger_tasks.push(settled.ledger_task.clone());
+            if !work.ledger_tasks.iter().any(|known| known == settled.ledger_id()) {
+                work.ledger_tasks.push(settled.ledger_id().to_string());
             }
         }
         Activation {
@@ -307,7 +307,7 @@ impl Runner {
             must_convey,
             ask_user: None,
             vault_ref,
-            task_ids: vec![settled.ledger_task.clone()],
+            task_ids: vec![settled.ledger_id().to_string()],
             artifacts: Vec::new(),
             trace_id: Some(trace_id.clone()),
             direct: Some(id.to_string()),
@@ -447,8 +447,8 @@ impl Runner {
                         // was of, and the board finds their reports by it (decision D114).
                         let mut work = first.work.lock().unwrap();
                         work.tasks.push(other.task.clone());
-                        if !work.ledger_tasks.contains(&other.ledger_task) {
-                            work.ledger_tasks.push(other.ledger_task.clone());
+                        if !work.ledger_tasks.iter().any(|known| known == other.ledger_id()) {
+                            work.ledger_tasks.push(other.ledger_id().to_string());
                         }
                     }
                     self.logs.event(
@@ -731,8 +731,9 @@ impl Runner {
             ));
             let handle = agent.handle();
             let run_began = std::time::Instant::now();
+            let scope = nypi_agent::RunScope { cancel: handle.begin_scope(), focus: None };
             let added = {
-                let run = agent.prompt(std::mem::take(&mut prompts), &tx);
+                let run = agent.prompt(std::mem::take(&mut prompts), &scope, &tx);
                 tokio::pin!(run);
                 loop {
                     tokio::select! {
@@ -899,7 +900,7 @@ impl Runner {
                     &self.parts.reads,
                     &self.parts.paths,
                     self.parts.vault.as_deref(),
-                    &crate::ledger::TaskId(settled.ledger_task.clone()),
+                    &crate::ledger::TaskId(settled.ledger_id().to_string()),
                     settled.workspace.as_deref(),
                     &settled.answer,
                     settled.done(),
@@ -1123,7 +1124,7 @@ impl Runner {
         }
         must_convey.push(format!("The Principal could not review it, twice: {error}"));
         // Their reports and evidence open beneath chat's message (decision D114).
-        let task_ids = through.iter().map(|settled| settled.ledger_task.clone()).collect();
+        let task_ids = through.iter().map(|settled| settled.ledger_id().to_string()).collect();
         (self.parts.stimulate)(Stimulus {
             activation: activation.id.clone(),
             kind: "update".into(),

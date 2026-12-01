@@ -570,7 +570,8 @@ mod tests {
         let (session_id, session_path) = {
             let mut first = make(work.path().to_path_buf(), SessionMode::New, PulseBus::new(), None).await.unwrap();
             let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
-            first.run_job(&nypi_core::runtime::Job::Prompt("start the report".into()), &events).await.unwrap();
+            let job = nypi_core::runtime::Job::Prompt("start the report".into());
+            first.run_job(&job, Default::default(), &events).await.unwrap();
             (first.session_id(), first.session_path())
         };
         let ledger = Ledger::new(paths.ledger());

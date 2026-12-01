@@ -9,7 +9,7 @@
 //! (`approval`). Every call, a worker's or an external agent's, passes the one gate here, in one
 //! order: the guard, then the approval reviewer, then the user (decision D109).
 //!
-//! It is also where every tool result of a run it hooks is scrubbed of secrets (`after_tool_call`),
+//! It is also where every tool result of a run it observes is scrubbed of secrets (`finished`),
 //! before the model, the session, the audit log, or a front end sees it: whatever the tool, a
 //! shell's, a file read's, an MCP server's, a command tool's, or a specialist's.
 
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nypi_agent::{AgentEvent, Block, ToolHooks, ToolOutput};
+use nypi_agent::{AgentEvent, Block, Focus, ToolGate, ToolObserver, ToolOutput};
 use nypi_ai::{ContentBlock, ToolCall};
 use nypi_vault::secrets::LiveScrubber;
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ mod audit;
 mod guard;
 mod judge;
 mod policy;
+mod shell;
 
 pub use alerts::{Alert, AlertLevel};
 pub use approval::{Approval, ApprovalEvent, ApprovalRequest, ExternalDecision, call_summary};
@@ -216,13 +217,26 @@ impl Inspector {
         self.trail.alerts.recent(limit)
     }
 
-    /// Whether a call may run with nobody asked (decision D84): `Err` with a reason the model
-    /// reads when the guard refuses it or when the approval policy would ask the owner. For the
-    /// chat module's reads, which must never wait on a person.
-    pub fn allowed_unasked(&self, tool: &str, arguments: &Value) -> Result<(), String> {
-        let routed = self.judge.route(tool, arguments);
-        let judges = self.judge.at(routed.as_ref().and_then(|judged| judged.target.as_ref()));
-        let (guard, policy) = (&judges.0, &judges.1);
+    /// Where a call of a run at `focus` is judged and as what (decision D129): the guard and
+    /// approval policy of the folder and device it is carried out at, and for `on_device` the
+    /// call it carries. Every gate of the Inspector's seats a call here first.
+    fn seat(&self, tool: &str, arguments: &Value, focus: Option<&Focus>) -> Seat {
+        let routed = self.judge.route(focus, tool, arguments);
+        let (target, carried) = match routed {
+            Some(judged) => (judged.target, judged.inner),
+            None => (None, None),
+        };
+        Seat { judges: self.judge.at(target.as_ref()), target, carried }
+    }
+
+    /// Whether a call of a run at `focus` may run with nobody asked (decision D84): `Err` with a
+    /// reason the model reads when the guard refuses it or when the approval policy would ask
+    /// the user. For the chat module's reads, which must never wait on a person; judged where
+    /// the call goes and as what it carries, as every other call is.
+    pub fn allowed_unasked(&self, tool: &str, arguments: &Value, focus: Option<&Focus>) -> Result<(), String> {
+        let seat = self.seat(tool, arguments, focus);
+        let (tool, arguments) = seat.call(tool, arguments);
+        let (guard, policy) = (&seat.judges.0, &seat.judges.1);
         if let Some(reason) = guard.check(tool, arguments) {
             return Err(format!("{tool} is not permitted: {reason}"));
         }
@@ -232,26 +246,22 @@ impl Inspector {
         Ok(())
     }
 
-    /// `before_tool_call`, for a call made on behalf of `origin`: a call an ACP agent makes
-    /// through the task's Fabric MCP server (decision D110) is judged exactly as a worker's, and
-    /// its question says who asks.
+    /// The gate's verdict on a call made on behalf of `origin` by a run at `focus`: a call an ACP
+    /// agent makes through the task's Fabric MCP server (decision D110) is judged exactly as a
+    /// worker's, and its question says who asks.
     pub async fn before_tool_call_as(
         &self,
         origin: &ApprovalOrigin,
         call: &ToolCall,
         arguments: &Value,
+        focus: Option<&Focus>,
     ) -> Option<Block> {
         // A call that is carried out elsewhere is judged for where it goes: the same rules,
         // seated at that folder and that device. `on_device` is judged as the call it carries.
-        let routed = self.judge.route(&call.name, arguments);
-        let elsewhere = routed.as_ref().and_then(|judged| judged.target.as_ref());
-        let judges = self.judge.at(elsewhere);
-        let (guard, policy) = (&judges.0, &judges.1);
-        let carried = routed.as_ref().and_then(|judged| judged.inner.as_ref());
-        let (tool, judged_arguments) = match carried {
-            Some((tool, inner)) => (tool.as_str(), inner),
-            None => (call.name.as_str(), arguments),
-        };
+        let seat = self.seat(&call.name, arguments, focus);
+        let elsewhere = seat.target.as_ref();
+        let (guard, policy) = (&seat.judges.0, &seat.judges.1);
+        let (tool, judged_arguments) = seat.call(&call.name, arguments);
         let on = elsewhere.and_then(|target| target.device.as_ref()).map(|device| format!(" on {device}"));
         let on = on.unwrap_or_default();
         if let Some(reason) = guard.check(tool, judged_arguments) {
@@ -401,15 +411,37 @@ impl PulseTap for Inspector {
     }
 }
 
-#[async_trait]
-impl ToolHooks for Inspector {
-    async fn before_tool_call(&self, call: &ToolCall, arguments: &Value) -> Option<Block> {
-        self.before_tool_call_as(&ApprovalOrigin::Nypi, call, arguments).await
-    }
+/// Where a call is judged (`Inspector::seat`).
+struct Seat {
+    judges: judge::Judges,
+    target: Option<crate::place::CallTarget>,
+    /// The tool and arguments `on_device` carries.
+    carried: Option<(String, Value)>,
+}
 
-    /// The Inspector is the run's first hook, so the hooks after it (the ledger's, the
-    /// citations') and everything the result reaches see it scrubbed.
-    async fn after_tool_call(&self, _call: &ToolCall, _arguments: &Value, mut output: ToolOutput) -> ToolOutput {
+impl Seat {
+    /// The call as it is judged: the one it carries, else itself.
+    fn call<'a>(&'a self, tool: &'a str, arguments: &'a Value) -> (&'a str, &'a Value) {
+        match &self.carried {
+            Some((tool, inner)) => (tool.as_str(), inner),
+            None => (tool, arguments),
+        }
+    }
+}
+
+/// The run's gate: the guard, then the approval reviewer, then the user (decision D109).
+#[async_trait]
+impl ToolGate for Inspector {
+    async fn check(&self, call: &ToolCall, arguments: &Value, focus: Option<&Focus>) -> Option<Block> {
+        self.before_tool_call_as(&ApprovalOrigin::Nypi, call, arguments, focus).await
+    }
+}
+
+/// The Inspector is the run's first observer, so the observers after it (the ledger's, the
+/// citations') and everything the result reaches see it scrubbed (decision D125).
+#[async_trait]
+impl ToolObserver for Inspector {
+    async fn finished(&self, _call: &ToolCall, _arguments: &Value, mut output: ToolOutput) -> ToolOutput {
         self.scrub_output(&mut output);
         output
     }
@@ -436,7 +468,7 @@ mod tests {
         let push = call("git push");
         let args = push.arguments.clone();
 
-        let denied = inspector.before_tool_call(&push, &args).await.expect("no approver means denied");
+        let denied = inspector.check(&push, &args, None).await.expect("no approver means denied");
         assert!(denied.reason.contains("no one can answer"), "{}", denied.reason);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Approval>();
@@ -455,8 +487,8 @@ mod tests {
             assert!(matches!(rx.recv().await, Some(Approval::Closed { approved: false, .. })));
             rx
         });
-        assert!(inspector.before_tool_call(&push, &args).await.is_none(), "approved");
-        let block = inspector.before_tool_call(&push, &args).await.expect("denied");
+        assert!(inspector.check(&push, &args, None).await.is_none(), "approved");
+        let block = inspector.check(&push, &args, None).await.expect("denied");
         assert!(block.reason.contains("not today"), "{}", block.reason);
         let mut rx = answers.await.unwrap();
 
@@ -473,14 +505,14 @@ mod tests {
                 id
             })
         };
-        assert!(inspector.before_tool_call(&push, &args).await.is_none(), "approved on the board");
+        assert!(inspector.check(&push, &args, None).await.is_none(), "approved on the board");
         let id = board_answer.await.unwrap();
         let request = asked(rx.recv().await);
         assert!(request.listened && request.id == id, "one id everywhere: {request:?}");
         assert!(matches!(rx.recv().await, Some(Approval::Closed { id: closed, approved: true }) if closed == id));
 
         let routine = call("cargo test");
-        assert!(inspector.before_tool_call(&routine, &routine.arguments.clone()).await.is_none());
+        assert!(inspector.check(&routine, &routine.arguments.clone(), None).await.is_none());
         let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(audit).unwrap().matches("\"approved\":").count(), 4);
     }
@@ -501,7 +533,7 @@ mod tests {
             let call = ToolCall { id: "c1".into(), name: tool.into(), arguments: json!({}), arguments_error: None };
             let mut output = ToolOutput::text(format!("the key:\n{pem}\n")).with_details(json!({ "stdout": pem }));
             output.content.push(ContentBlock::Image { data: "aW1n".into(), mime_type: "image/png".into() });
-            let output = inspector.after_tool_call(&call, &json!({}), output).await;
+            let output = inspector.finished(&call, &json!({}), output).await;
             let ContentBlock::Text { text, .. } = &output.content[0] else { panic!("text first") };
             assert_eq!(text, "the key:\n[REDACTED:cred://tls/key]\n", "{tool}");
             assert_eq!(output.details.unwrap()["stdout"], "[REDACTED:cred://tls/key]", "{tool}");

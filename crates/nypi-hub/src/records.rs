@@ -128,7 +128,6 @@ pub fn show(record: &HubRecord, replies: bool) -> Option<String> {
         FromHub::CompactionStart { .. } => Some("[summarizing older context]".into()),
         FromHub::Reflection { summary } => Some(format!("[{summary}]")),
         FromHub::SourcedPrompt(sourced) => Some(match sourced.origin.as_deref() {
-            Some("report") => "[a specialist's report came back; Lucia is reviewing it]".to_string(),
             Some("timer") => "[a scheduled task is starting]".to_string(),
             Some("goals") => "[a goal review is starting]".to_string(),
             Some(origin) => format!("[a task from {origin} is starting]"),
@@ -228,9 +227,6 @@ mod tests {
         );
         let alert = read(json!({ "type": "alert", "level": "warning", "message": "blocked rm" }));
         assert_eq!(show(&alert, true).unwrap(), "[warning] blocked rm");
-        let report =
-            read(json!({ "type": "sourced_prompt", "origin": "report", "text": "The specialist ... has finished." }));
-        assert_eq!(show(&report, true).unwrap(), "[a specialist's report came back; Lucia is reviewing it]");
         let retry = read(
             json!({ "type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "429" }),
         );

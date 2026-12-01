@@ -233,7 +233,6 @@ pub fn graph(
         },
         waits: task.waits.as_ref().map(|waits| match waits {
             nypi_core::ledger::WaitPredicate::AllOf { tokens } => format!("all of {}", tokens.len()),
-            nypi_core::ledger::WaitPredicate::AnyOf { tokens } => format!("the first of {}", tokens.len()),
             nypi_core::ledger::WaitPredicate::Schedule { id } => format!("schedule {id}"),
             nypi_core::ledger::WaitPredicate::Approval { .. } => "an approval".to_string(),
         }),
@@ -713,7 +712,8 @@ fn story_step(record: &Value, steps: &mut Vec<StoryStep>, calls: &mut HashMap<St
                         *duration_ms = inner["durationMs"].as_u64();
                     }
                 }
-                "thought" => steps.extend(super::planes::steer_step(at, &inner["thought"])),
+                // Older logs: the observer's steer as a pulse of its own (before decision D129).
+                "thought" => steps.extend(super::planes::steer_step(at, inner["thought"]["say"].as_str())),
                 "memoryValve" => {
                     let decision = &inner["decision"];
                     if decision["attached"].as_array().is_some_and(|a| !a.is_empty()) {
@@ -723,6 +723,8 @@ fn story_step(record: &Value, steps: &mut Vec<StoryStep>, calls: &mut HashMap<St
                 _ => {}
             }
         }
+        // The observer's steer, as its own audit record says it (decision D129).
+        "thinking" => steps.extend(super::planes::steer_step(at, payload["observed"]["steer"].as_str())),
         "agent" => {
             if payload["type"] != "message_end" {
                 return;
@@ -922,6 +924,7 @@ mod tests {
             spawned_by_activation: None,
             title: None,
             trace_id: None,
+            round: 0,
         }
     }
 

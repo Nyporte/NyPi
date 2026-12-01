@@ -29,22 +29,22 @@
 //!
 //! The pure parts are modules of their own (decision D124): the markers and their streaming
 //! filter (`marker`), chat's history and the conversation handed up (`history`), the turn log
-//! (`log`), and what the model reads, put into words (`render`). How a turn runs is `turn`; this
-//! module holds the handle front ends talk through and the loop that orders what comes in.
+//! (`log`), what the model reads, put into words (`render`), and what chat is doing at any moment
+//! (`state`, decision D129). How a turn runs is `turn`; this module holds the handle front ends
+//! talk through and the loop that orders what comes in.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
-use nypi_agent::{Agent, AgentConfig, AgentEvent, AgentHandle, ExecutionMode, Tool};
+use nypi_agent::{Agent, AgentConfig, AgentEvent, ExecutionMode, Tool};
 use nypi_ai::auth::resolve_model_key;
 use nypi_ai::{Message, StreamFn, ThinkingLevel};
 use tokio::sync::mpsc;
 
 use crate::inspector::Inspector;
-use crate::principal::{PrincipalHandle, Started, Stimulus, Trigger};
-use crate::pulse::{Delivery, PulseBus, PulseId, PulseKind, PulsePayload, PulseSource, Subscription};
+use crate::principal::{PrincipalHandle, Stimulus, Trigger};
+use crate::pulse::{PulseBus, PulseId};
 use crate::retry::RetryNotice;
 use crate::runtime::{RunOutcome, Runtime};
 use crate::task_pool::TaskPool;
@@ -54,12 +54,14 @@ mod history;
 mod log;
 mod marker;
 mod render;
+mod state;
 mod turn;
 
 pub use log::{SignalFired, ToolStep, TurnRecord, read_turns, turns};
 
 use history::load_history;
 use render::{BasePrompt, settled_note, user_ref};
+use state::{Live, Stop};
 use turn::LookupRequest;
 
 /// The module name on pulses chat publishes.
@@ -133,32 +135,10 @@ enum ChatInput {
     Context(Box<Message>),
 }
 
-/// What the user's side and chat's turns share (decision D82): whether a turn the user sees
-/// is running, so a message joins it, and the conversation as it stands.
-struct Live {
-    /// Held while a message is placed, so a turn that is ending cannot miss it.
-    running: Mutex<bool>,
-    agent: AgentHandle,
-    /// The messages of the conversation up to now, and those that joined the running turn.
-    conversation: Mutex<Vec<Message>>,
-    focus: Arc<Mutex<Option<crate::place::Focus>>>,
-    bus: PulseBus,
-    channel: String,
-    /// A lookup is promised or under way (decision D114): chat is still answering, but a
-    /// message stops it rather than joining it.
-    lookup: AtomicBool,
-    /// The handle of a lookup currently running, so `ChatHandle::abort` stops it too.
-    lookup_agent: Mutex<Option<AgentHandle>>,
-    /// Set by `ChatHandle::abort` while a lookup is promised or running, closing any race
-    /// before `lookup_agent` is registered.
-    lookup_aborted: AtomicBool,
-}
-
 /// Front ends talk to Lucia through this when the chat module is on.
 #[derive(Clone)]
 pub struct ChatHandle {
     inputs: mpsc::UnboundedSender<ChatInput>,
-    agent: AgentHandle,
     worker: WorkerHandle,
     pool: TaskPool,
     principal: PrincipalHandle,
@@ -178,22 +158,9 @@ impl ChatHandle {
     /// instead of waiting for a turn of its own.
     pub fn say_from(&self, text: impl Into<String>, focus: Option<crate::place::Focus>) {
         let text = text.into();
-        let running = self.live.running.lock().unwrap();
-        if *running {
-            if focus.is_some() {
-                *self.live.focus.lock().unwrap() = focus;
-            }
-            let message = Message::user_text(text.clone());
-            self.live.conversation.lock().unwrap().push(message.clone());
-            self.live.bus.publish(
-                PulseSource::user(&self.live.channel),
-                None,
-                PulsePayload::UserMessage { delivery: Delivery::Steer, text },
-            );
-            self.live.agent.steer(message);
-            return;
+        if !self.live.join(&text, focus.clone()) {
+            let _ = self.inputs.send(ChatInput::Say(text, focus));
         }
-        let _ = self.inputs.send(ChatInput::Say(text, focus));
     }
 
     /// Add `message` to chat's context without a turn: what the user's own shell command printed,
@@ -210,22 +177,16 @@ impl ChatHandle {
     /// Stop the chat turn (including any read-only lookup under way) and every working task.
     /// Returns whether a task was running.
     pub fn abort(&self) -> bool {
-        self.agent.abort();
-        if self.live.lookup.load(Ordering::SeqCst) {
-            self.live.lookup_aborted.store(true, Ordering::SeqCst);
-        }
-        if let Some(lookup) = self.live.lookup_agent.lock().unwrap().as_ref() {
-            lookup.abort();
-        }
+        self.live.abort();
         self.pool.cancel_all()
     }
 
-    /// The conversation's tasks.
     /// Whether chat is answering the user now (a stimulus being phrased is not counted).
     pub fn is_answering(&self) -> bool {
-        *self.live.running.lock().unwrap() || self.live.lookup.load(Ordering::SeqCst)
+        self.live.is_answering()
     }
 
+    /// The conversation's tasks.
     pub fn pool(&self) -> &TaskPool {
         &self.pool
     }
@@ -239,12 +200,18 @@ impl ChatHandle {
     /// before the user hears of it.
     pub fn review_pending(&self, outcome: &Result<RunOutcome, String>) -> Option<String> {
         let task = outcome.as_ref().ok()?.task.as_ref()?;
-        self.reviews.then(|| self.pool.key_of(task)).flatten()
+        (self.reviews && self.pool.knows(task)).then(|| task.0.clone())
     }
 
     pub fn worker(&self) -> &WorkerHandle {
         &self.worker
     }
+}
+
+/// Chat's side of the conversation as it was kept beside the worker's session, so a restart of the
+/// hub or a thread closed when idle does not cost the user what was said.
+fn earlier_history(paths: &crate::config::Paths, runtime: &Runtime) -> Vec<Message> {
+    load_history(&paths.home.join("chat"), &runtime.session_id())
 }
 
 /// Split the runtime into its three planes (decision D84): the runtime becomes the worker, the
@@ -266,7 +233,8 @@ pub fn start(
         thinking: ThinkingLevel::parse(&settings.chat.thinking).unwrap_or_default(),
         system_prompt: String::new(),
         tools: Vec::new(),
-        hooks: Vec::new(),
+        gates: Vec::new(),
+        observers: Vec::new(),
         turn_hooks: None,
         stream_fn: options.stream_fn.unwrap_or_else(|| runtime.agent.config.stream_fn.clone()),
         tool_execution: ExecutionMode::Sequential,
@@ -291,8 +259,9 @@ pub fn start(
         thinking: ThinkingLevel::parse(&settings.principal.thinking).unwrap_or(ThinkingLevel::High),
         system_prompt: String::new(),
         tools: Vec::new(),
-        // Its calls are judged and recorded like the worker's: a schedule's command is asked about.
-        hooks: vec![runtime.inspector() as Arc<dyn nypi_agent::ToolHooks>],
+        // Its calls are judged and scrubbed like the worker's: a schedule's command is asked about.
+        gates: vec![runtime.inspector() as Arc<dyn nypi_agent::ToolGate>],
+        observers: vec![runtime.inspector() as Arc<dyn nypi_agent::ToolObserver>],
         turn_hooks: None,
         stream_fn: options.principal_stream_fn.unwrap_or_else(|| runtime.agent.config.stream_fn.clone()),
         tool_execution: ExecutionMode::Sequential,
@@ -317,7 +286,6 @@ pub fn start(
     let channel = runtime.channel().to_string();
     let bus = runtime.pulses().clone();
     let inspector = runtime.inspector();
-    let settled = bus.subscribe(CHAT_MODULE, &[PulseKind::RunSettled]);
     let valve = runtime.valve();
     let portrait = runtime.portrait();
     let board = runtime.board_link();
@@ -330,15 +298,20 @@ pub fn start(
     let place = runtime.place().clone();
     // One scrubber for both planes, current with the store (decision D87).
     let scrubber = crate::shared::live_scrubber(&paths.home);
-    let focus: Arc<Mutex<Option<crate::place::Focus>>> = Arc::default();
+    let mut agent = Agent::new(config, earlier_history(&paths, &runtime));
+    let live = Arc::new(Live::new(agent.handle(), bus.clone(), channel.clone()));
     // What chat may read itself, and the Principal's stores, from the worker's own tools,
-    // before they move with it.
+    // before they move with it. Its reads of the devices work where the user is (D129).
     let mut reads = crate::introspect::read_only_tools(&runtime.agent.config.tools);
+    let focus_now: crate::introspect::FocusNow = {
+        let live = live.clone();
+        Arc::new(move || live.focus())
+    };
     reads.extend(crate::introspect::device_reads(
         &runtime.device_read_tools(),
         runtime.inspector(),
-        focus.clone(),
-        place.is_routed().then(|| place.here_name()).flatten(),
+        place.clone(),
+        focus_now,
     ));
     reads.extend(crate::introspect::web_reads(runtime.inspector(), scrubber.clone()));
     let store_tools: Vec<Arc<dyn Tool>> = runtime
@@ -358,19 +331,17 @@ pub fn start(
     let reviews = match settings.chat.review {
         crate::config::ReviewMode::Off => false,
         crate::config::ReviewMode::Always => true,
-        crate::config::ReviewMode::Auto => config.model.api != nypi_ai::Api::Faux,
+        crate::config::ReviewMode::Auto => agent.config.model.api != nypi_ai::Api::Faux,
     };
     let max_rounds = settings.tasks.max_review_rounds;
     // Chat's side of the conversation is kept beside the worker's session, so a restart of the
     // hub or a thread closed when idle does not cost the user what was said.
     let history_dir = paths.home.join("chat");
-    let earlier = load_history(&history_dir, &runtime.session_id());
     let mut runtime = runtime;
     runtime.set_task_owner("worker");
     let (worker, mut worker_events) = worker::spawn(runtime);
 
     let pool = TaskPool::new(worker.clone(), settings.tasks.max_concurrent, vault.clone());
-    let started: Started = Arc::default();
     let (inputs, mut inbox) = mpsc::unbounded_channel();
     let (out, events) = mpsc::unbounded_channel();
     let principal_api = principal_config.model.api;
@@ -379,7 +350,6 @@ pub fn start(
         live: Some(principal_live),
         store_tools,
         pool: pool.clone(),
-        started: started.clone(),
         stimulate: {
             let inputs = inputs.clone();
             Arc::new(move |stimulus| {
@@ -418,18 +388,6 @@ pub fn start(
         inspector: inspector.clone(),
         reads: reads_cache.clone(),
     });
-    let mut agent = Agent::new(config, earlier);
-    let live = Arc::new(Live {
-        running: Mutex::new(false),
-        agent: agent.handle(),
-        conversation: Mutex::default(),
-        focus: focus.clone(),
-        bus: bus.clone(),
-        channel: channel.clone(),
-        lookup: AtomicBool::new(false),
-        lookup_agent: Mutex::default(),
-        lookup_aborted: AtomicBool::new(false),
-    });
     // The first reply has no tools (decision D114); the lookup has every read.
     let mut lookup_tools: Vec<Arc<dyn Tool>> = crate::observe::tools(crate::observe::Sources {
         pool: pool.clone(),
@@ -445,7 +403,6 @@ pub fn start(
     lookup_tools.extend(reads);
     let handle = ChatHandle {
         inputs: inputs.clone(),
-        agent: agent.handle(),
         worker: worker.clone(),
         pool: pool.clone(),
         principal: principal.clone(),
@@ -454,21 +411,20 @@ pub fn start(
     };
 
     // Every event of the tasks goes on to whoever draws them. A settlement of a task the pool
-    // started is the Principal's to review (P1), or, without reviews, the end of that task.
+    // started is the Principal's to review (P1), or, without reviews, the end of that task; what
+    // the conversation's own worker ran (a schedule's prompt, a resume) the user saw, and its
+    // result joins chat's context (decision D129).
     let forward = out.clone();
     tokio::spawn({
         let (pool, principal, inputs) = (pool.clone(), principal.clone(), inputs.clone());
         async move {
             while let Some(event) = worker_events.recv().await {
-                let (review, beside) = match &event {
-                    WorkerEvent::Settled { outcome, .. } => {
-                        (pool.own_task().and_then(|task| pool.settled(&task, outcome)), false)
+                let (review, note) = match &event {
+                    WorkerEvent::Settled { task: Some(task), outcome, .. } => (pool.settled(task, outcome), None),
+                    WorkerEvent::Settled { task: None, outcome: Ok(outcome), .. } => {
+                        (None, Some(settled_note(&outcome.status, &outcome.answer)))
                     }
-                    WorkerEvent::Beside { task, event } => match &**event {
-                        WorkerEvent::Settled { outcome, .. } => (pool.settled(task, outcome), true),
-                        _ => (None, false),
-                    },
-                    _ => (None, false),
+                    _ => (None, None),
                 };
                 if forward.send(ModuleEvent::Worker(event)).is_err() {
                     break;
@@ -478,15 +434,16 @@ pub fn start(
                         principal.wake(Trigger::settled(&review));
                     }
                     Some(review) => {
-                        // A task beside the conversation settles on a bus thread of its own, out
-                        // of chat's hearing: its result reaches chat's context from here.
-                        if beside {
-                            let note = settled_note(&review.settlement.status, &review.settlement.answer);
-                            let _ = inputs.send(ChatInput::Context(Box::new(note)));
-                        }
-                        pool.release(&review.task)
+                        // A task settles on a bus thread of its own, out of chat's hearing: its
+                        // result reaches chat's context from here.
+                        let note = settled_note(&review.settlement.status, &review.settlement.answer);
+                        let _ = inputs.send(ChatInput::Context(Box::new(note)));
+                        pool.release(&review.task.0)
                     }
                     None => {}
+                }
+                if let Some(note) = note {
+                    let _ = inputs.send(ChatInput::Context(Box::new(note)));
                 }
             }
         }
@@ -502,7 +459,6 @@ pub fn start(
         channel,
         bus,
         inspector,
-        settled,
         worker,
         cause: Arc::default(),
         out,
@@ -512,16 +468,12 @@ pub fn start(
         retry: settings.retry.clone(),
         history_dir,
         pool,
-        started,
-        reviews,
-        focus,
         live,
         principal,
         place,
         paths,
         scrubber,
         board,
-        preempted: Arc::default(),
         live_settings,
         live_cursor: Default::default(),
         models,
@@ -550,7 +502,7 @@ pub fn start(
                             texts.push(text);
                             focus = more.or(focus);
                         }
-                        *module.focus.lock().unwrap() = focus;
+                        module.live.set_focus(focus);
                         let left = module.turn(&mut agent, &texts.join("\n\n")).await;
                         // What joined the answer too late for it is the next turn.
                         for text in left.into_iter().rev() {
@@ -564,9 +516,9 @@ pub fn start(
                             }
                             let superseded =
                                 pending.iter().any(|input| matches!(input, ChatInput::Say(..) | ChatInput::Reset));
-                            let aborted = module.live.lookup_aborted.swap(false, Ordering::SeqCst);
+                            let aborted = module.live.stopped() == Some(Stop::Abort);
                             if superseded || aborted {
-                                module.live.lookup.store(false, Ordering::SeqCst);
+                                module.live.finish();
                                 if aborted && !superseded {
                                     let _ = module.out.send(ModuleEvent::Replied {
                                         text: String::new(),
@@ -634,16 +586,19 @@ async fn convey_unseen(
     pending: &mut VecDeque<ChatInput>,
     open: &mut bool,
 ) -> Option<Stimulus> {
-    let (preempted, abort) = (module.preempted.clone(), agent.handle());
-    preempted.store(false, Ordering::SeqCst);
+    let (live, abort) = (module.live.clone(), agent.handle());
+    live.begin_convey();
     let turn = module.convey(agent, stimulus);
     tokio::pin!(turn);
     loop {
         tokio::select! {
-            again = &mut turn => return again,
+            again = &mut turn => {
+                live.finish();
+                return again;
+            }
             input = inbox.recv(), if *open => match input {
                 Some(input) => {
-                    if matches!(input, ChatInput::Say(..)) && !preempted.swap(true, Ordering::SeqCst) {
+                    if matches!(input, ChatInput::Say(..)) && live.stop_unseen() {
                         abort.abort();
                     }
                     pending.push_back(input);
@@ -665,21 +620,10 @@ async fn investigate_unseen(
     pending: &mut VecDeque<ChatInput>,
     open: &mut bool,
 ) {
-    struct ClearLookup<'a>(&'a Mutex<Option<AgentHandle>>);
-    impl Drop for ClearLookup<'_> {
-        fn drop(&mut self) {
-            *self.0.lock().unwrap() = None;
-        }
-    }
-
-    let preempted = module.preempted.clone();
-    preempted.store(false, Ordering::SeqCst);
     let mut lookup = module.lookup_agent(agent);
     let abort = lookup.handle();
     let live = module.live.clone();
-    *live.lookup_agent.lock().unwrap() = Some(abort.clone());
-    let _clear = ClearLookup(&live.lookup_agent);
-    if live.lookup_aborted.load(Ordering::SeqCst) {
+    if live.lookup_runs(abort.clone()) {
         abort.abort();
     }
     let run = module.investigate(agent, &mut lookup, request);
@@ -689,9 +633,7 @@ async fn investigate_unseen(
             () = &mut run => return,
             input = inbox.recv(), if *open => match input {
                 Some(input) => {
-                    if matches!(input, ChatInput::Say(..) | ChatInput::Reset)
-                        && !preempted.swap(true, Ordering::SeqCst)
-                    {
+                    if matches!(input, ChatInput::Say(..) | ChatInput::Reset) && live.stop_unseen() {
                         abort.abort();
                     }
                     pending.push_back(input);
@@ -711,7 +653,6 @@ struct Module {
     channel: String,
     bus: PulseBus,
     inspector: Arc<Inspector>,
-    settled: Subscription,
     worker: WorkerHandle,
     cause: Arc<Mutex<Option<PulseId>>>,
     out: mpsc::UnboundedSender<ModuleEvent>,
@@ -724,11 +665,7 @@ struct Module {
     /// Where chat's history is kept, one file per worker session.
     history_dir: std::path::PathBuf,
     pool: TaskPool,
-    /// The pulses of the runs the Principal started: their settlements are reviewed, not noted.
-    started: Started,
-    reviews: bool,
-    /// Where the user was when they said the message being answered.
-    focus: Arc<Mutex<Option<crate::place::Focus>>>,
+    /// What chat is doing, shared with the user's side, and where the user was (decision D129).
     live: Arc<Live>,
     principal: PrincipalHandle,
     place: Arc<crate::place::Place>,
@@ -736,8 +673,6 @@ struct Module {
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     /// Where chat says what it is doing while a turn is in flight (decision D88).
     board: Option<Arc<crate::board_link::BoardLink>>,
-    /// Set when a user message stopped the unseen turn under way.
-    preempted: Arc<AtomicBool>,
     live_settings: Arc<crate::live_settings::LiveSettings>,
     live_cursor: crate::live_settings::LiveCursor,
     models: nypi_ai::models::ModelRegistry,

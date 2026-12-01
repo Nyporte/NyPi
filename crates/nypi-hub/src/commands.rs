@@ -70,9 +70,14 @@ pub fn join_command(paths: &Paths, line: &str) -> Option<String> {
     })
 }
 
-pub async fn run_command(runtime: &mut Runtime, line: &str) -> (String, CommandResult) {
+/// Run a slash command or the user's own `!` command, from an interface at `focus`.
+pub async fn run_command(
+    runtime: &mut Runtime,
+    line: &str,
+    focus: Option<nypi_core::place::Focus>,
+) -> (String, CommandResult) {
     if let Some(command) = line.strip_prefix('!') {
-        let (text, context) = user_bash(runtime, command).await;
+        let (text, context) = user_bash(runtime, command, focus).await;
         return (text, CommandResult::Ran(context.map(Box::new)));
     }
     let (name, arg) = match line.split_once(char::is_whitespace) {
@@ -252,7 +257,11 @@ pub fn print_sessions(paths: &Paths, cwd: &Path, limit: usize) {
 
 /// The user's own shell command, as Pi's `!command`, or `!!command` to keep its output from the
 /// model (decision D54). The agent's abort stops it.
-async fn user_bash(runtime: &mut Runtime, command: &str) -> (String, Option<nypi_ai::Message>) {
+async fn user_bash(
+    runtime: &mut Runtime,
+    command: &str,
+    focus: Option<nypi_core::place::Focus>,
+) -> (String, Option<nypi_ai::Message>) {
     let (exclude, command) = match command.strip_prefix('!') {
         Some(rest) => (true, rest.trim()),
         None => (false, command.trim()),
@@ -260,8 +269,8 @@ async fn user_bash(runtime: &mut Runtime, command: &str) -> (String, Option<nypi
     if command.is_empty() {
         return ("Usage: !command, or !!command to keep the output from the model".into(), None);
     }
-    let cancel = runtime.agent.new_abort_scope();
-    match runtime.run_user_bash(command, exclude, cancel).await {
+    let cancel = runtime.agent.handle().begin_scope();
+    match runtime.run_user_bash(command, exclude, focus, cancel).await {
         Ok(run) => {
             let context = run.context_message();
             let mut text = if run.output.is_empty() { "(no output)".to_string() } else { run.output };
@@ -303,12 +312,12 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let (text, result) = run_command(&mut runtime, "!echo shown; exit 4").await;
+        let (text, result) = run_command(&mut runtime, "!echo shown; exit 4", None).await;
         assert_eq!(text, "shown\n[exit code 4]");
         assert!(matches!(result, CommandResult::Ran(Some(_))));
-        let (text, _) = run_command(&mut runtime, "!! echo private").await;
+        let (text, _) = run_command(&mut runtime, "!! echo private", None).await;
         assert_eq!(text, "private\n[kept from the model]");
-        assert!(run_command(&mut runtime, "!").await.0.starts_with("Usage"));
+        assert!(run_command(&mut runtime, "!", None).await.0.starts_with("Usage"));
 
         let users: Vec<String> = runtime
             .agent
@@ -340,11 +349,13 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(run_command(&mut runtime, "/rate g").await.0.starts_with("Nothing in this session has finished yet"));
+        assert!(
+            run_command(&mut runtime, "/rate g", None).await.0.starts_with("Nothing in this session has finished yet")
+        );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let task = runtime.prompt("book the room", &tx).await.unwrap().task.unwrap();
 
-        let (text, result) = run_command(&mut runtime, "/rate w it booked the wrong day").await;
+        let (text, result) = run_command(&mut runtime, "/rate w it booked the wrong day", None).await;
         assert_eq!(text, format!("Rated {task} wrong: book the room"));
         assert!(matches!(result, CommandResult::Handled));
         let rating = runtime.ledger().get(&task).unwrap().rating.unwrap();

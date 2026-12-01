@@ -30,7 +30,7 @@ use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
 use nypi_core::ledger::{TaskId, process_alive};
 use nypi_core::place::DeviceFolder;
-use nypi_core::pulse::{PulseBus, PulseKind, PulsePayload};
+use nypi_core::pulse::PulseBus;
 use nypi_core::runtime::{Job, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1454,20 +1454,23 @@ pub(crate) mod tests {
         pumping.abort();
     }
 
+    /// A delegation is one call that waits for the specialist's report (decision D129): the
+    /// conversation's run settles once, with the report reviewed, and the specialist's task is
+    /// its child in the ledger.
     #[tokio::test]
-    async fn a_specialist_works_in_the_background_and_the_conversation_reviews_its_report_later() {
+    async fn a_specialists_report_comes_back_in_the_call_that_delegated() {
         use nypi_core::ledger::{Ledger, TaskState};
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
-        let dir = nypi_core::specialist::create(&paths, "builder", nypi_core::specialist::Template::Native).unwrap();
+        let dir = nypi_core::specialist::create(&paths, "builder").unwrap();
         std::fs::write(
             dir.join("profile.json"),
-            r#"{"kind":"external","description":"Builds things.","command":["sh","-c","cat >/dev/null; sleep 0.3; echo 'Done: the build passed.'"],"stdin":"{task}"}"#,
+            r#"{"kind":"native","description":"Builds things.","model":"faux/faux-1"}"#,
         )
         .unwrap();
         let faux = FauxProvider::new(vec![
             FauxResponse::tool_call("d1", "delegate", json!({ "specialist": "builder", "task": "Build the site." })),
-            FauxResponse::text("The builder is on it.\n\nContinuing: the builder is building the site."),
+            FauxResponse::text("Built.\n\nDone: the build passed."),
             FauxResponse::text("The builder reports that the build passed.\n\nDone: the site is built."),
         ]);
         let socket = home.path().join("d.sock");
@@ -1477,32 +1480,15 @@ pub(crate) mod tests {
         let mut terminal = Client::attach(&socket).await;
         terminal.next_of("daemon_hello").await;
 
-        // The run that delegates ends at once: the conversation is free while the specialist works.
         terminal.send(json!({ "id": "a", "type": "prompt", "message": "build the site" })).await;
-        let first = terminal.next_of("agent_settled").await;
-        assert_eq!(first["status"]["kind"], "continuing", "{first}");
+        let settled = terminal.next_of("agent_settled").await;
+        assert_eq!(settled["status"]["text"], "the site is built.", "{settled}");
         let ledger = Ledger::new(paths.ledger());
-        let parent = TaskId(first["task"].as_str().unwrap().to_string());
-        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Waiting);
-
-        // The report comes back by itself, as a task of its own that the agent reviews.
-        let second = terminal.next_of("agent_settled").await;
-        assert_eq!(second["status"]["text"], "the site is built.", "{second}");
-        let review = ledger.get(&TaskId(second["task"].as_str().unwrap().to_string())).unwrap();
-        assert_eq!((review.origin.as_str(), review.state), ("report", TaskState::Done));
-        let requests = faux.requests();
-        assert_eq!(requests.len(), 3);
-        let Some(nypi_ai::Message::User(report)) = requests[2].messages.last() else { panic!("no report") };
-        let report = nypi_ai::text_of(&report.content);
-        assert!(report.starts_with("The specialist builder you started in the background (d-"), "{report}");
-        assert!(report.contains("Done: the build passed."), "{report}");
-
-        // The task that waited is closed by the watchdog: the review reported for it.
-        let round = crate::watchdog::run_once(&paths, &Default::default()).await;
-        assert!(round.reports.is_empty(), "{:?}", round.reports);
-        let waited = ledger.get(&parent).unwrap();
-        assert_eq!(waited.state, TaskState::Done);
-        assert!(waited.note.starts_with("continued when its specialists reported (d-"), "{}", waited.note);
+        let parent = TaskId(settled["task"].as_str().unwrap().to_string());
+        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Done);
+        let child = ledger.load().into_values().find(|task| task.owner == "builder").expect("the specialist's task");
+        assert_eq!((child.parent.as_ref(), child.state), (Some(&parent), TaskState::Done));
+        assert_eq!(faux.requests().len(), 3);
 
         shutdown.cancel();
         daemon.await.unwrap();

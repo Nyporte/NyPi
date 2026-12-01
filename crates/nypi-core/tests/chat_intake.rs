@@ -588,9 +588,7 @@ async fn a_message_sent_while_chat_answers_joins_the_answer_and_the_signal() {
     // The Principal, and through it the task (in a runtime of its own, decision D104), was
     // handed the second half too.
     loop {
-        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = next(&mut events).await
-            && matches!(*event, WorkerEvent::Settled { .. })
-        {
+        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), .. }) = next(&mut events).await {
             break;
         }
     }
@@ -611,13 +609,17 @@ async fn settled(events: &mut mpsc::UnboundedReceiver<WorkerEvent>) {
     }
 }
 
+/// Every task of the pool runs in a runtime and a session of its own (decisions D104, D129):
+/// one project's transcript never leads another's, and the conversation's own session never
+/// moves under chat.
 #[tokio::test]
-async fn the_conversations_worker_begins_afresh_for_another_project_and_not_for_the_same() {
+async fn every_task_of_the_pool_runs_in_a_session_of_its_own() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (alpha, beta) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     settings(home.path(), json!({ "sandbox": "off" }));
     let worker_model = FauxProvider::answering(|_| Some(FauxResponse::text("Done: done.")));
     let (worker, mut events) = nypi_core::worker::spawn(runtime(home.path(), work.path(), &worker_model));
+    let conversation = worker.session_id();
     let pool = TaskPool::new(worker.clone(), 4, None);
     let source = || PulseSource::module("test");
     let run = async |pool: &TaskPool, events: &mut mpsc::UnboundedReceiver<WorkerEvent>, brief: TaskBrief| {
@@ -625,16 +627,13 @@ async fn the_conversations_worker_begins_afresh_for_another_project_and_not_for_
         settled(events).await;
     };
     run(&pool, &mut events, brief("alpha instruction", alpha.path())).await;
-    let first_session = worker.session_id();
     run(&pool, &mut events, brief("beta instruction", beta.path())).await;
-    let second_session = worker.session_id();
-    run(&pool, &mut events, brief("beta follow-up", beta.path())).await;
     let requests = worker_model.requests();
     let text = |n: usize| format!("{:?}", requests[n].messages);
-    assert!(!text(1).contains("alpha instruction"), "another project's transcript stays behind");
-    assert!(text(2).contains("beta instruction"), "the same project keeps its context");
-    assert_ne!(first_session, second_session);
-    assert_eq!(worker.session_id(), second_session);
+    assert!(text(0).contains("alpha instruction"));
+    assert!(!text(1).contains("alpha instruction"), "another task's transcript stays behind");
+    assert_eq!(worker.session_id(), conversation, "the conversation's own session never moves");
+    assert!(worker.current().is_none(), "the conversation's own worker ran none of them");
 }
 
 #[tokio::test]
@@ -658,12 +657,12 @@ async fn starting_a_task_beside_another_does_not_wait_for_its_mcp_servers() {
     });
     let (worker, _events) = nypi_core::worker::spawn(runtime(home.path(), work.path(), &worker_model));
     let pool = TaskPool::new(worker.clone(), 4, None);
-    let first = TaskBrief { instruction: "the first".into(), ..Default::default() };
-    assert!(!pool.start(first, PulseSource::module("test"), None).await.unwrap().beside);
     let started = Instant::now();
+    let first = TaskBrief { instruction: "the first".into(), ..Default::default() };
+    pool.start(first, PulseSource::module("test"), None).await.unwrap();
     let second = TaskBrief { instruction: "the second".into(), ..Default::default() };
-    let begun = pool.start(second, PulseSource::module("test"), None).await.unwrap();
-    assert!(begun.beside);
+    pool.start(second, PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(pool.running(), 2);
     assert!(started.elapsed() < Duration::from_secs(5), "waited {:?} for the MCP server", started.elapsed());
     pool.cancel_all();
 }

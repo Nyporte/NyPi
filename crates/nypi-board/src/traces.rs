@@ -837,7 +837,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 .trigger
                 .as_ref()
                 .and_then(|trigger| {
-                    trigger.settled_tasks().into_iter().find(|settled| settled.ledger_task == task.id.0)
+                    trigger.settled_tasks().into_iter().find(|settled| settled.ledger_id() == task.id.0)
                 })
                 .map_or_else(|| task.id.0.clone(), |settled| settled.task.clone());
             let accepted = !sent_back.contains(&key);
@@ -1346,7 +1346,7 @@ pub(super) mod fixture {
     pub fn settled(task: &str) -> Trigger {
         Trigger::TaskSettled(Box::new(Settled {
             task: task.into(),
-            ledger_task: task.into(),
+            ledger_task: None,
             round: 0,
             workspace: None,
             brief: Default::default(),

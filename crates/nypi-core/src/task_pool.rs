@@ -5,22 +5,21 @@
 //! `findings.md`), which the working agent sees on every turn, so its notes outlive any
 //! compaction; a quick lookup gets none and leaves nothing in the vault (decision D105).
 //!
-//! A task the Principal starts always gets a runtime of its own beside the conversation's (the
-//! same home, folder, model, and tools; a new session and a bus thread of its own, decision
-//! D104), so it begins with a clean transcript and the conversation's own session never moves
-//! under chat. Other callers' first task runs in the conversation's own worker, which keeps the
-//! conversation's working context, and one started while that is busy goes beside it; up to
-//! `tasks.maxConcurrent` work at once. A task that settled stays in the pool until the
-//! principal has reviewed it, so a report that falls short can be sent back to the agent that
-//! wrote it, with its context intact (`continue_task`).
+//! Every task gets a runtime of its own beside the conversation's (the same home, folder, model,
+//! and tools; a new session and a bus thread of its own, decision D104), so it begins with a
+//! clean transcript and the conversation's own session never moves under chat; up to
+//! `tasks.maxConcurrent` work at once, besides what the conversation's own worker runs (a
+//! schedule's prompt, a resume). A task that settled stays in the pool until the principal has
+//! reviewed it, so a report that falls short can be sent back to the agent that wrote it, with
+//! its context intact (`continue_task`): the same task, under the same id, round after round
+//! (decision D129). A brief may name a native specialist (principle B2): its runtime is then the
+//! specialist's, with its model, tools, instructions, and experience.
 //!
 //! A brief may be a topic (decision D82): a one-line anchor, with what the user said in the
 //! conversation attached verbatim by the harness instead of retold by the principal. A worker
 //! may still add what counts as done to the workspace's `brief.md`, and the principal reviews
-//! against the brief as it reads then. A runtime beside the conversation's
-//! connects its MCP servers in its own task, so starting a task never waits on them; and the
-//! conversation's own worker begins a fresh session when a task is for another place than its
-//! last one, so one project's transcript does not lead the next astray.
+//! against the brief as it reads then. A runtime beside the conversation's connects its MCP
+//! servers in its own task, so starting a task never waits on them.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -31,9 +30,13 @@ use crate::config::{TaskSettings, WorkerRunner};
 use crate::ledger::{self, TaskId};
 use crate::place::Focus;
 use crate::pulse::{Delivery, PulseId, PulseSource};
-use crate::runtime::{RunOutcome, Runtime};
+use crate::runtime::{RunOutcome, RunRequest, RunThinking, Runtime};
 use crate::status::{RunStatus, StatusKind};
-use crate::worker::{RunSetup, WorkerEvent, WorkerHandle};
+use crate::worker::WorkerHandle;
+
+/// The most a lean task's run thinks when the Principal chose no level (decision D113): a
+/// two-command lookup does not need the settings' default effort to summarize what it read.
+pub const LEAN_THINKING: nypi_ai::ThinkingLevel = nypi_ai::ThinkingLevel::Low;
 
 /// A task's contract, as the principal writes it when handing the task over.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -77,6 +80,10 @@ pub struct TaskBrief {
     /// the settings' level without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<nypi_ai::ThinkingLevel>,
+    /// The native specialist whose runtime carries it out (principle B2, decision D129): its
+    /// model, tools, instructions, and experience. NyPi's own worker without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specialist: Option<String>,
 }
 
 /// When a settled task is reviewed (decision D87).
@@ -126,20 +133,29 @@ impl TaskBrief {
         self.review_policy == ReviewPolicy::Direct && self.workspace == Some(false)
     }
 
-    /// What a run of this task starts with besides its text.
-    fn run_setup(&self, id: TaskId, workspace: Option<String>) -> RunSetup {
-        RunSetup {
-            id: Some(id),
+    /// What round `round` of this task, under `id`, is run as.
+    fn request(&self, id: TaskId, workspace: Option<String>, round: u32) -> RunRequest {
+        RunRequest {
+            task: Some(id),
+            round,
+            title: Some(self.name()),
             workspace,
             focus: self.place.clone(),
-            fresh_session: false,
             goal: self.goal.clone(),
             activation: self.spawned_by_activation.clone(),
             trace_id: self.trace_id.clone(),
-            thinking: self.thinking,
-            lean: self.is_lean(),
-            title: Some(self.name()),
+            thinking: self.run_thinking(),
             origin: None,
+        }
+    }
+
+    /// How its run sets its thinking level (decision D113): the level chosen, else at most
+    /// `LEAN_THINKING` for a quick lookup, else the settings'.
+    pub fn run_thinking(&self) -> Option<RunThinking> {
+        match (self.thinking, self.is_lean()) {
+            (Some(level), _) => Some(RunThinking::Set(level)),
+            (None, true) => Some(RunThinking::AtMost(LEAN_THINKING)),
+            (None, false) => None,
         }
     }
 
@@ -253,24 +269,16 @@ impl Settlement {
     }
 }
 
-enum Lane {
-    /// The conversation's own worker.
-    Own,
-    /// A runtime of the task's own, beside it.
-    Beside(WorkerHandle),
-}
-
 struct Run {
     brief: TaskBrief,
     /// What carries it out: `Native`, or the ACP agent by name.
     runner: WorkerRunner,
     workspace: Option<String>,
-    lane: Lane,
-    /// The ledger task of the run under way or last ended (a continuation is a task of its own).
-    current: TaskId,
+    /// The worker of its own runtime, beside the conversation's.
+    worker: WorkerHandle,
     /// Times the principal sent it back.
     round: u32,
-    /// The pulse that started the run under way or last ended.
+    /// The pulse that started the round under way or last ended.
     pulse: PulseId,
     settled: Option<Settlement>,
 }
@@ -278,11 +286,10 @@ struct Run {
 /// What `start` gives back.
 #[derive(Clone, Debug)]
 pub struct Started {
+    /// Its one id, in the pool and the ledger, every round (decision D129).
     pub task: TaskId,
     pub workspace: Option<String>,
     pub pulse: PulseId,
-    /// Whether it runs in a runtime of its own beside the conversation's worker.
-    pub beside: bool,
     /// What carries it out: `Native`, or an ACP agent.
     pub runner: WorkerRunner,
 }
@@ -305,10 +312,7 @@ struct Inner {
     own: WorkerHandle,
     max: usize,
     vault: Option<Arc<nypi_vault::store::VaultStore>>,
-    runs: Mutex<BTreeMap<String, Run>>,
-    /// Where the last task the pool ran on the conversation's own worker worked; None before
-    /// the first (what the worker held then is the conversation's own).
-    own_place: Mutex<Option<Option<Focus>>>,
+    runs: Mutex<BTreeMap<TaskId, Run>>,
 }
 
 #[derive(Clone)]
@@ -318,7 +322,7 @@ impl TaskPool {
     /// The pool of the conversation whose own worker is `own`. `max` tasks run at once; `vault`
     /// is where workspaces are made, when the conversation has one.
     pub fn new(own: WorkerHandle, max: usize, vault: Option<Arc<nypi_vault::store::VaultStore>>) -> TaskPool {
-        TaskPool(Arc::new(Inner { own, max: max.max(1), vault, runs: Mutex::default(), own_place: Mutex::default() }))
+        TaskPool(Arc::new(Inner { own, max: max.max(1), vault, runs: Mutex::default() }))
     }
 
     /// The conversation's own worker.
@@ -326,33 +330,22 @@ impl TaskPool {
         &self.0.own
     }
 
-    fn lane<'a>(&'a self, run: &'a Run) -> &'a WorkerHandle {
-        match &run.lane {
-            Lane::Own => &self.0.own,
-            Lane::Beside(worker) => worker,
-        }
-    }
-
-    /// Tasks working now.
     /// The approvals waiting for the user now (decision D114): the conversation's own worker's
-    /// (no task) and each task's beside it, by the task's key.
+    /// (no task) and each task's, by its id.
     pub fn waiting_approvals(&self) -> Vec<(Option<String>, crate::inspector::ApprovalEvent)> {
         let mut waiting: Vec<_> = self.0.own.inspector().waiting_approvals().into_iter().map(|a| (None, a)).collect();
         let runs = self.0.runs.lock().unwrap();
-        for (key, run) in runs.iter() {
-            if let Lane::Beside(worker) = &run.lane {
-                waiting.extend(worker.inspector().waiting_approvals().into_iter().map(|a| (Some(key.clone()), a)));
-            }
+        for (task, run) in runs.iter() {
+            waiting.extend(run.worker.inspector().waiting_approvals().into_iter().map(|a| (Some(task.0.clone()), a)));
         }
         waiting
     }
 
+    /// Tasks working now, with the conversation's own worker when it runs something.
     pub fn running(&self) -> usize {
         let runs = self.0.runs.lock().unwrap();
         let tracked = runs.values().filter(|run| run.settled.is_none()).count();
-        // The own worker may be on work the pool did not start (a schedule's prompt, a resume).
-        let own_tracked = runs.values().any(|run| run.settled.is_none() && matches!(run.lane, Lane::Own));
-        tracked + usize::from(self.0.own.current().is_some() && !own_tracked)
+        tracked + usize::from(self.0.own.current().is_some())
     }
 
     /// Make the task's workspace in the vault: `10-workspaces/YYMMDD-<slug>/` with the brief and
@@ -375,9 +368,8 @@ impl TaskPool {
         Some(path)
     }
 
-    /// Hand a task over. It runs in the conversation's own worker when that is free, and
-    /// otherwise in a runtime of its own beside it; refused when `tasks.maxConcurrent` are
-    /// already working.
+    /// Hand a task over, in a runtime of its own beside the conversation's; refused when
+    /// `tasks.maxConcurrent` are already working.
     pub async fn start(
         &self,
         brief: TaskBrief,
@@ -397,6 +389,10 @@ impl TaskPool {
         let task = ledger::new_task_id();
         let settings = self.0.own.settings_now().tasks;
         let mut runner = self.route(&brief, &settings)?;
+        let specialist = match &brief.specialist {
+            Some(name) => Some(self.specialist(name)?),
+            None => None,
+        };
         // A workspace is the principal's choice (decision D105); without one stated, a brief
         // that says what counts as done is worth one. A quick lookup leaves nothing in the vault.
         let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
@@ -430,38 +426,38 @@ impl TaskPool {
             WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
             _ => brief.for_worker_with(workspace.as_deref(), &prompts),
         };
-        let mut setup = brief.run_setup(task.clone(), workspace.clone());
-        // The Principal's tasks are unrelated to one another and to the conversation: each starts
-        // afresh beside it (decision D104), never inheriting another task's transcript.
-        let own_free = brief.spawned_by_activation.is_none() && self.0.own.current().is_none();
-        let (lane, pulse) = if let Some(worker) = acp_worker {
-            let pulse = worker.start_with(&text, source, cause, setup)?;
-            (Lane::Beside(worker), pulse)
-        } else if own_free {
-            // Another place than the last task's: what the worker held is another project's.
-            let mut last = self.0.own_place.lock().unwrap();
-            setup.fresh_session = last.as_ref().is_some_and(|before| *before != brief.place);
-            *last = Some(brief.place.clone());
-            drop(last);
-            (Lane::Own, self.0.own.start_with(&text, source, cause, setup)?)
-        } else {
-            let worker = self.beside(&task).await?;
-            let pulse = worker.start_with(&text, source, cause, setup)?;
-            (Lane::Beside(worker), pulse)
+        let worker = match acp_worker {
+            Some(worker) => worker,
+            None => self.beside(&task, specialist.as_ref()).await?,
         };
-        let beside = matches!(lane, Lane::Beside(_));
+        let request = self.request(&brief, task.clone(), workspace.clone(), 0);
+        let pulse = worker.start_with(&text, source, cause, request)?;
         let run = Run {
             runner: runner.clone(),
             brief,
             workspace: workspace.clone(),
-            lane,
-            current: task.clone(),
+            worker,
             round: 0,
             pulse: pulse.clone(),
             settled: None,
         };
-        self.0.runs.lock().unwrap().insert(task.0.clone(), run);
-        Ok(Started { task, workspace, pulse, beside, runner })
+        self.0.runs.lock().unwrap().insert(task.clone(), run);
+        Ok(Started { task, workspace, pulse, runner })
+    }
+
+    /// What round `round` of a task is run as: its runs come from where the conversation's do
+    /// (the ledger's origin).
+    fn request(&self, brief: &TaskBrief, id: TaskId, workspace: Option<String>, round: u32) -> RunRequest {
+        RunRequest { origin: Some(self.0.own.origin().to_string()), ..brief.request(id, workspace, round) }
+    }
+
+    /// The native specialist named `name` (principle B2), as the conversation's folder knows it.
+    fn specialist(&self, name: &str) -> Result<crate::specialist::Specialist, String> {
+        let paths = self.0.own.paths();
+        let specialist =
+            crate::specialist::find(&paths, &self.0.own.cwd(), name).map_err(|error| format!("{error:#}"))?;
+        specialist.native().map_err(|error| format!("{error:#}"))?;
+        Ok(specialist)
     }
 
     /// What carries a task out (decision D109): NyPi's own worker for another device, else the
@@ -469,6 +465,15 @@ impl TaskPool {
     /// cannot is passed over for NyPi's own worker, with a warning the first time, unless the
     /// brief named it and it is set not to fall back.
     fn route(&self, brief: &TaskBrief, settings: &TaskSettings) -> Result<WorkerRunner, String> {
+        if brief.specialist.is_some() {
+            if let WorkerRunner::Acp(agent) = &brief.runner {
+                return Err(format!(
+                    "a task cannot name both a specialist and the coding agent {agent}; leave runner at auto or \
+                     native for a specialist"
+                ));
+            }
+            return Ok(WorkerRunner::Native);
+        }
         let wanted = match &brief.runner {
             WorkerRunner::Auto => settings.default_runner.clone(),
             named => named.clone(),
@@ -567,29 +572,56 @@ impl TaskPool {
     ) -> Result<(WorkerHandle, Option<String>), String> {
         // Its runtime is fitted for the agent (decision D124): what the task's fabric offers,
         // the conversation's model catalog, and none of the hub's MCP servers (decision D111).
-        let mut runtime = self.runtime_for(task, crate::runtime::Engine::Acp)?;
-        runtime.set_focus(brief.place.clone());
-        let acp = runtime.use_acp_agent(agent, Some(task))?;
+        let options = crate::runtime::RuntimeOptions {
+            engine: crate::runtime::Engine::Acp,
+            ..self.0.own.beside(&format!("task:{task}"))
+        };
+        let mut runtime = self.runtime_for(options, "worker")?;
+        let acp = runtime.use_acp_agent(agent, Some(task), brief.place.clone())?;
         acp.connect().await?;
         let note = acp.fabric_note().map(str::to_string);
         Ok((self.spawn_beside(runtime, task), note))
     }
 
-    /// A worker of the task's own: a runtime like the conversation's, asking the same approver
-    /// and raising its alerts in the same place, its events passed on marked with the task.
-    async fn beside(&self, task: &TaskId) -> Result<WorkerHandle, String> {
-        let runtime = self.runtime_for(task, crate::runtime::Engine::Model)?;
+    /// A worker of the task's own: a runtime like the conversation's, or the specialist's the
+    /// brief names, asking the same approver and raising its alerts in the same place, its
+    /// events passed on marked with the task.
+    async fn beside(
+        &self,
+        task: &TaskId,
+        specialist: Option<&crate::specialist::Specialist>,
+    ) -> Result<WorkerHandle, String> {
+        let own = self.0.own.beside(&format!("task:{task}"));
+        let (options, owner) = match specialist {
+            Some(specialist) => {
+                let options = specialist.native_options(&own.cwd, None).map_err(|error| format!("{error:#}"))?;
+                let options = crate::runtime::RuntimeOptions {
+                    paths: own.paths.clone(),
+                    pulses: own.pulses.clone(),
+                    stream_fn: own.stream_fn.clone(),
+                    extra_model: own.extra_model.clone(),
+                    devices: own.devices.clone(),
+                    live_settings: own.live_settings.clone(),
+                    handing_over: own.handing_over.clone(),
+                    harness_host: own.harness_host.clone(),
+                    registry: own.registry.clone(),
+                    session: crate::runtime::SessionMode::New,
+                    model: options.model.clone().or(own.model.clone()),
+                    ..options
+                };
+                (options, specialist.name.clone())
+            }
+            None => (own, "worker".to_string()),
+        };
+        let runtime = self.runtime_for(options, &owner)?;
         Ok(self.spawn_beside(runtime, task))
     }
 
-    fn runtime_for(&self, task: &TaskId, engine: crate::runtime::Engine) -> Result<Runtime, String> {
+    fn runtime_for(&self, options: crate::runtime::RuntimeOptions, owner: &str) -> Result<Runtime, String> {
         let own = &self.0.own;
-        let options = crate::runtime::RuntimeOptions { engine, ..own.beside(&format!("task:{task}")) };
         let mut runtime =
             Runtime::new(options).map_err(|error| format!("a runtime for the task could not be made: {error:#}"))?;
-        runtime.set_task_owner("worker");
-        // Its runs come from where the conversation's do (the ledger's origin).
-        runtime.set_origin(own.origin());
+        runtime.set_task_owner(owner);
         if let Some(approver) = own.inspector().approver() {
             runtime.inspector().set_approver(approver);
         }
@@ -609,34 +641,26 @@ impl TaskPool {
             });
         }
         // Its MCP servers are connected in its own task: a slow or unreachable server delays this
-        // task's start, never the conversation that started it.
+        // task's start, never the conversation that started it. Its events go where the
+        // conversation's worker's go, marked with the task (decision D129).
         let alerts = own.inspector().clone();
-        let (worker, mut events) = crate::worker::spawn_then(runtime, move |runtime| {
+        crate::worker::spawn_then(runtime, Some(task.clone()), own.events().clone(), move |runtime| {
             Box::pin(async move {
                 for error in runtime.connect_mcp().await {
                     alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, error));
                 }
             })
-        });
-        let (out, key) = (own.events().clone(), task.0.clone());
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                if out.send(WorkerEvent::Beside { task: key.clone(), event: Box::new(event) }).is_err() {
-                    break;
-                }
-            }
-        });
-        worker
+        })
     }
 
     /// The task a call means: the one named, or the only one working when none is.
-    fn find(&self, task: Option<&str>) -> Result<String, String> {
+    fn find(&self, task: Option<&str>) -> Result<TaskId, String> {
         let runs = self.0.runs.lock().unwrap();
         match task.map(str::trim).filter(|t| !t.is_empty()) {
-            Some(task) if runs.contains_key(task) => Ok(task.to_string()),
+            Some(task) if runs.contains_key(&TaskId(task.to_string())) => Ok(TaskId(task.to_string())),
             Some(task) => Err(format!("No task {task} here. {}", list(&runs))),
             None => {
-                let working: Vec<&String> =
+                let working: Vec<&TaskId> =
                     runs.iter().filter(|(_, run)| run.settled.is_none()).map(|(id, _)| id).collect();
                 match working.as_slice() {
                     [only] => Ok((*only).clone()),
@@ -650,19 +674,19 @@ impl TaskPool {
     /// The working task a call means, and the worker it runs in.
     fn working(&self, task: Option<&str>) -> Result<(String, WorkerHandle), String> {
         // Work the pool did not start (a resumed task, a schedule's prompt) is the own worker's.
-        let key = match self.find(task) {
-            Ok(key) => key,
+        let id = match self.find(task) {
+            Ok(id) => id,
             Err(_) if task.is_none() && self.0.own.current().is_some() => {
                 return Ok(("the running task".to_string(), self.0.own.clone()));
             }
             Err(error) => return Err(error),
         };
         let runs = self.0.runs.lock().unwrap();
-        let run = runs.get(&key).ok_or("the task is gone")?;
+        let run = runs.get(&id).ok_or("the task is gone")?;
         if run.settled.is_some() {
-            return Err(format!("Task {key} has settled; use continue_task to send it back, or start a new one."));
+            return Err(format!("Task {id} has settled; use continue_task to send it back, or start a new one."));
         }
-        Ok((key, self.lane(run).clone()))
+        Ok((id.0, run.worker.clone()))
     }
 
     /// Add an instruction to a working task.
@@ -697,16 +721,16 @@ impl TaskPool {
 
     /// Stop a working task. Returns which one.
     pub fn cancel(&self, task: Option<&str>) -> Result<String, String> {
-        let key = match self.find(task) {
-            Ok(key) => key,
+        let id = match self.find(task) {
+            Ok(id) => id,
             Err(error) if task.is_none() => {
                 return if self.0.own.abort() { Ok("the running task".into()) } else { Err(error) };
             }
             Err(error) => return Err(error),
         };
         let runs = self.0.runs.lock().unwrap();
-        let run = runs.get(&key).ok_or("the task is gone")?;
-        if self.lane(run).abort() { Ok(key) } else { Err(format!("Task {key} is not working.")) }
+        let run = runs.get(&id).ok_or("the task is gone")?;
+        if run.worker.abort() { Ok(id.0) } else { Err(format!("Task {id} is not working.")) }
     }
 
     /// Stop everything that works. Returns whether anything did.
@@ -714,9 +738,7 @@ impl TaskPool {
         let runs = self.0.runs.lock().unwrap();
         let mut any = self.0.own.abort();
         for run in runs.values() {
-            if let Lane::Beside(worker) = &run.lane {
-                any |= worker.abort();
-            }
+            any |= run.worker.abort();
         }
         any
     }
@@ -725,14 +747,13 @@ impl TaskPool {
     pub fn describe(&self, task: Option<&str>) -> String {
         let runs = self.0.runs.lock().unwrap();
         if let Some(task) = task.map(str::trim).filter(|t| !t.is_empty()) {
-            return match runs.get(task) {
-                Some(run) => describe(task, run, self.lane(run)),
+            return match runs.get(&TaskId(task.to_string())) {
+                Some(run) => describe(task, run),
                 None => format!("No task {task} here. {}", list(&runs)),
             };
         }
-        let mut lines: Vec<String> = runs.iter().map(|(id, run)| describe(id, run, self.lane(run))).collect();
-        let own_tracked = runs.values().any(|run| run.settled.is_none() && matches!(run.lane, Lane::Own));
-        if !own_tracked && self.0.own.current().is_some() {
+        let mut lines: Vec<String> = runs.iter().map(|(id, run)| describe(&id.0, run)).collect();
+        if self.0.own.current().is_some() {
             lines.insert(0, self.0.own.describe());
         }
         if lines.is_empty() { "Idle.".into() } else { lines.join("\n\n") }
@@ -742,38 +763,25 @@ impl TaskPool {
         let runs = self.0.runs.lock().unwrap();
         runs.iter()
             .map(|(id, run)| TaskView {
-                task: id.clone(),
+                task: id.0.clone(),
                 name: run.brief.name(),
                 goal: run.brief.goal.clone(),
                 workspace: run.workspace.clone(),
                 round: run.round,
                 settled: run.settled.as_ref().map(|settled| settled.status.kind),
-                describe: describe(id, run, self.lane(run)),
+                describe: describe(&id.0, run),
             })
             .collect()
     }
 
-    /// The task whose run was recorded in the ledger as `ledger_task`, when the pool started it.
-    /// The ledger task of `task`'s run under way or last ended (a round sent back is a ledger
-    /// task of its own).
-    pub fn ledger_task(&self, task: &str) -> Option<TaskId> {
-        self.0.runs.lock().unwrap().get(task).map(|run| run.current.clone())
-    }
-
-    pub fn key_of(&self, ledger_task: &TaskId) -> Option<String> {
-        let runs = self.0.runs.lock().unwrap();
-        runs.iter().find(|(_, run)| run.current == *ledger_task).map(|(key, _)| key.clone())
-    }
-
-    /// The task running in the conversation's own worker, when the pool started it.
-    pub fn own_task(&self) -> Option<String> {
-        let runs = self.0.runs.lock().unwrap();
-        runs.iter().find(|(_, run)| run.settled.is_none() && matches!(run.lane, Lane::Own)).map(|(key, _)| key.clone())
+    /// Whether the pool started the task `task` and still holds it.
+    pub fn knows(&self, task: &TaskId) -> bool {
+        self.0.runs.lock().unwrap().contains_key(task)
     }
 
     /// A task's run ended. Returns what the principal reviews: the brief, the workspace, the
     /// round, and how it came out. None for a task the pool does not know.
-    pub fn settled(&self, task: &str, outcome: &Result<RunOutcome, String>) -> Option<Review> {
+    pub fn settled(&self, task: &TaskId, outcome: &Result<RunOutcome, String>) -> Option<Review> {
         let mut runs = self.0.runs.lock().unwrap();
         let run = runs.get_mut(task)?;
         let settlement = Settlement::of(outcome);
@@ -786,9 +794,18 @@ impl TaskPool {
             let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
             let _ = vault.write(&path, &scrubber.scrub(&settlement.answer), nypi_vault::vault::WriteMode::Replace);
         }
+        // A specialist's run adds to its experience log (principle B2).
+        if let Some(name) = &run.brief.specialist
+            && let Ok(specialist) = self.specialist(name)
+            && let Err(error) = specialist.record_experience(task, &settlement.status)
+        {
+            self.0.own.inspector().alert(crate::inspector::Alert::new(
+                crate::inspector::AlertLevel::Warning,
+                format!("{name}: could not update the experience log: {error}"),
+            ));
+        }
         Some(Review {
-            task: task.to_string(),
-            ledger_task: run.current.clone(),
+            task: task.clone(),
             brief: run.brief.clone(),
             workspace: run.workspace.clone(),
             round: run.round,
@@ -798,8 +815,9 @@ impl TaskPool {
     }
 
     /// Send a settled task back to the agent that reported on it, with what its report lacks.
-    /// The run continues in the same runtime, so the agent still has what it learned; it is a
-    /// new task in the ledger. Returns the round this makes, and the pulse that starts it.
+    /// The run continues in the same runtime, so the agent still has what it learned, and it is
+    /// the same task, under the same id, a round further (decision D129). Returns the round
+    /// this makes, and the pulse that starts it.
     pub fn continue_task(
         &self,
         task: &str,
@@ -809,7 +827,8 @@ impl TaskPool {
         cause: Option<PulseId>,
     ) -> Result<(u32, PulseId), String> {
         let mut runs = self.0.runs.lock().unwrap();
-        let Some(run) = runs.get_mut(task.trim()) else { return Err(format!("No task {task} here. {}", list(&runs))) };
+        let id = TaskId(task.trim().to_string());
+        let Some(run) = runs.get_mut(&id) else { return Err(format!("No task {task} here. {}", list(&runs))) };
         if run.settled.is_none() {
             return Err(format!("Task {task} is still working; steer it instead."));
         }
@@ -824,7 +843,6 @@ impl TaskPool {
             return Err("`critique` must say what the report lacks".into());
         }
         let round = run.round + 1;
-        let next = ledger::new_task_id();
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
         let round_str = round.to_string();
         let max_str = max_rounds.to_string();
@@ -838,14 +856,9 @@ impl TaskPool {
                 ("brief_ref", &brief_ref),
             ],
         );
-        let setup = run.brief.run_setup(next.clone(), run.workspace.clone());
-        let worker = match &run.lane {
-            Lane::Own => &self.0.own,
-            Lane::Beside(worker) => worker,
-        };
-        run.pulse = worker.start_with(&text, source, cause, setup)?;
+        let request = self.request(&run.brief, id.clone(), run.workspace.clone(), round);
+        run.pulse = run.worker.start_with(&text, source, cause, request)?;
         run.round = round;
-        run.current = next;
         run.settled = None;
         Ok((round, run.pulse.clone()))
     }
@@ -855,7 +868,7 @@ impl TaskPool {
     pub fn siblings_working(&self, task: &str, brief: &TaskBrief) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         self.0.runs.lock().unwrap().iter().any(|(id, run)| {
-            id != task
+            id.0 != task
                 && run.settled.is_none()
                 && (same(&run.brief.goal, &brief.goal)
                     || same(&run.brief.spawned_by_activation, &brief.spawned_by_activation))
@@ -867,24 +880,25 @@ impl TaskPool {
     pub fn siblings_active_recently(&self, task: &str, brief: &TaskBrief, within: std::time::Duration) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         self.0.runs.lock().unwrap().iter().any(|(id, run)| {
-            id != task
+            id.0 != task
                 && run.settled.is_none()
                 && (same(&run.brief.goal, &brief.goal)
                     || same(&run.brief.spawned_by_activation, &brief.spawned_by_activation))
-                && self.lane(run).current().is_some_and(|info| info.last_progress.elapsed() <= within)
+                && run.worker.current().is_some_and(|info| info.last_progress.elapsed() <= within)
         })
     }
 
     /// Whether the task is working (again): it was started, or sent back, and has not settled.
     pub fn is_working(&self, task: &str) -> bool {
-        self.0.runs.lock().unwrap().get(task).is_some_and(|run| run.settled.is_none())
+        self.0.runs.lock().unwrap().get(&TaskId(task.to_string())).is_some_and(|run| run.settled.is_none())
     }
 
     /// The principal is through with a task: its runtime beside the conversation's is let go.
     pub fn release(&self, task: &str) {
         let mut runs = self.0.runs.lock().unwrap();
-        if runs.get(task).is_some_and(|run| run.settled.is_some()) {
-            runs.remove(task);
+        let id = TaskId(task.to_string());
+        if runs.get(&id).is_some_and(|run| run.settled.is_some()) {
+            runs.remove(&id);
         }
     }
 }
@@ -892,10 +906,9 @@ impl TaskPool {
 /// What the principal is given to review when a task settles.
 #[derive(Clone, Debug)]
 pub struct Review {
-    pub task: String,
-    /// The ledger task of the run that just ended (`nypi tasks show` reads its report).
-    pub ledger_task: TaskId,
-    /// The pulse that started that run.
+    /// The task, in the pool and the ledger alike (decision D129).
+    pub task: TaskId,
+    /// The pulse that started the round that just ended.
     pub pulse: PulseId,
     pub brief: TaskBrief,
     pub workspace: Option<String>,
@@ -904,7 +917,7 @@ pub struct Review {
     pub settlement: Settlement,
 }
 
-fn describe(id: &str, run: &Run, worker: &WorkerHandle) -> String {
+fn describe(id: &str, run: &Run) -> String {
     let by = match &run.runner {
         WorkerRunner::Acp(agent) => format!(" (carried out by {agent})"),
         _ => String::new(),
@@ -914,14 +927,14 @@ fn describe(id: &str, run: &Run, worker: &WorkerHandle) -> String {
     match &run.settled {
         Some(settled) => format!("{head}\nSettled ({}), waiting for review.{workspace}", settled.status),
         None => {
-            let state = worker.current().map(|info| info.describe()).unwrap_or_else(|| "Starting.".into());
+            let state = run.worker.current().map(|info| info.describe()).unwrap_or_else(|| "Starting.".into());
             let round = if run.round > 0 { format!(" (sent back {} time(s))", run.round) } else { String::new() };
             format!("{head}{round}\n{state}{workspace}")
         }
     }
 }
 
-fn list(runs: &BTreeMap<String, Run>) -> String {
+fn list(runs: &BTreeMap<TaskId, Run>) -> String {
     if runs.is_empty() {
         return "No tasks are known here.".into();
     }

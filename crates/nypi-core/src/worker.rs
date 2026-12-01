@@ -12,9 +12,9 @@ use nypi_agent::{AgentEvent, AgentHandle};
 use nypi_ai::Message;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::ledger::TaskRecord;
+use crate::ledger::{TaskId, TaskRecord};
 use crate::pulse::{Delivery, PulseBus, PulseId, PulsePayload, PulseSource};
-use crate::runtime::{Job, RunOutcome, Runtime, RuntimeEvent};
+use crate::runtime::{Job, RunOutcome, RunRequest, Runtime, RuntimeEvent};
 
 /// Recent tool calls kept for status reports.
 const RECENT_TOOLS: usize = 8;
@@ -23,66 +23,22 @@ const RECENT_TOOLS: usize = 8;
 const TAIL_LINES: usize = 3;
 const TAIL_CHARS: usize = 400;
 
+/// What a worker reports. `task` names the pool's task the worker carries out (decision D129):
+/// None for the conversation's own worker, which runs what the pool did not start.
 #[derive(Debug)]
 pub enum WorkerEvent {
-    Runtime(RuntimeEvent),
-    Started {
-        task: String,
-        pulse: PulseId,
-    },
-    Settled {
-        task: String,
-        pulse: PulseId,
-        outcome: Result<RunOutcome, String>,
-    },
-    /// An event of a task that runs beside the conversation's own worker, in a runtime of its
-    /// own (the task pool, decision D78); `task` is the id the task was started under.
-    Beside {
-        task: String,
-        event: Box<WorkerEvent>,
-    },
+    Runtime { task: Option<TaskId>, event: RuntimeEvent },
+    Started { task: Option<TaskId>, text: String, pulse: PulseId },
+    Settled { task: Option<TaskId>, text: String, pulse: PulseId, outcome: Result<RunOutcome, String> },
 }
 
-/// What a run is started with besides its text.
-#[derive(Clone, Debug, Default)]
-pub struct RunSetup {
-    /// The id the run's task is recorded under in the ledger, when it was named beforehand.
-    pub id: Option<crate::ledger::TaskId>,
-    /// The task's workspace in the vault, pinned into the prompt while it runs.
-    pub workspace: Option<String>,
-    /// Where the run works, when not at the runtime's own place (decision D79).
-    pub focus: Option<crate::place::Focus>,
-    /// Begin a new session first: the run is for another project than the runtime's last one
-    /// (decision D82), whose transcript would only mislead it.
-    pub fresh_session: bool,
-    /// The goal the run's task serves, and the Principal's activation that started it (D85).
-    pub goal: Option<String>,
-    pub activation: Option<String>,
-    /// The causal trace the run's task is of (decision D121).
-    pub trace_id: Option<String>,
-    /// The thinking level the Principal chose for the task, for this run only (decision D113).
-    pub thinking: Option<nypi_ai::ThinkingLevel>,
-    /// A quick lookup: no workspace, and its answer goes to the user unreviewed. Without a
-    /// chosen level, its run thinks at most at `LEAN_THINKING`.
-    pub lean: bool,
-    /// The task's name in lists, as its brief gives it (decision D116).
-    pub title: Option<String>,
-    /// Where the run comes from in the ledger (a fired schedule's `timer`), when it is not the
-    /// conversation's own front end: named for this run only.
-    pub origin: Option<String>,
-}
-
-/// The most a lean task's run thinks when the Principal chose no level (decision D113): a
-/// two-command lookup does not need the settings' default effort to summarize what it read.
-pub const LEAN_THINKING: nypi_ai::ThinkingLevel = nypi_ai::ThinkingLevel::Low;
-
-impl RunSetup {
-    /// How the run sets its thinking level, if it does.
-    pub fn run_thinking(&self) -> Option<crate::runtime::RunThinking> {
-        match (self.thinking, self.lean) {
-            (Some(level), _) => Some(crate::runtime::RunThinking::Set(level)),
-            (None, true) => Some(crate::runtime::RunThinking::AtMost(LEAN_THINKING)),
-            (None, false) => None,
+impl WorkerEvent {
+    /// The pool's task the event is of, when it is one.
+    pub fn task(&self) -> Option<&TaskId> {
+        match self {
+            WorkerEvent::Runtime { task, .. }
+            | WorkerEvent::Started { task, .. }
+            | WorkerEvent::Settled { task, .. } => task.as_ref(),
         }
     }
 }
@@ -150,8 +106,8 @@ impl TaskInfo {
 type WorkerJob = Box<dyn for<'a> FnOnce(&'a mut Runtime) -> BoxFuture<'a, ()> + Send>;
 
 enum Command {
-    Run { task: String, pulse: PulseId, setup: RunSetup },
-    Resume { task: String, pulse: PulseId, id: crate::ledger::TaskId },
+    Run { text: String, pulse: PulseId, request: RunRequest },
+    Resume { text: String, pulse: PulseId, id: TaskId },
     With(WorkerJob),
 }
 
@@ -194,6 +150,11 @@ impl WorkerHandle {
     /// The NyPi home paths this worker runs under.
     pub fn paths(&self) -> crate::config::Paths {
         self.template.paths.clone().unwrap_or_else(crate::config::Paths::discover)
+    }
+
+    /// The folder the conversation's runtime works in.
+    pub fn cwd(&self) -> std::path::PathBuf {
+        self.template.cwd.clone()
     }
 
     /// The settings as the files say now (for routing a task, decision D109).
@@ -263,25 +224,25 @@ impl WorkerHandle {
     /// Start a task. Fails when one is already running, so a second request is never silently
     /// merged into the first; the caller steers or queues instead.
     pub fn start(&self, task: &str, source: PulseSource, cause: Option<PulseId>) -> Result<PulseId, String> {
-        self.start_with(task, source, cause, RunSetup::default())
+        self.start_with(task, source, cause, RunRequest::default())
     }
 
-    /// `start`, with the task's id and workspace given (the task pool names both beforehand).
+    /// `start`, as `request` says (the task pool names the task and its workspace beforehand).
     pub fn start_with(
         &self,
-        task: &str,
+        text: &str,
         source: PulseSource,
         cause: Option<PulseId>,
-        setup: RunSetup,
+        request: RunRequest,
     ) -> Result<PulseId, String> {
         let mut state = self.state.lock().unwrap();
         if let Some(current) = state.as_ref() {
             return Err(format!("The worker is busy: {}", current.describe()));
         }
-        let pulse = self.bus.publish(source.clone(), cause, instruction(&source, Delivery::Prompt, task));
-        *state = Some(TaskInfo::new(setup.id.clone(), task.to_string(), pulse.clone()));
+        let pulse = self.bus.publish(source.clone(), cause, instruction(&source, Delivery::Prompt, text));
+        *state = Some(TaskInfo::new(request.task.clone(), text.to_string(), pulse.clone()));
         drop(state);
-        if self.commands.send(Command::Run { task: task.to_string(), pulse: pulse.clone(), setup }).is_err() {
+        if self.commands.send(Command::Run { text: text.to_string(), pulse: pulse.clone(), request }).is_err() {
             *self.state.lock().unwrap() = None;
             return Err("The worker has stopped".into());
         }
@@ -297,10 +258,10 @@ impl WorkerHandle {
         }
         // The resumed run traces back to the pulse that started the task.
         let pulse = record.pulse.clone().unwrap_or_else(|| PulseId(record.id.0.clone()));
-        let task = format!("(resumed) {}", record.goal);
-        *state = Some(TaskInfo::new(Some(record.id.clone()), task.clone(), pulse.clone()));
+        let text = format!("(resumed) {}", record.goal);
+        *state = Some(TaskInfo::new(Some(record.id.clone()), text.clone(), pulse.clone()));
         drop(state);
-        if self.commands.send(Command::Resume { task, pulse, id: record.id.clone() }).is_err() {
+        if self.commands.send(Command::Resume { text, pulse, id: record.id.clone() }).is_err() {
             *self.state.lock().unwrap() = None;
             return Err("The worker has stopped".into());
         }
@@ -416,20 +377,24 @@ pub fn resume_interrupted(worker: &WorkerHandle, interrupted: &[TaskRecord]) -> 
     })
 }
 
-/// Move the runtime into the worker task. Events of every run arrive on the returned receiver.
+/// Move the runtime into the worker task: the conversation's own worker. Events of every run
+/// arrive on the returned receiver.
 pub fn spawn(runtime: Runtime) -> (WorkerHandle, mpsc::UnboundedReceiver<WorkerEvent>) {
-    spawn_then(runtime, |_| Box::pin(async {}))
+    let (events, receiver) = mpsc::unbounded_channel();
+    (spawn_then(runtime, None, events, |_| Box::pin(async {})), receiver)
 }
 
-/// `spawn`, with `first` done on the runtime in the worker's own task before any command:
+/// `spawn`, for the pool's task `task` (None: the conversation's own worker), its events sent
+/// to `events`, with `first` done on the runtime in the worker's own task before any command:
 /// what may take long (connecting MCP servers) without the caller waiting for it. Commands
 /// sent meanwhile wait their turn behind it (decision D82).
 pub fn spawn_then(
     runtime: Runtime,
+    task: Option<TaskId>,
+    events: mpsc::UnboundedSender<WorkerEvent>,
     first: impl for<'a> FnOnce(&'a mut Runtime) -> BoxFuture<'a, ()> + Send + 'static,
-) -> (WorkerHandle, mpsc::UnboundedReceiver<WorkerEvent>) {
+) -> WorkerHandle {
     let (commands, mut inbox) = mpsc::unbounded_channel();
-    let (events, receiver) = mpsc::unbounded_channel();
     let state = Arc::new(Mutex::new(None));
     let job_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let session = Arc::new(Mutex::new(runtime.session_id()));
@@ -448,6 +413,7 @@ pub fn spawn_then(
         template: Arc::new(runtime.beside("")),
         origin: runtime.channel().to_string(),
     };
+    let lane = task;
     tokio::spawn(async move {
         let mut runtime = runtime;
         job_running.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -455,44 +421,20 @@ pub fn spawn_then(
         job_running.store(false, std::sync::atomic::Ordering::SeqCst);
         while let Some(command) = inbox.recv().await {
             match command {
-                Command::Run { task, pulse, setup } => {
-                    let thinking = setup.run_thinking();
-                    if setup.fresh_session
-                        && let Err(error) = runtime.new_session()
-                    {
-                        let note = format!("a fresh session for this task could not be begun: {error:#}");
-                        runtime
-                            .inspector()
-                            .alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, note));
-                    }
-                    runtime.set_workspace(setup.workspace);
-                    runtime.set_campaign(setup.goal, setup.activation);
-                    runtime.set_trace(setup.trace_id);
-                    runtime.set_run_thinking(thinking);
-                    runtime.set_focus(setup.focus);
-                    if let Some(id) = setup.id {
-                        runtime.preassign_task(id);
-                    }
-                    runtime.preassign_title(setup.title);
-                    let front_end = setup.origin.map(|origin| {
-                        let front_end = runtime.channel().to_string();
-                        runtime.set_origin(origin);
-                        front_end
-                    });
-                    let _ = events.send(WorkerEvent::Started { task: task.clone(), pulse: pulse.clone() });
-                    let outcome = run(&mut runtime, Work::Task(&task, pulse.clone()), &state, &events, &scrubber).await;
-                    if let Some(front_end) = front_end {
-                        runtime.set_origin(front_end);
-                    }
-                    runtime.set_run_thinking(None);
+                Command::Run { text, pulse, request } => {
+                    let started = WorkerEvent::Started { task: lane.clone(), text: text.clone(), pulse: pulse.clone() };
+                    let _ = events.send(started);
+                    let work = Work::Task(&text, pulse.clone(), Box::new(request));
+                    let outcome = run(&mut runtime, work, &state, &lane, &events, &scrubber).await;
                     *state.lock().unwrap() = None;
-                    let _ = events.send(WorkerEvent::Settled { task, pulse, outcome });
+                    let _ = events.send(WorkerEvent::Settled { task: lane.clone(), text, pulse, outcome });
                 }
-                Command::Resume { task, pulse, id } => {
-                    let _ = events.send(WorkerEvent::Started { task: task.clone(), pulse: pulse.clone() });
-                    let outcome = run(&mut runtime, Work::Resume(&id), &state, &events, &scrubber).await;
+                Command::Resume { text, pulse, id } => {
+                    let started = WorkerEvent::Started { task: lane.clone(), text: text.clone(), pulse: pulse.clone() };
+                    let _ = events.send(started);
+                    let outcome = run(&mut runtime, Work::Resume(&id), &state, &lane, &events, &scrubber).await;
                     *state.lock().unwrap() = None;
-                    let _ = events.send(WorkerEvent::Settled { task, pulse, outcome });
+                    let _ = events.send(WorkerEvent::Settled { task: lane.clone(), text, pulse, outcome });
                 }
                 Command::With(job) => {
                     job_running.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -503,18 +445,19 @@ pub fn spawn_then(
             *session.lock().unwrap() = runtime.session_id();
         }
     });
-    (handle, receiver)
+    handle
 }
 
 enum Work<'a> {
-    Task(&'a str, PulseId),
-    Resume(&'a crate::ledger::TaskId),
+    Task(&'a str, PulseId, Box<RunRequest>),
+    Resume(&'a TaskId),
 }
 
 async fn run(
     runtime: &mut Runtime,
     work: Work<'_>,
     state: &Mutex<Option<TaskInfo>>,
+    lane: &Option<TaskId>,
     events: &mpsc::UnboundedSender<WorkerEvent>,
     scrubber: &nypi_vault::secrets::LiveScrubber,
 ) -> Result<RunOutcome, String> {
@@ -522,8 +465,10 @@ async fn run(
     let agent = runtime.handle();
     let run = async {
         match work {
-            Work::Task(task, pulse) => runtime.prompt_caused(Message::user_text(task), pulse, &tx).await,
-            Work::Resume(id) => runtime.run_job(&Job::Resume(id.clone()), &tx).await,
+            Work::Task(text, pulse, request) => {
+                runtime.prompt_caused(Message::user_text(text), pulse, *request, &tx).await
+            }
+            Work::Resume(id) => runtime.run_job(&Job::Resume(id.clone()), RunRequest::default(), &tx).await,
         }
     };
     tokio::pin!(run);
@@ -532,12 +477,12 @@ async fn run(
             result = &mut run => break result,
             Some(event) = rx.recv() => {
                 observe(state, &event, scrubber);
-                let _ = events.send(WorkerEvent::Runtime(event));
+                let _ = events.send(WorkerEvent::Runtime { task: lane.clone(), event });
             }
         }
     };
     while let Ok(event) = rx.try_recv() {
-        let _ = events.send(WorkerEvent::Runtime(event));
+        let _ = events.send(WorkerEvent::Runtime { task: lane.clone(), event });
     }
     // Queued instructions that never reached the run are reported, not lost silently.
     let dropped = agent.take_queued();
@@ -594,20 +539,6 @@ fn output_tail(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::runtime::RunThinking;
-    use nypi_ai::ThinkingLevel;
-
-    /// A quick lookup thinks at most low unless the Principal chose a level; a chosen level
-    /// always wins, and other tasks keep the settings' (decision D113).
-    #[test]
-    fn a_lean_task_is_capped_unless_a_level_was_chosen() {
-        let setup = |thinking, lean| RunSetup { thinking, lean, ..Default::default() };
-        assert_eq!(setup(None, true).run_thinking(), Some(RunThinking::AtMost(ThinkingLevel::Low)));
-        assert_eq!(setup(Some(ThinkingLevel::High), true).run_thinking(), Some(RunThinking::Set(ThinkingLevel::High)));
-        assert_eq!(setup(Some(ThinkingLevel::Off), false).run_thinking(), Some(RunThinking::Set(ThinkingLevel::Off)));
-        assert_eq!(setup(None, false).run_thinking(), None);
-    }
-
     use super::*;
     use nypi_agent::ToolOutput;
 

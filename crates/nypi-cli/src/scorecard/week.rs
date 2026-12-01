@@ -382,6 +382,7 @@ mod tests {
             spawned_by_activation: None,
             title: None,
             trace_id: None,
+            round: 0,
         }
     }
 

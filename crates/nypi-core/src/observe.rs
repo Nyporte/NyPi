@@ -170,10 +170,10 @@ fn overview(sources: &Sources) -> String {
     )
 }
 
-/// One task: `task` is a ledger id or a key of the pool's.
+/// One task, by its id: the same in the pool and the ledger (decision D129).
 fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Result<String, String> {
     let ledger = Ledger::new(sources.paths.ledger());
-    let id = sources.pool.ledger_task(task).unwrap_or_else(|| TaskId(task.to_string()));
+    let id = TaskId(task.trim().to_string());
     let Some(record) = ledger.get(&id) else {
         return Err(format!("No task {task} in the ledger: inspect_task without task_id lists them."));
     };
@@ -223,8 +223,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
             if !record.note.trim().is_empty() {
                 let _ = write!(text, "\nIts last word: {}", one_line(&record.note, 600));
             }
-            let key = sources.pool.key_of(&id).unwrap_or_else(|| id.0.clone());
-            let live = sources.pool.describe(Some(&key));
+            let live = sources.pool.describe(Some(&id.0));
             if !live.starts_with("No task") {
                 let _ = write!(text, "\n\n## Now\n{live}");
             }

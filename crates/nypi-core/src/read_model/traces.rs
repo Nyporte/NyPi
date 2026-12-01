@@ -360,10 +360,10 @@ impl<'p> Store<'p> {
     }
 
     fn settled_task(&self, settled: &Settled) -> Option<Node> {
-        [&settled.ledger_task, &settled.task]
+        [settled.ledger_id(), settled.task.as_str()]
             .into_iter()
             .find(|id| self.task(id).is_some())
-            .map(|id| Node::Task(id.clone()))
+            .map(|id| Node::Task(id.to_string()))
     }
 
     /// The trace a node's own record says it is of, when it says (decision D121).

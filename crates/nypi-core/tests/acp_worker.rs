@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nypi_agent::ToolHooks;
+use nypi_agent::ToolGate;
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, ModelRegistry, text_of};
 use nypi_core::acp::{AcpConnection, AcpConnector, AcpLaunch};
@@ -282,15 +282,11 @@ fn setup(connector: Option<AcpConnector>, faux: &FauxProvider, settings: Value) 
 /// The settlement of a task, waiting for it.
 async fn settled(
     events: &mut mpsc::UnboundedReceiver<WorkerEvent>,
-) -> (String, Result<nypi_core::runtime::RunOutcome, String>) {
+) -> (nypi_core::ledger::TaskId, Result<nypi_core::runtime::RunOutcome, String>) {
     loop {
         let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("open");
-        let (task, inner) = match event {
-            WorkerEvent::Beside { task, event } => (Some(task), *event),
-            other => (None, other),
-        };
-        if let WorkerEvent::Settled { outcome, task: text, .. } = inner {
-            return (task.unwrap_or(text), outcome);
+        if let WorkerEvent::Settled { task, text, outcome, .. } = event {
+            return (task.unwrap_or(nypi_core::ledger::TaskId(text)), outcome);
         }
     }
 }
@@ -353,11 +349,11 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     let report = std::fs::read_to_string(s.home.path().join("vault").join(&workspace).join("report.md")).unwrap();
     assert!(report.contains("wrote a.txt [t1]"), "{report}");
     let paths = Paths { home: s.home.path().to_path_buf() };
-    let record = Ledger::new(paths.ledger()).get(&review.ledger_task).expect("in the ledger");
+    let record = Ledger::new(paths.ledger()).get(&review.task).expect("in the ledger");
     let session = std::fs::read_to_string(record.session_path.expect("a session file")).unwrap();
     assert!(!session.contains(SECRET), "what the agent printed is scrubbed before it is kept");
     let steps =
-        nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &review.ledger_task).unwrap();
+        nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &review.task).unwrap();
     let step = &steps.steps[0];
     assert_eq!((step.reference.as_str(), step.tool.as_str(), step.kind.as_deref()), ("t1", "write_file", Some("edit")));
     let manifest = nypi_core::evidence::manifest(&steps, &report);
@@ -369,7 +365,7 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     assert_eq!(usage.map(|u| (u.input, u.cache_read, u.output)), Some((120, 900, 30)));
 
     // Sent back, it goes on in the same agent session.
-    s.pool.continue_task(&task, "Show the file's content.", 2, PulseSource::module("test"), None).unwrap();
+    s.pool.continue_task(&task.0, "Show the file's content.", 2, PulseSource::module("test"), None).unwrap();
     let (_, again) = settled(&mut s.events).await;
     assert_eq!(again.unwrap().status.kind, StatusKind::Done);
     let log = agent.log.lock().unwrap();
@@ -675,7 +671,7 @@ async fn the_reviewer_lets_plainly_safe_calls_run_unasked_for_every_worker() {
     let faux = FauxProvider::new(vec![FauxResponse::text(allow), FauxResponse::text(allow)]);
     let (home, inspector, mut approvals) = reviewed(&faux, 5);
     let (call, arguments) = push_call();
-    assert!(inspector.before_tool_call(&call, &arguments).await.is_none(), "NyPi's own call runs");
+    assert!(inspector.check(&call, &arguments, None).await.is_none(), "NyPi's own call runs");
     assert_eq!(inspector.approve_external(external("npm test")).await, ExternalDecision::Approve, "and agy's");
     assert!(approvals.try_recv().is_err(), "the user was not asked");
     let review = faux.requests()[0].messages.iter().map(|m| format!("{m:?}")).collect::<String>();
@@ -711,8 +707,8 @@ async fn the_reviewer_sends_risk_and_its_own_failures_to_the_user() {
         reasons
     });
     let (call, arguments) = push_call();
-    assert!(inspector.before_tool_call(&call, &arguments).await.is_none(), "escalated, and the user allowed it");
-    assert!(inspector.before_tool_call(&call, &arguments).await.is_some(), "not JSON: asked, and denied");
+    assert!(inspector.check(&call, &arguments, None).await.is_none(), "escalated, and the user allowed it");
+    assert!(inspector.check(&call, &arguments, None).await.is_some(), "not JSON: asked, and denied");
     assert!(matches!(inspector.approve_external(external("rm -rf build")).await, ExternalDecision::Deny(_)));
     let reasons = answer.await.unwrap();
     assert!(
@@ -730,7 +726,7 @@ async fn a_question_nobody_answers_is_denied_for_nypis_own_calls_too() {
         FauxProvider::new(vec![FauxResponse::text(r#"{"decision":"escalate","risk":"medium","reason":"Unclear."}"#)]);
     let (_home, inspector, approvals) = reviewed(&faux, 1);
     let (call, arguments) = push_call();
-    let blocked = inspector.before_tool_call(&call, &arguments).await.expect("denied");
+    let blocked = inspector.check(&call, &arguments, None).await.expect("denied");
     assert!(blocked.reason.contains("no answer within 1 s"), "{}", blocked.reason);
     drop(approvals);
 }
@@ -740,7 +736,7 @@ async fn chats_reads_never_wait_on_the_reviewer() {
     let faux = FauxProvider::new(vec![FauxResponse::text(r#"{"decision":"allow","risk":"low","reason":"x"}"#)]);
     let (home, inspector, _approvals) = reviewed(&faux, 5);
     let ssh = home.path().join(".ssh").join("config");
-    let _ = inspector.allowed_unasked("read", &json!({ "path": ssh }));
+    let _ = inspector.allowed_unasked("read", &json!({ "path": ssh }), None);
     assert!(faux.requests().is_empty(), "the reviewer was not consulted");
 }
 

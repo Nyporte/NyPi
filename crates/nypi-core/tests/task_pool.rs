@@ -12,7 +12,6 @@ use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model}
 use nypi_ai::{Context, Message, StopReason, text_of};
 use nypi_core::chat::{self, ChatOptions, ModuleEvent};
 use nypi_core::config::Paths;
-use nypi_core::pulse::{PulseKind, PulsePayload};
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use nypi_core::status::StatusKind;
 use nypi_core::worker::WorkerEvent;
@@ -147,9 +146,7 @@ async fn a_task_with_a_brief_gets_a_workspace_that_stays_in_view() {
     chat.say("The importer duplicates rows when it runs twice. Fix it.");
     // The Principal's task runs in a runtime of its own beside the conversation's (D104).
     let outcome = loop {
-        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = next(&mut events).await
-            && let WorkerEvent::Settled { outcome, .. } = *event
-        {
+        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), outcome, .. }) = next(&mut events).await {
             break outcome.unwrap();
         }
     };
@@ -219,14 +216,12 @@ async fn a_second_task_works_beside_the_first_up_to_the_limit() {
     let mut order = Vec::new();
     while order.len() < 2 {
         match next(&mut events).await {
-            ModuleEvent::Worker(WorkerEvent::Settled { .. }) => {
+            ModuleEvent::Worker(WorkerEvent::Settled { task: None, .. }) => {
                 panic!("a task of the Principal's ran in the conversation's own worker")
             }
-            ModuleEvent::Worker(WorkerEvent::Beside { task, event }) => {
-                if let WorkerEvent::Settled { outcome, .. } = *event {
-                    assert!(task.starts_with("t-"));
-                    order.push(outcome.unwrap().status.text);
-                }
+            ModuleEvent::Worker(WorkerEvent::Settled { task: Some(task), outcome, .. }) => {
+                assert!(task.0.starts_with("t-"));
+                order.push(outcome.unwrap().status.text);
             }
             _ => {}
         }
@@ -284,24 +279,24 @@ async fn the_observer_steers_a_run_in_a_rut_and_is_silent_otherwise() {
     });
     std::fs::write(work.path().join("feed.json"), r#"{"items":[1,2,3]}"#).unwrap();
     let mut runtime = runtime(home.path(), work.path(), &model);
-    let mut thoughts = runtime.pulses().subscribe("test", &[PulseKind::Thought]);
     let (tx, _rx) = mpsc::unbounded_channel();
     let outcome = runtime.prompt("How many items are in the feed?", &tx).await.unwrap();
     assert_eq!(outcome.status.kind, StatusKind::Done, "{}", outcome.answer);
     assert!(outcome.answer.contains("cached copy"));
 
-    // One steer, published as a thought and read by the worker as a note that is not the user's.
-    let thought = thoughts.try_recv().expect("the steer is a pulse");
-    let PulsePayload::Thought { thought } = thought.payload else { panic!() };
-    assert!(thought.say.contains("feed.json"));
-    assert!(thoughts.try_recv().is_none(), "a sound course gets no note");
-    let note = outcome.new_messages.iter().find_map(|m| match m {
-        Message::User(user) if text_of(&user.content).starts_with("[Metacognitive note]") => {
-            Some(text_of(&user.content))
-        }
-        _ => None,
-    });
-    assert!(note.unwrap().contains("not the user speaking"));
+    // One steer, read by the worker as a note that is not the user's; a sound course gets none.
+    let notes: Vec<String> = outcome
+        .new_messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User(user) if text_of(&user.content).starts_with("[Metacognitive note]") => {
+                Some(text_of(&user.content))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("not the user speaking") && notes[0].contains("feed.json"));
     assert!(looks.load(Ordering::SeqCst) >= 1);
 }
 
@@ -368,9 +363,7 @@ async fn the_principal_sends_a_shallow_report_back_before_the_user_hears_of_it()
         match next(&mut events).await {
             ModuleEvent::Replied { text, .. } => replies.push(text),
             ModuleEvent::Reviewed { accepted, said, round, .. } => verdicts.push((accepted, said, round)),
-            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) if matches!(*event, WorkerEvent::Settled { .. }) => {
-                settled += 1
-            }
+            ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), .. }) => settled += 1,
             _ => {}
         }
     }
@@ -389,9 +382,11 @@ async fn the_principal_sends_a_shallow_report_back_before_the_user_hears_of_it()
     assert!(first_review.contains("Status the worker reported: Done: the bug is fixed."));
     assert!(first_review.contains("The report cites no tool result."), "{first_review}");
     // The worker kept its context for the second round, in the same runtime beside the
-    // conversation's; two ledger tasks.
+    // conversation's; one task, under one id, sent back once (decision D129).
     let tasks = nypi_core::ledger::Ledger::new(Paths { home: home.path().to_path_buf() }.ledger()).load();
-    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks.len(), 1);
+    let task = tasks.values().next().unwrap();
+    assert_eq!((task.round, task.state), (1, nypi_core::ledger::TaskState::Done));
     assert!(chat.pool().views().is_empty(), "accepted, the task leaves the pool");
 }
 
@@ -553,12 +548,8 @@ async fn sibling_tasks_for_one_goal_are_reviewed_in_one_pass() {
     // The pricing settles first, while shipping still works: it is held, not reviewed.
     let mut settled = 0;
     while settled < 1 {
-        match next(&mut events).await {
-            ModuleEvent::Worker(WorkerEvent::Settled { .. }) => settled += 1,
-            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) if matches!(*event, WorkerEvent::Settled { .. }) => {
-                settled += 1
-            }
-            _ => {}
+        if let ModuleEvent::Worker(WorkerEvent::Settled { .. }) = next(&mut events).await {
+            settled += 1
         }
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -658,9 +649,7 @@ async fn a_batch_waits_longer_while_a_sibling_is_getting_on() {
     let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
     chat.say("Get the shop ready.");
     loop {
-        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = next(&mut events).await
-            && matches!(*event, WorkerEvent::Settled { .. })
-        {
+        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), .. }) = next(&mut events).await {
             break;
         }
     }
@@ -680,4 +669,66 @@ async fn a_batch_waits_longer_while_a_sibling_is_getting_on() {
     let decisions = nypi_core::principal::DecisionJournal::new(&Paths { home: home.path().to_path_buf() }).load();
     assert!(decisions.iter().any(|d| d.trigger_kind == "taskSettledBatch"), "{decisions:?}");
     assert!(!decisions.iter().any(|d| d.trigger_kind == "taskSettled"), "{decisions:?}");
+}
+
+/// A task naming a native specialist runs on that specialist's runtime even when
+/// `tasks.defaultRunner` is an ACP agent (decision D129); naming both a specialist and an ACP
+/// runner is refused.
+#[tokio::test]
+async fn a_specialist_task_runs_natively_even_when_default_runner_is_acp() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    nypi_core::specialist::create(&paths, "analyst").unwrap();
+    let settings = json!({
+        "tasks": { "defaultRunner": "agy" },
+        "sandbox": "off",
+    });
+    std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
+
+    let worker_model = FauxProvider::answering(|ctx| {
+        assert!(ctx.system_prompt.contains("## Specialist: analyst"), "{}", ctx.system_prompt);
+        Some(FauxResponse::text("Done: numbers verified by analyst."))
+    });
+    let acp: nypi_core::acp::AcpConnector =
+        Arc::new(|_| Box::pin(async { panic!("ACP must not be invoked for a specialist task") }));
+    let mut rt = Runtime::new(RuntimeOptions {
+        cwd: work.path().to_path_buf(),
+        paths: Some(paths.clone()),
+        model: Some("faux/faux-1".into()),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(worker_model.stream_fn()),
+        acp: Some(acp),
+        session: SessionMode::Ephemeral,
+        ..Default::default()
+    })
+    .unwrap();
+    rt.set_channel("test");
+    let (worker, mut events) = nypi_core::worker::spawn(rt);
+    let pool = nypi_core::task_pool::TaskPool::new(worker, 2, None);
+
+    let conflicting = nypi_core::task_pool::TaskBrief {
+        instruction: "Check the numbers.".into(),
+        specialist: Some("analyst".into()),
+        runner: nypi_core::config::WorkerRunner::Acp("agy".into()),
+        ..Default::default()
+    };
+    let rejected = pool.start(conflicting, nypi_core::pulse::PulseSource::module("principal"), None).await.unwrap_err();
+    assert!(rejected.contains("specialist") && rejected.contains("agy"), "{rejected}");
+
+    let brief = nypi_core::task_pool::TaskBrief {
+        instruction: "Check the numbers.".into(),
+        specialist: Some("analyst".into()),
+        ..Default::default()
+    };
+    let started = pool.start(brief, nypi_core::pulse::PulseSource::module("principal"), None).await.unwrap();
+    assert_eq!(started.runner, nypi_core::config::WorkerRunner::Native);
+
+    let settled = loop {
+        match tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap() {
+            WorkerEvent::Settled { task: Some(task), outcome, .. } if task == started.task => break outcome.unwrap(),
+            _ => {}
+        }
+    };
+    assert_eq!(settled.status.kind, StatusKind::Done);
+    assert!(settled.answer.contains("numbers verified by analyst"));
 }

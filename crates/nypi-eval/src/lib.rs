@@ -454,6 +454,7 @@ pub async fn run_scenario(scenario: &Scenario, options: &EvalOptions) -> anyhow:
     let mut runtime = runtime(&fixture, options)?;
     // Every scenario's task has a workspace, as a task the principal hands over has: the
     // working notes are part of what is measured.
+    let mut request = nypi_core::runtime::RunRequest::default();
     if let Some(vault) = runtime.vault().cloned() {
         let workspace = format!("10-workspaces/eval-{}", scenario.id.replace('_', "-"));
         let brief = format!("# {}\n\n## Instruction\n{}\n", scenario.id, (scenario.prompt)(&fixture));
@@ -461,12 +462,13 @@ pub async fn run_scenario(scenario: &Scenario, options: &EvalOptions) -> anyhow:
         if vault.write(&format!("{workspace}/brief.md"), &brief, mode).is_ok()
             && vault.write(&format!("{workspace}/findings.md"), "# Findings\n", mode).is_ok()
         {
-            runtime.set_workspace(Some(workspace));
+            request.workspace = Some(workspace);
         }
     }
     let started = Instant::now();
     let (sink, _events) = tokio::sync::mpsc::unbounded_channel();
-    let outcome = runtime.prompt(&(scenario.prompt)(&fixture), &sink).await?;
+    let job = nypi_core::runtime::Job::Prompt((scenario.prompt)(&fixture));
+    let outcome = runtime.run_job(&job, request, &sink).await?;
     let seconds = started.elapsed().as_secs_f64();
 
     let mut calls: Vec<Call> = Vec::new();

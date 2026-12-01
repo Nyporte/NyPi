@@ -134,6 +134,10 @@ pub struct Rating {
     pub at: String,
 }
 
+/// Set in the environment of what a task starts (an ACP agent, decision D109): a NyPi run started
+/// with it records its task as this task's child, and the hub refuses it its sockets.
+pub const PARENT_TASK_ENV: &str = "NYPI_PARENT_TASK";
+
 /// One ledger line. The state of a task is the fold of its events in file order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -155,6 +159,18 @@ pub enum LedgerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote: Option<DeviceFolder>,
         pid: u32,
+        pulse: Option<PulseId>,
+    },
+    /// The task was sent back for another round (decision D129): the same task, under the same
+    /// id, working again on what its review said it lacks.
+    Reopened {
+        task: TaskId,
+        at: String,
+        round: u32,
+        /// The round's instruction, as a resume would send it again.
+        prompt: String,
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pulse: Option<PulseId>,
     },
     /// A new process took the task over after the previous one died.
@@ -240,6 +256,7 @@ impl LedgerEvent {
     fn task(&self) -> &TaskId {
         match self {
             LedgerEvent::Created { task, .. }
+            | LedgerEvent::Reopened { task, .. }
             | LedgerEvent::Resumed { task, .. }
             | LedgerEvent::Dispatched { task, .. }
             | LedgerEvent::State { task, .. }
@@ -255,9 +272,13 @@ impl LedgerEvent {
     }
 }
 
+/// How the id of a background delegation began, in ledgers written before decision D129.
+pub const LEGACY_DELEGATION_PREFIX: &str = "d-";
+
 /// What a waiting task counts on to bring the agent back, as its wake id names it: a schedule
-/// that fires, or a specialist working in the background (`d-…`, nypi-core/src/delegate.rs),
-/// whose report comes back as a pulse. Kept as plain ids in the ledger, read typed here.
+/// that fires, or, in a ledger written before decision D129, a specialist that worked in the
+/// background (`d-…`), which no process runs any more. Kept as plain ids in the ledger, read
+/// typed here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Awaited<'a> {
     Schedule(&'a str),
@@ -266,7 +287,7 @@ pub enum Awaited<'a> {
 
 impl<'a> Awaited<'a> {
     pub fn of(id: &'a str) -> Self {
-        if id.starts_with(crate::delegate::DELEGATION_PREFIX) { Awaited::Delegation(id) } else { Awaited::Schedule(id) }
+        if id.starts_with(LEGACY_DELEGATION_PREFIX) { Awaited::Delegation(id) } else { Awaited::Schedule(id) }
     }
 }
 
@@ -276,7 +297,8 @@ impl<'a> Awaited<'a> {
 pub enum WaitToken {
     /// A schedule that fires.
     Schedule(String),
-    /// A specialist working in the background, by its delegation id (`d-…`).
+    /// A specialist that worked in the background, by its delegation id (`d-…`): read from
+    /// ledgers written before decision D129, and never coming through now.
     Delegation(String),
     /// Another task of the ledger reaching its end.
     Task(TaskId),
@@ -305,12 +327,11 @@ impl WaitToken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WaitPredicate {
-    /// A join: every one of them has come through.
+    /// A join: every one of them has come through. A race of background delegations, which a
+    /// ledger written before decision D129 may hold (`anyOf`), reads as one: none of them can
+    /// come through any more, so either way the task is through waiting with nothing.
+    #[serde(alias = "anyOf")]
     AllOf {
-        tokens: Vec<WaitToken>,
-    },
-    /// A race: the first that comes through without failing; the others are then stopped.
-    AnyOf {
         tokens: Vec<WaitToken>,
     },
     Schedule {
@@ -336,11 +357,9 @@ pub enum Wake {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Waited {
     Pending,
-    /// Through waiting, by these; `superseded` are the others of a race, which are still at
-    /// work and no longer needed.
+    /// Through waiting, by these.
     Met {
         by: Vec<WaitToken>,
-        superseded: Vec<WaitToken>,
     },
     /// Nothing it waits on can still come through.
     Abandoned,
@@ -364,7 +383,7 @@ impl WaitPredicate {
 
     pub fn tokens(&self) -> Vec<WaitToken> {
         match self {
-            WaitPredicate::AllOf { tokens } | WaitPredicate::AnyOf { tokens } => tokens.clone(),
+            WaitPredicate::AllOf { tokens } => tokens.clone(),
             WaitPredicate::Schedule { id } => vec![WaitToken::Schedule(id.clone())],
             WaitPredicate::Approval { id } => vec![WaitToken::Approval(id.clone())],
         }
@@ -374,20 +393,12 @@ impl WaitPredicate {
     pub fn judge(&self, state: impl Fn(&WaitToken) -> Wake) -> Waited {
         let tokens = self.tokens();
         let states: Vec<Wake> = tokens.iter().map(&state).collect();
-        let with = |wanted: Wake| -> Vec<WaitToken> {
-            tokens.iter().zip(&states).filter(|(_, state)| **state == wanted).map(|(token, _)| token.clone()).collect()
-        };
-        match self {
-            WaitPredicate::AnyOf { .. } => match with(Wake::Fired).first() {
-                Some(first) => Waited::Met { by: vec![first.clone()], superseded: with(Wake::Pending) },
-                None if states.contains(&Wake::Pending) => Waited::Pending,
-                None => Waited::Abandoned,
-            },
-            _ if states.contains(&Wake::Pending) => Waited::Pending,
-            _ if !states.is_empty() && states.iter().all(|state| *state == Wake::Fired) => {
-                Waited::Met { by: tokens, superseded: Vec::new() }
-            }
-            _ => Waited::Abandoned,
+        if states.contains(&Wake::Pending) {
+            Waited::Pending
+        } else if !states.is_empty() && states.iter().all(|state| *state == Wake::Fired) {
+            Waited::Met { by: tokens }
+        } else {
+            Waited::Abandoned
         }
     }
 }
@@ -447,6 +458,9 @@ pub struct TaskRecord {
     /// The causal trace it is of, when one was recorded (decision D121); a task without one
     /// begins a trace of its own, unless it is another task's child.
     pub trace_id: Option<String>,
+    /// Times it was sent back for another round (decision D129); older ledgers recorded each
+    /// round as a task of its own, and read 0 here.
+    pub round: u32,
 }
 
 impl TaskRecord {
@@ -796,6 +810,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 spawned_by_activation: None,
                 title: None,
                 trace_id: None,
+                round: 0,
             },
         );
         return;
@@ -803,6 +818,16 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
     let Some(record) = tasks.get_mut(event.task()) else { return };
     match event {
         LedgerEvent::Created { .. } => {}
+        LedgerEvent::Reopened { at, round, prompt, pid, pulse, .. } => {
+            record.heartbeat_at = at;
+            record.round = round;
+            record.prompt = prompt;
+            record.pid = pid;
+            record.pulse = pulse.or(record.pulse.take());
+            record.open_tools.clear();
+            record.wake.clear();
+            record.waits = None;
+        }
         LedgerEvent::Resumed { at, pid, .. } => {
             record.heartbeat_at = at;
             record.pid = pid;

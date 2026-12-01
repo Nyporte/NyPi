@@ -37,12 +37,6 @@ pub struct Guard {
     goals: PathBuf,
 }
 
-/// Program names and shell syntax that change files, for the unsandboxed `bash` check.
-const WRITERS: [&str; 20] = [
-    ">", "rm ", "mv ", "cp ", "tee", "sed -i", "perl -i", "truncate", "chmod", "chown", "ln ", "dd ", "install ",
-    "touch ", "mkdir", "rmdir", "unlink", "rsync", "-delete", "open(",
-];
-
 /// Which machine's disk a guard's paths are on.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Disk {
@@ -139,7 +133,7 @@ impl Guard {
                 }
                 let mentions =
                     command.contains(".nypi") || self.home_spellings.iter().any(|home| command.contains(home));
-                (mentions && WRITERS.iter().any(|writer| command.contains(writer))).then(|| {
+                (mentions && super::shell::may_write(command)).then(|| {
                     "a command that names NyPi's own folder (or a .nypi folder) and can write: those are changed only \
                      by the harness and the user"
                         .to_string()

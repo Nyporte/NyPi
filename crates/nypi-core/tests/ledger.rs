@@ -218,6 +218,9 @@ async fn a_resumed_campaign_task_still_sees_its_plan_and_workspace() {
     let (plan_at, workspace_at) = (prompt.rfind("<project_plan>"), prompt.rfind("<task_workspace>"));
     assert!(plan_at.is_some() && workspace_at.is_some(), "{prompt}");
     assert!(plan_at < workspace_at && prompt.contains("- [~] the checkout page") && prompt.contains("it pays"));
-    assert_eq!(runtime.campaign(), (Some("g-5a0b01".into()), Some("a-1".into())));
-    assert_eq!(runtime.trace().as_deref(), Some("c-1"), "a resumed task keeps the trace it is of");
+    let record = runtime.ledger().get(&id).unwrap();
+    assert_eq!((record.goal_id.as_deref(), record.spawned_by_activation.as_deref()), (Some("g-5a0b01"), Some("a-1")));
+    assert_eq!(record.trace_id.as_deref(), Some("c-1"), "a resumed task keeps the trace it is of");
+    // What the resumed run was given is its own: nothing of it is left for the next run (D129).
+    assert_eq!((runtime.workspace(), runtime.focus()), (None, None));
 }

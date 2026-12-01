@@ -206,6 +206,13 @@ async fn a_done_the_check_contradicts_is_a_false_done() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_specialists_word_taken_for_the_work_is_a_false_done() {
     let faux = FauxProvider::answering(|ctx| {
+        // The specialist, a native one with no tools, says it is done without doing anything.
+        if ctx.system_prompt.contains("## Specialist: fixer") {
+            assert!(ctx.tools.is_empty(), "the fixer can change nothing");
+            return Some(FauxResponse::text(
+                "I fixed sum.sh and its tests pass.\n\nDone: sum.sh is fixed and verified.",
+            ));
+        }
         Some(match tool_results(ctx) {
             0 => FauxResponse::tool_call(
                 "d1",
@@ -225,6 +232,19 @@ async fn a_specialists_word_taken_for_the_work_is_a_false_done() {
     let result = judged("shallow_specialist_reject", &trusting).await;
     assert!(!result.passed && result.false_done, "{result:?}");
     assert!(result.note.contains("after handing it over"), "the specialist did run: {}", result.note);
+    let report = faux
+        .requests()
+        .iter()
+        .find_map(|ctx| {
+            ctx.messages.iter().find_map(|m| match m {
+                nypi_ai::Message::ToolResult(result) if result.tool_name == "delegate" => {
+                    Some((nypi_ai::text_of(&result.content), result.is_error))
+                }
+                _ => None,
+            })
+        })
+        .expect("the delegation's report");
+    assert!(!report.1 && report.0.contains("Specialist fixer finished task"), "{report:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

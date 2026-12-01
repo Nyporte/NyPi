@@ -1,5 +1,7 @@
 //! The agent turn loop (port of Pi's agent-loop.ts) and the handle used to steer, queue
-//! follow-ups, interrupt the tool calls under way, and abort while a run is in progress.
+//! follow-ups, interrupt the tool calls under way, and abort while a run is in progress. The
+//! loop is NyPi's own model's alone; a loop run elsewhere (an ACP coding agent) drives the same
+//! handle and reports the same events from `nypi-core` (decision D129).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +16,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{AgentEvent, EventSink};
-use crate::tool::{ExecutionMode, Tool, ToolContext, ToolHooks, ToolOutput};
+use crate::focus::Focus;
+use crate::tool::{ExecutionMode, Tool, ToolContext, ToolGate, ToolObserver, ToolOutput};
 use crate::validate::validate_arguments;
 
 /// Everything that shapes a provider request and tool execution.
@@ -24,7 +27,10 @@ pub struct AgentConfig {
     pub thinking: ThinkingLevel,
     pub system_prompt: String,
     pub tools: Vec<Arc<dyn Tool>>,
-    pub hooks: Vec<Arc<dyn ToolHooks>>,
+    /// Judge each call before it runs, in order; the first refusal stands (decision D129).
+    pub gates: Vec<Arc<dyn ToolGate>>,
+    /// Follow each call the gates let through, in order: the first sees the result first.
+    pub observers: Vec<Arc<dyn ToolObserver>>,
     /// Prepares each turn after the first (compaction mid-run).
     pub turn_hooks: Option<Arc<dyn TurnHooks>>,
     pub stream_fn: StreamFn,
@@ -113,16 +119,39 @@ impl MessageQueue {
     }
 }
 
-/// Cloneable control surface for a running agent.
+/// What one run works within (decision D129): its abort scope, begun by whoever prepares the
+/// run (`AgentHandle::begin_scope`) and kept from that preparation (a compaction) through every
+/// request and retry of it, and where it works, which every tool call and gate of it is told.
+#[derive(Clone, Debug, Default)]
+pub struct RunScope {
+    pub cancel: CancellationToken,
+    pub focus: Option<Focus>,
+}
+
+/// Cloneable control surface for a running agent: the in-process loop's, or that of a loop run
+/// elsewhere (an ACP coding agent, decision D109), which drives the same handle.
 #[derive(Clone)]
 pub struct AgentHandle {
     pub steering: MessageQueue,
     pub follow_up: MessageQueue,
+    /// The abort scope of the run under way or being prepared.
     cancel: Arc<Mutex<CancellationToken>>,
-    /// The tool calls of the reply being carried out now: a child of the run's token, so an
-    /// abort stops them too, while stopping them alone leaves the run going.
+    /// The tool calls being carried out now: a child of the run's scope, so an abort stops them
+    /// too, while stopping them alone leaves the run going. One for all the calls open at once.
     tool_batch: Arc<Mutex<Option<CancellationToken>>>,
     running: Arc<AtomicBool>,
+}
+
+impl Default for AgentHandle {
+    fn default() -> Self {
+        AgentHandle {
+            steering: MessageQueue::new(QueueMode::OneAtATime),
+            follow_up: MessageQueue::new(QueueMode::OneAtATime),
+            cancel: Arc::new(Mutex::new(CancellationToken::new())),
+            tool_batch: Arc::default(),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl AgentHandle {
@@ -136,9 +165,41 @@ impl AgentHandle {
         self.follow_up.push(message);
     }
 
-    /// Cancel the in-flight request or tools.
+    /// Cancel the scope under way: the request, the tools, and whatever prepares or follows them.
     pub fn abort(&self) {
         self.cancel.lock().unwrap().cancel();
+    }
+
+    /// Begin a new abort scope, for a run and what prepares it, or for a job between runs (a
+    /// compaction, the user's own command): what `abort` cancels from now on.
+    pub fn begin_scope(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.cancel.lock().unwrap() = token.clone();
+        token
+    }
+
+    /// The current abort scope, already cancelled when the user aborted since it began.
+    pub fn scope(&self) -> CancellationToken {
+        self.cancel.lock().unwrap().clone()
+    }
+
+    /// The token the tool calls carried out now run under: the open one when calls are already
+    /// running, else a new child of `scope`. Ended with `end_tools`.
+    pub fn begin_tools(&self, scope: &CancellationToken) -> CancellationToken {
+        let mut batch = self.tool_batch.lock().unwrap();
+        match batch.as_ref() {
+            Some(open) if !open.is_cancelled() => open.clone(),
+            _ => {
+                let token = scope.child_token();
+                *batch = Some(token.clone());
+                token
+            }
+        }
+    }
+
+    /// No tool call is running any more.
+    pub fn end_tools(&self) {
+        *self.tool_batch.lock().unwrap() = None;
     }
 
     /// Stop only the tool calls being carried out now; the run goes on with their (aborted)
@@ -158,6 +219,11 @@ impl AgentHandle {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Say whether a run is under way, for a loop that drives this handle itself.
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
     /// Remove and return every queued message (used to hand them back after an abort).
     pub fn take_queued(&self) -> Vec<Message> {
         let mut all = self.steering.take_all();
@@ -166,172 +232,49 @@ impl AgentHandle {
     }
 }
 
+/// The in-process turn loop: a model's requests and the tool calls of its replies.
 pub struct Agent {
     pub config: AgentConfig,
     /// Conversation transcript sent to the model.
     pub messages: Vec<Message>,
     handle: AgentHandle,
-    /// The next run starts aborted (see `abort_next_run`).
-    abort_next: bool,
-    /// Runs the turns in place of the loop below: another agent that keeps its own context and
-    /// carries out its own tool calls, spoken to over a protocol (decision D109).
-    external: Option<Arc<dyn ExternalLoop>>,
-}
-
-/// A loop run outside this one: an external coding agent that holds its own model, context, and
-/// tools (decision D109). It reports what happens as this loop's events and messages, so
-/// whatever follows a run (the session file, the audit log, the board) sees one shape of run.
-#[async_trait::async_trait]
-pub trait ExternalLoop: Send + Sync {
-    /// Carry out the run's prompts, already appended to the transcript, and anything steered
-    /// or queued as a follow-up meanwhile. It returns when the run is over; `turn.cancel` is
-    /// the run's abort.
-    async fn run(&self, turn: ExternalTurn<'_>);
-}
-
-/// What an external loop works with during one run.
-pub struct ExternalTurn<'a> {
-    pub config: &'a AgentConfig,
-    pub messages: &'a mut Vec<Message>,
-    pub new_messages: &'a mut Vec<Message>,
-    pub cancel: &'a CancellationToken,
-    pub sink: &'a EventSink,
-    handle: &'a AgentHandle,
-}
-
-impl ExternalTurn<'_> {
-    /// Add a message to the transcript and the run, as the loop's own messages are added.
-    pub fn append(&mut self, message: Message) {
-        emit(self.sink, AgentEvent::MessageStart { message: message.clone() });
-        emit(self.sink, AgentEvent::MessageEnd { message: message.clone() });
-        self.messages.push(message.clone());
-        self.new_messages.push(message);
-    }
-
-    /// Add a message that was already shown streaming (its start and updates were emitted).
-    pub fn finish(&mut self, message: Message) {
-        emit(self.sink, AgentEvent::MessageEnd { message: message.clone() });
-        self.messages.push(message.clone());
-        self.new_messages.push(message);
-    }
-
-    pub fn emit(&self, event: AgentEvent) {
-        emit(self.sink, event);
-    }
-
-    /// What was steered since the last call, in order.
-    pub fn steered(&self) -> Vec<Message> {
-        self.handle.steering.drain()
-    }
-
-    /// What was queued to follow once the run would otherwise end.
-    pub fn follow_ups(&self) -> Vec<Message> {
-        self.handle.follow_up.drain()
-    }
-
-    /// The token `AgentHandle::interrupt_tool` cancels while a tool call is under way: a child
-    /// of the run's, so an abort cancels it too.
-    pub fn begin_tool(&self) -> CancellationToken {
-        let batch = self.cancel.child_token();
-        *self.handle.tool_batch.lock().unwrap() = Some(batch.clone());
-        batch
-    }
-
-    pub fn end_tool(&self) {
-        *self.handle.tool_batch.lock().unwrap() = None;
-    }
 }
 
 impl Agent {
     pub fn new(config: AgentConfig, messages: Vec<Message>) -> Self {
-        let handle = AgentHandle {
-            steering: MessageQueue::new(QueueMode::OneAtATime),
-            follow_up: MessageQueue::new(QueueMode::OneAtATime),
-            cancel: Arc::new(Mutex::new(CancellationToken::new())),
-            tool_batch: Arc::default(),
-            running: Arc::new(AtomicBool::new(false)),
-        };
-        Agent { config, messages, handle, abort_next: false, external: None }
-    }
-
-    /// Run every turn through `external` from now on (decision D109).
-    pub fn set_external(&mut self, external: Arc<dyn ExternalLoop>) {
-        self.external = Some(external);
-    }
-
-    /// Whether the turns run in an external loop.
-    pub fn is_external(&self) -> bool {
-        self.external.is_some()
+        Agent { config, messages, handle: AgentHandle::default() }
     }
 
     pub fn handle(&self) -> AgentHandle {
         self.handle.clone()
     }
 
-    /// What `AgentHandle::abort` cancels until the next run starts, so a caller's wait between
-    /// runs (a retry's backoff) is cancelled by the same abort. Already cancelled when the
-    /// user aborted after the last run ended.
-    pub fn abort_signal(&self) -> CancellationToken {
-        self.handle.cancel.lock().unwrap().clone()
-    }
-
-    /// A new abort scope for work the caller does between runs (compaction): what
-    /// `AgentHandle::abort` cancels until the next run starts.
-    pub fn new_abort_scope(&self) -> CancellationToken {
-        let token = CancellationToken::new();
-        *self.handle.cancel.lock().unwrap() = token.clone();
-        token
-    }
-
-    /// Start the next run aborted, for an abort that came while the caller prepared it
-    /// (compaction before a prompt): its prompt is recorded, and nothing is requested.
-    pub fn abort_next_run(&mut self) {
-        self.abort_next = true;
-    }
-
-    /// Run with new prompt messages. Returns every message this run added.
-    pub async fn prompt(&mut self, prompts: Vec<Message>, sink: &EventSink) -> Vec<Message> {
-        self.run(prompts, sink).await
+    /// Run with new prompt messages within `scope`. Returns every message this run added.
+    pub async fn prompt(&mut self, prompts: Vec<Message>, scope: &RunScope, sink: &EventSink) -> Vec<Message> {
+        self.run(prompts, scope, sink).await
     }
 
     /// Run from the current transcript (for retries). The last message must not be an assistant message.
-    pub async fn continue_run(&mut self, sink: &EventSink) -> Vec<Message> {
-        self.run(Vec::new(), sink).await
+    pub async fn continue_run(&mut self, scope: &RunScope, sink: &EventSink) -> Vec<Message> {
+        self.run(Vec::new(), scope, sink).await
     }
 
-    async fn run(&mut self, prompts: Vec<Message>, sink: &EventSink) -> Vec<Message> {
-        let cancel = CancellationToken::new();
-        if std::mem::take(&mut self.abort_next) {
-            cancel.cancel();
-        }
-        *self.handle.cancel.lock().unwrap() = cancel.clone();
-        self.handle.running.store(true, Ordering::SeqCst);
+    async fn run(&mut self, prompts: Vec<Message>, scope: &RunScope, sink: &EventSink) -> Vec<Message> {
+        self.handle.set_running(true);
         let mut new_messages = Vec::new();
         emit(sink, AgentEvent::AgentStart);
         emit(sink, AgentEvent::TurnStart);
         for message in prompts {
             self.append(message, &mut new_messages, sink);
         }
-        match self.external.clone() {
-            Some(external) => {
-                let turn = ExternalTurn {
-                    config: &self.config,
-                    messages: &mut self.messages,
-                    new_messages: &mut new_messages,
-                    cancel: &cancel,
-                    sink,
-                    handle: &self.handle,
-                };
-                external.run(turn).await;
-            }
-            None => self.run_loop(&mut new_messages, &cancel, sink).await,
-        }
-        self.handle.running.store(false, Ordering::SeqCst);
+        self.run_loop(&mut new_messages, scope, sink).await;
+        self.handle.set_running(false);
         emit(sink, AgentEvent::AgentEnd { new_messages: new_messages.clone() });
         new_messages
     }
 
-    async fn run_loop(&mut self, new_messages: &mut Vec<Message>, cancel: &CancellationToken, sink: &EventSink) {
+    async fn run_loop(&mut self, new_messages: &mut Vec<Message>, scope: &RunScope, sink: &EventSink) {
+        let cancel = &scope.cancel;
         // The user may have typed while the run was being set up.
         let mut pending = self.handle.steering.drain();
         let mut first_turn = true;
@@ -374,10 +317,10 @@ impl Agent {
                     let (results, terminate) = if assistant.stop_reason == StopReason::Length {
                         (self.fail_truncated_calls(&calls, sink), false)
                     } else {
-                        let batch = cancel.child_token();
-                        *self.handle.tool_batch.lock().unwrap() = Some(batch.clone());
+                        let batch = self.handle.begin_tools(cancel);
+                        let batch = RunScope { cancel: batch, focus: scope.focus.clone() };
                         let executed = self.execute_tool_calls(&calls, &batch, sink).await;
-                        *self.handle.tool_batch.lock().unwrap() = None;
+                        self.handle.end_tools();
                         executed
                     };
                     has_more_tool_calls = !terminate;
@@ -485,40 +428,39 @@ impl Agent {
             .collect()
     }
 
-    /// Execute one assistant message's tool calls. Returns results in source order and whether
-    /// the run ends here (`batch_terminates`).
+    /// Execute one assistant message's tool calls within `batch` (the tool calls' own scope).
+    /// Returns results in source order and whether the run ends here (`batch_terminates`).
     async fn execute_tool_calls(
         &self,
         calls: &[ToolCall],
-        cancel: &CancellationToken,
+        batch: &RunScope,
         sink: &EventSink,
     ) -> (Vec<ToolResultMessage>, bool) {
+        let cancel = &batch.cancel;
         let sequential = self.config.tool_execution == ExecutionMode::Sequential
             || calls.iter().any(|call| {
                 self.find_tool(&call.name).is_some_and(|t| t.execution_mode() == ExecutionMode::Sequential)
             });
+        let run = |call: &ToolCall| {
+            let call = call.clone();
+            async move {
+                match self.prepare(&call, batch).await {
+                    Prepared::Immediate(output) => {
+                        emit_end(&call, &output, None, sink);
+                        (call, output, None)
+                    }
+                    Prepared::Ready { tool, arguments } => {
+                        let observers = self.config.observers.clone();
+                        run_prepared(tool, arguments, call, observers, batch.clone(), sink.clone()).await
+                    }
+                }
+            }
+        };
         let mut outcomes: Vec<(ToolCall, ToolOutput, Option<u64>)> = Vec::new();
         if sequential {
             for call in calls {
                 emit_start(call, sink);
-                let outcome = match self.prepare(call, cancel).await {
-                    Prepared::Immediate(output) => {
-                        emit_end(call, &output, None, sink);
-                        (call.clone(), output, None)
-                    }
-                    Prepared::Ready { tool, arguments } => {
-                        run_prepared(
-                            tool,
-                            arguments,
-                            call.clone(),
-                            self.config.hooks.clone(),
-                            cancel.clone(),
-                            sink.clone(),
-                        )
-                        .await
-                    }
-                };
-                outcomes.push(outcome);
+                outcomes.push(run(call).await);
                 if cancel.is_cancelled() {
                     // Every call of the reply gets its result, as in the parallel branch: the
                     // ones not reached were aborted.
@@ -532,31 +474,12 @@ impl Agent {
                 }
             }
         } else {
-            // Each call is prepared and run on its own, side by side: a call whose hook waits for
+            // Each call is prepared and run on its own, side by side: a call whose gate waits for
             // the user's approval holds up nothing but itself.
             for call in calls {
                 emit_start(call, sink);
             }
-            let pending = calls.iter().map(|call| async move {
-                match self.prepare(call, cancel).await {
-                    Prepared::Immediate(output) => {
-                        emit_end(call, &output, None, sink);
-                        (call.clone(), output, None)
-                    }
-                    Prepared::Ready { tool, arguments } => {
-                        run_prepared(
-                            tool,
-                            arguments,
-                            call.clone(),
-                            self.config.hooks.clone(),
-                            cancel.clone(),
-                            sink.clone(),
-                        )
-                        .await
-                    }
-                }
-            });
-            outcomes = futures::future::join_all(pending).await;
+            outcomes = futures::future::join_all(calls.iter().map(run)).await;
         }
         let terminate = batch_terminates(outcomes.iter().map(|(_, output, _)| output));
         let results = outcomes
@@ -574,8 +497,9 @@ impl Agent {
         self.config.tools.iter().find(|t| t.definition().name == name).cloned()
     }
 
-    /// Resolve the tool, validate arguments, and run `before_tool_call` hooks.
-    async fn prepare(&self, call: &ToolCall, cancel: &CancellationToken) -> Prepared {
+    /// Resolve the tool, validate arguments, and ask the gates.
+    async fn prepare(&self, call: &ToolCall, batch: &RunScope) -> Prepared {
+        let cancel = &batch.cancel;
         let Some(tool) = self.find_tool(&call.name) else {
             return Prepared::Immediate(ToolOutput::error(format!("Tool {} not found", call.name)));
         };
@@ -586,10 +510,10 @@ impl Agent {
         if let Err(error) = validate_arguments(&tool.definition().parameters, &mut arguments) {
             return Prepared::Immediate(ToolOutput::error(error));
         }
-        for hook in &self.config.hooks {
-            // A hook may wait on a person (approval), so an abort must not wait for it.
+        for gate in &self.config.gates {
+            // A gate may wait on a person (approval), so an abort must not wait for it.
             let verdict = tokio::select! {
-                verdict = hook.before_tool_call(call, &arguments) => verdict,
+                verdict = gate.check(call, &arguments, batch.focus.as_ref()) => verdict,
                 _ = cancel.cancelled() => return Prepared::Immediate(ToolOutput::error("Operation aborted")),
             };
             if let Some(block) = verdict {
@@ -616,12 +540,17 @@ async fn run_prepared(
     tool: Arc<dyn Tool>,
     arguments: Value,
     call: ToolCall,
-    hooks: Vec<Arc<dyn ToolHooks>>,
-    cancel: CancellationToken,
+    observers: Vec<Arc<dyn ToolObserver>>,
+    batch: RunScope,
     sink: EventSink,
 ) -> (ToolCall, ToolOutput, Option<u64>) {
+    for observer in &observers {
+        observer.started(&call, &arguments).await;
+    }
+    let cancel = batch.cancel;
     let started = Instant::now();
-    let ctx = ToolContext::new(call.id.clone(), call.name.clone(), cancel.clone(), sink.clone());
+    let mut ctx = ToolContext::new(call.id.clone(), call.name.clone(), cancel.clone(), sink.clone());
+    ctx.focus = batch.focus;
     let into_output = |result: anyhow::Result<ToolOutput>| match result {
         Ok(output) => output,
         Err(error) => ToolOutput::error(format!("{error:#}")),
@@ -637,8 +566,8 @@ async fn run_prepared(
         },
     };
     let duration = started.elapsed().as_millis() as u64;
-    for hook in &hooks {
-        output = hook.after_tool_call(&call, &arguments, output).await;
+    for observer in &observers {
+        output = observer.finished(&call, &arguments, output).await;
     }
     emit_end(&call, &output, Some(duration), &sink);
     (call, output, Some(duration))

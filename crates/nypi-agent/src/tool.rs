@@ -1,4 +1,6 @@
-//! Tool trait, tool results, and pre/post execution hooks.
+//! Tool trait, tool results, and the two roles around a call (decision D129): gates, which may
+//! refuse it before it runs (the Inspector's guard and approvals), and observers, which follow
+//! the calls that ran (the ledger's record, the `[tN]` reference, scrubbing).
 
 use async_trait::async_trait;
 use nypi_ai::{ContentBlock, ToolCall, ToolDefinition};
@@ -7,6 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{AgentEvent, EventSink};
+use crate::focus::Focus;
 
 /// Whether a tool may run concurrently with the other calls of the same assistant message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -27,7 +30,9 @@ pub struct ToolOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     pub is_error: bool,
-    /// Hint to stop after this batch. Honored only when every result in the batch sets it.
+    /// Ask to end the run after this batch, without another model call (decision D113). It ends
+    /// the run when every result of the batch asks to, or when one that succeeded asks to and
+    /// none of the batch failed: a failed sibling keeps the run going, so the model sees it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub terminate: bool,
 }
@@ -57,12 +62,14 @@ pub struct ToolContext {
     /// has; None leaves it to the tool. Set by the harness around a call (chat's lookups,
     /// decision D114), never from the model's arguments.
     pub wait_at_most: Option<std::time::Duration>,
+    /// Where the run works, when the harness set it; None for the tool's own place.
+    pub focus: Option<Focus>,
     sink: EventSink,
 }
 
 impl ToolContext {
     pub fn new(call_id: String, tool_name: String, cancel: CancellationToken, sink: EventSink) -> Self {
-        ToolContext { call_id, tool_name, cancel, wait_at_most: None, sink }
+        ToolContext { call_id, tool_name, cancel, wait_at_most: None, focus: None, sink }
     }
 
     /// Stream a partial result to observers (UI, Inspector).
@@ -93,23 +100,31 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput>;
 }
 
-/// Why a call was blocked by a hook.
+/// Why a call was refused by a gate.
 #[derive(Clone, Debug)]
 pub struct Block {
     pub reason: String,
     pub terminate: bool,
 }
 
-/// Observes and may veto or rewrite tool calls. The Inspector's guard is one of these.
+/// Decides whether a call may run, after its arguments were validated and before anything of it
+/// happens. The Inspector is one: its guard, then the approval reviewer, then the user. A gate
+/// may wait on a person; an abort of the run never waits for it.
 #[async_trait]
-pub trait ToolHooks: Send + Sync {
-    /// Called after argument validation. Return `Some` to prevent execution.
-    async fn before_tool_call(&self, _call: &ToolCall, _arguments: &Value) -> Option<Block> {
-        None
-    }
+pub trait ToolGate: Send + Sync {
+    /// `Some` refuses the call; `focus` is where the run works.
+    async fn check(&self, call: &ToolCall, arguments: &Value, focus: Option<&Focus>) -> Option<Block>;
+}
 
-    /// Called after execution; may replace the output.
-    async fn after_tool_call(&self, _call: &ToolCall, _arguments: &Value, output: ToolOutput) -> ToolOutput {
+/// Follows the calls the gates let through: it hears of each before it runs and may rewrite its
+/// result after (the ledger's record, the `[tN]` reference, scrubbing). It never refuses one.
+#[async_trait]
+pub trait ToolObserver: Send + Sync {
+    /// The call is about to run.
+    async fn started(&self, _call: &ToolCall, _arguments: &Value) {}
+
+    /// The call ran; what is returned is its result from now on.
+    async fn finished(&self, _call: &ToolCall, _arguments: &Value, output: ToolOutput) -> ToolOutput {
         output
     }
 }

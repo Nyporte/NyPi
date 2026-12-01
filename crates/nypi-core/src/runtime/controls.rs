@@ -77,18 +77,20 @@ impl Runtime {
         &mut self,
         command: &str,
         exclude_from_context: bool,
+        focus: Option<crate::place::Focus>,
         cancel: CancellationToken,
     ) -> anyhow::Result<crate::session::BashExecution> {
         // The owner's own command runs where they are, when that is on this computer: it is
         // their shell here, not a tool of the agent's that a device's node could carry out.
-        if let Some(crate::place::Focus { device: Some(device), folder }) = self.place.focus() {
+        let focus = self.place.focus_of(focus);
+        if let Some(crate::place::Focus { device: Some(device), folder }) = &focus {
             anyhow::bail!(
                 "your own shell commands run on the hub's computer, and this interface is at {folder} on {device}; \
                  ask Lucia to run it there, or run it in a terminal on {device}"
             );
         }
         let mut cmd = std::process::Command::new("bash");
-        cmd.arg("-c").arg(command).current_dir(self.working_folder());
+        cmd.arg("-c").arg(command).current_dir(self.folder_at(focus.as_ref()));
         let captured = crate::tools::bash::capture(cmd, None, None, &cancel, true, |_| {}).await?;
         let exit_code = captured.exit_code();
         let run = crate::session::BashExecution {

@@ -64,13 +64,14 @@ pub struct FabricSetup<'a> {
     pub tools: &'a [Arc<dyn Tool>],
     pub place: Arc<Place>,
     pub inspector: Arc<Inspector>,
-    /// Who asks: the agent, the device it runs on, and the runtime's task as it is at each call
-    /// (a send-back is a new task in the same session).
+    /// Who asks: the agent, the device it runs on, and the runtime's task as it is at each call.
     pub agent: String,
     pub device: Option<String>,
     pub task: Arc<std::sync::Mutex<Option<crate::ledger::TaskId>>>,
     pub home: std::path::PathBuf,
     pub log: FabricCallLog,
+    /// Where the task works (decision D129): its calls are carried out and judged from there.
+    pub focus: Option<crate::place::Focus>,
 }
 
 pub struct FabricSession {
@@ -84,6 +85,7 @@ pub struct FabricSession {
     task: Arc<std::sync::Mutex<Option<crate::ledger::TaskId>>>,
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     log: FabricCallLog,
+    focus: Option<crate::place::Focus>,
     /// The agent's turn under way: cancelled when the turn is stopped or a call interrupted, so
     /// calls still waiting for an answer or under way on any device are withdrawn. Each turn has
     /// its own; the session outlives them (decision D111).
@@ -125,6 +127,7 @@ impl FabricSession {
             task: setup.task,
             scrubber: crate::shared::live_scrubber(&setup.home),
             log: setup.log,
+            focus: setup.focus,
             turn_cancel: Mutex::new(CancellationToken::new()),
         }
     }
@@ -291,7 +294,7 @@ impl FabricSession {
         // Stopped while it waits for an answer: the question is closed everywhere (dropping the
         // wait closes it), and the call does not run.
         let judged = tokio::select! {
-            block = self.inspector.before_tool_call_as(&origin, &call, &prepared) => Some(block),
+            block = self.inspector.before_tool_call_as(&origin, &call, &prepared, self.focus.as_ref()) => Some(block),
             _ = stopped() => None,
         };
         let (text, is_error) = match judged {
@@ -300,7 +303,8 @@ impl FabricSession {
             Some(None) => {
                 let (sink, _updates) = mpsc::unbounded_channel();
                 let cancel = CancellationToken::new();
-                let context = ToolContext::new(id.clone(), underlying.clone(), cancel.clone(), sink);
+                let mut context = ToolContext::new(id.clone(), underlying.clone(), cancel.clone(), sink);
+                context.focus = self.focus.clone();
                 let running = tool.execute(prepared, context);
                 tokio::pin!(running);
                 // Stopped while it runs: the tool is told, and withdraws the call on its device;

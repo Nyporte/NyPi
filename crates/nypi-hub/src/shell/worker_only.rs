@@ -11,7 +11,7 @@ use std::pin::Pin;
 use nypi_agent::AgentHandle;
 use nypi_ai::Message;
 use nypi_core::place::Focus;
-use nypi_core::runtime::{InputHandle, Job, RunOutcome, Runtime, RuntimeEvent};
+use nypi_core::runtime::{InputHandle, Job, RunOutcome, RunRequest, Runtime, RuntimeEvent};
 use nypi_core::session::BashExecution;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -72,8 +72,6 @@ struct Run {
     state: Value,
     /// `abort` commands, answered once the run has ended.
     aborts: Vec<CommandId>,
-    /// The front end's name, given back as the ledger's origin when a sourced run ends.
-    origin: Option<String>,
 }
 
 pub(crate) enum Event {
@@ -90,17 +88,17 @@ impl WorkerOnly {
         }
     }
 
-    /// Start `job` on the idle runtime.
-    fn start(&mut self, shell: &mut Shell, job: Job, origin: Option<String>) {
+    /// Start `job` on the idle runtime, as `request` says.
+    fn start(&mut self, shell: &mut Shell, job: Job, request: RunRequest) {
         let State::Idle(mut runtime) = std::mem::replace(&mut self.state, State::Moving) else { return };
         let (handle, input, state) = (runtime.handle(), runtime.input(), state(&runtime, true));
         let (sink, events) = mpsc::unbounded_channel::<RuntimeEvent>();
         shell.retry_waiting = false;
         let work: Owning<_> = Box::pin(async move {
-            let result = runtime.run_job(&job, &sink).await;
+            let result = runtime.run_job(&job, request, &sink).await;
             (runtime, result)
         });
-        self.state = State::Running(Box::new(Run { work, events, handle, input, state, aborts: Vec::new(), origin }));
+        self.state = State::Running(Box::new(Run { work, events, handle, input, state, aborts: Vec::new() }));
     }
 
     fn handle(&self) -> Option<AgentHandle> {
@@ -135,7 +133,7 @@ impl Planes for WorkerOnly {
                 shell.watch(&event);
                 shell.records.emit(event_record(event));
             }
-            Event::Ran(mut runtime, result) => {
+            Event::Ran(runtime, result) => {
                 let State::Running(mut run) = std::mem::replace(&mut self.state, State::Moving) else {
                     self.state = State::Idle(runtime);
                     return ControlFlow::Continue(());
@@ -147,9 +145,6 @@ impl Planes for WorkerOnly {
                 shell.records.emit(Outgoing::settled(settled_record(&result), result.ok()));
                 for id in run.aborts {
                     shell.records.success(&id, "abort", None);
-                }
-                if let Some(front_end) = run.origin {
-                    runtime.set_origin(front_end);
                 }
                 self.state = State::Idle(runtime);
             }
@@ -167,7 +162,7 @@ impl Planes for WorkerOnly {
             return;
         }
         if let Some(job) = self.first.pop_front() {
-            return self.start(shell, job, None);
+            return self.start(shell, job, RunRequest::default());
         }
         if let Some(runtime) = self.runtime() {
             shell.reflections(runtime.finished_reflections());
@@ -206,48 +201,43 @@ impl Planes for WorkerOnly {
     }
 
     fn say(&mut self, shell: &mut Shell, id: CommandId, text: String, focus: Option<Focus>) {
-        let Some(runtime) = self.runtime() else {
+        if self.runtime().is_none() {
             return shell.records.error(&id, "prompt", "Agent is already running");
-        };
+        }
         // The run works where its sender is; nothing changes for a runtime with one place.
-        runtime.set_focus(focus);
         shell.records.started(&id, "prompt");
-        self.start(shell, Job::Prompt(text), None);
+        self.start(shell, Job::Prompt(text), RunRequest { focus, ..Default::default() });
     }
 
     async fn command_line(&mut self, shell: &mut Shell, id: CommandId, line: String, focus: Option<Focus>) {
         let Some(runtime) = self.runtime() else {
             return shell.records.error(&id, "prompt", "Agent is already running");
         };
-        runtime.set_focus(focus);
-        let (output, result) = commands::run_command(runtime, &line).await;
+        let (output, result) = commands::run_command(runtime, &line, focus).await;
         shell.command_ran(self, id, output, result);
     }
 
     fn expanded(&mut self, shell: &mut Shell, text: String) {
-        self.start(shell, Job::Prompt(text), None);
+        self.start(shell, Job::Prompt(text), RunRequest::default());
     }
 
     async fn start_sourced(&mut self, shell: &mut Shell, asked: Option<CommandId>, sourced: Sourced) {
-        let Some(runtime) = self.runtime() else {
+        if self.runtime().is_none() {
             if let Some(id) = &asked {
                 shell.records.success(id, "prompt", Some(json!({ "disposition": "scheduled" })));
             }
             return shell.later.push_back(sourced);
-        };
+        }
         if let Some(id) = &asked {
             shell.records.started(id, "prompt");
         }
         // Said before the run: interfaces show where it came from instead of its text, which is
         // nobody's words.
         shell.records.emit(sourced_record(&sourced));
-        let front_end = runtime.channel().to_string();
-        if let Some(origin) = &sourced.origin {
-            runtime.set_origin(origin.clone());
-        }
-        runtime.set_focus(sourced.focus);
+        // Named for its origin in the ledger for this run only, at its sender's focus.
+        let request = RunRequest { focus: sourced.focus, origin: sourced.origin, ..Default::default() };
         let job = Job::Sourced { text: sourced.text, source: sourced.source, cause: sourced.cause };
-        self.start(shell, job, Some(front_end));
+        self.start(shell, job, request);
     }
 
     fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: Behavior, text: String) {
@@ -295,11 +285,10 @@ impl Planes for WorkerOnly {
             return shell.records.error(&id, "bash", "bash is not available while a run is active");
         }
         let State::Idle(mut runtime) = std::mem::replace(&mut self.state, State::Moving) else { return };
-        runtime.set_focus(focus);
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let work: Owning<_> = Box::pin(async move {
-            let result = runtime.run_user_bash(&text, exclude, stop).await;
+            let result = runtime.run_user_bash(&text, exclude, focus, stop).await;
             (runtime, result)
         });
         self.state = State::Bash { work, cancel, id };

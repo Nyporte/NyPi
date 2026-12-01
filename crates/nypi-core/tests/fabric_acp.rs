@@ -336,15 +336,11 @@ fn setup_with(faux: &FauxProvider, hub_settings: Value) -> Setup {
 
 async fn settled(
     events: &mut mpsc::UnboundedReceiver<WorkerEvent>,
-) -> (String, Result<nypi_core::runtime::RunOutcome, String>) {
+) -> (nypi_core::ledger::TaskId, Result<nypi_core::runtime::RunOutcome, String>) {
     loop {
         let event = tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("in time").expect("open");
-        let (task, inner) = match event {
-            WorkerEvent::Beside { task, event } => (Some(task), *event),
-            other => (None, other),
-        };
-        if let WorkerEvent::Settled { outcome, task: text, .. } = inner {
-            return (task.unwrap_or(text), outcome);
+        if let WorkerEvent::Settled { task, text, outcome, .. } = event {
+            return (task.unwrap_or(nypi_core::ledger::TaskId(text)), outcome);
         }
     }
 }
@@ -454,7 +450,7 @@ async fn an_agent_on_one_device_reaches_another_through_the_fabric_judged_once()
     // The evidence holds what the hub carried out, though the agent reported it bare.
     let paths = Paths { home: s.hub.path().to_path_buf() };
     let review = s.pool.settled(&task, &Ok(outcome)).unwrap();
-    let steps = nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &review.ledger_task)
+    let steps = nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &review.task)
         .expect("the task's session");
     let first = &steps.steps[0];
     assert_eq!((first.fabric.as_deref(), first.device.as_deref()), (Some("nypi_read"), Some("laptop")));
@@ -463,8 +459,7 @@ async fn an_agent_on_one_device_reaches_another_through_the_fabric_judged_once()
     let manifest = nypi_core::evidence::manifest(&steps, "Done: [t1] [t3]");
     assert!(manifest.unchecked_change(), "a write through the fabric that nothing checked is flagged");
     let session =
-        std::fs::read_to_string(Ledger::new(paths.ledger()).get(&review.ledger_task).unwrap().session_path.unwrap())
-            .unwrap();
+        std::fs::read_to_string(Ledger::new(paths.ledger()).get(&review.task).unwrap().session_path.unwrap()).unwrap();
     assert!(!session.contains(SECRET));
 }
 
@@ -548,10 +543,12 @@ async fn a_send_back_reconnects_and_the_fabric_serves_the_new_round() {
     s.pool.start(on_vps("Read the notes"), PulseSource::module("test"), None).await.unwrap();
     let (task, outcome) = settled(&mut s.events).await;
     let first = s.pool.settled(&task, &outcome).unwrap();
-    s.pool.continue_task(&task, "Read them again.", 2, PulseSource::module("test"), None).unwrap();
+    s.pool.continue_task(&task.0, "Read them again.", 2, PulseSource::module("test"), None).unwrap();
     let (_, outcome) = settled(&mut s.events).await;
     let second = s.pool.settled(&task, &outcome).unwrap();
-    assert_ne!(first.ledger_task, second.ledger_task);
+    assert_eq!(first.task, second.task, "one task, round after round (decision D129)");
+    let paths = Paths { home: s.hub.path().to_path_buf() };
+    assert_eq!(Ledger::new(paths.ledger()).get(&task).unwrap().round, 1);
 
     let seen = s.agent.seen.lock().unwrap();
     assert_eq!(seen.spawned, 2, "the ended harness was started again");
@@ -565,7 +562,7 @@ async fn a_send_back_reconnects_and_the_fabric_serves_the_new_round() {
     // The push ran on the laptop (a folder that is no repository says so): not withdrawn.
     let pushed = results[2]["content"][0]["text"].as_str().unwrap();
     assert!(pushed.contains("git") && !pushed.contains("Operation aborted"), "{pushed}");
-    // The second round's call is recorded under the second round's task.
+    // The second round's call is recorded under the task.
     let audit = std::fs::read_dir(s.hub.path().join("audit"))
         .unwrap()
         .flatten()
@@ -575,8 +572,7 @@ async fn a_send_back_reconnects_and_the_fabric_serves_the_new_round() {
         .lines()
         .find(|line| line.contains("\"fabric\"") && line.contains("nypi_bash") && line.contains("\"call\""))
         .expect("the push's record");
-    assert!(push.contains(&second.ledger_task.0), "{push}");
-    assert!(!push.contains(&first.ledger_task.0));
+    assert!(push.contains(&second.task.0), "{push}");
 }
 
 /// Stopping the task while a fabric call waits for the user closes the question at once, and
@@ -625,9 +621,11 @@ async fn a_cross_device_call_works_and_is_judged_in_the_folder_it_names() {
         nypi_core::device::this_computer(&Paths { home: s.hub.path().join("laptop-home") }, Some("laptop")).unwrap();
     let devices = Arc::new(Devices(vec![Arc::new(laptop)]));
     let mut tools: Vec<Arc<dyn nypi_agent::Tool>> = Vec::new();
-    let place = nypi_core::place::Place::local(s.hub.path(), &mut tools, &Default::default(), Arc::default());
+    let here = Arc::new(nypi_node::Node::this_computer());
+    let place = nypi_core::place::Place::local(s.hub.path(), here, Arc::default());
     let (place, _) = place.routed(&mut tools, devices, None);
-    let judged = place.judged("read", &json!({ "device": "laptop", "folder": "/srv/proj", "path": "a.txt" })).unwrap();
+    let arguments = json!({ "device": "laptop", "folder": "/srv/proj", "path": "a.txt" });
+    let judged = place.judged(None, "read", &arguments).unwrap();
     let target = judged.target.unwrap();
     assert_eq!(
         (target.device.as_deref(), target.folder.display().to_string()),

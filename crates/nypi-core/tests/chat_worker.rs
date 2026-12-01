@@ -74,10 +74,8 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
     while reply.is_none() || settled.is_none() {
         match next(&mut events).await {
             ModuleEvent::Replied { text, .. } => reply = Some(text),
-            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) => {
-                if let WorkerEvent::Settled { outcome, .. } = *event {
-                    settled = Some(outcome.unwrap());
-                }
+            ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), outcome, .. }) => {
+                settled = Some(outcome.unwrap());
             }
             _ => {}
         }
@@ -170,12 +168,10 @@ async fn a_failing_chat_model_hands_the_message_to_the_principal() {
                 assert!(error.contains("unavailable") && delegated);
                 failed = true;
             }
-            ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) => {
-                if let WorkerEvent::Settled { task, outcome, .. } = *event {
-                    assert!(task.contains("Rename the report"), "{task}");
-                    assert_eq!(outcome.unwrap().status.kind, StatusKind::Done);
-                    break;
-                }
+            ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), text, outcome, .. }) => {
+                assert!(text.contains("Rename the report"), "{text}");
+                assert_eq!(outcome.unwrap().status.kind, StatusKind::Done);
+                break;
             }
             _ => {}
         }

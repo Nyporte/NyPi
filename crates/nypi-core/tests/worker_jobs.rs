@@ -30,8 +30,8 @@ async fn abort_stops_a_running_job() {
             worker
                 .with(|runtime| {
                     Box::pin(async move {
-                        let cancel = runtime.agent.new_abort_scope();
-                        runtime.run_user_bash("sleep 30", false, cancel).await.unwrap()
+                        let cancel = runtime.agent.handle().begin_scope();
+                        runtime.run_user_bash("sleep 30", false, None, cancel).await.unwrap()
                     })
                 })
                 .await

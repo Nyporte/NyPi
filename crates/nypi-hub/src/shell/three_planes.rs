@@ -152,8 +152,8 @@ impl Held {
 async fn start_sourced(records: &Records, worker: &WorkerHandle, sourced: Sourced) -> Result<(), String> {
     records.emit(sourced_record(&sourced));
     let Sourced { text, source, origin, cause, focus, .. } = sourced;
-    let setup = nypi_core::worker::RunSetup { focus, origin, ..Default::default() };
-    worker.start_with(&text, source, cause, setup).map(|_| ())
+    let request = nypi_core::runtime::RunRequest { focus, origin, ..Default::default() };
+    worker.start_with(&text, source, cause, request).map(|_| ())
 }
 
 impl ThreePlanes {
@@ -217,32 +217,31 @@ impl ThreePlanes {
             ModuleEvent::Retry { notice } => {
                 records.emit(FromHub::Event(RunEvent::Retry(notice)).record().from_module(Module::Chat));
             }
-            ModuleEvent::Worker(WorkerEvent::Started { task, pulse }) => {
-                records.emit(FromHub::TaskStarted { task, pulse: Some(pulse.0) });
+            ModuleEvent::Worker(WorkerEvent::Started { task: None, text, pulse }) => {
+                records.emit(FromHub::TaskStarted { task: text, pulse: Some(pulse.0) });
             }
-            ModuleEvent::Worker(WorkerEvent::Runtime(event)) => {
+            ModuleEvent::Worker(WorkerEvent::Runtime { task: None, event }) => {
                 shell.watch(&event);
                 records.emit(event_record(event).from_module(Module::Worker));
             }
-            ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) => {
+            ModuleEvent::Worker(WorkerEvent::Settled { task: None, outcome, .. }) => {
                 records.emit(self.settled(outcome, None));
                 // What a schedule or a module sent meanwhile goes next, in order.
                 if let Some(sourced) = shell.later.pop_front() {
                     self.start_sourced(shell, None, sourced).await;
                 }
             }
-            // A task working beside the conversation's own: the same records, marked with the
-            // task (`lane`), so nobody takes them for the main run's.
-            ModuleEvent::Worker(WorkerEvent::Beside { task, event }) => match *event {
-                WorkerEvent::Started { task: text, pulse } => {
-                    records.emit(FromHub::TaskStarted { task: text, pulse: Some(pulse.0) }.record().in_lane(&task));
-                }
-                WorkerEvent::Runtime(event) => {
-                    records.emit(event_record(event).from_module(Module::Worker).in_lane(&task));
-                }
-                WorkerEvent::Settled { outcome, .. } => records.emit(self.settled(outcome, Some(&task))),
-                WorkerEvent::Beside { .. } => {}
-            },
+            // A task of the pool, beside the conversation's own worker: the same records, marked
+            // with the task (`lane`), so nobody takes them for the main run's.
+            ModuleEvent::Worker(WorkerEvent::Started { task: Some(task), text, pulse }) => {
+                records.emit(FromHub::TaskStarted { task: text, pulse: Some(pulse.0) }.record().in_lane(&task.0));
+            }
+            ModuleEvent::Worker(WorkerEvent::Runtime { task: Some(task), event }) => {
+                records.emit(event_record(event).from_module(Module::Worker).in_lane(&task.0));
+            }
+            ModuleEvent::Worker(WorkerEvent::Settled { task: Some(task), outcome, .. }) => {
+                records.emit(self.settled(outcome, Some(&task.0)))
+            }
             // The principal's verdict on a settled task. Sent back, it is working again and the
             // user hears nothing. Accepted without words of chat's own, the worker's report is
             // the answer, as it was before reviews (decision D19).
@@ -346,10 +345,7 @@ impl Planes for ThreePlanes {
                 tokio::spawn(async move {
                     let result = worker
                         .with(move |runtime| {
-                            Box::pin(async move {
-                                runtime.set_focus(focus);
-                                commands::run_command(runtime, &line).await
-                            })
+                            Box::pin(async move { commands::run_command(runtime, &line, focus).await })
                         })
                         .await;
                     let (text, result) =
@@ -447,10 +443,7 @@ impl Planes for ThreePlanes {
         tokio::spawn(async move {
             let ran = worker
                 .with(move |runtime| {
-                    Box::pin(async move {
-                        runtime.set_focus(focus);
-                        runtime.run_user_bash(&text, exclude, cancel).await
-                    })
+                    Box::pin(async move { runtime.run_user_bash(&text, exclude, focus, cancel).await })
                 })
                 .await;
             running.lock().unwrap().running.remove(&number);

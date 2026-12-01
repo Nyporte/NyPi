@@ -118,7 +118,7 @@ fn a_review_and_idle_time_are_briefed_for_what_they_are() {
     let sources = Sources { paths: &paths, vault: Some(&vault), valve: None, dmn: &dmn };
     let settled = Settled {
         task: "t-1".into(),
-        ledger_task: "t-1".into(),
+        ledger_task: None,
         round: 0,
         workspace: Some("10-workspaces/261119-checkout".into()),
         brief: TaskBrief { goal: Some("g-a71a50".into()), topic: "Build the checkout".into(), ..Default::default() },

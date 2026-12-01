@@ -9,7 +9,6 @@ use nypi_ai::{ContentBlock, Message};
 
 use crate::config::Settings;
 use crate::principal::Stimulus;
-use crate::pulse::PulsePayload;
 
 /// A long worker report is cut to this many characters in chat's context; the user saw all of it.
 const RESULT_CONTEXT_CHARS: usize = 4000;
@@ -152,11 +151,6 @@ impl BasePrompt {
         }
         (prompt, warning)
     }
-}
-
-pub(super) fn result_note(pulse: crate::pulse::Pulse) -> Option<Message> {
-    let PulsePayload::RunSettled { status, answer } = pulse.payload else { return None };
-    Some(settled_note(&status, &answer))
 }
 
 /// A task's result as chat's context holds it: the user has seen the report already.

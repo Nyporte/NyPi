@@ -12,11 +12,11 @@ use serde_json::Value;
 use super::guard::{Disk, Guard};
 use super::policy::{ApprovalSettings, Policy, sensitive_files};
 use crate::config::Paths;
-use crate::place::{CallTarget, Judged};
+use crate::place::{CallTarget, Focus, Judged};
 
-/// Where a call of a tool with these arguments is carried out, when not at the runtime's own
-/// place (`Place::judged`).
-pub type CallRouter = Arc<dyn Fn(&str, &Value) -> Option<Judged> + Send + Sync>;
+/// Where a call of a tool with these arguments, made by a run at a focus, is carried out, when
+/// not at the runtime's own place (`Place::judged`).
+pub type CallRouter = Arc<dyn Fn(Option<&Focus>, &str, &Value) -> Option<Judged> + Send + Sync>;
 
 /// The guard and the approval policy that judge calls at one place.
 pub(super) type Judges = Arc<(Guard, Policy)>;
@@ -77,9 +77,9 @@ impl Judge {
 
     /// Where the router says a call goes; None when it stays at the runtime's own place and is
     /// what it says it is.
-    pub(super) fn route(&self, tool: &str, arguments: &Value) -> Option<Judged> {
+    pub(super) fn route(&self, focus: Option<&Focus>, tool: &str, arguments: &Value) -> Option<Judged> {
         let router = self.router.lock().unwrap().clone();
-        router.and_then(|router| router(tool, arguments))
+        router.and_then(|router| router(focus, tool, arguments))
     }
 
     /// The guard and policy for calls carried out at `target`, or at the runtime's own place.

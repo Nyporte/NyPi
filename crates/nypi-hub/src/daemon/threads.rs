@@ -35,8 +35,6 @@ pub(crate) struct Thread {
     pub(super) release: Mutex<Option<oneshot::Sender<()>>>,
     /// Runs this thread began by itself: the tasks its session's last process left unfinished.
     pub(crate) resuming: usize,
-    /// Specialists working for this conversation in the background, not reported yet.
-    pub(super) delegations: Arc<AtomicUsize>,
 }
 
 impl Thread {
@@ -90,28 +88,6 @@ impl Thread {
             let _ = hub.board_viewed.set(link.viewers());
         }
         let (commands, inbox) = mpsc::unbounded_channel::<String>();
-        // A conversation can have specialists working for it in the background (decision D67,
-        // part 4). When one finishes, its report is a pulse in this thread; it is handed to the
-        // conversation as a prompt that is nobody's words, so it waits its turn behind what runs
-        // and is reviewed as a task of its own. The listener ends with the thread's bus.
-        let delegations = match role {
-            Role::Conversation | Role::Local("cli") => {
-                let mut reports = runtime.pulses().subscribe("reports", &[PulseKind::Reported]);
-                let conversation = commands.downgrade();
-                tokio::spawn(async move {
-                    while let Some(pulse) = reports.recv().await {
-                        let PulsePayload::Reported { text, .. } = &pulse.payload else { continue };
-                        let Some(conversation) = conversation.upgrade() else { break };
-                        let report = json!({
-                            "type": "prompt", "message": text, "source": pulse.source, "origin": "report", "cause": pulse.id,
-                        });
-                        let _ = conversation.send(report.to_string());
-                    }
-                });
-                runtime.allow_background_delegation()
-            }
-            _ => Arc::default(),
-        };
         let teller = Teller {
             paths: runtime.paths.clone(),
             notifier,
@@ -150,7 +126,6 @@ impl Thread {
             pumping,
             release: Mutex::new(Some(release)),
             resuming,
-            delegations,
         }
     }
 
@@ -182,11 +157,6 @@ impl Thread {
 
     pub(super) fn busy(&self) -> bool {
         self.hub.busy.load(Ordering::SeqCst) || self.hub.beside.load(Ordering::SeqCst) > 0
-    }
-
-    /// Specialists still working for this conversation in the background.
-    pub(super) fn delegated(&self) -> usize {
-        self.delegations.load(Ordering::SeqCst)
     }
 
     /// Give the runtime a command line. False when the thread is closed.

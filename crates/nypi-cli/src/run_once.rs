@@ -111,7 +111,7 @@ pub(crate) async fn print_run(
     };
     runtime.audit("cli", serde_json::json!({ "mode": if json { "json" } else { "print" }, "prompt": prompt }));
     let started = std::time::Instant::now();
-    let outcome = runtime.run_job(&job, &tx).await?;
+    let outcome = runtime.run_job(&job, nypi_core::runtime::RunRequest::default(), &tx).await?;
     drop(tx);
     let _ = printer.await;
     if !json {

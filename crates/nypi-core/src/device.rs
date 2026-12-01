@@ -1,14 +1,16 @@
-//! This computer as a node that is a process of its own (`nypi node`, docs/devices.md): what it
-//! offers a hub on another machine, and its own last word on each call. It offers the tools of
-//! `tools/` (files, the shell), made for the folder each call names, under this machine's own
-//! sandbox and protected paths, read from this machine's own settings. Its gate is this
-//! machine's guard: what may never be touched here is decided here, whatever the hub asked.
+//! This computer as a node (docs/devices.md): what it offers a hub, and its own last word on each
+//! call. It offers the tools of `tools/` (files, the shell) and the command tools it is given,
+//! made for the folder each call names, under this machine's own sandbox and protected paths.
+//! Its gate is this machine's guard: what may never be touched here is decided here, whatever
+//! the hub asked. `nypi node` runs one as a process of its own (`this_computer`, from this
+//! machine's own settings); the hub's runtimes each hold one in process (`local_node`), which
+//! serves both the runtime's own folder and any other folder here (decision D129).
 //!
 //! It also hosts this machine's coding harnesses (decision D110, `LocalHarnessHost`): the ACP
 //! agents this machine's own settings name, started in its own sandbox. The hub's own node uses
 //! the same host, so a harness on the hub's computer and one on any other run the same way.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -24,28 +26,33 @@ use crate::place::{DEVICE_TOOLS, OnNode};
 use crate::protected::Protected;
 use crate::sandbox::Sandbox;
 
-/// What every call's tool is made from: this machine's rules.
+/// What every call's tool is made from: this machine's rules, and what the node offers.
 struct Rules {
     paths: Paths,
     sandbox: Sandbox,
     protected: Arc<Protected>,
+    command_tools: BTreeMap<String, crate::tools::command::CommandToolConfig>,
 }
 
 impl Rules {
-    /// The device tool `name`, working in `folder`.
-    fn tool(&self, name: &str, folder: &Path) -> Option<Arc<dyn Tool>> {
-        // Lucia's own tools are not a device's: their files are named, never used.
-        let unused = self.paths.home.join("unused");
+    /// The tool `name` (a device tool or a command tool), working in `folder`.
+    fn tool(&self, name: &str, folder: &Path) -> Result<Arc<dyn Tool>, String> {
         let sandbox = self.sandbox.in_folder(folder);
-        crate::tools::create_tools(&[name.to_string()], folder, &unused, &unused, &sandbox, &self.protected).pop()
+        if let Some(config) = self.command_tools.get(name) {
+            let tool = crate::tools::command::CommandTool::new(name, config, folder)
+                .map_err(|error| format!("Command tool {name}: {error:#}"))?;
+            return Ok(Arc::new(tool.sandboxed(&sandbox)));
+        }
+        let made = crate::tools::create_device_tools(&[name.to_string()], folder, &sandbox, &self.protected);
+        made.into_iter().next().ok_or_else(|| format!("{name} is not offered here"))
     }
 }
 
-/// A device tool that works in whichever folder the call names.
+/// A tool that works in whichever folder the call names.
 struct InFolder {
-    name: &'static str,
+    name: String,
     rules: Arc<Rules>,
-    /// The tool as made for the user's home: what it declares does not depend on the folder.
+    /// The tool as made for one folder: what it declares does not depend on the folder.
     shape: Arc<dyn Tool>,
 }
 
@@ -60,11 +67,52 @@ impl NodeTool for InFolder {
     }
 
     async fn run(&self, arguments: Value, call: CallContext) -> CallResult {
-        match self.rules.tool(self.name, Path::new(&call.folder)) {
-            Some(tool) => OnNode(tool).run(arguments, call).await,
-            None => CallResult::error(format!("{} is not offered here", self.name)),
+        match self.rules.tool(&self.name, Path::new(&call.folder)) {
+            Ok(tool) => OnNode(tool).run(arguments, call).await,
+            Err(why) => CallResult::error(why),
         }
     }
+}
+
+/// What a node of this computer is made of.
+pub struct LocalNode {
+    pub paths: Paths,
+    pub sandbox: Sandbox,
+    pub protected: Arc<Protected>,
+    /// The device tools it offers (names of `DEVICE_TOOLS`; others are ignored).
+    pub tools: Vec<String>,
+    /// The command tools it offers, by name.
+    pub command_tools: BTreeMap<String, crate::tools::command::CommandToolConfig>,
+    /// A folder its tools' declarations are made for (any folder will do).
+    pub shape_folder: PathBuf,
+    /// Its coding harnesses: this machine's own settings' (`LocalHarnessHost`) when None.
+    pub harnesses: Option<Arc<dyn nypi_node::HarnessHost>>,
+    /// Its name; the machine's own without one.
+    pub name: Option<String>,
+}
+
+/// This computer's node as `spec` makes it, and why a command tool it was given could not be
+/// made. Each call's tool is made for the folder the call names, and judged by this machine's
+/// guard for that folder.
+pub fn local_node(spec: LocalNode) -> (Node, Vec<String>) {
+    let LocalNode { paths, sandbox, protected, tools, command_tools, shape_folder, harnesses, name } = spec;
+    let rules = Arc::new(Rules { paths: paths.clone(), sandbox, protected, command_tools });
+    let mut node = match name.as_deref() {
+        Some(name) => Node::this_computer().named(name),
+        None => Node::this_computer(),
+    };
+    let mut errors = Vec::new();
+    let device = DEVICE_TOOLS.iter().map(|name| name.to_string()).filter(|name| tools.contains(name));
+    let offered: Vec<String> = device.chain(rules.command_tools.keys().cloned()).collect();
+    for name in offered {
+        match rules.tool(&name, &shape_folder) {
+            Ok(shape) => node.register(Arc::new(InFolder { name, rules: rules.clone(), shape })),
+            Err(why) => errors.push(why),
+        }
+    }
+    let harnesses = harnesses.unwrap_or_else(|| Arc::new(LocalHarnessHost::new(paths.clone())));
+    let node = node.with_gate(gate(rules)).with_context(context_reader(paths)).with_harnesses(harnesses);
+    (node, errors)
 }
 
 /// This machine's coding harnesses (decision D110): the ACP agents its own settings name (`agy`,
@@ -203,29 +251,26 @@ fn collect_key_envs(value: &Value, keys: &mut std::collections::HashSet<String>)
     }
 }
 
-/// This computer's node, named `name` (the machine's own name without one). Settings that do
-/// not read are an error, not the defaults: they name the env files whose keys it protects.
+/// This computer's node as `nypi node` runs it, named `name` (the machine's own name without
+/// one): the device tools, under this machine's own settings. Settings that do not read are an
+/// error, not the defaults: they name the env files whose keys it protects.
 pub fn this_computer(paths: &Paths, name: Option<&str>) -> anyhow::Result<Node> {
     // The user's own settings on this machine, never a project's.
     let settings = Settings::load(paths, &paths.home)
         .map_err(|error| anyhow::anyhow!("{} does not read: {error:#}", paths.settings().display()))?;
     let protected = Arc::new(Protected::new(paths, &settings.env_files));
     let (sandbox, _) = Sandbox::detect(&settings.sandbox, &protected);
-    let rules = Arc::new(Rules { paths: paths.clone(), sandbox, protected });
-    let mut node = match name {
-        Some(name) => Node::this_computer().named(name),
-        None => Node::this_computer(),
-    };
-    let home = dirs::home_dir().unwrap_or_else(|| paths.home.clone());
-    for name in DEVICE_TOOLS {
-        if let Some(shape) = rules.tool(name, &home) {
-            node.register(Arc::new(InFolder { name, rules: rules.clone(), shape }));
-        }
-    }
-    Ok(node
-        .with_gate(gate(rules))
-        .with_context(context_reader(paths.clone()))
-        .with_harnesses(Arc::new(LocalHarnessHost::new(paths.clone()))))
+    let (node, _) = local_node(LocalNode {
+        paths: paths.clone(),
+        sandbox,
+        protected,
+        tools: DEVICE_TOOLS.iter().map(|name| name.to_string()).collect(),
+        command_tools: BTreeMap::new(),
+        shape_folder: dirs::home_dir().unwrap_or_else(|| paths.home.clone()),
+        harnesses: None,
+        name: name.map(str::to_string),
+    });
+    Ok(node)
 }
 
 /// The longest context file a device hands over; a longer one is cut, and says so.
@@ -284,10 +329,8 @@ fn context_reader(paths: Paths) -> nypi_node::ContextReader {
             .unwrap_or_default()
             .into_iter()
             .map(|specialist: crate::specialist::Specialist| nypi_node::proto::SpecialistNote {
-                kind: match specialist.profile.kind {
-                    crate::specialist::SpecialistKind::Native => "native".into(),
-                    crate::specialist::SpecialistKind::External => "external".into(),
-                },
+                // Only a native profile loads (decision D129).
+                kind: "native".into(),
                 description: specialist.profile.description,
                 model: specialist.profile.model,
                 thinking: specialist.profile.thinking,
@@ -302,24 +345,42 @@ fn context_reader(paths: Paths) -> nypi_node::ContextReader {
     })
 }
 
+/// How many folders' guards a node keeps made: a hub that works in many folders over days
+/// makes the rest again when they come back.
+const GUARDS_KEPT: usize = 32;
+
+/// The guards a node made for the folders its calls named lately, newest last.
+#[derive(Default)]
+struct Guards(VecDeque<(PathBuf, Arc<Guard>)>);
+
+impl Guards {
+    fn for_folder(&mut self, folder: &Path, make: impl FnOnce() -> Guard) -> Arc<Guard> {
+        if let Some(at) = self.0.iter().position(|(kept, _)| kept == folder) {
+            let entry = self.0.remove(at).expect("found");
+            self.0.push_back(entry);
+        } else {
+            if self.0.len() == GUARDS_KEPT {
+                self.0.pop_front();
+            }
+            self.0.push_back((folder.to_path_buf(), Arc::new(make())));
+        }
+        self.0.back().expect("just kept").1.clone()
+    }
+}
+
 /// The device's own refusals: a folder that is not there, and whatever this machine's guard
 /// never allows (its protected files, catastrophic commands).
 fn gate(rules: Arc<Rules>) -> Gate {
-    let guards: Mutex<HashMap<PathBuf, Arc<Guard>>> = Mutex::default();
+    let guards: Mutex<Guards> = Mutex::default();
     Arc::new(move |call: &Call| {
         let folder = PathBuf::from(&call.folder);
         if !folder.is_dir() {
             return Some(format!("{} is not a folder on this device", call.folder));
         }
-        let guard = guards
-            .lock()
-            .unwrap()
-            .entry(folder.clone())
-            .or_insert_with(|| {
-                let protected = (*rules.protected).clone();
-                Arc::new(Guard::new(&rules.paths, &folder, protected, rules.sandbox.judges_every_path()))
-            })
-            .clone();
+        let guard = guards.lock().unwrap().for_folder(&folder, || {
+            let protected = (*rules.protected).clone();
+            Guard::new(&rules.paths, &folder, protected, rules.sandbox.judges_every_path())
+        });
         guard.check(&call.tool, &call.arguments)
     })
 }
@@ -406,6 +467,30 @@ mod tests {
         let secret = json!({ "path": home.path().join("auth.json") });
         let refused = call(&node, "c-4", "read", secret, site.path()).await;
         assert!(matches!(refused, FromNode::Refused { .. }), "the key file is this device's to protect: {refused:?}");
+    }
+
+    /// A node keeps the guards of the folders it worked in lately, and lets the oldest go.
+    #[test]
+    fn a_nodes_guards_are_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let made = std::cell::Cell::new(0);
+        let mut guards = Guards::default();
+        let mut guard_for = |folder: &str| {
+            guards.for_folder(Path::new(folder), || {
+                made.set(made.get() + 1);
+                Guard::new(&paths, Path::new(folder), Protected::new(&paths, &[]), false)
+            })
+        };
+        let first = guard_for("/f0");
+        assert!(Arc::ptr_eq(&first, &guard_for("/f0")), "kept");
+        for n in 1..=GUARDS_KEPT {
+            guard_for(&format!("/f{n}"));
+        }
+        assert_eq!(made.get(), GUARDS_KEPT + 1);
+        guard_for("/f0");
+        assert_eq!(made.get(), GUARDS_KEPT + 2, "the oldest was let go and made again");
+        assert_eq!(guards.0.len(), GUARDS_KEPT);
     }
 
     #[test]

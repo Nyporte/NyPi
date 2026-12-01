@@ -195,13 +195,9 @@ pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
             .specialists
             .iter()
             .map(|s| {
-                let kind = match s.profile.kind {
-                    crate::specialist::SpecialistKind::Native => "native",
-                    crate::specialist::SpecialistKind::External => "external CLI",
-                };
                 let domain =
                     if s.profile.domain.is_empty() { String::new() } else { format!(", {}", s.profile.domain) };
-                format!("- {} ({kind}{domain}): {}", s.name, s.profile.description)
+                format!("- {} (native{domain}): {}", s.name, s.profile.description)
             })
             .collect();
         sections.push(section("specialists", &roster.join("\n")));

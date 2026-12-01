@@ -22,7 +22,7 @@ NyPi/
   Cargo.toml              the Rust workspace
   crates/
     nypi-ai/              message model, streaming events, provider adapters, retries, embeddings
-    nypi-agent/           the turn loop, the tool trait, hooks, steering and follow-up queues, cancellation
+    nypi-agent/           the turn loop, the tool trait, gates and observers, steering and follow-up queues, run scopes
     nypi-vault/           what NyPi keeps: episodic memory, the Markdown vault and its index, assets, secrets,
                           and the append-only logs, locks, and whole-file writes they rest on; no model code
     nypi-core/            tools, sessions, compaction, prompts, skills, settings, the Inspector, the runtime, the planes
@@ -65,9 +65,9 @@ Notable module folders:
 
 | Folder | What is in it |
 |---|---|
-| `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, its options, place context, the folder's configuration), `assembly.rs` (how one is put together, decision D124: the harness every runtime stands on, then NyPi's own model or an ACP agent fitted on it, `Engine`), `preparation.rs` (the prompt's sources, the transcript's system message, the hook that prepares each turn), `compactor.rs` (compaction), `run.rs` (a prompt becomes a run), `tasks.rs` (the ledger side, resuming, installing an ACP agent), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
+| `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, its options, its `Driver`, the run under way and what a run changes for its own sake, the folder's configuration), `assembly.rs` (how one is put together, decision D124: the harness every runtime stands on, then NyPi's own model or an ACP agent fitted on it, `Engine`), `preparation.rs` (the prompt's sources, the transcript's system message, the hook that prepares each turn), `compactor.rs` (compaction), `run.rs` (a prompt and its `RunRequest` become a run), `tasks.rs` (the ledger side, resuming, installing an ACP agent), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
 | `nypi-core/src/inspector/` | The Inspector (§3.5, decision D124): `mod.rs` (the facade and the one gate every call passes), `audit.rs` (the audit log's writer), `alerts.rs` (alerts and the newest kept), `judge.rs` (where a call is judged: the runtime's own place or the target it is routed to), `guard.rs` (what never runs), `policy.rs` (what needs the user's yes), `approval.rs` (the reviewer and the user's question) |
-| `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it) |
+| `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it), `state.rs` (what chat is doing, one state behind one lock, decision D129) |
 | `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `traces.rs` (the causal graph across the planes), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`, the six `vault_*` tools in `vault.rs`, `asset_manage` in `assets.rs`) |
@@ -179,11 +179,19 @@ The same algorithm as Pi ([pi-analysis.md §3](pi-analysis.md#3-agent-the-turn-l
 - turns continue while there are tool calls or queued messages;
 - steering is drained after each turn, follow-ups when the agent would otherwise stop (`steeringMode`,
   `followUpMode` set how many one drain takes);
-- `before_tool_call` can block a call and `after_tool_call` can rewrite its result;
+- around each call (decision D129) are two roles, kept apart: **gates** (`ToolGate::check`, the Inspector) may refuse
+  it before anything of it happens, and an abort never waits for one; **observers** (`ToolObserver`: the
+  Inspector's scrubbing, the ledger's record, the `[tN]` reference) hear of each call the gates let through
+  (`started`) and may rewrite its result (`finished`), in order;
+- a run works within a `RunScope`: its abort scope, begun by whoever prepares the run (`AgentHandle::begin_scope`) and
+  kept from that preparation (a compaction) through every request and retry of it, and its focus, which every tool
+  call is told in its `ToolContext` and every gate is given, so two runs that share their tools never share where
+  they work. The loop never replaces the handle's scope itself; the tool calls of one reply share one child token,
+  which `interrupt_tool` cancels;
 - tool calls run in parallel by default, in sequence when the config or a tool asks;
 - a `length` stop fails every tool call in that message;
 - a tool's result may end the run (`ToolOutput.terminate`): the loop stops after a batch when every result asks to (a
-  hook's terminating block included), or when one that succeeded asks to and none of the batch failed, so a failed
+  gate's terminating block included), or when one that succeeded asks to and none of the batch failed, so a failed
   sibling is still shown to the model (decision D113). Steering still continues a run so ended;
 - `TurnHooks::before_next_turn` runs before each turn after the first (Pi's `prepareNextTurn`): it may replace the
   transcript and add messages ahead of queued ones. The runtime's hook compacts when needed and brings the prompt's
@@ -192,7 +200,10 @@ The same algorithm as Pi ([pi-analysis.md §3](pi-analysis.md#3-agent-the-turn-l
 - the loop is cancelled through a `CancellationToken`.
 
 The loop emits `AgentEvent`s on one channel; the Inspector, the ledger, the board link (which hands the board typed
-reports in the process, decision D127), and every interface consume the same stream (principle A1).
+reports in the process, decision D127), and every interface consume the same stream (principle A1). The loop is NyPi's
+own model's alone. An ACP coding agent's run (§4.2.4) is another driver of the same `AgentHandle`, transcript, and
+observers, in `nypi-core` (`runtime::Driver`): it reports the same events, so nothing that follows a run can tell the
+two apart.
 
 ```rust
 #[async_trait] trait Tool: Send + Sync {
@@ -261,7 +272,8 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   run of an open conversation; its other settings when the conversation opens again.
 - **Command tools**: `commandTools` declares external programs as tools (`tools/command.rs`): a description, a JSON
   Schema, and an argv template where `{name}` takes argument `name`, with no shell, so an argument cannot start a
-  second command. They share `bash`'s process handling and its sandbox, and are offered at the hub's own folder only.
+  second command. They share `bash`'s process handling and its sandbox, and are this computer's node's (§3.7): made
+  for the folder each call works in, on this computer only.
 - **MCP** (`mcp.rs`): stdio servers, Streamable HTTP (`url`), and the legacy HTTP+SSE transport (`"transport": "sse"`,
   or as a fallback when the initialize is refused with 400, 404, or 405). Tools appear as `mcp__<server>__<tool>`;
   servers with resources get `list_resources` and `read_resource`; prompt templates become `/mcp:<server>:<prompt>`
@@ -320,7 +332,7 @@ and the sandbox:
 - `self.md` and the goals file change only through their versioned tools; the vault only through the `vault_*`
   tools, in process (§4.4).
 
-**Guard.** A `before_tool_call` hook that blocks what is never acceptable: destructive `bash` patterns (`rm -rf /`,
+**Guard.** The first thing the gate checks (`ToolGate::check`), blocking what is never acceptable: destructive `bash` patterns (`rm -rf /`,
 `mkfs`, `dd of=/dev/`, fork bombs, `chmod -R 777 /`, writes to `~/.ssh`, ...), writes to what `Protected` names,
 and commands that are the user's alone (`nypi trust`, `nypi supervisor`, `nypi hub`, `nypi node`, `nypi relay`,
 `nypi devices`, `nypi send`, `nypi attach`, `nypi rate`, `nypi secrets`, `nypi pair`, `nypi update`), whatever path
@@ -357,9 +369,8 @@ file a call really reaches:
   the one table of providers' variables, which with them names
   Bedrock's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_BEARER_TOKEN_BEDROCK`; the same
   list is what `LocalHarnessHost::own_keys` keeps from a coding agent). Ordinary variables are untouched. What a subprocess should have is named:
-  `sandbox.allowEnv`, a specialist's `passEnv` or `env`, an MCP server's or command tool's `env`.
-- Not sandboxed: MCP servers and external specialists (programs the user configured; the latter bring their own
-  sandbox). Both start with the clean environment, and a specialist cannot be sent into a protected folder.
+  `sandbox.allowEnv`, a coding agent's `passEnv`, an MCP server's or command tool's `env`.
+- Not sandboxed: MCP servers (programs the user configured). They start with the clean environment.
 
 **Approvals.** After the guard, a policy decides which calls need the user's yes. A match is a question, not a
 refusal, so it covers routine but consequential actions: `git push`, history-discarding git commands, `sudo`,
@@ -369,7 +380,7 @@ shell or SSH configuration. `approval.commands` (regexes) and `approval.tools` (
 rules; `approval.mode` is `risky` (default), `all`, or `off`. The guard also refuses `nypi acp` and `nypi mcp-bridge`
 from the agent (decision D110).
 
-- **Three stages, one gate** (decision D109). Every question, a NyPi worker's (`before_tool_call`) and a coding
+- **Three stages, one gate** (decision D109). Every question, a NyPi worker's (`ToolGate::check`) and a coding
   agent's (`approve_external`, from ACP's `session/request_permission`, §4.2.4), goes through the same steps:
   1. **The guard** refuses what never runs (Layer 0), before anyone is asked; for an agent's request it judges the
      action by its ACP kind as the NyPi tool it is like (`Guard::check_external`: a command as `bash`, a change to a
@@ -390,8 +401,7 @@ from the agent (decision D110).
   and channel. The Inspector takes the first answer from any of them (`Inspector::answer`) and, however the wait ends,
   closes it everywhere (`Approval::Closed`, `approval_resolved`). That is the only way a question leaves the
   shell, the hub's pump, Telegram, the terminal, or the TUI (decision D125): a run that settles does not clear them,
-  since tasks beside the conversation and background specialists ask through the same approver and may still be
-  waiting; only a user's own abort clears what a terminal or the TUI shows.
+  since the tasks beside the conversation ask through the same approver and may still be waiting; only a user's own abort clears what a terminal or the TUI shows.
 - Calls of one reply are prepared side by side (decision D73), so a call waiting for an answer holds up none of the
   others. Abort cancels the wait, and however a wait ends (an answer, the timeout, the asking run stopped) every
   interface is told it is closed. No one to ask, no answer within `approval.timeoutSeconds` (180, decision D109; the
@@ -407,6 +417,17 @@ from the agent (decision D110).
 The `Runtime` (`runtime/`) owns the agent, the session, the Inspector, compaction, and the ledger side of a run, and
 emits `RuntimeEvent`s (agent events, alerts, compaction, retries). Messages are persisted at each `message_end`, so a
 crash loses at most the message in flight.
+
+**What one run is** (decision D129). A runtime holds what lasts from run to run; what one run is comes with it as a
+typed `RunRequest`, given to `prompt_caused` or `run_job` and gone when the run ends: the task's id when its starter
+named it, the send-back round, the task's title, workspace, goal, activation, and trace, where it works (`focus`), how
+it sets its thinking level, and its origin in the ledger. The run under way (`RunState`) is what the turn hook, the
+observer, and the prompt read while it runs; what a run changed of the runtime for its own sake (a trusted device
+folder's skills, specialists, and settings, the request's thinking level) is put back when it ends. Nothing a run is
+given is left for whichever run comes next, and there is no setter for it. The run's abort scope is begun with it and
+covers its preparation (a compaction before the first request), its requests, retries, and nudges; an abort between
+runs is the next job's own scope (`compact`, the user's `!command`). Its turns run on its `Driver`: NyPi's own loop on
+a model, or an ACP coding agent (§4.2.4).
 
 **Auto-retry** (decisions D42, D43; `nypi_ai::retry`, `retry.rs`). A reply that fails with a transient error
 (overloaded, rate limits, 429/500/502/503/504/520/524, network and stream failures, Gemini's `MALFORMED_FUNCTION_CALL`
@@ -431,8 +452,8 @@ raise a warning. A run that ended in an error, abort, or the token limit is deri
 for a status line when it is Blocked, Failed, or Continuing; `Done:` is welcome on multi-step work and never forced.
 
 **Continuing needs a way back** (decision D59). A run that ends `Continuing` is over unless something brings the agent
-back, so the status stands only when the run set a schedule that is still active, or has a specialist working for it
-(§4.5); its task then goes to `Waiting` in the ledger. Otherwise the runtime tells the agent its turn is over
+back, so the status stands only when the run set a schedule that is still active; its task then goes to `Waiting` in
+the ledger. Otherwise the runtime tells the agent its turn is over
 (`status::continue_nudge`): finish now, set a schedule, or say Done, Blocked, or Failed. After `maxContinuations` (3)
 such promises the run becomes a synthesized `Blocked` with an alert.
 
@@ -450,21 +471,26 @@ the audit log, every interface's `Sources:` footer, and RPC's `agent_settled`.
 ### 3.7 Place: where a call is carried out
 
 Reading a file, running a command, and editing are things a device does, so the agent does not hold those tools
-itself: it holds what its place's node declares (`place.rs`, docs/devices.md). A runtime's device tools are
-registered into this computer's node (`device::this_computer`, the same node `nypi node` runs), in this process, and
-each call goes to the node, which carries it out under its own gate, sandbox, and journal. Lucia's own tools (memory,
-schedules, goals, delegation, the self-prompt, the vault, MCP tools) stay with the runtime.
+itself: it holds what its place's node declares (`place.rs`, docs/devices.md). This computer is one node in each
+runtime (`device::local_node`, decision D129; `nypi node` runs the same kind, `device::this_computer`): it offers the
+device tools and the command tools it is given, makes each call's tool for the folder the call names
+(`create_device_tools`, apart from Lucia's own `create_own_tools`), and judges it by this machine's guard for that
+folder (made at most once per folder among the last 32). The runtime's own folder and any other folder here go to the
+same node, so a call works the same wherever it is on this computer. Lucia's own tools (memory, schedules, goals,
+delegation, the self-prompt, the vault, MCP tools) stay with the runtime.
 
 - **Routed places** (decision D79). A runtime given the hub's devices (`RuntimeOptions::devices`, a `DeviceLookup`
-  the hub's register implements) works at the focus of each run (`Runtime::set_focus`): a folder on this computer,
-  or a folder on a paired device (`Focus { device, folder }`). Its device tools also take an optional `device`, so one
+  the hub's register implements) works at the focus of each run (`RunRequest::focus`, decision D129): a folder on this
+  computer, or a folder on a paired device (`Focus { device, folder }`). The place holds no focus of its own: each call
+  carries its run's in its `ToolContext`, and the Inspector judges it there, so chat's quick reads at the user's focus
+  and a worker's task elsewhere never move each other. Its device tools also take an optional `device`, so one
   call can go to a second device (at the user's home there), and `on_device { device, tool, arguments, folder }` calls
   a tool only some device declares. The prompt's `<devices>` section lists each device with its kind, system, home,
   whether it is connected, and the tools only it has. Each tool works with a folder given per call.
 - **Harnesses on the fabric** (decision D110). A node's `Report.harnesses` (the coding agents its device's own settings
   name, and whether each can start) reaches `DeviceInfo.harnesses` and the `<devices>` section; `Place::node_for`
-  gives the node, the folder, and the `CallTarget` a harness for a device runs at, and `Place::local_hosting` makes this
-  computer's node host harnesses as `nypi node` does elsewhere.
+  gives the node, the folder, and the `CallTarget` a harness for a run's focus runs at, and this computer's node hosts
+  harnesses as `nypi node` does elsewhere.
 - **Judged for where it goes.** The Inspector asks the place where a call would be carried out (`Place::judged`) and
   judges it with a guard and approval policy seated there, made once per target: the target folder for relative
   paths, and for a device its home and sensitive files, without following paths on this computer's disk. `on_device`
@@ -474,14 +500,14 @@ schedules, goals, delegation, the self-prompt, the vault, MCP tools) stay with t
   (`ToNode::ReadPlaceContext`) and gets `PlaceContext { context_files, trusted_settings, skills, specialists }`:
   the context files on the way down to the folder always, and the rest only where the folder is trusted on that
   device (decision D61, `nypi trust` run there). The run's prompt has that folder's context files beside the user's
-  global file from the hub. From a trusted device folder (decisions D83, D91; `apply_place_context`):
+  global file from the hub. From a trusted device folder (decisions D83, D91; `Runtime::apply_run`):
   - its skills join the skill index (read at the device);
-  - its native specialists join the roster (their experience kept under `~/.nypi/places/<device>/specialists/`) and
-    work at the run's focus, on that device; an external specialist is never run for a folder on another device;
+  - its specialists join the roster (their experience kept under `~/.nypi/places/<device>/specialists/`) and work at
+    the run's focus, on that device;
   - its `trusted_settings` apply through an allowlist: the thinking level (clamped to the model), compaction, retries,
     and tools added to the approval list. Never read from a device: the approval mode, env files, MCP servers, the
-    sandbox, channels, the hub, the board, and command tools. The hub's own values come back when the run works
-    elsewhere, and what the last run added is taken out before the next.
+    sandbox, channels, the hub, the board, and command tools. What the run took is the run's: the hub's own values
+    and roster come back when it ends (`restore_run`).
 - **A focus on another folder of this computer** follows only that folder's context files; the conversation keeps
   the settings, skills, and specialists of the hub's own folder (`--standalone` in that folder loads all of it).
   The user's own `!command` runs in the focus folder, and is refused with the reason when the focus is on a device.
@@ -622,7 +648,9 @@ struct Pulse { id, thread: Option<String>, source, priority, at, causation: Opti
   user pulses are never dropped.
 - **Kinds**: `userMessage` (delivery `prompt`, `steer`, or `followUp`), `delegated`, `reply`, `toolStarted`,
   `toolFinished`, `runSettled` (with status and answer), `alert`, `memoryValve`, `typing`, `memoryHint`,
-  `triggered`, `thought`, `turnCompleted`, `reported`. Every run pulse's `causation` is the pulse that started the run.
+  `triggered`, `turnCompleted`. Every run pulse's `causation` is the pulse that started the run. (`thought` and
+  `reported`, which nothing listened to or nothing sends any more, were retired in decision D129; the audit log keeps
+  older ones as written.)
 - **Typing**: the TUI publishes `typing` when the user pauses 250 ms with a changed draft, and RPC clients send
   `{"type": "typing", "text": ...}`. The audit log records only the draft's length.
 - **Tracing**: `nypi trace` lists recent pulses; `nypi trace <id>` prints the causal chain from the root, the pulses it
@@ -726,7 +754,8 @@ user, live and, when nobody is attached, through the outbox and channels. It run
   `asset_manage` (`list`, `get`, `expiring_within_days`), `schedule` (`list`), `goals` (`list`); a search here waits
   for its query's embedding at most 800 ms before it ranks by words. Each wrapper's `action` enum lists only what
   reads, and the wrapper refuses anything else again. The device reads `read`, `grep`, `find`, and `ls` go through
-  the conversation's `Place` (`Runtime::device_read_tools` makes them whether or not the worker has them).
+  the conversation's `Place` at the user's focus, which each call carries in its context (decision D129;
+  `Runtime::device_read_tools` makes them whether or not the worker has them).
   `web_fetch` (decision D105) reads one public page or API for a quick lookup (weather, documentation, package
   data): GET over `https://` only, no credentials in the URL, every address the host resolves to public unicast
   (loopback, private, link-local and cloud metadata, carrier-grade NAT, documentation, multicast, and reserved
@@ -740,11 +769,18 @@ user, live and, when nobody is attached, through the outbox and channels. It run
   the guard refuses a key file as for any agent, and a read the policy would put to the user is refused at once
   ("Reading this path requires approval; escalate to the Principal ..."). It is stopped after 1.5 s (its
   cancellation token tells a node to stop there too, and the model is told to say so and end with `[[PRINCIPAL]]`
-  for a background scan) and shows at most 4,000 characters. A relative path starts at the user's focus.
+  for a background scan) and shows at most 4,000 characters. A relative path starts at the user's focus: the call is
+  carried out and judged there, its arguments as the model wrote them.
 - **The user comes first** (decision D82). A message that arrives while chat answers is steered into that turn;
   messages that arrive together are one turn; a turn's end takes a message that came too late for it as the next turn.
   A message that arrives while chat phrases a stimulus (a turn the user does not see yet) stops that turn, is
-  answered, and the stopped one runs again after.
+  answered, and the stopped one runs again after. What chat is doing is one state behind one lock (`chat/state.rs`,
+  decision D129): idle, answering (a message joins), a lookup promised or running (a message or an abort stops it),
+  or phrasing a stimulus (a message stops it), with where the user was; a message, an abort, and a turn ending read
+  and change it together, so they always agree.
+- **What ran without the Principal.** What the conversation's own worker ran (a schedule's prompt, a resume) and a
+  task settled with no review reach chat's context as a note of the result the user saw, handed over when the run
+  settles (decision D129).
 - **The hand-over follows the reply.** A request chat hands up goes to the Principal once the reply is out, as
   `Trigger::UserSignal` with the user's own words (`user_text`; its `topic` is their first 80 characters, made by the
   harness, decision D114: chat drafts nothing), the conversation as it then stands (the last twelve messages verbatim,
@@ -902,16 +938,27 @@ worker's by default) at `principal.thinking` (`high`), with the Inspector's hook
 
 #### 4.2.4 The task pool and its workers
 
-The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (4) at once. A task
-the Principal starts (one with `spawned_by_activation`) always runs in a runtime of its own beside the conversation,
-with a new session (decision D104), so it does not inherit another task's transcript and the conversation's session
-never changes under chat; `continue_task` reuses that runtime until the task is released, and its ledger origin is
-the conversation's channel. Otherwise the first runs on the conversation's own worker (`worker.rs`: the whole `Runtime` in a Tokio task of its own, with every
-tool, the guard, approvals, the session, and compaction), so a follow-up still finds what the last task read. A task
-started while that one is busy gets a runtime beside it (`Runtime::beside`: the same place, model, and settings, an
-ephemeral session, its own ledger task), whose events reach interfaces as `WorkerEvent::Beside`. One over the limit is
-refused with the list of what runs. The pool remembers where its last task on the own worker worked: a task for
-another place begins a fresh session there, one for the same place keeps it.
+The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (4) at once,
+counting what the conversation's own worker runs (`worker.rs`: the whole `Runtime` in a Tokio task of its own, which
+runs what the pool did not start: a schedule's prompt, a resume). Every task runs in a runtime of its own beside the
+conversation (`Runtime::beside`: the same place, model, and settings, a new session, decision D104), so it does not
+inherit another task's transcript and the conversation's session never changes under chat; its ledger origin is the
+conversation's channel. One over the limit is refused with the list of what runs. A worker's events say whose they
+are (`WorkerEvent { task, .. }`, decision D129): the pool's task the worker carries out, or none for the conversation's
+own worker; interfaces mark a task's records with its lane.
+
+- **One task, one id** (decision D129). A task has one `TaskId`, in the pool and the ledger alike, from its start
+  through every round it is sent back: `continue_task` runs the critique in the same runtime as round `n` of the same
+  task (`RunRequest::round`), recorded in the ledger as `reopened` (with the round's instruction and pulse) and a
+  state back to Running, and the Principal, chat, `inspect_task`, the evidence, and the board all name it by that id.
+  Ledgers written before kept each round as a task of its own; their records and the Principal's activations (whose
+  settlements then named the round's ledger task as `ledgerTask`) still read, and the read model and the board follow
+  either.
+- **A specialist may carry a task** (principle B2, decision D129). A brief's `specialist` names a native specialist
+  (`start_task` offers the roster while the user has one): the task's runtime is then made from the specialist's
+  profile (its model, else the conversation's; its tools, instructions, and experience), the task is the specialist's
+  in the ledger, and its settlement adds a line to the specialist's experience log. Specialists are never nested: a
+  specialist's own runtime has no `delegate`.
 
 **Who carries a task out** (decision D109). A task runs on NyPi's own worker or on a coding agent that speaks the Agent
 Client Protocol (ACP): the Antigravity CLI (`agy acp --stdio`) out of the box (`tasks.agy`), or any agent the user sets up
@@ -969,14 +1016,17 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   call made with no request at all is judged all the same. agy reports such a call with no output; the harness takes
   what the hub carried out from the log (the same tool, its arguments within what the agent reported) into the
   session, with its `[tN]` and `fabricTool` and `fabricDevice` in the result's details.
-- **One shape of run.** The agent runs as the turn loop of the task's own runtime (`nypi_agent::ExternalLoop`,
-  `acp_worker.rs`), so everything after it is NyPi's as for a native task: the ledger record and session file, the
-  board's live card (thinking, text, each call with its output tail), `task_status`, steering, stopping, the
-  stuck watch, the status line, and the review. Its updates become the loop's events and messages: a step's thinking
-  and text, then an assistant message ending with its tool call, the call's start, its partial output, and its
-  result. The harness, not the agent, gives each result its `[tN]` (the citation and ledger hooks run as for a
-  native call; the Inspector's own hook does not, since the agent's question already went through it), scrubs
-  arguments and output with a `LiveScrubber`, and records the call's ACP kind in the result's details. Usage comes
+- **One shape of run.** The agent is the task's runtime's driver (`runtime::Driver::Acp`, `acp_worker.rs`, decision
+  D129): it drives the same `AgentHandle` (steering, follow-ups, the run's abort scope, `interrupt_tool`) and appends to
+  the same transcript as NyPi's own loop, opening and closing each turn itself, so everything after it is NyPi's as for
+  a native task: the ledger record and session file, the board's live card (thinking, text, each call with its output
+  tail), `task_status`, steering, stopping, the stuck watch, the status line, and the review. Its updates become the
+  loop's events and messages: a step's thinking and text, then an assistant message ending with its tool call, the
+  call's start, its partial output, and its result. The harness, not the agent, gives each result its `[tN]`: the
+  run's observers follow each call (the Inspector's scrubbing, the ledger's record, the citation) as for a native
+  call, and its gate does not, since the agent's own question already went through it. Calls open at once share one
+  token, which `interrupt_tool` cancels. The harness scrubs arguments and output with a `LiveScrubber`, and records the
+  call's ACP kind in the result's details. Usage comes
   from the prompt's answer, split by cache, at no price. The runtime does not compact: the agent keeps its own context.
 - **Session continuity.** The agent and its session live as long as the task's runtime: `continue_task` sends the
   review's critique (`worker-review-feedback`) into the same session, and `release` (or the runtime's end) stops the
@@ -1007,9 +1057,9 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   including whether it connects to a Fabric endpoint and lists its tools.
 
 - **The brief.** `TaskBrief { title, topic, instruction, done_when, bounds, place, conversation, goal,
-  spawned_by_activation, review_policy, workspace, runner, thinking }`. `thinking` is the level a NyPi worker's run of
-  it thinks at, for that run only (`RunSetup.thinking`, applied after the place's and the settings' and put back when
-  the run settles); a lean task (`direct`, `workspace: false`) that names none thinks at most `low`, never raised
+  spawned_by_activation, review_policy, workspace, runner, thinking, specialist }`. `thinking` is the level a NyPi
+  worker's run of it thinks at, for that run only (`RunRequest::thinking`, applied after the place's and the settings'
+  and put back when the run settles); a lean task (`direct`, `workspace: false`) that names none thinks at most `low`, never raised
   from a lower level (decision D113). `start_task` takes a one-sentence `topic` or a self-contained
   `instruction`; the harness attaches where the user is, and the conversation the Principal was handed
   (`<conversation_context>`) when `include_conversation` says so, by default only for a topic brief (decision D105). `place` is the user's focus
@@ -1050,7 +1100,8 @@ default) at `thinking.level` (`high`). Each turn's end is a `turnCompleted` puls
 `recent_calls_digest`, `compacted`). Every `thinking.workerCadenceTurns` (5) turns, and at once after a compaction,
 one tool-free call reads the task's goal, brief, findings, and the digests, and answers `{assessment, steer}`. `steer`
 is empty unless the run repeats what it already falsified, trusts a document over the source, overlooks a tool, a
-specialist, or a note, or drifts from the brief; then it is published as a `thought` and queued for the run as
+specialist, or a note, or drifts from the brief; then it is recorded in the audit log (`thinking`, with what it said,
+decision D129) and queued for the run as
 `[Metacognitive note]: ...`. A look still under way when the run settles is dropped. The observer does not read the
 user's messages.
 
@@ -1296,12 +1347,11 @@ unseen or piped), `list` (handles and times), `rm`.
   in the URL or the body (decision D125): a credential is named by its handle in `auth`. A response to a request
   without `auth` is scrubbed the same way.
 - **Where scrubbing is enforced** (decision D125). Not by each tool alone, but where everything passes: the
-  Inspector's `after_tool_call`, the first hook of every run, scrubs each tool result (its text and its `details`)
-  before the model, the session, the audit log, a ledger or citation hook, or a front end sees it, so `bash`, `read`,
-  `mcp__*`, command tools, and the rest are covered alike; `AuditWriter::write` scrubs every record; a `SessionStore`
-  given the home's scrubber (`scrub_with`) writes no secret to its file; an external specialist's progress, answer,
-  failure, and `runs/<id>.log` are scrubbed as they stream (its environment is scrubbed and it stays outside the
-  sandbox, as in §3.5). A record is scrubbed as a value, before it becomes JSON text (`SecretScrubber::scrub_value`,
+  Inspector's observer (`ToolObserver::finished`), the first of every run, scrubs each tool result (its text and its
+  `details`) before the model, the session, the audit log, the ledger's or the citations' observer, or a front end
+  sees it, so `bash`, `read`, `mcp__*`, command tools, a coding agent's calls, and the rest are covered alike;
+  `AuditWriter::write` scrubs every record; a `SessionStore` given the home's scrubber (`scrub_with`) writes no secret
+  to its file. A record is scrubbed as a value, before it becomes JSON text (`SecretScrubber::scrub_value`,
   `scrub_json`): in the text a secret holding a newline, a quote, a backslash, or a tab is escaped and would no
   longer match, and a replacement made inside it could break the record. The tools that write what Lucia keeps
   (`memory`'s `remember` and `update`, `self_prompt`, `goals`) refuse a raw secret as the vault and the asset
@@ -1329,16 +1379,18 @@ is synced before the step it announces, and a task's state is the fold of its ev
   starts, else `ledger::short_title` of its text, one line at most), `campaign` (`goal_id`, `spawned_by_activation`,
   §4.6, and the causal trace the task is of, `traceId`, decision D121), `workspace`, `toolStarted` and
   `toolFinished` (written around each call, so a crash leaves exactly which calls were cut off), heartbeats (at most
-  every 30 s while streaming, and every 30 s whatever the run does), `resumed`, `dispatched`, `waiting`, and `rated`.
+  every 30 s while streaming, and every 30 s whatever the run does), `reopened` (a send-back round of the same task,
+  decision D129), `resumed`, `dispatched`, `waiting`, and `rated`.
 - **Interrupted tasks.** A task is interrupted when it is not finished and its pid is gone. When its session opens
   again it resumes: `resumed` (attempt n+1), every unanswered call of the last reply gets an error result
   ("Interrupted: ... not run again", or "Not run"), an errored half-reply is dropped, and the run continues from the
   transcript. After `RESTART_LIMIT` (5) attempts the task fails instead. `nypi tasks resume <id>` opens a task's
   session and runs it to the end, or leaves it to the hub when the conversation holds it.
-- **What a waiting task waits on.** `Waiting` carries a `WaitPredicate` over `WaitToken`s (a schedule, a delegation,
-  another task, an approval): `AllOf` (a join), `AnyOf` (a race: the first that comes through without failing),
-  `Schedule`, or `Approval`. The runtime writes the predicate its wake ids stand for; the watchdog judges it
-  (`watchdog::check_waiting`), and on a race won closes the tasks still running for the others.
+- **What a waiting task waits on.** `Waiting` carries a `WaitPredicate` over `WaitToken`s (a schedule, another task, an
+  approval): `AllOf` (a join), `Schedule`, or `Approval`. The runtime writes the predicate its wake ids stand for; the
+  watchdog judges it (`watchdog::check_waiting`). A ledger written before decision D129 may hold a race (`anyOf`) or a
+  background specialist (`d-…`): the race reads as a join, and a background specialist never comes through any more,
+  so such a task is handed to the user as Blocked.
 - `nypi tasks` lists open tasks (`--all` for finished), `show <id>` one with its trace, `cancel <id>` closes one.
 
 **The watchdog** (decision D23; rules in `nypi-core/src/watchdog.rs`, acting in `nypi-hub/src/watchdog.rs`). A
@@ -1349,8 +1401,7 @@ abandoned. Per open task:
 - alive, running, and silent for `stallSeconds` (300): `Stalled` with one alert; a later heartbeat puts it back;
 - `Waiting`: judged by its predicate. On schedules: nothing while one is pending; Done ("continued by schedule ...")
   when one fired, since the work went on as that schedule's own task; `BlockedOnUser` with an alert when all were
-  cancelled. On delegations: waiting while the specialist's task is open or the hub holding the report is alive; Done
-  once a `report` task for it exists; handed to the user as Blocked when the hub went away with the report unreviewed;
+  cancelled. On a background specialist of an older ledger: handed to the user as Blocked;
 - `Running` with a `Continuing` note and no way back: the user is alerted once while its process lives, and it is
   resumed once the process is gone;
 - its process died: after `resumeAfterSeconds` (120), so a user restarting NyPi resumes it in place, it is dispatched
@@ -1360,45 +1411,35 @@ abandoned. Per open task:
 
 Alerts go through the Inspector and the outbox, each beginning with its status keyword. `nypi watchdog` runs one round.
 
-**Specialists** (decision D24, `specialist.rs`). Long-lived agent profiles in `~/.nypi/specialists/<name>/` or a
-trusted folder's `.nypi/specialists/<name>/` (the folder's wins): `profile.json` (kind, description, domain, model,
-thinking, tools; for external ones `command`, `stdin`, `format`, `timeoutSeconds` (default 3,600), `env`,
-`passEnv`), `instructions.md`, and `experience.md`. Every finished run appends a line to the experience log, and the
-newest 40 entries are part of the next briefing.
+**Specialists** (decisions D24, D129, `specialist.rs`). Long-lived agent profiles in `~/.nypi/specialists/<name>/` or
+a trusted folder's `.nypi/specialists/<name>/` (the folder's wins): `profile.json` (description, domain, model,
+thinking, tools), `instructions.md`, and `experience.md`. Every finished run appends a line to the experience log, and
+the newest 40 entries are part of the next briefing. A specialist is a runtime with its name as `agentName`, so its own
+self-prompt layer, model (the runtime's that starts it without one), thinking level, and tools, with its instructions
+and experience appended. It asks the same approver as whoever started it and forwards its alerts, and has no
+`delegate` tool, so specialists are never nested.
 
-- *Native*: a runtime with the specialist's name as `agentName`, so its own self-prompt layer, model, thinking level,
-  and tools, with its instructions and experience appended. It asks the same approver as the delegating agent and
-  forwards its alerts, and has no `delegate` tool, so delegation is one level deep.
-- *External*: an agent CLI run as a subprocess from an argv template (`{task}`, `{cwd}`, `{model}`; no shell), the
-  briefing on stdin when `stdin` is set, stdout parsed as `codex-json` (`codex exec --json`), `claude-stream-json`
-  (`claude -p --output-format stream-json --verbose`), or `text`. Tool events become progress lines and heartbeats;
-  the final message is the answer and its status line the status (without one, a clean exit is a derived Done). The
-  full output is kept in `runs/<task>.log`. It gets `NYPI_PARENT_TASK`, so a NyPi used as the CLI files its task under
-  the specialist's.
-- `nypi specialists` lists them; `show`, `new <name> --from native|codex|claude`, `run <name> <task>`, and `detect`
-  (finds agent CLIs on PATH and inside their desktop apps, with version and sign-in, and flags profiles whose program
-  is missing or older).
+- *Where it works.* A worker delegates to one (`delegate`, below), and the Principal may start a task on one
+  (`TaskBrief::specialist`, §4.2.4): the same profile either way.
+- *Not a specialist any more.* An agent CLI (Codex, Claude Code) run from an argv template was a specialist kind until
+  decision D129. A coding agent now carries a task as its runner over ACP (`tasks.acpAgents`, §4.2.4), inside the
+  sandbox and the Inspector's gate, and a program is a command tool (`commandTools`). A profile that still says
+  `"kind": "external"` is refused when the roster loads, with that advice, and never runs.
+- `nypi specialists` lists them; `show`, `new <name>`, and `run <name> <task>`.
 
-**Delegation** (decisions D25, D41, D83; `delegate.rs`). When the roster has someone in it, the agent gets `delegate
-{ specialist, task, cwd?, wait?, race? }` and a `<specialists>` section, with the rule that professional work in a
-specialist's domain goes to that specialist and that the agent reviews the report. A small change it already
-understands (about 20 lines or fewer in one or two files, nothing left to design) it makes itself. Each delegation is a
-child task of the agent's current task.
+**Delegation** (decisions D25, D41, D129; `delegate.rs`). When the roster has someone in it, the agent gets `delegate
+{ specialist, task, cwd? }` and a `<specialists>` section, with the rule that professional work in a specialist's
+domain goes to that specialist and that the agent reviews the report. A small change it already understands (about 20
+lines or fewer in one or two files, nothing left to design) it makes itself. Each delegation is a child task of the
+agent's current task, and the call waits for its report, its tool calls streaming as the call's progress. Work that
+should run beside other work, or several ways to one answer at once, is the Principal's to start as tasks of the pool,
+where it is tracked, steered, and reviewed.
 
-- *In the background.* In a conversation of the hub, `delegate` returns at once with the delegation's id (`d-...`),
-  and the specialist works in a task of its own, so several work at once. When one finishes, its report is a
-  `reported` pulse; the conversation takes it as a sourced prompt with origin `report`, behind what runs, reviews it,
-  and tells the user. A run that ends `Continuing` while specialists work has them as its way back (§3.6): its task
-  waits on a join of their ids. With `wait: true`, and in a runtime that is not a conversation (`--json`, a job), the
-  call blocks until the specialist finishes, its tool calls streaming as the call's progress.
-- *Races.* `delegate { race: [{specialist, task}, ...] }` starts two or more delegations together. The first to come
-  through without failing is reported, with the names of the others, which are stopped; when every one has failed, one
-  report says what each said. A run waiting on a race waits on `AnyOf`.
-- *Where.* A native specialist works at the run's focus, on another device too, through the same routed tools; an
-  external one is a program of this computer and is refused for a folder on another device.
-- The result names the child task and its status, lists the last tool calls and the external log, quotes the report,
-  and ends with an instruction to verify what can be verified. A Failed delegation is an error result. External runs
-  are not resumed after a crash (the watchdog fails them).
+- *Where.* A specialist works at the run's focus (which the call carries), on another device too, through the same
+  routed tools.
+- The result names the child task and its status, lists the last tool calls, quotes the report with the specialist's
+  citations renamed (`[analyst:t1]`), and ends with an instruction to verify what can be verified. A Failed
+  delegation is an error result.
 
 ### 4.6 Goals and campaigns
 
@@ -2303,3 +2344,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D126 | Wave 1 of the cleanup: the foundations made one each. `nypi-vault` depends on no NyPi crate: the vault and asset tools are `nypi-core`'s (`tools/vault.rs`, `tools/assets.rs`), holding `Protected` themselves, a lookup's shorter wait is the call's typed context (`ToolContext::wait_at_most`), the stores name an embedding source by their own `Embed` trait, memory and the index rank by one blend (`ranking.rs`), and centering is a wrapper of any source (`Centered`), Gemini's and an endpoint's alike, on calibration texts the stores keep. The logs fold by their state's `LogFold`, keyed by canonical path; every append takes the file's one write lock for the process (`SharedByKey`), a change decided from the log reads and appends under it (`append_with`: the decision journal's numbers, asset upserts), the per-instance locks are gone, the hot logs (chat's turns, activations, the portrait, idle passes) are folds with shared snapshots (`Records`), torn characters cost a line, `Position`'s replacement check is the read model's and the audit tail's too, and whole files go through unique drafts (`atomic.rs`, `atomic::update` for read-modify-write). Every adapter sends through one pipeline (`transcript::prepare`): the head never refolded, updates in place only on a wire with a role for them, else `[System update]` user turns, never inside a tool span; `post_json` sends once and carries `Retry-After`, which `retry_delay`, the one rule for every retry, honors up to the cap and which leaves overflow (now counting cache writes) to compaction; the temperature rule, budgets, SSE reading, failures, and tool ids are shared; Bedrock reads its Claude models' `Compat`, inherited from Anthropic's catalog entries. Keys come through an `AuthSnapshot` (one `auth.json` read per listing, again only when changed) and each home's env files, read again when they change; `PROVIDER_ENV_VARS` is the one table; a merged catalog is kept by its file's stamp; only the last model server is warmed. A slot (`SlotId`) runs on the model `LiveSettings::resolve` gives it, down one fallback chain, for chat, its lookups, the Principal, the reviewer, the observer, the portrait, and `refresh_live`. Each run file is a `ProcessStatus` (`pid`, `started`, its own fields; written whole; changed in memory), the relay's now `relay.json`, and NyPi.app judges the supervisor by `lastRound`. `update.rs` (now `release.rs`) and `scorecard.rs` moved to `nypi-cli`, their only user; `export_html.rs` stays with the runtime that calls it; `nypi-node` names its Tokio features | Principles A1, A5, and A6: every one of these was a second copy that had drifted or a boundary held by a scar. `nypi-vault` reached up to the agent crate for two tools and to the providers for two types, which forced a read-guard callback and a model-visible `queryWaitMs`; two rankers diverged in constants; only Gemini was centered. The per-store locks excluded nothing (stores are made where used) and several logs had none; the hot logs reread whole files and lost all of one to a torn character; fixed `.tmp` drafts collided. With no model flagged for mid-conversation system messages, four providers folded every section update into the cached head; the dormant in-place paths sent Anthropic a `system` role and could split a tool span; a hidden triple retry under the retry layer multiplied attempts by up to sixteen, unseen; `Retry-After` was text nobody read; one-shot retries retried overflows. The `.env` lookup was written once per process and shared by every home; listing models read `auth.json` per model. Six model loaders differed (the reviewer's fallback frozen, the observer blind to `thinking.model`, `refresh_live` missing four slots). Run files had six formats, `node.json` was written in place and read back, and NyPi.app trusted a file's time | A trait object everywhere instead of `Embed` at the stores' edge (core keeps `nypi-ai`'s concrete sources, which it owns); the calibration texts left in `nypi-ai` (they are the stores' domain); keeping the leading prompt refolded for unverified models (it breaks the cache on every change, D104); flock for the write locks (D83: a forked child keeps it); a `retryAfterMs` field on `AssistantMessage` (a Pi v3 session field for transient data); a cross-process lock for `settings.json` (concurrent writers are one process's board actions and settings saves); moving `export_html.rs` (the runtime calls it) |
 | D127 | Wave 2A of the cleanup (Scheme B): the board service runs inside `nypi hub run` on a dedicated Tokio runtime (`nypi_board::host`, implementing `nypi_hub::board_host::HostedBoard` without inverting crate layering), eliminating the three-socket triangle (`run/board.sock`, `talk.rs` over `run/hub.sock`, `run/board-public.sock`), the separate `BOARD` supervisor service, and duplicate caches; standalone `nypi board` stays as a read-only/settings recovery fallback when no hub runs. Live progress, approvals, viewer presence, and write hints flow in process via `board_link::Desk` and `flight::FlightTracker` (one tracker for Chat, Principal, and Workers, carrying explicit `turn_id`, `task_id`, `activation_id`, `trace_id`, `origin_kind`, and `brief` metadata, deleting `hub.rs`'s raw `RuntimeEvent` re-parser, legacy `LinkUp::Plane`, and dead `LiveEvent::Delta`). `Board.day`/`day_slim`/`Board.slow` are replaced by `ReadCache::audit_scan` + `Economics::over`; `traces::detail` reuses `Store`/`Act` and `kept_story`; `feed::follow` recomputes incrementally by touched IDs; `TaskRecord::standing` and `Schedule::next_fire` unify status/schedule calculations; `LiveEvent::ChatTurns` delivers incremental turn updates; page-scoped SSE streams drop unrelated broadcasts; async SSE loops offload disk/peer checks and enforce HTTP header read timeouts; the UI drops 60fps `JSON.stringify` selectors, reconciles flights by structured IDs, detects CSRF expiry via HTTP 403, tracks worker/tool gaps, and `BoardWire.swift` removes its legacy `derivedKey` fallback while `Notifications.swift` adds reconnect hysteresis | Principles A1, A5, and D66/D79 hub-centricity: two processes from the same binary were paying ~3,000 LOC of local Unix-socket plumbing, dual caches, and sync races while `nypi-board` already depended on `nypi-hub`; a dedicated Tokio runtime inside the hub keeps CPU/blocking isolation without OS-process ceremony; structured flight IDs and incremental chat/trace feeds remove O(A×N) rescans, 168h polls, 60fps `JSON.stringify` churn, and fragile English-prefix / wall-clock heuristics | Keeping `nypi-board` as a permanently separate OS process (retains ~3,000 LOC of three-socket IPC for standalone live cards rarely needed once the hub is standard; offline recovery is already served by standalone `nypi board`); running the board on the hub's main Tokio runtime (heavy trace/telemetry queries could contend with agent turns) |
 | D128 | Wave 2B of the cleanup: the hub's records typed, the terminals on one conversation state, and the hub's hidden state owned. `nypi-hub-proto` is the complete schema of what the hub sends (`Record` with `module` and `lane`, `FromHub` with every record of the protocol, a run's events typed by the reader, `Unknown` for what a newer hub says; `daemon_refused` still read as `hub_refused`, `data` kept only when sent), the shell builds records typed and the pump, jobs, and Telegram match on them, each serialized once where it leaves (`records::Outgoing`, a run's end carrying its `RunOutcome`), `link.rs` reads them once and speaks `ToHub`, and a speaker is not subscribed to records; `nypi-cli` follows the conversation through one `Conversation` for the terminal and the full-screen UI (a review keeps the result coming, a beside task's answer is shown, the editor's answers leave commands alone, `/admit` and `/refuse` act while a run works, also in the hub's shell), reaches the hub one way (`Link::reach`: here, else as a personal node) for plain `nypi`, `send`, `attach` (with `--tui`), and `--on`, counts `-c` and not `--mode text` as needing a runtime of its own, and reads env files in one place. The process-wide side channels are gone: the admin runner is handed to the hub (`protocol::Admin`, one `answer` for the socket and personal machines), the hub's channels are given to its notifiers (`notify::Outlets`; no send-only Telegram beside the hub's own, chats read at each notice, `ask_approval` removed, notices sent off Telegram's loop), and the move flag is shared by the hub with its runtimes (`runtime::HandingOver`). Relays are followed per exchange by the commands a `Port` sent, not by an id prefix and one flag; the bridge counts as there only when it answers a connection; a waiting question is let go, not forgotten with `mem::forget`; goal reviews are the scheduler's (`Order::GoalReview`); a terminal's own hub stops its rounds when it closes; the devices folder is written under a per-folder lock and a bounded record lock, refused rather than written unlocked, and its writes wake the join, browser, and register waits, whose disk looks are slow fallbacks for other processes; the standby copy wakes on `activation_finished`; the router is found off the workers; the Principal's wake policy is `principal::handed` on live settings; a sourced run's origin is its `RunSetup`'s; overlapping user shell commands each keep their own stop. Nodes: what waits on a device lives on the register and goes over its current link (cancels, place-context and update answers, both sides), the probe waits on a signal, `McpServerConfig` is typed on the wire, and `nypi mcp-bridge` decodes chunked answers and numeric statuses | Principles A1, A5, and A6: `FromHub` had no caller and had already drifted from the wire (`daemon_refused`), eight consumers decoded the same untyped records apart, and `Jobs::job` scanned serialized lines for `"agent_settled"` to parse them again; the terminal and the full-screen UI kept their own copies of the same state and had drifted (the UI ignored reviews, dropped beside answers, and took `/abort` typed during a question for a denial reason); three process-wide side channels (a `OnceLock` runner, a table of running channels by home, a list of homes handing over) let any code reach state it did not own; one `relaying` flag let a channel's exchange swallow a schedule's result; four loops polled the disk every 0.2 to 5 s, and `pairing::locked` spun on the runtime's workers and then wrote without the lock; a cancel or an answer sent on a link that had just been replaced was lost | A generic typed record with the protocol's types repeated in `nypi-core` (the proto must stay serde-only and free of NyPi crates); deserializing every record into `Value` first and matching on strings in one shared helper (it keeps the drift between the shapes and the readers); a `SharedByKey` table for the channels and the admin runner (it is the side channel again, under another name, for state one hub owns); a filesystem watcher for the devices folder (a dependency for what the process's own writes already know); an async mutex for the devices lock (the CLI and the board write it from synchronous code) |
+| D129 | Wave 3A of the cleanup: one execution model. `nypi-agent::Agent` is NyPi's own in-process loop alone: no `ExternalLoop`, no `is_external`, no turn bounds owned half by a driver. Around each call are two roles, kept apart: gates (`ToolGate::check`, the Inspector's guard, reviewer, and user) and observers (`ToolObserver`: the Inspector's scrubbing, the ledger's record, the `[tN]` reference), so an ACP agent's calls take the run's observers and not its gate without comparing pointers. A run works within a `RunScope`: its abort scope, begun by whoever prepares the run (`AgentHandle::begin_scope`) and kept from a compaction before it through every request, retry, and nudge (no `new_abort_scope`, `abort_next_run`, or `abort_signal`), and its focus, which every call carries in its `ToolContext` and every gate is told; calls open at once share one batch token. The runtime's turns run on a `Driver` (`Model`, or `Acp(AcpWorker)`, which drives the same handle, transcript, and observers and opens and closes its own turns). A runtime holds what lasts from run to run; what one run is (task id and send-back round, title, workspace, goal, activation, trace, focus, thinking, origin) is a `RunRequest` given to `prompt_caused` or `run_job`, its state read while it runs and gone when it ends, and what it changed (a trusted device folder's skills, specialists, settings; its thinking level) put back then: no `set_focus`, `set_workspace`, `set_campaign`, `set_trace`, `set_run_thinking`, `preassign_task`, `preassign_title`, or `set_origin`. `WorkerEvent` is flat (`Runtime`, `Started`, `Settled`, each naming the pool's task or none); every pool task runs beside the conversation (no own lane, no fresh-session rule); a task keeps one `TaskId` across `continue_task` rounds (`LedgerEvent::Reopened`, `TaskRecord::round`), with no `key_of` or `ledger_task` translation, older multi-id ledgers and `Settled.ledgerTask` still read. This computer is one node per runtime (`device::local_node`), for the runtime's folder and any other here, making each call's tool for its folder (`create_device_tools`, apart from `create_own_tools`) under a guard kept for the last 32 folders; the place holds no focus, so chat's reads carry the user's focus and are judged there with their arguments untouched. Chat's phase is one `ChatState` behind one lock (idle, answering, a lookup promised or running, conveying, and the user's focus). External specialists (`run_external`, the Codex, Claude, and text stream parsers, `nypi specialists detect`) are retired: an `"kind": "external"` profile is refused with the way to `tasks.acpAgents` or `commandTools`; a specialist is native, delegated to synchronously or carrying a pool task (`TaskBrief::specialist`), on its own model or its starter's. Background delegation and races (`delegate::Background`, `Race`, `wait`, `race`, `WaitPredicate::AnyOf`, `PulseKind::Reported`, `allow_background_delegation`, the watchdog's race and delegation-join branches) are gone, an old `anyOf` line read as a join and a `d-…` wake as never coming through; `PulseKind::Thought` is gone (the observer's steer is in its audit record, which the board reads, older `thought` pulses too); the Principal's and chat's `Started` set and chat's `RunSettled` subscription are gone (results of what ran without the Principal reach chat's context as a note when they settle). Smaller: one shell-writer list for the guard and the policy (`inspector/shell.rs`); `allowed_unasked` seated as every gate call is, unwrapping `on_device`; `http_request` on one client per tool and `reqwest::Url`; `ToolOutput::terminate` documented as `batch_terminates` decides | Principles A1, A5, B2, and B6: ten of twelve `AgentConfig` fields meant nothing under ACP, `TurnStart` had two owners, a second ACP call overwrote the first's interrupt token, and `continue_run` did nothing for an agent; the Inspector was told apart from the other hooks by its address; an abort during the compaction before a run needed a flag to reach the run; fifteen per-run fields set by eight setters left one run's values for the next; two task ids per round were translated in five modules; two local nodes for one computer judged the same folder two ways, and chat's reads rewrote their arguments to dodge a worker's focus; seven flags described one chat state; and the background delegation machinery, its races, the external CLI parsers outside the sandbox and the Fabric gate, and two pulses with no listener were unreachable or superseded by the Principal's pool and ACP coding agents (D109 to D111), while one set grew for the life of the process | Keeping `ExternalLoop` with a capability list on `Agent` (the loop would still carry a second driver's seams); a marker trait or a flag on hooks to tell the Inspector apart (the role is the difference, so the roles are two traits); a mutable focus per thread kept on the `Place` (two planes share a place, so they would share where they work); a new ledger task per round with a link to the first (every reader would still translate); keeping external specialists as a pool runner (ACP already is one, inside the gate); running background delegations as pool tasks under `delegate` (the Principal starts and reviews tasks; a worker's call that returns at once would be a second, unreviewed pool) |

@@ -780,52 +780,35 @@ how many finished tasks still have no verdict. The bars are yours to set:
 
 ### Specialists
 
-A specialist is an expert agent with its own instructions, model, tools, and experience. To see which agent CLIs this
-machine already has, and whether they are signed in:
+A specialist is an expert agent with its own instructions, model, tools, and experience: a NyPi agent under its own
+name. Create one:
 
 ```bash
-nypi specialists detect
+nypi specialists new analyst
 ```
 
-It looks on PATH and inside the ChatGPT and Claude desktop apps, which bundle their own (often newer) Codex and Claude
-Code CLIs. A CLI must be signed in before it can work: `codex login`, or `claude auth login` for Claude Code (use the
-path `detect` prints). Create a specialist from a template:
+This writes `~/.nypi/specialists/analyst/` with `profile.json` and `instructions.md`; edit both. A project can keep its
+own in `.nypi/specialists/`. Then give it a task in the current directory:
 
 ```bash
-nypi specialists new coder --from codex
+nypi specialists run analyst "Check the quarterly numbers in report.csv against the source data"
 ```
 
-`--from native` makes a NyPi agent; `codex` and `claude` wrap those CLIs (`codex exec --json`, `claude -p
---output-format stream-json`). This writes `~/.nypi/specialists/coder/` with `profile.json` and `instructions.md`; edit
-both. A project can keep its own in `.nypi/specialists/`. Then give it a task in the current directory:
+The run is a task in `nypi tasks`, and a one-line summary is added to `experience.md`, which the next run reads.
+`nypi specialists` lists them, and `nypi specialists show <name>` prints the profile and the briefing it gets.
 
-```bash
-nypi specialists run coder "Fix the failing test in crates/nypi-ai and explain the cause"
-```
+Once specialists exist, Lucia sees them and delegates on her own: ask a question in a specialist's domain and she hands
+it over, waits for its report, checks it, and answers. Each delegation is a child task in `nypi tasks show`. With chat
+in front, the Principal can also start a task on a specialist, which then works beside the conversation like any
+task and is reviewed when it settles; several tasks, a specialist's among them, can work at once. A specialist's
+risky calls ask you for approval the same way Lucia's do. A small change she already understands (a few lines in one
+or two files) she makes herself, since handing it over takes minutes. To keep a session from delegating, run it with
+`--tools` and leave `delegate` out.
 
-Progress goes to stderr, the answer to stdout. The run is a task in `nypi tasks`, the CLI's raw output is in
-`~/.nypi/specialists/<name>/runs/<task>.log`, and a one-line summary is added to `experience.md`, which the next run
-reads. `nypi specialists` lists them, and `nypi specialists show <name>` prints the profile and the briefing it gets.
-
-Once specialists exist, Lucia sees them and delegates on her own: ask a coding question and she hands it to the coding
-specialist, checks its report, and answers. In a conversation (the hub's, or a terminal's own) the specialist works
-in the background: she tells you it is under way, you can go on talking and giving her other work, she can start
-several specialists at once, and when one finishes its report comes back by itself, she reviews it, and you get the
-result (as a notice when you are not there). The terminal shows `[a specialist's report came back; Lucia is reviewing
-it]`. With `nypi -p` she waits for the specialist instead, since nothing would be there to take the report. Each
-delegation is a child task in `nypi tasks show`; a task that is `waiting` on a specialist closes when the report has
-been reviewed. Leaving a terminal that has a session of its own stops the specialists working for it (it says how
-many); they are taken up again when NyPi next runs. With the hub they keep working. A native specialist's risky calls ask you for approval
-the same way Lucia's do. A small change she already understands (a few lines in one or two files) she makes herself,
-since handing it over takes minutes. To keep a session from delegating, run it with `--tools` and leave `delegate` out.
-
-Profile fields: `kind` (`native` or `external`), `description`, `domain`, `model`, `thinking`, `tools` (native), and
-for external ones `command` (argv, with `{task}`, `{cwd}`, `{model}`), `stdin` (template, usually `{task}`), `format`
-(`text`, `codex-json`, `claude-stream-json`), `timeoutSeconds`, `env`, and `passEnv` (names of keys in your
-environment, such as `OPENAI_API_KEY`, that the CLI is started with; every other key and token is taken out, as
-for the agent's own commands). The external CLI uses its own login,
-sandbox, and permissions: the Codex template allows writes inside the working directory (`-s workspace-write`), and the
-Claude template accepts file edits (`--permission-mode acceptEdits`).
+Profile fields: `description`, `domain`, `model` (the model of whoever starts it when left out), `thinking`, and
+`tools`. Coding agent CLIs such as Codex or Claude Code are not specialists: a coding agent that speaks ACP carries
+tasks as a runner (`tasks.acpAgents`, see "Coding agents"), and any other program can be a command tool
+(`commandTools`). A profile that still says `"kind": "external"` is skipped with a warning that says so.
 
 ### Sources
 

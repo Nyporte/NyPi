@@ -35,7 +35,7 @@ async fn a_session_exports_as_a_page_without_script() {
     let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::New);
     let (tx, _rx) = mpsc::unbounded_channel();
     runtime.prompt("read notes.txt", &tx).await.unwrap();
-    runtime.run_user_bash("echo from-the-user", false, Default::default()).await.unwrap();
+    runtime.run_user_bash("echo from-the-user", false, None, Default::default()).await.unwrap();
 
     let path = runtime.export_html(None).unwrap();
     assert_eq!(path.parent(), Some(work.path()));

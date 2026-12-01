@@ -11,11 +11,17 @@
 //! same `Call` and `FromNode` messages, and the tools that node declared.
 //!
 //! A place can be routed (decision D79). A runtime that was given the hub's devices
-//! (`DeviceLookup`) works where its current focus is: a folder on this computer or on a device,
-//! set for each run from where the owner was when they asked. Its device tools also take an
+//! (`DeviceLookup`) works where its run's focus is: a folder on this computer or on a device,
+//! set for each run from where the owner was when they asked. The place itself holds no focus
+//! (decision D129): each call carries its run's in its `ToolContext`, and each gate is told it,
+//! so a worker's task and chat's quick reads never move each other. Its device tools also take an
 //! optional `device`, so one task can use a second device for a call, and `on_device` reaches
 //! the tools only some device has. Whichever node carries a call out judges it by its own
 //! rules; the hub's Inspector judges the same call against the same target (`CallTarget`).
+//!
+//! This computer is one node (decision D129, `device::local_node`): the place's own folder and
+//! any other folder here go to the same node, which makes each call's tool for the folder it
+//! names and judges it by this machine's own guard.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,11 +31,13 @@ use async_trait::async_trait;
 use nypi_agent::{AgentEvent, ExecutionMode, Tool, ToolContext, ToolOutput};
 use nypi_ai::{ContentBlock, ToolDefinition};
 use nypi_node::proto::{Block, Call, CallResult, FromNode, Report, ToolDeclaration};
-use nypi_node::{CallContext, Node, NodeLink, NodeTool};
+use nypi_node::{CallContext, NodeLink, NodeTool};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::ledger::TaskId;
+
+pub use nypi_agent::Focus;
 
 /// The tools every computer's node offers (docs/devices.md section 8), besides the command
 /// tools its settings add.
@@ -45,6 +53,13 @@ const FLUSH: std::time::Duration = std::time::Duration::from_millis(200);
 pub struct DeviceFolder {
     pub device: String,
     pub folder: String,
+}
+
+impl DeviceFolder {
+    /// `focus` as a task or a schedule records it, when it is on another device.
+    pub fn of(focus: &Focus) -> Option<DeviceFolder> {
+        focus.device.as_ref().map(|device| DeviceFolder { device: device.clone(), folder: focus.folder.clone() })
+    }
 }
 
 impl std::fmt::Display for DeviceFolder {
@@ -85,35 +100,6 @@ pub trait DeviceLookup: Send + Sync {
     fn node(&self, device: &str) -> Result<Arc<dyn NodeLink>, String>;
 }
 
-/// Where a run works: a folder on this computer (`device` is None) or on a named device. It is
-/// where the owner was when they asked (the interface's ambient focus), or what a brief names.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct Focus {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<String>,
-    pub folder: String,
-}
-
-impl Focus {
-    pub fn here(folder: &Path) -> Focus {
-        Focus { device: None, folder: folder.display().to_string() }
-    }
-
-    /// The same place as a task or a schedule records it, when it is on another device.
-    pub fn remote(&self) -> Option<DeviceFolder> {
-        self.device.as_ref().map(|device| DeviceFolder { device: device.clone(), folder: self.folder.clone() })
-    }
-}
-
-impl std::fmt::Display for Focus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.device {
-            Some(device) => write!(f, "{} on {device}", self.folder),
-            None => write!(f, "{}", self.folder),
-        }
-    }
-}
-
 /// Where one call is carried out, for whoever judges it: the folder its paths are relative to,
 /// and the device when that is not this computer (with the user's home there, when known).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -142,11 +128,9 @@ pub struct Place {
     task: Arc<Mutex<Option<TaskId>>>,
     /// The hub's other devices, when this place is routed.
     devices: Option<Arc<dyn DeviceLookup>>,
-    /// This computer as a node that works in whichever folder a call names: what a routed
-    /// place uses when its focus is a folder here other than its own.
+    /// This computer as a node that works in whichever folder a call names: the place's own
+    /// node when the place is here, else what a routed place uses for a folder here.
     here: Option<Arc<dyn NodeLink>>,
-    /// Where the current run works, when that is not the place's own node and folder.
-    focus: Arc<Mutex<Option<Focus>>>,
     /// Whether the place's own node is the computer the hub runs on.
     local: bool,
 }
@@ -176,56 +160,31 @@ pub struct Judged {
 }
 
 impl Place {
-    /// This computer's node, in this process, at `folder`. Every tool in `tools` that is a
-    /// device's (`DEVICE_TOOLS`, and the names in `also`) moves into the node, and its slot gets
-    /// the tool the agent calls instead, which sends the call to the place.
-    pub fn local(
-        folder: &Path,
-        tools: &mut [Arc<dyn Tool>],
-        also: &HashSet<String>,
-        task: Arc<Mutex<Option<TaskId>>>,
-    ) -> Arc<Place> {
-        Place::local_hosting(folder, tools, also, task, None)
-    }
-
-    /// `local`, with this computer's node hosting coding harnesses through `harnesses`, as
-    /// `nypi node` does on any other computer (decision D110).
-    pub fn local_hosting(
-        folder: &Path,
-        tools: &mut [Arc<dyn Tool>],
-        also: &HashSet<String>,
-        task: Arc<Mutex<Option<TaskId>>>,
-        harnesses: Option<Arc<dyn nypi_node::HarnessHost>>,
-    ) -> Arc<Place> {
-        let mut node = Node::this_computer();
-        if let Some(host) = harnesses {
-            node = node.with_harnesses(host);
-        }
-        let mut moved = Vec::new();
-        for (index, tool) in tools.iter().enumerate() {
-            let name = tool.definition().name;
-            if DEVICE_TOOLS.contains(&name.as_str()) || also.contains(&name) {
-                node.register(Arc::new(OnNode(tool.clone())));
-                moved.push(index);
-            }
-        }
-        let declared = node.declarations();
-        let place = Arc::new(Place {
-            node: Arc::new(node),
+    /// This computer's node at `folder` (decision D129): the node makes each call's tool for the
+    /// folder the call names, so the place's own folder and any other folder here are the same
+    /// node's. The agent's tools are `tools`.
+    pub fn local(folder: &Path, node: Arc<dyn NodeLink>, task: Arc<Mutex<Option<TaskId>>>) -> Arc<Place> {
+        Arc::new(Place {
+            node: node.clone(),
             folder: folder.display().to_string(),
             task,
             devices: None,
-            here: None,
-            focus: Arc::default(),
+            here: Some(node),
             local: true,
-        });
-        for index in moved {
-            let name = tools[index].definition().name;
-            if let Some(declaration) = declared.iter().find(|declaration| declaration.name == name) {
-                tools[index] = Arc::new(AtPlace { place: place.clone(), declaration: declaration.clone() });
-            }
-        }
-        place
+        })
+    }
+
+    /// The tools named in `names` that the place's node declares, as the agent calls them, in the
+    /// order of `names`.
+    pub fn tools(self: &Arc<Self>, names: &[String]) -> Vec<Arc<dyn Tool>> {
+        let declared = self.node.report().tools;
+        names
+            .iter()
+            .filter_map(|name| declared.iter().find(|declaration| declaration.name == *name))
+            .map(|declaration| {
+                Arc::new(AtPlace { place: self.clone(), declaration: declaration.clone() }) as Arc<dyn Tool>
+            })
+            .collect()
     }
 
     /// A folder on a node the hub reaches over a link, and the tools that node declared, as the
@@ -236,15 +195,7 @@ impl Place {
         task: Arc<Mutex<Option<TaskId>>>,
     ) -> (Arc<Place>, Vec<Arc<dyn Tool>>) {
         let declared = node.report().tools;
-        let place = Arc::new(Place {
-            node,
-            folder: folder.to_string(),
-            task,
-            devices: None,
-            here: None,
-            focus: Arc::default(),
-            local: false,
-        });
+        let place = Arc::new(Place { node, folder: folder.to_string(), task, devices: None, here: None, local: false });
         let tools = declared
             .into_iter()
             .map(|declaration| Arc::new(AtPlace { place: place.clone(), declaration }) as Arc<dyn Tool>)
@@ -268,8 +219,8 @@ impl Place {
     }
 
     /// The same place, routed: its tools (`tools`, as `local` or `remote` left them) take an
-    /// optional `device` and follow the focus. `here` is this computer as a node for any folder.
-    /// Returns the place and the `on_device` tool.
+    /// optional `device` and follow each run's focus. `here` is this computer as a node for any
+    /// folder; a place here is that node already. Returns the place and the `on_device` tool.
     pub fn routed(
         self: Arc<Self>,
         tools: &mut [Arc<dyn Tool>],
@@ -281,8 +232,7 @@ impl Place {
             folder: self.folder.clone(),
             task: self.task.clone(),
             devices: Some(devices),
-            here,
-            focus: self.focus.clone(),
+            here: self.here.clone().or(here),
             local: self.local,
         });
         let own: HashSet<String> = place.node.report().tools.into_iter().map(|tool| tool.name).collect();
@@ -313,33 +263,25 @@ impl Place {
         self.devices.as_ref().map(|devices| devices.devices()).unwrap_or_default()
     }
 
-    /// Work at `focus` from now on (None: back at the place's own folder). A place that is not
-    /// routed stays where it is.
-    pub fn set_focus(&self, focus: Option<Focus>) {
-        if self.devices.is_none() {
-            return;
-        }
-        let kept = focus.filter(|focus| self.at(focus) != Where::Own);
-        *self.focus.lock().unwrap() = kept;
+    /// Where a run asked to work at `focus` works, as this place reaches it: None for the
+    /// place's own folder, and always for a place that is not routed.
+    pub fn focus_of(&self, focus: Option<Focus>) -> Option<Focus> {
+        self.devices.as_ref()?;
+        focus.filter(|focus| self.at(focus) != Where::Own)
     }
 
-    /// Where the current run works, when that is not the place's own folder.
-    pub fn focus(&self) -> Option<Focus> {
-        self.focus.lock().unwrap().clone()
-    }
-
-    /// What the folder the run works in says about how to work in it, when that folder is on
-    /// another device: read there, by that device's node (decision D80). None for a folder on
-    /// this computer (whose files the runtime reads itself), and when the device cannot be asked.
-    pub async fn remote_context(&self) -> Option<nypi_node::proto::PlaceContext> {
-        let on_a_device = match self.focus() {
-            Some(focus) => matches!(self.at(&focus), Where::Device(..)),
+    /// What the folder a run at `focus` works in says about how to work in it, when that folder
+    /// is on another device: read there, by that device's node (decision D80). None for a folder
+    /// on this computer (whose files the runtime reads itself), and when the device cannot be asked.
+    pub async fn remote_context(&self, focus: Option<&Focus>) -> Option<nypi_node::proto::PlaceContext> {
+        let on_a_device = match focus {
+            Some(focus) => matches!(self.at(focus), Where::Device(..)),
             None => !self.local,
         };
         if !on_a_device {
             return None;
         }
-        let route = self.route(None).ok()?;
+        let route = self.route(focus, None).ok()?;
         route.node.place_context(&route.folder).await
     }
 
@@ -375,9 +317,10 @@ impl Place {
         }
     }
 
-    /// Where a call goes: to the device it names, else to the focus, else to the place itself.
-    fn whereabouts(&self, device: Option<&str>) -> Where {
-        let current = self.focus().map_or(Where::Own, |focus| self.at(&focus));
+    /// Where a call of a run at `focus` goes: to the device it names, else to the focus, else to
+    /// the place itself.
+    fn whereabouts(&self, focus: Option<&Focus>, device: Option<&str>) -> Where {
+        let current = focus.map_or(Where::Own, |focus| self.at(focus));
         let Some(device) = device.map(str::trim).filter(|device| !device.is_empty()) else { return current };
         let current_device = match &current {
             Where::Own => Some(self.own_name()),
@@ -404,8 +347,8 @@ impl Place {
         Where::Device(device.to_string(), home.unwrap_or_else(|| "/".to_string()))
     }
 
-    fn route(&self, device: Option<&str>) -> Result<Route, String> {
-        match self.whereabouts(device) {
+    fn route(&self, focus: Option<&Focus>, device: Option<&str>) -> Result<Route, String> {
+        match self.whereabouts(focus, device) {
             Where::Own => Ok(Route { node: self.node.clone(), folder: self.folder.clone() }),
             Where::Here(folder) => match &self.here {
                 Some(here) => Ok(Route { node: here.clone(), folder }),
@@ -421,12 +364,12 @@ impl Place {
         }
     }
 
-    /// The node a coding harness for `device` runs on (None: where the run works now), the folder
-    /// there, and the target its own actions are judged against (None: this computer, judged as
-    /// the place's own folder is). For a harness on another device, the folder is the focus's
-    /// when the focus is there, else the user's home on that device.
-    pub fn node_for(&self, device: Option<&str>) -> Result<HarnessSite, String> {
-        let route = self.route(device)?;
+    /// The node a coding harness for a run at `focus` runs on, the folder there, and the target
+    /// its own actions are judged against (None: this computer, judged as the place's own folder
+    /// is). For a harness on another device, the folder is the focus's.
+    pub fn node_for(&self, focus: Option<&Focus>) -> Result<HarnessSite, String> {
+        let device = focus.and_then(|focus| focus.device.as_deref());
+        let route = self.route(focus, device)?;
         let name = route.node.report().identity.name;
         let here = self.here_name();
         let remote = here.as_deref() != Some(name.as_str()) && !(self.local && Arc::ptr_eq(&route.node, &self.node));
@@ -438,25 +381,26 @@ impl Place {
         Ok(HarnessSite { node: route.node, folder: route.folder, target })
     }
 
-    /// The name of the device the current run works on.
-    pub fn current_device_name(&self) -> String {
-        match self.focus().map(|focus| self.at(&focus)) {
+    /// The name of the device a run at `focus` works on.
+    pub fn device_name_at(&self, focus: Option<&Focus>) -> String {
+        match focus.map(|focus| self.at(focus)) {
             Some(Where::Device(name, _)) => name,
             Some(Where::Here(_)) => self.here_name().unwrap_or_else(|| self.own_name()),
             _ => self.own_name(),
         }
     }
 
-    /// How the Inspector is to judge a call of `tool` with `arguments`, when not simply against
-    /// the place's own folder: the target the call is carried out at, and for `on_device` the
-    /// tool and arguments it carries. None for a call that stays at the place itself.
-    pub fn judged(&self, tool: &str, arguments: &Value) -> Option<Judged> {
+    /// How the Inspector is to judge a call of `tool` with `arguments` made by a run at `focus`,
+    /// when not simply against the place's own folder: the target the call is carried out at,
+    /// and for `on_device` the tool and arguments it carries. None for a call that stays at the
+    /// place itself.
+    pub fn judged(&self, focus: Option<&Focus>, tool: &str, arguments: &Value) -> Option<Judged> {
         self.devices.as_ref()?;
         let inner = (tool == ON_DEVICE)
             .then(|| (arguments["tool"].as_str().unwrap_or_default().to_string(), arguments["arguments"].clone()));
         let named_device = arguments["device"].as_str().map(str::trim).filter(|device| !device.is_empty());
         let named_folder = arguments["folder"].as_str().map(str::trim).filter(|folder| !folder.is_empty());
-        let target = match self.whereabouts(named_device) {
+        let target = match self.whereabouts(focus, named_device) {
             // A folder named with a device is where the call works, even on the run's own device.
             Where::Own if named_device.is_some() && named_folder.is_some() => {
                 let device = (!self.local).then(|| self.own_name());
@@ -668,7 +612,7 @@ impl Tool for AtPlace {
         let place = &self.place;
         let device = if place.is_routed() { take_device(&mut arguments) } else { None };
         let folder = if place.is_routed() { take_folder(&mut arguments) } else { None };
-        Ok(match place.route(device.as_deref()) {
+        Ok(match place.route(ctx.focus.as_ref(), device.as_deref()) {
             Ok(mut route) => {
                 // A folder counts with a device named: where the call is judged to work.
                 if let (Some(_), Some(folder)) = (&device, folder) {
@@ -719,7 +663,7 @@ impl Tool for OnDevice {
         let (Some(device), Some(tool)) = (text("device"), text("tool")) else {
             return Ok(ToolOutput::error("on_device needs `device` and `tool`"));
         };
-        let mut route = match self.place.route(Some(device)) {
+        let mut route = match self.place.route(ctx.focus.as_ref(), Some(device)) {
             Ok(route) => route,
             Err(why) => return Ok(ToolOutput::error(format!("{tool} was not carried out: {why}"))),
         };
@@ -771,6 +715,7 @@ fn output_of(result: CallResult) -> ToolOutput {
 mod tests {
     use super::*;
     use nypi_ai::text_of;
+    use nypi_node::Node;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
@@ -834,9 +779,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_tool_is_called_through_the_place_and_behaves_as_before() {
-        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Count), Arc::new(Remember)];
+        let mut node = Node::this_computer();
+        node.register(Arc::new(OnNode(Arc::new(Count))));
         let task = Arc::new(Mutex::new(Some(TaskId("t-1".into()))));
-        let place = Place::local(Path::new("/site"), &mut tools, &HashSet::new(), task);
+        let place = Place::local(Path::new("/site"), Arc::new(node), task);
+        let mut tools = place.tools(&["ls".to_string(), "memory".to_string()]);
+        tools.push(Arc::new(Remember));
 
         // The node declares the device's tool; Lucia's own is not on the node.
         let report = place.report();

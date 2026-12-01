@@ -31,9 +31,23 @@ const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct HttpRequestTool {
     /// NyPi's home, where the secret store is; opened when a call first names a credential.
-    pub home: PathBuf,
+    home: PathBuf,
     /// A store given directly (tests), instead of the one in `home`.
-    pub store: Option<Arc<SecretStore>>,
+    store: Option<Arc<SecretStore>>,
+    /// One client for every call, so its connections are reused; each call sets its own timeout.
+    client: reqwest::Client,
+}
+
+impl HttpRequestTool {
+    /// The tool of the home at `home`; `store` replaces its secret store (tests).
+    pub fn new(home: PathBuf, store: Option<Arc<SecretStore>>) -> HttpRequestTool {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
+        HttpRequestTool { home, store, client }
+    }
 }
 
 /// How a request names the credential it wants used.
@@ -75,18 +89,14 @@ impl Auth {
     }
 }
 
-/// The host a URL names, lowercased, or None when it is not an http(s) URL.
+/// The host a URL names, lowercased, or None when it is not an http(s) URL. Read by the same
+/// parser the request is sent with, so the host judged is the host reached (decision D129).
 pub(crate) fn host_of(url: &str) -> Option<String> {
-    let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?;
-    // An IPv6 literal keeps its brackets; anything else loses its port.
-    let host = if host.starts_with('[') {
-        host.split(']').next().map(|h| format!("{h}]"))?
-    } else {
-        host.split(':').next()?.to_string()
-    };
-    (!host.is_empty()).then(|| host.to_lowercase())
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.host_str().filter(|host| !host.is_empty()).map(str::to_lowercase)
 }
 
 /// Whether the settings trust the credentials of `scope` for `host`: the host itself, or
@@ -215,12 +225,7 @@ impl Tool for HttpRequestTool {
             .as_f64()
             .filter(|t| *t > 0.0 && *t <= MAX_TIMEOUT_SECONDS)
             .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs_f64(timeout))
-            .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        let mut request = client.request(method.clone(), &url);
+        let mut request = self.client.request(method.clone(), &url).timeout(Duration::from_secs_f64(timeout));
         for (name, value) in &headers {
             request = request.header(name, value);
         }
@@ -296,7 +301,10 @@ mod tests {
         assert_eq!(host_of("http://user:pw@localhost:8080/a").as_deref(), Some("localhost"));
         assert_eq!(host_of("http://[::1]:9000/").as_deref(), Some("[::1]"));
         assert_eq!(host_of("file:///etc/passwd"), None);
-        assert_eq!(host_of("https:///nothing"), None);
+        // As the request reads it: the host it would reach.
+        assert_eq!(host_of("https:///nothing").as_deref(), Some("nothing"));
+        assert_eq!(host_of("http://a@b@evil.example.com/").as_deref(), Some("evil.example.com"));
+        assert_eq!(host_of("not a url"), None);
 
         let trusted = BTreeMap::from([
             ("github".to_string(), vec!["api.github.com".to_string()]),

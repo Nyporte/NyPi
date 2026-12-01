@@ -748,9 +748,9 @@ fn at_of(step: &StoryStep) -> &str {
     }
 }
 
-/// The observer's steer, from its `thought` pulse (decision D78).
-pub fn steer_step(at: &str, thought: &serde_json::Value) -> Option<StoryStep> {
-    let text = thought["say"].as_str().filter(|say| !say.trim().is_empty())?;
+/// The observer's steer, as it told the working agent (decisions D78, D129), when it said one.
+pub fn steer_step(at: &str, said: Option<&str>) -> Option<StoryStep> {
+    let text = said.filter(|say| !say.trim().is_empty())?;
     Some(StoryStep::Steer { at: at.to_string(), text: text.to_string() })
 }
 

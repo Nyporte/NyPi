@@ -12,7 +12,7 @@ use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
 use nypi_core::config::Paths;
 use nypi_core::place::{DeviceInfo, DeviceLookup, Focus};
-use nypi_core::runtime::{RunOutcome, Runtime, RuntimeOptions, SessionMode};
+use nypi_core::runtime::{Job, RunOutcome, RunRequest, Runtime, RuntimeOptions, SessionMode};
 use nypi_node::proto::{CallResult, ToolDeclaration};
 use nypi_node::{CallContext, Node, NodeLink, NodeTool};
 use serde_json::{Value, json};
@@ -95,6 +95,16 @@ fn write(dir: &Path, name: &str, text: &str) {
     std::fs::write(dir.join(name), text).unwrap();
 }
 
+/// Run `text` at `focus` (None: the runtime's own place), as an interface's message is run.
+async fn at(
+    runtime: &mut Runtime,
+    text: &str,
+    focus: Option<Focus>,
+    tx: &mpsc::UnboundedSender<nypi_core::runtime::RuntimeEvent>,
+) -> RunOutcome {
+    runtime.run_job(&Job::Prompt(text.into()), RunRequest { focus, ..Default::default() }, tx).await.unwrap()
+}
+
 #[tokio::test]
 async fn one_runtime_works_where_its_focus_is_and_reaches_other_devices_by_name() {
     let (home, own, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -174,8 +184,7 @@ async fn one_runtime_works_where_its_focus_is_and_reaches_other_devices_by_name(
     assert!(!prompt.contains("- read:  Takes"), "the usual tools are not repeated per device");
 
     // 2. Another folder of this computer: its files, its context file, and its own rules.
-    runtime.set_focus(Some(Focus::here(other.path())));
-    let outcome = runtime.prompt("read the notes here", &tx).await.unwrap();
+    let outcome = at(&mut runtime, "read the notes here", Some(Focus::here(other.path())), &tx).await;
     let got = results(&outcome);
     assert!(got[0].0.contains("from the other folder"), "{got:?}");
     assert!(
@@ -191,8 +200,7 @@ async fn one_runtime_works_where_its_focus_is_and_reaches_other_devices_by_name(
 
     // 3. A folder on another device.
     let on_mini = Focus { device: Some("mini".into()), folder: site.path().display().to_string() };
-    runtime.set_focus(Some(on_mini.clone()));
-    let outcome = runtime.prompt("read the notes on mini", &tx).await.unwrap();
+    let outcome = at(&mut runtime, "read the notes on mini", Some(on_mini.clone()), &tx).await;
     let got = results(&outcome);
     assert!(got[0].0.contains("from the site on mini"), "{got:?}");
     assert!(got[1].1 && got[1].0.contains("not carried out on mini"), "the device's own last word: {got:?}");
@@ -202,10 +210,10 @@ async fn one_runtime_works_where_its_focus_is_and_reaches_other_devices_by_name(
     assert!(prompt.contains("On mini, deploys go through make."), "{prompt}");
     assert!(!prompt.contains("nothing is deployed"), "{prompt}");
     let task = runtime.ledger().get(outcome.task.as_ref().unwrap()).unwrap();
-    assert_eq!(task.remote, on_mini.remote(), "a resumed task goes back to the device");
+    assert_eq!(task.remote, nypi_core::place::DeviceFolder::of(&on_mini), "a resumed task goes back to the device");
+    assert_eq!(runtime.focus(), None, "nothing of a run's focus is left for the next run (D129)");
 
     // 4. Back home; single calls go out by name.
-    runtime.set_focus(None);
     devices.away.lock().unwrap().push("nobody".into());
     let outcome = runtime.prompt("use the devices", &tx).await.unwrap();
     let got = results(&outcome);
@@ -243,9 +251,8 @@ async fn a_runtime_without_the_hubs_devices_is_as_before() {
     assert!(read.definition().parameters["properties"]["device"].is_null(), "no device to name");
     assert!(!runtime.agent.config.tools.iter().any(|tool| tool.definition().name == "on_device"));
     // A focus is nothing to a place that is not routed.
-    runtime.set_focus(Some(Focus::here(Path::new("/somewhere/else"))));
-    assert_eq!(runtime.focus(), None);
-    assert_eq!(runtime.working_folder(), work.path());
+    assert_eq!(runtime.place().focus_of(Some(Focus::here(Path::new("/somewhere/else")))), None);
+    assert_eq!(runtime.folder_at(None), work.path());
 }
 
 /// With the chat module in front, a message says where its sender is: chat reads there itself,
@@ -296,9 +303,7 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
     let outcome = loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
         // The Principal's task runs beside the conversation's own worker (decision D104).
-        if let ModuleEvent::Worker(WorkerEvent::Beside { event, .. }) = event
-            && let WorkerEvent::Settled { outcome, .. } = *event
-        {
+        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), outcome, .. }) = event {
             break outcome.unwrap();
         }
     };
@@ -377,8 +382,8 @@ async fn a_trusted_folder_on_a_device_lends_its_skills_and_native_specialists_to
     let (tx, _rx) = mpsc::unbounded_channel();
     assert!(!runtime.agent.config.tools.iter().any(|tool| tool.definition().name == "delegate"), "nobody to ask yet");
 
-    runtime.set_focus(Some(Focus { device: Some("mini".into()), folder: site.path().display().to_string() }));
-    let outcome = runtime.prompt("have the builder read the notes", &tx).await.unwrap();
+    let on_mini = Focus { device: Some("mini".into()), folder: site.path().display().to_string() };
+    let outcome = at(&mut runtime, "have the builder read the notes", Some(on_mini), &tx).await;
     let requests = faux.requests();
     let prompt = &requests[0].system_prompt;
     let skill = site.path().join(".nypi/skills/deploy/SKILL.md").display().to_string();
@@ -396,7 +401,6 @@ async fn a_trusted_folder_on_a_device_lends_its_skills_and_native_specialists_to
     assert_eq!(outcome.status.kind, nypi_core::status::StatusKind::Done);
 
     // Back at the hub's own folder: neither the skill nor the builder.
-    runtime.set_focus(None);
     let _ = runtime.prompt("and now?", &tx).await.unwrap();
     let last = faux.requests().last().unwrap().clone();
     assert!(!last.system_prompt.contains("<name>deploy</name>"));
@@ -437,12 +441,21 @@ async fn a_trusted_device_folder_sets_safe_settings_for_runs_there_only() {
     ]);
     let mut model = faux_model();
     model.reasoning = true;
+    // The level each request was made at.
+    let levels: Arc<Mutex<Vec<nypi_ai::ThinkingLevel>>> = Arc::default();
+    let stream_fn: nypi_ai::StreamFn = {
+        let (inner, levels) = (faux.stream_fn(), levels.clone());
+        Arc::new(move |model: &nypi_ai::Model, context: &nypi_ai::Context, options: &nypi_ai::StreamOptions| {
+            levels.lock().unwrap().push(options.thinking);
+            inner(model, context, options)
+        })
+    };
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: own.path().to_path_buf(),
         paths: Some(Paths { home: home.path().to_path_buf() }),
         model: Some("faux/faux-1".into()),
         extra_model: Some(model),
-        stream_fn: Some(faux.stream_fn()),
+        stream_fn: Some(stream_fn),
         session: SessionMode::Ephemeral,
         devices: Some(devices),
         ..Default::default()
@@ -454,21 +467,26 @@ async fn a_trusted_device_folder_sets_safe_settings_for_runs_there_only() {
     let (hub_retries, hub_keep) = (runtime.settings.retry.max_retries, runtime.settings.compaction.keep_recent_tokens);
     let hub_env_files = runtime.settings.env_files.clone();
 
-    runtime.set_focus(Some(Focus { device: Some("mini".into()), folder: site.path().display().to_string() }));
-    let outcome = runtime.prompt("write out.txt", &tx).await.unwrap();
+    let on_mini = Focus { device: Some("mini".into()), folder: site.path().display().to_string() };
+    let outcome = at(&mut runtime, "write out.txt", Some(on_mini), &tx).await;
     let (asked, failed) = results(&outcome)[0].clone();
     assert!(failed && asked.contains("needs approval in this folder"), "{asked}");
     assert!(!site.path().join("out.txt").exists(), "nobody approved it");
-    assert_eq!(runtime.agent.config.thinking, nypi_ai::ThinkingLevel::Low);
-    assert_eq!((runtime.settings.retry.max_retries, runtime.settings.compaction.keep_recent_tokens), (7, 1234));
+    assert!(
+        levels.lock().unwrap().iter().all(|level| *level == nypi_ai::ThinkingLevel::Low),
+        "the run there thought at the folder's level: {levels:?}"
+    );
     assert_eq!(runtime.settings.env_files, hub_env_files, "a device's env files are never taken");
     assert_ne!(runtime.settings.approval.mode, nypi_core::inspector::ApprovalMode::Off, "nor its approval mode");
+    // What the folder set was the run's: the hub's own values are back once it ended (D129).
+    assert_eq!(runtime.agent.config.thinking, hub_thinking);
+    levels.lock().unwrap().clear();
 
     // At the hub's own folder: the hub's values, and no added approval.
-    runtime.set_focus(None);
     let outcome = runtime.prompt("write out.txt here", &tx).await.unwrap();
     assert!(!results(&outcome)[0].1, "{:?}", results(&outcome));
     assert!(own.path().join("out.txt").exists());
+    assert!(levels.lock().unwrap().iter().all(|level| *level == hub_thinking), "{levels:?}");
     assert_eq!(runtime.agent.config.thinking, hub_thinking);
     assert_eq!(
         (runtime.settings.retry.max_retries, runtime.settings.compaction.keep_recent_tokens),
