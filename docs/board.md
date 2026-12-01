@@ -75,7 +75,10 @@ only through the actions in `nypi-board-proto`.
   composer is the page's first text area, where the app's *New message* puts the cursor. Its notifications answer an
   approval (*Approve*, *Deny*) or a join request (*Admit (Personal)*, *Admit (Exec-Only)*, *Refuse*) from the banner
   through the same actions, and a click on a banner opens the page on its deep link (§2.7). While its window is in
-  front it posts nothing the page already shows.
+  front it posts nothing the page already shows. What it follows from the menu bar comes over a passive stream
+  (`/api/live?chat=1&passive=1`), and a closed, minimized, or hidden window leaves the page hidden, so neither counts
+  as the user watching. A board that answers 401 (it started again with a new token) makes the app read
+  `run/board.json` and `run/board.token` again before it opens the page anew.
 
 ### 2.2 Live (`/`)
 
@@ -136,6 +139,8 @@ stitches them from the planes' logs (§3).
   and how it ended. While it runs, its reply streams at the bottom and a bar at the top holds *Steer* and *Stop*.
 - **An activation** (`/activation/:id`) shows its priority and trigger, the Briefing Pack it was given, its
   thoughts, each step with its model, time, and tokens, where it was suspended and resumed, and its disposition.
+- A task's steps and its whole carry their tokens as the read model splits them (D121: uncached input, cache reads,
+  cache writes, output, and cost, `usage`), shown as input with the share cached, output, and cost.
 
 ### 2.5 Brain (`/brain`)
 
@@ -206,7 +211,9 @@ decisions (`stores/decisions.jsonl`), each written scrubbed of secrets. The Prin
 `principal/status.json` (its process id and its stack and queue) current, so the board, in a process of its own,
 shows what it is doing now; when that process is gone, the board shows its activations as stopped. Every answer of
 the API and every event of the live stream goes through the secret store's scrubber before it leaves the board:
-what the board shows comes from models and tools, which may have written a secret. Since D87 that scrubber follows
+what the board shows comes from models and tools, which may have written a secret. Since D125 the scrubber takes the
+value before it is serialized, so a secret that holds a newline, a quote, or a backslash (which JSON would escape) is
+caught too, and a read that fails answers 500 rather than an empty 200. Since D87 that scrubber follows
 the store (`LiveScrubber`): a secret set while the board runs is taken out of the next answer. Since D85 a task's record and a schedule
 name the goal they serve and the activation that started them (`goalId`, `spawnedByActivation`), and a goal names
 its project folder (`vault`), which is what ties goals to tasks on the board. The screens that show them are D86's.
@@ -249,7 +256,12 @@ actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`; the planes' logs are files another process writes, so the stream reads them when the
 writer's board link says it wrote one (`LinkUp::LogCommitted`, decision D122) and looks at them itself every five
-seconds for what came without a word. `traces=1` adds `traces` events, the trace summaries that changed (D122). The
+seconds for what came without a word. `traces=1` adds `traces` events, the trace summaries that changed (D122).
+Every stream sends its first `chat` (and `activation`) view as it opens, even on a new home with no turn yet, so the
+page shows its welcome instead of waiting. A stream counts as somebody watching (the hub then sends no notice
+elsewhere) unless it is opened with `passive=1` (D125): the same events, never counted. The page turns its streams
+passive after it has been hidden for 20 seconds, and at once for one opened while hidden, and active again when it is
+seen; NyPi.app's menu-bar stream is always passive. The
 `say` action sends the user's words to the hub's conversation as an interface does, over one connection the board
 keeps (D122). Since D88 every
 stream also carries `plane` events (what chat or the Principal is doing, from the hub's board link, `idle` when

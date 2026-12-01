@@ -392,7 +392,7 @@ mod tests {
             let (alerts, _) = tokio::sync::mpsc::unbounded_channel();
             Arc::new(Inspector::new(&paths, "s", approval, alerts, guard))
         };
-        let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(home.path()));
+        let scrubber = crate::shared::live_scrubber(home.path());
         let quick = web_reads(inspector(&ApprovalSettings::default()), scrubber.clone()).remove(0);
         assert_eq!(quick.definition().name, "web_fetch");
         assert!(quick.definition().description.contains("3.5 seconds"));

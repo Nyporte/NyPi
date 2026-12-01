@@ -73,7 +73,19 @@ fn page(board: &Board, status: StatusCode, title: &str, body: &str, refresh: boo
     let html = format!(
         "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">{refresh}<title>NyPi board</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>{title}</h1>{body}"
     );
-    respond(status, "text/html; charset=utf-8", Bytes::from(board.scrub(&html)))
+    respond(status, "text/html; charset=utf-8", Bytes::from(board.scrub_text(&html)))
+}
+
+/// `text` safe inside HTML, as text or in a quoted attribute.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// A page that tells why (an error, a refusal's reason): the words come from elsewhere, so they are
+/// scrubbed while still as written (escaping first would hide a secret holding `&` or `<` from
+/// the scrubber) and then escaped, so they can never be markup.
+fn reason_page(board: &Board, status: StatusCode, title: &str, reason: &str) -> Response<Body> {
+    page(board, status, title, &format!("<p>{}</p>", escape(&board.scrub_text(reason))), false)
 }
 
 fn waiting_page(board: &Board, code: &str) -> Response<Body> {
@@ -86,16 +98,46 @@ fn waiting_page(board: &Board, code: &str) -> Response<Body> {
     page(board, StatusCode::UNAUTHORIZED, "Admit this browser", &body, true)
 }
 
-/// Where a browser goes once it asked or was admitted: a path of the board's own, never one
-/// that leaves it (`//host`, `/\host`, a scheme), the API, or the asking itself.
-fn safe_next(asked: &str) -> String {
-    let own = asked.starts_with('/')
+/// Whether `asked` is a place on this board to send a browser to: a path of its own, never one
+/// that leaves it (`//host`, `/\host`, a scheme), and nothing a header could not carry.
+pub(super) fn own_target(asked: &str) -> bool {
+    asked.starts_with('/')
         && !asked.starts_with("//")
         && asked.len() <= 2048
-        && asked.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'\\');
+        && asked.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'\\')
+}
+
+/// Where a browser goes once it asked or was admitted: a path of the board's own
+/// (`own_target`), not the API or the asking itself.
+fn safe_next(asked: &str) -> String {
     let path = asked.split(['?', '#']).next().unwrap_or_default();
     let ours = !(path == "/api" || path.starts_with("/api/") || path == PAIR);
-    if own && ours { asked.to_string() } else { "/".to_string() }
+    if own_target(asked) && ours { asked.to_string() } else { "/".to_string() }
+}
+
+/// Whether a press of the button (`POST /pair`) came from the gate page itself. Another site's
+/// page could post to `/pair` from every browser that opens it and use up the day's join
+/// requests, so that the user's own browser is refused (and the user told of a flood). A
+/// browser says where a request comes from, and a page cannot make it say otherwise:
+/// `Sec-Fetch-Site` (every current browser) must be `same-origin` (or `none`, typed or
+/// bookmarked by the user); it is enough alone, since a reverse proxy in front of the relay
+/// may rewrite `Host`. A browser too old to send it sends `Origin`, which must then be this
+/// board's host. A request with neither is let through: browsers send `Origin` on every
+/// cross-origin `POST`, so only a program sends neither, and a program can ask without any
+/// browser's help; the day's limit (`pairing::open_request`) is what holds it.
+fn same_origin(request: &Request<Incoming>) -> bool {
+    let site = header_text(request, "sec-fetch-site");
+    if !site.is_empty() {
+        return matches!(site.to_ascii_lowercase().as_str(), "same-origin" | "none");
+    }
+    let origin = header_text(request, header::ORIGIN);
+    if origin.is_empty() {
+        return true;
+    }
+    let host = header_text(request, header::HOST);
+    let from = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+    // `null` (a sandboxed frame, a data: page) names no host, so it is no page of the board's.
+    from.is_some_and(|from| !host.is_empty() && from.eq_ignore_ascii_case(&host))
 }
 
 /// `text` as a query value: everything but the unreserved characters and `/` percent-encoded,
@@ -119,7 +161,7 @@ fn see_other(target: &str) -> Response<Body> {
 /// The page a browser without a session gets first: a button, and nothing asked yet, so a
 /// monitor, a link preview, or a crawler that only looks makes no request and tells no one.
 fn gate_page(board: &Board, next: &str) -> Response<Body> {
-    let link = next.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let link = escape(next);
     let next = encode(next);
     let body = format!(
         "<p>This is a private NyPi board. To see it from this browser, ask to be admitted; you then admit the \
@@ -146,6 +188,15 @@ pub async fn admission(board: &Board, request: &Request<Incoming>) -> Response<B
     }
     let head = request.method() == Method::HEAD;
     let pair = request.method() == Method::POST && path == PAIR;
+    if pair && !same_origin(request) {
+        return page(
+            board,
+            StatusCode::FORBIDDEN,
+            "Not from this page",
+            "<p>Ask from the board's own page: open it and press its button.</p>",
+            false,
+        );
+    }
     if !(pair || head || request.method() == Method::GET) {
         let mut response = respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "");
         response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -184,7 +235,7 @@ async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Respon
                 pairing::forget_request(paths, &asked.id);
                 return match peers.add(&key, browser) {
                     Ok(_) => see_other(&next),
-                    Err(error) => page(board, StatusCode::CONFLICT, "Not admitted", &format!("<p>{error}</p>"), false),
+                    Err(error) => reason_page(board, StatusCode::CONFLICT, "Not admitted", &error.to_string()),
                 };
             }
             Some(asked) if asked.answer.is_some() => {
@@ -242,14 +293,38 @@ async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Respon
                 };
                 nypi_hub::notify::post(paths, None, notice).await;
             }
-            page(board, StatusCode::TOO_MANY_REQUESTS, "Not now", &format!("<p>{}.</p>", refusal.reason), false)
+            reason_page(board, StatusCode::TOO_MANY_REQUESTS, "Not now", &format!("{}.", refusal.reason))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{encode, safe_next};
+    use super::{Paths, StatusCode, encode, escape, reason_page, safe_next};
+
+    /// A reason given on a page (an error, a refusal) is text, never markup, and a secret in it
+    /// is taken out before it is escaped.
+    #[tokio::test]
+    async fn a_reason_on_a_page_is_scrubbed_then_escaped() {
+        use http_body_util::BodyExt;
+        const SECRET: &str = "sk-<gate>&secret-77";
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+        store.set(&nypi_vault::secrets::Handle::parse("cred://gate/key").unwrap(), SECRET).unwrap();
+        let board = crate::Board::new(paths, crate::Host::bare(), "0123456789abcdef0123456789abcdef".into());
+        let reason = format!("<script>alert('x')</script> & {SECRET}");
+        let response = reason_page(&board, StatusCode::CONFLICT, "Not admitted", &reason);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("<p>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; [REDACTED:cred://gate/key]</p>"),
+            "{body}"
+        );
+        assert!(!body.contains("<script>") && !body.contains("sk-") && !body.contains("&lt;gate&gt;"), "{body}");
+        assert_eq!(escape("\"<a href='x'>&\""), "&quot;&lt;a href=&#39;x&#39;&gt;&amp;&quot;");
+    }
 
     #[test]
     fn a_browser_goes_on_only_to_the_boards_own_pages() {

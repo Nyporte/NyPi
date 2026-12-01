@@ -43,12 +43,16 @@ pub fn env_var_for(provider: &str) -> Option<&'static str> {
     })
 }
 
-/// Every variable `env_var_for` names: what a program NyPi starts must never be given, read
-/// without loading the model catalog (decision D111).
+/// Every variable `env_var_for` names, and the other credentials a provider reads (Bedrock's
+/// AWS keys): what a program NyPi starts must never be given, read without loading the model
+/// catalog (decision D111).
 pub const KNOWN_PROVIDER_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
     "OPENAI_API_KEY",
     "AZURE_OPENAI_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -175,6 +179,10 @@ mod tests {
         for provider in providers {
             let name = super::env_var_for(provider).unwrap();
             assert!(super::KNOWN_PROVIDER_ENV_VARS.contains(&name), "{provider}: {name}");
+        }
+        // Bedrock signs with the AWS keys when it has no bearer token: they are NyPi's too.
+        for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"] {
+            assert!(super::KNOWN_PROVIDER_ENV_VARS.contains(&name), "{name}");
         }
     }
 }

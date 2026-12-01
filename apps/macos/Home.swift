@@ -1,8 +1,9 @@
 // What NyPi.app reads from, and writes to, the NyPi home (decision D103): what this Mac is
 // (`instance.json`), where the local board serves (`run/board.json`, `run/board.token`), whether
-// the supervisor is doing its rounds (`run/supervisor.json`), and the app's own `run/app.json`,
-// which tells `nypi` that the app runs and shows desktop notices. Nothing here is a secret the app
-// sends anywhere but to the board on 127.0.0.1.
+// the supervisor is doing its rounds (`run/supervisor.json`), whether an update is under way
+// (`run/update-pending.json`), and the app's own `run/app.json`, which tells `nypi` that the app
+// runs and shows desktop notices. Nothing here is a secret the app sends anywhere but to the board
+// on 127.0.0.1.
 import Foundation
 
 /// What this Mac is to NyPi.
@@ -90,6 +91,20 @@ struct NyPiHome {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : BoardAddress(port: port, token: trimmed)
     }
+
+    /// Whether an update was put in place and the supervisor has not yet kept it or put the old
+    /// binary back (`run/update-pending.json`, decision D98). The supervisor writes the file again
+    /// each time it starts on the new binary and removes it within about two minutes (kept after
+    /// 30 seconds up, put back after 90 seconds down); a file not written for ten minutes has no
+    /// supervisor working on it, and is not waited on.
+    var updatePending: Bool {
+        let file = run.appendingPathComponent("update-pending.json")
+        guard let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        else { return false }
+        return Date().timeIntervalSince(written) < NyPiHome.updatePendingStale
+    }
+
+    static let updatePendingStale: TimeInterval = 600
 
     /// Whether a supervisor is doing its rounds: its heartbeat names a live process and was
     /// written within three minutes.

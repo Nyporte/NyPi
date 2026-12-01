@@ -1010,7 +1010,7 @@ mod tests {
     #[tokio::test]
     async fn a_stored_secret_is_scrubbed_from_what_comes_back() {
         let home = tempfile::tempdir().unwrap();
-        let scrubber = Arc::new(LiveScrubber::new(home.path()));
+        let scrubber = crate::shared::live_scrubber(home.path());
         let store = SecretStore::open(home.path()).unwrap();
         store.set(&Handle::parse("cred://shop/token").unwrap(), "tok_live_9f8e7d6c5b4a").unwrap();
         let (base, _) = serve(|path| {

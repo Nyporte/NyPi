@@ -195,6 +195,75 @@ impl Kept {
         self.seen_alive = false;
         Step::Start { kill, say }
     }
+
+    /// A process this supervisor started is still within its startup grace: it has not been
+    /// seen alive yet, but it runs and may yet be.
+    fn starting(&self, now: Instant) -> bool {
+        in_startup_grace(self.child.is_some(), self.starts.last().copied(), self.seen_alive, now)
+    }
+}
+
+/// Whether a service started at `last_start`, still `running`, is within its startup grace.
+fn in_startup_grace(running: bool, last_start: Option<Instant>, seen_alive: bool, now: Instant) -> bool {
+    running && !seen_alive && last_start.is_some_and(|at| now.duration_since(at) < STARTUP_GRACE)
+}
+
+/// Whether the supervisor does the scheduler's and the watchdog's rounds itself: on the hub,
+/// while no daemon is there to. A daemon it has just started is not beating yet but will do
+/// them, and doing them here too would fire a schedule or raise a notice twice in its first
+/// minute (round 1, above all).
+fn fallback_rounds(hub: bool, daemon_alive: bool, daemon_starting: bool) -> bool {
+    hub && !daemon_alive && !daemon_starting
+}
+
+/// What a background check of `update.mode` came to.
+#[derive(Debug, Default)]
+pub(crate) struct UpdateCheck {
+    /// A new binary was put in place: this supervisor ends, to be started again on it.
+    applied: bool,
+    /// What to tell the user.
+    told: Option<String>,
+}
+
+/// At most one piece of background work at a time, whose result a later round picks up: a
+/// release server that is slow to answer must not hold up the rounds, the heartbeat, or a stop.
+pub(crate) struct OneAtATime<T> {
+    running: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> Default for OneAtATime<T> {
+    fn default() -> Self {
+        OneAtATime { running: None }
+    }
+}
+
+impl<T: Send + 'static> OneAtATime<T> {
+    fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Start `work`, unless the last one has not been picked up yet. True when it started.
+    fn start(&mut self, work: impl std::future::Future<Output = T> + Send + 'static) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.running = Some(tokio::spawn(work));
+        true
+    }
+
+    /// What the work came to, once it has ended; None while it runs, and when it panicked.
+    async fn finished(&mut self) -> Option<T> {
+        if !self.running.as_ref().is_some_and(|work| work.is_finished()) {
+            return None;
+        }
+        self.running.take()?.await.ok()
+    }
+
+    fn abort(&mut self) {
+        if let Some(work) = self.running.take() {
+            work.abort();
+        }
+    }
 }
 
 /// What carries over between rounds.
@@ -215,6 +284,8 @@ pub struct State {
     pub exit: bool,
     /// Carries out what the rounds find to do while no daemon is there to.
     jobs: Option<crate::jobs::Jobs>,
+    /// The background check of `update.mode` under way, if one is (decision D98).
+    update_check: OneAtATime<UpdateCheck>,
 }
 
 fn daemon_health(paths: &Paths, now: DateTime<Utc>) -> Health {
@@ -289,15 +360,31 @@ async fn any_exit(state: &mut State) {
     }
 }
 
+/// How long a service has to end after SIGTERM before it is killed: one stuck (in a call, or
+/// on a lock) must not keep the supervisor, an update, or a mode change waiting for good.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// SIGTERM to a child this supervisor started, then SIGKILL when it has not ended within
+/// `patience`. True when it had to be killed.
+async fn stop_child(child: &mut tokio::process::Child, patience: Duration) -> bool {
+    if let Some(pid) = child.id() {
+        signal(pid, libc::SIGTERM);
+    }
+    if tokio::time::timeout(patience, child.wait()).await.is_ok() {
+        return false;
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    true
+}
+
 /// Stop a service this mode no longer runs: the child this supervisor started, and one that
 /// another process started (`pid`).
 async fn stop(service: Service, kept: &mut Kept, pid: Option<u32>, why: &str) {
     if let Some(mut child) = kept.child.take() {
-        if let Some(pid) = child.id() {
-            signal(pid, libc::SIGTERM);
-        }
-        let _ = child.wait().await;
-        log(&format!("{} stopped: {why}", service.name));
+        let killed = stop_child(&mut child, STOP_PATIENCE).await;
+        let how = if killed { "killed, as it did not end when asked" } else { "stopped" };
+        log(&format!("{} {how}: {why}", service.name));
     } else if let Some(pid) = pid.filter(|pid| process_alive(*pid) && *pid != std::process::id()) {
         signal(pid, libc::SIGTERM);
         // Gone before anything is started in its place: a new daemon must find its socket free.
@@ -526,50 +613,63 @@ pub(crate) async fn watch_update(
     }
 }
 
+/// Whether the Principal, as its process (still alive) last wrote, has an activation running,
+/// suspended, or waiting to run. `principal/status.json` holds the status inside its writer's
+/// pid and time; a status whose writer is gone has nothing running.
+fn principal_busy(saved: Option<&nypi_core::principal::SavedStatus>) -> bool {
+    saved.is_some_and(|saved| {
+        let status = &saved.status;
+        status.active.is_some() || !status.suspended.is_empty() || !status.queued.is_empty()
+    })
+}
+
 /// Whether this machine is idle enough to be updated unasked: no activation of the Principal,
-/// no task running, no call under way on its node.
+/// no task running, no call or coding harness under way on its node.
 fn idle(paths: &Paths) -> bool {
-    let principal: serde_json::Value = std::fs::read_to_string(paths.principal_status())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let principal = principal_busy(nypi_core::principal::saved_status(paths).as_ref());
     let tasks_running = ledger::Ledger::new(paths.ledger())
         .load()
         .values()
         .any(|task| task.state == ledger::TaskState::Running && process_alive(task.pid));
     let calls =
         crate::node::read_status(paths).filter(|status| process_alive(status.pid)).map_or(0, |status| status.running);
-    principal["active"].is_null() && !tasks_running && calls == 0
+    !principal && !tasks_running && calls == 0
 }
 
-/// The background check of `update.mode` (decision D98).
-async fn check_for_update(
-    paths: &Paths,
-    settings: &Settings,
-    wanted: Services,
-    state: &mut State,
-) -> Option<(&'static str, AlertLevel, String)> {
-    if !wanted.any() {
-        return None;
-    }
-    let updater = crate::update::Updater::new(paths, settings).ok()?;
-    let told = std::sync::Mutex::new(None);
-    let checking = crate::update::background(
-        paths,
-        settings,
-        &updater,
-        || idle(paths),
-        async |text: String| {
-            *told.lock().unwrap() = Some(text);
-        },
-    );
-    let applied = tokio::time::timeout(Duration::from_secs(120), checking).await.unwrap_or(false);
-    if applied {
+/// How long one background check may take, its download included, before it is given up.
+const CHECK_LIMIT: Duration = Duration::from_secs(120);
+
+/// Start the background check of `update.mode` (decision D98), unless one is under way. It runs
+/// beside the rounds; a later round picks up what it came to (`take_update_check`).
+fn start_update_check(paths: &Paths, settings: &Settings, state: &mut State) {
+    let (paths, settings) = (paths.clone(), settings.clone());
+    state.update_check.start(async move {
+        let Ok(updater) = crate::update::Updater::new(&paths, &settings) else { return UpdateCheck::default() };
+        let told = std::sync::Mutex::new(None);
+        let checking = crate::update::background(
+            &paths,
+            &settings,
+            &updater,
+            || idle(&paths),
+            async |text: String| {
+                *told.lock().unwrap() = Some(text);
+            },
+        );
+        let applied = tokio::time::timeout(CHECK_LIMIT, checking).await.unwrap_or(false);
+        UpdateCheck { applied, told: told.into_inner().unwrap() }
+    });
+}
+
+/// What a background check that has ended came to: a new binary put in place stops every
+/// service and ends this supervisor, to be started again on it.
+async fn take_update_check(paths: &Paths, state: &mut State) -> Option<(&'static str, AlertLevel, String)> {
+    let checked = state.update_check.finished().await?;
+    if checked.applied {
         log("an update was put in place; the supervisor starts again on it");
         stop_everything(paths, state, "an update was put in place").await;
         state.exit = true;
     }
-    told.into_inner().unwrap().map(|text| ("update", AlertLevel::Notice, text))
+    checked.told.map(|text| ("update", AlertLevel::Notice, text))
 }
 
 /// One round: fire what is due, check the ledger when its interval has passed, post what was
@@ -581,15 +681,27 @@ pub async fn round(
     state: &mut State,
 ) -> Vec<(&'static str, AlertLevel, String)> {
     let mut raised = Vec::new();
+    raised.extend(take_update_check(paths, state).await);
+    if state.exit {
+        // A new binary is in place and everything is stopped: nothing more is started or fired
+        // by this supervisor; the next one, on the new binary, takes over.
+        return post(paths, notifier, raised).await;
+    }
     let wanted = services(nypi_hub::instance::Instance::load(paths).as_ref(), settings.relay.enabled);
     stop_others(paths, wanted, state).await;
-    restart_on_new_binary(paths, state).await;
+    // A check under way may have just put a binary in place: what comes next is for the round
+    // that picks up its result, not for the pending note it left.
+    let checking = state.update_check.busy();
+    if !checking {
+        restart_on_new_binary(paths, state).await;
+    }
     for (level, message) in keep_services(paths, settings, wanted, state) {
         raised.push(("supervisor", level, message));
     }
     // A new binary put in place (decision D98): confirmed once everything stays up, put back
     // when it does not.
     match crate::update::pending(paths) {
+        _ if checking => {}
         Some(pending) => {
             if let Some(said) = watch_update(paths, settings, wanted, state, &pending).await {
                 raised.push(said);
@@ -597,15 +709,17 @@ pub async fn round(
         }
         None => {
             state.healthy_since = None;
-            if let Some(said) = check_for_update(paths, settings, wanted, state).await {
-                raised.push(said);
+            if wanted.any() {
+                start_update_check(paths, settings, state);
             }
         }
     }
     // The scheduler and the watchdog are modules of the daemon. The supervisor does their rounds
-    // only on the hub, while no daemon is there (it is off, down, or hung), and then carries out
-    // here what they find to do. A node does none: the stores are the hub's.
-    if wanted.hub && !daemon::alive(paths, Utc::now()) {
+    // only on the hub, while no daemon is there (it is off, down, or hung) and none it started is
+    // still starting, and then carries out here what they find to do. A node does none: the
+    // stores are the hub's.
+    let daemon_alive = daemon::alive(paths, Utc::now());
+    if fallback_rounds(wanted.hub, daemon_alive, state.daemon.starting(Instant::now())) {
         let jobs =
             state.jobs.get_or_insert_with(|| crate::jobs::Jobs::here(paths, nypi_core::pulse::PulseBus::new())).clone();
         let fired = scheduler::run_once(paths, &settings.dmn, &mut state.checked, None);
@@ -621,6 +735,15 @@ pub async fn round(
             found.orders.into_iter().for_each(|order| jobs.take(order));
         }
     }
+    post(paths, notifier, raised).await
+}
+
+/// Post what a round raised, send again what is still open, and hand it back for the log.
+async fn post(
+    paths: &Paths,
+    notifier: Option<&Notifier>,
+    raised: Vec<(&'static str, AlertLevel, String)>,
+) -> Vec<(&'static str, AlertLevel, String)> {
     for (source, level, message) in &raised {
         let notice = Notice { source, level: *level, text: message, task: None, shown_in: None };
         notify::post(paths, notifier, notice).await;
@@ -690,6 +813,9 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
             return Ok(75);
         }
     }
+    // A check under way is dropped, not waited for: it changes nothing until its swap, which is
+    // renames done in one go between two of its waits.
+    state.update_check.abort();
     // What the supervisor runs goes with it, an earlier supervisor's processes too: a stopped
     // service must not leave Lucia running with nothing to watch her. A task she was on is
     // resumed at the next start.
@@ -1034,14 +1160,18 @@ pub fn uninstall(paths: &Paths) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(unit_path()?);
         let _ = systemctl(&["daemon-reload"]);
     }
-    // A daemon or node that outlived its supervisor (it was killed, not stopped) goes too.
-    if let Some(pid) = daemon::running_pid(paths) {
+    // A service that outlived its supervisor (it was killed, not stopped) goes too.
+    term_recorded(paths);
+    Ok(())
+}
+
+/// SIGTERM to every service of this machine its own file records as running: the daemon, the
+/// board, the node, and the relay.
+fn term_recorded(paths: &Paths) {
+    let me = std::process::id();
+    for pid in recorded_pids(paths).into_iter().flatten().filter(|pid| *pid != me && process_alive(*pid)) {
         signal(pid, libc::SIGTERM);
     }
-    if let Some(status) = crate::node::read_status(paths).filter(|status| process_alive(status.pid)) {
-        signal(status.pid, libc::SIGTERM);
-    }
-    Ok(())
 }
 
 /// What `nypi status` says of the supervisor and the services on this machine.
@@ -1131,6 +1261,130 @@ mod tests {
         let missing = root.join("nowhere/bin");
         link_binaries(&paths, &program, Some(&missing)).unwrap();
         assert!(!missing.exists(), "a ~/.local/bin that is not there is not made");
+    }
+
+    /// `principal/status.json` holds the status inside its writer's pid and time: an activation
+    /// of a Principal whose process is alive keeps the machine from being updated unasked; one
+    /// whose writer is gone does not, and neither does an idle Principal.
+    #[test]
+    fn an_active_principal_keeps_the_machine_from_being_idle() {
+        use nypi_core::principal::{ActivationView, PrincipalStatus, Priority, SavedStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let write = |pid: u32, status: PrincipalStatus| {
+            let file = paths.principal_status();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let saved = SavedStatus { pid, at: Utc::now().to_rfc3339(), status };
+            std::fs::write(file, serde_json::to_string(&saved).unwrap()).unwrap();
+        };
+        let view = ActivationView {
+            id: "a-1".into(),
+            priority: Priority::P1,
+            kind: "event".into(),
+            topic: "a task settled".into(),
+            steps: 2,
+            created: Utc::now().to_rfc3339(),
+        };
+        assert!(idle(&paths), "nothing written");
+        let me = std::process::id();
+        write(me, PrincipalStatus::default());
+        assert!(idle(&paths), "an idle Principal");
+        write(me, PrincipalStatus { active: Some(view.clone()), ..Default::default() });
+        assert!(!idle(&paths), "an activation running");
+        write(me, PrincipalStatus { suspended: vec![view.clone()], ..Default::default() });
+        assert!(!idle(&paths), "an activation suspended");
+        write(me, PrincipalStatus { queued: vec![view.clone()], ..Default::default() });
+        assert!(!idle(&paths), "an activation waiting");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let gone_pid = gone.id();
+        gone.wait().unwrap();
+        write(gone_pid, PrincipalStatus { active: Some(view), ..Default::default() });
+        assert!(idle(&paths), "its writer is gone, and its activations with it");
+    }
+
+    /// The supervisor leaves the scheduler's and the watchdog's rounds to a daemon it has just
+    /// started (round 1 above all), and does them while there is no daemon or one that failed.
+    #[test]
+    fn fallback_rounds_wait_for_a_daemon_that_is_starting() {
+        let now = Instant::now();
+        let just = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        let long_ago = now.checked_sub(STARTUP_GRACE + Duration::from_secs(1)).unwrap();
+        assert!(in_startup_grace(true, Some(just), false, now), "just started, still running");
+        assert!(!in_startup_grace(false, Some(just), false, now), "it exited already");
+        assert!(!in_startup_grace(true, Some(long_ago), false, now), "its grace is over");
+        assert!(!in_startup_grace(true, Some(just), true, now), "it was seen alive");
+        assert!(!in_startup_grace(true, None, false, now), "never started here");
+        assert!(!Kept::default().starting(now));
+        assert!(!fallback_rounds(true, false, true), "a daemon starting does its own rounds");
+        assert!(fallback_rounds(true, false, false), "no daemon: the supervisor does them");
+        assert!(!fallback_rounds(true, true, false), "a daemon beating does them");
+        assert!(!fallback_rounds(false, false, false), "a node does none");
+    }
+
+    /// A child that does not end on SIGTERM is killed once its time is up; one that does is not.
+    #[tokio::test]
+    async fn a_child_that_ignores_sigterm_is_killed() {
+        let mut stubborn = tokio::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The trap must be set before the signal is sent.
+        let mut ready = String::new();
+        use tokio::io::AsyncBufReadExt as _;
+        tokio::io::BufReader::new(stubborn.stdout.take().unwrap()).read_line(&mut ready).await.unwrap();
+        let started = Instant::now();
+        assert!(stop_child(&mut stubborn, Duration::from_millis(300)).await, "killed");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(stubborn.try_wait().unwrap().is_some(), "and gone");
+
+        let mut willing = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(!stop_child(&mut willing, Duration::from_secs(10)).await, "ended when asked");
+    }
+
+    /// `uninstall` stops every service its file records, the board and the relay too.
+    #[tokio::test]
+    async fn uninstall_stops_the_board_and_the_relay_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        std::fs::create_dir_all(paths.home.join("run")).unwrap();
+        let mut board = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut relay = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let serving = serde_json::json!({ "pid": board.id().unwrap(), "port": 1, "local": true });
+        std::fs::write(paths.home.join("run").join("board.json"), serving.to_string()).unwrap();
+        std::fs::write(paths.home.join("run").join("relay.pid"), relay.id().unwrap().to_string()).unwrap();
+        assert_eq!(recorded_pids(&paths)[1], board.id());
+        assert_eq!(recorded_pids(&paths)[3], relay.id());
+        term_recorded(&paths);
+        for child in [&mut board, &mut relay] {
+            let ended = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            assert!(ended.is_ok_and(|status| !status.unwrap().success()), "stopped by its signal");
+        }
+    }
+
+    /// One background check at a time, and its result is picked up only once it has ended: a
+    /// round never waits on it.
+    #[tokio::test]
+    async fn a_background_check_runs_alone_and_is_picked_up_when_done() {
+        let mut work: OneAtATime<u32> = OneAtATime::default();
+        let (done, answer) = tokio::sync::oneshot::channel::<u32>();
+        assert!(work.start(async move { answer.await.unwrap_or(0) }));
+        assert!(work.busy());
+        assert!(!work.start(async { 2 }), "never a second one while the first runs");
+        assert_eq!(work.finished().await, None, "still running: not waited for");
+        done.send(7).unwrap();
+        for _ in 0..100 {
+            if let Some(answer) = work.finished().await {
+                assert_eq!(answer, 7);
+                assert!(!work.busy());
+                assert!(work.start(async { 3 }), "a new one once it is picked up");
+                work.abort();
+                assert!(!work.busy());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the check's result was never picked up");
     }
 
     fn unit_for_home() -> String {

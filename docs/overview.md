@@ -265,7 +265,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **统一受保护清单（`protected.rs`）**：逐级解析真实路径与悬空软链接，严禁任何智能体工具写入 `~/.nypi`、项目 `.nypi`、用户技能目录或读取任何密钥与配对文件。
 - **应用层 `Guard` + 操作系统内核沙盒（`sandbox.rs`）**：macOS 使用 `sandbox-exec`（Seatbelt），Linux 使用 `bwrap`（Bubblewrap），禁止子进程写受保护目录或连接 `~/.nypi/run/` 下的控制套接字；同时通过 `scrub_env` 剥离启动进程携带的敏感环境变量。
 - **四条硬性人工授权边界与跨端审批（`inspector/`）**：高危命令（如 `git push`、`rm -r`、改 `~/.ssh`、外发邮件等）及涉及花钱、凭证、身份核验、不可撤回公开发布的操作会挂起审批，同步推送至当前终端、TUI、Telegram 与 Web 看板，任一端首次确认即全端生效。
-- **三段式统一审批闸门（D109，`guardian.rs`）**：原生工人与 ACP 代理的每个审批请求都依次经过：① `Guard`（含 `check_external`）直接拒绝永不允许的操作；② 审批审查员（独立模型槽位 `approval.guardian.model`，默认回退到 Planning 模型，提示词 `guardian-system`/`guardian-policy`/`guardian-review` 存于提示词库）——只有返回干净 JSON、`allow`、风险不高于 `maxAutoApproveRisk`（默认 `low`，最高 `medium`）且附理由时才放行并记入审计，其余一切（升级、高风险、报错、超时、格式不符）连同理由转交用户，它从不自行拒绝，也不参与 `Chat` 的只读查询；③ 用户。超过 `approval.timeoutSeconds`（改为 180 秒）未答即拒绝、全端关闭并写入审计。项目的 `.nypi/settings.json` 即使被信任也不能改动审批模式、超时、审查员上限与 `tasks.agy`/`tasks.acpAgents`（`USER_ONLY_SETTINGS`）。
+- **三段式统一审批闸门（D109，`guardian.rs`）**：原生工人与 ACP 代理的每个审批请求都依次经过：① `Guard`（含 `check_external`）直接拒绝永不允许的操作；② 审批审查员（独立模型槽位 `approval.guardian.model`，默认回退到 Planning 模型，提示词 `guardian-system`/`guardian-policy`/`guardian-review` 存于提示词库）——只有返回干净 JSON、`allow`、风险不高于 `maxAutoApproveRisk`（默认 `low`，最高 `medium`）且附理由时才放行并记入审计，其余一切（升级、高风险、报错、超时、格式不符）连同理由转交用户，它从不自行拒绝，也不参与 `Chat` 的只读查询；③ 用户。超过 `approval.timeoutSeconds`（改为 180 秒）未答即拒绝、全端关闭并写入审计。受信任项目的 `.nypi/settings.json` 只能设置白名单 `PROJECT_SETTINGS`（`config.rs`，D125）列出的键：模型与思考级别、运行方式（压缩、重试、排队模式、续跑、卡住时限、状态行）、`skillPaths` 与 `appendSystemPrompt`、项目自己的 `commandTools` 与 `mcpServers`（与用户同名或在 `env`/`headers` 中引用 `${NAME}` 的条目被忽略）、只增不减的审批清单（`approval.tools`/`approval.commands` 追加到用户清单之后），以及任务池规模与审阅设置；沙箱、审批与审查员、受信凭证、`envFiles`、任务执行器与编码代理、记忆与通知端点、Hub、中继、看板、频道与更新一律只取用户自己的设置，被忽略的键在启动时以一条警告列出。`USER_ONLY_SETTINGS` 记录永远不得进入白名单的键。
 - **外部投喂隔离（`channels/webhook.rs`）**：外部 Webhook 必须通过机密库中的密钥鉴权，推入的内容先存为 `00-inbox/` 素材，并以非用户来源唤醒 `Principal`，明确声明素材内容绝非用户指令，防范间接提示词注入。
 
 ### 2. 工作台（`nypi board`，D107 三平面指挥台）
@@ -289,7 +289,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **任务隔离与审阅**：`Principal` 派发的任务一律在独立会话中运行，不继承其他任务的上下文；`Principal` 激活内的瞬时错误自动重试；审阅出错时任务不会被当作已接受，先短暂等待后重新审阅一次，再失败则释放任务并通过 `Chat` 告诉用户任务状态与错误；同批任务中仍有进展的兄弟任务会延长批量等待；以 `conclude_activation` 结束的审阅不再原样转发工人报告。
 - **Chat 历史**：失败的回复绝不写入 `chat/<session>.json`，也不会再发给模型。
 - **审计与观测**：审计日志每条记录一次写入、同一目录全进程共用一把锁，不记录工具的中间输出；`task_status` / `inspect_task`（D114 前为 `tasks_inspect`）显示运行中命令的已用时间与最新几行输出；`steer_task` 可加 `interrupt_current_tool` 只打断当前命令而不取消任务。
-- **入口与通知**：通过入口只是"看一眼"（`GET`/`HEAD`）的浏览器只得到静态门页，不产生加入请求也不占配额，点击"Request access"（`POST /pair`）才发起；看板或 `NyPi.app` 正在观看时，对话回复不再作为"你不在时"的通知推送。资产管理者在线上统一写作 `"user"`（仍可读旧的 `"owner"`）。
+- **入口与通知**：通过入口只是"看一眼"（`GET`/`HEAD`）的浏览器只得到静态门页，不产生加入请求也不占配额，点击"Request access"（`POST /pair`）才发起，且浏览器的请求必须来自门页本身（`Sec-Fetch-Site: same-origin`/`none`，或 `Origin` 与请求主机一致），他站无法耗尽加入配额；看板或 `NyPi.app` 正在观看时，对话回复不再作为"你不在时"的通知推送。带 `passive=1` 打开的 `/api/live` 流收到同样的事件但不算"有人在看"（D125）：`NyPi.app` 菜单栏的后台流始终是被动的，页面隐藏 20 秒后（隐藏时新开的流立即）切换为被动，重新可见时恢复，因此窗口关闭、最小化或被遮挡时，Telegram、Webhook 与发件箱照常送达。资产管理者在线上统一写作 `"user"`（仍可读旧的 `"owner"`）。
 
 ### 2c. 按分量做事（D105，"苦涩的教训"）
 安全、隔离、脱敏与审计继续由 Rust 代码强制；任务该有多少仪式交给模型判断：
@@ -376,7 +376,14 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **Inspector 拆为门面加四个部件**：`inspector/` 下审计写入 `audit.rs`、提醒与最近提醒 `alerts.rs`、判定位置 `judge.rs`（本地场所与路由目标各自的 `guard.rs` 守卫与 `policy.rs` 审批策略）、审批门 `approval.rs`（审核员与用户提问），各持自己的状态；守卫、审核员、用户的唯一顺序仍集中在 `mod.rs`，`nypi_core::inspector::*` 对外不变。
 - **Chat 按信息隐藏拆分**：`chat/` 下纯逻辑独立成模块：`marker.rs`（交接标记与流式过滤）、`history.rs`（Chat 自己的历史、去工具轮、分段裁剪、交给 Principal 的对话切片）、`log.rs`（`chat/turns.jsonl` 记录与读取）、`render.rs`（系统提示、`<runtime_status>`、转达内容）；`turn.rs` 负责两段式回复、查询与转达，`mod.rs` 只留 `ChatHandle` 与输入排序循环。D114 的各项不变式不变。
 - **Runtime 装配两条显式路径**：压缩 `compactor.rs`、每轮准备与提示来源 `preparation.rs` 独立；`assembly.rs` 先搭共同底座（设置、会话、Inspector、沙箱、账本、场所），再按 `Engine` 装配：`Model` 拿到全部工具、技能、命令工具、专家与 MCP；`Acp` 只装 Fabric 会提供的设备工具、`on_device`、金库与 `http_request`，沿用会话 runtime 的模型目录（`ModelRegistry` 克隆共享同一份目录，修改时才复制），不带 MCP、技能、专家与记忆，也不压缩。任务池不再靠 `connect_mcp` 之类的旗标跳过。
-- **进程级表只留在用的条目**：按主目录或路径分的锁与连接改由 `shared::SharedByKey` 持有（弱引用，最后一个持有者释放即清除）：审计目录锁、文件编辑锁、打开的金库、看板连接。最后一个 `BoardLink` 释放时，排队的 `bye` 写出后连接关闭、后台任务退出、socket 移出表；无人持有的 JSONL 折叠在其目录消失时释放，超过 64 个按最近使用淘汰；预热的模型服务器 30 分钟未用即移除。其余 static 均为构建后不变的内容（正则、内置目录、发布公钥、探测结果）。
+- **进程级表只留在用的条目**：按主目录或路径分的锁与连接改由 `shared::SharedByKey` 持有（弱引用，最后一个持有者释放即清除）：审计目录锁、文件编辑锁、打开的金库、看板连接。最后一个 `BoardLink` 释放时，排队的 `bye` 写出后连接关闭、后台任务退出、socket 移出表；无人持有的 JSONL 折叠在其目录消失时释放，超过 64 个按最近使用淘汰；预热的模型服务器 30 分钟未用即移除。其余 static 均为构建后不变的内容（正则、内置目录、发布公钥、探测结果）。每个主目录也只共用一个 `LiveScrubber`（`shared::live_scrubber(home)`），不再各处自建。
+
+### 2q. 安全边界加固与在线正确性修复（D125，Wave 0）
+- **远端管理命令按解析后的命令判定**：`protocol::admin_allowed` 只是按词的初筛；真正的关口是 `nypi-cli` 的 `carried`：`hub_use` 对每个命令与子命令穷举分类，命令行不得带任何运行类旗标（`--no-session`、`--all`、`--model`、提示词……），`secrets set` 必须带上在节点上读取的值，绝不读取 Hub 的标准输入；错误经 `errln!` 输出。`specialists --no-session run`、`schedule --all tick` 这类夹带被拒绝（退出码 2）。
+- **脱敏收口**：`Inspector::after_tool_call` 作为每次运行的第一个钩子，对每个工具结果（文本与 `details`）脱敏，`bash`、`read`、`mcp__*`、命令工具一视同仁；`AuditWriter::write` 与 `SessionStore`（`scrub_with`）写盘前脱敏；外部专家的进度、答案与 `runs/<id>.log` 流式脱敏（仍只清理环境变量，不进沙箱）；无凭证的 `http_request` 响应同样脱敏。记录在序列化之前按值脱敏（`scrub_value`/`scrub_json`、`Board::scrub`），含换行、引号、反斜杠的机密（如 PEM 私钥）不会因 JSON 转义而漏网，也不会把记录弄坏成 `null`。`memory`、`self_prompt`、`goals` 与 `http_request` 的 URL/请求体拒绝原始机密；`find_secret_hit` 检查每一处 "bearer"；Bedrock 的 AWS 密钥加入 `KNOWN_PROVIDER_ENV_VARS`，不再传给子进程与编码代理。
+- **审批只按自己的 ID 关闭**：主 Worker 结束不再批量清空 Shell、泵、Telegram、终端与 TUI 中的待答审批，`Beside` 任务与后台专家的问题照常可答，只有 `Approval::Closed`（作答、超时或提问方停止）才关闭它。
+- **Principal 状态与迁移、更新**：`supervisor` 与 Hub 迁移都通过 `principal::saved_status` 读取（只认存活进程的活跃/挂起/排队激活）；迁移在目标回复 `Have` 之前不做任何改变；节点把进行中的 ACP 会话计入运行中（`acp:<id>`）；`supervisor` 后台异步检查更新、停止子进程 10 秒后 SIGKILL、`down` 按 PID 文件停掉看板与中继、刚启动的 Hub 宽限期内不跑兜底轮次；`NyPi.app` 在 `run/update-pending.json` 十分钟内不自启服务。
+- **其余修复**：Briefing Pack 读尾部时切在多字节字符中间不再丢光；新主目录首个 `chat` 视图立即发送；路径段不再把 `+` 解为空格；令牌链接跳转只到看板自身路径；看板读取失败返回 500；任务故事的调用下标与批量审阅的退回归属修正，任务故事按 D121 拆分用量（`usage`）；合并批次保留账本 ID；三层 Shell 的提醒都带 `at`、`!` 命令带焦点、审阅后释放暂存报告；中继按 16 KiB 分片转发、WebSocket 分片间允许 Ping/Pong；评测 `--three-planes` 计算真实引用并强制 `tasks.defaultRunner: native`；`NYPI_GIT_SHA` 随每次提交更新；CI 增加看板页面检查与 `NyPi.app` 契约检查。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

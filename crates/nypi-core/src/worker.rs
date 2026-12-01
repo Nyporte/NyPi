@@ -441,7 +441,7 @@ pub fn spawn_then(
     let session = Arc::new(Mutex::new(runtime.session_id()));
     // What a running tool prints is shown in status reports: scrubbed with the store as it
     // reads at the time, since a worker runs for days.
-    let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&runtime.paths.home));
+    let scrubber = crate::shared::live_scrubber(&runtime.paths.home);
     let handle = WorkerHandle {
         commands,
         state: state.clone(),

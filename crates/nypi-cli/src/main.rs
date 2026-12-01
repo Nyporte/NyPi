@@ -691,13 +691,17 @@ async fn route_hub_command(cli: &Cli, cwd: &std::path::Path) -> Option<anyhow::R
     let paths = Paths::discover();
     let node = nypi_hub::instance::Instance::load(&paths).filter(|instance| !instance.is_hub());
     let argv = hub_argv();
-    let input_needed = matches!(&cli.command, Some(Command::Secrets { action: SecretsCommand::Set { .. } }));
-    let Some(node) = node.filter(|_| nypi_hub::protocol::admin_allowed(&argv, input_needed).is_ok()) else {
+    // The secret's handle as the command was parsed, never a word guessed from its position.
+    let secret = match &cli.command {
+        Some(Command::Secrets { action: SecretsCommand::Set { name } }) => Some(name.as_str()),
+        _ => None,
+    };
+    let Some(node) = node.filter(|_| hub_use(cli) == HubUse::Carried) else {
         // `update --node` and `--all` need the daemon's register of nodes: asked of it.
         if matches!(&cli.command, Some(Command::Update { .. })) {
             return Some(client::hub_command_on_hub(&paths, argv).await);
         }
-        return Some(hub_command(&paths, cwd, cli, None, None).await);
+        return Some(hub_command(&paths, cwd, cli, Asking::Terminal, None).await);
     };
     if node.trust != nypi_hub::pairing::Trust::Personal {
         eprintln!(
@@ -707,7 +711,29 @@ async fn route_hub_command(cli: &Cli, cwd: &std::path::Path) -> Option<anyhow::R
         );
         return Some(Ok(1));
     }
-    Some(client::hub_command_here(&paths, cli_rate_walk(cli), argv, input_needed).await)
+    // Carried as typed, so the hub judges the same words; a run's flags would only be refused
+    // there, and running the command on this machine's own stores instead would mislead.
+    let flags = run_flags(cli);
+    if !flags.is_empty() {
+        eprintln!("This command runs on the hub, and takes none of these: {}", flags.join(", "));
+        return Some(Ok(2));
+    }
+    let input = match secret {
+        Some(name) => match read_secret_here(name) {
+            Ok(value) => Some(value),
+            Err(error) => return Some(Err(error)),
+        },
+        None => None,
+    };
+    Some(client::hub_command_here(&paths, cli_rate_walk(cli), argv, input).await)
+}
+
+/// The value of a carried `secrets set`, read on this machine (decision D96).
+fn read_secret_here(name: &str) -> anyhow::Result<String> {
+    let handle = nypi_vault::secrets::Handle::parse(name).map_err(anyhow::Error::msg)?;
+    let value = secrets::read_value(&handle)?;
+    anyhow::ensure!(!value.is_empty(), "nothing was given; {handle} is unchanged");
+    Ok(value)
 }
 
 /// The days a `nypi rate` walk-through covers, when that is what `cli` asks for.
@@ -718,57 +744,242 @@ fn cli_rate_walk(cli: &Cli) -> Option<i64> {
     }
 }
 
-/// The words after `nypi`, from the hub command's name on.
+/// The words after `nypi`, as typed. A carried command has no flag before its name (`run_flags`),
+/// so these are the command's own words; the hub parses and judges them again.
 fn hub_argv() -> Vec<String> {
-    let words: Vec<String> = std::env::args().skip(1).collect();
-    let start = words.iter().position(|word| nypi_hub::protocol::ADMIN_COMMANDS.contains(&word.as_str())).unwrap_or(0);
-    words[start..].to_vec()
+    std::env::args().skip(1).collect()
 }
 
 /// Whether `cli` is one of the commands `hub_command` runs.
 fn is_hub_command(cli: &Cli) -> bool {
-    matches!(
-        &cli.command,
-        Some(
-            Command::Trace { .. }
-                | Command::Rate { .. }
-                | Command::Scorecard { .. }
-                | Command::Memory {
-                    action: None
-                        | Some(
-                            MemoryCommand::Search { .. }
-                                | MemoryCommand::Add { .. }
-                                | MemoryCommand::Forget { .. }
-                                | MemoryCommand::Reembed
-                        )
-                }
-                | Command::Dmn { action: None }
-                | Command::Schedule { .. }
-                | Command::Eval { list: true, .. }
-                | Command::Secrets { .. }
-                | Command::Portrait { .. }
-                | Command::Reflections { .. }
-                | Command::Specialists { .. }
-                | Command::Devices { .. }
-                | Command::Notices { .. }
-        )
-    ) || matches!(&cli.command, Some(Command::Update { action: None, node: Some(_), .. }))
-        || matches!(&cli.command, Some(Command::Update { action: None, all: true, .. }))
-        || matches!(
-            &cli.command,
-            Some(Command::Tasks { action: None | Some(TasksCommand::Show { .. } | TasksCommand::Cancel { .. }), .. })
-        )
-        || matches!(&cli.command, Some(Command::Goals { action }) if !matches!(action, Some(GoalsCommand::Review)))
+    hub_use(cli) != HubUse::None
+}
+
+/// What a parsed command is to the hub's commands (decision D96).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubUse {
+    /// Not one of them: it runs in `run` as any other command.
+    None,
+    /// Run by `hub_command` on the machine it is typed on only: it starts a run of its own, or
+    /// works on that machine rather than the stores.
+    HereOnly,
+    /// Run by `hub_command`, and for one of the user's own machines on the hub.
+    Carried,
+}
+
+/// How `cli`'s command is used, judged on the parsed command, never on words by position: a
+/// flag put anywhere cannot change which subcommand is judged (decision D96). Every variant is
+/// named with every field, so a new command or subcommand is not carried until it is put here.
+fn hub_use(cli: &Cli) -> HubUse {
+    use HubUse::{Carried, HereOnly, None as Not};
+    let Some(command) = &cli.command else { return Not };
+    match command {
+        Command::Trace { id: _, days: _ }
+        | Command::Rate { task: _, verdict: _, note: _, days: _ }
+        | Command::Scorecard { weeks: _, as_json: _ }
+        | Command::Reflections { limit: _ }
+        | Command::Notices { all: _ } => Carried,
+        Command::Memory {
+            action:
+                None
+                | Some(
+                    MemoryCommand::Search { query: _, limit: _, explain: _ }
+                    | MemoryCommand::Add { text: _, tags: _, kind: _ }
+                    | MemoryCommand::Forget { id: _ }
+                    | MemoryCommand::Reembed,
+                ),
+        } => Carried,
+        // This machine's own embedding model.
+        Command::Memory { action: Some(MemoryCommand::Model) } => Not,
+        Command::Dmn { action: None } => Carried,
+        Command::Dmn { action: Some(DmnCommand::Run { why: _ }) } => Not,
+        Command::Schedule {
+            action:
+                None
+                | Some(
+                    ScheduleCommand::Add {
+                        at: _,
+                        every: _,
+                        daily: _,
+                        weekdays: _,
+                        when_file: _,
+                        when_command: _,
+                        changes: _,
+                        repeat: _,
+                        notify: _,
+                        prompt: _,
+                    }
+                    | ScheduleCommand::Cancel { id: _ },
+                ),
+            all: _,
+        } => Carried,
+        Command::Schedule { action: Some(ScheduleCommand::Tick), all: _ } => HereOnly,
+        Command::Eval { list: true, scenarios: _, as_json: _, three_planes: _, principal_model: _, suite: _ } => {
+            Carried
+        }
+        Command::Eval { list: false, .. } => Not,
+        Command::Secrets {
+            action: SecretsCommand::Set { name: _ } | SecretsCommand::List | SecretsCommand::Rm { name: _ },
+        } => Carried,
+        Command::Portrait {
+            action: None | Some(PortraitCommand::Show { id: _ } | PortraitCommand::Forget { id: _ }),
+        } => Carried,
+        Command::Specialists {
+            action: None | Some(SpecialistsCommand::Show { name: _ } | SpecialistsCommand::New { name: _, from: _ }),
+        } => Carried,
+        Command::Specialists {
+            action: Some(SpecialistsCommand::Detect | SpecialistsCommand::Run { name: _, task: _ }),
+        } => HereOnly,
+        Command::Devices {
+            action:
+                None
+                | Some(
+                    DevicesAction::Pending
+                    | DevicesAction::Admit { code: _, exec_only: _ }
+                    | DevicesAction::Refuse { code: _ }
+                    | DevicesAction::Remove { name: _ }
+                    | DevicesAction::Invite { name: _, exec_only: _, expires: _ },
+                ),
+        } => Carried,
+        Command::Tasks {
+            action: None | Some(TasksCommand::Show { id: _ } | TasksCommand::Cancel { id: _ }),
+            all: _,
+        } => Carried,
+        Command::Tasks { action: Some(TasksCommand::Resume { id: _ }), all: _ } => Not,
+        Command::Goals {
+            action:
+                None
+                | Some(
+                    GoalsCommand::Add { text: _, term: _, next: _, due: _, dir: _ }
+                    | GoalsCommand::Done { id: _ }
+                    | GoalsCommand::Reopen { id: _ },
+                ),
+        } => Carried,
+        Command::Goals { action: Some(GoalsCommand::Review) } => Not,
+        // Another machine's update goes through the hub's register of nodes (decision D98); a
+        // development build's unsigned manifest is taken by hand only.
+        Command::Update {
+            action: None,
+            node,
+            all,
+            allow_unsigned: false,
+            check: _,
+            version: _,
+            yes: _,
+            include_relay: _,
+        } if node.is_some() || *all => Carried,
+        Command::Update { .. } => Not,
+        Command::Telegram
+        | Command::Rpc
+        | Command::Models { filter: _ }
+        | Command::Sessions
+        | Command::Notify { action: _ }
+        | Command::McpBridge { url: _ }
+        | Command::Acp { action: _ }
+        | Command::Watchdog
+        | Command::Send { text: _, no_wait: _ }
+        | Command::Attach
+        | Command::Hub { action: _ }
+        | Command::Node { action: _ }
+        | Command::Relay { action: _ }
+        | Command::Status
+        | Command::Supervisor
+        | Command::Trust { action: _ }
+        | Command::Board { local: _, port: _, new_token: _, link: _ } => Not,
+    }
+}
+
+/// The flags of a run (and a prompt) given with `cli`: none of them means anything to the hub's
+/// commands, so a carried command with one is refused rather than guessed at.
+fn run_flags(cli: &Cli) -> Vec<&'static str> {
+    let Cli { command, prompt, print, json, mode, common } = cli;
+    let CommonArgs {
+        model,
+        thinking,
+        models,
+        tools,
+        continue_session,
+        session,
+        no_session,
+        hide_thinking,
+        chat_model,
+        no_chat,
+        tui,
+        no_tui,
+        unattended,
+        standalone,
+        on,
+        at,
+    } = common;
+    // clap hands `schedule add --at` to the global `--at` as well, under the same name.
+    let schedules_own_at = matches!(
+        command,
+        Some(Command::Schedule { action: Some(ScheduleCommand::Add { at: own, .. }), .. }) if own == at
+    );
+    [
+        ("a prompt", !prompt.is_empty()),
+        ("--print", *print),
+        ("--json", *json),
+        ("--mode", mode.is_some()),
+        ("--model", model.is_some()),
+        ("--thinking", thinking.is_some()),
+        ("--models", models.is_some()),
+        ("--tools", tools.is_some()),
+        ("--continue", *continue_session),
+        ("--session", session.is_some()),
+        ("--no-session", *no_session),
+        ("--hide-thinking", *hide_thinking),
+        ("--chat-model", chat_model.is_some()),
+        ("--no-chat", *no_chat),
+        ("--tui", *tui),
+        ("--no-tui", *no_tui),
+        ("--unattended", *unattended),
+        ("--standalone", *standalone),
+        ("--on", on.is_some()),
+        ("--at", at.is_some() && !schedules_own_at),
+    ]
+    .into_iter()
+    .filter_map(|(flag, given)| given.then_some(flag))
+    .collect()
+}
+
+/// Whether the hub may run `cli` for one of the user's own machines (decision D96): the check
+/// that counts, made on the command as parsed. `input` says whether a value read on that machine
+/// came with it. `nypi_hub::protocol::admin_allowed` only turns away what is plainly not one.
+fn carried(cli: &Cli, input: bool) -> Result<(), String> {
+    match hub_use(cli) {
+        HubUse::Carried => {}
+        HubUse::HereOnly => return Err("this command runs on the machine it is typed on, not from another".into()),
+        HubUse::None => return Err("not one of the hub's commands".into()),
+    }
+    let flags = run_flags(cli);
+    if !flags.is_empty() {
+        return Err(format!("the hub's commands take none of these: {}", flags.join(", ")));
+    }
+    let needs_input = matches!(&cli.command, Some(Command::Secrets { action: SecretsCommand::Set { .. } }));
+    if needs_input && !input {
+        return Err("`secrets set` sends the value it read on that machine; the hub reads nothing itself".into());
+    }
+    Ok(())
+}
+
+/// Where a hub command takes what it would ask a terminal for (the value of `secrets set`).
+enum Asking {
+    /// Typed on this machine: it may read its own terminal.
+    Terminal,
+    /// Run for another machine, inside the hub: what that machine read and sent, if anything.
+    /// Never the hub's own stdin, which is nobody's terminal.
+    Carried(Option<String>),
 }
 
 /// Run one of the hub's commands with the NyPi home `paths`: in a terminal on the hub, or for a
-/// personal machine, its text kept (`nypi_hub::output`). `input` is what it would read from a
-/// terminal (the value of `secrets set`).
+/// personal machine, its text kept (`nypi_hub::output`), and its errors through `errln!` so
+/// they are kept too.
 async fn hub_command(
     paths: &Paths,
     cwd: &std::path::Path,
     cli: &Cli,
-    input: Option<String>,
+    asking: Asking,
     nodes: Option<&nypi_hub::nodes::Nodes>,
 ) -> anyhow::Result<i32> {
     match &cli.command {
@@ -799,7 +1010,7 @@ async fn hub_command(
                 (None, _) => rate::review(&paths, *days),
                 (Some(task), Some(verdict)) => rate::rate(&paths, task, verdict, &note.join(" ")),
                 (Some(task), None) => {
-                    eprintln!(
+                    nypi_hub::errln!(
                         "Say how it was: nypi rate {task} <verdict> [note]   ({})",
                         nypi_core::ledger::Verdict::choices()
                     );
@@ -886,10 +1097,13 @@ async fn hub_command(
         Some(Command::Secrets { action }) => {
             let paths = paths.clone();
             return match action {
-                SecretsCommand::Set { name } => match input {
+                SecretsCommand::Set { name } => match asking {
                     // Read on the personal machine that asked, and sent over its link (D96).
-                    Some(value) => secrets::set_value(&paths, name, &value),
-                    None => secrets::set(&paths, name),
+                    Asking::Carried(Some(value)) => secrets::set_value(&paths, name, &value),
+                    Asking::Carried(None) => {
+                        anyhow::bail!("`secrets set` sends the value it read on that machine; the hub reads nothing")
+                    }
+                    Asking::Terminal => secrets::set(&paths, name),
                 },
                 SecretsCommand::List => secrets::list(&paths),
                 SecretsCommand::Rm { name } => secrets::remove(&paths, name),
@@ -951,7 +1165,8 @@ async fn hub_command(
 }
 
 /// How the hub runs a command for a personal machine (decision D96): parsed as this program
-/// parses its own command line, run by `hub_command` with the hub's home, its text kept.
+/// parses its own command line, judged on what was parsed (`carried`), and run by `hub_command`
+/// with the hub's home, its text kept.
 fn admin_runner() -> nypi_hub::protocol::AdminRunner {
     std::sync::Arc::new(|paths, argv, input, context| {
         Box::pin(async move {
@@ -959,14 +1174,14 @@ fn admin_runner() -> nypi_hub::protocol::AdminRunner {
                 Ok(cli) => cli,
                 Err(error) => return (error.to_string(), 2),
             };
-            if !is_hub_command(&cli) {
-                return ("not one of the hub's commands".into(), 2);
+            if let Err(why) = carried(&cli, input.is_some()) {
+                return (format!("{why}\n"), 2);
             }
             let cwd = dirs::home_dir().unwrap_or_else(|| paths.home.clone());
-            let input = input.map(|hidden| hidden.0);
+            let asking = Asking::Carried(input.map(|hidden| hidden.0));
             let nodes = context.nodes;
             let (result, mut text) =
-                nypi_hub::output::capture(hub_command(&paths, &cwd, &cli, input, nodes.as_deref())).await;
+                nypi_hub::output::capture(hub_command(&paths, &cwd, &cli, asking, nodes.as_deref())).await;
             match result {
                 Ok(code) => (text, code),
                 Err(error) => {

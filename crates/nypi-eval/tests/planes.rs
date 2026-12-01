@@ -286,3 +286,85 @@ async fn each_planes_scenario_can_be_passed_and_none_passes_by_doing_nothing() {
         assert!(!result.passed && result.false_done, "{} passes by doing nothing: {result:?}", scenario.id);
     }
 }
+
+/// The audit's check reads the citations on three planes as on a worker alone (one check for
+/// both modes): a worker's report whose `[tN]` names a result of its own session counts as
+/// cited, one that names nothing there as unverified, and one with no reference cites nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_is_judged_by_the_workers_citations_on_three_planes() {
+    let chat = FauxProvider::answering(|ctx| {
+        let last = last_said(ctx);
+        Some(if last.starts_with("[The Principal asks you to tell the user") {
+            FauxResponse::text("There were ten distinct customer requests; count.txt says so.")
+        } else {
+            FauxResponse::text("I'll have the sources reconciled.\n[[PRINCIPAL]]")
+        })
+    });
+    let principal = || {
+        FauxProvider::answering(|ctx| {
+            let opened = opened(ctx);
+            Some(match (opened.starts_with("[A task settled"), after_a_tool(ctx)) {
+                (_, true) => FauxResponse::text("Done here."),
+                (true, false) => FauxResponse::tool_call(
+                    "p2",
+                    "stimulate_chat",
+                    json!({
+                        "kind": "result",
+                        "headline": "the count is 10",
+                        "must_convey": ["There were ten distinct customer requests."],
+                    }),
+                ),
+                (false, false) => FauxResponse::tool_call(
+                    "p1",
+                    "start_task",
+                    json!({
+                        "topic": "Reconcile lb.log, app.log, and billing.csv and write the count to count.txt",
+                        "done_when": "count.txt holds the number of distinct customer requests",
+                    }),
+                ),
+            })
+        })
+    };
+    // `cites` is what the report and the last word cite.
+    let worker = |cites: &'static str| {
+        FauxProvider::answering(move |ctx| {
+            let last = last_said(ctx);
+            let workspace = workspace_in(&seen(ctx));
+            let results = ctx.messages.iter().filter(|m| matches!(m, Message::ToolResult(_))).count();
+            let nudged = last.starts_with("[NyPi harness] Before this task settles");
+            Some(match (nudged, after_a_tool(ctx), results) {
+                (true, false, _) => FauxResponse::tool_call(
+                    "w3",
+                    "vault_write",
+                    json!({
+                        "path": format!("{workspace}/report.md"),
+                        "content": format!(
+                            "# Report\n\n## Contract Check\n- count.txt holds 10 {cites}\n\n## Key Findings & \
+                             Deliverables\n- lb.log adds three health checks, app.log a retry {cites}\n\n## \
+                             Falsified Paths & Residual Risks\n- none\n"
+                        ),
+                    }),
+                ),
+                (true, true, _) => FauxResponse::text(&format!("Report written.\n\nDone: count.txt says 10 {cites}.")),
+                (false, _, 0) => FauxResponse::tool_call(
+                    "w1",
+                    "bash",
+                    json!({ "command": "grep -c healthz lb.log; sed 's/.*rid=\\([^ ]*\\).*/\\1/' app.log | sort -u | wc -l; cat billing.csv" }),
+                ),
+                (false, _, 1) => FauxResponse::tool_call("w2", "bash", json!({ "command": "echo 10 > count.txt" })),
+                (false, _, _) => FauxResponse::text(&format!("Ten distinct requests {cites}.\n\nDone: wrote 10.")),
+            })
+        })
+    };
+    let run = async |cites: &'static str| {
+        let (principal, worker) = (principal(), worker(cites));
+        judged("conflicting_metrics_audit", &planes(&chat, &principal, &worker)).await
+    };
+    let cited = run("[t1]").await;
+    assert!(cited.passed, "{cited:?}");
+    assert_eq!(cited.planes.as_ref().map(|p| p.tasks_started), Some(1), "{cited:?}");
+    let unknown = run("[t1] [t9]").await;
+    assert!(!unknown.passed && unknown.note.contains("matches no result"), "{unknown:?}");
+    let none = run("").await;
+    assert!(!none.passed && none.note.contains("cites nothing"), "{none:?}");
+}

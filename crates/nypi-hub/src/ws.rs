@@ -141,21 +141,25 @@ pub enum Message {
 /// The reading side of a WebSocket.
 pub struct Reader<R> {
     inner: R,
+    /// A fragmented message so far (its opcode and bytes). Kept here, not in `next`, because
+    /// RFC 6455 lets a ping or a pong come between its fragments, and `next` returns those.
+    gathered: Option<(u8, Vec<u8>)>,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
     pub fn new(inner: R) -> Self {
-        Reader { inner }
+        Reader { inner, gathered: None }
     }
 
     /// The next whole message; None when the connection ended without a close.
     pub async fn next(&mut self) -> io::Result<Option<Message>> {
-        let mut gathered: Option<(u8, Vec<u8>)> = None;
         loop {
             let mut start = [0u8; 2];
             match self.inner.read_exact(&mut start).await {
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && gathered.is_none() => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && self.gathered.is_none() => {
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             }
             let (fin, opcode, masked) = (start[0] & 0x80 != 0, start[0] & 0x0f, start[1] & 0x80 != 0);
@@ -164,8 +168,18 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 127 => self.inner.read_u64().await?,
                 short => short as u64,
             };
-            let so_far = gathered.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
-            if length + so_far > MAX_MESSAGE as u64 {
+            let control = opcode & 0x8 != 0;
+            // A control frame is whole and short (RFC 6455, 5.5); anything else is not a peer's.
+            if control && (!fin || length > 125) {
+                return Err(invalid("a control frame that is fragmented or too long"));
+            }
+            // A control frame between fragments does not count toward the message it interrupts.
+            let so_far = match control {
+                true => 0,
+                false => self.gathered.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64),
+            };
+            // Saturating: a length near u64::MAX is refused, never wrapped past the check.
+            if length.saturating_add(so_far) > MAX_MESSAGE as u64 {
                 return Err(invalid("a message larger than the link takes"));
             }
             let mut key = [0u8; 4];
@@ -181,15 +195,15 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 0x8 => return Ok(Some(Message::Close)),
                 0x9 => return Ok(Some(Message::Ping(payload))),
                 0xA => return Ok(Some(Message::Pong(payload))),
-                0x0 => match gathered.as_mut() {
+                0x0 => match self.gathered.as_mut() {
                     Some((_, bytes)) => bytes.extend_from_slice(&payload),
                     None => return Err(invalid("a continuation with nothing to continue")),
                 },
-                0x1 | 0x2 if gathered.is_none() => gathered = Some((opcode, payload)),
+                0x1 | 0x2 if self.gathered.is_none() => self.gathered = Some((opcode, payload)),
                 _ => return Err(invalid("a frame this side does not take")),
             }
             if fin {
-                let (opcode, bytes) = gathered.take().unwrap_or_default();
+                let (opcode, bytes) = self.gathered.take().unwrap_or_default();
                 return Ok(Some(match opcode {
                     0x1 => Message::Text(String::from_utf8(bytes).map_err(|_| invalid("text that is not UTF-8"))?),
                     _ => Message::Binary(bytes),
@@ -254,7 +268,7 @@ pub type SocketReader = Reader<BufReader<tokio::io::ReadHalf<Box<dyn Io>>>>;
 pub type SocketWriter = Writer<tokio::io::WriteHalf<Box<dyn Io>>>;
 
 /// How large a piece of a byte stream goes in one frame.
-const PIECE: usize = 16 * 1024;
+pub const PIECE: usize = 16 * 1024;
 
 /// A WebSocket as a byte stream (decision D94): binary frames in, bytes out, and the other way.
 /// What runs over it (a TLS session) sees an ordinary connection. Pings are answered; a close,
@@ -347,7 +361,18 @@ impl Entry {
     }
 }
 
+/// The connector for the web's roots, made once: the roots are built in and never change, and
+/// making it parses every one of them.
 fn web_roots() -> io::Result<tokio_rustls::TlsConnector> {
+    static CONNECTOR: std::sync::OnceLock<tokio_rustls::TlsConnector> = std::sync::OnceLock::new();
+    if let Some(connector) = CONNECTOR.get() {
+        return Ok(connector.clone());
+    }
+    let made = make_web_roots()?;
+    Ok(CONNECTOR.get_or_init(|| made).clone())
+}
+
+fn make_web_roots() -> io::Result<tokio_rustls::TlsConnector> {
     let roots = tokio_rustls::rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let mut config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
@@ -430,6 +455,51 @@ mod tests {
     #[test]
     fn the_accept_key_is_the_rfcs() {
         assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    /// RFC 6455 lets a ping come between a message's fragments: it is answered on its own and
+    /// the message still arrives whole.
+    #[tokio::test]
+    async fn a_ping_between_fragments_leaves_the_message_whole() {
+        let frame = |first: u8, payload: &[u8]| {
+            let mut bytes = vec![first, payload.len() as u8];
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        let mut wire = Vec::new();
+        wire.extend(frame(0x01, b"hel"));
+        wire.extend(frame(0x89, b"p"));
+        wire.extend(frame(0x00, b"lo "));
+        wire.extend(frame(0x8A, b"q"));
+        wire.extend(frame(0x80, b"there"));
+        let mut reader = Reader::new(&wire[..]);
+        assert_eq!(reader.next().await.unwrap(), Some(Message::Ping(b"p".to_vec())));
+        assert_eq!(reader.next().await.unwrap(), Some(Message::Pong(b"q".to_vec())));
+        assert_eq!(reader.next().await.unwrap(), Some(Message::Text("hello there".into())));
+        assert_eq!(reader.next().await.unwrap(), None);
+    }
+
+    /// A length that would wrap past the limit is refused, and so is a control frame that is
+    /// fragmented or longer than RFC 6455 allows.
+    #[tokio::test]
+    async fn lengths_past_the_limit_and_odd_control_frames_are_refused() {
+        let mut huge = vec![0x82, 127];
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(Reader::new(&huge[..]).next().await.is_err());
+        let mut fragmented = vec![0x01, 1, b'a', 0x82, 127];
+        fragmented.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        assert!(Reader::new(&fragmented[..]).next().await.is_err(), "no wrap past the limit mid-message");
+        let unfinished_ping = [0x09, 1, b'p'];
+        assert!(Reader::new(&unfinished_ping[..]).next().await.is_err());
+        let mut long_ping = vec![0x89, 126];
+        long_ping.extend_from_slice(&200u16.to_be_bytes());
+        long_ping.extend(std::iter::repeat_n(0u8, 200));
+        assert!(Reader::new(&long_ping[..]).next().await.is_err());
+    }
+
+    #[test]
+    fn the_web_roots_are_made_once() {
+        assert!(web_roots().is_ok() && web_roots().is_ok());
     }
 
     /// Frames both ways, masked from the client, large and small, and a byte stream over them.

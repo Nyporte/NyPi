@@ -543,9 +543,10 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                             renderer.note("33", &format!("[{verdict} elsewhere]"));
                         }
                     }
+                    // The questions still waiting stay: a task beside this run may have asked
+                    // them, and each goes by its own `approval_resolved`.
                     "agent_settled" => {
                         busy = false;
-                        waiting.clear();
                         renderer.end_block();
                         let elapsed = started.take().map(|at| at.elapsed()).unwrap_or_default();
                         let reviewing = record["review"] == "pending";
@@ -666,27 +667,17 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
 }
 
 /// One of the hub's commands from this personal machine (decision D96): carried to the hub on a
-/// talk link, run there, its text printed here and its exit code the hub's. `secrets set` reads
-/// the value here, unseen, and sends it over the link; a `rate` walk-through asks here and sends
-/// each verdict.
+/// talk link, run there, its text printed here and its exit code the hub's. `input` is the value
+/// of a `secrets set`, read here unseen by the caller and sent over the link; a `rate`
+/// walk-through asks here and sends each verdict.
 pub async fn hub_command_here(
     paths: &Paths,
     rate_walk: Option<i64>,
     argv: Vec<String>,
-    input_needed: bool,
+    input: Option<String>,
 ) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
     let reach = nypi_hub::reach::Reach::local();
-    let input = match input_needed {
-        true => {
-            let name = argv.get(2).cloned().unwrap_or_default();
-            let handle = nypi_vault::secrets::Handle::parse(&name).map_err(anyhow::Error::msg)?;
-            let value = crate::secrets::read_value(&handle)?;
-            anyhow::ensure!(!value.is_empty(), "nothing was given; {handle} is unchanged");
-            Some(value)
-        }
-        false => None,
-    };
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if let Some(days) = rate_walk.filter(|_| interactive) {
         return rate_walk_here(paths, &reach, days).await;

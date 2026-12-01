@@ -44,7 +44,8 @@ jobs:
             echo "a key file is tracked"; exit 1
           fi
 
-  # NyPi.app's Swift shell (decision D103): it compiles with plain swiftc, and its icons render.
+  # NyPi.app's Swift shell (decision D103): it compiles with plain swiftc, its icons render, and
+  # it reads the board's JSON as the golden contract fixture has it (decision D123).
   macos-app:
     runs-on: macos-15
     steps:
@@ -59,3 +60,25 @@ jobs:
           done
       - name: The build script reads
         run: bash -n scripts/build-macos-app.sh
+      - name: NyPi.app reads the board's wire types as the contract has them
+        run: ./scripts/check-macos-contract.sh
+
+  # The board's page (decision D107): its types against the generated wire types, and its tests.
+  board-ui:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/nypi-board-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/nypi-board-ui/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Types
+        run: npm run typecheck
+      - name: Tests
+        run: npm test

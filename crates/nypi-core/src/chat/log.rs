@@ -151,9 +151,11 @@ impl TurnRecord {
 }
 
 /// Append `record` to the turn log of `paths`, scrubbed, and tell the board it is there.
+/// The record is scrubbed as a value, before it is JSON text: in the text a secret holding a
+/// newline or a quote is escaped and no longer matches.
 pub(super) fn append(paths: &crate::config::Paths, scrubber: &nypi_vault::secrets::LiveScrubber, record: &TurnRecord) {
-    let line = serde_json::to_string(record).unwrap_or_default();
-    let clean: Value = serde_json::from_str(&scrubber.scrub(&line)).unwrap_or(Value::Null);
+    let Ok(mut clean) = serde_json::to_value(record) else { return };
+    scrubber.scrub_value(&mut clean);
     let turns = paths.chat_turns();
     if crate::jsonl::append(&turns, &clean).is_ok() {
         crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, Vec::new());
@@ -163,6 +165,31 @@ pub(super) fn append(paths: &crate::config::Paths, scrubber: &nypi_vault::secret
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret that JSON text escapes (a newline, a quote, a backslash, a tab) is still taken
+    /// out of a turn, and the line still reads.
+    #[test]
+    fn a_turn_with_an_escaped_secret_is_scrubbed_and_still_reads() {
+        use nypi_vault::secrets::{Handle, LiveScrubber, Secret, SecretScrubber};
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths { home: home.path().to_path_buf() };
+        let pem = "-----BEGIN KEY-----\nQx7\"Zr8\\Wv5\tKp3\n-----END KEY-----";
+        let scrubber =
+            LiveScrubber::fixed(SecretScrubber::new([(Handle::parse("cred://tls/key").unwrap(), Secret::new(pem))]));
+        let record = TurnRecord {
+            turn_id: "c-1".into(),
+            user_text: Some(format!("here it is: {pem}")),
+            reply_text: format!("got {pem}"),
+            ..Default::default()
+        };
+        append(&paths, &scrubber, &record);
+        let text = std::fs::read_to_string(paths.chat_turns()).unwrap();
+        assert!(!text.contains("Qx7") && !text.contains("Kp3"), "{text}");
+        let back: TurnRecord = serde_json::from_str(text.lines().next().unwrap()).expect("the line still reads");
+        assert_eq!(back.turn_id, "c-1");
+        assert_eq!(back.user_text.as_deref(), Some("here it is: [REDACTED:cred://tls/key]"));
+        assert_eq!(back.reply_text, "got [REDACTED:cred://tls/key]");
+    }
 
     /// A turn logged before decision D107 reads with its spending at zero; a new one keeps
     /// the model, the time, and the tokens as the provider billed them.

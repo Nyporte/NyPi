@@ -149,8 +149,13 @@ const NOT_CARRIED: &[(&str, &str)] = &[
     ("memory", "model"),
 ];
 
-/// Whether `argv` (the words after `nypi`) is a command the hub runs for a personal machine,
+/// Whether `argv` (the words after `nypi`) may be a command the hub runs for a personal machine,
 /// with what it needs: why not, when it is not.
+///
+/// A first filter only, on words by position: it turns away what is plainly not one of the hub's
+/// commands before anything is parsed. The check that counts is the program's own, on the
+/// command as parsed (`AdminRunner`): a flag put between these words (`specialists --no-session
+/// run`) slips past this one, never past that.
 pub fn admin_allowed(argv: &[String], input: bool) -> Result<(), String> {
     let first = argv.first().map(String::as_str).unwrap_or_default();
     if !ADMIN_COMMANDS.contains(&first) {
@@ -182,7 +187,9 @@ pub struct AdminContext {
 }
 
 /// How the hub runs an admin command: the program registers it at start (it holds the
-/// commands' code), with the hub's NyPi home. Its text and exit code.
+/// commands' code), with the hub's NyPi home. Its text and exit code. It parses `argv` and
+/// refuses, on the parsed command, whatever may not be carried (decision D96): this crate cannot
+/// see the program's commands, so that judgement is the runner's.
 pub type AdminRunner = std::sync::Arc<
     dyn Fn(
             nypi_core::config::Paths,

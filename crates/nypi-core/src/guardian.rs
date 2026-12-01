@@ -241,7 +241,7 @@ pub struct GuardianSetup {
 
 impl Guardian {
     pub fn new(setup: GuardianSetup) -> Guardian {
-        let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&setup.paths.home));
+        let scrubber = crate::shared::live_scrubber(&setup.paths.home);
         Guardian {
             settings: setup.settings,
             registry: setup.registry,

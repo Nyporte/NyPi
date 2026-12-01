@@ -1,4 +1,5 @@
 // How numbers, times, and money read on the board: one place, so every view agrees.
+import type { Usage } from "@/api/types";
 
 /** Money: below a dollar, two significant digits with trailing zeros trimmed ($0.004, $0.05,
  * $0.36); from a dollar, cents ($1.20); from a thousand, whole dollars ($1,520). */
@@ -51,6 +52,16 @@ export function pct(p: number | null | undefined, digits = 0): string {
 export function cacheHit(input: number, cacheRead: number, cacheWrite: number): number | null {
   const all = input + cacheRead + cacheWrite;
   return all > 0 ? (cacheRead * 100) / all : null;
+}
+
+/** A model call's or a task's spending in one line: every prompt token, however it was billed
+ * (uncached, read from the cache, written to it; decision D121), the share read from the cache,
+ * what came out, and the cost. "4.2k in (73% cached) · 120 out · $0.01". */
+export function usageLine(u: Usage): string {
+  const prompt = u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens;
+  const hit = cacheHit(u.inputTokens, u.cacheReadTokens, u.cacheWriteTokens);
+  const cached = hit === null ? "" : ` (${pct(hit)} cached)`;
+  return `${tokens(prompt)} in${cached} · ${tokens(u.outputTokens)} out · ${cost(u.cost)}`;
 }
 
 /** A duration, the one form everywhere: 18ms, 4.2s, 42s, 3m 20s, 1h 5m, 3d 4h. Each unit rolls

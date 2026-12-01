@@ -367,9 +367,13 @@
       "model": "provider/model-a",
       "text": "Cleaning.",
       "thinking": "Check first.",
-      "tokensIn": 1200,
-      "tokensOut": 40,
-      "cost": 0.0021,
+      "usage": {
+        "inputTokens": 300,
+        "cacheReadTokens": 800,
+        "cacheWriteTokens": 100,
+        "outputTokens": 40,
+        "cost": 0.0021
+      },
       "error": null
     },
     {
@@ -378,9 +382,13 @@
       "model": "provider/model-a",
       "text": "",
       "thinking": "",
-      "tokensIn": 0,
-      "tokensOut": 0,
-      "cost": 0.0,
+      "usage": {
+        "inputTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "outputTokens": 0,
+        "cost": 0.0
+      },
       "error": "overloaded"
     },
     {
@@ -543,9 +551,13 @@
             "goal": "Check the cache"
           }
         ],
-        "tokensIn": 1200,
-        "tokensOut": 40,
-        "cost": 0.0021,
+        "usage": {
+          "inputTokens": 300,
+          "cacheReadTokens": 800,
+          "cacheWriteTokens": 100,
+          "outputTokens": 40,
+          "cost": 0.0021
+        },
         "steps": [
           {
             "kind": "prompt",

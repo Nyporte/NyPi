@@ -22,6 +22,9 @@ pub enum AlertLevel {
 pub struct Alert {
     pub level: AlertLevel,
     pub message: String,
+    /// Empty on a record written without it, so a reader still shows the alert rather than
+    /// dropping it for want of a time.
+    #[serde(default)]
     pub at: String,
 }
 
@@ -90,5 +93,12 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 26, "every alert reaches the front end");
+    }
+
+    #[test]
+    fn an_alert_without_a_time_still_reads() {
+        let alert: Alert =
+            serde_json::from_value(serde_json::json!({ "level": "error", "message": "no chat" })).unwrap();
+        assert_eq!((alert.level, alert.message.as_str(), alert.at.as_str()), (AlertLevel::Error, "no chat", ""));
     }
 }

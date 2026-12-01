@@ -8,14 +8,19 @@
 //! `guard` and the approval `policy`), and the questions to the reviewer and the user
 //! (`approval`). Every call, a worker's or an external agent's, passes the one gate here, in one
 //! order: the guard, then the approval reviewer, then the user (decision D109).
+//!
+//! It is also where every tool result of a run it hooks is scrubbed of secrets (`after_tool_call`),
+//! before the model, the session, the audit log, or a front end sees it: whatever the tool, a
+//! shell's, a file read's, an MCP server's, a command tool's, or a specialist's.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nypi_agent::{AgentEvent, Block, ToolHooks};
-use nypi_ai::ToolCall;
+use nypi_agent::{AgentEvent, Block, ToolHooks, ToolOutput};
+use nypi_ai::{ContentBlock, ToolCall};
+use nypi_vault::secrets::LiveScrubber;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -49,8 +54,8 @@ struct Trail {
 }
 
 impl Trail {
-    fn new(dir: PathBuf, session_id: &str, alerts: mpsc::UnboundedSender<Alert>) -> Trail {
-        Trail { audit: AuditWriter::new(dir, session_id, alerts.clone()), alerts: AlertRing::new(alerts) }
+    fn new(dir: PathBuf, session_id: &str, alerts: mpsc::UnboundedSender<Alert>, scrubber: Arc<LiveScrubber>) -> Trail {
+        Trail { audit: AuditWriter::new(dir, session_id, alerts.clone(), scrubber), alerts: AlertRing::new(alerts) }
     }
 
     fn record(&self, source: &str, payload: Value) {
@@ -68,6 +73,8 @@ pub struct Inspector {
     trail: Trail,
     judge: Judge,
     gate: ApprovalGate,
+    /// The home's, shared with the rest of the process (decision D124).
+    scrubber: Arc<LiveScrubber>,
 }
 
 impl Inspector {
@@ -79,13 +86,31 @@ impl Inspector {
         alerts: mpsc::UnboundedSender<Alert>,
         guard: Guard,
     ) -> Self {
-        let trail = Trail::new(paths.audit(), session_id, alerts);
+        let scrubber = crate::shared::live_scrubber(&paths.home);
+        let trail = Trail::new(paths.audit(), session_id, alerts, scrubber.clone());
         let (judge, invalid) = Judge::new(paths, approval, guard);
         for pattern in invalid {
             trail.alerts.deliver(Alert::new(AlertLevel::Warning, format!("Ignoring invalid approval rule: {pattern}")));
         }
         let gate = ApprovalGate::new(Duration::from_secs(approval.timeout_seconds.max(1)));
-        Inspector { trail, judge, gate }
+        Inspector { trail, judge, gate, scrubber }
+    }
+
+    /// Take every known secret out of a tool's result: its text, and the details a front end
+    /// and the logs read. Images are left as they are.
+    pub fn scrub_output(&self, output: &mut ToolOutput) {
+        let scrubber = self.scrubber.current();
+        if scrubber.is_empty() {
+            return;
+        }
+        for block in &mut output.content {
+            if let ContentBlock::Text { text, .. } = block {
+                *text = scrubber.scrub(text);
+            }
+        }
+        if let Some(details) = &mut output.details {
+            scrubber.scrub_value(details);
+        }
     }
 
     /// Have `guardian` answer approval requests before the user is asked (decision D109).
@@ -381,6 +406,13 @@ impl ToolHooks for Inspector {
     async fn before_tool_call(&self, call: &ToolCall, arguments: &Value) -> Option<Block> {
         self.before_tool_call_as(&ApprovalOrigin::Nypi, call, arguments).await
     }
+
+    /// The Inspector is the run's first hook, so the hooks after it (the ledger's, the
+    /// citations') and everything the result reaches see it scrubbed.
+    async fn after_tool_call(&self, _call: &ToolCall, _arguments: &Value, mut output: ToolOutput) -> ToolOutput {
+        self.scrub_output(&mut output);
+        output
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +483,30 @@ mod tests {
         assert!(inspector.before_tool_call(&routine, &routine.arguments.clone()).await.is_none());
         let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(audit).unwrap().matches("\"approved\":").count(), 4);
+    }
+
+    /// Whatever the tool, its result leaves the Inspector without a stored secret: its text and
+    /// its details, a secret JSON text would escape included; images are left alone.
+    #[tokio::test]
+    async fn a_tools_result_is_scrubbed_after_the_call() {
+        use nypi_vault::secrets::{Handle, SecretStore};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let pem = "-----BEGIN KEY-----\nQx7\"Zr8\\Wv5\nKp3\n-----END KEY-----";
+        SecretStore::open(home.path()).unwrap().set(&Handle::parse("cred://tls/key").unwrap(), pem).unwrap();
+        let (alerts, _rx) = mpsc::unbounded_channel();
+        let guard = guard_in(home.path(), home.path(), false);
+        let inspector = Inspector::new(&paths, "s", &ApprovalSettings::default(), alerts, guard);
+        for tool in ["bash", "read", "mcp__files__read", "my_command"] {
+            let call = ToolCall { id: "c1".into(), name: tool.into(), arguments: json!({}), arguments_error: None };
+            let mut output = ToolOutput::text(format!("the key:\n{pem}\n")).with_details(json!({ "stdout": pem }));
+            output.content.push(ContentBlock::Image { data: "aW1n".into(), mime_type: "image/png".into() });
+            let output = inspector.after_tool_call(&call, &json!({}), output).await;
+            let ContentBlock::Text { text, .. } = &output.content[0] else { panic!("text first") };
+            assert_eq!(text, "the key:\n[REDACTED:cred://tls/key]\n", "{tool}");
+            assert_eq!(output.details.unwrap()["stdout"], "[REDACTED:cred://tls/key]", "{tool}");
+            assert!(matches!(&output.content[1], ContentBlock::Image { data, .. } if data == "aW1n"));
+        }
     }
 
     /// Two Inspectors of one audit folder (the conversation's, and a task's beside it) write

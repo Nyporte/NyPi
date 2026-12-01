@@ -301,9 +301,12 @@ impl Node {
         self.tools.iter().map(|tool| tool.declaration()).collect()
     }
 
-    /// What this node tells the hub about itself.
+    /// What this node tells the hub about itself. An ACP session a coding harness runs is work
+    /// under way too, so it counts as running (`acp:<id>`): a machine whose node hosts one is not
+    /// idle, and an update in the background must not stop the harness mid-task (decision D98).
     pub fn report(&self) -> Report {
         let mut running: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        running.extend(self.acp_sessions.lock().unwrap().keys().map(|id| format!("acp:{id}")));
         running.sort();
         let relay = self.relay.load(std::sync::atomic::Ordering::SeqCst);
         let harnesses = self.harnesses.as_ref().map(|host| host.declarations()).unwrap_or_default();
@@ -503,5 +506,17 @@ mod tests {
             heard.recv().await,
             Some(FromNode::Finished { id: "c-2".into(), result: CallResult::error("cancelled") })
         );
+    }
+
+    /// An ACP session the node hosts is work under way: the report counts it, so the machine is
+    /// not taken for idle and updated under a running harness.
+    #[test]
+    fn an_acp_session_counts_as_running() {
+        let node = Node::this_computer();
+        assert!(node.report().running.is_empty());
+        node.acp_sessions.lock().unwrap().insert("a-1".into(), ActiveAcp::Opening { stop: CancellationToken::new() });
+        assert_eq!(node.report().running, ["acp:a-1"]);
+        node.acp_sessions.lock().unwrap().remove("a-1");
+        assert!(node.report().running.is_empty());
     }
 }

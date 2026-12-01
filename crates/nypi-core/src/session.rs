@@ -1,5 +1,6 @@
 //! JSONL session files in Pi's v3 format: a header line, then entries that form a tree via
-//! `parentId`. The active branch is the path from the root to the current leaf.
+//! `parentId`. The active branch is the path from the root to the current leaf. A store given
+//! the home's secret scrubber (`scrub_with`) writes no known secret to its file.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -177,9 +178,17 @@ pub struct SessionStore {
     by_id: HashMap<String, usize>,
     leaf: Option<String>,
     header_written: bool,
+    /// What takes the home's secrets out of every line written; a store made from this one
+    /// (a branch, a child) keeps it.
+    scrubber: Option<std::sync::Arc<nypi_vault::secrets::LiveScrubber>>,
 }
 
 impl SessionStore {
+    /// Take every secret of `scrubber`'s store out of what this session writes from now on.
+    pub fn scrub_with(&mut self, scrubber: std::sync::Arc<nypi_vault::secrets::LiveScrubber>) {
+        self.scrubber = Some(scrubber);
+    }
+
     /// New session for `cwd` under `sessions_dir`. The file is created on the first append.
     pub fn create(sessions_dir: &Path, cwd: &Path) -> Self {
         let id = uuid::Uuid::now_v7().to_string();
@@ -199,6 +208,7 @@ impl SessionStore {
             by_id: HashMap::new(),
             leaf: None,
             header_written: false,
+            scrubber: None,
         }
     }
 
@@ -229,6 +239,7 @@ impl SessionStore {
             by_id: HashMap::new(),
             leaf: None,
             header_written: true,
+            scrubber: None,
         };
         for line in lines {
             if let Some(entry) = parse_entry(line) {
@@ -486,6 +497,7 @@ impl SessionStore {
         } else {
             Self::ephemeral(Path::new(&self.header.cwd))
         };
+        store.scrubber = self.scrubber.clone();
         let mut parent: Option<String> = None;
         let mut skipped_labels: Vec<String> = Vec::new();
         let mut moved: HashMap<String, String> = HashMap::new();
@@ -524,6 +536,7 @@ impl SessionStore {
     /// A new, empty session naming this one as its parent (Pi's fork before the first message).
     pub fn new_child(&self) -> SessionStore {
         let mut store = Self::create(Path::new(""), Path::new(&self.header.cwd));
+        store.scrubber = self.scrubber.clone();
         if self.is_persistent() {
             store.path = self.path.with_file_name(store.path.file_name().unwrap_or_default());
             store.header.parent_session = Some(self.path.display().to_string());
@@ -588,16 +601,36 @@ impl SessionStore {
                 writeln!(file, "{}", serde_json::to_string(&self.header)?)?;
                 self.header_written = true;
             }
-            // Typed entries keep their field order (Pi's); the rest are written as they were read.
-            let line = match &entry {
-                Entry::Other { raw, .. } => raw.to_string(),
-                typed => serde_json::to_string(typed)?,
-            };
+            let line = self.line_of(&entry)?;
             writeln!(file, "{line}")?;
         }
         let id = entry.id().to_string();
         self.index(entry);
         Ok(id)
+    }
+
+    /// `entry` as its line in the file. Typed entries keep their field order (Pi's), and a
+    /// system message its sections in theirs; the rest are written as they were read. An entry
+    /// holding a known secret is written scrubbed as a value (as JSON text, a secret holding a
+    /// newline or a quote is escaped and no longer matches), and loses only that order.
+    fn line_of(&self, entry: &Entry) -> anyhow::Result<String> {
+        let plain = || -> anyhow::Result<String> {
+            Ok(match entry {
+                Entry::Other { raw, .. } => raw.to_string(),
+                typed => serde_json::to_string(typed)?,
+            })
+        };
+        let Some(scrubber) = self.scrubber.as_ref().map(|scrubber| scrubber.current()) else { return plain() };
+        if scrubber.is_empty() {
+            return plain();
+        }
+        let mut value = match entry {
+            Entry::Other { raw, .. } => raw.clone(),
+            typed => serde_json::to_value(typed)?,
+        };
+        let before = value.clone();
+        scrubber.scrub_value(&mut value);
+        if value == before { plain() } else { Ok(value.to_string()) }
     }
 
     fn index(&mut self, entry: Entry) {
@@ -790,6 +823,28 @@ mod tests {
         assert_eq!(&texts[1..], ["two", "three"]);
         assert_eq!(ctx.model.as_deref(), Some("anthropic/claude-sonnet-5-5"));
         assert_eq!(SessionStore::most_recent(dir.path(), Path::new("/work/proj")), Some(store.path.clone()));
+    }
+
+    /// A session given the home's scrubber writes no secret, one JSON text would escape
+    /// included; a branch of it scrubs too, and what holds none is written as it was.
+    #[test]
+    fn a_scrubbed_session_writes_no_secret_to_its_file() {
+        use nypi_vault::secrets::{Handle, LiveScrubber, Secret, SecretScrubber};
+        let dir = tempfile::tempdir().unwrap();
+        let pem = "-----BEGIN KEY-----\nQx7\"Zr8\\Wv5\tKp3\n-----END KEY-----";
+        let scrubber = SecretScrubber::new([(Handle::parse("cred://tls/key").unwrap(), Secret::new(pem))]);
+        let mut store = SessionStore::create(dir.path(), Path::new("/work/proj"));
+        store.scrub_with(std::sync::Arc::new(LiveScrubber::fixed(scrubber)));
+        store.append_message(Message::user_text("hello")).unwrap();
+        let secret = store.append_message(Message::user_text(format!("the key: {pem}"))).unwrap();
+        let branch = store.branched(&secret).unwrap();
+        for path in [&store.path, &branch.path] {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains("Qx7") && !text.contains("Kp3"), "{text}");
+            assert_eq!(texts(&SessionStore::open(path).unwrap()), ["hello", "the key: [REDACTED:cred://tls/key]"]);
+        }
+        let first = std::fs::read_to_string(&store.path).unwrap().lines().nth(1).unwrap().to_string();
+        assert_eq!(first, serde_json::to_string(&store.entries()[0]).unwrap(), "written as it was");
     }
 
     fn texts(store: &SessionStore) -> Vec<String> {

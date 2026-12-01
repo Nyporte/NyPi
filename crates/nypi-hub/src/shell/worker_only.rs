@@ -142,7 +142,6 @@ impl Planes for WorkerOnly {
                 while let Ok(event) = run.events.try_recv() {
                     shell.records.emit(event_record(&event));
                 }
-                shell.clear_approvals();
                 shell.records.emit(settled_record(&result.map_err(|error| format!("{error:#}"))));
                 for id in run.aborts {
                     shell.records.success(&id, "abort", None);
@@ -269,7 +268,6 @@ impl Planes for WorkerOnly {
     fn abort(&mut self, shell: &mut Shell, id: CommandId) {
         match &mut self.state {
             State::Running(run) => {
-                shell.clear_approvals();
                 run.handle.abort();
                 run.aborts.push(id);
             }

@@ -81,7 +81,8 @@ impl Runtime {
     }
 
     /// Continue in `session`, with the model and thinking level it last used.
-    fn adopt(&mut self, session: SessionStore, audit: serde_json::Value) {
+    fn adopt(&mut self, mut session: SessionStore, audit: serde_json::Value) {
+        session.scrub_with(crate::shared::live_scrubber(&self.paths.home));
         let context = session.context();
         if let Some(model) = context.model.as_deref().and_then(|r| self.registry.find(r)).cloned() {
             self.agent.config.api_key = resolve_model_key(&model, &self.paths.auth());
@@ -191,6 +192,7 @@ impl Runtime {
         } else {
             SessionStore::ephemeral(&self.cwd)
         };
+        session.scrub_with(crate::shared::live_scrubber(&self.paths.home));
         let model = &self.agent.config.model;
         session.append_model_change(&model.provider, &model.id)?;
         self.inspector.set_session(&session.header.id);

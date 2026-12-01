@@ -1,6 +1,6 @@
 // How money, tokens, Cache Hit, durations, and dates read.
 import { describe, expect, it } from "vitest";
-import { ago, cacheHit, cost, dueDay, dueOver, duration, durationShort, isPast, localDay, moneyTick, pct, priorityCode, shortModel, tokens, until, withoutFrontMatter } from "./format";
+import { ago, cacheHit, cost, dueDay, dueOver, duration, durationShort, isPast, localDay, moneyTick, pct, priorityCode, shortModel, tokens, until, usageLine, withoutFrontMatter } from "./format";
 
 describe("format", () => {
   it("cost: two significant digits below a dollar, cents above, whole dollars from a thousand", () => {
@@ -40,6 +40,9 @@ describe("format", () => {
     expect(cacheHit(25, 75, 0)).toBe(75);
     expect(cacheHit(25, 75, 100)).toBe(37.5);
     expect(cacheHit(0, 0, 0)).toBeNull();
+    // Cache writes are prompt tokens too: counted in "in" and against the hit rate.
+    expect(usageLine({ inputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 100, outputTokens: 20, cost: 0.01 })).toBe("500 in (60% cached) · 20 out · $0.01");
+    expect(usageLine({ inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, cost: 0 })).toBe("0 in · 0 out · $0");
     expect(pct(null)).toBe("—");
     expect(pct(71.7)).toBe("72%");
     expect(pct(71.75, 1)).toBe("71.8%");

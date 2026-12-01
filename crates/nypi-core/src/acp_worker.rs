@@ -178,7 +178,7 @@ pub struct AcpWorker {
 
 impl AcpWorker {
     pub fn new(setup: AcpWorkerSetup) -> AcpWorker {
-        let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&setup.home));
+        let scrubber = crate::shared::live_scrubber(&setup.home);
         let model = Mutex::new(setup.agent.clone());
         AcpWorker { setup, live: tokio::sync::Mutex::new(None), model, scrubber }
     }

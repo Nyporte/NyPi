@@ -10,7 +10,7 @@ import { Link, useParams } from "react-router-dom";
 import { act } from "@/api/client";
 import { usePageStream } from "@/api/live";
 import type { PlaneLive, TaskDetail } from "@/api/types";
-import { cost, plural, stamp, tokens } from "@/lib/format";
+import { plural, stamp, usageLine } from "@/lib/format";
 import { useBackLink } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
 import { useBoard } from "@/store";
@@ -109,10 +109,7 @@ function TaskPage({ id }: { id: string }) {
         {/* How it stands, in the worker's words; the tag above already says the state. */}
         {data.note && <Markdown className="mt-2 max-w-[64ch]" variant="ui" text={data.note.replace(/^(Blocked|Done|Failed):\s*/, "")} />}
         <div className="num mt-4 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-3">
-          <span>
-            {tokens(data.tokensIn)} in · {tokens(data.tokensOut)} out
-          </span>
-          <span>{cost(data.cost)}</span>
+          <span>{usageLine(data.usage)}</span>
           {(data.rounds ?? 0) > 0 && <span>{data.rounds} sent back</span>}
           {data.attempts > 1 && <span>{data.attempts} attempts</span>}
           {data.parent && (

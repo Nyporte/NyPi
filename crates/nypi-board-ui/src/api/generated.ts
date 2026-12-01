@@ -723,7 +723,7 @@ export type StimulusView = {
 /** One step of a task's story. */
 export type StoryStep =
   | { "kind": "prompt", at: string, text: string, from: string, }
-  | { "kind": "said", at: string, model: string, text: string, thinking: string, tokensIn: number, tokensOut: number, cost: number, error: string | null, }
+  | { "kind": "said", at: string, model: string, text: string, thinking: string, /** The call's spending, split the way the provider bills it (decision D121). */ usage: Usage, error: string | null, }
   | { "kind": "tool", at: string, callId: string, name: string, summary: string, arguments: string, output: string | null, truncated: boolean, isError: boolean, durationMs: number | null, /** The device the call was carried out on, when it was not this computer. */ device: string | null, }
   | { "kind": "steer", at: string, text: string, }
   | { "kind": "review", at: string, activation: string, accepted: boolean, summary: string, }
@@ -746,9 +746,8 @@ export type TaskDetail = {
   attempts: number,
   parent: TaskRef | null,
   children: Array<TaskRef>,
-  tokensIn: number,
-  tokensOut: number,
-  cost: number,
+  /** What its model calls spent, split the way the provider bills them (decision D121). */
+  usage: Usage,
   steps: Array<StoryStep>,
   /** The connected process running it, when it runs now. */
   live: string | null,

@@ -684,8 +684,11 @@ pub fn task_extras(
             continue;
         }
         inputs.read(paths.activation_log(&decision.activation_id));
+        // Sent back only when a `continue_task` that went through names this task: a review of a
+        // batch sends back some of its tasks and accepts the rest (as `Act::sent_back` reads it).
         let sent_back = principal::read_activation(paths, &decision.activation_id).iter().any(|event| {
-            matches!(event, ActivationEvent::ToolResult { tool, is_error: false, .. } if tool == "continue_task")
+            matches!(event, ActivationEvent::ToolResult { tool, arguments, is_error: false, .. }
+                if tool == "continue_task" && arguments["task_id"].as_str().map(str::trim) == Some(task.id.0.as_str()))
         });
         detail.rounds += u32::from(sent_back);
         let step = StoryStep::Review {
@@ -923,5 +926,67 @@ mod tests {
             }]
         );
         assert!(of("c-started").is_empty(), "{:?}", of("c-started"));
+    }
+
+    /// A review of a batch that sends one task back and accepts the other is a rejection of the
+    /// one it named only (`continue_task`'s `task_id`, as `Act::sent_back` reads it).
+    #[test]
+    fn a_batch_review_sends_back_only_the_task_it_names() {
+        use super::super::traces::fixture::{TaskSpec, created, finished, settled, tool};
+        let home = Home::new();
+        for id in ["t-a", "t-b"] {
+            home.task(TaskSpec {
+                id,
+                goal: "Check it",
+                created: 300,
+                ended: Some(200),
+                state: "done",
+                pulse: id,
+                session: id,
+                ..Default::default()
+            });
+        }
+        let one = |id: &str| match settled(id) {
+            principal::Trigger::TaskSettled(settled) => *settled,
+            _ => unreachable!(),
+        };
+        home.activation(
+            "a-batch",
+            &[
+                created(
+                    &home,
+                    198,
+                    principal::Priority::P1,
+                    "Review 2 tasks",
+                    principal::Trigger::TaskSettledBatch { tasks: vec![one("t-a"), one("t-b")] },
+                ),
+                tool(
+                    &home,
+                    195,
+                    "continue_task",
+                    json!({ "task_id": " t-b ", "critique": "Show the run." }),
+                    "Sent back",
+                ),
+                finished(&home, 190, "Sent t-b back.", 0.001),
+            ],
+        );
+        home.decision(
+            json!({ "seq": 1, "activationId": "a-batch", "at": home.ago(190), "triggerKind": "taskSettledBatch",
+            "summary": "Sent t-b back.", "tasksTouched": ["t-a", "t-b"], "disposition": "tasks_touched" }),
+        );
+        let tasks = nypi_core::ledger::Ledger::new(home.paths.ledger()).load();
+        let review = |id: &str| {
+            let task = &tasks[&nypi_core::ledger::TaskId(id.into())];
+            let mut detail = TaskDetail::default();
+            let mut inputs = Inputs::default();
+            task_extras(&ReadCache::new(), &home.paths, task, &mut detail, &SecretScrubber::default(), &mut inputs);
+            let accepted = detail.steps.iter().find_map(|step| match step {
+                StoryStep::Review { accepted, .. } => Some(*accepted),
+                _ => None,
+            });
+            (accepted, detail.rounds)
+        };
+        assert_eq!(review("t-a"), (Some(true), 0), "the sibling was accepted");
+        assert_eq!(review("t-b"), (Some(false), 1), "the one it named was sent back");
     }
 }

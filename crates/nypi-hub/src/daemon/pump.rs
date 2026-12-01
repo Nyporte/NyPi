@@ -326,7 +326,6 @@ pub(super) async fn pump(
                     dec_saturating(&hub.beside);
                 } else {
                     hub.busy.store(false, Ordering::SeqCst);
-                    hub.approvals.lock().unwrap().clear();
                     run = None;
                 }
                 log("run settled: under review");
@@ -423,9 +422,10 @@ pub(super) async fn pump(
             Some("approval_resolved") => {
                 hub.approvals.lock().unwrap().remove(record["id"].as_str().unwrap_or_default());
             }
+            // A run's end leaves the questions waiting: a task beside it may have asked one. Each
+            // goes with its own `approval_resolved`, which the shell sends however its wait ends.
             Some("agent_settled") => {
                 hub.busy.store(false, Ordering::SeqCst);
-                hub.approvals.lock().unwrap().clear();
                 let (level, text) = settled_report(&record);
                 log(&format!("run settled: {}", text.split(':').next().unwrap_or_default()));
                 let relayed = hub.relaying.swap(false, Ordering::SeqCst);

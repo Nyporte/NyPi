@@ -181,8 +181,10 @@ async fn a_planned_move_carries_the_state_and_leaves_one_hub() {
     until("the old hub linked as a node", || new_nodes.get("mini").is_some()).await;
 }
 
-/// A move that fails before `released`: the target refuses the last difference. The old hub
-/// starts again at epoch 1 (the relay takes it), and the target is unchanged.
+/// A move that fails before `released`: first a move link that goes away without saying what
+/// its copy has, which leaves the hub working as it was (decision D95: work stops only for a move
+/// that can go through); then the target refuses the last difference. The old hub starts again
+/// at epoch 1 (the relay takes it), and the target is unchanged.
 #[tokio::test]
 async fn a_move_that_fails_changes_nothing() {
     let (relay, entry, _relay_home) = start_relay(RelaySettings { trust_proxy: false, ..Default::default() }).await;
@@ -192,6 +194,10 @@ async fn a_move_that_fails_changes_nothing() {
     until("registered", || relay.has_hub()).await;
     let (_laptop_home, laptop) = joined(&mini, &address, &entry, "laptop", Trust::Personal).await;
     let before = Instance::load(&laptop).unwrap();
+    let silent = pairing::link(&laptop, &fingerprint, &[Way::Direct(address.clone())], Purpose::Move, 1).await.unwrap();
+    drop(silent);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!old.is_finished(), "a move link that said nothing stopped the hub's work");
     let mut linked =
         pairing::link(&laptop, &fingerprint, &[Way::Direct(address.clone())], Purpose::Move, 1).await.unwrap();
     standby::say(&mut linked.write, &Said::Have { manifest: Default::default(), direct: Vec::new() }).await.unwrap();

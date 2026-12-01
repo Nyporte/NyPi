@@ -1,7 +1,8 @@
 //! The hub's commands from another machine (decision D96), over loopback with three NyPi homes:
 //! a personal node's `goals`, `tasks`, and `secrets set` act on the hub's stores (the secret
 //! works for `http_request` there and shows up in no output or log); an exec-only node is
-//! refused; a command outside the allowlist, or one that would start a run, is refused.
+//! refused; a command outside the allowlist, or one that would start a run, is refused, however
+//! a flag is put among its words.
 
 use std::time::Duration;
 
@@ -190,4 +191,135 @@ fn the_allowlist_names_the_hubs_commands() {
     assert!(allowed(&words("update --all"), false).is_ok());
     assert!(allowed(&words("update"), false).is_err(), "plain update is about the machine it is typed on");
     assert!(allowed(&words("update --check"), false).is_err());
+}
+
+/// The command line `words` as this program parses it, judged as the hub judges a carried
+/// command; a line it cannot parse is refused too.
+fn judged(words: &[&str], input: bool) -> Result<(), String> {
+    use clap::Parser as _;
+    let cli = crate::Cli::try_parse_from(std::iter::once("nypi").chain(words.iter().copied()))
+        .map_err(|error| format!("unparsed: {error}"))?;
+    crate::carried(&cli, input)
+}
+
+/// Decision D96: what the hub runs for another machine is judged on the parsed command, so a
+/// run's flag put anywhere (before the command, between its words, after them) cannot carry a
+/// subcommand that starts a run, works on the hub's own machine, or reads the hub's stdin.
+#[test]
+fn a_flag_anywhere_carries_nothing_the_allowlist_leaves_out() {
+    let smuggled: &[(&[&str], bool)] = &[
+        (&["specialists", "--no-session", "run", "x", "do", "it"], false),
+        (&["specialists", "run", "--no-session", "x", "do", "it"], false),
+        (&["--no-session", "specialists", "run", "x"], false),
+        (&["specialists", "--model", "faux/faux-1", "detect"], false),
+        (&["schedule", "--all", "tick"], false),
+        (&["schedule", "tick", "--all"], false),
+        (&["schedule", "--no-tui", "tick"], false),
+        (&["secrets", "--no-session", "set", "a/b"], false),
+        (&["secrets", "set", "--no-session", "a/b"], false),
+        (&["secrets", "--no-session", "set", "a/b"], true),
+        (&["secrets", "set", "a/b"], false),
+        (&["goals", "--tui", "review"], false),
+        (&["goals", "review"], false),
+        (&["dmn", "--standalone", "run"], false),
+        (&["tasks", "--all", "resume", "t-1"], false),
+        (&["tasks", "resume", "t-1", "--all"], false),
+        (&["memory", "--no-chat", "model"], false),
+        (&["eval", "--model", "faux/faux-1"], false),
+        (&["eval", "--scenario", "x"], false),
+        (&["update"], false),
+        (&["update", "--check"], false),
+        (&["update", "--node", "vps", "--allow-unsigned"], false),
+        (&["update", "rollback", "--all"], false),
+        (&["tasks", "--no-session"], false),
+        (&["tasks", "--on", "laptop"], false),
+        (&["schedule", "add", "--at", "2026-12-01 09:00", "--notify", "hi", "--on", "laptop"], false),
+        (&["tasks", "--at", "/tmp"], false),
+        (&["--unattended", "goals"], false),
+        (&["rate", "t-1", "good", "-m", "faux/faux-1"], false),
+        (&["hub", "here"], false),
+        (&["status"], false),
+        (&["send", "hello"], false),
+        (&["hello", "there"], false),
+    ];
+    for (words, input) in smuggled {
+        assert!(judged(words, *input).is_err(), "carried: nypi {}", words.join(" "));
+    }
+
+    let allowed: &[(&[&str], bool)] = &[
+        (&["tasks"], false),
+        (&["tasks", "--all"], false),
+        (&["tasks", "show", "t-1"], false),
+        (&["tasks", "cancel", "t-1"], false),
+        (&["goals"], false),
+        (&["goals", "add", "ship", "the", "site", "--term", "medium"], false),
+        (&["goals", "done", "g-1"], false),
+        (&["schedule"], false),
+        (&["schedule", "--all"], false),
+        (&["schedule", "add", "--at", "2026-12-01 09:00", "--notify", "hi"], false),
+        (&["schedule", "add", "--every", "60", "--prompt", "check the backups"], false),
+        (&["schedule", "cancel", "s-1"], false),
+        (&["secrets", "set", "a/b"], true),
+        (&["secrets", "list"], false),
+        (&["secrets", "rm", "a/b"], false),
+        (&["memory"], false),
+        (&["memory", "search", "the", "site", "--limit", "3"], false),
+        (&["dmn"], false),
+        (&["portrait"], false),
+        (&["specialists"], false),
+        (&["specialists", "new", "x", "--from", "codex"], false),
+        (&["reflections", "--limit", "3"], false),
+        (&["rate", "t-1", "good", "fine", "work"], false),
+        (&["rate", "--days", "7"], false),
+        (&["scorecard", "--json"], false),
+        (&["notices", "--all"], false),
+        (&["trace"], false),
+        (&["eval", "--list"], false),
+        (&["devices", "admit", "123456", "--exec-only"], false),
+        (&["update", "--node", "vps", "--version", "v0.4.1"], false),
+        (&["update", "--all"], false),
+    ];
+    for (words, input) in allowed {
+        assert_eq!(judged(words, *input), Ok(()), "refused: nypi {}", words.join(" "));
+        // The hub's first filter lets each through to that judgement.
+        let argv: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+        assert!(nypi_hub::protocol::admin_allowed(&argv, *input).is_ok(), "filtered: nypi {}", words.join(" "));
+    }
+}
+
+/// The hub's runner itself refuses a smuggled command before anything of it runs: no stdin is
+/// read, no secret is stored, no run starts; its refusal is the text sent back, with code 2.
+#[tokio::test]
+async fn the_hubs_runner_refuses_a_smuggled_command_before_it_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::write(paths.settings(), r#"{ "envFiles": [] }"#).unwrap();
+    let runner = crate::admin_runner();
+    let words = |text: &str| text.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    for line in [
+        "secrets --no-session set a/b",
+        "secrets set a/b",
+        "schedule --all tick",
+        "specialists --no-session run x do it",
+        "goals --no-tui review",
+        "tasks --all resume t-1",
+    ] {
+        let context = nypi_hub::protocol::AdminContext::default();
+        let (said, code) = runner(paths.clone(), words(line), None, context).await;
+        assert_eq!(code, 2, "nypi {line}: {said}");
+        assert!(!said.is_empty(), "nypi {line} says why");
+    }
+    assert!(!paths.secrets().exists() && !paths.secrets_key().exists(), "nothing was stored");
+    assert!(!paths.ledger().exists(), "no run started");
+
+    // What is allowed still runs, and its errors come back in its text.
+    let context = nypi_hub::protocol::AdminContext::default();
+    let (said, code) = runner(paths.clone(), words("rate t-1"), None, context).await;
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("Say how it was"), "the error is kept: {said}");
+    let hidden = Some(nypi_hub::protocol::Hidden(SECRET.into()));
+    let context = nypi_hub::protocol::AdminContext::default();
+    let (said, code) = runner(paths.clone(), words("secrets set shop/key"), hidden, context).await;
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains(SECRET));
 }

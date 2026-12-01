@@ -3,7 +3,9 @@
 //! opens it from the secret store, puts it in the request, and scrubs every secret's value out
 //! of what comes back before the model, the session, or the audit log sees any of it. The
 //! Inspector asks the owner before a credential is used, unless the settings trust that
-//! credential's scope for the request's host (`approval.trustedCredentials`).
+//! credential's scope for the request's host (`approval.trustedCredentials`). A call whose URL,
+//! headers, or body look like they hold a raw secret is refused, and what comes back is scrubbed
+//! whether the call named a credential or not.
 //!
 //! Redirects are not followed: a redirect is reported with its `Location`, so a credential is
 //! never carried to a host the call did not name and the owner did not approve.
@@ -148,6 +150,20 @@ impl Tool for HttpRequestTool {
             Ok(auth) => auth,
             Err(error) => return Ok(ToolOutput::error(error)),
         };
+        // Nor the URL or the body: a key in a query string or a token in a body is written into
+        // the session and the logs with the call, and a prompt-injected call could send it anywhere.
+        let json_body = (!args["json"].is_null()).then(|| args["json"].to_string());
+        let written =
+            [("The URL", Some(url.as_str())), ("The body", args["body"].as_str()), ("The body", json_body.as_deref())];
+        for (what, text) in written {
+            if let Some(hit) = text.and_then(nypi_vault::secrets::find_secret_hit) {
+                return Ok(ToolOutput::error(format!(
+                    "{what} looks like it holds {} ({}). Secrets are never written into a call: name the \
+                     credential in `auth` by its cred:// handle.",
+                    hit.what, hit.masked
+                )));
+            }
+        }
         // A header the model writes must not carry a secret in the clear: that is what `auth` is for.
         let mut headers: Vec<(String, String)> = Vec::new();
         if let Some(given) = args["headers"].as_object() {
@@ -163,9 +179,12 @@ impl Tool for HttpRequestTool {
             }
         }
 
-        // Every secret is looked for in what comes back, not only the one this call uses: a
-        // server may echo another.
-        let mut scrubber = SecretScrubber::default();
+        // Every secret is looked for in what comes back, not only the one this call uses and
+        // with no credential at all: a server may echo one, and a page may hold one.
+        let mut scrubber = match &self.store {
+            Some(store) => SecretScrubber::new(store.all()),
+            None => crate::shared::live_scrubber(&self.home).current().as_ref().clone(),
+        };
         let mut secret: Option<Secret> = None;
         if let Some(auth) = &auth {
             let store = match &self.store {

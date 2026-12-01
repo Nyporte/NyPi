@@ -1,8 +1,9 @@
 // NyPi.app's controller (decision D103): it keeps the menu-bar item, shows the window (and the app
 // in the Dock and Cmd-Tab only while the window is open), starts this Mac's services through the
 // bundled `nypi` when they are set up but not running, follows the local board's live stream for
-// notifications, and shows the notices `nypi` hands over. Work never stops when the window closes
-// or the menu bar quits: the supervisor keeps it, and only "Stop All NyPi Services" stops it.
+// notifications (passively: the menu bar is not somebody reading), and shows the notices `nypi`
+// hands over. Work never stops when the window closes or the menu bar quits: the supervisor keeps
+// it, and only "Stop All NyPi Services" stops it.
 import AppKit
 import UserNotifications
 
@@ -93,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
 
     func applicationWillTerminate(_ notification: Notification) {
         stream?.stop()
+        client?.invalidate()
         hotKey?.unregister()
         home.removeAppStatus()
     }
@@ -101,10 +103,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
 
     // MARK: Services
 
-    /// Set up but not running: start the supervisor quietly through `up`, which installs it.
+    /// Set up but not running: start the supervisor quietly through `up`, which installs it. Not
+    /// while an update is pending (`run/update-pending.json`, decision D98): the supervisor then
+    /// stops on purpose and launchd starts it again on the new binary, and an `up` of the app's in
+    /// that gap would race it.
     private func bootstrap() {
         guard let which = home.mode.command, !home.mode.stopped, !home.supervisorAlive, home.board == nil,
               command == nil, Date() >= nextBootstrap else { return }
+        if home.updatePending {
+            nextBootstrap = Date().addingTimeInterval(15)
+            return
+        }
         nextBootstrap = Date().addingTimeInterval(6)
         command = NyPiCommand.run([which, "up"], home: home, done: { [weak self] _ in
             self?.command = nil
@@ -119,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         if board != client?.address {
             stream?.stop()
             stream = nil
+            client?.invalidate()
             client = board.map { BoardClient(address: $0) }
             nextStream = .distantPast
         }
@@ -320,10 +330,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         runInWindow([which, "up"], title: "Starting NyPi…")
     }
 
-    func reloadState() {
-        client = nil
+    func reloadState() -> BoardAddress? {
         stream?.stop()
         stream = nil
+        client?.invalidate()
+        client = nil
+        nextStream = .distantPast
+        return home.board
     }
 
     private func runInWindow(_ arguments: [String], title: String) {

@@ -7,7 +7,8 @@
 //! - **External**: another agent CLI (Codex, Claude Code, ...) run as a subprocess from an argv
 //!   template, never a shell. Its JSON event stream is parsed into progress, kept verbatim in a
 //!   run log, and reduced to a final answer and status. NyPi sees its tool calls only as the CLI
-//!   reports them; the CLI's own sandbox and permissions govern what it may do.
+//!   reports them; the CLI's own sandbox and permissions govern what it may do. What it prints
+//!   reaches the run log, the progress events, and the answer scrubbed of the home's secrets.
 //!
 //! Every run is a ledger task owned by the specialist.
 
@@ -461,11 +462,19 @@ pub async fn run_external(
     let state = |state, note: String| LedgerEvent::State { task: id.clone(), at: ledger::now(), state, note };
     ledger.append(&state(TaskState::Running, String::new()))?;
 
+    // The store as it reads when the run starts: a run is bounded by its timeout, and every
+    // line looked at the store's file again would cost a chatty CLI a stat per line.
+    let scrubber = crate::shared::live_scrubber(&paths.home).current();
     let runs = specialist.dir.join("runs");
     std::fs::create_dir_all(&runs)?;
     let log_path = runs.join(format!("{id}.log"));
     let mut log = tokio::fs::File::create(&log_path).await?;
-    log.write_all(format!("$ {}\n", argv.join(" ")).as_bytes()).await?;
+    log.write_all(scrubber.scrub(&format!("$ {}\n", argv.join(" "))).as_bytes()).await?;
+    // Each stream is scrubbed whole as it comes, so a secret printed over several lines (a
+    // private key) is caught too.
+    let (mut out_log, mut err_log) = (RunLogStream::new(""), RunLogStream::new("stderr: "));
+    // A plain-text CLI's progress is its lines, and is scrubbed as one text for the same reason.
+    let mut text_progress = (profile.format == OutputFormat::Text).then(nypi_vault::secrets::StreamScrub::default);
 
     let mut env = BTreeMap::new();
     // A NyPi started as the CLI files its own task under this one.
@@ -513,9 +522,19 @@ pub async fn run_external(
         tokio::select! {
             line = stdout.next_line(), if !out_done => match line {
                 Ok(Some(line)) => {
-                    log.write_all(format!("{line}\n").as_bytes()).await?;
+                    log.write_all(out_log.push(&scrubber, &line).as_bytes()).await?;
                     for event in parser.line(&line) {
                         record_tool(&ledger, &id, &event);
+                        let event = match (event, text_progress.as_mut()) {
+                            (SpecialistEvent::Text(text), Some(progress)) => {
+                                let ready = progress.push(&scrubber, &format!("{text}\n"));
+                                if ready.is_empty() {
+                                    continue;
+                                }
+                                SpecialistEvent::Text(ready.trim_end_matches('\n').to_string())
+                            }
+                            (event, _) => event.scrubbed(&scrubber),
+                        };
                         let _ = events.send(event);
                     }
                 }
@@ -523,8 +542,8 @@ pub async fn run_external(
             },
             line = stderr.next_line(), if !err_done => match line {
                 Ok(Some(line)) => {
-                    log.write_all(format!("stderr: {line}\n").as_bytes()).await?;
-                    stderr_tail.push(line);
+                    log.write_all(err_log.push(&scrubber, &line).as_bytes()).await?;
+                    stderr_tail.push(scrubber.scrub(&line));
                     if stderr_tail.len() > 20 {
                         stderr_tail.remove(0);
                     }
@@ -542,7 +561,16 @@ pub async fn run_external(
         let _ = child.start_kill();
     }
     let exit_code = child.wait().await.ok().and_then(|s| s.code());
+    for rest in [out_log.finish(&scrubber), err_log.finish(&scrubber)] {
+        log.write_all(rest.as_bytes()).await?;
+    }
+    if let Some(rest) = text_progress.map(|mut progress| progress.finish(&scrubber))
+        && !rest.is_empty()
+    {
+        let _ = events.send(SpecialistEvent::Text(rest.trim_end_matches('\n').to_string()));
+    }
     let (answer, failure) = parser.finish();
+    let (answer, failure) = (scrubber.scrub(&answer), failure.map(|failure| scrubber.scrub(&failure)));
     let status = match (stopped, &failure) {
         (Some(reason), _) => RunStatus {
             kind: StatusKind::Failed,
@@ -572,6 +600,57 @@ pub async fn run_external(
         let _ = events.send(SpecialistEvent::Note(format!("could not update the experience log: {error}")));
     }
     Ok(SpecialistOutcome { task: id, status, answer, log: log_path, exit_code })
+}
+
+/// One stream of a CLI's output on its way into the run log: scrubbed as one text, each of its
+/// lines marked with `prefix`.
+struct RunLogStream {
+    scrub: nypi_vault::secrets::StreamScrub,
+    prefix: &'static str,
+    at_line_start: bool,
+}
+
+impl RunLogStream {
+    fn new(prefix: &'static str) -> RunLogStream {
+        RunLogStream { scrub: Default::default(), prefix, at_line_start: true }
+    }
+
+    /// Take in `line`; returns what of the stream is safe to write now.
+    fn push(&mut self, scrubber: &nypi_vault::secrets::SecretScrubber, line: &str) -> String {
+        let ready = self.scrub.push(scrubber, &format!("{line}\n"));
+        self.marked(&ready)
+    }
+
+    fn finish(&mut self, scrubber: &nypi_vault::secrets::SecretScrubber) -> String {
+        let rest = self.scrub.finish(scrubber);
+        self.marked(&rest)
+    }
+
+    fn marked(&mut self, text: &str) -> String {
+        let mut marked = String::with_capacity(text.len());
+        for piece in text.split_inclusive('\n') {
+            if self.at_line_start {
+                marked.push_str(self.prefix);
+            }
+            marked.push_str(piece);
+            self.at_line_start = piece.ends_with('\n');
+        }
+        marked
+    }
+}
+
+impl SpecialistEvent {
+    /// The event with every known secret taken out of what it says.
+    fn scrubbed(self, scrubber: &nypi_vault::secrets::SecretScrubber) -> SpecialistEvent {
+        match self {
+            SpecialistEvent::Tool { name, summary } => {
+                SpecialistEvent::Tool { name, summary: scrubber.scrub(&summary) }
+            }
+            SpecialistEvent::Text(text) => SpecialistEvent::Text(scrubber.scrub(&text)),
+            SpecialistEvent::Note(note) => SpecialistEvent::Note(scrubber.scrub(&note)),
+            done @ SpecialistEvent::ToolDone { .. } => done,
+        }
+    }
 }
 
 fn record_tool(ledger: &Ledger, task: &TaskId, event: &SpecialistEvent) {
@@ -759,6 +838,37 @@ mod tests {
             r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login"}"#,
         );
         assert_eq!(login.finish().1.as_deref(), Some("Invalid API key · Please run /login"));
+    }
+
+    /// What a CLI prints reaches its run log, its progress, and its answer without a stored
+    /// secret, one printed over several lines included.
+    #[tokio::test]
+    async fn an_external_runs_output_and_log_are_scrubbed() {
+        use nypi_vault::secrets::{Handle, SecretStore};
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let key = "-----BEGIN KEY-----\nQx7Zr8Wv5\nKp3Lm2Nb4\n-----END KEY-----";
+        SecretStore::open(home.path()).unwrap().set(&Handle::parse("cred://tls/key").unwrap(), key).unwrap();
+        std::fs::write(work.path().join("key.txt"), format!("{key}\n")).unwrap();
+        let dir = create(&paths, "leaker", Template::Native).unwrap();
+        std::fs::write(
+            dir.join("profile.json"),
+            r#"{"kind":"external","command":["sh","-c","cat key.txt; cat key.txt >&2; echo 'Done: printed it.'"]}"#,
+        )
+        .unwrap();
+        let specialist = find(&paths, work.path(), "leaker").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outcome =
+            run_external(&specialist, &paths, work.path(), "print", None, &tx, CancellationToken::new()).await.unwrap();
+        assert!(!outcome.answer.contains("Kp3"), "{}", outcome.answer);
+        assert!(outcome.answer.contains("[REDACTED:cred://tls/key]"), "{}", outcome.answer);
+        let log = std::fs::read_to_string(&outcome.log).unwrap();
+        assert!(!log.contains("Qx7") && !log.contains("Kp3"), "{log}");
+        assert!(log.contains("stderr: [REDACTED:cred://tls/key]") && log.contains("Done: printed it."), "{log}");
+        while let Ok(event) = rx.try_recv() {
+            assert!(!format!("{event:?}").contains("-----BEGIN"), "{event:?}");
+        }
     }
 
     #[tokio::test]

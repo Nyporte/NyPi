@@ -219,6 +219,22 @@ pub(crate) fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     FILE_LOCKS.get_or_insert_with(key, tokio::sync::Mutex::default)
 }
 
+/// A refusal the model reads when `text`, which `what` would keep (a memory, a goal, the self
+/// prompt), looks like it holds a raw secret: where it is, masked, and the handle to name
+/// instead, as the vault's notes and the asset registry refuse one. The text is prompt-written,
+/// and whatever a store keeps is read again into a later prompt.
+pub(crate) fn raw_secret_refusal<'a>(
+    what: &str,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<nypi_agent::ToolOutput> {
+    let hit = texts.into_iter().find_map(nypi_vault::secrets::find_secret_hit)?;
+    Some(nypi_agent::ToolOutput::error(format!(
+        "{what} looks like it holds {} (line {}: {}). It never holds secrets: the user stores it with \
+         `nypi secrets set <scope>/<name>`, and it names it as cred://<scope>/<name>.",
+        hit.what, hit.line, hit.masked
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -50,12 +50,14 @@ pub struct Decision {
 #[derive(Clone)]
 pub struct DecisionJournal {
     pub(super) path: std::path::PathBuf,
+    /// The NyPi home, whose secret store scrubs what is appended.
+    home: std::path::PathBuf,
     pub(super) write: Arc<Mutex<()>>,
 }
 
 impl DecisionJournal {
     pub fn new(paths: &Paths) -> Self {
-        DecisionJournal { path: paths.decisions(), write: Arc::default() }
+        DecisionJournal { path: paths.decisions(), home: paths.home.clone(), write: Arc::default() }
     }
 
     pub fn load(&self) -> Vec<Decision> {
@@ -88,7 +90,11 @@ impl DecisionJournal {
     pub fn append(&self, mut decision: Decision) -> std::io::Result<u64> {
         let _held = self.write.lock().unwrap();
         decision.seq = self.last_seq() + 1;
-        crate::jsonl::append(&self.path, &decision)?;
+        // Scrubbed whatever its writer took out already: a summary or a topic may quote a
+        // tool's result or the user's words.
+        let mut clean = serde_json::to_value(&decision).map_err(std::io::Error::other)?;
+        crate::shared::live_scrubber(&self.home).scrub_value(&mut clean);
+        crate::jsonl::append(&self.path, &clean)?;
         crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Decision, Vec::new());
         Ok(decision.seq)
     }
@@ -252,10 +258,19 @@ pub(super) struct Logs {
     pub(super) scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
 }
 
+/// Every record is scrubbed as a value, before it is JSON text: in the text a secret holding a
+/// newline, a quote, or a backslash is escaped and no longer matches, and a replacement made
+/// there could break the line.
 impl Logs {
+    /// `record` as a scrubbed value; None when it cannot be one, and then nothing is written.
+    fn clean(&self, record: &impl Serialize) -> Option<Value> {
+        let mut value = serde_json::to_value(record).ok()?;
+        self.scrubber.scrub_value(&mut value);
+        Some(value)
+    }
+
     pub(super) fn event(&self, id: &str, event: &ActivationEvent) {
-        let line = serde_json::to_string(event).unwrap_or_default();
-        let clean: Value = serde_json::from_str(&self.scrubber.scrub(&line)).unwrap_or(Value::Null);
+        let Some(clean) = self.clean(event) else { return };
         let log = self.paths.activation_log(id);
         if crate::jsonl::append(&log, &clean).is_ok() {
             crate::board_link::committed(&log, crate::board_link::CommittedLog::Activation, vec![id.to_string()]);
@@ -263,8 +278,7 @@ impl Logs {
     }
 
     pub(super) fn line(&self, line: ActivationLine) {
-        let text = serde_json::to_string(&line).unwrap_or_default();
-        let clean: Value = serde_json::from_str(&self.scrubber.scrub(&text)).unwrap_or(Value::Null);
+        let Some(clean) = self.clean(&line) else { return };
         let index = self.paths.activations_index();
         if crate::jsonl::append(&index, &clean).is_ok() {
             crate::board_link::committed(&index, crate::board_link::CommittedLog::Activations, vec![line.id]);
@@ -274,7 +288,7 @@ impl Logs {
     /// Write what the Principal is doing, whole, so a reader never sees half of it.
     pub(super) fn status(&self, status: &PrincipalStatus) {
         let shown = SavedStatus { pid: std::process::id(), at: now(), status: status.clone() };
-        let text = self.scrubber.scrub(&serde_json::to_string(&shown).unwrap_or_default());
+        let Some(text) = self.clean(&shown).map(|clean| clean.to_string()) else { return };
         let path = self.paths.principal_status();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -305,6 +319,46 @@ pub fn saved_status(paths: &Paths) -> Option<SavedStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret JSON text would escape (a newline, a quote, a backslash, a tab) is taken out of
+    /// every record the Principal writes, and each still reads (it was turned into `null`).
+    #[test]
+    fn records_holding_an_escaped_secret_are_scrubbed_and_still_read() {
+        use nypi_vault::secrets::{Handle, SecretStore};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let pem = "-----BEGIN KEY-----\nQx7\"Zr8\\Wv5\tKp3\n-----END KEY-----";
+        SecretStore::open(home.path()).unwrap().set(&Handle::parse("cred://tls/key").unwrap(), pem).unwrap();
+        let logs = Logs { paths: paths.clone(), scrubber: crate::shared::live_scrubber(home.path()) };
+        let said = format!("the key is {pem}");
+        logs.event("a-1", &ActivationEvent::finished_unspent(said.clone()));
+        logs.line(ActivationLine { id: "a-1".into(), topic: said.clone(), ..Default::default() });
+        let view = ActivationView {
+            id: "a-1".into(),
+            priority: Priority::P1,
+            kind: "user".into(),
+            topic: said.clone(),
+            steps: 1,
+            created: now(),
+        };
+        logs.status(&PrincipalStatus { active: Some(view), ..Default::default() });
+        DecisionJournal::new(&paths).append(Decision { summary: said.clone(), ..Default::default() }).unwrap();
+
+        let shown = "the key is [REDACTED:cred://tls/key]";
+        let files =
+            [paths.activation_log("a-1"), paths.activations_index(), paths.principal_status(), paths.decisions()];
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            assert!(!text.contains("Qx7") && !text.contains("Kp3"), "{}: {text}", file.display());
+        }
+        let event: ActivationEvent =
+            serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).expect("the event still reads");
+        assert!(matches!(event, ActivationEvent::Finished { summary, .. } if summary == shown));
+        assert_eq!(activation_lines(&paths)[0].topic, shown);
+        let status: SavedStatus = serde_json::from_str(&std::fs::read_to_string(&files[2]).unwrap()).unwrap();
+        assert_eq!(status.status.active.unwrap().topic, shown);
+        assert_eq!(DecisionJournal::new(&paths).load()[0].summary, shown);
+    }
 
     /// Lines written before decision D107 read with the spending fields at zero, and the new
     /// fields go out and come back as they were.

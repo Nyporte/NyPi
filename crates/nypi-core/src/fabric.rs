@@ -123,7 +123,7 @@ impl FabricSession {
             agent: setup.agent,
             device: setup.device,
             task: setup.task,
-            scrubber: Arc::new(nypi_vault::secrets::LiveScrubber::new(&setup.home)),
+            scrubber: crate::shared::live_scrubber(&setup.home),
             log: setup.log,
             turn_cancel: Mutex::new(CancellationToken::new()),
         }

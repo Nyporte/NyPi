@@ -124,15 +124,17 @@ pub(crate) fn ensure_own_peer(paths: &Paths) {
     }
 }
 
+/// Whether the Principal is in an activation, as its process last wrote: a status left by a
+/// process that is gone is no activation, since the activation went with it.
+fn principal_active(paths: &Paths) -> bool {
+    nypi_core::principal::saved_status(paths).is_some_and(|saved| saved.status.active.is_some())
+}
+
 /// Wait for the Principal's activation to end, for at most `wait`.
 async fn principal_idle(paths: &Paths, wait: Duration) {
     let until = tokio::time::Instant::now() + wait;
     while tokio::time::Instant::now() < until {
-        let status: Value = std::fs::read_to_string(paths.principal_status())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        if status["active"].is_null() {
+        if !principal_active(paths) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -174,7 +176,9 @@ fn stop_board(paths: &Paths) {
 }
 
 /// A personal machine takes the hub's place (`move` link). Nothing on this side changes until
-/// the target has applied the last difference; then this hub becomes its node.
+/// the target has said what its copy has: a link that never says it leaves the hub as it was,
+/// working. Then the work stops, and nothing else changes until the target has applied the last
+/// difference; then this hub becomes its node.
 pub(super) async fn move_out<R, W>(
     remote: &Arc<remote::Remote>,
     peer: &Peer,
@@ -187,17 +191,16 @@ where
     W: AsyncWrite + Unpin,
 {
     let handover = remote.handover.clone();
+    let paths = &remote.paths;
+    // Heard before anything stops (decision D95): the old hub stops its work only for a move that
+    // can go through, never for a link that went quiet or said something else.
+    let heard = tokio::time::timeout(Duration::from_secs(30), standby::hear(read)).await;
+    let Ok(Ok(Said::Have { manifest, direct })) = heard else {
+        return Err("the machine did not say what its copy has".into());
+    };
     if !handover.begin() {
         return Err("a move of the hub is under way already".into());
     }
-    let paths = &remote.paths;
-    let heard = tokio::time::timeout(Duration::from_secs(30), standby::hear(read)).await;
-    let Ok(Ok(Said::Have { manifest, direct })) = heard else {
-        let reason = "the machine did not say what its copy has".to_string();
-        stop_work(remote).await;
-        handover.finish(Outcome::Resume { reason: reason.clone() });
-        return Err(reason);
-    };
     log(&format!("{} takes the hub's place; stopping work", peer.name));
     stop_work(remote).await;
     let failed = |reason: String| {
@@ -348,4 +351,40 @@ pub(super) fn step_down(paths: &Paths, higher: u64) -> Outcome {
     let _ = std::fs::write(paths.pending_notice(), note);
     log(&format!("stepped down: a node at epoch {higher}; the state is under {}", aside.display()));
     Outcome::SteppedDown { epoch: higher, aside }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The status is written wrapped (`SavedStatus`): an activation under way in a live process
+    /// is waited for; none, or one whose process is gone, is not.
+    #[test]
+    fn the_principal_is_active_only_in_an_activation_of_a_live_process() {
+        use nypi_core::principal::{ActivationView, PrincipalStatus, SavedStatus};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        assert!(!principal_active(&paths), "no status written");
+        let view = ActivationView {
+            id: "a-1".into(),
+            priority: nypi_core::principal::Priority::P1,
+            kind: "user".into(),
+            topic: "push the branch".into(),
+            steps: 2,
+            created: "2026-11-30T00:00:00Z".into(),
+        };
+        let write = |pid: u32, active: Option<ActivationView>| {
+            let saved =
+                SavedStatus { pid, status: PrincipalStatus { active, ..Default::default() }, ..Default::default() };
+            std::fs::create_dir_all(paths.principal_status().parent().unwrap()).unwrap();
+            std::fs::write(paths.principal_status(), serde_json::to_string(&saved).unwrap()).unwrap();
+        };
+        write(std::process::id(), Some(view.clone()));
+        assert!(principal_active(&paths), "an activation in this live process");
+        write(std::process::id(), None);
+        assert!(!principal_active(&paths));
+        // A pid no process has: what it was doing went with it.
+        write(i32::MAX as u32, Some(view));
+        assert!(!principal_active(&paths));
+    }
 }

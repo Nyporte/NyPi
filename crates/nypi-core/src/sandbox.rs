@@ -228,6 +228,7 @@ pub fn is_secret_env(name: &str) -> bool {
         ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "HF_TOKEN"];
     let name = name.to_ascii_uppercase();
     NAMED.contains(&name.as_str())
+        || nypi_ai::auth::KNOWN_PROVIDER_ENV_VARS.contains(&name.as_str())
         || name.ends_with("_API_KEY")
         || name.ends_with("_SECRET_KEY")
         || (name.starts_with("NYPI_") && name.ends_with("_TOKEN"))
@@ -543,6 +544,8 @@ mod tests {
             "TELEGRAM_BOT_TOKEN",
             "STRIPE_SECRET_KEY",
             "NYPI_BOARD_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_ACCESS_KEY_ID",
         ] {
             assert!(is_secret_env(secret), "{secret}");
         }

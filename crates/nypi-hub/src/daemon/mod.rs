@@ -1208,7 +1208,11 @@ pub(crate) mod tests {
         feed(json!({ "type": "agent_settled", "status": { "kind": "blocked", "text": "need the token" }, "task": "t-2" }))
             .await;
         feed(json!({ "type": "agent_settled", "aborted": false, "error": "no API key" })).await;
-        assert!(hub.approvals.lock().unwrap().is_empty(), "a settled run has no open questions");
+        // A run's end leaves the question: a task beside it may be the one asking. Its own
+        // close takes it away.
+        assert_eq!(hub.approvals.lock().unwrap().len(), 1, "a settled run does not close others' questions");
+        feed(json!({ "type": "approval_resolved", "id": "approval-1", "approved": false })).await;
+        assert!(hub.approvals.lock().unwrap().is_empty());
 
         let notices = Outbox::new(paths.outbox()).load();
         let told: Vec<(&str, AlertLevel, &str)> =

@@ -223,7 +223,7 @@ impl Board {
             .ok()
             .and_then(|text| serde_json::from_str::<VecDeque<String>>(&text).ok())
             .unwrap_or_default();
-        let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
+        let scrubber = nypi_core::shared::live_scrubber(&paths.home);
         Arc::new(Board {
             talk: talk::Talk::new(paths.clone()),
             paths,
@@ -243,8 +243,18 @@ impl Board {
         })
     }
 
-    /// `text` with every secret of the store taken out, as the store reads now.
-    fn scrub(&self, text: &str) -> String {
+    /// `value` as JSON text with every secret of the store taken out, as the store reads now: what
+    /// every API answer and live event is sent as. Its strings (object keys too) are scrubbed
+    /// before it is serialized: once it is JSON text, a secret holding a newline, a quote, a
+    /// backslash, or a tab is escaped and no longer matches, and a replacement made inside the
+    /// text could break its syntax.
+    fn scrub(&self, value: &impl serde::Serialize) -> serde_json::Result<String> {
+        self.scrubber.scrub_json(value)
+    }
+
+    /// `text` with every secret of the store taken out: for what is not JSON (the entry's HTML
+    /// pages), scrubbed before it is escaped for where it goes.
+    fn scrub_text(&self, text: &str) -> String {
         self.scrubber.scrub(text)
     }
 

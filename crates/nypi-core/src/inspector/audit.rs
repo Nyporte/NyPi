@@ -2,7 +2,8 @@
 //! `audit/<date>.jsonl` with the session, a sequence number, and the pulse that caused it, each
 //! line written whole in one call. Inspectors of one process that write the same folder (the
 //! conversation's, a task's beside it) share one lock while any of them lives, so their lines
-//! never mix (decision D104); the lock goes with the last of them (decision D124).
+//! never mix (decision D104); the lock goes with the last of them (decision D124). Every
+//! payload goes through the home's secret scrubber before it is written, whoever recorded it.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nypi_agent::AgentEvent;
+use nypi_vault::secrets::LiveScrubber;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -32,10 +34,16 @@ pub(super) struct AuditWriter {
     file_lock: Arc<Mutex<()>>,
     /// Where a failed write is told: losing the audit trail is itself worth an alert.
     failures: mpsc::UnboundedSender<Alert>,
+    scrubber: Arc<LiveScrubber>,
 }
 
 impl AuditWriter {
-    pub(super) fn new(dir: PathBuf, session_id: &str, failures: mpsc::UnboundedSender<Alert>) -> AuditWriter {
+    pub(super) fn new(
+        dir: PathBuf,
+        session_id: &str,
+        failures: mpsc::UnboundedSender<Alert>,
+        scrubber: Arc<LiveScrubber>,
+    ) -> AuditWriter {
         let file_lock = LOCKS.get_or_insert_with(dir.clone(), Mutex::default);
         AuditWriter {
             dir,
@@ -44,6 +52,7 @@ impl AuditWriter {
             seq: AtomicU64::new(0),
             file_lock,
             failures,
+            scrubber,
         }
     }
 
@@ -66,7 +75,10 @@ impl AuditWriter {
     }
 
     /// Append a record linked to `cause`, whatever the cause of the moment is.
-    pub(super) fn write(&self, source: &str, payload: Value, cause: Option<&PulseId>) {
+    pub(super) fn write(&self, source: &str, mut payload: Value, cause: Option<&PulseId>) {
+        // Scrubbed as a value: in JSON text a secret holding a newline or a quote is escaped
+        // and no longer matches.
+        self.scrubber.scrub_value(&mut payload);
         let mut record = json!({
             "ts": chrono::Utc::now().to_rfc3339(),
             "session": *self.session_id.lock().unwrap(),
@@ -130,7 +142,27 @@ mod tests {
 
     fn writer(dir: &Path, session: &str) -> AuditWriter {
         let (failures, _) = mpsc::unbounded_channel();
-        AuditWriter::new(dir.to_path_buf(), session, failures)
+        AuditWriter::new(dir.to_path_buf(), session, failures, crate::shared::live_scrubber(dir))
+    }
+
+    /// Whatever records it, a payload is written with no secret in it, a secret that JSON text
+    /// escapes too, and the line still reads.
+    #[test]
+    fn a_record_is_scrubbed_before_it_is_written() {
+        use nypi_vault::secrets::{Handle, Secret, SecretScrubber};
+        let home = tempfile::tempdir().unwrap();
+        let pem = "-----BEGIN KEY-----\nQx7\"Zr8\\Wv5\tKp3\n-----END KEY-----";
+        let scrubber = SecretScrubber::new([(Handle::parse("cred://tls/key").unwrap(), Secret::new(pem))]);
+        let (failures, _) = mpsc::unbounded_channel();
+        let audit =
+            AuditWriter::new(home.path().to_path_buf(), "s-1", failures, Arc::new(LiveScrubber::fixed(scrubber)));
+        audit.record("principal", json!({ "retry": { "error": format!("rejected {pem}") }, pem: [pem] }));
+        let file = std::fs::read_dir(home.path()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(!text.contains("Qx7") && !text.contains("Kp3"), "{text}");
+        let kept = lines(home.path());
+        assert_eq!(kept[0]["payload"]["retry"]["error"], "rejected [REDACTED:cred://tls/key]");
+        assert_eq!(kept[0]["payload"]["[REDACTED:cred://tls/key]"][0], "[REDACTED:cred://tls/key]");
     }
 
     fn lines(dir: &Path) -> Vec<Value> {

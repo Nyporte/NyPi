@@ -15,6 +15,13 @@
 // window is occluded, and a hidden view would leave Mission Control's and the Spaces bar's
 // pictures of the window blank and flash the canvas each time the window is uncovered. The native
 // views are a card on that canvas.
+//
+// Out of sight is also what makes the page stop counting as somebody reading the board: its live
+// stream turns passive shortly after `document.visibilityState` becomes `hidden`, so the hub
+// sends its notices elsewhere. WebKit reports `hidden` on its own, within a frame, when the window
+// is ordered out or closed, miniaturized (once the genie ends), occluded, or the app is hidden,
+// and when the view is hidden, and the page's timers then still fire on time; so the view stays in
+// the window, with its page and stream, and nothing is run in the page.
 import AppKit
 import WebKit
 
@@ -23,7 +30,9 @@ protocol WindowActions: AnyObject {
     func useAsHub()
     func joinHub(entry: String, code: String)
     func startServices()
-    func reloadState()
+    /// Forget the app's link to the board and say where the board serves now (`run/board.json`
+    /// and `run/board.token` read again), or nil while none serves.
+    func reloadState() -> BoardAddress?
 }
 
 /// The workspace's colours (board.css's tokens), light and dark.
@@ -251,15 +260,19 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        // A cookie the board no longer takes (its token was made again): through the link once more.
+        // A cookie the board no longer takes (its token was made again, or the board started on
+        // another port): through the link once more, with the token and port `run/` holds now. The
+        // address this window kept is what the board refused, so it is not tried again.
         if navigationResponse.isForMainFrame, (navigationResponse.response as? HTTPURLResponse)?.statusCode == 401,
            Date().timeIntervalSince(lastRetry) > 10, let url = navigationResponse.response.url {
             lastRetry = Date()
             decisionHandler(.cancel)
             var path = url.path.isEmpty ? "/" : url.path
             if let query = url.query { path += "?\(query)" }
-            actions?.reloadState()
-            if let address, let link = address.link(path) { webView.load(URLRequest(url: link)) }
+            // Without a board serving now, the app's next look at `run/` shows the page again.
+            guard let fresh = actions?.reloadState() else { return }
+            address = fresh
+            if let link = fresh.link(path) { webView.load(URLRequest(url: link)) }
             return
         }
         decisionHandler(.allow)

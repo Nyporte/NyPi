@@ -373,20 +373,23 @@ fn tail_lines(path: &Path, bytes: u64) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
     let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let start = length.saturating_sub(bytes);
+    // One byte before the window too, so a window that starts right at a line keeps that line.
+    let start = length.saturating_sub(bytes).saturating_sub(1);
     if file.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
-    let mut text = String::new();
-    if file.take(bytes).read_to_string(&mut text).is_err() {
-        // Cut inside a character: read the bytes and drop the broken start.
+    // Raw bytes, not a string: the window's start may fall inside a multi-byte character
+    // (Chinese text in `chat/turns.jsonl`), which `read_to_string` refuses outright.
+    let mut raw = Vec::new();
+    if file.take(length - start).read_to_end(&mut raw).is_err() {
         return Vec::new();
     }
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    lines
+    let whole = match start {
+        0 => &raw[..],
+        // The first line is partial (it began before the window): drop it, broken bytes and all.
+        _ => raw.iter().position(|byte| *byte == b'\n').map_or(&raw[raw.len()..], |at| &raw[at + 1..]),
+    };
+    String::from_utf8_lossy(whole).lines().map(str::to_string).collect()
 }
 
 fn fenced(text: &str) -> String {
@@ -422,4 +425,40 @@ fn tail_chars(text: &str, chars: usize) -> String {
 fn one_line(text: &str, chars: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= chars { line } else { format!("{}…", line.chars().take(chars).collect::<String>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tail window that starts inside a multi-byte character still yields the complete
+    /// lines after it: Chinese turns over the window once read as nothing at all.
+    #[test]
+    fn a_tail_cut_inside_a_character_keeps_the_lines_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("turns.jsonl");
+        let line = |n: usize| format!("{{\"n\":{n},\"text\":\"{}\"}}", "你好世界".repeat(20));
+        let lines: Vec<String> = (0..200).map(line).collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let length = std::fs::metadata(&file).unwrap().len();
+        // Every window size over a few lines, so some start mid-character and some at a line.
+        let mut cut_mid_character = false;
+        for window in (1000..1400).step_by(7) {
+            let start = length - window;
+            let bytes = std::fs::read(&file).unwrap();
+            cut_mid_character |= std::str::from_utf8(&bytes[start as usize..]).is_err();
+            let tail = tail_lines(&file, window);
+            assert!(!tail.is_empty(), "window {window}");
+            let first = lines.len() - tail.len();
+            assert_eq!(tail, lines[first..], "window {window}: only whole lines, the last ones");
+            let whole_lines_in_window = lines[first - 1..].join("\n").len() as u64 + 1;
+            assert!(whole_lines_in_window > window, "window {window}: no whole line dropped");
+        }
+        assert!(cut_mid_character, "some windows start inside a character");
+        // A window that starts exactly at a line keeps that line.
+        let last_two = format!("{}\n{}\n", lines[198], lines[199]);
+        assert_eq!(tail_lines(&file, last_two.len() as u64), lines[198..]);
+        // A file inside the window is read whole.
+        assert_eq!(tail_lines(&file, length + 10).len(), 200);
+    }
 }

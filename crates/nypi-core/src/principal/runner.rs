@@ -442,7 +442,15 @@ impl Runner {
                     let joined = self.queued.remove(at);
                     let Trigger::TaskSettled(other) = &joined.trigger else { unreachable!() };
                     tasks.push((**other).clone());
-                    first.work.lock().unwrap().tasks.push(other.task.clone());
+                    {
+                        // Its ledger id too: what chat is told of the review names every task it
+                        // was of, and the board finds their reports by it (decision D114).
+                        let mut work = first.work.lock().unwrap();
+                        work.tasks.push(other.task.clone());
+                        if !work.ledger_tasks.contains(&other.ledger_task) {
+                            work.ledger_tasks.push(other.ledger_task.clone());
+                        }
+                    }
                     self.logs.event(
                         &first.id,
                         &ActivationEvent::Joined {
@@ -870,9 +878,11 @@ impl Runner {
 
     /// A retry of the activation's model call, in the audit log as chat's are.
     fn retry_notice(&self, activation: &str, notice: RetryNotice) {
-        let record = json!({ "retry": &notice, "activation": activation }).to_string();
-        let clean = serde_json::from_str(&self.logs.scrubber.scrub(&record)).unwrap_or(Value::Null);
-        self.parts.inspector.record(PRINCIPAL_MODULE, clean);
+        // Scrubbed as a value: as JSON text, a secret holding a newline or a quote is escaped
+        // and slips past.
+        let mut record = json!({ "retry": &notice, "activation": activation });
+        self.logs.scrubber.scrub_value(&mut record);
+        self.parts.inspector.record(PRINCIPAL_MODULE, record);
     }
 
     /// The dossier of every task a review is of: brief, report, and evidence manifest, as they

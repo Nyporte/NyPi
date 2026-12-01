@@ -450,7 +450,6 @@ export const golden = {
             "id": "t4"
           }
         ],
-        "cost": 0.0021,
         "created": "2026-11-30T09:00:00Z",
         "findings": null,
         "flight": null,
@@ -477,11 +476,16 @@ export const golden = {
             "text": "Clean the build"
           }
         ],
-        "tokensIn": 1200,
-        "tokensOut": 40,
         "uncheckedChange": false,
         "unknownRefs": [],
         "updated": "2026-11-30T09:00:18Z",
+        "usage": {
+          "cacheReadTokens": 800,
+          "cacheWriteTokens": 100,
+          "cost": 0.0021,
+          "inputTokens": 300,
+          "outputTokens": 40
+        },
         "verifiedRefs": [
           "t1"
         ],
@@ -1163,25 +1167,33 @@ export const golden = {
     },
     {
       "at": "2026-11-30T09:00:10Z",
-      "cost": 0.0021,
       "error": null,
       "kind": "said",
       "model": "provider/model-a",
       "text": "Cleaning.",
       "thinking": "Check first.",
-      "tokensIn": 1200,
-      "tokensOut": 40
+      "usage": {
+        "cacheReadTokens": 800,
+        "cacheWriteTokens": 100,
+        "cost": 0.0021,
+        "inputTokens": 300,
+        "outputTokens": 40
+      }
     },
     {
       "at": "2026-11-30T09:00:11Z",
-      "cost": 0.0,
       "error": "overloaded",
       "kind": "said",
       "model": "provider/model-a",
       "text": "",
       "thinking": "",
-      "tokensIn": 0,
-      "tokensOut": 0
+      "usage": {
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "cost": 0.0,
+        "inputTokens": 0,
+        "outputTokens": 0
+      }
     },
     {
       "arguments": "{\n  \"command\": \"ls build\"\n}",

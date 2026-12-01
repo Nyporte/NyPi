@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use nypi_ai::Message;
 use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
 use nypi_core::dmn::Why;
+use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::ledger::TaskRecord;
 use nypi_core::place::Focus;
 use nypi_core::principal::Trigger;
@@ -31,7 +32,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::records::{event_record, settled_record, sourced_record};
+use super::records::{alert_record, event_record, settled_record, sourced_record};
 use super::{CommandId, Planes, Records, Shell, bash_result};
 use crate::commands::{self, CommandResult};
 use crate::protocol::{Behavior, RuntimeCommand, Sourced};
@@ -57,12 +58,12 @@ pub async fn serve(
         Ok(started) => started,
         Err(error) => {
             let message = format!("This conversation could not start its chat module: {error:#}");
-            shell.records.emit(json!({ "type": "alert", "level": "error", "message": message }));
+            shell.records.emit(alert_record(&Alert::new(AlertLevel::Error, message)));
             return Vec::new();
         }
     };
     if let Some(note) = nypi_core::worker::resume_interrupted(chat.worker(), &interrupted) {
-        shell.records.emit(json!({ "type": "alert", "level": "notice", "message": note }));
+        shell.records.emit(alert_record(&Alert::new(AlertLevel::Notice, note)));
     }
     let (commands_ran, ran) = mpsc::unbounded_channel();
     let mut reflections = tokio::time::interval(REFLECTIONS_EVERY);
@@ -74,7 +75,7 @@ pub async fn serve(
         dmn,
         commands_ran,
         ran,
-        held: HashMap::new(),
+        held: Held::default(),
         idle: HashMap::new(),
         bash: Arc::default(),
         reflections,
@@ -94,7 +95,7 @@ pub(crate) struct ThreePlanes {
     ran: mpsc::UnboundedReceiver<Ran>,
     /// Reports of settled tasks the principal is reviewing, by task: shown only if chat, having
     /// accepted one, says nothing of its own.
-    held: HashMap<String, Value>,
+    held: Held,
     /// The Principal's idle activations this thread started, and why: their passes are recorded
     /// when they finish, and one waits at a time.
     idle: HashMap<String, Why>,
@@ -110,6 +111,30 @@ pub(crate) enum Event {
     Module(Option<ModuleEvent>),
     Ran(Ran),
     Reflections,
+}
+
+/// Reports of settled tasks the Principal is reviewing, by task.
+#[derive(Default)]
+struct Held(HashMap<String, Value>);
+
+impl Held {
+    fn hold(&mut self, key: String, record: Value) {
+        self.0.insert(key, record);
+    }
+
+    /// The Principal's verdict on `task`: where its full report is, and the report to show
+    /// when it was accepted without words of chat's own. The entry goes either way: a task sent
+    /// back is held anew when it settles under review again, and one that never does (cancelled
+    /// meanwhile) would otherwise stay for the thread's whole life.
+    fn verdict(&mut self, task: &str, accepted: bool, said: bool) -> (Value, Option<Value>) {
+        let held = self.0.remove(task);
+        let report = held.as_ref().map_or(Value::Null, |record| record["task"].clone());
+        let shown = held.filter(|_| accepted && !said).map(|mut record| {
+            record["type"] = json!("task_report");
+            record
+        });
+        (report, shown)
+    }
 }
 
 /// A record of `module`, marked as such.
@@ -212,7 +237,7 @@ impl ThreePlanes {
         if let Some(key) = self.chat.review_pending(outcome) {
             record["review"] = json!("pending");
             record["key"] = json!(key);
-            self.held.insert(key, record.clone());
+            self.held.hold(key, record.clone());
         }
         record
     }
@@ -252,7 +277,6 @@ impl ThreePlanes {
                 records.emit(from_module(event_record(&event), "worker"));
             }
             ModuleEvent::Worker(WorkerEvent::Settled { outcome, .. }) => {
-                shell.clear_approvals();
                 records.emit(self.settled(&outcome, None));
                 // What a schedule or a module sent meanwhile goes next, in order.
                 if let Some(sourced) = shell.later.pop_front() {
@@ -291,17 +315,12 @@ impl ThreePlanes {
                 records.emit(record);
             }
             ModuleEvent::Reviewed { task, accepted, said, round } => {
-                let report = self.held.get(&task).map(|record| record["task"].clone()).unwrap_or(Value::Null);
+                let (report, shown) = self.held.verdict(&task, accepted, said);
                 records.emit(json!({
                     "type": "task_reviewed", "key": task, "task": report,
                     "accepted": accepted, "said": said, "round": round,
                 }));
-                if accepted
-                    && let Some(report) = self.held.remove(&task)
-                    && !said
-                {
-                    let mut shown = report;
-                    shown["type"] = json!("task_report");
+                if let Some(shown) = shown {
                     records.emit(shown);
                 }
             }
@@ -365,10 +384,9 @@ impl Planes for ThreePlanes {
         shell.records.started(&id, "prompt");
     }
 
-    async fn command_line(&mut self, shell: &mut Shell, id: CommandId, line: String, _focus: Option<Focus>) {
+    async fn command_line(&mut self, shell: &mut Shell, id: CommandId, line: String, focus: Option<Focus>) {
         match line.as_str() {
             "/abort" | "/stop" => {
-                shell.clear_approvals();
                 let note = if self.chat.abort() { "Cancelling the task." } else { "No task is running." };
                 shell.records.handled(&id, note);
             }
@@ -381,12 +399,18 @@ impl Planes for ThreePlanes {
                     self.chat.reset();
                 }
                 // On the worker's runtime, off the loop: it waits for a running task to end, and
-                // approvals and output keep flowing meanwhile.
+                // approvals and output keep flowing meanwhile. It works where its sender is, as
+                // behind the worker alone (a `!` command, a skill's prompt).
                 let worker = self.chat.worker().clone();
                 let done = self.commands_ran.clone();
                 tokio::spawn(async move {
                     let result = worker
-                        .with(move |runtime| Box::pin(async move { commands::run_command(runtime, &line).await }))
+                        .with(move |runtime| {
+                            Box::pin(async move {
+                                runtime.set_focus(focus);
+                                commands::run_command(runtime, &line).await
+                            })
+                        })
                         .await;
                     let (text, result) =
                         result.unwrap_or_else(|| ("The worker has stopped.".into(), CommandResult::Handled));
@@ -426,7 +450,7 @@ impl Planes for ThreePlanes {
             None => {
                 if let Err(error) = started {
                     let message = format!("A scheduled prompt could not start: {error}");
-                    shell.records.emit(json!({ "type": "alert", "level": "error", "message": message }));
+                    shell.records.emit(alert_record(&Alert::new(AlertLevel::Error, message)));
                 }
             }
         }
@@ -454,7 +478,6 @@ impl Planes for ThreePlanes {
     }
 
     fn abort(&mut self, shell: &mut Shell, id: CommandId) {
-        shell.clear_approvals();
         self.chat.abort();
         self.abort_bash();
         shell.records.success(&id, "abort", None);
@@ -879,6 +902,138 @@ mod tests {
         );
         drop(commands);
         server.await.unwrap();
+    }
+
+    /// A task the Principal started works beside the conversation's own worker and asks through
+    /// the same approver. The conversation's own run settling meanwhile must leave that question
+    /// open and answerable: only the question's own close takes it away.
+    #[tokio::test]
+    async fn a_question_asked_beside_outlives_the_main_run_settling() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let chat = FauxProvider::answering(|_| Some(FauxResponse::text("On it.\n[[PRINCIPAL]]")));
+        let principal = FauxProvider::answering(|ctx| {
+            Some(match ctx.messages.last() {
+                Some(nypi_ai::Message::ToolResult(_)) => FauxResponse::text("Started."),
+                _ if format!("{:?}", ctx.messages.first()).contains("A task settled") => {
+                    FauxResponse::text("Accepted as reported.")
+                }
+                _ => FauxResponse::tool_call(
+                    "p1",
+                    "start_task",
+                    json!({ "instruction": "Push the release branch.", "workspace": false, "review_policy": "direct" }),
+                ),
+            })
+        });
+        // One scripted model for both workers: the beside task asks before it pushes, the
+        // conversation's own run (a reminder) answers at once.
+        let worker = FauxProvider::answering(|ctx| {
+            let first = ctx.messages.iter().find_map(|m| match m {
+                nypi_ai::Message::User(user) => Some(nypi_ai::text_of(&user.content)),
+                _ => None,
+            });
+            Some(match (first.unwrap_or_default().contains("Push the release branch"), ctx.messages.last()) {
+                (true, Some(nypi_ai::Message::ToolResult(_))) => FauxResponse::text("Pushed.\n\nDone: pushed."),
+                (true, _) => FauxResponse::tool_call("w1", "bash", json!({ "command": "echo would git push" })),
+                (false, _) => FauxResponse::text("Noted.\n\nDone: noted the reminder."),
+            })
+        });
+        let runtime = thread(home.path(), work.path(), &worker);
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let (out, mut records) = mpsc::unbounded_channel();
+        let chat_options = with_principal(&chat, &principal);
+        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let send = |v: Value| commands.send(v.to_string()).unwrap();
+
+        send(json!({ "id": 1, "type": "prompt", "message": "push the release branch" }));
+        let asked = next_of(&mut records, "approval_request").await;
+        let id = asked["id"].as_str().unwrap().to_string();
+
+        // The conversation's own worker runs a reminder and settles while the question waits.
+        send(json!({
+            "id": "r", "type": "prompt", "message": "Write down the reminder.",
+            "source": { "type": "module", "module": "reminders" }, "origin": "reminder",
+        }));
+        loop {
+            let record = next_of_any(&mut records).await;
+            assert_ne!(record["type"], "approval_resolved", "the main run's end closed another task's question");
+            if record["type"] == "agent_settled" && record["lane"].is_null() {
+                assert_eq!(record["status"]["text"], "noted the reminder.");
+                break;
+            }
+        }
+
+        // The question is still the shell's to answer, and the beside task goes on.
+        send(json!({ "type": "approval_response", "id": id, "approved": true }));
+        let resolved = next_of(&mut records, "approval_resolved").await;
+        assert_eq!((resolved["id"].as_str(), resolved["approved"].as_bool()), (Some(id.as_str()), Some(true)));
+        let beside = loop {
+            let record = next_of(&mut records, "agent_settled").await;
+            if record["lane"].is_string() {
+                break record;
+            }
+        };
+        assert_eq!(beside["status"]["text"], "pushed.");
+        drop(commands);
+        server.await.unwrap();
+    }
+
+    /// A `!` command runs where its sender is, as behind the worker alone: the command line's
+    /// focus reaches the worker's runtime (one that knows devices, as the hub's does).
+    #[tokio::test]
+    async fn a_bang_command_runs_where_its_sender_is() {
+        let (home, work, elsewhere) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
+        let nodes = crate::nodes::Nodes::open(&Paths { home: home.path().to_path_buf() });
+        let runtime = crate::daemon::tests::routed(home.path(), work.path(), &FauxProvider::new(vec![]), &nodes);
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let (out, mut records) = mpsc::unbounded_channel();
+        let chat_options = options(&FauxProvider::new(vec![]));
+        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let there = elsewhere.path().canonicalize().unwrap();
+        let line = json!({ "id": 1, "type": "prompt", "message": "!pwd -P", "focus": { "cwd": there } });
+        commands.send(line.to_string()).unwrap();
+        let ran = next_of(&mut records, "response").await;
+        assert_eq!(ran["data"]["output"].as_str().map(str::trim), Some(there.to_str().unwrap()), "{ran}");
+        drop(commands);
+        server.await.unwrap();
+    }
+
+    /// Every alert the three planes send carries its time, as the Inspector's do, so an
+    /// interface that reads it as an `Alert` shows it.
+    #[tokio::test]
+    async fn a_chat_that_cannot_start_says_so_in_a_whole_alert() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let worker = FauxProvider::new(vec![]);
+        let runtime = thread(home.path(), work.path(), &worker);
+        let options = ChatOptions { model: Some("faux/no-such-model".into()), ..options(&worker) };
+        let (_commands, inbox) = mpsc::unbounded_channel();
+        let (out, mut records) = mpsc::unbounded_channel();
+        serve(runtime, inbox, out, "hub", Vec::new(), options).await;
+        let record = next_of(&mut records, "alert").await;
+        assert!(record["at"].as_str().is_some_and(|at| !at.is_empty()), "{record}");
+        let alert: Alert = serde_json::from_value(record).unwrap();
+        assert_eq!(alert.level, AlertLevel::Error);
+        assert!(alert.message.contains("could not start its chat module"), "{}", alert.message);
+    }
+
+    /// A report under review is let go whatever the verdict, so a task sent back and then
+    /// cancelled leaves nothing behind; accepted without chat's words, it is shown.
+    #[test]
+    fn a_held_report_goes_with_its_verdict() {
+        let mut held = Held::default();
+        let record = |task: &str| json!({ "type": "agent_settled", "task": task, "review": "pending" });
+        held.hold("t1".into(), record("ledger-1"));
+        held.hold("t2".into(), record("ledger-2"));
+        let (report, shown) = held.verdict("t1", false, false);
+        assert_eq!((report, shown), (json!("ledger-1"), None), "sent back: nothing shown yet");
+        let (report, shown) = held.verdict("t2", true, false);
+        assert_eq!(report, json!("ledger-2"));
+        assert_eq!(shown.unwrap()["type"], "task_report");
+        assert!(held.0.is_empty(), "no verdict leaves an entry");
+        held.hold("t3".into(), record("ledger-3"));
+        assert_eq!(held.verdict("t3", true, true), (json!("ledger-3"), None), "chat said it: nothing shown");
+        assert_eq!(held.verdict("t3", true, false), (Value::Null, None));
     }
 
     async fn next_of_any(records: &mut mpsc::UnboundedReceiver<Value>) -> Value {

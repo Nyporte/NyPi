@@ -50,6 +50,16 @@ impl Tool for SelfPromptTool {
         let current = tokio::fs::read_to_string(&self.path).await.unwrap_or_default();
         let field = |k: &str| args[k].as_str().unwrap_or_default().to_string();
         let action = field("action");
+        // Only what this call adds is looked at: the prompt as it stands was looked at when it
+        // was written.
+        let added = match action.as_str() {
+            "append" | "rewrite" => field("text"),
+            "replace" => field("newText"),
+            _ => String::new(),
+        };
+        if let Some(refused) = super::raw_secret_refusal("The self prompt", [added.as_str()]) {
+            return Ok(refused);
+        }
         let updated = match action.as_str() {
             "view" => {
                 let text = if current.trim().is_empty() { "(empty)".to_string() } else { current };
@@ -153,5 +163,25 @@ mod tests {
         let view = tool.execute(json!({ "action": "view" }), ctx()).await.unwrap();
         assert_eq!(nypi_ai::text_of(&view.content).trim(), "User prefers Rust and Go.");
         assert_eq!(std::fs::read_dir(dir.path().join("lucia/history")).unwrap().count(), 2);
+    }
+
+    /// A raw secret never goes into the prompt every later turn reads: refused, with the handle
+    /// to name instead, and nothing written.
+    #[tokio::test]
+    async fn a_raw_secret_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SelfPromptTool { path: dir.path().join("lucia/self.md") };
+        let text = "Deploys send it as a bearer token.\nAuthorization: Bearer abcdef0123456789abcdef0123";
+        for args in [
+            json!({ "action": "append", "text": text }),
+            json!({ "action": "rewrite", "text": text }),
+            json!({ "action": "replace", "oldText": "x", "newText": "key sk-live-9aF3kLmN0pQrStUvWx" }),
+        ] {
+            let refused = tool.execute(args, ctx()).await.unwrap();
+            let said = nypi_ai::text_of(&refused.content);
+            assert!(refused.is_error && said.contains("looks like it holds") && said.contains("cred://"), "{said}");
+            assert!(!said.contains("abcdef0123456789abcdef0123") && !said.contains("9aF3kLmN0pQr"), "{said}");
+        }
+        assert!(!tool.path.exists());
     }
 }

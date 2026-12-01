@@ -664,14 +664,12 @@ impl Story {
             for id in ids {
                 let notes = self.early.remove(&id).unwrap_or_default();
                 let at = self.calls[&id] + 1;
-                for (offset, note) in notes.into_iter().enumerate() {
-                    self.steps.insert(at + offset, note);
-                }
-                // Steps after the insert moved; so did the calls among them.
-                let moved: Vec<(String, usize)> = self.calls.iter().map(|(k, v)| (k.clone(), *v)).collect();
-                for (call, index) in moved {
-                    if index >= at {
-                        self.calls.insert(call, index + 1);
+                let inserted = notes.len();
+                self.steps.splice(at..at, notes);
+                // Steps after the insert moved by as many as went in; so did the calls among them.
+                for index in self.calls.values_mut() {
+                    if *index >= at {
+                        *index += inserted;
                     }
                 }
             }
@@ -828,13 +826,17 @@ fn said(
     calls: &mut HashMap<String, usize>,
     detail: &mut TaskDetail,
 ) {
-    let usage = &message["usage"];
-    let tokens_in = usage["input"].as_u64().unwrap_or(0) + usage["cacheRead"].as_u64().unwrap_or(0);
-    let tokens_out = usage["output"].as_u64().unwrap_or(0);
-    let cost = usage["cost"]["total"].as_f64().unwrap_or(0.0);
-    detail.tokens_in += tokens_in;
-    detail.tokens_out += tokens_out;
-    detail.cost += cost;
+    // Split the way the provider bills it (decision D121): cache writes are prompt tokens too,
+    // and a sum of `input + cacheRead` alone left them out.
+    let spent = nypi_core::read_model::Usage::of_message(&message["usage"]);
+    let usage = nypi_board_proto::Usage {
+        input_tokens: spent.input_tokens,
+        cache_read_tokens: spent.cache_read_tokens,
+        cache_write_tokens: spent.cache_write_tokens,
+        output_tokens: spent.output_tokens,
+        cost: spent.cost,
+    };
+    detail.usage.add(&usage);
     let (mut text, mut thinking) = (Vec::new(), Vec::new());
     let mut tools = Vec::new();
     for block in message["content"].as_array().into_iter().flatten() {
@@ -856,9 +858,7 @@ fn said(
             model: message["model"].as_str().unwrap_or_default().into(),
             text,
             thinking,
-            tokens_in,
-            tokens_out,
-            cost,
+            usage,
             error,
         });
     }
@@ -949,7 +949,8 @@ mod tests {
         child.created = "2026-11-05T10:00:30+00:00".into();
         tasks.insert(TaskId("t2".into()), child);
         let root = "pulse-t1";
-        let usage = json!({ "input": 100, "output": 20, "cacheRead": 0, "cost": { "total": 0.01 } });
+        let usage =
+            json!({ "input": 100, "output": 20, "cacheRead": 300, "cacheWrite": 100, "cost": { "total": 0.01 } });
         let records = vec![
             record(
                 0,
@@ -1033,8 +1034,88 @@ mod tests {
             (summary.as_str(), output.as_deref(), *is_error, *duration_ms),
             ("cargo build", Some("error[E0425]"), true, Some(1500))
         );
-        assert_eq!(detail.tokens_in, 100);
+        // Split as billed (decision D121): cache writes are counted, not folded into the input.
+        let billed = nypi_board_proto::Usage {
+            input_tokens: 100,
+            cache_read_tokens: 300,
+            cache_write_tokens: 100,
+            output_tokens: 20,
+            cost: 0.01,
+        };
+        assert_eq!(detail.usage, billed);
+        assert_eq!(detail.usage.cache_hit_pct(), Some(60.0), "cache_read / (input + cache_read + cache_write)");
+        assert_eq!(
+            nypi_core::read_model::cache_hit_pct(100, 300, 100),
+            detail.usage.cache_hit_pct(),
+            "the one definition"
+        );
         assert_eq!(detail.children.len(), 1);
+    }
+
+    /// Two notes about a call recorded before the call (its approval asked and answered while
+    /// the call's message was still on its way to the log) go in after it, and a later call of
+    /// the same message still gets its own result: the calls after the insert move by two.
+    #[test]
+    fn early_notes_about_a_call_move_the_calls_after_it_by_as_many() {
+        let mut tasks = BTreeMap::new();
+        tasks.insert(TaskId("t1".into()), task("t1", TaskState::Done, None, "s1"));
+        let root = "pulse-t1";
+        let at = "2026-11-05T10:00:01+00:00";
+        let call = |id: &str, command: &str| json!({ "type": "toolCall", "id": id, "name": "bash", "arguments": { "command": command } });
+        let result = |id: &str, text: &str| {
+            json!({ "type": "message_end", "message": { "role": "toolResult", "toolCallId": id, "toolName": "bash",
+                "isError": false, "content": [ { "type": "text", "text": text } ] } })
+        };
+        let records = vec![
+            record(
+                1,
+                "2026-11-05T09:59:59+00:00",
+                "pulse",
+                pulse(root, None, json!({ "kind": "userMessage", "delivery": "prompt", "text": "push it" })),
+                None,
+            ),
+            record(
+                2,
+                at,
+                "approval",
+                json!({ "request": { "callId": "c1", "tool": "bash", "summary": "git push", "reason": "pushes" } }),
+                Some(root),
+            ),
+            record(
+                3,
+                at,
+                "approval",
+                json!({ "decision": { "callId": "c1", "approved": true, "note": "" } }),
+                Some(root),
+            ),
+            record(
+                4,
+                at,
+                "agent",
+                json!({ "type": "message_end", "message": { "role": "assistant", "model": "m", "stopReason": "toolUse",
+                    "content": [ call("c1", "git push"), call("c2", "git log") ] } }),
+                Some(root),
+            ),
+            record(5, at, "agent", result("c1", "pushed"), Some(root)),
+            record(6, at, "agent", result("c2", "one commit"), Some(root)),
+        ];
+        let detail = task_detail(&tasks, "t1", &records, |_| true).unwrap();
+        let shown: Vec<String> = detail
+            .steps
+            .iter()
+            .map(|step| match step {
+                StoryStep::Tool { call_id, output, .. } => format!("{call_id}={}", output.as_deref().unwrap_or("-")),
+                StoryStep::Note { title, .. } => title.clone(),
+                StoryStep::Prompt { .. } => "prompt".into(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            ["prompt", "c1=pushed", "Asked you to approve bash", "Approved", "c2=one commit"],
+            "{:#?}",
+            detail.steps
+        );
     }
 
     #[test]

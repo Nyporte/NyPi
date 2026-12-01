@@ -759,9 +759,10 @@ fn a_trusted_folder_cannot_loosen_what_guards_the_user() {
     assert_eq!(settings.approval.guardian.max_auto_approve_risk, Risk::Low);
     assert_eq!(settings.tasks.agy, AcpAgentSettings::agy());
     assert!(settings.tasks.acp_agents.is_empty());
-    // What only shapes the work still applies, and so does the reviewer's model choice.
+    // What only shapes the work still applies; the reviewer's model, which decides what runs
+    // unasked, is the user's too (`PROJECT_SETTINGS`).
     assert_eq!(settings.tasks.max_concurrent, 2);
-    assert_eq!(settings.approval.guardian.model.as_deref(), Some("faux/faux-1"));
+    assert_eq!(settings.approval.guardian.model, None);
 }
 
 #[test]

@@ -340,6 +340,27 @@ mod tests {
         std::iter::from_fn(|| heard.try_recv().ok()).last().expect("an answer")
     }
 
+    /// A harness is never given NyPi's provider keys, Bedrock's AWS keys among them, nor a key a
+    /// model of the user's names.
+    #[test]
+    fn a_harness_is_given_none_of_nypis_own_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let models = json!({ "providers": { "gateway": { "apiKeyEnv": "GATEWAY_API_KEY" } } });
+        std::fs::write(paths.models(), models.to_string()).unwrap();
+        let keys = LocalHarnessHost::new(paths).own_keys();
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GATEWAY_API_KEY",
+        ] {
+            assert!(keys.contains(name), "{name}");
+        }
+    }
+
     fn text(event: &FromNode) -> String {
         match event {
             FromNode::Finished { result, .. } => result

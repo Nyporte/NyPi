@@ -407,6 +407,50 @@ impl SecretScrubber {
         clean
     }
 
+    /// Scrub every string inside a JSON value, object keys included, in place. Structured
+    /// records are scrubbed this way, before they are serialized: once a value is JSON text, a
+    /// secret holding a newline, a quote, a backslash, or a tab is escaped (`\n`, `\"`) and no
+    /// longer matches, and a replacement made inside the text could break its syntax.
+    pub fn scrub_value(&self, value: &mut serde_json::Value) {
+        if self.needles.is_empty() {
+            return;
+        }
+        match value {
+            serde_json::Value::String(text) => {
+                if self.needles.iter().any(|(needle, _)| text.contains(needle.as_str())) {
+                    *text = self.scrub(text);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| self.scrub_value(item)),
+            serde_json::Value::Object(fields) => {
+                let dirty_keys =
+                    fields.keys().any(|key| self.needles.iter().any(|(needle, _)| key.contains(needle.as_str())));
+                if dirty_keys {
+                    let taken = std::mem::take(fields);
+                    for (key, mut field) in taken {
+                        self.scrub_value(&mut field);
+                        fields.insert(self.scrub(&key), field);
+                    }
+                } else {
+                    fields.values_mut().for_each(|field| self.scrub_value(field));
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        }
+    }
+
+    /// `value` as JSON text, every string in it scrubbed first (see [`SecretScrubber::scrub_value`]).
+    pub fn scrub_json<T: Serialize + ?Sized>(&self, value: &T) -> serde_json::Result<String> {
+        let mut value = serde_json::to_value(value)?;
+        self.scrub_value(&mut value);
+        serde_json::to_string(&value)
+    }
+
+    /// Whether any secret is known: with none, scrubbing changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.needles.is_empty()
+    }
+
     /// Where the longest end of `text` that could be the start of a secret begins (a byte
     /// index; `text.len()` when no end could be). Text streamed in pieces is safe to pass on
     /// only up to there: the rest may become a secret with the next piece (decision D101).
@@ -524,6 +568,16 @@ impl LiveScrubber {
     pub fn scrub(&self, text: &str) -> String {
         self.current().scrub(text)
     }
+
+    /// See [`SecretScrubber::scrub_value`].
+    pub fn scrub_value(&self, value: &mut serde_json::Value) {
+        self.current().scrub_value(value)
+    }
+
+    /// See [`SecretScrubber::scrub_json`].
+    pub fn scrub_json<T: Serialize + ?Sized>(&self, value: &T) -> serde_json::Result<String> {
+        self.current().scrub_json(value)
+    }
 }
 
 /// Where a raw secret was seen, told without showing it: what it looks like, the 1-based line it
@@ -560,8 +614,9 @@ pub fn find_secret_hit(text: &str) -> Option<SecretHit> {
         }
     }
     // ASCII lowering keeps byte offsets, so `at` points into `text` as well.
+    // Every mention is looked at: prose that says "bearer" before a real token must not hide it.
     let lower = text.to_ascii_lowercase();
-    if let Some(at) = lower.find("bearer ") {
+    for (at, _) in lower.match_indices("bearer ") {
         let rest = &text[at + "bearer ".len()..];
         let token = rest.split_whitespace().next().unwrap_or_default();
         if token.len() >= 16 {
@@ -711,6 +766,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SecretStore::with_master_key(dir.path().join("secrets.enc"), [7u8; 32]);
         (dir, store)
+    }
+
+    #[test]
+    fn structured_scrubbing_catches_secrets_json_text_would_escape() {
+        let pem = "-----BEGIN KEY-----\nabc\"def\\ghi\tjkl\n-----END KEY-----";
+        let scrubber = SecretScrubber::new([(Handle::parse("cred://tls/key").unwrap(), Secret::new(pem))]);
+        let record = serde_json::json!({"text": format!("key: {pem}"), "nested": [{"note": pem}], pem: 1, "n": 3});
+        // Scrubbing the JSON text misses it: the newline, quote, backslash, and tab are escaped there.
+        let text = serde_json::to_string(&record).unwrap();
+        assert!(!scrubber.scrub(&text).contains("[REDACTED"), "text scrubbing cannot see an escaped value");
+        let clean = scrubber.scrub_json(&record).unwrap();
+        assert!(!clean.contains("abc") && !clean.contains("jkl"), "{clean}");
+        let read: serde_json::Value = serde_json::from_str(&clean).expect("still valid JSON");
+        assert_eq!(read["text"], "key: [REDACTED:cred://tls/key]");
+        assert_eq!(read["nested"][0]["note"], "[REDACTED:cred://tls/key]");
+        assert_eq!(read["[REDACTED:cred://tls/key]"], 1);
+        assert_eq!(read["n"], 3);
+        let live = LiveScrubber::fixed(scrubber);
+        let mut value = serde_json::json!(["a", pem]);
+        live.scrub_value(&mut value);
+        assert_eq!(value, serde_json::json!(["a", "[REDACTED:cred://tls/key]"]));
+    }
+
+    #[test]
+    fn every_bearer_mention_is_looked_at() {
+        let text = "Send it as a bearer token, as before.\nAuthorization: Bearer abcdef0123456789abcdef0123";
+        let hit = find_secret_hit(text).expect("the real token after the prose");
+        assert_eq!((hit.what, hit.line), ("a bearer token", 2));
+        assert!(find_secret_hit("use a bearer token here, a bearer one").is_none());
     }
 
     #[test]

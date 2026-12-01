@@ -88,7 +88,7 @@ pub fn setup(paths: &Paths, settings: &nypi_core::config::Settings) -> Option<Se
         remote: Some(remote),
         agent_name: agent_name.to_string(),
         code: None,
-        scrubber: Arc::new(LiveScrubber::new(&paths.home)),
+        scrubber: nypi_core::shared::live_scrubber(&paths.home),
     })
 }
 
@@ -451,18 +451,22 @@ impl Channel {
                 );
                 self.ask(Ask::Hub(record["id"].as_str().unwrap_or_default().to_string()), body).await;
             }
+            // A question goes by its own close (answered anywhere, timed out, its asker stopped),
+            // never with a run's end: a task beside it may still be waiting on it.
+            "approval_resolved" => {
+                let id = record["id"].as_str().unwrap_or_default();
+                self.asks.retain(|(_, ask)| !matches!(ask, Ask::Hub(asked) if asked == id));
+            }
             // A task beside the main one is the pool's; its steps are not relayed.
             _ if record["lane"].is_string() => {}
             // The principal reads this report first: its words, or the report it lets stand
             // (`task_report`), are what the chat hears.
             "agent_settled" if record["review"] == "pending" => {
                 self.busy = false;
-                self.asks.retain(|(_, ask)| matches!(ask, Ask::Remote(_)));
                 self.flush_log().await;
             }
             "agent_settled" | "task_report" => {
                 self.busy = false;
-                self.asks.retain(|(_, ask)| matches!(ask, Ask::Remote(_)));
                 self.flush_log().await;
                 if let Some(chat) = self.following.take() {
                     // Behind chat the worker's words were held back; its report is shown whole (D19).

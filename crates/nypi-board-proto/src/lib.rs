@@ -255,9 +255,9 @@ pub struct TaskDetail {
     pub attempts: u32,
     pub parent: Option<TaskRef>,
     pub children: Vec<TaskRef>,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
-    pub cost: f64,
+    /// What its model calls spent, split the way the provider bills them (decision D121).
+    #[serde(default)]
+    pub usage: Usage,
     pub steps: Vec<StoryStep>,
     /// The connected process running it, when it runs now.
     pub live: Option<String>,
@@ -315,9 +315,9 @@ pub enum StoryStep {
         model: String,
         text: String,
         thinking: String,
-        tokens_in: u64,
-        tokens_out: u64,
-        cost: f64,
+        /// The call's spending, split the way the provider bills it (decision D121).
+        #[serde(default)]
+        usage: Usage,
         error: Option<String>,
     },
     /// A tool call and, once finished, its result.

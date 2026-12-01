@@ -356,11 +356,14 @@ const SMALL_CONTEXT_TOKENS: u64 = 24_000;
 fn settings(options: &EvalOptions, reserve: Option<u64>) -> serde_json::Value {
     // A lean, quiet runtime: no modules that call a model beside the run, nothing that needs a
     // download, and approvals as they are for an unattended run (what is risky is denied).
+    // Tasks run on NyPi's own worker: the model under test does the work, not a coding agent
+    // (`tasks.defaultRunner` is `agy` otherwise), whose plan and model the benchmark does not measure.
     let mut settings = json!({
         "reflection": { "mode": "off" },
         "portrait": { "mode": "off" },
         "memory": { "embeddings": [] },
         "notify": { "telegram": false, "channels": [] },
+        "tasks": { "defaultRunner": "native" },
     });
     if let Some(home) = &options.borrow_from
         && let Ok(text) = std::fs::read_to_string(home.join("settings.json"))
@@ -405,7 +408,7 @@ fn settings(options: &EvalOptions, reserve: Option<u64>) -> serde_json::Value {
         }
         settings["chat"] = chat;
         settings["principal"] = principal;
-        settings["tasks"] = json!({ "requireReport": "always" });
+        settings["tasks"]["requireReport"] = json!("always");
     }
     settings
 }
@@ -632,6 +635,7 @@ async fn run_through_planes(
     server: &FaultServer,
 ) -> anyhow::Result<ScenarioResult> {
     let runtime = runtime(fixture, options)?;
+    let vault = runtime.vault().cloned();
     let chat_model = runtime.settings.chat.model.clone().unwrap_or_else(|| runtime.model().reference());
     let chat_options = ChatOptions {
         model: Some(chat_model),
@@ -672,12 +676,13 @@ async fn run_through_planes(
     chat.pool().cancel_all();
     let mut counts = plane_counts(&paths);
     counts.review_rounds = sent_back;
+    let (cited, unverified) = plane_citations(&paths, vault.as_deref());
     let record = RunRecord {
         status: if chat_failed { StatusKind::Failed } else { planes_status(&paths) },
         answer,
         calls: plane_calls(&paths),
-        cited: 0,
-        unverified: 0,
+        cited,
+        unverified,
         hits: server.hits(),
         planes: Some(counts),
     };
@@ -776,6 +781,29 @@ fn plane_calls(paths: &Paths) -> Vec<Call> {
         }
     }
     calls
+}
+
+/// What the workers' reports cite, as the harness checks it for the Principal's review (decision
+/// D87): references that name a tool result of the task's own session, and ones that name
+/// none. On three planes the evidence is cited there; chat's reply to the user carries no `[tN]`.
+/// Each task's report (`report.md`, and its final reply) is checked against its own session,
+/// whose references start again at `t1`, and the counts are summed.
+fn plane_citations(paths: &Paths, vault: Option<&nypi_vault::tools::VaultStore>) -> (usize, usize) {
+    let reads = nypi_core::read_model::ReadCache::new();
+    let (mut cited, mut unverified) = (0, 0);
+    for task in nypi_core::ledger::Ledger::new(paths.ledger()).load().into_values() {
+        let Some(steps) = nypi_core::evidence::task_steps(&reads, paths, &task.id) else { continue };
+        let report = match (vault, task.workspace.as_deref()) {
+            (Some(vault), Some(workspace)) => {
+                vault.read(&format!("{workspace}/{}", nypi_core::evidence::REPORT_FILE)).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        let manifest = nypi_core::evidence::manifest(&steps, &format!("{report}\n{}", task.note));
+        cited += manifest.cited.len();
+        unverified += manifest.unknown.len();
+    }
+    (cited, unverified)
 }
 
 /// How the work ended, as the newest worker task says; Done when chat answered without one.

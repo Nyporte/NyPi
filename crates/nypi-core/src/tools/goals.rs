@@ -75,6 +75,10 @@ impl Tool for GoalsTool {
         };
         let reason = field("reason").unwrap_or_default();
         let id = field("id").unwrap_or_default();
+        let written = [&change.text, &change.next, &change.note].into_iter().flatten().map(String::as_str);
+        if let Some(refused) = super::raw_secret_refusal("The goal", written.chain([reason.as_str()])) {
+            return Ok(refused);
+        }
         let result = match field("action").as_deref().unwrap_or_default() {
             "list" => {
                 let text = file.read();

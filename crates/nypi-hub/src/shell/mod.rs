@@ -246,11 +246,6 @@ impl Shell {
         }
     }
 
-    /// Drop the questions waiting on the user: dropping one denies it.
-    pub(crate) fn clear_approvals(&mut self) {
-        self.pending.clear();
-    }
-
     /// What Lucia learned from finished tasks, once their reflections are through.
     pub(crate) fn reflections(&self, said: Vec<String>) {
         for summary in said {
@@ -259,7 +254,11 @@ impl Shell {
     }
 
     /// A request is shown under the Inspector's id; one closed elsewhere (on the board, by a
-    /// timeout) is resolved for every interface still showing it.
+    /// timeout) is resolved for every interface still showing it. Nothing else forgets a
+    /// request: tasks beside the conversation's own and background specialists ask through the
+    /// same approver, so a run's end or an abort cannot tell whose questions are gone. The
+    /// Inspector closes each wait however it ends (an answer, the timeout, its asker stopped),
+    /// and that `Closed` is what takes a request away.
     fn approval(&mut self, approval: Approval) {
         match approval {
             Approval::Asked(request) => {

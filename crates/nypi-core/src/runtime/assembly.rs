@@ -284,7 +284,7 @@ impl Harness {
             registry.ensure(model);
         }
 
-        let session = match &options.session {
+        let mut session = match &options.session {
             SessionMode::New => SessionStore::create(&paths.sessions(), &cwd),
             SessionMode::Ephemeral => SessionStore::ephemeral(&cwd),
             SessionMode::Open(path) => SessionStore::open(path)?,
@@ -294,6 +294,7 @@ impl Harness {
                 None => SessionStore::create(&paths.sessions(), &cwd),
             },
         };
+        session.scrub_with(crate::shared::live_scrubber(&paths.home));
         let restored = session.context();
 
         // As in Pi, the user's new session without a chosen model starts in the scope: on the
@@ -361,6 +362,13 @@ impl Harness {
                 "This folder's own NyPi configuration ({}) was not loaded, because you have not trusted the folder. \
                  It can add programs as tools and start MCP servers. To load it: nypi trust yes",
                 settings.untrusted_project.join(", ")
+            );
+            inspector.alert(Alert::new(AlertLevel::Warning, message));
+        }
+        if !settings.ignored_project.is_empty() {
+            let message = format!(
+                "This folder's .nypi/settings.json sets what only your own settings may ({}); that was left out.",
+                settings.ignored_project.join(", ")
             );
             inspector.alert(Alert::new(AlertLevel::Warning, message));
         }
@@ -586,7 +594,7 @@ impl Harness {
             tools.push(Arc::new(crate::tools::http_request::HttpRequestTool { home: paths.home.clone(), store: None }));
         }
         if wants("web_fetch") {
-            let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
+            let scrubber = crate::shared::live_scrubber(&paths.home);
             tools.push(Arc::new(crate::tools::web_fetch::WebFetchTool::for_worker(scrubber)));
         }
         if wants("schedule") {

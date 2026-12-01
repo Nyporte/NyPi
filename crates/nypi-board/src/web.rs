@@ -155,13 +155,24 @@ pub fn pairs(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A query's or a form's value, decoded: `+` is a space there.
 fn decode(text: &str) -> String {
+    percent_decode(text, true)
+}
+
+/// A segment of a path, decoded: `+` is itself there (a task or trace id may hold one); only a
+/// query or a form writes a space as `+`.
+fn decode_path(text: &str) -> String {
+    percent_decode(text, false)
+}
+
+fn percent_decode(text: &str, plus_is_space: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => out.push(b' '),
+            b'+' if plus_is_space => out.push(b' '),
             b'%' if i + 2 < bytes.len() => {
                 match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     Some(byte) => {
@@ -245,11 +256,30 @@ pub(super) fn respond(status: StatusCode, content_type: &str, body: impl Into<By
     response
 }
 
-/// A JSON answer, with every secret of the store taken out: what the board shows comes from
-/// models and tools, which may have written one.
+/// A JSON answer, with every secret of the store taken out (`Board::scrub`): what the board
+/// shows comes from models and tools, which may have written one.
 pub(super) fn json(board: &Board, status: StatusCode, value: &impl Serialize) -> Response<Body> {
-    let text = serde_json::to_string(value).unwrap_or_default();
-    respond(status, "application/json", board.scrub(&text))
+    match board.scrub(value) {
+        Ok(text) => respond(status, "application/json", text),
+        Err(_) => failed(),
+    }
+}
+
+/// The answer when the board failed inside (a read that panicked, a value it could not write as
+/// JSON): a 500, never an empty view a page would show as "nothing there".
+fn failed() -> Response<Body> {
+    respond(StatusCode::INTERNAL_SERVER_ERROR, "application/json", r#"{"error":"the board failed to answer"}"#)
+}
+
+/// A read or a change done off the async threads that panicked: answered with a 500.
+pub(super) struct Failed;
+
+/// `read`'s value as a JSON answer, or a 500 when it failed.
+fn answer(board: &Board, read: Result<impl Serialize, Failed>) -> Response<Body> {
+    match read {
+        Ok(value) => json(board, StatusCode::OK, &value),
+        Err(Failed) => failed(),
+    }
 }
 
 fn content_type(name: &str) -> &'static str {
@@ -341,6 +371,9 @@ async fn handle(board: Arc<Board>, request: Request<Incoming>) -> Result<Respons
         Access::Granted => {}
         Access::FromLink(rest) => {
             let location = if rest.is_empty() { path.clone() } else { format!("{path}?{rest}") };
+            // The cookie is set as the browser is sent on, so never send it off the board: a
+            // link to `//host/?token=…` would set the cookie and then leave for that host.
+            let location = if public::own_target(&location) { location } else { "/".to_string() };
             let mut response = respond(StatusCode::SEE_OTHER, "text/plain", "");
             let cookie = format!("{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000", board.token);
             let headers = response.headers_mut();
@@ -381,97 +414,85 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, "/api/topology" | "/api/system") => topology(&board).await,
         (&Method::GET, "/api/chat") => {
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
-            let mut view = read_through(&board, move |reads, paths, settings| {
+            let view = read_through(&board, move |reads, paths, settings| {
                 planes::chat_view_shared(reads, paths, settings, limit)
             })
             .await;
-            view.live = board.hub.plane("chat");
-            json(&board, StatusCode::OK, &view)
+            answer(&board, view.map(|view| ChatView { live: board.hub.plane("chat"), ..view }))
         }
         (&Method::GET, "/api/principal") => {
-            let mut view =
+            let view =
                 read_planes(&board, |paths, settings| planes::principal_view(paths, settings, chrono::Utc::now()))
                     .await;
-            view.card.live = board.hub.plane("principal");
-            json(&board, StatusCode::OK, &view)
+            answer(
+                &board,
+                view.map(|mut view| {
+                    view.card.live = board.hub.plane("principal");
+                    view
+                }),
+            )
         }
         (&Method::GET, "/api/vault") => match param(&query, "path") {
             Some(path) => {
                 let secrets = board.secrets();
                 let note = read_planes(&board, move |paths, _| planes::vault_note(paths, &path, &secrets)).await;
-                match note {
-                    Some(note) => json(&board, StatusCode::OK, &note),
-                    None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such note" })),
-                }
+                found(&board, note, "no such note")
             }
-            None => json(
+            None => answer(
                 &board,
-                StatusCode::OK,
-                &read_planes(&board, |paths, _| planes::vault_view(paths, &Ledger::new(paths.ledger()).load())).await,
+                read_planes(&board, |paths, _| planes::vault_view(paths, &Ledger::new(paths.ledger()).load())).await,
             ),
         },
         (&Method::GET, _) if path.starts_with("/api/activation/") => {
-            let id = decode(&path["/api/activation/".len()..]);
-            match read_planes(&board, move |paths, _| planes::activation_detail(paths, &id)).await {
-                Some(detail) => json(&board, StatusCode::OK, &detail),
-                None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such activation" })),
-            }
+            let id = decode_path(&path["/api/activation/".len()..]);
+            let detail = read_planes(&board, move |paths, _| planes::activation_detail(paths, &id)).await;
+            found(&board, detail, "no such activation")
         }
         (&Method::GET, "/api/traces") => {
             let ask = super::traces::TraceQuery::from_query(&query);
             let live = flights(&board);
-            json(
+            answer(
                 &board,
-                StatusCode::OK,
-                &read_through(&board, move |reads, paths, settings| {
+                read_through(&board, move |reads, paths, settings| {
                     super::traces::list(reads, paths, settings, &ask, &live)
                 })
                 .await,
             )
         }
         (&Method::GET, _) if path.starts_with("/api/trace/") => {
-            let id = decode(&path["/api/trace/".len()..]);
+            let id = decode_path(&path["/api/trace/".len()..]);
             let live = flights(&board);
-            match read_through(&board, move |reads, paths, settings| {
+            let detail = read_through(&board, move |reads, paths, settings| {
                 super::traces::detail(reads, paths, settings, &id, &live)
             })
-            .await
-            {
-                Some(detail) => json(&board, StatusCode::OK, &detail),
-                None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such trace" })),
-            }
+            .await;
+            found(&board, detail, "no such trace")
         }
         (&Method::GET, "/api/telemetry") => {
             let days = param(&query, "days").and_then(|n| n.parse().ok()).unwrap_or(7u32).clamp(1, 30);
             let dropped: u64 = board.hub.processes().iter().map(|process| process.dropped).sum();
-            json(
+            answer(
                 &board,
-                StatusCode::OK,
-                &read_through(&board, move |reads, paths, settings| {
+                read_through(&board, move |reads, paths, settings| {
                     super::telemetry::build(reads, paths, settings, days, dropped, chrono::Utc::now())
                 })
                 .await,
             )
         }
-        (&Method::GET, "/api/schedules") => json(
-            &board,
-            StatusCode::OK,
-            &read_planes(&board, |paths, _| super::brain::schedules(paths, chrono::Utc::now())).await,
-        ),
+        (&Method::GET, "/api/schedules") => {
+            answer(&board, read_planes(&board, |paths, _| super::brain::schedules(paths, chrono::Utc::now())).await)
+        }
         (&Method::GET, _) if path.starts_with("/api/brain/") => {
             brain(&board, &path["/api/brain/".len()..], &query).await
         }
         (&Method::GET, "/api/settings") => {
-            json(&board, StatusCode::OK, &read_planes(&board, |paths, _| super::settings::view(paths)).await)
+            answer(&board, read_planes(&board, |paths, _| super::settings::view(paths)).await)
         }
         (&Method::GET, "/api/live") => live(&board, &query, session),
         (&Method::POST, "/api/action") => act(&board, request).await,
         (&Method::GET, _) if path.starts_with("/api/task/") => {
-            let id = decode(&path["/api/task/".len()..]);
-            match story(&board, id).await {
-                Some(detail) => json(&board, StatusCode::OK, &detail),
-                None => json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "no such task" })),
-            }
+            let id = decode_path(&path["/api/task/".len()..]);
+            found(&board, story(&board, id).await, "no such task")
         }
         (_, _) if path.starts_with("/api/") => {
             json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" }))
@@ -485,6 +506,15 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             }
         }
         _ => respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", ""),
+    }
+}
+
+/// What was read, a 404 saying `missing` when there is no such thing, or a 500 when the read failed.
+fn found(board: &Board, read: Result<Option<impl Serialize>, Failed>, missing: &str) -> Response<Body> {
+    match read {
+        Ok(Some(value)) => json(board, StatusCode::OK, &value),
+        Ok(None) => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": missing })),
+        Err(Failed) => failed(),
     }
 }
 
@@ -506,8 +536,8 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
         records::activity(&tasks, &records, &oldest, &filter, ledger::process_alive, 400)
     })
     .await
-    .unwrap_or_default();
-    json(board, StatusCode::OK, &rows)
+    .map_err(|_| Failed);
+    answer(board, rows)
 }
 
 /// What every plane and task's run is writing now, for the traces still in flight.
@@ -523,53 +553,51 @@ pub(super) fn flights(board: &Board) -> Vec<nypi_board_proto::PlaneLive> {
 async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
     let now = chrono::Utc::now();
     match part {
-        "summary" => json(
-            board,
-            StatusCode::OK,
-            &read_planes(board, move |paths, settings| super::brain::summary(paths, settings, now)).await,
-        ),
+        "summary" => {
+            answer(board, read_planes(board, move |paths, settings| super::brain::summary(paths, settings, now)).await)
+        }
         "memories" => {
             let ask = super::brain::MemoryQuery::from_query(query);
-            json(board, StatusCode::OK, &read_planes(board, move |paths, _| super::brain::memories(paths, &ask)).await)
+            answer(board, read_planes(board, move |paths, _| super::brain::memories(paths, &ask)).await)
         }
-        "portrait" => json(board, StatusCode::OK, &read_planes(board, |paths, _| super::brain::portrait(paths)).await),
-        "self" => json(board, StatusCode::OK, &read_planes(board, super::brain::self_view).await),
-        "dmn" => json(
-            board,
-            StatusCode::OK,
-            &read_planes(board, move |paths, settings| super::brain::dmn(paths, settings, now)).await,
-        ),
-        "assets" => json(board, StatusCode::OK, &read_planes(board, |paths, _| super::brain::assets(paths)).await),
+        "portrait" => answer(board, read_planes(board, |paths, _| super::brain::portrait(paths)).await),
+        "self" => answer(board, read_planes(board, super::brain::self_view).await),
+        "dmn" => {
+            answer(board, read_planes(board, move |paths, settings| super::brain::dmn(paths, settings, now)).await)
+        }
+        "assets" => answer(board, read_planes(board, |paths, _| super::brain::assets(paths)).await),
         _ => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" })),
     }
 }
 
-/// Read what the planes keep through the board's read model, off the async threads.
-async fn read_through<T: Default + Send + 'static>(
+/// Read what the planes keep through the board's read model, off the async threads; `Failed`
+/// when the read panicked.
+async fn read_through<T: Send + 'static>(
     board: &Arc<Board>,
     read: impl FnOnce(&nypi_core::read_model::ReadCache, &Paths, &nypi_core::config::Settings) -> T + Send + 'static,
-) -> T {
+) -> Result<T, Failed> {
     let (paths, reads) = (board.paths.clone(), board.reads.clone());
     tokio::task::spawn_blocking(move || {
         let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
         read(&reads, &paths, &settings)
     })
     .await
-    .unwrap_or_default()
+    .map_err(|_| Failed)
 }
 
-/// Read what the planes keep, off the async threads: it is files on disk.
-async fn read_planes<T: Default + Send + 'static>(
+/// Read what the planes keep, off the async threads: it is files on disk. `Failed` when the
+/// read panicked.
+async fn read_planes<T: Send + 'static>(
     board: &Arc<Board>,
     read: impl FnOnce(&Paths, &nypi_core::config::Settings) -> T + Send + 'static,
-) -> T {
+) -> Result<T, Failed> {
     let paths = board.paths.clone();
     tokio::task::spawn_blocking(move || {
         let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
         read(&paths, &settings)
     })
     .await
-    .unwrap_or_default()
+    .map_err(|_| Failed)
 }
 
 /// The program as a map, with every module's state as of now.
@@ -579,20 +607,21 @@ async fn topology(board: &Arc<Board>) -> Response<Body> {
         super::topology::build(&super::topology::gather(&shared, chrono::Utc::now()))
     })
     .await
-    .unwrap_or_default();
-    json(board, StatusCode::OK, &map)
+    .map_err(|_| Failed);
+    answer(board, map)
 }
 
 /// A task's story, with the connected process that runs it now.
-async fn story(board: &Arc<Board>, id: String) -> Option<nypi_board_proto::TaskDetail> {
+async fn story(board: &Arc<Board>, id: String) -> Result<Option<nypi_board_proto::TaskDetail>, Failed> {
     let (paths, reads) = (board.paths.clone(), board.reads.clone());
     let live = board.hub.running(&id);
     let secrets = board.secrets();
-    let mut detail = tokio::task::spawn_blocking(move || kept_story(&reads, &paths, &id, &secrets)).await.ok()??;
+    let kept = tokio::task::spawn_blocking(move || kept_story(&reads, &paths, &id, &secrets)).await;
+    let Some(mut detail) = kept.map_err(|_| Failed)? else { return Ok(None) };
     // Its reply under way, as far as it was written (decision D101).
     detail.flight = live.as_deref().and_then(|process| board.hub.flight(process));
     detail.live = live;
-    Some(detail)
+    Ok(Some(detail))
 }
 
 /// A task's story, built once for each state of what it is read from and shared by every page
@@ -731,19 +760,40 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         }
         Action::Refuse { code } => join_answer(board, &code, nypi_hub::pairing::JoinAnswer::Refuse),
         Action::SetModel { key, model } => {
-            read_planes(board, move |paths, _| super::settings::set_model(paths, &key, model.as_deref())).await
+            return acted(
+                board,
+                read_planes(board, move |paths, _| super::settings::set_model(paths, &key, model.as_deref())).await,
+            );
         }
         Action::SetThinking { key, level } => {
-            read_planes(board, move |paths, _| super::settings::set_thinking(paths, &key, &level)).await
+            return acted(
+                board,
+                read_planes(board, move |paths, _| super::settings::set_thinking(paths, &key, &level)).await,
+            );
         }
         Action::SavePrompt { name, text } => {
-            read_planes(board, move |paths, _| super::settings::save_prompt(paths, &name, &text)).await
+            return acted(
+                board,
+                read_planes(board, move |paths, _| super::settings::save_prompt(paths, &name, &text)).await,
+            );
         }
         Action::ResetPrompt { name } => {
-            read_planes(board, move |paths, _| super::settings::reset_prompt(paths, &name)).await
+            return acted(board, read_planes(board, move |paths, _| super::settings::reset_prompt(paths, &name)).await);
         }
     };
     json(board, StatusCode::OK, &outcome)
+}
+
+/// An action's answer; when the change failed inside, a 500 that says so, never a silent "done".
+fn acted(board: &Board, outcome: Result<ActionResult, Failed>) -> Response<Body> {
+    match outcome {
+        Ok(outcome) => json(board, StatusCode::OK, &outcome),
+        Err(Failed) => json(
+            board,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ActionResult { ok: false, message: "The board failed while doing that; nothing may have changed.".into() },
+        ),
+    }
 }
 
 /// Say `text` to Lucia as the user, in the hub's conversation (decision D86): the board is
@@ -784,7 +834,9 @@ impl Drop for Watching {
     }
 }
 
-fn event(board: &Board, event: &LiveEvent) -> Bytes {
+/// One server-sent event, scrubbed whole (`Board::scrub`); None when it cannot be written as JSON,
+/// so a broken event is left out rather than sent empty.
+fn event(board: &Board, event: &LiveEvent) -> Option<Bytes> {
     let name = match event {
         LiveEvent::Now { .. } => "now",
         LiveEvent::Task { .. } => "task",
@@ -797,8 +849,9 @@ fn event(board: &Board, event: &LiveEvent) -> Bytes {
         LiveEvent::PlaneEnd { .. } => "planeEnd",
         LiveEvent::Traces { .. } => "traces",
     };
-    let data = board.scrub(&serde_json::to_string(event).unwrap_or_default());
-    Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
+    // JSON text holds no raw newline (one in a string is written `\n`), so it is one `data:` line.
+    let data = board.scrub(event).ok()?;
+    Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
 }
 
 /// The user's answer to a join request, given on the board (decision D93).
@@ -824,8 +877,12 @@ fn join_answer(board: &Board, code: &str, answer: nypi_hub::pairing::JoinAnswer)
 /// activation's story as it grows, with the Principal's stack (decision D86); with `traces=1`
 /// the traces that changed (decision D122). What a plane writes reaches it at once, by the hint
 /// its process sends (`Change::Committed`); a look at the logs every `Board::look` finds what
-/// was written without one. While it is open, it is one of the board's viewers (decision D104).
+/// was written without one. While it is open, it is one of the board's viewers (decision D104),
+/// unless it says `passive=1`: then it brings the same events and counts as no one reading, so
+/// the hub still sends its notices (Telegram, the outbox) while the only pages open are out of
+/// sight (a hidden tab, NyPi.app's menu-bar item or closed window).
 fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Body> {
+    let passive = param(query, "passive").is_some_and(|value| value != "0");
     let watch = param(query, "watch");
     let task = param(query, "task");
     let chat = param(query, "chat").is_some();
@@ -835,7 +892,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
     let board = board.clone();
     tokio::spawn(async move {
         // Counted until the page closes, so the hub sends no notice of what is read here (D104).
-        let _viewer = board.hub.viewer();
+        let _viewer = (!passive).then(|| board.hub.viewer());
         let everyone = watch.as_deref() == Some("*");
         let process = watch.filter(|w| w != "*");
         let _watching = (process.is_some() || everyone).then(|| {
@@ -854,7 +911,9 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         let mut now = board.now.subscribe();
         let mut changes = board.hub.subscribe();
         let current = LiveEvent::Now { now: (**now.borrow_and_update()).clone() };
-        if tx.send(event(&board, &current)).await.is_err() {
+        if let Some(first) = event(&board, &current)
+            && tx.send(first).await.is_err()
+        {
             return;
         }
         // What is being written now, whole, so a page opened mid-turn misses nothing; the
@@ -867,7 +926,9 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         };
         let flying = ["chat", "principal"].into_iter().filter_map(|plane| board.hub.plane(plane)).chain(workers);
         for live in flying {
-            if tx.send(event(&board, &LiveEvent::Plane { live })).await.is_err() {
+            if let Some(flight) = event(&board, &LiveEvent::Plane { live })
+                && tx.send(flight).await.is_err()
+            {
                 return;
             }
         }
@@ -889,7 +950,10 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             }
             files
         };
-        let mut seen: Vec<Option<(u64, std::time::SystemTime)>> = vec![None; watched.len()];
+        // None until the first look, which always sends what the stream shows: a home with no
+        // `chat/turns.jsonl` yet has the same fingerprint as "not looked at" (None), and a page
+        // never sent chat's empty view waits on it for good.
+        let mut seen: Option<Vec<Option<(u64, std::time::SystemTime)>>> = None;
         let follows = |plane: &str, id: &str| plane != "worker" || everyone || process.as_deref() == Some(id);
         // Whether a plane's record is one this stream shows.
         let shows = |log: CommittedLog, ids: &[String]| match log {
@@ -930,12 +994,12 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                         break;
                     }
                     let now = (**now.borrow_and_update()).clone();
-                    Some(event(&board, &LiveEvent::Now { now }))
+                    event(&board, &LiveEvent::Now { now })
                 }
                 change = changes.recv() => {
                     match change {
                         Ok(Change::Delta { process: from, text }) if process.as_deref() == Some(from.as_str()) => {
-                            Some(event(&board, &LiveEvent::Delta { process: from, text }))
+                            event(&board, &LiveEvent::Delta { process: from, text })
                         }
                         Ok(Change::Story { process: from }) if task.is_some() && story_due.is_none() => {
                             let runs = task.as_deref().and_then(|t| board.hub.running(t));
@@ -962,10 +1026,10 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                         // the chat page, and the activation being written (decision D88); a
                         // task's run only to a stream that watches its process (decision D101).
                         Ok(Change::Plane(live)) if follows(&live.plane, &live.id) => {
-                            Some(event(&board, &LiveEvent::Plane { live }))
+                            event(&board, &LiveEvent::Plane { live })
                         }
                         Ok(Change::Flight(change)) if follows(change.of().0, change.of().1) => {
-                            Some(event(&board, &flight_event(change)))
+                            event(&board, &flight_event(change))
                         }
                         // Hints may be among what was missed: look at the logs.
                         Err(broadcast::error::RecvError::Lagged(_)) if !watched.is_empty() => {
@@ -977,14 +1041,14 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                     }
                 }
                 update = traced => match update {
-                    Ok(update) => Some(event(&board, &LiveEvent::Traces {
+                    Ok(update) => event(&board, &LiveEvent::Traces {
                         traces: update.traces.clone(),
                         removed: update.removed.clone(),
                         resync: false,
-                    })),
+                    }),
                     // Some went by unsent: the page reads the list again.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        Some(event(&board, &LiveEvent::Traces { traces: Vec::new(), removed: Vec::new(), resync: true }))
+                        event(&board, &LiveEvent::Traces { traces: Vec::new(), removed: Vec::new(), resync: true })
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         traces = None;
@@ -994,27 +1058,35 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 _ = story_wait => {
                     story_due = None;
                     match task.clone() {
-                        Some(id) => story(&board, id).await.map(|task| event(&board, &LiveEvent::Task { task: Box::new(task) })),
+                        Some(id) => match story(&board, id).await {
+                            Ok(Some(task)) => event(&board, &LiveEvent::Task { task: Box::new(task) }),
+                            Ok(None) | Err(Failed) => None,
+                        },
                         None => None,
                     }
                 }
                 _ = planes_wait => {
                     planes_due = None;
                     let now: Vec<_> = watched.iter().map(|file| fingerprint(file)).collect();
-                    if now == seen {
+                    if seen.as_ref() == Some(&now) {
                         None
                     } else {
-                        seen = now;
-                        planes_event(&board, chat, activation.clone()).await
+                        // A read that failed is tried again at the next look.
+                        let read = planes_event(&board, chat, activation.clone()).await;
+                        seen = read.is_ok().then_some(now);
+                        read.unwrap_or_default()
                     }
                 }
+                // Its first tick comes at once: the stream's first view of what it shows.
                 _ = planes_look.tick(), if !watched.is_empty() => {
                     let now: Vec<_> = watched.iter().map(|file| fingerprint(file)).collect();
-                    if now == seen {
+                    if seen.as_ref() == Some(&now) {
                         None
                     } else {
-                        seen = now;
-                        planes_event(&board, chat, activation.clone()).await
+                        // A read that failed is tried again at the next look.
+                        let read = planes_event(&board, chat, activation.clone()).await;
+                        seen = read.is_ok().then_some(now);
+                        read.unwrap_or_default()
                     }
                 }
                 _ = keepalive.tick() => Some(Bytes::from_static(b": still here\n\n")),
@@ -1053,11 +1125,11 @@ fn flight_event(change: FlightChange) -> LiveEvent {
     }
 }
 
-/// What changed in the planes a viewer follows, as stream events.
-async fn planes_event(board: &Arc<Board>, chat: bool, activation: Option<String>) -> Option<Bytes> {
+/// What changed in the planes a viewer follows, as stream events; `Failed` when the read did.
+async fn planes_event(board: &Arc<Board>, chat: bool, activation: Option<String>) -> Result<Option<Bytes>, Failed> {
     let live = board.hub.plane("principal");
     let chat_live = board.hub.plane("chat");
-    let events = read_through(board, move |reads, paths, settings| {
+    let read = read_through(board, move |reads, paths, settings| {
         let mut events = Vec::new();
         if chat {
             let view =
@@ -1072,8 +1144,8 @@ async fn planes_event(board: &Arc<Board>, chat: bool, activation: Option<String>
         events
     })
     .await;
-    let bytes: Vec<Bytes> = events.iter().map(|live| event(board, live)).collect();
-    (!bytes.is_empty()).then(|| Bytes::from(bytes.concat()))
+    let bytes: Vec<Bytes> = read?.iter().filter_map(|live| event(board, live)).collect();
+    Ok((!bytes.is_empty()).then(|| Bytes::from(bytes.concat())))
 }
 
 #[cfg(test)]
@@ -1119,6 +1191,53 @@ mod tests {
         assert_eq!(again.report.as_deref(), Some("It is written.\n"));
         assert_eq!(super::kept_story(&reads, &two.paths, "t-1", &secrets).unwrap().report, None);
         assert_eq!(reads.stats().views_built, 3, "built again only when its workspace changed");
+    }
+
+    /// `+` is a space in a query or a form only: in a path it is itself, so `/api/task/t+1` asks
+    /// for task `t+1`.
+    #[test]
+    fn a_plus_is_a_space_in_a_query_only() {
+        assert_eq!(super::decode_path("t+1%20x"), "t+1 x");
+        assert_eq!(super::decode("a+b%2Bc"), "a b+c");
+        assert_eq!(
+            super::pairs("q=two+words&id=t%2B1"),
+            [("q".into(), "two words".into()), ("id".into(), "t+1".into())]
+        );
+    }
+
+    /// A board on a fresh home, for what its answers look like.
+    fn bare_board() -> (tempfile::TempDir, std::sync::Arc<super::Board>) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = nypi_core::config::Paths { home: home.path().to_path_buf() };
+        let board = super::Board::new(paths, super::super::Host::bare(), "0123456789abcdef0123456789abcdef".into());
+        (home, board)
+    }
+
+    async fn body_of(response: hyper::Response<super::Body>) -> String {
+        use http_body_util::BodyExt;
+        String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    /// The board failing inside (a read that panicked, a value it cannot write as JSON) answers a
+    /// 500, never a 200 with an empty view the page would show as "nothing there".
+    #[tokio::test]
+    async fn a_failure_inside_is_a_500_not_an_empty_answer() {
+        use hyper::StatusCode;
+        let (_home, board) = bare_board();
+        // A map keyed by something other than text cannot be JSON.
+        let unwritable: std::collections::HashMap<(u8, u8), u8> = [((1, 2), 3)].into();
+        let response = super::json(&board, StatusCode::OK, &unwritable);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let panicked = super::read_planes(&board, |_, _| -> Vec<String> { panic!("a read went wrong") }).await;
+        let response = super::answer(&board, panicked);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body_of(response).await.contains("failed"));
+        let response = super::acted(&board, Err(super::Failed));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let result: nypi_board_proto::ActionResult = serde_json::from_str(&body_of(response).await).unwrap();
+        assert!(!result.ok, "a change that failed is never reported done");
+        let fine = super::answer(&board, super::read_planes(&board, |_, _| vec!["kept"]).await);
+        assert_eq!((fine.status(), body_of(fine).await.as_str()), (StatusCode::OK, r#"["kept"]"#));
     }
 
     #[test]

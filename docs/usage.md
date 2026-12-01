@@ -30,7 +30,8 @@ git config core.hooksPath scripts/githooks
 | `audit/` | append-only Inspector log, one file per day | Inspector only |
 | `telegram.json` | paired Telegram chat IDs | Inspector only (written by pairing) |
 
-Project-level overrides: `.nypi/settings.json` and `.nypi/skills/` in the working directory. Context files
+Project-level overrides: `.nypi/settings.json` (only the keys listed under [Project trust](#project-trust)) and
+`.nypi/skills/` in the working directory. Context files
 (`AGENTS.md`, or `CLAUDE.md` when there is no `AGENTS.md`) are loaded from every directory from `/` down to the
 working directory.
 
@@ -259,8 +260,17 @@ and command tools get the variables their own `env` names.
 A project can carry its own NyPi configuration: `.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, and
 `.agents/skills`. Because settings can add programs as tools and start MCP servers, NyPi loads these only from
 folders you trust. The first time you start NyPi in a terminal in such a folder it asks; started any other way
-(print mode, Telegram, a schedule), it leaves the configuration out and tells you. Even a trusted folder never changes your
-approvals, the approval reviewer's limits, or the coding agents (see [Approvals](#approvals)).
+(print mode, Telegram, a schedule), it leaves the configuration out and tells you.
+
+Even a trusted folder's `.nypi/settings.json` sets only these: the model and thinking level (`defaultModel`,
+`defaultThinking`, `enabledModels`), how a run goes (`compaction`, `retry`, `steeringMode`, `followUpMode`,
+`maxContinuations`, `stuckMinutes`, `enforceStatusLine`), `skillPaths` and `appendSystemPrompt`, its own
+`commandTools` and `mcpServers`, more approval questions (`approval.tools`, `approval.commands`, added to yours), and
+the task pool's `tasks.maxConcurrent`, `maxReviewRounds`, `requireReport`, and `batchHoldSeconds`. A command tool or
+MCP server named like one of yours, or one whose `env` or `headers` name `${NAME}`, is left out. Everything else (the
+sandbox, approvals and the approval reviewer, trusted credentials, env files, the task runner and coding agents,
+memory and notice endpoints, the hub, relay, board, channels, and updates) comes from your own
+`~/.nypi/settings.json` only; NyPi warns once, naming what the folder tried to set (see [Approvals](#approvals)).
 
 ```bash
 nypi trust
@@ -1326,7 +1336,8 @@ act on the hub's stores: they run on the hub and print here, with the hub's exit
 asks for the value here, unseen, and the hub stores it; it is never printed or logged. `nypi rate` asks here, one
 task at a time. What would start a run (`goals review`, `specialists run`, `schedule tick`, `dmn run`, `tasks resume`,
 a benchmark run) runs on the hub only; `status`, `node`, `relay`, `hub here`, `models`, `trust`, and `eval` are about
-the machine they run on. On an exec-only machine the hub's commands are refused.
+the machine they run on. A run's flags (`--no-session`, `--all`, `--model`, a prompt, …) are refused on these
+commands, wherever they are written on the line. On an exec-only machine the hub's commands are refused.
 
 **Talking from a node.** On a personal node, plain `nypi` (and `send`, `attach`) talks to the hub's conversation, and
 what you ask from a folder there is done in that folder on that machine. On an exec-only node it says so;

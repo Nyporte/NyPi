@@ -537,6 +537,16 @@ async fn link(relay: Arc<Relay>, head: Head, read: BufReader<OwnedReadHalf>, mut
     );
 }
 
+/// Send `bytes` as binary frames of at most `ws::PIECE` each. The hub reads a board connection
+/// as a byte stream, so pieces lose nothing; one frame would not do, since a request head and a
+/// body of `MAX_BODY` together pass `ws::MAX_MESSAGE`, which the hub's reader refuses.
+async fn send_in_pieces<W: tokio::io::AsyncWrite + Unpin>(to: &mut ws::Writer<W>, bytes: &[u8]) -> std::io::Result<()> {
+    for piece in bytes.chunks(ws::PIECE) {
+        to.send(&Message::Binary(piece.to_vec())).await?;
+    }
+    Ok(())
+}
+
 const NO_HUB: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>NyPi</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>The hub is not here</h1><p>No NyPi hub is registered at this entry right now. If it is yours, start it with <code>nypi hub up</code>.</p>";
 
 /// A browser's request for the board: passed to the hub with the browser's address, the answer
@@ -577,7 +587,7 @@ async fn board(
         &[("Connection", "close"), (CLIENT_HEADER, &address)],
     );
     request.extend_from_slice(&body);
-    if hub_writer.send(&Message::Binary(request)).await.is_err() {
+    if send_in_pieces(&mut hub_writer, &request).await.is_err() {
         return;
     }
     let mut pace = Pace::new(relay.bytes_per_second());
@@ -651,5 +661,30 @@ mod tests {
 
         let (_home, plain) = relay(RelaySettings { trust_proxy: false, ..Default::default() });
         assert_eq!(plain.client(&cloudflare, local), ip("127.0.0.1"));
+    }
+
+    /// A request with a body of `MAX_BODY` and its head is larger than one message the hub's
+    /// reader takes; in pieces, every frame is within it and the hub's stream reads it whole.
+    #[tokio::test]
+    async fn a_request_as_large_as_the_relay_takes_reaches_the_hub_whole() {
+        use tokio::io::AsyncReadExt;
+        let mut request = head(&[("Content-Length", &MAX_BODY.to_string())]).request_bytes(&[], &[]);
+        request.extend((0..MAX_BODY).map(|n| (n % 251) as u8));
+        assert!(request.len() > ws::MAX_MESSAGE, "one frame would be refused");
+        let (relay_side, hub_side) = tokio::io::duplex(1 << 16);
+        let (hub_read, hub_write) = tokio::io::split(hub_side);
+        let (_unused, relay_write) = tokio::io::split(relay_side);
+        let mut hub_stream = ws::into_stream(ws::Reader::new(hub_read), ws::Writer::new(hub_write, false));
+        let sent = request.clone();
+        let sending = tokio::spawn(async move {
+            let mut writer = ws::Writer::new(relay_write, true);
+            send_in_pieces(&mut writer, &sent).await.unwrap();
+            writer.send(&Message::Close).await.unwrap();
+        });
+        let mut got = Vec::new();
+        hub_stream.read_to_end(&mut got).await.unwrap();
+        sending.await.unwrap();
+        assert_eq!(got.len(), request.len());
+        assert!(got == request, "the request arrives byte for byte");
     }
 }

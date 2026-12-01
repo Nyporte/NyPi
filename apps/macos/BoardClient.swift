@@ -1,14 +1,23 @@
 // NyPi.app's link to the local board (decision D103): the board's CSRF value (`/api/hello`), the
 // actions a notification's buttons send (`POST /api/action`, `BoardAction` in BoardWire.swift),
-// and the live stream (`/api/live?chat=1`, server-sent events) that tells the app what waits on
-// the user. The app authenticates as the board's own page does after its link was
+// and the live stream (`/api/live?chat=1&passive=1`, server-sent events) that tells the app what
+// waits on the user. The app authenticates as the board's own page does after its link was
 // opened: with the `nypi_board` cookie, whose value is the token in `run/board.token`.
+//
+// The app's stream is passive: it follows the board from the menu bar, where nobody reads, so it
+// must not count as a viewer. A counted viewer tells the hub the user is watching, and the hub
+// then holds back what it would send to Telegram, a webhook, or the outbox.
 import Foundation
 
 final class BoardClient {
     let address: BoardAddress
-    private var csrf: String?
     private let session: URLSession
+    /// Guards `csrf` and `invalidated`: sends run on the main queue and finish on the session's.
+    private let lock = NSLock()
+    private var csrf: String?
+    /// After `invalidate()` the session takes no new task (it would raise), so a send still
+    /// under way when the board's address changed ends with an answer instead.
+    private var invalidated = false
 
     init(address: BoardAddress) {
         self.address = address
@@ -19,6 +28,15 @@ final class BoardClient {
         session = URLSession(configuration: configuration)
     }
 
+    /// Let what is under way finish and release the session; the client takes nothing more.
+    func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return }
+        invalidated = true
+        session.finishTasksAndInvalidate()
+    }
+
     func request(_ path: String, method: String = "GET") -> URLRequest? {
         guard let url = address.url(path) else { return nil }
         var request = URLRequest(url: url)
@@ -27,21 +45,36 @@ final class BoardClient {
         return request
     }
 
+    private var storedCsrf: String? {
+        get { lock.lock(); defer { lock.unlock() }; return csrf }
+        set { lock.lock(); defer { lock.unlock() }; csrf = newValue }
+    }
+
+    /// Start `request` unless the client was invalidated; false when it was not started.
+    private func start(_ request: URLRequest, _ done: @escaping (Data?, URLResponse?, Error?) -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return false }
+        session.dataTask(with: request, completionHandler: done).resume()
+        return true
+    }
+
     private func hello(_ done: @escaping (String?) -> Void) {
         guard let request = request("/api/hello") else { return done(nil) }
-        session.dataTask(with: request) { data, _, _ in
+        let started = start(request) { data, _, _ in
             let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
             done(body?["csrf"] as? String)
-        }.resume()
+        }
+        if !started { done(nil) }
     }
 
     /// Send `action`; `done` gets whether the board did it and what it said, on the main queue.
     func send(_ action: BoardAction, retried: Bool = false, done: @escaping (Bool, String) -> Void) {
         let finish = { (ok: Bool, message: String) in DispatchQueue.main.async { done(ok, message) } }
-        guard let csrf else {
+        guard let csrf = storedCsrf else {
             hello { value in
                 guard let value else { return finish(false, "The board did not answer.") }
-                self.csrf = value
+                self.storedCsrf = value
                 self.send(action, retried: retried, done: done)
             }
             return
@@ -53,28 +86,31 @@ final class BoardClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(csrf, forHTTPHeaderField: "x-board-csrf")
         request.httpBody = body
-        session.dataTask(with: request) { data, response, _ in
+        let started = start(request) { data, response, _ in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             // A board started again has a new CSRF value: asked once more.
             if status == 403 && !retried {
-                self.csrf = nil
+                self.storedCsrf = nil
                 self.send(action, retried: true, done: done)
                 return
             }
             let result = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
             finish(result?["ok"] as? Bool ?? false, result?["message"] as? String ?? "The board answered \(status).")
-        }.resume()
+        }
+        if !started { finish(false, "The board changed while the answer was sent; try again.") }
     }
 }
 
-/// The board's live stream, read as server-sent events. `event` gets each event's name and its
-/// JSON on the main queue; `ended` is called once when the stream stops, for the caller to start
-/// another.
+/// The board's live stream, read as server-sent events, passive (it is never counted as a
+/// viewer). `event` gets each event's name and its JSON on the main queue; `ended` is called once
+/// when the stream stops by itself, for the caller to start another (not after `stop()`).
 final class LiveStream: NSObject, URLSessionDataDelegate {
     private var session: URLSession?
     private var buffer = Data()
     private let event: (String, [String: Any]) -> Void
     private let ended: () -> Void
+    /// Guards `finished`: `stop()` runs on the main queue, the session's callbacks on its own.
+    private let lock = NSLock()
     private var finished = false
 
     init(client: BoardClient, event: @escaping (String, [String: Any]) -> Void, ended: @escaping () -> Void) {
@@ -87,17 +123,31 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
         configuration.timeoutIntervalForResource = 7 * 24 * 3600
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        guard var request = client.request("/api/live?chat=1") else {
-            DispatchQueue.main.async(execute: ended)
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        self.session = session
+        guard var request = client.request("/api/live?chat=1&passive=1") else {
+            // The session holds its delegate (this stream) until it is invalidated.
+            session.invalidateAndCancel()
+            self.session = nil
+            if finish() { DispatchQueue.main.async(execute: ended) }
             return
         }
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        session?.dataTask(with: request).resume()
+        session.dataTask(with: request).resume()
     }
 
-    func stop() {
+    /// Mark the stream finished; true for the one caller that did it first.
+    private func finish() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
         finished = true
+        return true
+    }
+
+    /// Close the stream (on the main queue); `ended` is not called.
+    func stop() {
+        _ = finish()
         session?.invalidateAndCancel()
         session = nil
     }
@@ -137,8 +187,6 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // A session keeps its delegate until it is invalidated.
         session.finishTasksAndInvalidate()
-        guard !finished else { return }
-        finished = true
-        DispatchQueue.main.async(execute: ended)
+        if finish() { DispatchQueue.main.async(execute: ended) }
     }
 }

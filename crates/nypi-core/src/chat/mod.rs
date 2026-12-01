@@ -329,7 +329,7 @@ pub fn start(
     let (live_settings, models) = (runtime.live_settings(), runtime.registry.clone());
     let place = runtime.place().clone();
     // One scrubber for both planes, current with the store (decision D87).
-    let scrubber = Arc::new(nypi_vault::secrets::LiveScrubber::new(&paths.home));
+    let scrubber = crate::shared::live_scrubber(&paths.home);
     let focus: Arc<Mutex<Option<crate::place::Focus>>> = Arc::default();
     // What chat may read itself, and the Principal's stores, from the worker's own tools,
     // before they move with it.

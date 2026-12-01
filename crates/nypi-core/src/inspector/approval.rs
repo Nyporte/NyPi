@@ -410,7 +410,7 @@ mod tests {
 
     fn trail(home: &Path) -> (Trail, mpsc::UnboundedReceiver<Alert>) {
         let (alerts, raised) = mpsc::unbounded_channel();
-        (Trail::new(home.join("audit"), "s", alerts), raised)
+        (Trail::new(home.join("audit"), "s", alerts, crate::shared::live_scrubber(home)), raised)
     }
 
     fn review<'a>(origin: &'a ApprovalOrigin, arguments: &'a Value, cwd: &'a Path) -> Review<'a> {

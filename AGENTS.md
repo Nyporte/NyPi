@@ -87,7 +87,8 @@ never edit that tree.
   harness's, and keep the Principal's system prompt cache-stable (`principal.md`, `<portrait>`, `<self>`): what
   changes opens the activation. A user's, review, or schedule activation ends disposed of (a task, a store change,
   `stimulate_chat`, or `conclude_activation`); the one nudge is the whole enforcement. A process that runs for days
-  scrubs with a `LiveScrubber`, never a scrubber made once at start.
+  scrubs with a `LiveScrubber`, never a scrubber made once at start, taken from `nypi_core::shared::live_scrubber(home)`
+  (one per home, decision D124), never made with `LiveScrubber::new` outside `nypi-vault`.
 - Prompts and every string a model reads call the person "the user" (`{{user_ref}}` for the possessive), never "the
   owner" (decision D89). Prompt prose is plain and concrete: no jargon such as orthogonal, fan out, or gate.
 - An activation's context is four rings (decision D88): the system prompt, `<situational_radar>`, `<briefing_pack>`,
@@ -95,8 +96,9 @@ never edit that tree.
   vault's index only when free (`search_now`), no embedding, no network. Chat and the Principal report their step
   to the board through the process's board link (`PlaneReporter`); a new plane does the same.
 - The board shows the planes from what they keep on disk (decision D86): it reads, and acts only through the
-  actions in `nypi-board-proto`. Every answer of its API and event of its stream goes through `Board::scrub`; a new
-  endpoint must too. Text that streams in pieces (a reply to the board or to Telegram) is scrubbed with a
+  actions in `nypi-board-proto`. Every answer of its API and event of its stream goes through `Board::scrub`, which
+  scrubs the value before it is serialized; a new endpoint must too, and answers 500 when its read fails, never an
+  empty 200. Text put into the entry's HTML pages is scrubbed (`Board::scrub_text`), then HTML-escaped. Text that streams in pieces (a reply to the board or to Telegram) is scrubbed with a
   `StreamScrub` as it comes, since scrubbing each piece alone misses a secret split between two (decision D101); what
   a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn; a running
   command's `output_tail` is scrubbed whole before it is kept or sent. The board's page (decision D107) is mission
@@ -118,7 +120,9 @@ never edit that tree.
   reach a page as the summaries that changed (`LiveEvent::Traces`, scrubbed like every event); a view applies them in
   place (`lib/traceIndex.ts`) and reads the list again only on reconnect or `resync`, never on a key built from the
   planes' counters. What the user says on the board goes over the one connection the board keeps (`talk.rs`),
-  attached with `follows: false`, so it never counts as somebody reading. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
+  attached with `follows: false`, so it never counts as somebody reading. A live stream counts as the user watching
+  (and holds back notices elsewhere) unless it is opened with `passive=1` (decision D125): NyPi.app's menu-bar stream
+  always is, and the page's streams are while it is hidden. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
   chat's bubbles.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
@@ -151,8 +155,12 @@ never edit that tree.
   `check_external`), then the approval reviewer (`guardian.rs`), then the user. The reviewer may only let a call run
   (clean JSON, `allow`, risk at or under `maxAutoApproveRisk`, never above medium); every other outcome, its own errors
   included, goes to the user. It never runs on chat's reads (`allowed_unasked`). A question unanswered within
-  `approval.timeoutSeconds` is denied and closed everywhere. `USER_ONLY_SETTINGS` (approvals, the reviewer's limits,
-  `tasks.agy`, `tasks.acpAgents`) are never read from a project's settings.
+  `approval.timeoutSeconds` is denied and closed everywhere. A trusted folder's `.nypi/settings.json` sets only what
+  `PROJECT_SETTINGS` (an allowlist in `config.rs`, decision D125) names; a new setting is the user's own until it is
+  put there, and `USER_ONLY_SETTINGS` (approvals, the reviewer, trusted credentials, the sandbox, env files, the task
+  runner and coding agents, the hub, relay, board, channels, updates) lists what must never be. An approval is shown
+  and closed by its own id (`Approval::Asked`, `Approval::Closed`): never clear an interface's or the shell's open
+  approvals in bulk when a run settles, since a task beside it may still be asking.
 - A trusted folder on another device may set only what shapes a run there and cannot weaken the hub (decision D91,
   `Runtime::apply_trusted_settings`): the thinking level, compaction, retries, and tools added to the approval list.
   Never read the approval mode, env files, MCP servers, the sandbox, channels, the hub, the board, or command tools
@@ -185,7 +193,12 @@ never edit that tree.
   written only in process, through the `vault_*` tools, which check every path (`Vault::resolve`).
 - A secret's value never appears in a prompt, a tool result, the session, the audit log, or a `Debug` impl: the
   agent names it by handle (`cred://scope/name`), the harness uses it (`http_request`), and what comes back goes
-  through `SecretScrubber` first.
+  through `SecretScrubber` first. That is enforced where everything passes (decision D125): the Inspector's
+  `after_tool_call` scrubs every tool result, `AuditWriter::write` every record, and a `SessionStore` given the home's
+  scrubber (`scrub_with`) every entry. A record is scrubbed as a value (`scrub_value`, `scrub_json`) before it is
+  serialized, never by scrubbing its JSON text, where an escaped secret no longer matches. A tool that writes what
+  Lucia keeps (`memory`, `self_prompt`, `goals`, the vault, assets) or sends a request (`http_request`'s URL and body)
+  refuses a raw secret (`tools::raw_secret_refusal`, `find_secret_hit`).
 - A connection to a socket in `~/.nypi/run` speaks as the user (the hub takes tasks and approval answers there).
   Nothing the agent can call may connect to one: the sandbox denies it, and the hub refuses its own children.
 - What a machine's link may do is decided in one place, `daemon/remote.rs` (decisions D80, D93, D94), by the trust the
@@ -195,8 +208,11 @@ never edit that tree.
   the node protocol only; `talk` goes to the conversation for a personal machine only; `join` waits for the user's
   answer and never reaches the conversation or the Principal; `probe` gets the hub's epoch and nothing else. A `talk`
   link whose first line is an admin command (`HubCommand::Admin`, decision D96) runs one of the hub's commands for a
-  personal machine, only when `protocol::admin_allowed` names it, and never reaches the conversation; a new command
-  that may be carried goes on that allowlist, prints through `outln!`, and starts no run.
+  personal machine, only when `protocol::admin_allowed` names it and the parsed command passes `carried` in
+  `nypi-cli` (decision D125: `hub_use`, an exhaustive match over every command and subcommand, and none of a run's
+  flags), and never reaches the conversation; a new command that may be carried goes on both, prints through
+  `outln!` and `errln!`, reads no input of the hub's, and starts no run. Never judge a carried command by its argv's
+  positions.
 - Nothing of one user goes into a tracked file (decision D97): no personal domain, gateway name, address, home path,
   or credential, in code, tests, examples, or docs. Examples use RFC 2606 names (`nypi.example.com`,
   `api.example.com`) and neutral placeholders (`gateway`, `GATEWAY_API_KEY`). There is no built-in entry: a machine
@@ -275,5 +291,5 @@ cargo clippy --workspace --all-targets
 - Commit only when asked. Stage explicit paths.
 - The pre-commit hook (`scripts/githooks/pre-commit`) runs fmt, clippy with `-D warnings`, and the tests when Rust
   files are staged (the board's contract tests among them; `npm test` and `scripts/check-macos-contract.sh` are run
-  by hand when the page or NyPi.app changes). Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript
+  by hand when the page or NyPi.app changes, and CI runs both, with `npm run typecheck`). Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript
   checks no longer run.

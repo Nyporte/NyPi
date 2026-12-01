@@ -130,6 +130,10 @@ impl Tool for MemoryTool {
                 let Some(memory) = text("text") else {
                     return Ok(ToolOutput::error("remember needs the memory as `text`"));
                 };
+                let tag_texts = tags.iter().flatten().map(String::as_str);
+                if let Some(refused) = super::raw_secret_refusal("The memory", tag_texts.chain([memory.as_str()])) {
+                    return Ok(refused);
+                }
                 let normalized = memory.to_lowercase();
                 if let Some(existing) = self.store.load().into_iter().find(|m| m.text.to_lowercase() == normalized) {
                     return Ok(ToolOutput::text(format!("Already remembered as {}.", existing.id)));
@@ -169,6 +173,10 @@ impl Tool for MemoryTool {
                     return Ok(ToolOutput::error(format!("No memory {id}")));
                 };
                 let new_text = text("text");
+                let given = tags.iter().flatten().map(String::as_str).chain(new_text.as_deref());
+                if let Some(refused) = super::raw_secret_refusal("The memory", given) {
+                    return Ok(refused);
+                }
                 let (embedding, later) = if new_text.is_some() || tags.is_some() {
                     let text = new_text.as_deref().unwrap_or(&current.text);
                     let all_tags = tags.as_deref().unwrap_or(&current.tags);

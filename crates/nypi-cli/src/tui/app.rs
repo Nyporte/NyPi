@@ -418,9 +418,10 @@ impl App {
         }
     }
 
+    /// The questions still waiting stay: a task beside this run may have asked them, and each
+    /// goes by its own `approval_resolved`.
     fn settled(&mut self, record: &Value) {
         self.open_worker = None;
-        self.clear_approvals();
         let elapsed = self.task.take().map(|task| task.started.elapsed().as_secs());
         let took = elapsed.map(|s| format!(" · {s} s")).unwrap_or_default();
         if let Some(error) = record["error"].as_str() {
@@ -636,5 +637,20 @@ mod tests {
         let before = app.entries.len();
         app.on_record(&json!({ "type": "approval_resolved", "id": "approval-2", "approved": false }));
         assert_eq!((app.entries.len(), app.approval.is_none()), (before, true));
+    }
+
+    /// A task beside the main run asked: the main run settling leaves its question answerable,
+    /// and only the question's own close takes it away.
+    #[test]
+    fn a_run_settling_leaves_a_question_another_task_asked() {
+        let mut app = App::new("Lucia", None, "strong", true);
+        app.on_record(&json!({ "type": "approval_request", "id": "beside-1", "tool": "bash", "summary": "git push", "reason": "remote" }));
+        app.on_record(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "main run done" } }));
+        assert_eq!(
+            (app.waiting(), app.approval.as_ref().map(|a| a.id.as_str())),
+            (vec!["beside-1".to_string()], Some("beside-1"))
+        );
+        app.on_record(&json!({ "type": "approval_resolved", "id": "beside-1", "approved": true }));
+        assert!(app.waiting().is_empty() && app.approval.is_none());
     }
 }

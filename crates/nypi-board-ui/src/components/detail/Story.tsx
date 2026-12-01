@@ -6,7 +6,7 @@ import { ArrowUpRight } from "lucide-react";
 import { memo, useMemo } from "react";
 import { Link } from "react-router-dom";
 import type { StoryStep } from "@/api/types";
-import { clock, cost, shortModel, tokens } from "@/lib/format";
+import { clock, shortModel, usageLine } from "@/lib/format";
 import { stepRefs } from "@/lib/refs";
 import { Markdown } from "../Markdown";
 import { StatusTag } from "../ui";
@@ -51,7 +51,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
           {step.text && <Markdown text={step.text} variant="ui" />}
           {step.error && <p className="text-sm text-err">{step.error}</p>}
           <p className="num text-2xs text-ink-3">
-            <span className="font-mono">{shortModel(step.model)}</span> · {tokens(step.tokensIn)} in · {tokens(step.tokensOut)} out · {cost(step.cost)}
+            <span className="font-mono">{shortModel(step.model)}</span> · {usageLine(step.usage)}
           </p>
         </div>
       );

@@ -582,6 +582,27 @@ async fn sibling_tasks_for_one_goal_are_reviewed_in_one_pass() {
     let review = decisions.iter().find(|d| d.trigger_kind == "taskSettledBatch").expect("one review of both");
     assert_eq!(review.tasks_touched.len(), 2, "{review:?}");
     assert!(!decisions.iter().any(|d| d.trigger_kind == "taskSettled"), "{decisions:?}");
+    // What chat was told of the review names both tasks' ledger ids, so both reports open
+    // beneath it (decision D114), the one that joined the batch as well as the one that led it.
+    let told_of_shop = || {
+        std::fs::read_to_string(paths.chat_turns())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|turn| turn["stimulus"]["headline"] == "Shop")
+    };
+    let mut told = told_of_shop();
+    for _ in 0..100 {
+        if told.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        told = told_of_shop();
+    }
+    let told = told.expect("chat was told of the review");
+    let ids = told["stimulus"]["taskIds"].as_array().cloned().unwrap_or_default();
+    assert_eq!(ids.len(), 2, "{told}");
+    assert!(ids.iter().all(|id| id.as_str().is_some_and(|id| id.starts_with("t-"))), "{ids:?}");
 }
 
 /// A batch waits past its hold while a sibling is still getting on (decision D104): with a

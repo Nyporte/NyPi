@@ -781,7 +781,7 @@ impl TaskPool {
         if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&run.runner, &run.workspace, &self.0.vault)
             && !settlement.answer.trim().is_empty()
         {
-            let scrubber = nypi_vault::secrets::LiveScrubber::new(&self.0.own.paths().home);
+            let scrubber = crate::shared::live_scrubber(&self.0.own.paths().home);
             let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
             let _ = vault.write(&path, &scrubber.scrub(&settlement.answer), nypi_vault::vault::WriteMode::Replace);
         }

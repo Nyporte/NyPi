@@ -519,7 +519,8 @@ async fn a_page_opened_mid_turn_catches_up_and_then_streams() {
     let nypi_board_proto::LiveEvent::Plane { live } = first else { panic!("{first_plane}") };
     assert_eq!((live.text.as_str(), live.seq), ("Atlas renews ", 2));
     send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": false, "delta": "on 3 June." })).await;
-    read_until(&mut body, &mut seen, "on 3 June.").await;
+    // The piece itself, not chat's view, which the stream sends as it opens with the flight whole.
+    read_until(&mut body, &mut seen, "\"text\":\"on 3 June.\"").await;
     let delta = seen.split("event: planeDelta\ndata: ").nth(1).unwrap().split("\n\n").next().unwrap();
     let delta: nypi_board_proto::LiveEvent = serde_json::from_str(delta).unwrap();
     assert!(matches!(delta, nypi_board_proto::LiveEvent::PlaneDelta { seq: 3, thinking: false, .. }), "{delta:?}");
@@ -1212,4 +1213,148 @@ async fn without_a_hint_the_streams_find_what_was_written_at_their_own_look() {
     let read = events.until(Duration::from_secs(5), |read| told_of_turn(read, "c-10")).await;
     let read = read.expect("the turn and its trace, at the look");
     assert!(!serde_json::to_string(&read).unwrap().contains(DEPLOY_SECRET));
+}
+
+/// Item of decision D104: a page out of sight opens its stream with `passive=1`, which brings the
+/// same events and does not count as a viewer, so the hub is not kept from sending its notices
+/// (Telegram, the outbox) by a hidden tab or NyPi.app's menu-bar item; a stream without it does.
+/// A home with no `chat/turns.jsonl` yet gets chat's (empty) view at once all the same, so the
+/// page shows its welcome rather than waiting on a view that never comes.
+#[tokio::test]
+async fn a_passive_stream_brings_the_same_events_without_counting_as_a_viewer() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    // The streams' own look is ten minutes away: what comes, comes as they open.
+    let (board, client) = board_looking_every(home.path(), Duration::from_secs(600)).await;
+    assert!(!paths.chat_turns().exists(), "a fresh home");
+    let opened = |read: &[(String, Value)]| {
+        read.iter().any(|(name, _)| name == "now") && read.iter().any(|(name, _)| name == "chat")
+    };
+
+    let passive = client.get("/api/live?chat=1&watch=*&traces=1&passive=1").send().await.unwrap();
+    let mut passive = Events { stream: passive.bytes_stream(), buffer: String::new() };
+    let read = passive.until(Duration::from_secs(5), opened).await.expect("the home screen and chat's view");
+    let chat = read.iter().find(|(name, _)| name == "chat").map(|(_, data)| data["chat"].clone()).unwrap();
+    assert_eq!(chat["turns"], json!([]), "chat's empty view, not nothing");
+    assert_eq!(board.hub.viewers(), 0, "a passive stream is no one reading");
+
+    let active = client.get("/api/live?chat=1&watch=*&traces=1").send().await.unwrap();
+    let mut active = Events { stream: active.bytes_stream(), buffer: String::new() };
+    assert!(active.until(Duration::from_secs(5), opened).await.is_some(), "the same events");
+    assert_eq!(board.hub.viewers(), 1, "an active stream is somebody reading");
+
+    drop(active);
+    // The passive stream goes on bringing what changes: here, what chat is doing, as a process
+    // tells the board over its link. The closed stream finds it is closed as it tries to send it.
+    use tokio::io::AsyncWriteExt;
+    let mut process = tokio::net::UnixStream::connect(paths.board_socket()).await.unwrap();
+    let plane = json!({ "ch": "1", "op": "plane", "plane": "chat", "id": "p-1", "step": "Writing", "tail": "Atlas" });
+    process.write_all(format!("{plane}\n").as_bytes()).await.unwrap();
+    let told =
+        |read: &[(String, Value)]| read.iter().any(|(name, data)| name == "plane" && data["live"]["id"] == "p-1");
+    assert!(passive.until(Duration::from_secs(5), told).await.is_some(), "what a plane does reaches it");
+    for _ in 0..250 {
+        if board.hub.viewers() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(board.hub.viewers(), 0, "closed, the active one counts no more; the passive one never did");
+}
+
+/// Decision D86 with D101: every answer and event is scrubbed as a value, before it is written as
+/// JSON. A secret holding a newline, quotes, a backslash, and a tab is escaped in JSON text
+/// (`\n`, `\"`), where scrubbing the text would no longer find it.
+#[tokio::test]
+async fn a_secret_with_newlines_quotes_and_backslashes_never_leaves_the_board() {
+    const AWKWARD: &str = "line-one\nsk-\"quoted\"\\back\tslash-9f8e";
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (_board, client) = board_looking_every(home.path(), Duration::from_secs(600)).await;
+    let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://shop/awkward").unwrap(), AWKWARD).unwrap();
+    let turn = json!({ "turnId": "c-1", "at": chrono::Utc::now().to_rfc3339(), "origin": "userSay",
+        "userText": format!("Use {AWKWARD} for the shop"), "replyText": "On it." });
+    append_line(&paths.chat_turns(), &turn);
+    let escaped = serde_json::to_string(AWKWARD).unwrap();
+    let escaped = escaped.trim_matches('"');
+    let leaks = |text: &str| text.contains(AWKWARD) || text.contains(escaped) || text.contains("sk-\\\"quoted");
+
+    let body = client.get("/api/chat").send().await.unwrap().text().await.unwrap();
+    assert!(!leaks(&body), "{body}");
+    let view: nypi_board_proto::ChatView = serde_json::from_str(&body).expect("still JSON");
+    let said = view.turns[0].user_text.as_deref().unwrap();
+    assert_eq!(said, "Use [REDACTED:cred://shop/awkward] for the shop");
+
+    let live = client.get("/api/live?chat=1").send().await.unwrap();
+    let mut live = Events { stream: live.bytes_stream(), buffer: String::new() };
+    let read = live
+        .until(Duration::from_secs(5), |read| read.iter().any(|(name, _)| name == "chat"))
+        .await
+        .expect("chat's view as the stream opens");
+    let chat = &read.iter().find(|(name, _)| name == "chat").unwrap().1;
+    assert_eq!(chat["chat"]["turns"][0]["userText"], "Use [REDACTED:cred://shop/awkward] for the shop");
+    assert!(!leaks(&live.buffer) && !leaks(&serde_json::to_string(&read).unwrap()));
+}
+
+/// The token in a link sets the cookie and sends the browser on to where the link pointed, on
+/// this board only: a protocol-relative address (`//host/`) would leave for another host.
+#[tokio::test]
+async fn a_link_with_the_token_never_sends_the_browser_off_the_board() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let away = client.http.get(format!("{}//evil.example.com/x?token={TOKEN}", client.address)).send().await.unwrap();
+    assert_eq!(away.status(), 303);
+    assert_eq!(away.headers()["location"], "/");
+    assert!(away.headers()["set-cookie"].to_str().unwrap().starts_with("nypi_board="));
+    let own = client.http.get(format!("{}/trace/c-1?turn=a&token={TOKEN}", client.address)).send().await.unwrap();
+    assert_eq!(own.headers()["location"], "/trace/c-1?turn=a", "a deep link of the board's own is kept");
+}
+
+/// Decision D94: the gate page's button (`POST /pair`) asks only from the gate page itself. A
+/// browser on another site's page says so (`Sec-Fetch-Site`, `Origin`), and is refused before
+/// any request is opened, so such a page cannot use up the day's join requests.
+#[tokio::test]
+async fn pairing_is_asked_only_from_the_gate_page_itself() {
+    use nypi_hub::pairing;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into());
+    let socket = paths.board_public_socket();
+    let public = nypi_hub::owner_socket::bind(&socket, "board for browsers").unwrap();
+    tokio::spawn(web::serve_public(public, board.clone()));
+    let press = "POST /pair?next=%2F HTTP/1.1";
+    for refused in [
+        "Sec-Fetch-Site: cross-site",
+        "Sec-Fetch-Site: same-site",
+        "Origin: https://evil.example.com",
+        "Origin: null",
+        "Origin: https://nypi.example.com.evil.example.com",
+        // The browser's own word wins over an `Origin` that would match.
+        "Sec-Fetch-Site: cross-site\r\nOrigin: https://nypi.example.com",
+    ] {
+        let (status, head, body) = public_request(&socket, &format!("{press}\r\n{refused}")).await;
+        assert_eq!(status, 403, "{refused}");
+        assert!(header_of(&head, "set-cookie").is_none(), "{refused}");
+        assert!(body.contains("Not from this page"), "{body}");
+    }
+    assert!(pairing::pending(&paths).is_empty(), "nothing was asked");
+    assert!(!paths.join_requests().exists(), "and the day's count is untouched");
+    for allowed in [
+        "Sec-Fetch-Site: same-origin\r\nOrigin: https://nypi.example.com",
+        // Behind a proxy that rewrote `Host`, the browser's `Sec-Fetch-Site` is enough.
+        "Sec-Fetch-Site: same-origin\r\nOrigin: https://board.example.com",
+        // A browser too old for `Sec-Fetch-Site`, on the board's own host.
+        "Origin: https://NYPI.example.com",
+        // A program: no browser to borrow, held by the day's limit.
+        "User-Agent: curl/8",
+    ] {
+        let (status, head, _) = public_request(&socket, &format!("{press}\r\n{allowed}")).await;
+        assert_eq!(status, 303, "{allowed}");
+        assert!(header_of(&head, "set-cookie").is_some(), "{allowed}");
+        let waiting = pairing::pending(&paths);
+        assert_eq!(waiting.len(), 1, "{allowed}");
+        // Out of the way: only three may wait at once.
+        pairing::forget_request(&paths, &waiting[0].id);
+    }
 }
