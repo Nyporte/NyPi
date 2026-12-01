@@ -9,7 +9,9 @@
 //! Records of a module carry `"module"`, and those of a task working beside the conversation's
 //! own run carry `"lane"`, both beside the record's own fields (`Record`). A record this version
 //! does not know (a newer hub's) is kept as `Unknown`, never an error, and so is one whose known
-//! type is malformed.
+//! type is malformed. A reader with no event type of its own reads events as `PlainEvent`, which
+//! takes only an object whose `type` is not one of the protocol's own, so a malformed record of
+//! the protocol's or a line with no type still ends up `Unknown` (decision D132).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -32,7 +34,7 @@ pub enum Module {
 /// One line the hub sends: what it is, and which module and lane it came from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "E: Serialize", deserialize = "E: Deserialize<'de>"))]
-pub struct Record<E = Value> {
+pub struct Record<E = PlainEvent> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<Module>,
     /// The task a record belongs to when that task works beside the conversation's own run.
@@ -76,7 +78,7 @@ impl<E> From<FromHub<E>> for Record<E> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[serde(bound(serialize = "E: Serialize", deserialize = "E: Deserialize<'de>"))]
-pub enum FromHub<E = Value> {
+pub enum FromHub<E = PlainEvent> {
     /// The greeting: what the conversation is, and where this connection is taken to be.
     DaemonHello(Hello),
     /// The connection, or a place it asked for, was refused. `daemon_refused` is what a hub of
@@ -171,6 +173,63 @@ pub enum FromHub<E = Value> {
     #[serde(untagged)]
     Unknown(Value),
 }
+
+/// A run's event as a reader with no event type of its own reads it: any JSON object whose
+/// `type` is a string the protocol does not use for a record of its own. Were it any value, it
+/// would take every line `FromHub` could not type, and `Unknown` would never be reached.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct PlainEvent(pub Value);
+
+impl PlainEvent {
+    /// The event's `type`.
+    pub fn kind(&self) -> &str {
+        self.0.get("type").and_then(Value::as_str).unwrap_or_default()
+    }
+}
+
+impl<'de> Deserialize<'de> for PlainEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match value.get("type").and_then(Value::as_str) {
+            Some(kind) if !OWN_TYPES.contains(&kind) => Ok(PlainEvent(value)),
+            Some(kind) => Err(serde::de::Error::custom(format!("a malformed `{kind}` record"))),
+            None => Err(serde::de::Error::custom("a line with no type")),
+        }
+    }
+}
+
+/// The `type` of every record the protocol types itself (`FromHub`'s variants and aliases).
+pub const OWN_TYPES: &[&str] = &[
+    "daemon_hello",
+    "hub_refused",
+    "daemon_refused",
+    "daemon_lagged",
+    "focused",
+    "peers_checked",
+    "admin_result",
+    "response",
+    "user_said",
+    "sourced_prompt",
+    "approval_request",
+    "approval_resolved",
+    "alert",
+    "memory_hint",
+    "reflection",
+    "compaction_start",
+    "compaction_end",
+    "agent_settled",
+    "task_report",
+    "task_started",
+    "task_reviewed",
+    "chat_settled",
+    "chat_cancelled",
+    "chat_failed",
+    "activation_queued",
+    "activation_finished",
+    "join_request",
+    "join_resolved",
+];
 
 impl<E> FromHub<E> {
     /// As a record of no module or lane.
@@ -483,6 +542,8 @@ pub struct Reviewed {
 
 /// Chat's reply ended. `working`: more is to come (a task runs, the Principal was handed
 /// something, or a lookup's reply follows). `stimulus`: the Principal had chat tell the user.
+/// `lookup`: this is a first reply whose lookup's reply follows (decision D114), so chat is
+/// still answering; sent only when true, so the line of every other reply is as it was.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatSettled {
     pub reply: String,
@@ -492,6 +553,12 @@ pub struct ChatSettled {
     pub working: bool,
     #[serde(default)]
     pub stimulus: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lookup: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The chat model did not answer. `delegated`: the message went straight to the worker.

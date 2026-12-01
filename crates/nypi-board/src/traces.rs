@@ -239,6 +239,29 @@ struct Draft {
     span: TraceSpan,
 }
 
+/// Chat's turn under way for the user, and the id of the trace it is shown as until its record
+/// is written: under the trace id that record will carry (decision D127), so the trace in flight
+/// becomes the settled one in place; a flight of a board before D127 has none.
+fn live_user_turn(live: &[PlaneLive]) -> Option<(&PlaneLive, String)> {
+    let live = live
+        .iter()
+        .find(|flight| flight.plane == "chat" && flight.step != "idle" && flight.origin_kind == OriginKind::UserSay)?;
+    let id = match &live.trace_id {
+        Some(trace) => trace.clone(),
+        None => format!("live-{}", live.id),
+    }
+    .chars()
+    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+    .collect();
+    Some((live, id))
+}
+
+/// The ids of the traces that only `live` makes (chat's turn for the user in flight), for the
+/// trace feed to tell when one went without becoming a record.
+pub fn live_trace_ids(live: &[PlaneLive]) -> HashSet<String> {
+    live_user_turn(live).map(|(_, id)| id).into_iter().collect()
+}
+
 struct Built<'s, 'p> {
     reads: &'s ReadCache,
     store: &'s Store<'p>,
@@ -441,18 +464,15 @@ impl<'s, 'p> Built<'s, 'p> {
         }
     }
 
-    /// Chat's flight, when it answers a stimulus of activation `id`'s.
+    /// Chat's flight, when it answers a stimulus of activation `id`'s and its turn is not in the
+    /// log yet. Told by what the flight says it is (decision D127: its kind and its activation),
+    /// never by the words of its origin, which two stimuli may share.
     fn live_turn_for(&self, id: &str) -> Option<&PlaneLive> {
-        let live = self.live_of("chat")?;
-        let headline = live.origin.strip_prefix("the Principal: ")?;
-        let act = self.store.act(id)?;
-        let asked = act.events.iter().any(
-            |event| matches!(event, ActivationEvent::StimulatedChat { stimulus, .. } if stimulus.headline == headline),
-        );
-        let answered = self.graph.children.get(&Node::Act(id.to_string())).into_iter().flatten().any(|child| {
-            matches!(child, Node::Turn(index) if self.store.turns[*index].stimulus.as_ref().is_some_and(|s| s.headline == headline))
-        });
-        (asked && !answered).then_some(live)
+        let live = self.live_of("chat").filter(|live| {
+            live.origin_kind == OriginKind::PrincipalStimulus && live.activation_id.as_deref() == Some(id)
+        })?;
+        let answered = live.turn_id.as_deref().is_some_and(|turn| self.store.node_of(turn).is_some());
+        (!answered).then_some(live)
     }
 
     fn turn_span(&self, index: usize, parent: Option<&str>, depth: u32) -> (Draft, Vec<Draft>) {
@@ -1082,18 +1102,9 @@ impl<'s, 'p> Built<'s, 'p> {
 
     /// Chat's turn under way for the user, not in the log yet: a trace of its own.
     fn live_traces(&self) -> Vec<Trace> {
-        let Some(live) = self.live_of("chat").filter(|live| live.origin_kind == OriginKind::UserSay) else {
+        let Some((live, id)) = live_user_turn(&self.live) else {
             return Vec::new();
         };
-        // Under the trace id its turn's record will carry (decision D127), so the trace in flight
-        // becomes the settled one in place; a flight of a board before D127 has none.
-        let id: String = match &live.trace_id {
-            Some(trace) => trace.clone(),
-            None => format!("live-{}", live.id),
-        }
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
         let start = ms_of(&live.started_at).unwrap_or(self.store.now);
         let mut span = self.span(format!("live:{}", live.id), None, 0, "chat", "turn", "Chat turn in progress".into());
         span.status = "running".into();
@@ -1931,6 +1942,63 @@ mod tests {
             .is_some()
         );
         assert!(list.traces.iter().filter(|trace| trace.status == "running").count() == 2);
+    }
+
+    /// Decision D132: chat's flight conveying an activation's stimulus shows under that
+    /// activation by what it says it is (its kind and activation), whatever its origin's words,
+    /// and no longer once its turn is in the log.
+    #[test]
+    fn a_stimulus_in_flight_hangs_under_its_activation_by_its_ids() {
+        use principal::Priority::P1;
+        let home = Home::new();
+        let stimulated = |activation: &str| ActivationEvent::StimulatedChat {
+            at: home.ago(20),
+            stimulus: principal::Stimulus {
+                activation: activation.into(),
+                kind: "result".into(),
+                headline: "Tests pass".into(),
+                ..Default::default()
+            },
+        };
+        for id in ["a-s", "a-other"] {
+            home.activation(
+                id,
+                &[
+                    created(&home, 30, P1, "Task settled", user_signal("Tests")),
+                    ActivationEvent::Started { at: home.ago(30) },
+                    stimulated(id),
+                ],
+            );
+        }
+        let flight = PlaneLive {
+            plane: "chat".into(),
+            id: "p-s".into(),
+            step: "Writing".into(),
+            origin: "Telling the user what the Principal found".into(),
+            origin_kind: nypi_board_proto::OriginKind::PrincipalStimulus,
+            activation_id: Some("a-s".into()),
+            turn_id: Some("c-s".into()),
+            started_at: home.ago(2),
+            ..Default::default()
+        };
+        let read = |id: &str| {
+            detail(
+                &ReadCache::new(),
+                &home.paths,
+                &settings(),
+                id,
+                std::slice::from_ref(&flight),
+                &nypi_vault::secrets::SecretScrubber::default(),
+            )
+            .unwrap()
+        };
+        let shown = |detail: &TraceDetail| detail.spans.iter().any(|span| span.id.ends_with("live:p-s"));
+        assert!(shown(&read("a-s")), "under its own activation, though its words name no Principal");
+        assert!(!shown(&read("a-other")), "never under another activation with the same headline");
+        home.turn(json!({ "turnId": "c-s", "at": home.ago(1), "origin": "principalStimulus",
+            "stimulus": { "activation": "a-s", "kind": "result", "headline": "Tests pass", "mustConvey": [] },
+            "replyText": "All tests pass." }));
+        assert!(!shown(&read("a-s")), "its turn is in the log: shown once, as the turn");
     }
 
     /// Tasks of two traces reviewed in one pass (decision D121): the review hangs in the first

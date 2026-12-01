@@ -288,17 +288,30 @@ async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
         None,
     ));
 
-    let mut speaker = crate::link::Link::speaker(&paths).await.unwrap().expect("a hub listens");
-    assert_eq!(speaker.hello.clients, 0, "a speaker is nobody reading");
-    let hub_folder = speaker.focus().expect("the hub says where its folder is");
+    // A speaker's attach line (decision D122), as any program may still send it.
+    let speaking = ToHub::Attach {
+        cwd: None,
+        node: None,
+        answers: false,
+        role: nypi_hub_proto::ClientRole::Interface,
+        follows: false,
+    };
+    let mut speaker = Client::attach_with(&paths.hub_socket(), serde_json::to_value(&speaking).unwrap()).await;
+    let hello = speaker.next_of("daemon_hello").await;
+    assert_eq!(hello["clients"], 0, "a speaker is nobody reading");
+    let hub_folder: AmbientFocus = serde_json::from_value(hello["focus"].clone()).expect("the hub says where it is");
     // Its place is checked as any interface's, and it hears the answer.
-    let refused = speaker.refocus(&AmbientFocus { device: None, cwd: home.path().join("gone") }).await.unwrap();
-    assert!(refused.unwrap_err().contains("is not a folder"));
-    let moved = speaker.refocus(&AmbientFocus { device: None, cwd: work.path().to_path_buf() }).await.unwrap();
-    assert_eq!(moved.unwrap().cwd, nypi_core::protected::real_path(work.path()));
-    assert_eq!(speaker.refocus(&hub_folder).await.unwrap().unwrap(), hub_folder);
+    let focus = |cwd: &Path| json!({ "type": "focus", "cwd": cwd });
+    speaker.send(focus(&home.path().join("gone"))).await;
+    assert!(speaker.next_of("hub_refused").await["reason"].as_str().unwrap().contains("is not a folder"));
+    speaker.send(focus(work.path())).await;
+    let moved: AmbientFocus = serde_json::from_value(speaker.next_of("focused").await["focus"].clone()).unwrap();
+    assert_eq!(moved.cwd, nypi_core::protected::real_path(work.path()));
+    speaker.send(focus(&hub_folder.cwd)).await;
+    let back: AmbientFocus = serde_json::from_value(speaker.next_of("focused").await["focus"].clone()).unwrap();
+    assert_eq!(back, hub_folder);
 
-    speaker.send(crate::link::message("c-1", "note the deploy")).await.unwrap();
+    speaker.send(crate::link::message("c-1", "note the deploy")).await;
     // Nobody reads the conversation: the result is posted for the user.
     let mut told = Vec::new();
     for _ in 0..100 {
@@ -309,7 +322,16 @@ async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(told.len(), 1, "a result nobody saw reaches the user");
-    let quiet = tokio::time::timeout(Duration::from_millis(300), speaker.next()).await;
+    let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match speaker.lines.next_line().await {
+                // The hub's answer to its own line is its, not the conversation's.
+                Ok(Some(line)) if line.contains("\"response\"") => continue,
+                other => return other,
+            }
+        }
+    })
+    .await;
     assert!(quiet.is_err(), "nothing of the conversation comes back to a speaker: {quiet:?}");
 
     let mut terminal = Client::attach_with(&paths.hub_socket(), json!({ "type": "attach" })).await;

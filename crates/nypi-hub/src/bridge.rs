@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 /// Requests are one JSON line; anything longer is refused.
 const MAX_LINE: u64 = 64 * 1024;
@@ -49,14 +50,32 @@ impl RemoteApproval {
     }
 }
 
-/// Bind the bridge's socket and take approval requests from it.
+/// Bind the bridge's socket and take approval requests from it until the receiver is dropped.
+/// The Telegram channel holds the receiver and drops it when it stops on the hub's `stopping`
+/// token, so the socket closes on a handover or an exit, with every connection it was serving
+/// (decision D132).
 pub fn listen(path: &Path) -> anyhow::Result<mpsc::UnboundedReceiver<RemoteApproval>> {
+    listen_until(path, CancellationToken::new())
+}
+
+/// The same, stopping also when `stop` is cancelled.
+pub fn listen_until(path: &Path, stop: CancellationToken) -> anyhow::Result<mpsc::UnboundedReceiver<RemoteApproval>> {
     let listener = nypi_mesh::owner_socket::bind(path, "Telegram bridge")?;
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let stream = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                },
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                _ = tx.closed() => break,
+                _ = stop.cancelled() => break,
+            };
             let tx = tx.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 // A question put here reaches the owner as Lucia's: a program she started may
                 // not put one, as it may not speak on the daemon's socket.
                 if crate::daemon::started_by_this_process(&stream).await {
@@ -65,6 +84,7 @@ pub fn listen(path: &Path) -> anyhow::Result<mpsc::UnboundedReceiver<RemoteAppro
                 serve_connection(stream, tx).await;
             });
         }
+        // The listener and every connection close here, with this task.
     });
     Ok(rx)
 }
@@ -210,5 +230,46 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    /// The bridge stops with the channel that holds it (decision D132): on its stop token, and
+    /// when the receiver is dropped, the socket takes no one, and a connection it was serving
+    /// is closed instead of left waiting.
+    #[tokio::test]
+    async fn the_bridge_closes_when_stopped_or_its_receiver_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/bridge.sock");
+        let stop = CancellationToken::new();
+        let mut requests = listen_until(&path, stop.clone()).unwrap();
+        let request = BridgeRequest::Approval {
+            origin: "test".into(),
+            tool: "bash".into(),
+            summary: "git push".into(),
+            reason: "pushing".into(),
+        };
+        let asker = tokio::spawn({
+            let (path, request) = (path.clone(), request.clone());
+            async move { ask(&path, &request).await }
+        });
+        let waiting = requests.recv().await.unwrap();
+        stop.cancel();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), asker).await;
+        assert!(asked.expect("the asker is let go").unwrap().is_none(), "its connection was closed unanswered");
+        drop(waiting);
+        assert!(!available(&path).await, "a stopped bridge takes no one");
+
+        let path = dir.path().join("run/bridge2.sock");
+        let requests = listen(&path).unwrap();
+        assert!(available(&path).await);
+        drop(requests);
+        let mut closed = false;
+        for _ in 0..50 {
+            if !available(&path).await {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(closed, "a bridge whose channel went takes no one");
     }
 }

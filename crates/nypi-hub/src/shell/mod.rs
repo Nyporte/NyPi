@@ -123,8 +123,9 @@ pub(crate) trait Planes: Send {
         focus: Option<Focus>,
     ) -> impl Future<Output = ()> + Send;
 
-    /// A prompt a command expanded into (`/skill:name`); its response is sent.
-    fn expanded(&mut self, shell: &mut Shell, text: String);
+    /// A prompt a command expanded into (`/skill:name`, `/mcp:...`); its response is sent. It
+    /// works at `focus`, where the command's sender is, as the words it stands for would.
+    fn expanded(&mut self, shell: &mut Shell, text: String, focus: Option<Focus>);
 
     /// What a `!` command added to the model's context, for planes that must see it too.
     fn ran(&mut self, _context: Option<Box<Message>>) {}
@@ -392,18 +393,20 @@ impl Shell {
         }
     }
 
-    /// What a slash or `!` command came to, answered the same way behind any planes.
+    /// What a slash or `!` command came to, answered the same way behind any planes. `focus` is
+    /// where the command was sent from.
     pub(crate) fn command_ran<P: Planes>(
         &mut self,
         planes: &mut P,
         id: CommandId,
         output: String,
         result: CommandResult,
+        focus: Option<Focus>,
     ) {
         match result {
             CommandResult::Prompt(expanded) => {
                 self.records.started(&id, "prompt");
-                planes.expanded(self, expanded);
+                planes.expanded(self, expanded, focus);
             }
             CommandResult::Ran(context) => {
                 planes.ran(context);
@@ -578,5 +581,74 @@ mod tests {
         assert_eq!(alone["9"]["error"], "a sourced prompt cannot claim to be the user's");
         assert_eq!(alone["10"]["error"], "Session name cannot be empty");
         assert_eq!((alone["11"]["command"].clone(), alone["11"].get("data")), (json!("abort"), None));
+    }
+
+    /// A prompt a command expands into (`/skill:name`) works where the command's sender is, as
+    /// the words it stands for would, behind either kind of planes (decision D132).
+    #[tokio::test]
+    async fn an_expanded_command_works_where_its_sender_is() {
+        use nypi_ai::providers::faux::FauxResponse;
+        for three in [false, true] {
+            let (home, work, elsewhere) =
+                (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
+            let skill = home.path().join("skills").join("where");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "---\nname: where\ndescription: says where\n---\nRun pwd.\n")
+                .unwrap();
+            // Behind the worker alone it runs `pwd -P` at the run's place; behind chat, chat takes
+            // the skill's prompt, and its turn says the focus it was given.
+            let worker = FauxProvider::answering(|ctx| {
+                Some(match ctx.messages.last() {
+                    Some(Message::ToolResult(_)) => FauxResponse::text("there."),
+                    _ => FauxResponse::tool_call("c1", "bash", json!({ "command": "pwd -P" })),
+                })
+            });
+            let nodes = crate::nodes::Nodes::open(&Paths { home: home.path().to_path_buf() });
+            let runtime = crate::daemon::tests::routed(home.path(), work.path(), &worker, &nodes);
+            let (commands, input) = mpsc::unbounded_channel();
+            let (out, mut records) = wire();
+            let there = elsewhere.path().canonicalize().unwrap();
+            let server = match three {
+                false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
+                true => {
+                    let chat = FauxProvider::answering(|_| Some(FauxResponse::text("Done.")));
+                    let options = ChatOptions { stream_fn: Some(chat.stream_fn()), ..Default::default() };
+                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                }
+            };
+            let line = json!({ "id": 1, "type": "prompt", "message": "/skill:where", "focus": { "cwd": there } });
+            commands.send(line.to_string()).unwrap();
+            loop {
+                let record = tokio::time::timeout(std::time::Duration::from_secs(10), records.recv())
+                    .await
+                    .expect("in time")
+                    .expect("the loop ended");
+                if !three && record["type"] == "tool_execution_end" {
+                    let output = record["output"].to_string();
+                    assert!(output.contains(there.to_str().unwrap()), "ran at the sender's focus: {output}");
+                }
+                let ended = if three { "chat_settled" } else { "agent_settled" };
+                if record["type"] == ended {
+                    break;
+                }
+            }
+            if three {
+                // Chat's turn keeps the focus it answered at (`chat/turns.jsonl`).
+                let turns = home.path().join("chat").join("turns.jsonl");
+                let place = there.to_str().unwrap();
+                let mut kept = String::new();
+                for _ in 0..100 {
+                    kept = std::fs::read_to_string(&turns).unwrap_or_default();
+                    if kept.contains(place) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert!(kept.contains(place), "chat answered at the sender's focus: {kept}");
+            }
+            drop(commands);
+            server.await.unwrap();
+        }
     }
 }

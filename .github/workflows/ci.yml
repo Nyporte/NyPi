@@ -82,3 +82,6 @@ jobs:
         run: npm run typecheck
       - name: Tests
         run: npm test
+      - name: Build
+        # What `scripts/build-board.sh` embeds: the production bundle must build, not only type-check.
+        run: npm run build

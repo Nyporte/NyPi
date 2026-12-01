@@ -109,13 +109,15 @@ pub(super) struct Parts {
     pub(super) nodes: Option<Arc<crate::nodes::Nodes>>,
     pub(super) told: Arc<Notifier>,
     pub(super) network: Network,
+    /// Cancelled when the hub's service ends: the links still open end with it (`Remote::ended`).
+    pub(super) ended: tokio_util::sync::CancellationToken,
 }
 
 /// Take machines' links and browsers until dropped: everything it starts is dropped with it, so
 /// a stopped or handed-over hub leaves no listener, announcement, or registration behind. The
 /// links already taken are the hub's to close (`LivePeers`): a move's own link outlives this.
 pub(super) async fn serve(parts: Parts) {
-    let Parts { paths, primary, live, handover, nodes, told, network } = parts;
+    let Parts { paths, primary, live, handover, nodes, told, network, ended } = parts;
     // Without a register of nodes there is nowhere for a node to go, and nothing is served.
     let Some(nodes) = nodes else { return std::future::pending().await };
     handover::ensure_own_peer(&paths);
@@ -129,6 +131,7 @@ pub(super) async fn serve(parts: Parts) {
         board: network.board.clone(),
         admin: network.admin.clone(),
         told: told.clone(),
+        ended,
     });
     let remote = match made {
         Ok(remote) => remote,

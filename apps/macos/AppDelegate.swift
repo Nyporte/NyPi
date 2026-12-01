@@ -79,9 +79,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             openWindow()
         } else if defaults.bool(forKey: "quitByUser") {
             // The user quit the menu bar: a notice that started the app is shown, and it leaves again.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-                if !(self?.main?.isVisible ?? false) { NSApp.terminate(nil) }
-            }
+            leaveWhenQuiet(since: Date())
+        }
+    }
+
+    /// How long a launch by a notice stays before it leaves again.
+    static let noticeGrace: TimeInterval = 8
+    /// How long it waits beyond that for an answer sent from a banner: a `BoardClient` request may
+    /// take 15 s, and an answer is a CSRF look and the action, each asked once more after a 403.
+    static let answerGrace: TimeInterval = 60
+
+    /// Leave once the notice's grace is over and no banner's answer is under way (or the answers'
+    /// grace is over too); stay for good once the window is open.
+    private func leaveWhenQuiet(since: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !(self.main?.isVisible ?? false) else { return }
+            let waited = Date().timeIntervalSince(since)
+            let answering = self.notifier.answering > 0 && waited < AppDelegate.answerGrace
+            if waited < AppDelegate.noticeGrace || answering { return self.leaveWhenQuiet(since: since) }
+            NSApp.terminate(nil)
         }
     }
 
@@ -133,6 +149,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         }
         if let client, stream == nil, Date() >= nextStream {
             notifier.streamStarted()
+            // A stream stopped and replaced says nothing more (`LiveStream.stop`), so `ended`
+            // is always this one's.
             stream = LiveStream(client: client, event: { [weak self] name, json in
                 self?.live(name, json)
             }, ended: { [weak self] in

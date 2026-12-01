@@ -213,12 +213,12 @@ impl Planes for WorkerOnly {
         let Some(runtime) = self.runtime() else {
             return shell.records.error(&id, "prompt", "Agent is already running");
         };
-        let (output, result) = commands::run_command(runtime, &line, focus).await;
-        shell.command_ran(self, id, output, result);
+        let (output, result) = commands::run_command(runtime, &line, focus.clone()).await;
+        shell.command_ran(self, id, output, result, focus);
     }
 
-    fn expanded(&mut self, shell: &mut Shell, text: String) {
-        self.start(shell, Job::Prompt(text), RunRequest::default());
+    fn expanded(&mut self, shell: &mut Shell, text: String, focus: Option<Focus>) {
+        self.start(shell, Job::Prompt(text), RunRequest { focus, ..Default::default() });
     }
 
     async fn start_sourced(&mut self, shell: &mut Shell, asked: Option<CommandId>, sourced: Sourced) {

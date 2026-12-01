@@ -439,8 +439,33 @@ fn relay_health(paths: &Paths) -> Health {
     }
 }
 
+/// How long a hung service killed with SIGKILL has to be gone before its replacement starts.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// SIGKILL a hung service and wait, up to `patience`, until it is gone: its socket and port
+/// (`hub.sock`, the board's) must be free before its replacement binds them, and a child of this
+/// supervisor must be reaped, since a zombie still counts as alive. True when it is gone.
+async fn kill_and_wait(kept: &mut Kept, pid: u32, patience: Duration) -> bool {
+    signal(pid, libc::SIGKILL);
+    if let Some(child) = kept.child.as_mut().filter(|child| child.id() == Some(pid)) {
+        let reaped = tokio::time::timeout(patience, child.wait()).await.is_ok();
+        if reaped {
+            kept.child = None;
+        }
+        return reaped;
+    }
+    let began = Instant::now();
+    while process_alive(pid) {
+        if began.elapsed() >= patience {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
 /// Keep one service there: look, decide, act. Returns what the user should hear.
-fn keep(
+async fn keep(
     service: Service,
     kept: &mut Kept,
     enabled: bool,
@@ -461,7 +486,9 @@ fn keep(
     let Step::Start { kill, say } = kept.decide(service, health(), Instant::now(), log_file) else { return None };
     if let Some(pid) = kill {
         log(&format!("{name} (pid {pid}) is not responding; killing it"));
-        signal(pid, libc::SIGKILL);
+        if !kill_and_wait(kept, pid, KILL_WAIT).await {
+            log(&format!("{name} (pid {pid}) is still there after SIGKILL; starting anyway"));
+        }
     }
     match start() {
         Ok(child) => {
@@ -504,7 +531,12 @@ async fn stop_others(paths: &Paths, wanted: Services, state: &mut State) {
 }
 
 /// Keep this mode's services there.
-fn keep_services(paths: &Paths, settings: &Settings, wanted: Services, state: &mut State) -> Vec<(AlertLevel, String)> {
+async fn keep_services(
+    paths: &Paths,
+    settings: &Settings,
+    wanted: Services,
+    state: &mut State,
+) -> Vec<(AlertLevel, String)> {
     let home = dirs::home_dir().unwrap_or_else(|| paths.home.clone());
     let daemon_log = daemon::log_path(paths);
     let daemon = keep(
@@ -519,7 +551,8 @@ fn keep_services(paths: &Paths, settings: &Settings, wanted: Services, state: &m
             let run = ["hub".to_string(), "run".to_string()];
             start_service(&run, &daemon::working_dir(settings.hub.cwd.as_deref()), &daemon_log)
         },
-    );
+    )
+    .await;
     let node_log = paths.home.join("logs").join("node.log");
     let node = keep(
         NODE,
@@ -528,7 +561,8 @@ fn keep_services(paths: &Paths, settings: &Settings, wanted: Services, state: &m
         || node_health(paths),
         &node_log,
         || start_service(&["node".to_string(), "run".to_string()], &home, &node_log),
-    );
+    )
+    .await;
     let relay_log = paths.home.join("logs").join("relay.log");
     let relay = keep(
         RELAY,
@@ -537,7 +571,8 @@ fn keep_services(paths: &Paths, settings: &Settings, wanted: Services, state: &m
         || relay_health(paths),
         &relay_log,
         || start_service(&["relay".to_string(), "run".to_string()], &home, &relay_log),
-    );
+    )
+    .await;
     daemon.into_iter().chain(node).chain(relay).collect()
 }
 
@@ -683,7 +718,7 @@ pub async fn round(
     if !checking {
         restart_on_new_binary(paths, state).await;
     }
-    for (level, message) in keep_services(paths, settings, wanted, state) {
+    for (level, message) in keep_services(paths, settings, wanted, state).await {
         raised.push(("supervisor", level, message));
     }
     // A new binary put in place (decision D98): confirmed once everything stays up, put back
@@ -1300,6 +1335,26 @@ mod tests {
         assert!(fallback_rounds(true, false, false), "no daemon: the supervisor does them");
         assert!(!fallback_rounds(true, true, false), "a daemon beating does them");
         assert!(!fallback_rounds(false, false, false), "a node does none");
+    }
+
+    /// A hung child killed with SIGKILL is reaped before anything takes its place, so its socket
+    /// and port are free and no zombie is left counting as alive (decision D132).
+    #[tokio::test]
+    async fn a_hung_child_is_reaped_before_it_is_replaced() {
+        let child = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id().unwrap();
+        let mut kept = Kept { child: Some(child), ..Kept::default() };
+        assert!(kill_and_wait(&mut kept, pid, Duration::from_secs(5)).await, "gone in time");
+        assert!(kept.child.is_none(), "reaped");
+        assert!(!process_alive(pid), "no zombie left");
+
+        // One this supervisor did not start (here: started and reaped elsewhere) is waited for
+        // by its pid.
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = other.id();
+        let reaper = std::thread::spawn(move || other.wait());
+        assert!(kill_and_wait(&mut Kept::default(), pid, Duration::from_secs(5)).await);
+        reaper.join().unwrap().unwrap();
     }
 
     /// A child that does not end on SIGTERM is killed once its time is up; one that does is not.

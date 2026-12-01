@@ -78,7 +78,10 @@ only through the actions in `nypi-board-proto`.
   front it posts nothing the page already shows. What it follows from the menu bar comes over a passive stream
   (`/api/live?chat=1&passive=1`), and a closed, minimized, or hidden window leaves the page hidden, so neither counts
   as the user watching. A board that answers 401 (it started again with a new token) makes the app read
-  `run/board.json` and `run/board.token` again before it opens the page anew.
+  `run/board.json` and `run/board.token` again before it opens the page anew. A link in the page opens outside the app
+  only as a web page or mail (`http`, `https`, `mailto`, also for links that open a new window), and the window
+  never navigates to a `data:` address. An answer sent from a banner while the app is otherwise closed gets up to a
+  minute to go through before the app quits again (decision D132).
 
 ### 2.2 Live (`/`)
 
@@ -89,7 +92,7 @@ The conversation with Chat, what needs the user, and the box to talk to her.
   box, with the error, if the hub did not take it). A stimulus the Principal had her give is marked, with its
   activation. Under each reply a one-line trace card: the planes it went through (Chat → Principal → Worker), its
   time, cost, and Cache Hit; it opens inline to its spans, a span opens in the Inspector, and *Waterfall* opens the
-  whole trace. A reply being written streams in place (decision D101): its thinking, each tool call as one line with
+  whole trace. A reply the user stops is taken away at once, never shown as done (decision D132). A reply being written streams in place (decision D101): its thinking, each tool call as one line with
   a spinner, then its time, and the text. The page follows the newest words only while the user is at the bottom;
   scrolled up, *Jump to latest* leads back. An empty conversation offers a few ways to begin.
 - **Needs You,** just above the box: one card per item, each with its answer on it: a tool call to *Allow* or

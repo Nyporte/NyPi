@@ -51,6 +51,37 @@ impl<T> Pending<T> {
     pub(super) fn forget(&self, id: &str) {
         self.0.lock().unwrap().remove(id);
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+/// Takes a question off its `Pending` when dropped: a wait given up early (its caller dropped)
+/// leaves no entry behind for an answer that never comes.
+struct Forget<'a, T> {
+    pending: &'a Pending<T>,
+    id: &'a str,
+}
+
+impl<T> Drop for Forget<'_, T> {
+    fn drop(&mut self) {
+        self.pending.forget(self.id);
+    }
+}
+
+/// Takes a call off the calls waiting for their node's words when dropped, however the call
+/// ends: at its last word, or because whoever waited for it stopped waiting.
+struct CallWaiting<'a> {
+    waiting: &'a super::Calls,
+    id: String,
+}
+
+impl Drop for CallWaiting<'_> {
+    fn drop(&mut self) {
+        self.waiting.lock().unwrap().remove(&self.id);
+    }
 }
 
 /// Why a question got no answer.
@@ -128,15 +159,14 @@ impl Nodes {
         wait: Duration,
     ) -> Result<T, Unanswered> {
         let answered = pending.ask(id, device);
+        let _forget = Forget { pending, id };
         let asking = async {
             if !self.tell(device, question).await {
                 return Err(Unanswered::Away);
             }
             answered.await.map_err(|_| Unanswered::Away)
         };
-        let said = tokio::time::timeout(wait, asking).await;
-        pending.forget(id);
-        said.unwrap_or(Err(Unanswered::Late))
+        tokio::time::timeout(wait, asking).await.unwrap_or(Err(Unanswered::Late))
     }
 
     /// Ask `device` to update to `version` (or the latest release), and wait up to `wait` for
@@ -191,6 +221,7 @@ impl NodeLink for RemoteNode {
         let away = |why: &str| FromNode::Refused { id: id.clone(), reason: format!("{} {why}", self.name()) };
         let (answers, mut heard) = mpsc::unbounded_channel();
         self.waiting.lock().unwrap().insert(id.clone(), answers);
+        let _waiting = CallWaiting { waiting: &self.waiting, id: id.clone() };
         if self.gone.is_cancelled() || self.to_node.send(ToNode::Call(call)).is_err() {
             let _ = events.send(away("is not connected"));
         } else {
@@ -226,7 +257,6 @@ impl NodeLink for RemoteNode {
                 }
             }
         }
-        self.waiting.lock().unwrap().remove(&id);
     }
 
     /// Over the device's link as it is now, not necessarily the one the call went out on.

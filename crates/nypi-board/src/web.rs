@@ -102,22 +102,27 @@ pub async fn serve(listener: TcpListener, board: Arc<Board>) {
     }
 }
 
-/// The token in `run/board.token`, made on first use or when `fresh`. Only the owner may read it.
+/// The token in `run/board.token`, made on first use or when `fresh`. Only the owner may read it:
+/// a token kept from before is made owner-only again when it is not (decision D132), and a new one
+/// is written whole, owner-only from its first byte.
 pub fn token(paths: &Paths, fresh: bool) -> anyhow::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
     let file = paths.home.join("run").join("board.token");
     if !fresh && let Ok(text) = std::fs::read_to_string(&file) {
         let text = text.trim().to_string();
         if text.len() >= 32 {
+            let mode = std::fs::metadata(&file)?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+            }
             return Ok(text);
         }
     }
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let dir = file.parent().unwrap_or(&paths.home);
     std::fs::create_dir_all(dir)?;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let mut handle = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&file)?;
-    std::io::Write::write_all(&mut handle, token.as_bytes())?;
+    nypi_vault::atomic::write_private(&file, token.as_bytes())?;
     Ok(token)
 }
 
@@ -326,10 +331,12 @@ fn asset(board: &Board, name: &str, gzip: bool, asked: Option<&str>) -> Option<R
 /// The tag of an embedded file's bytes, worked out once per file: what the browser sends back to
 /// learn it still has the file.
 fn etag_of(bytes: &'static [u8]) -> String {
-    static TAGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, String>>> =
+    // Keyed by where the file is and how long: a static's bytes never move, and two files whose
+    // address and length merely combine (xor) alike never share a tag.
+    static TAGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), String>>> =
         std::sync::OnceLock::new();
     let tags = TAGS.get_or_init(Default::default);
-    let key = bytes.as_ptr() as usize ^ bytes.len();
+    let key = (bytes.as_ptr() as usize, bytes.len());
     tags.lock()
         .unwrap()
         .entry(key)
@@ -422,7 +429,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         // The snapshot with the planes' flights whole: what a page reads again after it lost a
         // piece of one (the snapshot itself names them only, D120).
         (&Method::GET, "/api/now") => {
-            let mut now = (**board.now.borrow()).clone();
+            let mut now = (*super::now_current(&board).await).clone();
             now.planes.chat.live = board.hub.plane("chat");
             now.planes.principal.live = board.hub.plane("principal");
             json(&board, StatusCode::OK, &now)
@@ -515,16 +522,24 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (_, _) if path.starts_with("/api/") => {
             json(&board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" }))
         }
-        (&Method::GET, _) => {
-            match path.strip_prefix("/assets/").and_then(|name| asset(&board, name, gzip, asked.as_deref())) {
-                Some(response) => response,
-                // Any other address is a screen of the page, which routes it.
-                None => asset(&board, "index.html", false, asked.as_deref())
-                    .unwrap_or_else(|| respond(StatusCode::OK, "text/html; charset=utf-8", NOT_BUILT)),
-            }
-        }
+        (&Method::GET, _) => match path.strip_prefix("/assets/") {
+            // The page's own address (`/assets/`, its base) is the page.
+            Some("") => page(&board, asked.as_deref()),
+            Some(name) => asset(&board, name, gzip, asked.as_deref())
+                // A file of the page that is not there is missing (decision D132): never the page
+                // in its place, which a browser would take for a script that fails to run.
+                .unwrap_or_else(|| respond(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "not found")),
+            // Any other address is a screen of the page, which routes it.
+            None => page(&board, asked.as_deref()),
+        },
         _ => respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", ""),
     }
+}
+
+/// The page itself, or a word that it is not built.
+fn page(board: &Board, asked: Option<&str>) -> Response<Body> {
+    asset(board, "index.html", false, asked)
+        .unwrap_or_else(|| respond(StatusCode::OK, "text/html; charset=utf-8", NOT_BUILT))
 }
 
 /// What was read, a 404 saying `missing` when there is no such thing, or a 500 when the read failed.
@@ -752,8 +767,12 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             "Nothing is running there; reply where the conversation is.",
         ),
         Action::Acknowledge { key } => {
-            board.acknowledge(key);
-            ActionResult { ok: true, message: "Cleared.".into() }
+            // It writes the list it keeps: off the async threads (decision D132).
+            let acknowledging = board.clone();
+            match tokio::task::spawn_blocking(move || acknowledging.acknowledge(key)).await {
+                Ok(()) => ActionResult { ok: true, message: "Cleared.".into() },
+                Err(_) => return acted(board, Err(Failed)),
+            }
         }
         Action::Say { text, .. } if text.trim().is_empty() => {
             ActionResult { ok: false, message: "Write a message first.".into() }
@@ -774,9 +793,11 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         Action::Admit { code, exec_only } => {
             let trust =
                 if exec_only { nypi_mesh::pairing::Trust::ExecOnly } else { nypi_mesh::pairing::Trust::Personal };
-            join_answer(board, &code, nypi_mesh::pairing::JoinAnswer::Admit { trust })
+            return acted(board, join_answer(board, code, nypi_mesh::pairing::JoinAnswer::Admit { trust }).await);
         }
-        Action::Refuse { code } => join_answer(board, &code, nypi_mesh::pairing::JoinAnswer::Refuse),
+        Action::Refuse { code } => {
+            return acted(board, join_answer(board, code, nypi_mesh::pairing::JoinAnswer::Refuse).await);
+        }
         Action::SetModel { key, model } => {
             return acted(
                 board,
@@ -872,9 +893,18 @@ fn event(board: &Board, event: &LiveEvent) -> Option<Bytes> {
     Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
 }
 
-/// The user's answer to a join request, given on the board (decision D93).
-fn join_answer(board: &Board, code: &str, answer: nypi_mesh::pairing::JoinAnswer) -> ActionResult {
-    let outcome = match nypi_mesh::pairing::answer(&board.paths, code, answer) {
+/// The user's answer to a join request, given on the board (decision D93). The register is files:
+/// answered off the async threads (decision D132).
+async fn join_answer(
+    board: &Arc<Board>,
+    code: String,
+    answer: nypi_mesh::pairing::JoinAnswer,
+) -> Result<ActionResult, Failed> {
+    let paths = board.paths.clone();
+    let answered = tokio::task::spawn_blocking(move || nypi_mesh::pairing::answer(&paths, &code, answer))
+        .await
+        .map_err(|_| Failed)?;
+    let outcome = match answered {
         Ok(request) => match answer {
             nypi_mesh::pairing::JoinAnswer::Admit { trust } => {
                 ActionResult { ok: true, message: format!("Admitted {} as {}.", request.name, trust.label()) }
@@ -886,7 +916,7 @@ fn join_answer(board: &Board, code: &str, answer: nypi_mesh::pairing::JoinAnswer
         Err(why) => ActionResult { ok: false, message: why },
     };
     board.hub.nudge();
-    outcome
+    Ok(outcome)
 }
 
 /// What one live stream asked to follow.
@@ -965,10 +995,19 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             }
             false => (None, None),
         };
-        let mut now = board.now.subscribe();
         let mut changes = board.hub.subscribe();
+        // A page's own stream for one task or activation does not follow the home screen, so it
+        // keeps no one reading it (decision D132). Read again first when no stream followed it,
+        // so the first view is current.
         let page_only = ask.page_only();
-        if !page_only {
+        let mut now = match page_only {
+            true => None,
+            false => {
+                super::now_current(&board).await;
+                Some(board.now.subscribe())
+            }
+        };
+        if let Some(now) = now.as_mut() {
             let current = LiveEvent::Now { now: (**now.borrow_and_update()).clone() };
             if let Some(first) = event(&board, &current)
                 && tx.send(first).await.is_err()
@@ -1055,14 +1094,24 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                     None => std::future::pending().await,
                 }
             };
-            let message = tokio::select! {
-                changed = now.changed(), if !page_only => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let now = (**now.borrow_and_update()).clone();
-                    event(&board, &LiveEvent::Now { now })
+            let home = async {
+                match now.as_mut() {
+                    Some(now) => match now.changed().await {
+                        Ok(()) => Some((**now.borrow_and_update()).clone()),
+                        Err(_) => None,
+                    },
+                    None => std::future::pending().await,
                 }
+            };
+            let message = tokio::select! {
+                // The board stops, or the page went away while nothing was being sent to it: end
+                // now, not at the next keepalive, so the viewer it counts goes at once (D132).
+                _ = board.stop.cancelled() => break,
+                _ = tx.closed() => break,
+                changed = home => match changed {
+                    Some(now) => event(&board, &LiveEvent::Now { now }),
+                    None => break,
+                },
                 change = changes.recv() => {
                     match change {
                         Ok(Change::Story { process: from }) if ask.task.is_some() && story_due.is_none() => {
@@ -1103,11 +1152,17 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             }
                             event(&board, &flight_event(change))
                         }
-                        // Hints may be among what was missed: look at the logs, and send the
-                        // conversation whole again.
-                        Err(broadcast::error::RecvError::Lagged(_)) if !watched.is_empty() => {
-                            sent_turns = None;
-                            planes_due = soon(planes_due);
+                        // Hints may be among what was missed: look at the logs, send the
+                        // conversation whole again, and read the task's story again (a stream of
+                        // one task watches no log, and would otherwise wait for its next hint).
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !watched.is_empty() {
+                                sent_turns = None;
+                                planes_due = soon(planes_due);
+                            }
+                            if ask.task.is_some() {
+                                story_due = soon(story_due);
+                            }
                             None
                         }
                         Err(broadcast::error::RecvError::Closed) => break,

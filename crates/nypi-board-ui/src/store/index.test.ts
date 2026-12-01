@@ -244,3 +244,49 @@ describe("a home snapshot", () => {
     expect(now.processes[1].runCost).toBe(0.5);
   });
 });
+
+describe("a reply the user stopped (planeEnd's cancelled)", () => {
+  it("lets chat's flight go at once, with no Done left standing", () => {
+    const board = useBoard.getState();
+    board.takePlane(flight({ id: "c-40", turnId: "turn-40", seq: 2, text: "Half a rep" }));
+    board.endPlane("chat", "c-40", true);
+    expect(useBoard.getState().chatLive).toBeNull();
+    expect(useBoard.getState().chatSettling).toEqual([]);
+  });
+
+  it("keeps a reply that ended normally as it stood until its turn is read", () => {
+    const board = useBoard.getState();
+    board.takePlane(flight({ id: "c-41", turnId: "turn-41", seq: 2, text: "A whole reply." }));
+    board.endPlane("chat", "c-41", false);
+    expect(useBoard.getState().chatLive).toBeNull();
+    expect(useBoard.getState().chatSettling.map((l) => [l.id, l.step])).toEqual([["c-41", "Done"]]);
+  });
+
+  it("carries the stream's cancelled through takeLive", async () => {
+    const { takeLive } = await import("@/api/live");
+    useBoard.getState().takePlane(flight({ id: "c-42", turnId: "turn-42", seq: 1, text: "Stopped" }));
+    takeLive({ event: "planeEnd", plane: "chat", id: "c-42", cancelled: true });
+    expect(useBoard.getState().chatLive).toBeNull();
+    expect(useBoard.getState().chatSettling).toEqual([]);
+  });
+});
+
+describe("a home snapshot's other parts", () => {
+  it("keeps devices, campaigns, and planes as the objects held before, and the snapshot when nothing changed", async () => {
+    const { shareNow } = await import("./index");
+    const device = (name: string, running = 0) => ({ name, kind: "computer", system: "macOS", version: "1", connected: true, since: "", tools: [], paired: [], running });
+    const group = (title: string) => ({ goal: { id: title, title }, tasks: [] });
+    const planes = { chat: { live: null }, principal: { live: null } };
+    const first = nowWith(null, { devices: [device("a"), device("b")], campaigns: [group("g1"), group("g2")], planes } as unknown as Partial<Now>);
+    const same = shareNow(first, structuredClone(first));
+    expect(same).toBe(first);
+    const changed = structuredClone(first) as unknown as { devices: ReturnType<typeof device>[] };
+    changed.devices[1].running = 2;
+    const next = shareNow(first, changed as unknown as Now);
+    expect(next).not.toBe(first);
+    expect(next.devices[0]).toBe(first.devices[0]);
+    expect(next.devices[1]).not.toBe(first.devices[1]);
+    expect(next.campaigns).toBe(first.campaigns);
+    expect(next.planes).toBe(first.planes);
+  });
+});

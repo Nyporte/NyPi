@@ -3,7 +3,7 @@
 // while, each is opened again with `passive=1` (lib/attendance), so it does not keep the hub from
 // sending its notices; in sight again, it is opened again as a viewer.
 import { useEffect, useRef } from "react";
-import { liveAddress, watchAttendance } from "@/lib/attendance";
+import { liveAddress, watchAttendance, type Surroundings } from "@/lib/attendance";
 import { useBoard } from "@/store";
 import { enc, get, hello } from "./client";
 import type { LiveEvent, Now, PlaneLive, TaskDetail } from "./types";
@@ -106,7 +106,7 @@ export function takeLive(event: LiveEvent): void {
       board.takeTool(event.plane, event.id, event.seq, event.tool);
       break;
     case "planeEnd":
-      board.endPlane(event.plane, event.id);
+      board.endPlane(event.plane, event.id, event.cancelled);
       break;
     case "traces":
       board.takeTraces(event.traces, event.removed ?? [], event.resync ?? false);
@@ -116,51 +116,72 @@ export function takeLive(event: LiveEvent): void {
   }
 }
 
-/** The app's one stream. Returns how to close it (only when the page itself goes). */
-export function openRootStream(): () => void {
+/** The app's one stream. Returns how to close it (only when the page itself goes). `around` is
+ * the page's visibility (lib/attendance), the document's unless a test gives its own. */
+export function openRootStream(around?: Surroundings): () => void {
   let source: EventSource | null = null;
   let retry: number | undefined;
   let closed = false;
   let backoff = 1000;
+  // Set while the stream is opened again only to go passive (out of sight a while): the traces
+  // are not read again for that, since nothing draws them in a hidden page and the page reads
+  // them once more when it is seen again (its stream then opens active, and reads them).
+  let quietOpen = false;
+  /** Counts the streams opened: a retry whose greeting comes back after another opened one in
+   * the meantime (the page turned) opens none of its own. */
+  let opens = 0;
 
   // Still the one stream: the old one is closed before the new one opens, and the new one opens
   // with the home screen, the flights, and the conversation, and reads the traces again (onopen).
-  const attendance = watchAttendance(() => {
-    window.clearTimeout(retry);
-    source?.close();
-    source = null;
+  const attendance = watchAttendance((passive) => {
+    quietOpen = passive;
     connect();
-  });
+  }, around);
 
   const connect = () => {
+    window.clearTimeout(retry);
+    retry = undefined;
+    // Never two at once: whatever opened this one (a retry, the page turning) closes the last.
+    source?.close();
+    source = null;
     if (closed) return;
+    opens += 1;
     // `traces=1`: the traces that changed, so no view reads the list again to follow them (D122).
-    source = new EventSource(liveAddress("chat=1&watch=*&traces=1", attendance.opening()));
+    const opened = new EventSource(liveAddress("chat=1&watch=*&traces=1", attendance.opening()));
+    source = opened;
     for (const name of EVENTS) {
-      source.addEventListener(name, (e) => {
+      opened.addEventListener(name, (e) => {
+        if (source !== opened) return;
         const event = parse((e as MessageEvent).data);
         if (event) enqueue(event);
       });
     }
-    source.onopen = () => {
+    opened.onopen = () => {
+      if (source !== opened) return;
       backoff = 1000;
       useBoard.getState().setConn("live");
       // The stream sends the home screen, the flights, and the conversation as it opens: a
       // reconnect needs no second read racing it. The traces it does not send whole: what shows
       // them reads them once more, since changes may have gone by while it was away.
-      useBoard.getState().resyncTraces();
+      if (!quietOpen) useBoard.getState().resyncTraces();
+      quietOpen = false;
     };
-    source.onerror = () => {
+    opened.onerror = () => {
+      if (source !== opened) return;
       useBoard.getState().setConn("down");
+      // A retry of its own the browser opens as a reconnect, which reads the traces again.
+      quietOpen = false;
       // The browser retries by itself unless the answer was not a stream (a 401 after a restart).
       // Its retry keeps the address it has: an active one, out of sight, is retried here, passive.
-      const hiddenActive = source !== null && !attendance.current() && attendance.opening();
-      if (source && (source.readyState === EventSource.CLOSED || hiddenActive)) {
-        source.close();
+      const hiddenActive = !attendance.current() && attendance.opening();
+      if (opened.readyState === EventSource.CLOSED || hiddenActive) {
+        opened.close();
         source = null;
         retry = window.setTimeout(async () => {
+          retry = undefined;
+          const before = opens;
           await hello();
-          connect();
+          if (opens === before) connect();
         }, backoff);
         backoff = Math.min(backoff * 2, 15_000);
       }
@@ -173,43 +194,78 @@ export function openRootStream(): () => void {
     attendance.stop();
     window.clearTimeout(retry);
     source?.close();
+    source = null;
   };
 }
 
-/** An extra stream for one page (`activation=<id>`, `task=<id>`), closed when the page goes. */
+/** An extra stream for one page (`activation=<id>`, `task=<id>`): its own events go to
+ * `onEvent`. Opened again passive or not as the page goes out of sight and comes back, and again
+ * (later each time) when the browser gave it up. Returns how to close it, after which nothing
+ * is opened or delivered. */
+export function openPageStream(query: string, onEvent: (event: LiveEvent) => void, around?: Surroundings): () => void {
+  let source: EventSource | null = null;
+  let retry: number | undefined;
+  let gone = false;
+  let backoff = 1000;
+  const later = (ms: number) => {
+    window.clearTimeout(retry);
+    retry = window.setTimeout(() => {
+      retry = undefined;
+      open();
+    }, ms);
+  };
+  const open = () => {
+    window.clearTimeout(retry);
+    retry = undefined;
+    source?.close();
+    source = null;
+    if (gone) return;
+    const opened = new EventSource(liveAddress(query, attendance.opening()));
+    source = opened;
+    opened.onopen = () => {
+      if (source === opened) backoff = 1000;
+    };
+    opened.onerror = () => {
+      if (gone || source !== opened) return;
+      if (opened.readyState === EventSource.CLOSED) {
+        // The browser gave it up (an answer that was not a stream): it is opened again here.
+        opened.close();
+        source = null;
+        later(backoff);
+        backoff = Math.min(backoff * 2, 15_000);
+      } else if (!attendance.current() && attendance.opening()) {
+        // The browser's own retry keeps the address: an active one, out of sight, opens passive.
+        later(1000);
+      }
+    };
+    for (const name of EVENTS) {
+      opened.addEventListener(name, (e) => {
+        if (gone || source !== opened) return;
+        const event = parse((e as MessageEvent).data);
+        // The root stream brings the home screen and every flight (a worker's too, decision
+        // D127); this page wants only its own story.
+        if (event && (event.event === "task" || event.event === "activation")) onEvent(event);
+      });
+    }
+  };
+  const attendance = watchAttendance(open, around);
+  open();
+  return () => {
+    gone = true;
+    attendance.stop();
+    window.clearTimeout(retry);
+    retry = undefined;
+    source?.close();
+    source = null;
+  };
+}
+
+/** `openPageStream` for as long as the page that calls it shows `query`. */
 export function usePageStream(query: string | null, onEvent: (event: LiveEvent) => void): void {
   const handler = useRef(onEvent);
   handler.current = onEvent;
   useEffect(() => {
     if (!query) return;
-    let source: EventSource | null = null;
-    // Opened again, passive or not, as the page goes out of sight and comes back (lib/attendance).
-    const open = () => {
-      source?.close();
-      const opened = new EventSource(liveAddress(query, attendance.opening()));
-      source = opened;
-      // The browser's own retry keeps the address: an active one, out of sight, opens passive.
-      opened.onerror = () => {
-        if (opened.readyState !== EventSource.CLOSED && !attendance.current() && attendance.opening()) {
-          window.setTimeout(() => source === opened && open(), 1000);
-        }
-      };
-      for (const name of EVENTS) {
-        opened.addEventListener(name, (e) => {
-          const event = parse((e as MessageEvent).data);
-          // The root stream brings the home screen and every flight (a worker's too, decision
-          // D127); this page wants only its own story.
-          if (event && (event.event === "task" || event.event === "activation")) {
-            handler.current(event);
-          }
-        });
-      }
-    };
-    const attendance = watchAttendance(open);
-    open();
-    return () => {
-      attendance.stop();
-      source?.close();
-    };
+    return openPageStream(query, (event) => handler.current(event));
   }, [query]);
 }

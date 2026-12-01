@@ -246,13 +246,25 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         return (host == "127.0.0.1" || host == "localhost") && url.port == address.port
     }
 
+    /// What may leave the window for the user's own apps: web pages and mail, never a scheme that
+    /// opens a program (`file:`, `x-apple…:`, an app's own URL scheme). Schemes are compared
+    /// lowercased, as WebKit hands them on as written.
+    private static let openOutside: Set<String> = ["http", "https", "mailto"]
+
+    private func opensOutside(_ url: URL) -> Bool {
+        Self.openOutside.contains(url.scheme?.lowercased() ?? "")
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
-        if isBoard(url) || url.scheme == "about" || url.scheme == "blob" || url.scheme == "data" {
+        // A `data:` page is never allowed: the board's page makes none, and one put in front of the
+        // window would carry the window's look without being the board.
+        let scheme = url.scheme?.lowercased() ?? ""
+        if isBoard(url) || scheme == "about" || scheme == "blob" {
             return decisionHandler(.allow)
         }
-        if ["http", "https", "mailto"].contains(url.scheme ?? "") {
+        if opensOutside(url) {
             NSWorkspace.shared.open(url)
         }
         decisionHandler(.cancel)
@@ -281,8 +293,13 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        // A link with `target="_blank"` (Markdown's) goes by the same allowlist as any other.
         if let url = navigationAction.request.url {
-            if isBoard(url) { webView.load(navigationAction.request) } else { NSWorkspace.shared.open(url) }
+            if isBoard(url) {
+                webView.load(navigationAction.request)
+            } else if opensOutside(url) {
+                NSWorkspace.shared.open(url)
+            }
         }
         return nil
     }

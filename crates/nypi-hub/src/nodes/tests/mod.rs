@@ -273,3 +273,43 @@ async fn the_node_sockets_links_end_with_the_register_that_took_them() {
     let ended = tokio::time::timeout(Duration::from_secs(5), device).await;
     assert!(ended.is_ok(), "the node's link ended with the register's service");
 }
+
+/// Decision D132: what waits on a node is taken off the register when the waiter is dropped,
+/// not only when it ends in order: a call whose caller stopped waiting, a question about a
+/// folder given up early, and a link whose future was dropped (it is taken off `connected`,
+/// with `gone` cancelled for whatever waits on it).
+#[tokio::test]
+async fn what_waits_on_a_node_is_let_go_when_its_waiter_is_dropped() {
+    let home = tempfile::tempdir().unwrap();
+    let nodes = Nodes::open(&Paths { home: home.path().to_path_buf() });
+    let socket = home.path().join("nodes.sock");
+    let serving = tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+    let (read, write) = dial(&socket).await.unwrap().into_split();
+    let device = tokio::spawn(nypi_node::link::serve(laptop(), read, write));
+    until("the laptop linked", || nodes.get("laptop").is_some()).await;
+    let node = nodes.get("laptop").unwrap();
+
+    let calling = tokio::spawn({
+        let node = node.clone();
+        async move { all(&node, "c-forever", json!({ "forever": true })).await }
+    });
+    until("the call waits", || nodes.waiting.lock().unwrap().contains_key("c-forever")).await;
+    calling.abort();
+    let _ = calling.await;
+    assert!(!nodes.waiting.lock().unwrap().contains_key("c-forever"), "a dropped call is not waited for");
+
+    let asking = tokio::spawn({
+        let nodes = nodes.clone();
+        // A question to a device that is not linked waits for it to come back: dropped meanwhile.
+        async move { nodes.update("nowhere", None, Duration::from_secs(30)).await }
+    });
+    until("the question waits", || nodes.updates.len() == 1).await;
+    asking.abort();
+    let _ = asking.await;
+    assert_eq!(nodes.updates.len(), 0, "a question given up is forgotten");
+
+    serving.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), device).await;
+    until("the dropped link is off the register", || nodes.get("laptop").is_none()).await;
+    assert!(node.gone.is_cancelled(), "whatever waited on the dropped link is let go");
+}

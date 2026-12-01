@@ -155,6 +155,9 @@ pub async fn follow(board: Arc<Board>) {
     let mut whole = true;
     let mut ids: HashSet<String> = HashSet::new();
     let mut flying = false;
+    // The traces only a flight made (chat's turn for the user) at the last read: one that went
+    // without its turn being written (a turn cut off before its record) is gone from the page too.
+    let mut shown_live: HashSet<String> = HashSet::new();
     loop {
         tokio::select! {
             change = changes.recv() => match change {
@@ -177,14 +180,25 @@ pub async fn follow(board: Arc<Board>) {
         }
         tokio::time::sleep(SETTLE).await;
         // What came while it settled is in this read: the turn in flight is always read again.
-        while let Ok(change) = changes.try_recv() {
-            moved(&change, &mut ids);
+        loop {
+            match changes.try_recv() {
+                Ok(change) => {
+                    moved(&change, &mut ids);
+                }
+                // Hints went by unread: only the whole window says what they named.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => whole = true,
+                Err(_) => break,
+            }
         }
         let live = super::web::flights(&board);
+        let live_now = super::traces::live_trace_ids(&live);
+        // A trace in flight that is no longer: read by its id, which is its turn's once written.
+        let vanished: HashSet<String> = shown_live.difference(&live_now).cloned().collect();
+        shown_live = live_now;
         let (paths, reads) = (board.paths.clone(), board.reads.clone());
         let ask = match whole || known.is_none() {
             true => None,
-            false => Some(std::mem::take(&mut ids)),
+            false => Some(std::mem::take(&mut ids).into_iter().chain(vanished.iter().cloned()).collect()),
         };
         let read_whole = ask.is_none();
         (whole, flying) = (false, false);
@@ -215,7 +229,7 @@ pub async fn follow(board: Arc<Board>) {
                 continue;
             }
             Some(known) if read_whole => diff(known, fresh, cutoff),
-            Some(known) => changed(known, fresh),
+            Some(known) => changed(known, fresh, &vanished),
         };
         if !update.traces.is_empty() || !update.removed.is_empty() {
             let _ = board.feed.updates.send(Arc::new(update));
@@ -224,15 +238,27 @@ pub async fn follow(board: Arc<Board>) {
 }
 
 /// What changed among the traces read again (`fresh`, a few) against those known, which keep the
-/// rest as they were.
-fn changed(known: &mut HashMap<String, TraceSummary>, fresh: Vec<TraceSummary>) -> TraceUpdate {
+/// rest as they were. `vanished` are traces only a flight made that is gone: one of them the read
+/// did not find as a record is removed, or the page would show it running for good.
+fn changed(
+    known: &mut HashMap<String, TraceSummary>,
+    fresh: Vec<TraceSummary>,
+    vanished: &HashSet<String>,
+) -> TraceUpdate {
     let mut update = TraceUpdate::default();
+    let read: HashSet<String> = fresh.iter().map(|summary| summary.id.clone()).collect();
     for summary in fresh {
         if known.get(&summary.id) != Some(&summary) {
             known.insert(summary.id.clone(), summary.clone());
             update.traces.push(summary);
         }
     }
+    for id in vanished {
+        if !read.contains(id) && known.remove(id).is_some() {
+            update.removed.push(id.clone());
+        }
+    }
+    update.removed.sort();
     update
 }
 
@@ -259,10 +285,30 @@ mod tests {
         let two = trace("c-2", "2026-11-30T11:05:00Z", 5_000, "ok");
         diff(&mut known, vec![one.clone(), two.clone()], 0);
         let done = trace("c-1", "2026-11-30T11:00:00Z", 9_000, "ok");
-        let update = changed(&mut known, vec![done.clone(), two.clone()]);
+        let update = changed(&mut known, vec![done.clone(), two.clone()], &HashSet::new());
         assert_eq!(update, TraceUpdate { traces: vec![done], removed: Vec::new() });
         assert_eq!(known.len(), 2, "the trace not read again is kept");
-        assert_eq!(changed(&mut known, vec![two]), TraceUpdate::default());
+        assert_eq!(changed(&mut known, vec![two], &HashSet::new()), TraceUpdate::default());
+    }
+
+    /// Decision D132: chat's turn for the user that ended without writing its record (cut off
+    /// before it) leaves the feed's partial read as removed, not as a trace running for good; one
+    /// whose record was written under its trace id is sent changed instead.
+    #[test]
+    fn a_turn_in_flight_that_went_without_a_record_is_removed() {
+        let mut known = HashMap::new();
+        let flying = trace("tr-9", "2026-11-30T11:00:00Z", 2_000, "running");
+        let other = trace("c-2", "2026-11-30T11:05:00Z", 5_000, "ok");
+        diff(&mut known, vec![flying.clone(), other.clone()], 0);
+        let gone: HashSet<String> = ["tr-9".to_string()].into();
+        let update = changed(&mut known, Vec::new(), &gone);
+        assert_eq!(update, TraceUpdate { traces: Vec::new(), removed: vec!["tr-9".into()] });
+        assert!(!known.contains_key("tr-9") && known.contains_key("c-2"));
+
+        diff(&mut known, vec![flying, other], 0);
+        let settled = trace("tr-9", "2026-11-30T11:00:00Z", 4_000, "ok");
+        let update = changed(&mut known, vec![settled.clone()], &gone);
+        assert_eq!(update, TraceUpdate { traces: vec![settled], removed: Vec::new() });
     }
 
     #[test]

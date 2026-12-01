@@ -46,7 +46,7 @@ pub fn in_hub(paths: &nypi_core::config::Paths) -> Option<std::sync::Arc<dyn nyp
 
 /// Stop a board that serves from a process of its own, and wait for it to let its port go.
 fn retire_board_of_its_own(paths: &nypi_core::config::Paths) {
-    let Some(serving) = nypi_board::running(paths).filter(|serving| serving.pid != std::process::id()) else {
+    let Some(serving) = nypi_board::running(paths).filter(board_of_its_own) else {
         return;
     };
     // SAFETY: kill only sends a signal to the process the board's own file names.
@@ -54,5 +54,31 @@ fn retire_board_of_its_own(paths: &nypi_core::config::Paths) {
     let began = std::time::Instant::now();
     while began.elapsed() < RETIRE_WAIT && nypi_core::ledger::process_alive(serving.pid) {
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Whether `serving` is a board in a process of its own (`nypi board`), the one kind this process
+/// may stop. A board a hub hosts names that hub's process: a hub starting beside another (whose
+/// `hub.sock` is not bound yet) must never take it for a board and stop it (decision D132).
+fn board_of_its_own(serving: &nypi_board::Serving) -> bool {
+    !serving.hosted && serving.pid != std::process::id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::board_of_its_own;
+
+    /// Decision D132: only a board of its own is stopped; a hub's hosted board, written by a hub
+    /// still starting, is that hub, and a file written before D132 (no `hosted`) is a board.
+    #[test]
+    fn a_hosted_board_is_never_taken_for_one_of_its_own() {
+        let serving = |text: &str| serde_json::from_str::<nypi_board::Serving>(text).unwrap();
+        let other = std::process::id() + 1;
+        let old = serving(&format!(r#"{{"pid":{other},"port":7878,"local":true}}"#));
+        assert!(board_of_its_own(&old), "a file from before D132 names a board of its own");
+        let hosted = serving(&format!(r#"{{"pid":{other},"port":7878,"local":true,"hosted":true}}"#));
+        assert!(!board_of_its_own(&hosted), "a hub's board is that hub");
+        let own = serving(&format!(r#"{{"pid":{},"port":7878,"local":true}}"#, std::process::id()));
+        assert!(!board_of_its_own(&own), "never this process");
     }
 }

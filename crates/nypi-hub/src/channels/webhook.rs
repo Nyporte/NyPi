@@ -213,7 +213,19 @@ impl IngestWebhookChannel {
         let Ok(envelope) = serde_json::from_slice::<InboundEnvelope>(&body.to_bytes()) else {
             return (StatusCode::BAD_REQUEST, json!({ "error": "the body is not an envelope (JSON)" }));
         };
-        let saved = match ingest(&self.vault, &envelope, chrono::Local::now()) {
+        // Decoding up to 12 MB of base64 and writing it to the vault is blocking work: off the
+        // runtime the conversation and the other channels share.
+        let vault = self.vault.clone();
+        let filed = tokio::task::spawn_blocking(move || {
+            let saved = ingest(&vault, &envelope, chrono::Local::now());
+            (saved, envelope)
+        })
+        .await;
+        let (saved, envelope) = match filed {
+            Ok(filed) => filed,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "filing it failed" })),
+        };
+        let saved = match saved {
             Ok(saved) => saved,
             Err(why) => return (StatusCode::BAD_REQUEST, json!({ "error": why })),
         };
@@ -229,19 +241,22 @@ impl IngestWebhookChannel {
         (StatusCode::OK, json!({ "saved": saved.note, "attachments": saved.attachments, "taskStarted": taken }))
     }
 
-    /// Serve on `listener` until `shutdown`.
+    /// Serve on `listener` until `shutdown`. Each connection is held here (decision D130), so
+    /// none outlives the channel: they end with it.
     pub async fn serve_on(self: Arc<Self>, listener: tokio::net::TcpListener, port: Port, shutdown: CancellationToken) {
         port.joined(NAME);
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             let stream = tokio::select! {
                 _ = shutdown.cancelled() => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => stream,
                     Err(_) => continue,
                 },
             };
             let (channel, port) = (self.clone(), port.clone());
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let (channel, port) = (channel.clone(), port.clone());
                     async move {
@@ -432,5 +447,31 @@ mod tests {
         let handle = Handle::parse(&settings.channels.webhook.secret).unwrap();
         SecretStore::open(&paths.home).unwrap().set(&handle, "a-long-enough-webhook-secret").unwrap();
         assert_eq!(crate::channels::Channels::from_settings(&paths, &settings, None).names(), ["webhook"]);
+    }
+
+    /// Decision D132: a connection the channel took ends with the channel; none is left running
+    /// on its own once the hub stops or hands over.
+    #[tokio::test]
+    async fn a_connection_ends_with_the_channel() {
+        use tokio::io::AsyncReadExt;
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let settings = WebhookSettings { enabled: true, ..Default::default() };
+        let handle = Handle::parse(&settings.secret).unwrap();
+        SecretStore::open(&paths.home).unwrap().set(&handle, "a-long-enough-webhook-secret").unwrap();
+        let channel = Arc::new(IngestWebhookChannel::new(&paths, &settings).unwrap());
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &FauxProvider::new(vec![])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn(channel.serve_on(listener, primary.thread().port(), shutdown.clone()));
+        // A caller that connects and says nothing: the server waits on its request.
+        let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        shutdown.cancel();
+        serving.await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), idle.read(&mut byte)).await;
+        assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "the connection was closed with the channel: {read:?}");
     }
 }

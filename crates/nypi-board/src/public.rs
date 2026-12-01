@@ -52,10 +52,12 @@ fn header_text(request: &Request<Incoming>, name: impl header::AsHeaderName) -> 
     request.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
 }
 
-fn new_token() -> String {
+/// A new session's secret: None when the system's random source failed, since a session made
+/// from zeroed bytes would be one any browser could guess (decision D132).
+fn new_token() -> Option<String> {
     let mut bytes = [0u8; 32];
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn set_cookie(response: &mut Response<Body>, token: Option<&str>) {
@@ -181,7 +183,7 @@ fn bodiless(response: Response<Body>) -> Response<Body> {
 /// What a browser without an admitted session gets: never the board's data. Looking (`GET`,
 /// `HEAD`) asks nothing; only the gate page's button (`POST /pair`) opens a join request and
 /// sets the pending session's cookie.
-pub async fn admission(board: &Board, request: &Request<Incoming>) -> Response<Body> {
+pub async fn admission(board: &std::sync::Arc<Board>, request: &Request<Incoming>) -> Response<Body> {
     let path = request.uri().path().to_string();
     if path.starts_with("/api/") {
         return json(board, StatusCode::UNAUTHORIZED, &serde_json::json!({ "error": "this browser is not admitted" }));
@@ -206,8 +208,16 @@ pub async fn admission(board: &Board, request: &Request<Incoming>) -> Response<B
     if head { bodiless(response) } else { response }
 }
 
-async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Response<Body> {
-    let paths = &board.paths;
+/// What `admit` takes of a request, so its reads and writes of the register run off the board's
+/// async threads (decision D132).
+struct Asking {
+    next: String,
+    token: Option<String>,
+    user_agent: String,
+    from: String,
+}
+
+async fn admit(board: &std::sync::Arc<Board>, request: &Request<Incoming>, pair: bool) -> Response<Body> {
     // Where the browser was going, its query too (decision D99); for the button, what it carried.
     let next = if pair {
         safe_next(
@@ -219,12 +229,40 @@ async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Respon
     } else {
         safe_next(request.uri().path_and_query().map_or("/", |at| at.as_str()))
     };
-    if let Some(token) = cookie(request, SESSION_COOKIE) {
+    let asking = Asking {
+        next,
+        token: cookie(request, SESSION_COOKIE),
+        user_agent: header_text(request, header::USER_AGENT),
+        from: header_text(request, CLIENT_HEADER),
+    };
+    let deciding = board.clone();
+    let Ok((response, tell_user)) = tokio::task::spawn_blocking(move || decide(&deciding, asking, pair)).await else {
+        return page(board, StatusCode::INTERNAL_SERVER_ERROR, "Not now", "<p>The board failed; try again.</p>", false);
+    };
+    if tell_user {
+        let notice = nypi_hub::notify::Notice {
+            source: "devices",
+            level: nypi_core::inspector::AlertLevel::Warning,
+            text: "Requests to see the board are being refused until tomorrow: more came today than NyPi \
+                   takes. If you did not ask for them, someone else is trying the entry.",
+            task: None,
+            shown_in: None,
+        };
+        nypi_hub::notify::post(&board.paths, None, notice).await;
+    }
+    response
+}
+
+/// The register's answer to a browser asking (`admit`), and whether the user is told that the
+/// day's requests are used up. Reads and writes files: called off the async threads.
+fn decide(board: &Board, asking: Asking, pair: bool) -> (Response<Body>, bool) {
+    let paths = &board.paths;
+    let Asking { next, token, user_agent, from } = asking;
+    if let Some(token) = token {
         let key = pairing::session_key(&token);
         match pairing::request_of(paths, &key) {
             Some(asked) if asked.answer == Some(JoinAnswer::Admit { trust: Trust::Personal }) => {
                 let peers = Peers::open(paths);
-                let user_agent = header_text(request, header::USER_AGENT);
                 let browser = Peer {
                     name: pairing::browser_name(&peers, &user_agent),
                     trust: Trust::Personal,
@@ -234,8 +272,8 @@ async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Respon
                 };
                 pairing::forget_request(paths, &asked.id);
                 return match peers.add(&key, browser) {
-                    Ok(_) => see_other(&next),
-                    Err(error) => reason_page(board, StatusCode::CONFLICT, "Not admitted", &error.to_string()),
+                    Ok(_) => (see_other(&next), false),
+                    Err(error) => (reason_page(board, StatusCode::CONFLICT, "Not admitted", &error.to_string()), false),
                 };
             }
             Some(asked) if asked.answer.is_some() => {
@@ -248,23 +286,30 @@ async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Respon
                     false,
                 );
                 set_cookie(&mut response, None);
-                return response;
+                return (response, false);
             }
             // Asked already (the button pressed twice): the waiting page, not a second request.
             Some(asked) if pairing::pending(paths).iter().any(|waiting| waiting.id == asked.id) => {
-                return if pair { see_other(&next) } else { waiting_page(board, &asked.code) };
+                return (if pair { see_other(&next) } else { waiting_page(board, &asked.code) }, false);
             }
             // Expired, or never made.
             _ => {}
         }
     }
     if !pair {
-        return gate_page(board, &next);
+        return (gate_page(board, &next), false);
     }
     // A new request, under a new session.
-    let token = new_token();
-    let user_agent = header_text(request, header::USER_AGENT);
-    let from = header_text(request, CLIENT_HEADER);
+    let Some(token) = new_token() else {
+        let response = page(
+            board,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Not now",
+            "<p>This machine could not make a safe session; try again.</p>",
+            false,
+        );
+        return (response, false);
+    };
     let new = NewRequest {
         kind: PeerKind::Browser,
         name: "browser".into(),
@@ -279,22 +324,12 @@ async fn admit(board: &Board, request: &Request<Incoming>, pair: bool) -> Respon
         Ok(_) => {
             let mut response = see_other(&next);
             set_cookie(&mut response, Some(&token));
-            response
+            (response, false)
         }
-        Err(refusal) => {
-            if refusal.tell_user {
-                let notice = nypi_hub::notify::Notice {
-                    source: "devices",
-                    level: nypi_core::inspector::AlertLevel::Warning,
-                    text: "Requests to see the board are being refused until tomorrow: more came today than NyPi \
-                           takes. If you did not ask for them, someone else is trying the entry.",
-                    task: None,
-                    shown_in: None,
-                };
-                nypi_hub::notify::post(paths, None, notice).await;
-            }
-            reason_page(board, StatusCode::TOO_MANY_REQUESTS, "Not now", &format!("{}.", refusal.reason))
-        }
+        Err(refusal) => (
+            reason_page(board, StatusCode::TOO_MANY_REQUESTS, "Not now", &format!("{}.", refusal.reason)),
+            refusal.tell_user,
+        ),
     }
 }
 

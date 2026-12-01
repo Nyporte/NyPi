@@ -44,8 +44,17 @@ board_index="$root/crates/nypi-cli/assets/board/index.html"
 need_board=$force_board
 if [[ ! -f "$board_index" ]]; then
     need_board=1
-elif [[ -n "$(find "$root/crates/nypi-board-ui/src" "$root/crates/nypi-board-ui/index.html" -newer "$board_index" 2>/dev/null | head -n 1)" ]]; then
-    need_board=1
+else
+    # Everything the page is built from: its sources, its static files (icons, the manifest), its
+    # dependencies, and the configuration Vite, Tailwind, PostCSS, and TypeScript read.
+    ui="$root/crates/nypi-board-ui"
+    board_inputs=("$ui/src" "$ui/static" "$ui/index.html" "$ui/package.json" "$ui/package-lock.json")
+    for config in "$ui"/vite.config.* "$ui"/tailwind.config.* "$ui"/postcss.config.* "$ui"/tsconfig*.json; do
+        if [[ -e "$config" ]]; then board_inputs+=("$config"); fi
+    done
+    if [[ -n "$(find "${board_inputs[@]}" -newer "$board_index" 2>/dev/null | head -n 1)" ]]; then
+        need_board=1
+    fi
 fi
 if [[ "$need_board" -eq 1 ]]; then
     echo "Building board UI…"

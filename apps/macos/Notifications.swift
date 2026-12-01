@@ -101,9 +101,20 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // Answered elsewhere: its banner goes, and it is forgotten.
         center?.removeDeliveredNotifications(withIdentifiers: Array(gone))
         for key in gone { missingSince.removeValue(forKey: key) }
+        let before = notified
         notified.subtract(gone)
+        saveNotified(ifChangedFrom: before)
+    }
+
+    /// Keep `notified` across launches, written only when it changed: `now` runs on every home
+    /// screen the stream sends, most of which change nothing here.
+    private func saveNotified(ifChangedFrom before: Set<String>) {
+        guard notified != before else { return }
         defaults.set(Array(notified), forKey: "notifiedInbox")
     }
+
+    /// How many answers sent from a banner are still under way; the app does not leave while one is.
+    private(set) var answering = 0
 
     // MARK: What the live stream says
 
@@ -113,6 +124,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         var waiting = Waiting()
         waiting.devicesLinked = devicesLinked(now)
         var current = Set<String>()
+        let before = notified
         let looking = userIsLooking()
         for entry in inboxEntries(now) {
             let key = entry.key
@@ -142,7 +154,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let now = Date()
         for key in notified.subtracting(current) where missingSince[key] == nil { missingSince[key] = now }
         for key in current { missingSince.removeValue(forKey: key) }
-        defaults.set(Array(notified), forKey: "notifiedInbox")
+        saveNotified(ifChangedFrom: before)
         sweep()
         return waiting
     }
@@ -250,7 +262,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 completionHandler()
                 return
             }
+            self.answering += 1
             self.send(action) { ok, message in
+                self.answering -= 1
                 // Said only when it did not work: the banner going is the answer otherwise.
                 if !ok {
                     self.post(key: "answer:\(UUID().uuidString)", title: "That answer did not go through",

@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nypi_ai::Message;
 use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
@@ -44,6 +45,10 @@ use crate::records::{
 /// How often an idle conversation looks for reflections that have finished, to say what they
 /// learned (the worker alone says it whenever it waits for a command).
 const REFLECTIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an idle activation is given to reach the Principal's queue before one the
+/// Principal no longer holds is taken to have ended without a word (decision D132).
+const IDLE_GRACE: Duration = Duration::from_secs(60);
 
 /// Serve a thread with chat in front until its command stream closes. `interrupted` are the
 /// tasks its conversation's last process left; the newest is resumed before anything else.
@@ -87,8 +92,8 @@ pub async fn serve(
     super::serve(shell, planes, commands).await
 }
 
-/// A slash or `!` command's outcome, from the worker's runtime.
-type Ran = (CommandId, String, CommandResult);
+/// A slash or `!` command's outcome, from the worker's runtime, and where it was sent from.
+type Ran = (CommandId, String, CommandResult, Option<Focus>);
 
 pub(crate) struct ThreePlanes {
     chat: ChatHandle,
@@ -101,9 +106,9 @@ pub(crate) struct ThreePlanes {
     /// Reports of settled tasks the principal is reviewing, by task: shown only if chat, having
     /// accepted one, says nothing of its own.
     held: Held,
-    /// The Principal's idle activations this thread started, and why: their passes are recorded
-    /// when they finish, and one waits at a time.
-    idle: HashMap<String, Why>,
+    /// The Principal's idle activations this thread started, why, and when: their passes are
+    /// recorded when they finish, and one waits at a time.
+    idle: HashMap<String, (Why, Instant)>,
     /// The user's shell commands waiting for or running on the worker's runtime, each under
     /// its own number, for `abort_bash`.
     bash: Arc<Mutex<Bash>>,
@@ -147,6 +152,22 @@ impl Held {
     }
 }
 
+/// The idle activations of `idle` the Principal no longer holds (not active, suspended, or
+/// queued) and that have had `IDLE_GRACE` to get there: they ended without a decision.
+fn vanished(
+    idle: &HashMap<String, (Why, Instant)>,
+    holds: &nypi_core::principal::PrincipalStatus,
+    now: Instant,
+) -> Vec<String> {
+    let held = |id: &str| {
+        holds.active.iter().chain(&holds.suspended).chain(&holds.queued).any(|activation| activation.id == id)
+    };
+    idle.iter()
+        .filter(|(id, (_, since))| now.saturating_duration_since(*since) >= IDLE_GRACE && !held(id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// Start a sourced prompt on the idle worker, as a task named for its origin: the run carries
 /// that name in the ledger, and the worker's own front end is its name again once it ends.
 async fn start_sourced(records: &Records, worker: &WorkerHandle, sourced: Sourced) -> Result<(), String> {
@@ -163,11 +184,18 @@ impl ThreePlanes {
         let Sourced { text, source, origin, cause, focus, note, why } = sourced;
         let handed = Handed { origin: origin.clone(), text, source, focus, note, why };
         let dmn = self.live.settings().dmn;
+        // An idle activation that ended without its decision (the Principal stopped, or its run
+        // was lost) would otherwise refuse every idle pass after it for the thread's whole life.
+        let holds = self.chat.principal().status();
+        for gone in vanished(&self.idle, &holds, Instant::now()) {
+            self.idle.remove(&gone);
+            crate::daemon::log(&format!("idle activation {gone} ended without a decision; idle passes go on"));
+        }
         let waiting = self.idle.keys().next().map(String::as_str);
         let (trigger, idle) = handed::trigger(&self.paths, &dmn, waiting, handed, chrono::Utc::now())?;
         let activation = nypi_core::principal::new_activation_id();
         if let Some(why) = idle {
-            self.idle.insert(activation.clone(), why);
+            self.idle.insert(activation.clone(), (why, Instant::now()));
         }
         self.chat.principal().wake_caused(activation.clone(), trigger, cause);
         records.emit(FromHub::ActivationQueued { activation: activation.clone(), origin });
@@ -206,6 +234,7 @@ impl ThreePlanes {
                     pulse: Some(pulse.0),
                     working,
                     stimulus,
+                    lookup,
                 }));
             }
             // A reply that had begun to show was set aside for the user's message (D101).
@@ -246,7 +275,7 @@ impl ThreePlanes {
             // user hears nothing. Accepted without words of chat's own, the worker's report is
             // the answer, as it was before reviews (decision D19).
             ModuleEvent::ActivationFinished { decision } => {
-                if let Some(why) = self.idle.remove(&decision.activation_id)
+                if let Some((why, _)) = self.idle.remove(&decision.activation_id)
                     && let Err(error) = crate::idle_pass::record_decision(&self.paths, why, &decision)
                 {
                     crate::daemon::log(&format!("the idle pass could not be recorded: {error}"));
@@ -282,7 +311,7 @@ impl Planes for ThreePlanes {
         match event {
             Event::Module(None) => return ControlFlow::Break(()),
             Event::Module(Some(event)) => self.module_event(shell, event).await,
-            Event::Ran((id, output, result)) => shell.command_ran(self, id, output, result),
+            Event::Ran((id, output, result, focus)) => shell.command_ran(self, id, output, result, focus),
             Event::Reflections => {
                 // What Lucia learned from a finished task, once its reflection is through.
                 let worker = self.chat.worker().clone();
@@ -342,6 +371,7 @@ impl Planes for ThreePlanes {
                 // behind the worker alone (a `!` command, a skill's prompt).
                 let worker = self.chat.worker().clone();
                 let done = self.commands_ran.clone();
+                let sent_from = focus.clone();
                 tokio::spawn(async move {
                     let result = worker
                         .with(move |runtime| {
@@ -350,14 +380,14 @@ impl Planes for ThreePlanes {
                         .await;
                     let (text, result) =
                         result.unwrap_or_else(|| ("The worker has stopped.".into(), CommandResult::Handled));
-                    let _ = done.send((id, text, result));
+                    let _ = done.send((id, text, result, sent_from));
                 });
             }
         }
     }
 
-    fn expanded(&mut self, _shell: &mut Shell, text: String) {
-        self.chat.say(text);
+    fn expanded(&mut self, _shell: &mut Shell, text: String, focus: Option<Focus>) {
+        self.chat.say_from(text, focus);
     }
 
     /// The command ran in the worker's runtime; chat answers the next message with it in view.
@@ -477,8 +507,11 @@ impl Planes for ThreePlanes {
     /// Nothing holds the conversation here, so the shell ends at once and `finish` stops it.
     fn input_closed(&mut self) {}
 
-    async fn finish(self) -> Vec<String> {
+    async fn finish(mut self) -> Vec<String> {
         self.chat.abort();
+        // A shell command of the user's still running would hold the worker, and the wait
+        // below with it, until it ended by itself.
+        self.abort_bash();
         // Input closed: let reflections on the last tasks finish saving what they learned.
         let waited = self
             .chat
@@ -556,11 +589,13 @@ mod tests {
         commands.send(json!({ "id": 1, "type": "prompt", "message": "is anything running?" }).to_string()).unwrap();
         let first = next_of(&mut records, "chat_settled").await;
         assert_eq!(
-            (first["reply"].clone(), first["working"].clone()),
-            (json!("Let me check the task list."), json!(true))
+            (first["reply"].clone(), first["working"].clone(), first["lookup"].clone()),
+            (json!("Let me check the task list."), json!(true), json!(true)),
+            "the first reply says a lookup's reply follows"
         );
         let second = next_of(&mut records, "chat_settled").await;
         assert_eq!((second["reply"].clone(), second["working"].clone()), (json!("Nothing is running."), json!(false)));
+        assert!(second.get("lookup").is_none(), "{second}");
         drop(commands);
         server.await.unwrap();
     }
@@ -954,6 +989,54 @@ mod tests {
         let alert: Alert = serde_json::from_value(record).unwrap();
         assert_eq!(alert.level, AlertLevel::Error);
         assert!(alert.message.contains("could not start its chat module"), "{}", alert.message);
+    }
+
+    /// A shell command of the user's still running does not hold the thread's end: it is
+    /// stopped before reflections are waited for (decision D132).
+    #[tokio::test]
+    async fn closing_the_input_stops_a_running_shell_command() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let worker = FauxProvider::new(vec![]);
+        let runtime = thread(home.path(), work.path(), &worker);
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let (out, _records) = crate::shell::wire();
+        let chat_options = options(&FauxProvider::new(vec![]));
+        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        commands.send(json!({ "id": 1, "type": "bash", "command": "sleep 60" }).to_string()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(commands);
+        tokio::time::timeout(std::time::Duration::from_secs(15), server)
+            .await
+            .expect("the thread ends without waiting for the command")
+            .unwrap();
+    }
+
+    /// An idle activation the Principal no longer holds is let go after a grace, so idle passes
+    /// go on after one that ended without a decision; one still held, or just handed over,
+    /// stays (decision D132).
+    #[test]
+    fn an_idle_activation_that_vanished_is_let_go() {
+        use nypi_core::principal::{ActivationView, PrincipalStatus};
+        let now = Instant::now();
+        let long_ago = now - IDLE_GRACE - Duration::from_secs(1);
+        let idle: HashMap<String, (Why, Instant)> = [
+            ("a-held".to_string(), (Why::Idle, long_ago)),
+            ("a-gone".to_string(), (Why::Idle, long_ago)),
+            ("a-new".to_string(), (Why::Interval, now)),
+        ]
+        .into();
+        let view = |id: &str| ActivationView {
+            id: id.into(),
+            priority: nypi_core::principal::Priority::P2,
+            kind: "idle".into(),
+            topic: String::new(),
+            steps: 0,
+            created: String::new(),
+        };
+        let holds = PrincipalStatus { active: None, suspended: Vec::new(), queued: vec![view("a-held")] };
+        assert_eq!(vanished(&idle, &holds, now), ["a-gone".to_string()]);
+        let holds = PrincipalStatus { active: Some(view("a-gone")), ..holds };
+        assert!(vanished(&idle, &holds, now).is_empty(), "still running");
     }
 
     /// A report under review is let go whatever the verdict, so a task sent back and then

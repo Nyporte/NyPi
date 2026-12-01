@@ -605,6 +605,15 @@ impl PlaneReporter {
     }
 }
 
+impl Drop for PlaneReporter {
+    /// A turn or activation dropped before it was finished (its task aborted, a panic) still
+    /// ends on the board (decision D132), as cut off: what it wrote is not its reply, and no page
+    /// is left showing it running.
+    fn drop(&mut self) {
+        self.end(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +636,31 @@ mod tests {
     /// The next report, failing the test instead of hanging when none comes.
     async fn next(reports: &mut mpsc::Receiver<Report>) -> Option<Report> {
         tokio::time::timeout(std::time::Duration::from_secs(10), reports.recv()).await.expect("a report within 10 s")
+    }
+
+    /// Decision D132: a plane's flight dropped while it was showing ends on the board, as cut
+    /// off; one finished first, or one that never showed, says nothing more.
+    #[tokio::test]
+    async fn a_plane_flight_dropped_unfinished_ends_on_the_board() {
+        let home = tempfile::tempdir().unwrap();
+        let (desk, mut reports) = Desk::open(home.path()).unwrap();
+        let reporter = |begun| PlaneReporter {
+            desk: Some(desk.clone()),
+            tracker: FlightTracker::new(FlightMeta::new(Plane::Chat, "turn-1"), Keeping::Whole),
+            begun,
+            stale: false,
+        };
+        drop(reporter(true));
+        match next(&mut reports).await {
+            Some(Report::Flight(FlightReport::Ended { cancelled, .. })) => assert!(cancelled, "cut off, not a reply"),
+            other => panic!("the flight's end, not {other:?}"),
+        }
+        let mut finished = reporter(true);
+        finished.finish();
+        assert!(matches!(next(&mut reports).await, Some(Report::Flight(FlightReport::Ended { cancelled: false, .. }))));
+        drop(finished);
+        drop(reporter(false));
+        assert!(reports.try_recv().is_err(), "a flight ends once, and one never shown not at all");
     }
 
     /// A desk is the home's whatever way it is named: a record written under a link to the home

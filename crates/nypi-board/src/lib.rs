@@ -109,6 +109,9 @@ pub struct Board {
     /// records, window marks, and model calls, parsed sessions, and the views pages share. The
     /// board's own; it goes with the board.
     reads: Arc<nypi_core::read_model::ReadCache>,
+    /// The board stops serving: every live stream ends with it (decision D132), so none keeps a
+    /// viewer counted or the board alive after the hub let it go.
+    stop: CancellationToken,
 }
 
 /// The least time between two drafts passed to the hub: the page sends one on a pause in typing
@@ -159,6 +162,7 @@ impl Board {
             feed: feed::TraceFeed::new(),
             look,
             reads: Arc::default(),
+            stop: CancellationToken::new(),
         })
     }
 
@@ -283,9 +287,15 @@ pub async fn run(paths: &Paths, host: Host, local: bool, port: u16, new_token: b
     }
     let board = Board::new(paths.clone(), host, token, None);
     // Where this board serves, for `nypi board --link` and the supervisor's status.
-    let serving = Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local };
+    let serving = Serving {
+        pid: std::process::id(),
+        started: nypi_core::process_status::now_stamp(),
+        port,
+        local,
+        hosted: false,
+    };
     let _ = status_file(paths).write(&serving);
-    let stop = CancellationToken::new();
+    let stop = board.stop.clone();
     let served = start(board, listener, None, stop.clone());
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -351,7 +361,7 @@ pub fn host(paths: &Paths, host: Host, local: bool, port: u16) -> anyhow::Result
         .enable_all()
         .build()?;
     let board = Board::new(paths.clone(), host, token, Some(desk));
-    let stop = CancellationToken::new();
+    let stop = board.stop.clone();
     let listener = {
         let _inside = runtime.enter();
         TcpListener::from_std(listener)
@@ -365,7 +375,10 @@ pub fn host(paths: &Paths, host: Host, local: bool, port: u16) -> anyhow::Result
         }
     };
     runtime.spawn(start(board.clone(), listener, Some(reports), stop.clone()));
-    let serving = Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local };
+    // Marked as the hub's own, so a second `nypi hub run` starting beside it never takes this
+    // process for a board of its own to stop (decision D132).
+    let serving =
+        Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local, hosted: true };
     let _ = status_file(paths).write(&serving);
     Ok(Arc::new(Hosted { board, runtime: Mutex::new(Some(runtime)), stop }))
 }
@@ -418,6 +431,10 @@ pub struct Serving {
     pub started: String,
     pub port: u16,
     pub local: bool,
+    /// Served inside a hub's process (decision D127): that process is the hub, never stopped as
+    /// a board of its own. False in a file written before decision D132.
+    #[serde(default)]
+    pub hosted: bool,
 }
 
 impl nypi_core::process_status::ProcessRecord for Serving {
@@ -457,16 +474,26 @@ pub fn open_running(paths: &Paths, serving: &Serving) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// NyPi.app's executable inside its bundle: `NyPiApp`, since a case-insensitive disk cannot hold
+/// `NyPi` beside `nypi` (scripts/build-macos-app.sh).
+const APP_EXECUTABLE: &str = "Contents/MacOS/NyPiApp";
+
 /// Where NyPi.app is installed, on a Mac.
 fn installed_app() -> Option<std::path::PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    [Some(std::path::PathBuf::from("/Applications/NyPi.app")), home.map(|home| home.join("Applications/NyPi.app"))]
-        .into_iter()
-        .flatten()
-        .find(|app| app.join("Contents/MacOS/NyPi").exists())
+    app_among(
+        [Some(std::path::PathBuf::from("/Applications/NyPi.app")), home.map(|home| home.join("Applications/NyPi.app"))]
+            .into_iter()
+            .flatten(),
+    )
+}
+
+/// The first of `bundles` that holds NyPi.app's executable.
+fn app_among(bundles: impl IntoIterator<Item = std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    bundles.into_iter().find(|app| app.join(APP_EXECUTABLE).exists())
 }
 
 /// The program that opens the board: NyPi.app, the Mac's `open`, or `xdg-open` where Linux has a
@@ -500,6 +527,18 @@ pub fn print_link(paths: &Paths) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// The home screen as a reader should see it: read again first when no stream followed it, since
+/// nothing keeps it current then (`publish_now`, decision D132).
+async fn now_current(board: &Arc<Board>) -> Arc<Now> {
+    if board.now.receiver_count() == 0 {
+        let reader = board.clone();
+        if let Ok(now) = tokio::task::spawn_blocking(move || reader.compute_now()).await {
+            board.now.send_replace(Arc::new(now));
+        }
+    }
+    board.now.borrow().clone()
+}
+
 /// Keep the home screen current, take what the hub's runtimes report (inside the hub), and
 /// serve the page, until `stop`.
 async fn start(
@@ -508,14 +547,16 @@ async fn start(
     reports: Option<mpsc::Receiver<Report>>,
     stop: CancellationToken,
 ) {
-    if let Some(mut reports) = reports {
+    // The board holds the desk whose sender feeds `reports`, and this task holds the board: the
+    // channel never closes by itself, so the task is ended with the board (decision D132).
+    let taking = reports.map(|mut reports| {
         let taking = board.clone();
         tokio::spawn(async move {
             while let Some(report) = reports.recv().await {
                 taking.hub.apply(report);
             }
-        });
-    }
+        })
+    });
     let first = board.clone();
     if let Ok(now) = tokio::task::spawn_blocking(move || first.compute_now()).await {
         board.now.send_replace(Arc::new(now));
@@ -528,10 +569,14 @@ async fn start(
     }
     publishing.abort();
     feeding.abort();
+    if let Some(taking) = taking {
+        taking.abort();
+    }
 }
 
 /// Send the home screen again when something on it changed, a moment after the change so a
-/// burst of events costs one update.
+/// burst of events costs one update. Nothing is read while no stream follows it (decision D132):
+/// an idle hub with no board open looks at no file; the first reader reads it (`now_current`).
 async fn publish_now(board: Arc<Board>) {
     let mut changes = board.hub.subscribe();
     loop {
@@ -547,6 +592,9 @@ async fn publish_now(board: Arc<Board>) {
                 },
                 _ = &mut wait => break,
             }
+        }
+        if board.now.receiver_count() == 0 {
+            continue;
         }
         tokio::time::sleep(SETTLE).await;
         while changes.try_recv().is_ok() {}

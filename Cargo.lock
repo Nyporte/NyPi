@@ -1496,7 +1496,6 @@ dependencies = [
  "nypi-board-proto",
  "nypi-core",
  "nypi-hub",
- "nypi-hub-proto",
  "nypi-mesh",
  "nypi-node",
  "nypi-vault",

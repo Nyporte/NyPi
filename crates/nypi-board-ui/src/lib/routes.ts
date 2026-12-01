@@ -4,6 +4,13 @@ import type React from "react";
 import { useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
+/** Whether a link's `href` is one of the board's own pages, to be routed in place: a path from
+ * the root. `//host/…` (and `/\host/…`, which browsers read the same way) names another site
+ * with the page's scheme, and opens outside like any other. */
+export function isBoardPath(href: string | null | undefined): href is string {
+  return !!href && href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/\\");
+}
+
 /** Where an old address goes, or null when it is a current one. */
 export function legacyRedirect(pathname: string, search: string): string | null {
   const q = new URLSearchParams(search);

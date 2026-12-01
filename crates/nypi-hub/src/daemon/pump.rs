@@ -308,6 +308,18 @@ pub(super) struct Relays {
     chat: usize,
     /// A relayed chat exchange handed work to the worker: its run is the channel's too.
     handed: bool,
+    /// The channel follows the conversation, as Telegram's channel does from its message's
+    /// answer until chat says something with nothing more to come or a report reaches it: what
+    /// chat says meanwhile streams to the channel (a D114 lookup's second reply, what the
+    /// Principal had chat tell the user), and the report that ends it is the channel's to show.
+    following: bool,
+}
+
+impl Relays {
+    /// What ends the channel's following, as the channel itself ends it: whether it followed.
+    fn settled(&mut self) -> bool {
+        std::mem::take(&mut self.following)
+    }
 }
 
 /// Whether a record is the worker moving: the protocol's own records and chat's turns are not.
@@ -386,13 +398,22 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
             }
             log("run settled: under review");
         }
+        // A pool task's end that nobody reviews (`chat.review` off) ends the channel's
+        // following, as a reviewed task's `task_report` does; a report still reaches the user as
+        // before, since the channel shows only what the record holds of an answer.
         FromHub::AgentSettled(settled) if beside => {
             dec_saturating(&hub.beside);
+            relays.settled();
             if !hub.quiet && !hub.attended() {
                 tell_settled(teller, settled).await;
             }
         }
-        FromHub::TaskReport(settled) if !hub.quiet && !hub.attended() => tell_settled(teller, settled).await,
+        FromHub::TaskReport(settled) => {
+            relays.settled();
+            if !hub.quiet && !hub.attended() {
+                tell_settled(teller, settled).await;
+            }
+        }
         // A run of the worker began; chat's own turns are not work under way.
         FromHub::Event(crate::records::RunEvent::Agent(nypi_agent::AgentEvent::AgentStart))
             if !record.is_chat() && !beside =>
@@ -403,10 +424,15 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
             log("run started");
         }
         // What the Principal had chat tell the owner (decision D84) is for them whatever else
-        // runs: with nobody there to read it, it is a notice.
+        // runs: with nobody there to read it, it is a notice, unless a channel that follows the
+        // conversation streamed it already.
         FromHub::ChatSettled(settled) if settled.stimulus => {
+            let relayed = match settled.working {
+                true => relays.following,
+                false => relays.settled(),
+            };
             let text = settled.reply.trim();
-            if !hub.quiet && !hub.attended() && !text.is_empty() {
+            if !hub.quiet && !hub.attended() && !relayed && !text.is_empty() {
                 teller.tell(AlertLevel::Notice, text, None).await;
             }
         }
@@ -424,16 +450,30 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
                 }
                 _ => unreachable!(),
             };
-            let relayed = relays.chat > 0;
+            // A reply the channel follows is its own, the second reply of a lookup its first
+            // promised among them (decision D114): that one comes after the exchange's own mark
+            // went with the first.
+            let relayed = relays.chat > 0 || relays.following;
             relays.chat = relays.chat.saturating_sub(1);
             if working {
                 relays.handed |= relayed;
-            } else if !hub.attended() && !relayed && !text.is_empty() {
-                teller.tell(level, &text, None).await;
+            } else {
+                relays.following = false;
+                if !hub.attended() && !relayed && !text.is_empty() {
+                    teller.tell(level, &text, None).await;
+                }
             }
         }
+        // A reply set aside (decision D101) is not the end of its exchange: every one the user
+        // stopped is settled next (an empty `chat_settled`), which takes its mark, and one a new
+        // message set aside is answered with that message. Counting the cancel too would take
+        // the next exchange's mark, and its answer would reach the user twice.
+        FromHub::ChatCancelled => {}
         // A channel's message started or steered the run: the channel relays it from here.
         FromHub::Response(response) if response.success && hub.relayed_by_a_channel(response) => {
+            // The channel follows from its message's answer on, unless it was handled at once.
+            relays.following |= response.command == "prompt"
+                && !matches!(response.disposition(), Some(crate::records::Disposition::Handled));
             match response.disposition() {
                 Some(crate::records::Disposition::Started) if hub.about.chat.is_some() => relays.chat += 1,
                 Some(crate::records::Disposition::Started) => relays.next_run = true,
@@ -452,6 +492,7 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
         // goes with its own `approval_resolved`, which the shell sends however its wait ends.
         FromHub::AgentSettled(settled) => {
             hub.busy.store(false, Ordering::SeqCst);
+            relays.settled();
             let (level, text) = settled_report(settled);
             log(&format!("run settled: {}", text.split(':').next().unwrap_or_default()));
             let ended = run.take();
@@ -640,6 +681,87 @@ mod tests {
         feed(json!({ "type": "agent_settled", "status": { "kind": "done", "text": "pushed" } })).await;
         assert_eq!(Outbox::new(paths.outbox()).load().len(), 1, "the channel told its own result");
         assert!(hub.relayed.lock().unwrap().is_empty(), "each mark goes once its response came");
+        pumping.abort();
+    }
+
+    /// A pump of a thread with chat in front, nobody attached, and a way to feed it records.
+    async fn chat_pump(
+        paths: &Paths,
+        work: &std::path::Path,
+    ) -> (Arc<Hub>, mpsc::UnboundedSender<Outgoing>, broadcast::Receiver<Arc<Outgoing>>, tokio::task::JoinHandle<()>)
+    {
+        let runtime = super::super::tests::runtime(&paths.home, work, &FauxProvider::new(vec![]));
+        let chat = Hello { chat: Some("faux/faux-1".into()), ..Hello::default() };
+        let hub = Hub::new(chat, runtime.inspector(), false, false);
+        let (out, records) = mpsc::unbounded_channel();
+        let teller = Teller::new(paths.clone(), Notifier::of_outlets(paths, crate::notify::Outlets::default()));
+        let pumping = tokio::spawn(pump(hub.clone(), records, teller, None));
+        let watching = hub.lines.subscribe();
+        (hub, out, watching, pumping)
+    }
+
+    fn told(paths: &Paths) -> Vec<String> {
+        Outbox::new(paths.outbox()).load().into_iter().map(|notice| notice.text).collect()
+    }
+
+    /// Decision D132: a channel that follows the conversation streams what chat says next, the
+    /// lookup's second reply (decision D114) and what the Principal had chat tell the user among
+    /// it, so neither is told again as a notice (Telegram heard each twice); once chat has said
+    /// something with nothing more to come, a stimulus nobody follows is a notice again.
+    #[tokio::test]
+    async fn what_a_following_channel_streams_is_not_told_again() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (hub, out, mut watching, pumping) = chat_pump(&paths, work.path()).await;
+        let mut feed = async |record: Value| {
+            out.send(super::super::tests::typed(record)).unwrap();
+            watching.recv().await.unwrap();
+        };
+        hub.relayed.lock().unwrap().insert("tg-1".into());
+        feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
+                     "data": { "disposition": "started" } }))
+        .await;
+        feed(json!({ "type": "chat_settled", "reply": "Let me look.", "pulse": "p-1", "working": true })).await;
+        feed(json!({ "type": "chat_settled", "reply": "It ran at noon.", "pulse": "p-1", "working": false })).await;
+        assert!(told(&paths).is_empty(), "the lookup's reply streamed to the channel: {:?}", told(&paths));
+
+        hub.relayed.lock().unwrap().insert("tg-2".into());
+        feed(json!({ "type": "response", "command": "prompt", "id": "tg-2", "success": true,
+                     "data": { "disposition": "started" } }))
+        .await;
+        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true })).await;
+        feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": false, "stimulus": true }))
+            .await;
+        assert!(told(&paths).is_empty(), "the stimulus streamed to the channel: {:?}", told(&paths));
+
+        feed(json!({ "type": "chat_settled", "reply": "A note for later.", "working": false, "stimulus": true })).await;
+        assert_eq!(told(&paths), ["A note for later."], "nobody follows: a notice");
+        pumping.abort();
+    }
+
+    /// Decision D132: a reply the user stopped is settled next, empty, and that settle takes its
+    /// exchange's mark; the cancel takes none, or the next exchange's answer would be told twice.
+    #[tokio::test]
+    async fn a_reply_set_aside_takes_its_exchange_mark_once() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (hub, out, mut watching, pumping) = chat_pump(&paths, work.path()).await;
+        let mut feed = async |record: Value| {
+            out.send(super::super::tests::typed(record)).unwrap();
+            watching.recv().await.unwrap();
+        };
+        for id in ["tg-1", "tg-2"] {
+            hub.relayed.lock().unwrap().insert(id.into());
+            feed(json!({ "type": "response", "command": "prompt", "id": id, "success": true,
+                         "data": { "disposition": "started" } }))
+            .await;
+        }
+        feed(json!({ "type": "chat_cancelled" })).await;
+        feed(json!({ "type": "chat_settled", "reply": "", "working": false })).await;
+        feed(json!({ "type": "chat_settled", "reply": "The second answer.", "working": false })).await;
+        assert!(told(&paths).is_empty(), "both exchanges were the channel's: {:?}", told(&paths));
+        feed(json!({ "type": "chat_settled", "reply": "Said from elsewhere.", "working": false })).await;
+        assert_eq!(told(&paths), ["Said from elsewhere."]);
         pumping.abort();
     }
 }

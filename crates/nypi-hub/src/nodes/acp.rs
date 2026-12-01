@@ -27,6 +27,34 @@ pub(super) type AcpSessions = Arc<Mutex<HashMap<String, RemoteAcp>>>;
 /// How long a node gets to start a harness and say so.
 const ACP_OPEN_WAIT: Duration = Duration::from_secs(90);
 
+/// A session being opened, until it is: dropped before then (the open failed, or whoever opened
+/// it stopped waiting), it takes the session off the register and closes its harness over the
+/// link the device is on now, so no harness is left running for a session nobody holds.
+struct Opening {
+    nodes: Arc<Nodes>,
+    device: String,
+    id: String,
+    /// Whether the node was asked to start a harness, so that there is one to close.
+    asked: bool,
+    opened: bool,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.opened {
+            return;
+        }
+        self.nodes.acp.lock().unwrap().remove(&self.id);
+        // Only over a link it is on now: one that comes back later has its harness closed when
+        // the unknown session speaks (`deliver_acp`).
+        if self.asked
+            && let Some(node) = self.nodes.get(&self.device)
+        {
+            let _ = node.to_node.send(ToNode::AcpClose { id: self.id.clone() });
+        }
+    }
+}
+
 impl RemoteNode {
     /// Pass on a word of an ACP session to the session it is about. A word of a session the hub
     /// does not know (it gave the session up while the device was away) is answered with a
@@ -96,6 +124,8 @@ impl Nodes {
         let entry =
             RemoteAcp { device: device.to_string(), opened: Some(opened), lines: lines_in.clone(), fabric: fabric_in };
         self.acp.lock().unwrap().insert(id.clone(), entry);
+        let mut opening =
+            Opening { nodes: self.clone(), device: device.to_string(), id: id.clone(), asked: false, opened: false };
         let open = ToNode::AcpOpen {
             id: id.clone(),
             agent: request.agent,
@@ -109,9 +139,9 @@ impl Nodes {
             None => false,
         };
         if !sent {
-            self.acp.lock().unwrap().remove(&id);
             return Err(format!("{device} is not connected"));
         }
+        opening.asked = true;
         // A device that stays away while its harness starts will not say so: no waiting out the
         // whole start time for it.
         let started = tokio::select! {
@@ -122,18 +152,9 @@ impl Nodes {
             },
             _ = self.away_past_grace(device) => Err(format!("{device} disconnected while the harness was starting")),
         };
-        let mcp_server = match started {
-            Ok(server) => server,
-            Err(why) => {
-                self.acp.lock().unwrap().remove(&id);
-                // Only over a link it is on now: one that comes back later has its harness closed
-                // when the unknown session speaks (`deliver_acp`).
-                if let Some(node) = self.get(device) {
-                    let _ = node.to_node.send(ToNode::AcpClose { id });
-                }
-                return Err(why);
-            }
-        };
+        // A failed start is closed by `opening` as it is dropped.
+        let mcp_server = started?;
+        opening.opened = true;
         // Lines and the hub's Fabric answers go over the device's link as it is when they go.
         let (tx_lines, mut outgoing) = mpsc::unbounded_channel::<String>();
         let (tx_fabric, mut answers) = mpsc::unbounded_channel::<nypi_node::FabricReply>();

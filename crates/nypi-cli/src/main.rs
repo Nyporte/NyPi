@@ -1452,7 +1452,14 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     // The hub serves the board in its own process (decision D127), started before the
     // conversation's runtime so that runtime, and every one after it, reports to it.
     // Never beside a hub already running here: that one serves its own.
-    let hosted_board = (hub_here && !client::hub_running(&paths)).then(|| board::in_hub(&paths)).flatten();
+    // This process is the daemon from here: its log starts now, so the board's own lines
+    // (where it serves, why it could not start) are kept (decision D132).
+    let hosted_board = (hub_here && !client::hub_running(&paths))
+        .then(|| {
+            nypi_hub::daemon::start_logging();
+            board::in_hub(&paths)
+        })
+        .flatten();
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd,
         model: common.model.clone(),

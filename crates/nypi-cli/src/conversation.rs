@@ -1,7 +1,7 @@
 //! What an interface knows of the conversation (decision D128), worked out once from the hub's
 //! typed records for the line-based terminal (`client.rs`) and the full-screen UI (`tui/`) alike:
-//! whether chat is replying and a task is working or under review, the questions waiting here,
-//! whose words a record carries (one's own are on screen already, a prompt nobody typed is
+//! whether chat is replying and a task is working or under review, the questions and join
+//! requests waiting here, whose words a record carries (one's own are on screen already, a prompt nobody typed is
 //! announced by a note), and what a typed line asks of the hub. Each interface draws what it
 //! likes of a record; what the record means is decided here, so the two cannot drift apart.
 
@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use nypi_agent::AgentEvent;
 use nypi_hub::records::{HubRecord, RunEvent, said};
-use nypi_hub_proto::{ApprovalAsked, FromHub};
+use nypi_hub_proto::{ApprovalAsked, FromHub, JoinAsked};
 use serde_json::{Value, json};
 
 use crate::client::{message, new_id};
+
+/// At most this many of one's own messages wait for their echo.
+const MINE_LIMIT: usize = 32;
 
 /// What a record changed that an interface may want to say.
 #[derive(Debug, Default, PartialEq)]
@@ -24,6 +27,8 @@ pub struct Observed {
     pub elsewhere: Option<bool>,
     /// How long the run that just settled took, as seen from here.
     pub took: Option<Duration>,
+    /// A join request waiting here was answered or went: who asked.
+    pub join_gone: Option<String>,
 }
 
 /// What the thread is doing, as a typed line is read against it.
@@ -78,8 +83,11 @@ pub struct Conversation {
     reviewing: BTreeSet<String>,
     /// Questions waiting, oldest first.
     asked: VecDeque<ApprovalAsked>,
-    /// What this interface said and has not seen come back.
-    mine: VecDeque<String>,
+    /// What this interface said and has not seen come back: the command's id when it is known,
+    /// and the words as the hub takes them (trimmed).
+    mine: VecDeque<(Option<String>, String)>,
+    /// Join requests waiting, oldest first (decision D93).
+    joins: VecDeque<JoinAsked>,
     /// Prompts that are nobody's words, announced by a note.
     sourced: Vec<String>,
     /// The last thing somebody said: the name of a task that starts without one.
@@ -97,6 +105,7 @@ impl Conversation {
             reviewing: BTreeSet::new(),
             asked: VecDeque::new(),
             mine: VecDeque::new(),
+            joins: VecDeque::new(),
             sourced: Vec::new(),
             last_said: String::new(),
         }
@@ -133,6 +142,11 @@ impl Conversation {
         self.asked.iter().map(|asked| asked.id.clone()).collect()
     }
 
+    /// The join requests waiting, oldest first.
+    pub fn joins(&self) -> impl Iterator<Item = &JoinAsked> {
+        self.joins.iter()
+    }
+
     /// The oldest question waiting, and how many wait.
     pub fn oldest(&self) -> Option<(&ApprovalAsked, usize)> {
         self.asked.front().map(|asked| (asked, self.asked.len()))
@@ -141,10 +155,22 @@ impl Conversation {
     /// A message this interface is sending: not shown again when it comes back. A command's
     /// text never comes back as somebody's words.
     pub fn sent(&mut self, text: &str) {
-        if !text.starts_with(['/', '!']) {
-            self.mine.push_back(text.to_string());
-            self.replying |= self.chat;
+        self.sent_as(None, text);
+    }
+
+    /// A message sent under the command's `id`, so a refusal of it takes it off `mine`. The hub
+    /// trims what it takes, so the words are kept trimmed, or they would never match their echo.
+    fn sent_as(&mut self, id: Option<String>, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || text.starts_with(['/', '!']) {
+            return;
         }
+        self.mine.push_back((id, text.to_string()));
+        // An echo that never comes (a hub that dropped it) must not keep the queue growing.
+        while self.mine.len() > MINE_LIMIT {
+            self.mine.pop_front();
+        }
+        self.replying |= self.chat;
     }
 
     /// A command this interface sends: an answer takes its question off here at once.
@@ -154,7 +180,10 @@ impl Conversation {
                 let id = command["id"].as_str().unwrap_or_default().to_string();
                 self.answered(&id);
             }
-            Some("prompt") => self.sent(command["message"].as_str().unwrap_or_default()),
+            Some("prompt") => {
+                let id = command["id"].as_str().map(str::to_string);
+                self.sent_as(id, command["message"].as_str().unwrap_or_default());
+            }
             _ => {}
         }
     }
@@ -174,11 +203,14 @@ impl Conversation {
             return observed;
         }
         if let Some(text) = said(record) {
-            // One's own words are on screen already; a prompt nobody typed was announced.
-            if let Some(index) = self.sourced.iter().position(|known| *known == text) {
+            // One's own words are on screen already; a prompt nobody typed was announced. Words
+            // of one's own sent before these and never echoed (refused, or lost) are let go
+            // with them, so one that never comes back cannot hold up every later echo.
+            let trimmed = text.trim();
+            if let Some(index) = self.sourced.iter().position(|known| known.trim() == trimmed) {
                 self.sourced.remove(index);
-            } else if self.mine.front() == Some(&text) {
-                self.mine.pop_front();
+            } else if let Some(index) = self.mine.iter().position(|(_, mine)| mine == trimmed) {
+                self.mine.drain(..=index);
             } else {
                 observed.said = Some(text.clone());
             }
@@ -193,7 +225,28 @@ impl Conversation {
                 self.busy = true;
                 self.started = Some(Instant::now());
             }
-            FromHub::ChatSettled(_) | FromHub::ChatCancelled | FromHub::ChatFailed(_) => self.replying = false,
+            // A first reply whose lookup's reply follows (decision D114): chat is still answering.
+            FromHub::ChatSettled(settled) => self.replying = settled.lookup,
+            FromHub::ChatCancelled | FromHub::ChatFailed(_) => self.replying = false,
+            // A prompt the hub refused never comes back as somebody's words.
+            FromHub::Response(response) if !response.success && response.command == "prompt" => {
+                if let Some(id) = response.id.as_ref().and_then(Value::as_str) {
+                    // Chat answers nothing for it; when it was the last message, nothing is left
+                    // to answer (an earlier one's reply already came, or comes before it).
+                    if self.mine.back().is_some_and(|(sent, _)| sent.as_deref() == Some(id)) {
+                        self.replying = false;
+                    }
+                    self.mine.retain(|(sent, _)| sent.as_deref() != Some(id));
+                }
+            }
+            FromHub::JoinRequest(asked) if !self.joins.iter().any(|known| known.id == asked.id) => {
+                self.joins.push_back(asked.clone());
+            }
+            FromHub::JoinResolved { id } => {
+                if let Some(index) = self.joins.iter().position(|known| known.id == *id) {
+                    observed.join_gone = self.joins.remove(index).map(|asked| asked.name);
+                }
+            }
             FromHub::ApprovalRequest(asked) if !self.asked.iter().any(|known| known.id == asked.id) => {
                 self.asked.push_back(asked.clone());
             }
@@ -219,6 +272,18 @@ impl Conversation {
 
     /// Turn a typed line into what it asks of the hub.
     pub fn typed(&self, line: &str, answering: Answering) -> Typed {
+        // `/admit` or `/refuse` with no code answers the oldest join request waiting here.
+        let mut words = line.split_whitespace();
+        let verb = words.next().unwrap_or_default();
+        let coded = line.split_whitespace().any(|word| word.chars().all(|c| c.is_ascii_digit()));
+        if matches!(verb, "/admit" | "/refuse")
+            && !coded
+            && let Some(oldest) = self.joins().next()
+        {
+            let rest: Vec<&str> = words.collect();
+            let line = [verb, oldest.code.as_str()].into_iter().chain(rest).collect::<Vec<_>>().join(" ");
+            return typed(&line, &self.waiting(), self.busy(), answering);
+        }
         typed(line, &self.waiting(), self.busy(), answering)
     }
 }
@@ -376,5 +441,77 @@ mod tests {
         conversation.observe(&record(json!({ "type": "sourced_prompt", "origin": "timer", "text": "check" })));
         let echoed = record(json!({ "type": "message_end", "message": nypi_ai::Message::user_text("check") }));
         assert_eq!(conversation.observe(&echoed).said, None, "announced, not shown again");
+    }
+
+    /// Words the hub trimmed still match their echo, and one that never comes back (refused, or
+    /// lost) holds up no later echo (decision D132).
+    #[test]
+    fn an_echo_that_never_comes_back_stalls_nothing() {
+        let mut conversation = Conversation::new(false, false);
+        conversation.sent("  padded words \n");
+        assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "padded words" }))).said, None);
+
+        conversation.sending(&json!({ "id": "c-1", "type": "prompt", "message": "refused one" }));
+        conversation.sending(&json!({ "id": "c-2", "type": "prompt", "message": "taken one" }));
+        conversation.observe(&record(
+            json!({ "type": "response", "id": "c-1", "command": "prompt", "success": false, "error": "no" }),
+        ));
+        assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "taken one" }))).said, None);
+
+        // One lost without a word: the next echo of one's own lets it go too.
+        conversation.sent("lost");
+        conversation.sent("arrives");
+        assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "arrives" }))).said, None);
+        let later = conversation.observe(&record(json!({ "type": "user_said", "text": "lost" })));
+        assert_eq!(later.said.as_deref(), Some("lost"), "somebody else saying it later is shown");
+        assert!(conversation.mine.is_empty());
+
+        for n in 0..100 {
+            conversation.sent(&format!("never echoed {n}"));
+        }
+        assert_eq!(conversation.mine.len(), MINE_LIMIT, "bounded");
+    }
+
+    /// A first reply whose lookup follows keeps chat answering; the lookup's reply ends it.
+    #[test]
+    fn chat_is_still_replying_while_its_lookup_runs() {
+        let mut conversation = Conversation::new(true, false);
+        conversation.sent("is anything running?");
+        let first = json!({ "type": "chat_settled", "reply": "Let me look.", "working": true, "lookup": true });
+        conversation.observe(&record(first));
+        assert!(conversation.replying() && !conversation.idle());
+        conversation.observe(&record(json!({ "type": "chat_settled", "reply": "Nothing.", "working": false })));
+        assert!(!conversation.replying() && conversation.idle());
+
+        // A prompt the hub refused leaves chat with nothing to answer.
+        conversation.sending(&json!({ "id": "c-9", "type": "prompt", "message": "hi" }));
+        assert!(conversation.replying());
+        conversation.observe(&record(
+            json!({ "type": "response", "id": "c-9", "command": "prompt", "success": false, "error": "busy" }),
+        ));
+        assert!(!conversation.replying());
+    }
+
+    /// A join request waits here until it is answered, wherever that happens.
+    #[test]
+    fn join_requests_wait_until_resolved() {
+        let mut conversation = Conversation::new(true, false);
+        let asked = json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini", "code": "123456" });
+        conversation.observe(&record(asked.clone()));
+        conversation.observe(&record(asked));
+        assert_eq!(conversation.joins().map(|join| join.id.as_str()).collect::<Vec<_>>(), ["j-1"], "once");
+        let gone = conversation.observe(&record(json!({ "type": "join_resolved", "id": "j-1" })));
+        assert_eq!(gone.join_gone.as_deref(), Some("mini"));
+        assert_eq!(conversation.joins().count(), 0);
+        let unknown = conversation.observe(&record(json!({ "type": "join_resolved", "id": "j-2" })));
+        assert_eq!(unknown.join_gone, None);
+
+        // With one waiting, `/admit` alone answers it.
+        conversation
+            .observe(&record(json!({ "type": "join_request", "id": "j-3", "name": "phone", "code": "654321" })));
+        let Typed::Command(admit) = conversation.typed("/admit exec-only", Answering::Bare) else { panic!() };
+        assert_eq!(admit["message"], "/admit 654321 exec-only");
+        let Typed::Command(named) = conversation.typed("/refuse 111111", Answering::Bare) else { panic!() };
+        assert_eq!(named["message"], "/refuse 111111", "a code given is kept");
     }
 }

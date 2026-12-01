@@ -36,6 +36,28 @@ pub enum Ended {
     Handover(Arc<Handover>),
 }
 
+/// What the hub is doing about being handed over (decision D132). A move and a step-down both
+/// write `instance.json`, and a step-down sets the state aside under `diverged/`: exactly one of
+/// them may, so every change of mode is made under one lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Idle,
+    /// A move is under way. `higher` is a step-down heard meanwhile: the move settles it at its
+    /// next check, abandoning the move and stepping down, since a hub at a higher epoch exists
+    /// and the move's target would be one more.
+    Moving { higher: Option<u64> },
+    /// Stepping down for the hub at this epoch, with no move under way: no move may begin, and
+    /// the service's end steps down.
+    SteppingDown(u64),
+    /// The step-down was taken in hand (by the service's end, or by a move that met a higher
+    /// epoch): once only, so the state is never set aside twice.
+    SteppedDown,
+    /// The move's target applied the last difference and this machine is becoming its node: a
+    /// higher epoch heard from now on is the new hub's to hear, not this one's.
+    Moved,
+}
+
 #[derive(Default)]
 pub struct Handover {
     /// The scheduler, idle passes, and goal reviews stop.
@@ -45,32 +67,89 @@ pub struct Handover {
     /// Shared with every runtime of the hub: a run stopped while it is on stays running in the
     /// ledger, for the hub that takes over (decision D95).
     pub(crate) flag: nypi_core::runtime::HandingOver,
-    started: AtomicBool,
+    mode: Mutex<Mode>,
     ended: tokio::sync::Notify,
     has_ended: AtomicBool,
-    higher: Mutex<Option<u64>>,
     outcome: Mutex<Option<Outcome>>,
     done: tokio::sync::Notify,
 }
 
 impl Handover {
-    /// A move begins; false when one is under way already.
+    /// A move begins; false when one is under way already, or the hub is stepping down.
     pub(crate) fn begin(&self) -> bool {
-        !self.started.swap(true, Ordering::SeqCst)
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            Mode::Idle => {
+                *mode = Mode::Moving { higher: None };
+                true
+            }
+            _ => false,
+        }
     }
 
-    /// Another hub holds `epoch`: stop, and step down.
+    /// Another hub holds `epoch`: stop, and step down. During a move, the move steps down at its
+    /// next check; once its target has applied the last difference, this is not the hub any more.
     pub(crate) fn step_down(&self, epoch: u64) {
         {
-            let mut higher = self.higher.lock().unwrap();
-            *higher = Some(higher.unwrap_or(0).max(epoch));
+            let mut mode = self.mode.lock().unwrap();
+            *mode = match *mode {
+                Mode::Idle => Mode::SteppingDown(epoch),
+                Mode::SteppingDown(held) => Mode::SteppingDown(held.max(epoch)),
+                Mode::Moving { higher } => Mode::Moving { higher: Some(higher.unwrap_or(0).max(epoch)) },
+                Mode::Moved | Mode::SteppedDown => {
+                    return log(&format!("another hub holds epoch {epoch}; this one is handed over already"));
+                }
+            };
         }
         log(&format!("another hub holds epoch {epoch}: this one steps down"));
         self.stop.cancel();
     }
 
-    pub(crate) fn stepping_down(&self) -> Option<u64> {
-        *self.higher.lock().unwrap()
+    /// The epoch to step down for, when the hub is stepping down with no move under way, taken
+    /// once: the service's end is then what steps down. A move settles a step-down itself.
+    pub(crate) fn take_step_down(&self) -> Option<u64> {
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            Mode::SteppingDown(epoch) => {
+                *mode = Mode::SteppedDown;
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the move may go on: Err with the epoch to step down for when a higher one was
+    /// heard while it ran, which the move then steps down for (and nothing else does).
+    fn may_go_on(&self) -> Result<(), u64> {
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            Mode::Moving { higher: Some(epoch) } => {
+                *mode = Mode::SteppedDown;
+                Err(epoch)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The move goes through, if no higher epoch was heard first; from now on none is acted on.
+    fn commit(&self) -> Result<(), u64> {
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            Mode::Moving { higher: Some(epoch) } => {
+                *mode = Mode::SteppedDown;
+                Err(epoch)
+            }
+            Mode::Moving { higher: None } => {
+                *mode = Mode::Moved;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
     }
 
     pub(crate) fn work_has_ended(&self) {
@@ -176,7 +255,10 @@ fn stop_board(remote: &remote::Remote) {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    if let Some(pid) = serving["pid"].as_u64().map(|pid| pid as i32).filter(|pid| *pid > 1)
+    // A hosted board's file names a hub's process, never a board's own (decision D132).
+    let hosted = serving["hosted"].as_bool().unwrap_or(false);
+    if !hosted
+        && let Some(pid) = serving["pid"].as_u64().map(|pid| pid as i32).filter(|pid| *pid > 1)
         && pid as u32 != std::process::id()
     {
         // SAFETY: kill only sends a signal to the process the board's own file names.
@@ -187,13 +269,18 @@ fn stop_board(remote: &remote::Remote) {
 /// A personal machine takes the hub's place (`move` link). Nothing on this side changes until
 /// the target has said what its copy has: a link that never says it leaves the hub as it was,
 /// working. Then the work stops, and nothing else changes until the target has applied the last
-/// difference; then this hub becomes its node.
+/// difference; then this hub becomes its node. `stop` is the link's own (the machine was
+/// unpaired, or the hub stopped): until the target has applied the copy it ends the move, which
+/// then did not happen. A higher epoch heard while the move runs wins: the move is abandoned and
+/// this hub steps down (decision D132), checked once the work has ended and again before the
+/// hub becomes the target's node.
 pub(super) async fn move_out<R, W>(
     remote: &Arc<remote::Remote>,
     peer: &Peer,
     read: &mut BufReader<R>,
     write: &mut W,
     via: remote::Via,
+    stop: &CancellationToken,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin,
@@ -203,21 +290,36 @@ where
     let paths = &remote.paths;
     // Heard before anything stops (decision D95): the old hub stops its work only for a move that
     // can go through, never for a link that went quiet or said something else.
-    let heard = tokio::time::timeout(Duration::from_secs(30), standby::hear(read)).await;
+    let heard = tokio::select! {
+        heard = tokio::time::timeout(Duration::from_secs(30), standby::hear(read)) => heard,
+        _ = stop.cancelled() => return Err("the link was closed".into()),
+    };
     let Ok(Ok(Said::Have { manifest, direct })) = heard else {
         return Err("the machine did not say what its copy has".into());
     };
     if !handover.begin() {
-        return Err("a move of the hub is under way already".into());
+        return Err("a move of the hub is under way already, or it is stepping down".into());
     }
     log(&format!("{} takes the hub's place; stopping work", peer.name));
     stop_work(remote).await;
     let failed = |reason: String| {
         handover.flag.set(false);
+        // A higher epoch heard meanwhile is what the hub does instead of starting again.
+        if let Err(higher) = handover.may_go_on() {
+            log(&format!("the move to {} did not happen ({reason}); a higher epoch was heard", peer.name));
+            settle_step_down(remote, higher);
+            return reason;
+        }
         log(&format!("the move to {} did not happen ({reason}); the hub starts again", peer.name));
         handover.finish(Outcome::Resume { reason: reason.clone() });
         reason
     };
+    if let Err(higher) = handover.may_go_on() {
+        return Err(abandoned(remote, write, higher).await);
+    }
+    if stop.is_cancelled() {
+        return Err(failed("the link was closed".into()));
+    }
     ensure_own_peer(paths);
     let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
     let epoch = instance.epoch.max(1);
@@ -229,14 +331,27 @@ where
             .map_err(|error| failed(error.to_string()))?
     };
     let rate = standby::rate(via == remote::Via::Relayed, remote.relay_kbps.load(Ordering::SeqCst));
-    standby::send_batch(write, epoch, true, pieces, rate).await.map_err(|error| failed(error.to_string()))?;
-    match tokio::time::timeout(Duration::from_secs(600), standby::hear(read)).await {
+    let sent = tokio::select! {
+        sent = standby::send_batch(write, epoch, true, pieces, rate) => sent.map_err(|error| error.to_string()),
+        _ = stop.cancelled() => Err("the link was closed".to_string()),
+    };
+    sent.map_err(&failed)?;
+    let applied = tokio::select! {
+        applied = tokio::time::timeout(APPLY_WAIT, standby::hear(read)) => applied,
+        _ = stop.cancelled() => return Err(failed("the link was closed before the copy was applied".into())),
+    };
+    match applied {
         Ok(Ok(Said::Applied { .. })) => {}
         Ok(Ok(Said::Rejected { reason })) => {
             let _ = standby::say(write, &Said::Abandoned { reason: reason.clone() }).await;
             return Err(failed(format!("the copy did not check out: {reason}")));
         }
         _ => return Err(failed("the machine went away before it applied the copy".into())),
+    }
+    // The last check: from here on this machine becomes the target's node, and a higher epoch
+    // heard later is the new hub's business.
+    if let Err(higher) = handover.commit() {
+        return Err(abandoned(remote, write, higher).await);
     }
     let next = epoch + 1;
     let node = nypi_mesh::instance::Instance {
@@ -258,6 +373,27 @@ where
     log(&format!("{} is the hub now, at epoch {next}; this machine is its node", peer.name));
     handover.finish(Outcome::Moved { epoch: next });
     Ok(())
+}
+
+/// How long a move or a standby copy waits for the target to apply a batch.
+const APPLY_WAIT: Duration = Duration::from_secs(600);
+
+/// A move given up for a higher epoch heard while it ran: the target is told, so it keeps its
+/// home as it was, and this hub steps down. Returns why, for the log.
+async fn abandoned<W: AsyncWrite + Unpin>(remote: &Arc<remote::Remote>, write: &mut W, higher: u64) -> String {
+    let reason = format!("another hub holds epoch {higher}");
+    let _ = standby::say(write, &Said::Abandoned { reason: reason.clone() }).await;
+    remote.handover.flag.set(false);
+    settle_step_down(remote, higher);
+    reason
+}
+
+/// Step down for `higher` once the work has ended, as the service's end does when no move is
+/// under way: the one place a move that met a higher epoch does it.
+fn settle_step_down(remote: &Arc<remote::Remote>, higher: u64) {
+    remote.live.close_all();
+    let outcome = step_down(&remote.paths, higher);
+    remote.handover.finish(outcome);
 }
 
 /// Keep a personal node's standby copy current (`standby` link) until the link ends.
@@ -312,10 +448,11 @@ pub(super) async fn serve_copy<R, W>(
             if standby::send_batch(write, epoch, false, pieces, rate).await.is_err() {
                 return;
             }
-            match standby::hear(read).await {
-                Ok(Said::Applied { manifest: now }) => manifest = now,
+            // A machine that never answers would hold this link, and its copy's place, for good.
+            match tokio::time::timeout(APPLY_WAIT, standby::hear(read)).await {
+                Ok(Ok(Said::Applied { manifest: now })) => manifest = now,
                 // Not applied: what differs from an empty copy goes next time.
-                Ok(Said::Rejected { .. }) => manifest = Default::default(),
+                Ok(Ok(Said::Rejected { .. })) => manifest = Default::default(),
                 _ => return,
             }
             schedule.last = Some(tokio::time::Instant::now());
@@ -373,6 +510,46 @@ pub(super) fn step_down(paths: &Paths, higher: u64) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision D132: a move and a step-down never both act. A hub stepping down begins no move;
+    /// a higher epoch heard during a move is the move's to settle (abandoned at its next check,
+    /// and only once); one heard after the move went through is not acted on.
+    #[test]
+    fn a_move_and_a_step_down_never_both_act() {
+        let handover = Handover::default();
+        handover.step_down(5);
+        assert!(handover.stop.is_cancelled());
+        assert!(!handover.begin(), "no move begins while the hub steps down");
+        handover.step_down(7);
+        assert_eq!(handover.take_step_down(), Some(7), "the highest epoch heard");
+        assert_eq!(handover.take_step_down(), None, "taken once");
+        assert!(!handover.begin());
+
+        let handover = Handover::default();
+        assert!(handover.begin());
+        assert!(!handover.begin(), "one move at a time");
+        assert_eq!(handover.may_go_on(), Ok(()));
+        handover.step_down(9);
+        assert_eq!(handover.take_step_down(), None, "the service's end leaves it to the move");
+        assert_eq!(handover.commit(), Err(9), "the move is abandoned for the higher epoch");
+        assert_eq!(handover.mode(), Mode::SteppedDown);
+        assert_eq!(handover.may_go_on(), Ok(()), "and settled once");
+        assert_eq!(handover.take_step_down(), None);
+
+        let handover = Handover::default();
+        assert!(handover.begin());
+        handover.step_down(4);
+        assert_eq!(handover.may_go_on(), Err(4), "checked once the work has ended");
+
+        let handover = Handover::default();
+        assert!(handover.begin());
+        assert_eq!(handover.commit(), Ok(()));
+        let stop = handover.stop.is_cancelled();
+        handover.step_down(12);
+        assert_eq!(handover.mode(), Mode::Moved, "a moved hub is not the one to step down");
+        assert_eq!(handover.stop.is_cancelled(), stop);
+        assert_eq!(handover.take_step_down(), None);
+    }
 
     /// The status is written wrapped (`SavedStatus`): an activation under way in a live process
     /// is waited for; none, or one whose process is gone, is not.

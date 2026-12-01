@@ -130,13 +130,13 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
     // With the chat module in front, chat answers first and a task may follow.
     let chat = link.chat();
     let local = link.is_local();
-    let mut conversation = Conversation::new(chat, false);
     let id = new_id();
-    conversation.sent(text);
     link.send(message(&id, text)).await?;
     let mut taken = false;
+    // Pool tasks that started once this message was taken: with the Principal's reviews off
+    // (`chat.review: "off"`), such a task's own settlement is the result, since nothing follows it.
+    let mut lanes = std::collections::HashSet::new();
     while let Some(record) = link.next().await? {
-        conversation.observe(&record);
         if let FromHub::Response(response) = &record.body
             && response.answers(&id)
         {
@@ -160,8 +160,15 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
             }
             continue;
         }
-        // What a task beside this one does is not this message's result.
-        if !taken || record.lane.is_some() {
+        if !taken {
+            continue;
+        }
+        // What a task beside this one does is not this message's result, unless it is a task
+        // this message started that nobody reviews.
+        if record.lane.is_some() {
+            if let Some(settled) = unreviewed_lane_result(&mut lanes, &record) {
+                return Ok(print_settled(settled));
+            }
             continue;
         }
         match &record.body {
@@ -191,18 +198,7 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
                     eprintln!("[the report fell short; sent back to the worker (round {})]", reviewed.round);
                 }
             }
-            FromHub::AgentSettled(settled) | FromHub::TaskReport(settled) => {
-                if let Some(answer) = settled.answer() {
-                    println!("{}", answer.trim_end());
-                }
-                if let Some(sources) = &settled.sources {
-                    println!("\n{sources}");
-                }
-                if let Some(note) = settled_note(settled) {
-                    eprintln!("{note}");
-                }
-                return Ok(i32::from(settled.failed()));
-            }
+            FromHub::AgentSettled(settled) | FromHub::TaskReport(settled) => return Ok(print_settled(settled)),
             _ => {
                 if let Some(line) = show(&record, false) {
                     eprintln!("{line}");
@@ -220,6 +216,39 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
         false => eprintln!("The hub closed the connection before the run ended. Check: nypi status"),
     }
     Ok(1)
+}
+
+/// A record of a pool task beside the conversation's run, as `nypi send` follows it once its
+/// message was taken: the tasks that start are noted in `lanes`, and the settlement of one of
+/// them that nobody reviews (`chat.review: "off"`) is returned, since no review's verdict or
+/// report follows it. One under review is not: its verdict comes without a lane.
+fn unreviewed_lane_result<'a>(
+    lanes: &mut std::collections::HashSet<String>,
+    record: &'a HubRecord,
+) -> Option<&'a nypi_hub::records::Settled> {
+    let lane = record.lane.as_ref()?;
+    match &record.body {
+        FromHub::TaskStarted { .. } => {
+            lanes.insert(lane.clone());
+            None
+        }
+        FromHub::AgentSettled(settled) if !settled.under_review() && lanes.contains(lane) => Some(settled),
+        _ => None,
+    }
+}
+
+/// A run's result as `nypi send` prints it; its exit code.
+fn print_settled(settled: &nypi_hub::records::Settled) -> i32 {
+    if let Some(answer) = settled.answer() {
+        println!("{}", answer.trim_end());
+    }
+    if let Some(sources) = &settled.sources {
+        println!("\n{sources}");
+    }
+    if let Some(note) = settled_note(settled) {
+        eprintln!("{note}");
+    }
+    i32::from(settled.failed())
 }
 
 pub(crate) fn excerpt(text: &str, limit: usize) -> String {
@@ -508,6 +537,19 @@ fn draw(
             }
             _ => false,
         },
+        // A machine or a browser asks to join (decision D93): answered here as anywhere.
+        FromHub::JoinRequest(_) => {
+            if let Some(line) = show(record, true) {
+                renderer.note("1;33", &line);
+            }
+            false
+        }
+        FromHub::JoinResolved { .. } => {
+            if let Some(name) = &observed.join_gone {
+                renderer.note("2", &format!("[the join request of {name} was answered, or expired]"));
+            }
+            false
+        }
         FromHub::DaemonLagged { .. } | FromHub::Reflection { .. } | FromHub::SourcedPrompt(_) => {
             if let Some(line) = show(record, true) {
                 renderer.note("2", &line);
@@ -659,6 +701,26 @@ mod tests {
         assert!(matches!(runtime_event(&alert), Some(RuntimeEvent::Alert { alert }) if alert.message == "blocked rm"));
         let own: HubRecord = serde_json::from_value(json!({ "type": "daemon_lagged", "missed": 2 })).unwrap();
         assert!(runtime_event(&own).is_none(), "the protocol's own");
+    }
+
+    /// With reviews off, a pool task this message started ends `nypi send` with its own
+    /// settlement; one under review, or one that started before, does not (decision D132).
+    #[test]
+    fn an_unreviewed_pool_task_is_the_result() {
+        let read = |line: serde_json::Value| -> HubRecord { serde_json::from_value(line).unwrap() };
+        let mut lanes = std::collections::HashSet::new();
+        let earlier = read(json!({ "type": "agent_settled", "lane": "t-0", "answer": "old" }));
+        assert!(unreviewed_lane_result(&mut lanes, &earlier).is_none(), "not started by this message");
+        assert!(
+            unreviewed_lane_result(&mut lanes, &read(json!({ "type": "task_started", "task": "x", "lane": "t-1" })))
+                .is_none()
+        );
+        let reviewed = read(json!({ "type": "agent_settled", "lane": "t-1", "review": "pending", "key": "t-1" }));
+        assert!(unreviewed_lane_result(&mut lanes, &reviewed).is_none(), "its verdict follows");
+        let settled = read(json!({ "type": "agent_settled", "lane": "t-1", "answer": "42 files" }));
+        assert_eq!(unreviewed_lane_result(&mut lanes, &settled).and_then(|s| s.answer()), Some("42 files"));
+        let main = read(json!({ "type": "agent_settled", "answer": "main" }));
+        assert!(unreviewed_lane_result(&mut lanes, &main).is_none(), "the main run is not a lane");
     }
 
     /// A runtime on a scripted model, for a hub of this process.

@@ -75,6 +75,33 @@ impl RemoteNode {
     }
 }
 
+/// A node's link in the register, until it ends: its end (or its future dropped) cancels `gone`,
+/// so the calls and sessions that wait on it move on, and takes it off the register unless a
+/// newer link of the device took its place.
+struct Linked {
+    nodes: Arc<Nodes>,
+    node: Arc<RemoteNode>,
+    name: String,
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        self.node.gone.cancel();
+        let replaced = {
+            let mut connected = self.nodes.connected.lock().unwrap();
+            let current = connected.get(&self.name).is_some_and(|now| Arc::ptr_eq(now, &self.node));
+            if current {
+                connected.remove(&self.name);
+            }
+            !current
+        };
+        if !replaced {
+            self.nodes.note(self.node.report(), false);
+            log(&format!("node {} went away", self.name));
+        }
+    }
+}
+
 impl Nodes {
     /// One node's link, from its hello to its end.
     pub async fn link<R, W>(self: &Arc<Self>, read: R, write: W)
@@ -147,7 +174,15 @@ impl Nodes {
             log(&format!("node {name} came back; its silent link is dropped"));
             earlier.gone.cancel();
         }
-        self.connected.lock().unwrap().insert(name.clone(), node.clone());
+        // Another link of this name may have been put in while this one probed the earlier: the
+        // one it displaces ends now, rather than run on beside it unseen by the register.
+        let displaced = self.connected.lock().unwrap().insert(name.clone(), node.clone());
+        if let Some(displaced) = displaced.filter(|displaced| !Arc::ptr_eq(displaced, &node)) {
+            displaced.gone.cancel();
+        }
+        // However this link ends, at its end or dropped with whatever held it, the register
+        // is told.
+        let _linked = Linked { nodes: self.clone(), node: node.clone(), name: name.clone() };
         self.linked.notify_waiters();
         log(&format!("node {name} connected ({} tools)", report.tools.len()));
         self.note(report, true);
@@ -191,21 +226,6 @@ impl Nodes {
                 // A line the hub does not understand is a newer node's; the rest still is.
                 Err(_) => {}
             }
-        }
-        node.gone.cancel();
-        // A link replaced by its device's new one leaves the register to the new one.
-        let replaced = {
-            let mut connected = self.connected.lock().unwrap();
-            let current = connected.get(&name).is_some_and(|now| Arc::ptr_eq(now, &node));
-            if current {
-                connected.remove(&name);
-            }
-            !current
-        };
-        if !replaced {
-            let last = node.report();
-            self.note(last, false);
-            log(&format!("node {name} went away"));
         }
     }
 

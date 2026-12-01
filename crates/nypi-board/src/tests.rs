@@ -1415,3 +1415,123 @@ async fn the_hub_hosts_the_board_in_its_own_process() {
     drop(hosted);
     assert!(running(&paths).is_none(), "the board goes with the hub");
 }
+
+/// Decision D132: a board the hub hosts says so in `run/board.json`, so a second hub starting
+/// beside it never stops that hub as a board of its own; a file from before says nothing and is
+/// read as a board of its own.
+#[tokio::test]
+async fn a_hosted_board_says_it_is_the_hubs() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let hosted = super::host(&paths, test_host(), true, 0).unwrap();
+    assert!(running(&paths).expect("board.json names the board").hosted, "the hub's own board");
+    drop(hosted);
+    let older: Serving = serde_json::from_str(r#"{"pid":1,"started":"","port":7878,"local":true}"#).unwrap();
+    assert!(!older.hosted, "a file written before D132");
+}
+
+/// Decision D132: NyPi.app is found by the executable its bundle really holds (`NyPiApp`).
+#[test]
+fn the_app_is_found_by_its_executable() {
+    let base = tempfile::tempdir().unwrap();
+    let (empty, real) = (base.path().join("Empty.app"), base.path().join("NyPi.app"));
+    std::fs::create_dir_all(empty.join("Contents/MacOS")).unwrap();
+    std::fs::write(empty.join("Contents/MacOS/NyPi"), b"").unwrap();
+    std::fs::create_dir_all(real.join("Contents/MacOS")).unwrap();
+    std::fs::write(real.join("Contents/MacOS/NyPiApp"), b"").unwrap();
+    assert_eq!(super::app_among([empty.clone(), real.clone()]), Some(real));
+    assert_eq!(super::app_among([empty]), None, "a bundle with the old name only is not the app");
+}
+
+/// Decision D132: a file of the page that is not there is a 404, never the page in its place;
+/// the page's own base and a screen's address are still the page.
+#[tokio::test]
+async fn a_missing_file_of_the_page_is_not_found() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let missing = client.get("/assets/board-0000.js").send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    assert_ne!(missing.headers()["content-type"], "text/html; charset=utf-8");
+    for page in ["/assets/", "/assets/index.html", "/task/t-1", "/"] {
+        let response = client.get(page).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{page}");
+        assert!(response.text().await.unwrap().contains("<title>NyPi board</title>"), "{page}");
+    }
+}
+
+/// Decision D132: the board's token is the user's alone, also when a token kept from before
+/// was left readable by others.
+#[test]
+fn the_board_token_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let file = home.path().join("run/board.token");
+    let made = web::token(&paths, false).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(web::token(&paths, false).unwrap(), made, "the token kept");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "made owner-only again");
+    assert_ne!(web::token(&paths, true).unwrap(), made, "a fresh one replaces it");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+/// Decision D132: the home screen is read only while a stream follows it, so the first reader
+/// after a quiet spell reads it then: what changed on disk meanwhile is in its first answer.
+#[tokio::test]
+async fn the_first_reader_of_the_home_screen_gets_it_current() {
+    use nypi_mesh::pairing::{self, NewRequest, PeerKind};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (board, client) = hosted_board(home.path(), LOOK_HOSTED).await;
+    let _: Now = client.json("/api/now").await;
+    assert_eq!(board.now.receiver_count(), 0, "no stream follows the home screen");
+    pairing::open_request(
+        &paths,
+        NewRequest {
+            kind: PeerKind::Machine,
+            name: "laptop".into(),
+            system: "linux x86_64".into(),
+            from: "192.168.1.31:51000".into(),
+            code: "112233".into(),
+            key: "cd".into(),
+            instance_id: "i".into(),
+        },
+    )
+    .unwrap();
+    let now: Now = client.json("/api/now").await;
+    assert!(now.inbox.iter().any(|item| matches!(item, InboxItem::Join { .. })), "{:?}", now.inbox);
+}
+
+/// Decision D132: a live stream ends when the board stops, and when its page went away, at
+/// once: the viewer it counts goes with it, not at the next keepalive.
+#[tokio::test]
+async fn a_live_stream_lets_its_viewer_go_at_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (board, client) = hosted_board(home.path(), LOOK_HOSTED).await;
+    let viewers_become = |wanted: usize| {
+        let board = board.clone();
+        async move {
+            for _ in 0..100 {
+                if board.hub.viewers() == wanted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+    };
+    let mut gone = client.get("/api/live?watch=*").send().await.unwrap().bytes_stream();
+    assert!(gone.next().await.is_some(), "the stream's first view");
+    assert!(viewers_become(1).await, "the stream counts as somebody reading");
+    drop(gone);
+    assert!(viewers_become(0).await, "a page gone is no viewer, well before the keepalive");
+
+    let mut open = client.get("/api/live?watch=*").send().await.unwrap().bytes_stream();
+    assert!(open.next().await.is_some());
+    assert!(viewers_become(1).await);
+    board.stop.cancel();
+    assert!(viewers_become(0).await, "the board stopping ends its streams");
+    let ended = tokio::time::timeout(Duration::from_secs(5), async { while open.next().await.is_some() {} }).await;
+    assert!(ended.is_ok(), "the stream ends with the board");
+}

@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
 import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
-import { same, shareById } from "@/lib/share";
+import { same, shareById, shareList } from "@/lib/share";
 import { applyTraces, emptyIndex, loadTraces, type TraceIndex } from "@/lib/traceIndex";
 import { drawerReduce, initialDrawer, type DrawerEvent, type DrawerState } from "./drawer";
 
@@ -70,7 +70,9 @@ interface BoardState {
   takePlane(live: PlaneLive): void;
   takeDelta(plane: string, id: string, seq: number, thinking: boolean, text: string): void;
   takeTool(plane: string, id: string, seq: number, tool: ToolLive): void;
-  endPlane(plane: string, id: string): void;
+  /** A flight ended; `cancelled` (the user stopped it) lets chat's reply go at once, with no
+   * "Done" left standing while its turn is awaited. */
+  endPlane(plane: string, id: string, cancelled?: boolean): void;
   /** A piece of `live` went missing: read it again whole (set by the stream, api/live.ts). */
   onGap: (live: PlaneLive) => void;
   setConn(conn: Conn): void;
@@ -156,14 +158,20 @@ function shareTurns(before: ChatTurn[] | undefined, after: ChatTurn[]): ChatTurn
   });
 }
 
-/** A home snapshot whose inbox and processes are the very objects held before where nothing in
- * them changed: each snapshot is a new object, and what draws them (the inbox's cards, a run's
- * card) compares by object. */
-function shareNow(before: Now | null, now: Now): Now {
+/** A home snapshot whose inbox, processes, devices, campaigns, and planes are the very objects
+ * held before where nothing in them changed: each snapshot is a new object, and what draws them
+ * (the inbox's cards, a run's card, a device's, a goal's group, the pulse strip) compares by
+ * object. The snapshot itself is the one held before when none of its parts changed. */
+export function shareNow(before: Now | null, now: Now): Now {
   if (!before) return now;
   const inbox = same(before.inbox, now.inbox) ? before.inbox : now.inbox;
   const processes = shareById(before.processes, now.processes, (p) => p.id);
-  return inbox === now.inbox && processes === now.processes ? now : { ...now, inbox, processes };
+  // A board before these were sent leaves them out: kept out here too.
+  const devices = now.devices && shareById(before.devices, now.devices, (d) => d.name);
+  const campaigns = now.campaigns && shareList(before.campaigns, now.campaigns);
+  const planes = same(before.planes, now.planes) ? before.planes : now.planes;
+  const shared = { ...now, inbox, processes, devices, campaigns, planes };
+  return same(before, shared) ? before : shared;
 }
 
 /** What the conversation's turns `turns` settle of chat's flights: a reply that finished and
@@ -334,7 +342,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       return withFlight(state, plane, held.live, takeTool(held.live, seq, tool));
     });
   },
-  endPlane(plane, id) {
+  endPlane(plane, id, cancelled = false) {
     set((state) => {
       if (plane === "worker") {
         if (!state.workers[id]) return {};
@@ -350,7 +358,8 @@ export const useBoard = create<BoardState>((set, get) => ({
       // Chat's reply stays as it stood until its turn is read (or a few seconds pass), unless the
       // turn is here already.
       const turns = state.chat?.turns ?? [];
-      if (slot === "chatLive" && live && (live.text.trim() || live.tools.length) && !(live.turnId && recorded(live, turns))) {
+      // A cancelled reply writes no turn of its own to wait for, and is not done: it goes now.
+      if (slot === "chatLive" && !cancelled && live && (live.text.trim() || live.tools.length) && !(live.turnId && recorded(live, turns))) {
         const done = { ...live, step: "Done", thinkingNow: false };
         window.setTimeout(() => {
           set((s) => (s.chatSettling.includes(done) ? { chatSettling: s.chatSettling.filter((l) => l !== done) } : {}));

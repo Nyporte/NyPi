@@ -3,9 +3,8 @@
 //! the same process runs for itself (`daemon::Local`), so there is one way of talking to Lucia.
 //! It reads the hub's records once, typed, where they arrive (`HubRecord`, decision D128), and
 //! says NyPi's own lines as `ToHub`. What an interface draws and how it reads its keys is not
-//! here (nypi-cli/src/client.rs). A
-//! `speaker` link only speaks for the user and reads nothing back (decision D122; the board the hub
-//! hosts speaks in the process instead, through `board_host::Voice`, decision D127).
+//! here (nypi-cli/src/client.rs). The board the hub hosts speaks for the user in the process,
+//! through `board_host::Voice` (decision D127), not over a link.
 //! `deliver` and `thread_session` are for a process that is not an interface: it hands the
 //! daemon a prompt that is nobody's words, or asks which conversation a folder's thread holds.
 
@@ -69,15 +68,6 @@ impl Link {
     pub async fn at_device(paths: &Paths, device: &str, folder: &str, answers: bool) -> anyhow::Result<Option<Link>> {
         let focus = AmbientFocus { device: Some(device.to_string()), cwd: folder.into() };
         Link::attach(paths, ToHub::attach(Some(&focus), answers)).await
-    }
-
-    /// Attach to the daemon's conversation as a speaker (decision D122): what this link sends is
-    /// the user's, as from any interface, but nothing of the conversation comes back on it but the
-    /// hub's answers to its own lines, and it is never counted as somebody reading (so the
-    /// notices nobody would see are still posted).
-    /// None when no daemon listens.
-    pub async fn speaker(paths: &Paths) -> anyhow::Result<Option<Link>> {
-        Link::attach(paths, ToHub::speaker()).await
     }
 
     /// Where this link's work is done, as the hub said when it attached.

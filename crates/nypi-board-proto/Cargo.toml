@@ -1,6 +1,6 @@
 [package]
 name = "nypi-board-proto"
-description = "NyPi board: the types the board service and its WebAssembly page exchange"
+description = "NyPi board: the types the board service and its page (React + TypeScript, decision D107) exchange, rendered for the page by ts-rs in its tests (decision D123)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -345,6 +345,17 @@ impl App {
             FromHub::DaemonLagged { missed } => {
                 self.notice(Level::Warn, format!("{missed} records went by too fast to show"))
             }
+            // A machine or a browser asks to join (decision D93): answered here as anywhere.
+            FromHub::JoinRequest(_) => {
+                if let Some(note) = crate::client::show(record, true) {
+                    self.notice(Level::Warn, note.trim_start_matches('[').replacen("] ", ": ", 1));
+                }
+            }
+            FromHub::JoinResolved { .. } => {
+                if let Some(name) = &observed.join_gone {
+                    self.notice(Level::Info, format!("The join request of {name} was answered, or expired"));
+                }
+            }
             _ => self.on_event(record),
         }
     }
@@ -531,6 +542,22 @@ mod tests {
     fn end(module: Option<&str>) -> Value {
         let message = Message::Assistant(nypi_ai::AssistantMessage::empty("api", "p", "m"));
         json!({ "type": "message_end", "module": module, "message": message })
+    }
+
+    /// A join request is shown with how to answer it, and its end is said (decision D132).
+    #[test]
+    fn join_requests_are_shown_and_their_end_said() {
+        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
+        app.take(&json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini",
+                          "code": "123456", "text": "mini asks to join" }));
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice { text, level: Level::Warn })
+                if text.starts_with("join request · 123456: mini asks to join") && text.contains("/refuse 123456")),
+            "{:?}",
+            app.entries
+        );
+        app.take(&json!({ "type": "join_resolved", "id": "j-1" }));
+        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text.contains("mini")));
     }
 
     #[test]

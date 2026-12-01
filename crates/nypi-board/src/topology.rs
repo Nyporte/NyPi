@@ -37,7 +37,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "terminal",
         "you",
         "Terminal",
-        "`nypi` in a folder, line by line or full-screen: that folder's conversation in the hub, or in a hub of its own without one.",
+        "`nypi` in a folder, line by line or full-screen: the hub's one conversation, said from that folder; with no hub running, a runtime of its own.",
         "crates/nypi-cli/src/tui/mod.rs",
     ),
     (
@@ -234,7 +234,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "specialists",
         "resources",
         "Specialists",
-        "Experts she delegates to: native ones, or Codex and Claude Code.",
+        "Experts she hands work to: NyPi agents with their own model, tools, and self-prompt, asked and waited for or carrying a task of the pool (decision D129).",
         "crates/nypi-core/src/specialist.rs",
     ),
     (
@@ -317,8 +317,8 @@ const LINKS: [(&str, &str, &str, EdgeKind); 69] = [
     ("owner", "attach", "you type", Message),
     ("owner", "telegram", "you message", Message),
     ("owner", "board", "you look, approve, stop", Message),
-    ("terminal", "hub", "its folder's thread", Message),
-    ("terminal", "worker", "a hub of its own, without the hub", Message),
+    ("terminal", "hub", "the one conversation, from its folder", Message),
+    ("terminal", "worker", "a runtime of its own, without the hub", Message),
     ("telegram", "hub", "a channel inside it", Message),
     ("programs", "worker", "commands and prompts", Message),
     ("attach", "hub", "the hub's socket", Message),

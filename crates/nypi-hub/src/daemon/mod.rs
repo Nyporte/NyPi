@@ -78,6 +78,12 @@ const CHANNELS_STOP: Duration = Duration::from_secs(2);
 /// Set by the daemon; a hub inside a terminal's process keeps its stdout for the conversation.
 static LOGGING: AtomicBool = AtomicBool::new(false);
 
+/// Log from now on: called by the program that is the daemon (`nypi hub run`) before what it
+/// starts ahead of `run` (the hosted board), so their lines are kept too (decision D132).
+pub fn start_logging() {
+    LOGGING.store(true, Ordering::Relaxed);
+}
+
 /// One timestamped line on stdout, which the supervisor sends to `logs/hub.log`. Never a
 /// message's text: the session and the audit log hold those.
 pub fn log(line: &str) {
@@ -453,6 +459,10 @@ pub async fn serve_hub(
     let stopping = shutdown.child_token();
     let mut channel_tasks = channels.spawn(&port, &stopping);
     let live = Arc::new(remote::LivePeers::recorded(&paths));
+    // Machines' links run beside the service, not inside it (a move's link outlives it): this
+    // ends each one that is still open when the service does.
+    let links_ended = CancellationToken::new();
+    let _links_end = links_ended.clone().drop_guard();
     let accepting = tokio::spawn({
         let (threads, live, paths, admin) = (threads.clone(), live.clone(), paths.clone(), network.admin.clone());
         async move {
@@ -484,6 +494,7 @@ pub async fn serve_hub(
         nodes: paired_nodes,
         told: told.clone(),
         network,
+        ended: links_ended.clone(),
     }));
     let beating = tokio::spawn({
         let (threads, home, paths) = (threads.clone(), home.clone(), paths.clone());
@@ -541,10 +552,15 @@ pub async fn serve_hub(
     }
     // Its channels stop with it: nothing more is offered to them.
     outlets.clear();
+    links_ended.cancel();
     if !handed {
         // Machines link again when the hub is back.
         live.close_all();
-        // Dropping the conversation stops its runtime; a task cut off here is resumed at the next start.
+        // Cut off where it is, as a restart would: a task cut off here is resumed at the next
+        // start. Halted rather than left to the drop of the last holder of the conversation,
+        // which a link or a job still running could otherwise keep alive past the stop.
+        threads.thread().halt();
+        jobs.halt();
         return Ended::Stopped;
     }
     // Cut off where it is, as a restart would: the hub that starts from this state resumes it.
@@ -552,7 +568,8 @@ pub async fn serve_hub(
     jobs.halt();
     remove(&paths);
     handover.work_has_ended();
-    if let Some(higher) = handover.stepping_down() {
+    // A step-down heard during a move is the move's to settle (decision D132).
+    if let Some(higher) = handover.take_step_down() {
         live.close_all();
         let outcome = handover::step_down(&paths, higher);
         handover.finish(outcome);

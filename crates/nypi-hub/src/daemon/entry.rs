@@ -158,7 +158,14 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
 /// Open the data connection the relay asked for, and hand it on.
 async fn open(at: &Arc<AtEntry>, id: &str, token: &str, kind: &str, from: String) -> std::io::Result<()> {
     let path = format!("{}{id}", relay::DATA_PATH);
-    let (reader, writer) = ws::dial(&at.entry, &path, &[(relay::TOKEN_HEADER, token)]).await?;
+    // Not begun after the hub's service ended: the link would hold the conversation. Once
+    // dialed, `take` ends with the service itself.
+    let headers = [(relay::TOKEN_HEADER, token)];
+    let dialed = tokio::select! {
+        dialed = ws::dial(&at.entry, &path, &headers) => dialed,
+        _ = at.remote.ended.cancelled() => return Ok(()),
+    };
+    let (reader, writer) = dialed?;
     let stream = ws::into_stream(reader, writer);
     match kind {
         "link" => at.remote.take(stream, from, remote::Via::Relayed).await,

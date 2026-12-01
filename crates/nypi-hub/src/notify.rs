@@ -113,6 +113,13 @@ pub struct Notifier {
     channels: Vec<Channel>,
     /// Channels that could not be set up, for `nypi notify test`.
     pub problems: Vec<String>,
+    /// One client for every webhook notice, so its connections and TLS sessions are reused.
+    client: reqwest::Client,
+}
+
+/// The client a notifier's webhooks share.
+fn webhook_client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(SEND_TIMEOUT).build().unwrap_or_default()
 }
 
 impl Notifier {
@@ -135,7 +142,14 @@ impl Notifier {
 
     /// No channel of its own: only those the hub runs.
     pub fn of_outlets(paths: &Paths, outlets: Outlets) -> Self {
-        Notifier { label: String::new(), home: paths.home.clone(), outlets, channels: Vec::new(), problems: Vec::new() }
+        Notifier {
+            label: String::new(),
+            home: paths.home.clone(),
+            outlets,
+            channels: Vec::new(),
+            problems: Vec::new(),
+            client: webhook_client(),
+        }
     }
 
     /// Offer each notice to the channels the hub runs first.
@@ -158,6 +172,7 @@ impl Notifier {
             outlets: Outlets::default(),
             channels: Vec::new(),
             problems: Vec::new(),
+            client: webhook_client(),
         };
         if telegram && settings.notify.telegram {
             let access = paths.telegram_access();
@@ -217,8 +232,11 @@ impl Notifier {
         self.send_all(text).await.failed
     }
 
-    /// Send `text` everywhere and say which channels took it.
+    /// Send `text` everywhere and say which channels took it. It is scrubbed first, as the
+    /// secret store reads now: a notice leaves the machine whole, and a run's report or an error
+    /// may quote what a tool saw.
     pub async fn send_all(&self, text: &str) -> Sent {
+        let text = &nypi_core::shared::live_scrubber(&self.home).scrub(text);
         // The channels the hub runs first; the hub's Telegram channel is the one that reaches
         // Telegram there, never a second, send-only one.
         let labelled = match self.label.is_empty() {
@@ -257,7 +275,7 @@ impl Notifier {
             }
             Channel::Desktop => desktop(&self.home, &title, text).await,
             Channel::Webhook { url, format, headers } => {
-                let client = reqwest::Client::new();
+                let client = &self.client;
                 let mut request = match format {
                     WebhookFormat::Slack => client.post(url).json(&json!({ "text": format!("*{title}*\n{text}") })),
                     WebhookFormat::Discord => {
@@ -458,6 +476,9 @@ pub struct Notice<'a> {
 /// comes first, so a process that dies mid-send, a channel that fails, or having no channel at
 /// all leaves the notice open instead of lost. Returns the channels that failed.
 pub async fn post(paths: &Paths, notifier: Option<&Notifier>, notice: Notice<'_>) -> Vec<String> {
+    // Kept as it is sent: the outbox is shown by every front end and sent again later.
+    let text = nypi_core::shared::live_scrubber(&paths.home).scrub(notice.text);
+    let notice = Notice { text: &text, ..notice };
     let outbox = Outbox::new(paths.outbox());
     let id = match outbox.queue(notice.level, notice.source, notice.text, notice.task) {
         Ok(id) => Some(id),
@@ -921,5 +942,68 @@ mod channel_tests {
         assert!(notifier.send("x").await[0].contains("false exited"));
         broken.notify.channels.clear();
         assert!(Notifier::from_settings(&broken, &paths, Path::new("/"), true).is_none());
+    }
+
+    /// Decision D132: a notice leaves the machine scrubbed, through one client for every
+    /// webhook, and is kept in the outbox scrubbed too.
+    #[tokio::test]
+    async fn a_notice_is_scrubbed_before_it_is_kept_or_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let secret = "sk-notice-secret-0123456789abcdef";
+        let store = nypi_vault::secrets::SecretStore::open(&paths.home).unwrap();
+        store.set(&nypi_vault::secrets::Handle::parse("cred://notify/key").unwrap(), secret).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let received = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                // One request per connection here: read until its body is in.
+                loop {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase().strip_prefix("content-length:").map(str::to_string)
+                            })
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            bodies.push(body.to_string());
+                            break;
+                        }
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            bodies
+        });
+        let settings: Settings = serde_json::from_value(json!({
+            "notify": { "telegram": false, "channels": [{ "type": "webhook", "url": url, "format": "json" }] }
+        }))
+        .unwrap();
+        let notifier = Notifier::build(&settings, &paths, home.path(), false);
+        let said = format!("Failed: the server answered 401 for {secret}");
+        let notice = Notice { source: "run", level: AlertLevel::Error, text: &said, task: None, shown_in: None };
+        assert!(post(&paths, Some(&notifier), notice).await.is_empty());
+        assert!(notifier.send(&said).await.is_empty());
+        let bodies = received.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert!(!body.contains(secret) && body.contains("Failed: the server answered 401"), "{body}");
+        }
+        let kept: Vec<String> = Outbox::new(paths.outbox()).load().into_iter().map(|notice| notice.text).collect();
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].contains(secret), "{kept:?}");
     }
 }

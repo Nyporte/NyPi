@@ -99,14 +99,17 @@ impl LivePeers {
         }
     }
 
+    /// Write `run/links.json` whole, under the records' lock: two links that change at once
+    /// would otherwise race, and the older list could land last; a reader never sees half a file.
     fn write(&self) {
         let Some(file) = &self.file else { return };
-        let records: Vec<LinkRecord> = self.records.lock().unwrap().values().cloned().collect();
+        let records = self.records.lock().unwrap();
+        let list: Vec<&LinkRecord> = records.values().collect();
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) = serde_json::to_vec_pretty(&records) {
-            let _ = std::fs::write(file, text);
+        if let Ok(text) = serde_json::to_vec_pretty(&list) {
+            let _ = nypi_vault::atomic::write(file, &text);
         }
     }
 
@@ -157,6 +160,10 @@ pub(crate) struct Remote {
     pub(crate) admin: Admin,
     /// The hub's channels: where a join request and a machine's notice are told.
     pub(crate) told: Arc<Notifier>,
+    /// Cancelled when the hub's service ends, however it ends: every link still being taken
+    /// ends with it, so none keeps the conversation alive (decision D132). A move's own link is
+    /// the one exception: it outlives the service to say `released`.
+    pub(crate) ended: CancellationToken,
 }
 
 /// What a `Remote` is made of.
@@ -170,11 +177,12 @@ pub(crate) struct Parts {
     pub(crate) board: Option<Arc<dyn crate::board_host::HostedBoard>>,
     pub(crate) admin: Admin,
     pub(crate) told: Arc<Notifier>,
+    pub(crate) ended: CancellationToken,
 }
 
 impl Remote {
     pub(crate) fn new(parts: Parts) -> std::io::Result<Arc<Remote>> {
-        let Parts { paths, primary, nodes, live, directions, handover, board, admin, told } = parts;
+        let Parts { paths, primary, nodes, live, directions, handover, board, admin, told, ended } = parts;
         let acceptor = Identity::load_or_create(&paths.hub_key())?.acceptor()?;
         let relay_kbps = std::sync::atomic::AtomicU64::new(0);
         Ok(Arc::new(Remote {
@@ -189,22 +197,40 @@ impl Remote {
             board,
             admin,
             told,
+            ended,
         }))
     }
 
     /// Take one machine's connection, from `from`, that came `via`: its handshake, then `peer`.
+    /// It ends when the hub's service does (`ended`), unless it has become the link a move
+    /// is made over.
     pub(crate) async fn take<S>(self: &Arc<Self>, stream: S, from: String, via: Via)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let handshake = tokio::time::timeout(FIRST_WAIT, self.acceptor.accept(stream)).await;
-        let stream = match handshake {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => return log(&format!("a link from {from} was not taken: its handshake failed ({error})")),
-            Err(_) => return log(&format!("a link from {from} was not taken: its handshake took too long")),
+        let moving = AtomicBool::new(false);
+        let ended = async {
+            self.ended.cancelled().await;
+            if moving.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
         };
-        if let Err(why) = peer(stream, from.clone(), via, self).await {
-            log(&format!("a link from {from} was not taken: {why}"));
+        let taken = async {
+            let handshake = tokio::time::timeout(FIRST_WAIT, self.acceptor.accept(stream)).await;
+            let stream = match handshake {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    return log(&format!("a link from {from} was not taken: its handshake failed ({error})"));
+                }
+                Err(_) => return log(&format!("a link from {from} was not taken: its handshake took too long")),
+            };
+            if let Err(why) = peer(stream, from.clone(), via, self, &moving).await {
+                log(&format!("a link from {from} was not taken: {why}"));
+            }
+        };
+        tokio::select! {
+            _ = taken => {}
+            _ = ended => {}
         }
     }
 }
@@ -255,6 +281,7 @@ async fn peer<S>(
     from: String,
     via: Via,
     remote: &Arc<Remote>,
+    moving: &AtomicBool,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -391,7 +418,9 @@ where
             }
         }
         Purpose::Move => {
-            if let Err(why) = super::handover::move_out(remote, &peer, &mut read, &mut write, via).await {
+            moving.store(true, Ordering::SeqCst);
+            let moved = super::handover::move_out(remote, &peer, &mut read, &mut write, via, &stop).await;
+            if let Err(why) = moved {
                 log(&format!("the move to {} did not happen: {why}", peer.name));
             }
         }
@@ -509,7 +538,6 @@ where
         let (paths, id) = (paths.clone(), id.to_string());
         pairing::blocking(move || pairing::forget_request(&paths, &id))
     };
-    let mut ignored = String::new();
     let answer = loop {
         let change = devices.next_change();
         // Read from the file each time: the answer, and the expiry, are what it says now.
@@ -521,13 +549,11 @@ where
         }
         tokio::select! {
             _ = pairing::Devices::wait(change, ANSWER_LOOK) => {}
-            // The machine gave up (Ctrl-C): nothing more to wait for.
-            gone = tokio::io::AsyncBufReadExt::read_line(read, &mut ignored) => {
-                if matches!(gone, Ok(0) | Err(_)) {
-                    forget(paths, &request.id).await;
-                    return Err("the machine went away before an answer".into());
-                }
-                ignored.clear();
+            // The machine gave up (Ctrl-C), or says what a waiting machine never says: nothing
+            // more to wait for.
+            why = went_away(read) => {
+                forget(paths, &request.id).await;
+                return Err(why.into());
             }
         }
     };
@@ -545,6 +571,30 @@ where
     }
 }
 
+/// The most a machine waiting for the user's answer may send before it is turned away: it has
+/// nothing to say until it is answered, so anything is a stray byte at most.
+const WAITING_BYTES: usize = 4096;
+
+/// Whether a machine waiting to be admitted went away: it ends with the link (closed or broken),
+/// or once it has sent more than `WAITING_BYTES`. The link is not yet admitted, so what comes is
+/// read into a small buffer and dropped, never kept: a line with no end must not grow the hub's
+/// memory. Each read is cancel-safe, so the wait for the answer may drop this at any point.
+async fn went_away<R: AsyncRead + Unpin>(read: &mut R) -> &'static str {
+    let mut scratch = [0u8; 512];
+    let mut heard = 0usize;
+    loop {
+        match tokio::io::AsyncReadExt::read(read, &mut scratch).await {
+            Ok(0) | Err(_) => return "the machine went away before an answer",
+            Ok(count) => {
+                heard += count;
+                if heard > WAITING_BYTES {
+                    return "the machine kept sending while it waited for an answer";
+                }
+            }
+        }
+    }
+}
+
 fn expired(expires: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(expires).map_or(true, |expires| chrono::Utc::now() > expires)
 }
@@ -559,4 +609,84 @@ pub(super) async fn tell(paths: &Paths, told: &Notifier, text: &str) {
         shown_in: None,
     };
     crate::notify::post(paths, Some(told), notice).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decision D132: a machine waiting to be admitted that streams bytes with no line's end is
+    /// turned away once it has sent a little, and what it sends is never kept: the probe stops
+    /// reading at once, so the sender stalls on a full pipe instead of filling the hub's memory.
+    #[tokio::test]
+    async fn a_waiting_machine_that_streams_without_end_is_turned_away_and_nothing_is_kept() {
+        let (hub, mut machine) = tokio::io::duplex(1024);
+        let streaming = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            // Eight megabytes and no newline, unless the hub stops reading.
+            while sent < 8 << 20 {
+                if tokio::io::AsyncWriteExt::write_all(&mut machine, &chunk).await.is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+            sent
+        });
+        let mut read = BufReader::new(hub);
+        let why = tokio::time::timeout(Duration::from_secs(5), went_away(&mut read)).await.expect("not hung");
+        assert!(why.contains("kept sending"), "{why}");
+        // The hub read only what fits its bound (and the pipe's buffers); the rest never left.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!streaming.is_finished(), "the stream was not drained into memory");
+        drop(read);
+        assert!(streaming.await.unwrap() < 8 << 20, "the sender stopped with the link");
+    }
+
+    /// The machine giving up (its link closed) is seen at once; a few stray bytes before do not
+    /// count against it.
+    #[tokio::test]
+    async fn a_waiting_machine_that_closes_its_link_went_away() {
+        let (hub, mut machine) = tokio::io::duplex(1024);
+        tokio::io::AsyncWriteExt::write_all(&mut machine, b"\n\n").await.unwrap();
+        drop(machine);
+        let mut read = BufReader::new(hub);
+        let why = tokio::time::timeout(Duration::from_secs(5), went_away(&mut read)).await.expect("not hung");
+        assert!(why.contains("went away"), "{why}");
+    }
+
+    /// `run/links.json` is written whole under one lock: links registered and forgotten from
+    /// many threads at once always leave a file that reads, and that says what is up at the end.
+    #[test]
+    fn the_links_file_is_written_whole_whatever_changes_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let live = Arc::new(LivePeers::recorded(&paths));
+        let record = |n: usize| LinkRecord {
+            key: format!("k{n}"),
+            name: format!("machine-{n}"),
+            purpose: Purpose::Node,
+            path: Via::Direct,
+            address: "192.0.2.1:1".into(),
+            since: "2026-12-01T00:00:00Z".into(),
+        };
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let live = live.clone();
+                std::thread::spawn(move || {
+                    for round in 0..20 {
+                        let (id, _) = live.register(&format!("k{n}"), Some(record(n)));
+                        if round < 19 {
+                            live.forget(&format!("k{n}"), id);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let up = links_up(&paths);
+        assert_eq!(up.len(), 8, "each machine's last link is up: {up:?}");
+    }
 }

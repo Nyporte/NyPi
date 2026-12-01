@@ -112,6 +112,9 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
     /// Guards `finished`: `stop()` runs on the main queue, the session's callbacks on its own.
     private let lock = NSLock()
     private var finished = false
+    /// Set by `stop()`, read on the main queue only: an event or an end the session's queue
+    /// handed the main queue before the stop is dropped there, never delivered after it.
+    private var stopped = false
 
     init(client: BoardClient, event: @escaping (String, [String: Any]) -> Void, ended: @escaping () -> Void) {
         self.event = event
@@ -129,7 +132,7 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
             // The session holds its delegate (this stream) until it is invalidated.
             session.invalidateAndCancel()
             self.session = nil
-            if finish() { DispatchQueue.main.async(execute: ended) }
+            if finish() { deliverEnd() }
             return
         }
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -147,6 +150,7 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
 
     /// Close the stream (on the main queue); `ended` is not called.
     func stop() {
+        stopped = true
         _ = finish()
         session?.invalidateAndCancel()
         session = nil
@@ -180,13 +184,25 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
                   let json = try? JSONSerialization.jsonObject(with: Data(lines.joined(separator: "\n").utf8)),
                   let object = json as? [String: Any] else { continue }
             let deliver = event
-            DispatchQueue.main.async { deliver(name, object) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                deliver(name, object)
+            }
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // A session keeps its delegate until it is invalidated.
         session.finishTasksAndInvalidate()
-        if finish() { DispatchQueue.main.async(execute: ended) }
+        if finish() { deliverEnd() }
+    }
+
+    /// `ended`, on the main queue, unless the stream was stopped before it got there.
+    private func deliverEnd() {
+        let ended = self.ended
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            ended()
+        }
     }
 }

@@ -9,6 +9,7 @@ import remarkGfm from "remark-gfm";
 import { withoutFrontMatter } from "@/lib/format";
 import { blocksOf } from "@/lib/pace";
 import { citeOf, linkCitations } from "@/lib/refs";
+import { isBoardPath } from "@/lib/routes";
 import { linkWikilinks } from "@/lib/wikilinks";
 import { CopyButton } from "./ui";
 
@@ -39,7 +40,7 @@ const components: Components = {
   a({ href, children }) {
     const cite = citeOf(href);
     if (cite) return <Cite id={cite} />;
-    if (href && href.startsWith("/")) {
+    if (isBoardPath(href)) {
       return <Link to={href}>{children}</Link>;
     }
     return (

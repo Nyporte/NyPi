@@ -255,3 +255,38 @@ async fn a_word_of_an_unknown_session_is_answered_with_a_close() {
         }
     }
 }
+
+/// Decision D132: an open given up while the harness starts (its caller dropped) takes the
+/// session off the register and closes the harness on the device, instead of leaving both.
+#[tokio::test]
+async fn an_open_dropped_while_the_harness_starts_is_let_go() {
+    use nypi_core::place::DeviceLookup;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let socket = home.path().join("n.sock");
+    let nodes = Nodes::open_with(&paths, Duration::from_millis(300));
+    tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+    let device = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let at = socket.clone();
+    device.spawn(async move {
+        let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(SilentHost)));
+        let (read, write) = dial(&at).await.unwrap().into_split();
+        nypi_node::link::serve(node, read, write).await
+    });
+    until("the node is registered", || nodes.get("vps").is_some()).await;
+    let link = nodes.node("vps").unwrap();
+    let request = nypi_node::AcpOpenRequest {
+        session_id: "a-3".into(),
+        agent: "agy".into(),
+        cwd: "/srv/app".into(),
+        task: None,
+        fabric_server_name: None,
+        fabric_transport: None,
+    };
+    let opening = tokio::spawn(async move { link.open_acp(request).await.map(|_| ()) });
+    until("the session is registered", || nodes.acp.lock().unwrap().contains_key("a-3")).await;
+    opening.abort();
+    let _ = opening.await;
+    assert!(!nodes.acp.lock().unwrap().contains_key("a-3"), "the session is let go with its open");
+    device.shutdown_background();
+}

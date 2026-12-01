@@ -262,6 +262,7 @@ mod tests {
             json!({ "type": "task_started", "task": "count", "pulse": "p-3", "lane": "t-2" }),
             json!({ "type": "task_reviewed", "key": "t-1", "task": "t-1", "accepted": true, "said": false, "round": 1 }),
             json!({ "type": "chat_settled", "reply": "Hi.", "pulse": "p-4", "working": false, "stimulus": true }),
+            json!({ "type": "chat_settled", "reply": "Let me look.", "working": true, "stimulus": false, "lookup": true }),
             json!({ "type": "chat_cancelled" }),
             json!({ "type": "chat_failed", "error": "429", "delegated": true, "working": false }),
             json!({ "type": "activation_queued", "activation": "a-1", "origin": "timer" }),
@@ -271,6 +272,7 @@ mod tests {
             json!({ "type": "join_resolved", "id": "j-1" }),
         ];
         for line in lines {
+            assert!(OWN_TYPES.contains(&line["type"].as_str().unwrap()), "named as the protocol's own: {line}");
             let record: Record = serde_json::from_value(line.clone()).unwrap();
             assert!(!matches!(record.body, FromHub::Event(_) | FromHub::Unknown(_)), "typed: {line}");
             assert_eq!(serde_json::to_value(&record).unwrap(), line, "written back as it was read");
@@ -310,7 +312,22 @@ mod tests {
         assert!(matches!(broken.body, FromHub::Unknown(_)));
         // Without a reader's type, every event is a plain value.
         let plain: Record = serde_json::from_value(json!({ "type": "agent_start" })).unwrap();
-        assert_eq!(plain.body, FromHub::Event(json!({ "type": "agent_start" })));
+        assert_eq!(plain.body, FromHub::Event(PlainEvent(json!({ "type": "agent_start" }))));
+    }
+
+    /// A reader with no event type of its own still tells a malformed record of the protocol's,
+    /// or a line with no type, from a run's event (decision D132).
+    #[test]
+    fn an_untyped_reader_still_tells_unknown_from_events() {
+        let broken: Record = serde_json::from_value(json!({ "type": "chat_settled", "reply": 5 })).unwrap();
+        assert!(matches!(broken.body, FromHub::Unknown(ref value) if value["reply"] == 5), "{broken:?}");
+        let untyped: Record = serde_json::from_value(json!({ "no": "type" })).unwrap();
+        assert!(matches!(untyped.body, FromHub::Unknown(_)));
+        let scalar: FromHub = serde_json::from_value(json!(5)).unwrap();
+        assert!(matches!(scalar, FromHub::Unknown(_)));
+        let event: Record = serde_json::from_value(json!({ "type": "message_update", "delta": "x" })).unwrap();
+        assert!(matches!(event.body, FromHub::Event(ref plain) if plain.kind() == "message_update"));
+        assert_eq!(serde_json::to_value(&event).unwrap(), json!({ "type": "message_update", "delta": "x" }));
     }
 
     #[test]

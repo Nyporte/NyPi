@@ -134,6 +134,11 @@ pub fn show(record: &HubRecord, replies: bool) -> Option<String> {
             None => "[a task nobody typed is starting]".to_string(),
         }),
         FromHub::DaemonLagged { missed } => Some(format!("[{missed} record(s) went by too fast to show]")),
+        // Answered from any place that shows it (decision D93), by its code.
+        FromHub::JoinRequest(asked) => Some(format!(
+            "[join request · {0}] {1} (/admit {0}, /admit {0} exec-only, or /refuse {0})",
+            asked.code, asked.text
+        )),
         _ => None,
     }
 }
@@ -239,6 +244,11 @@ mod tests {
             None
         );
         assert!(matches!(read(json!({ "no": "type" })).body, FromHub::Unknown(_)));
+        let join = read(json!({ "type": "join_request", "id": "j-1", "code": "123456", "text": "mini asks to join" }));
+        assert_eq!(
+            show(&join, true).unwrap(),
+            "[join request · 123456] mini asks to join (/admit 123456, /admit 123456 exec-only, or /refuse 123456)"
+        );
 
         let failed: Settled = serde_json::from_value(json!({ "error": "no API key" })).unwrap();
         assert_eq!(settled_note(&failed).unwrap(), "error: no API key");
