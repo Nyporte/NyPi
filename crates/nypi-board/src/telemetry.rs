@@ -338,7 +338,7 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use nypi_core::principal::Priority;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::super::traces::fixture::{Home, chain, created, finished, said, settled, tool, usage};
     use super::*;
@@ -463,11 +463,9 @@ mod tests {
         home.turn(json!({ "turnId": "c-old", "at": home.ago(3 * 86_400), "origin": "userSay", "userText": "Old",
             "cost": 0.7, "model": "faux/chat-1", "durationMs": 1000, "inputTokens": 1, "outputTokens": 1 }));
         let reads = ReadCache::new();
-        let records = reads.load_window(&home.paths.audit(), 2, "", nypi_core::read_model::audit::parse);
-        let day: Vec<&Value> = records.iter().collect();
         let now = home.now.timestamp_millis();
-        let week = Economics::over(&reads, &home.paths, now - 8 * 86_400_000, now - 86_400_000);
-        let today = super::super::records::today_across(&reads, &home.paths, &day, &week, home.now);
+        let day = reads.audit_scan(&home.paths.audit(), now, now - 86_400_000);
+        let today = super::super::records::today_across(&reads, &home.paths, &day, home.now);
         assert_eq!(today.tokens_in, 150 + 55 + 310, "uncached input of the workers, chat, and the Principal");
         assert_eq!(today.cache_read_tokens, 300 + 150 + 1700);
         assert_eq!(today.cache_write_tokens, 10 + 50);
@@ -538,7 +536,7 @@ mod tests {
 
         // A second look at the same files reads nothing of the audit log again.
         let before = reads.stats().audit_bytes_read;
-        super::super::records::today_across(&reads, &home.paths, &day, &week, home.now);
+        super::super::records::today_across(&reads, &home.paths, &day, home.now);
         nypi_core::observe::spending(&reads, &home.paths, 24);
         build(&reads, &home.paths, &Settings::default(), 2, 0, home.now);
         assert_eq!(reads.stats().audit_bytes_read, before, "the audit log was read again");

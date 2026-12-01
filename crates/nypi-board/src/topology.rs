@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{EdgeKind, Fact, NodeState, Process, Step, TopoEdge, TopoGroup, TopoNode, Topology};
 use nypi_core::config::{Paths, Settings};
-use nypi_core::ledger::Ledger;
+use nypi_core::ledger::{self, Ledger, Standing};
 use nypi_core::outbox::Outbox;
 use nypi_core::portrait::PortraitMode;
 use nypi_core::reflection::ReflectionMode;
@@ -401,37 +401,29 @@ pub struct DayCounts {
     pub settled: (u32, u32, u32),
 }
 
-pub fn day_counts<'a>(records: impl Iterator<Item = &'a Value>) -> DayCounts {
-    let mut counts = DayCounts::default();
-    for record in records {
-        counts.records += 1;
-        let payload = &record["payload"];
-        if payload["type"] == "message_end" && payload["message"]["role"] == "assistant" {
-            counts.replies += 1;
+pub fn day_counts(day: &nypi_core::read_model::audit::AuditScan) -> DayCounts {
+    use nypi_core::read_model::audit::Note;
+    let mut counts = DayCounts { records: day.records, replies: day.calls.len() as u32, ..Default::default() };
+    for note in day.harness.iter().filter(|note| note.plane == "worker") {
+        match note.note {
+            Note::Retry { attempt: 1, .. } => counts.retries += 1,
+            Note::Compaction { .. } => counts.compactions += 1,
+            _ => {}
         }
-        if record["source"] == "harness" {
-            if payload["retry"]["type"] == "auto_retry_start" && payload["retry"]["attempt"] == 1 {
-                counts.retries += 1;
-            }
-            if payload.get("compaction").is_some() {
-                counts.compactions += 1;
-            }
-        }
-        if record["source"] != "pulse" {
-            continue;
-        }
+    }
+    for pulse in &day.pulse_notes {
         counts.pulses += 1;
-        if let Some(module) = payload["source"]["module"].as_str() {
-            *counts.by_module.entry(module.to_string()).or_default() += 1;
+        if !pulse.module.is_empty() {
+            *counts.by_module.entry(pulse.module.clone()).or_default() += 1;
         }
-        match payload["payload"]["kind"].as_str().unwrap_or_default() {
+        match pulse.kind.as_str() {
             "toolFinished" => {
                 counts.tool_calls += 1;
-                counts.tool_failures += (payload["payload"]["isError"] == true) as u32;
+                counts.tool_failures += pulse.is_error as u32;
             }
             "alert" => counts.alerts += 1,
             "memoryValve" => counts.recalls += 1,
-            "runSettled" => match payload["payload"]["status"]["kind"].as_str().unwrap_or_default() {
+            "runSettled" => match pulse.settled.as_deref().unwrap_or_default() {
                 "done" => counts.settled.0 += 1,
                 "blocked" => counts.settled.1 += 1,
                 "failed" => counts.settled.2 += 1,
@@ -990,8 +982,8 @@ pub fn build(input: &Inputs) -> Topology {
     Topology { groups, nodes, edges }
 }
 
-/// Counts that mean reading whole stores, kept for a while: the map is asked for every few
-/// seconds while someone looks at it.
+/// Counts that mean reading whole stores: kept in the board's `ReadCache` (decision D127) and
+/// counted again only when a store's files or folders changed.
 #[derive(Clone, Default)]
 pub struct Slow {
     memories: usize,
@@ -1001,27 +993,31 @@ pub struct Slow {
     skills: usize,
 }
 
-const SLOW_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
-
 fn slow(board: &Board, home: &std::path::Path) -> Slow {
-    let mut kept = board.slow.lock().unwrap();
-    if let Some((at, slow)) = kept.as_ref()
-        && at.elapsed() < SLOW_KEPT
-    {
-        return slow.clone();
-    }
     let paths = &board.paths;
-    let (specialists, _) = nypi_core::specialist::load_all(paths, home);
     let skill_dirs = nypi_core::skills::default_skill_dirs(&paths.skills(), None, &[]);
-    let slow = Slow {
-        memories: nypi_core::memory::MemoryStore::new(paths.memory()).load().len(),
-        traits: nypi_core::portrait::Portrait::new(paths.portrait()).load().len(),
-        goals_open: nypi_core::goals::GoalsFile::new(paths.goals()).goals().iter().filter(|goal| !goal.done).count(),
-        specialists: specialists.into_iter().map(|specialist| specialist.name).collect(),
-        skills: nypi_core::skills::load_skills(&skill_dirs).len(),
-    };
-    *kept = Some((std::time::Instant::now(), slow.clone()));
-    slow
+    let specialist_dirs = nypi_core::specialist::specialist_dirs(paths, home);
+    let counted = board.reads.view(&paths.home, "topology:stores", "", |inputs| {
+        for file in [paths.memory(), paths.portrait(), paths.goals()] {
+            inputs.read(file);
+        }
+        for dir in specialist_dirs.iter().chain(&skill_dirs) {
+            inputs.read(dir.clone());
+        }
+        let (specialists, _) = nypi_core::specialist::load_all(paths, home);
+        Some(Slow {
+            memories: nypi_core::memory::MemoryStore::new(paths.memory()).load().len(),
+            traits: nypi_core::portrait::Portrait::new(paths.portrait()).load().len(),
+            goals_open: nypi_core::goals::GoalsFile::new(paths.goals())
+                .goals()
+                .iter()
+                .filter(|goal| !goal.done)
+                .count(),
+            specialists: specialists.into_iter().map(|specialist| specialist.name).collect(),
+            skills: nypi_core::skills::load_skills(&skill_dirs).len(),
+        })
+    });
+    counted.unwrap_or_default()
 }
 
 fn home_dir() -> std::path::PathBuf {
@@ -1045,10 +1041,9 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
     let notices = Outbox::new(paths.outbox()).load();
     let slow = slow(board, &home);
     let current = board.now.borrow().clone();
-    let day = {
-        let day = board.day.lock().unwrap();
-        day_counts(day.records.iter())
-    };
+    // The day as the read model scans it, as the home screen's counts are (decision D127).
+    let now_ms = now.timestamp_millis();
+    let day = day_counts(&board.reads.audit_scan(&paths.audit(), now_ms, now_ms - 86_400_000));
     Inputs {
         processes: board.hub.processes(),
         waiting: current.inbox.len(),
@@ -1062,7 +1057,10 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
             .len(),
         tasks: tasks.len(),
         tasks_open: open.len(),
-        tasks_interrupted: open.iter().filter(|task| task.is_interrupted()).count(),
+        tasks_interrupted: open
+            .iter()
+            .filter(|task| task.standing(ledger::process_alive) == Standing::Interrupted)
+            .count(),
         schedules: schedules.len(),
         next_firing,
         notices: notices.len(),
@@ -1188,6 +1186,8 @@ mod tests {
             "briefing.rs",
             "delegate.rs",
             "board_link.rs",
+            // What a turn, an activation, or a run wrote so far: reported through the board link.
+            "flight.rs",
             "protected.rs",
             "trust.rs",
             "scorecard.rs",
@@ -1266,6 +1266,7 @@ mod tests {
             threads: 1,
         };
         let tool = Step::Tool { since: "t".into(), name: "bash".into(), summary: "cargo test".into() };
+        let now = Utc::now().to_rfc3339();
         let mut settings = Settings::default();
         settings.chat.model = Some("gateway/gemini-3-flash".into());
         let input = Inputs {
@@ -1287,18 +1288,19 @@ mod tests {
             notices_open: 1,
             specialists: vec!["codex".into(), "analyst".into()],
             sandbox_here: true,
-            day: day_counts(
+            day: day_counts(&nypi_core::read_model::audit::scan(
                 [
-                    json!({ "source": "pulse", "payload": { "source": { "type": "module", "module": "runtime" },
+                    json!({ "ts": now, "source": "pulse", "payload": { "id": "p1", "module": "runtime",
                             "payload": { "kind": "toolFinished", "isError": true } } }),
-                    json!({ "source": "pulse", "payload": { "source": { "type": "module", "module": "valve" },
+                    json!({ "ts": now, "source": "pulse", "payload": { "id": "p2", "module": "valve",
                             "payload": { "kind": "memoryValve" } } }),
-                    json!({ "source": "pulse", "payload": { "source": { "type": "module", "module": "runtime" },
-                            "payload": { "kind": "runSettled", "status": { "kind": "done" } } } }),
-                    json!({ "source": "agent", "payload": { "type": "message_end", "message": { "role": "assistant" } } }),
+                    json!({ "ts": now, "source": "pulse", "payload": { "id": "p3", "module": "runtime",
+                            "payload": { "kind": "runSettled", "status": "done" } } }),
+                    json!({ "ts": now, "source": "agent", "payload": { "type": "message_end", "message": { "role": "assistant" } } }),
                 ]
                 .iter(),
-            ),
+                0,
+            )),
             ..Default::default()
         };
         assert_eq!((input.day.pulses, input.day.tool_calls, input.day.tool_failures, input.day.replies), (3, 1, 1, 1));

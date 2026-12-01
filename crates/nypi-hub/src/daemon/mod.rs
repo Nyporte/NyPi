@@ -215,7 +215,7 @@ impl Seat {
 /// One interface on the conversation, until it leaves: its lines go to the runtime as commands,
 /// each marked with where the interface is, and every record of the conversation comes back.
 /// The same for a socket and for a pipe inside one process (which has one place, and no focus
-/// to name). An interface that does not follow (the board's reused connection, decision D122)
+/// to name). An interface that does not follow (a speaker, decision D122)
 /// gets only the answers to its own lines: no records, no approvals, and it is not counted as
 /// somebody there to see what happens, so the notices nobody would see are still posted.
 #[allow(clippy::too_many_arguments)]
@@ -370,8 +370,9 @@ pub struct Network {
     pub public_address: Option<String>,
     /// `hub.portMapping`.
     pub port_mapping: bool,
-    /// Where browsers that came through the entry are handed to the board.
-    pub board: Option<PathBuf>,
+    /// The board this hub hosts (decision D127): browsers that came through the entry are
+    /// handed to it, and what the user says there reaches the conversation through it.
+    pub board: Option<Arc<dyn crate::board_host::HostedBoard>>,
 }
 
 impl Network {
@@ -455,6 +456,10 @@ pub async fn serve_hub(
     let (watchdog, dmn, inspector) = (home.settings.watchdog.clone(), home.settings.dmn.clone(), home.inspector());
     let notifiers = [Notifier::from_runtime(&home), Notifier::from_runtime(&home)];
     let threads = PrimaryStream::new(home);
+    // The board this process hosts speaks into the conversation from now on (decision D127).
+    if let Some(board) = &network.board {
+        board.attach(crate::board_host::Voice::new(&threads));
+    }
     let paired_nodes = nodes.clone();
     let devices = nodes.clone().map(|nodes| nodes as Arc<dyn nypi_core::place::DeviceLookup>);
     if let Some(nodes) = nodes {
@@ -530,7 +535,9 @@ pub async fn serve_hub(
             let Some(nodes) = paired_nodes else { return std::future::pending().await };
             handover::ensure_own_peer(&paths);
             let directions = network.directions.clone();
-            let made = remote::Remote::new(paths.clone(), primary.clone(), nodes.clone(), live, directions, handover);
+            let board = network.board.clone();
+            let made =
+                remote::Remote::new(paths.clone(), primary.clone(), nodes.clone(), live, directions, handover, board);
             let remote = match made {
                 Ok(remote) => remote,
                 Err(error) => {
@@ -571,8 +578,7 @@ pub async fn serve_hub(
                     Some(crate::mdns::Announcement { fingerprint: fingerprint.clone(), epoch, port, addresses })
                 }));
             }
-            let board = network.board.clone().unwrap_or_else(|| paths.board_public_socket());
-            tasks.spawn(entry::follow(remote.clone(), board, network.entry.clone(), network.follow_entry));
+            tasks.spawn(entry::follow(remote.clone(), network.entry.clone(), network.follow_entry));
             remote::serve(network.listeners, remote).await;
         }
     });
@@ -643,8 +649,14 @@ pub async fn serve_hub(
 /// `nypi hub run`: run until stopped. A task cut off by the stop is resumed by the next start.
 /// `telegram` runs the Telegram channel whatever the settings say (`nypi telegram`). `nodes` is
 /// the register of devices `runtime` was made with (`RuntimeOptions::devices`), so that the
-/// conversation reaches the devices whose nodes connect here.
-pub async fn run(runtime: Runtime, telegram: bool, nodes: Arc<crate::nodes::Nodes>) -> anyhow::Result<i32> {
+/// conversation reaches the devices whose nodes connect here. `board` is the board the program
+/// hosts in this process (decision D127), started before `runtime` so it hears of it.
+pub async fn run(
+    runtime: Runtime,
+    telegram: bool,
+    nodes: Arc<crate::nodes::Nodes>,
+    board: Option<Arc<dyn crate::board_host::HostedBoard>>,
+) -> anyhow::Result<i32> {
     let paths = runtime.paths.clone();
     let socket = paths.hub_socket();
     let listener = crate::owner_socket::bind(&socket, "hub")?;
@@ -696,7 +708,7 @@ pub async fn run(runtime: Runtime, telegram: bool, nodes: Arc<crate::nodes::Node
         follow_entry: true,
         public_address: hub.public_address.clone(),
         port_mapping: hub.port_mapping,
-        board: None,
+        board: board.clone(),
     };
     let telegram = match telegram || runtime.settings.channels.telegram.enabled {
         true => crate::channels::telegram::setup(&paths, &runtime.settings),
@@ -731,6 +743,10 @@ pub async fn run(runtime: Runtime, telegram: bool, nodes: Arc<crate::nodes::Node
             }
         },
     };
+    // The board goes with the hub it is part of.
+    if let Some(board) = &board {
+        board.stop();
+    }
     log("hub stopped");
     remove(&paths);
     crate::channels::telegram::remove(&paths);
@@ -1049,6 +1065,69 @@ pub(crate) mod tests {
         assert_eq!(terminal.next_of("daemon_hello").await["clients"], 1, "the terminal is the one reader");
         shutdown.cancel();
         daemon.await.unwrap();
+    }
+
+    /// A board the hub hosts, as far as the hub sees it: it keeps the voice it was given.
+    #[derive(Default)]
+    struct HeldVoice(std::sync::Mutex<Option<crate::board_host::Voice>>);
+
+    impl crate::board_host::HostedBoard for HeldVoice {
+        fn attach(&self, voice: crate::board_host::Voice) {
+            *self.0.lock().unwrap() = Some(voice);
+        }
+        fn serve_public(&self, _: Box<dyn crate::board_host::Connection>) {}
+        fn stop(&self) {}
+    }
+
+    /// Decision D127: the board the hub hosts says what the user says straight into the one
+    /// conversation, its place checked as an interface's is, and is never counted as somebody
+    /// reading, so a result nobody saw still reaches the user.
+    #[tokio::test]
+    async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nobody() {
+        use crate::board_host::{Place, Said};
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let faux = FauxProvider::new(vec![FauxResponse::text("Noted.\n\nDone: noted the deploy.")]);
+        let paths = Paths { home: home.path().to_path_buf() };
+        std::fs::create_dir_all(paths.hub_socket().parent().unwrap()).unwrap();
+        let board = Arc::new(HeldVoice::default());
+        let network = Network { board: Some(board.clone()), ..Network::direct_only(None) };
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(serve_hub(
+            runtime(home.path(), work.path(), &faux),
+            UnixListener::bind(paths.hub_socket()).unwrap(),
+            shutdown.clone(),
+            None,
+            None,
+            network,
+        ));
+        let mut voice = None;
+        for _ in 0..100 {
+            voice = board.0.lock().unwrap().clone();
+            if voice.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let voice = voice.expect("the hub gives its board a voice");
+        let gone = home.path().join("gone").display().to_string();
+        assert!(
+            matches!(voice.say(&Place::Folder(gone), "lost"), Said::Refused(why) if why.contains("is not a folder"))
+        );
+        voice.typing("note the dep");
+        assert_eq!(voice.say(&Place::Hub, "note the deploy"), Said::Sent);
+        // Nobody reads the conversation: the result is posted for the user.
+        let mut told = Vec::new();
+        for _ in 0..100 {
+            told = Outbox::new(paths.outbox()).load();
+            if !told.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(told.len(), 1, "a result nobody saw reaches the user");
+        shutdown.cancel();
+        daemon.await.unwrap();
+        assert_eq!(voice.say(&Place::Hub, "after"), Said::NoHub, "a stopped hub's voice says so");
     }
 
     #[tokio::test]

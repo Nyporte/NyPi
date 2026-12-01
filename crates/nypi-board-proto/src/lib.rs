@@ -555,8 +555,8 @@ pub struct ActionResult {
     pub message: String,
 }
 
-/// What the live stream carries (server-sent event names: `now`, `task`, `delta`, `chat`,
-/// `activation`).
+/// What the live stream carries; the server-sent event's name is the variant's tag (`now`,
+/// `task`, `chat`, `chatTurns`, `activation`, `plane`, ...).
 // An event is made, serialized, and sent (or read and taken apart) at once; none is kept in a
 // collection, where the size of the largest variant would cost.
 #[allow(clippy::large_enum_variant)]
@@ -570,14 +570,14 @@ pub enum LiveEvent {
     Task {
         task: Box<TaskDetail>,
     },
-    /// Text the watched process just wrote.
-    Delta {
-        process: String,
-        text: String,
-    },
-    /// The conversation's turns, when one was added (`chat=1`).
+    /// The conversation as the stream opens (`chat=1`), and again whole after it fell behind.
     Chat {
         chat: Box<ChatView>,
+    },
+    /// The conversation's turns that were added or changed since the stream last said (decision
+    /// D127), each whole: a page puts each in place by `turnId` and keeps the rest as they are.
+    ChatTurns {
+        turns: Vec<ChatTurn>,
     },
     /// An activation's story as it grows (`activation=<id>`), and the Principal's stack with it.
     Activation {
@@ -586,7 +586,8 @@ pub enum LiveEvent {
     },
     /// What chat or the Principal is doing this moment, while a turn or an activation is in
     /// flight (decision D88), with all it wrote so far (decision D101); `step` is `idle` when
-    /// it ended. A task's run (`worker`) comes only to a stream that watches its process.
+    /// it ended. A task's run (`worker`) comes only to a stream that watches its process or its
+    /// task.
     Plane {
         live: PlaneLive,
     },

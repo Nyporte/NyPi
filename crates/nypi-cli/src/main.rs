@@ -341,8 +341,10 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Run the board: a web page showing what needs you, what runs now, and what happened,
-    /// with approve, deny, stop, and message. Reachable from this network with the token it prints.
+    /// Open the board the hub serves: a web page showing what needs you, what runs now, and what
+    /// happened, with approve, deny, stop, and message. With no hub running, serve it on its own,
+    /// to look at what is kept and change the settings and prompts. Reachable from this network
+    /// with the token it prints.
     Board {
         /// Keep the page on this machine (127.0.0.1) instead of the local network.
         #[arg(long)]
@@ -1249,7 +1251,8 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Board { link: true, .. }) => return nypi_board::print_link(&Paths::discover()),
         Some(Command::Board { local, port, new_token, .. }) => {
             let paths = Paths::discover();
-            // Asked plainly while one runs: open it, rather than fail to take its port (D102).
+            // Asked plainly while one runs (the hub's, D127): open it, rather than fail to take its
+            // port (D102).
             if port.is_none()
                 && !*new_token
                 && !*local
@@ -1443,8 +1446,12 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     };
     // The daemon's conversation reaches every device whose node connects to this hub, and works
     // where each message's sender is; a terminal's own runtime has the one place it was started in.
-    let nodes = matches!(cli.command, Some(Command::Telegram | Command::Hub { action: HubAction::Run }))
-        .then(|| nypi_hub::nodes::Nodes::starting(&Paths::discover()));
+    let hub_here = matches!(cli.command, Some(Command::Telegram | Command::Hub { action: HubAction::Run }));
+    let nodes = hub_here.then(|| nypi_hub::nodes::Nodes::starting(&Paths::discover()));
+    // The hub serves the board in its own process (decision D127), started before the
+    // conversation's runtime so that runtime, and every one after it, reports to it.
+    // Never beside a hub already running here: that one serves its own.
+    let hosted_board = (hub_here && !client::hub_running(&paths)).then(|| board::in_hub(&paths)).flatten();
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd,
         model: common.model.clone(),
@@ -1488,10 +1495,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         println!("Telegram is a channel of the hub. Starting the hub here; Ctrl-C stops it.");
         println!("To pair a chat, run this in another terminal: nypi telegram");
-        return daemon::run(runtime, true, nodes.expect("made for the hub")).await;
+        return daemon::run(runtime, true, nodes.expect("made for the hub"), hosted_board).await;
     }
     if matches!(cli.command, Some(Command::Hub { action: HubAction::Run })) {
-        return daemon::run(runtime, false, nodes.expect("made for the hub")).await;
+        return daemon::run(runtime, false, nodes.expect("made for the hub"), hosted_board).await;
     }
     if let Some(task) = resume {
         return print_mode(&mut runtime, Job::Resume(task.id), cli.json, !common.hide_thinking).await;

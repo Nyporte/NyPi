@@ -108,24 +108,30 @@ export function blocksOf(text: string): { at: number; text: string }[] {
   return cuts.map((cut, i) => ({ at: cut, text: text.slice(cut, cuts[i + 1] ?? text.length) })).filter((b) => b.text);
 }
 
-/** What a reply being written had shown when its record arrived, for the record to go on from. */
-let handedOver: { text: string; at: number } | null = null;
+/** What each reply being written has shown so far, by the turn it writes (the flight's `turnId`,
+ * decision D127): the record of that turn, when it arrives, goes on from there. A few at most are
+ * written at once (a reply, its lookup); the oldest is let go past `HANDOVERS`. */
+const handedOver = new Map<string, string>();
+const HANDOVERS = 8;
 
-export function noteShown(text: string): void {
-  handedOver = text ? { text, at: Date.now() } : null;
+export function noteShown(turnId: string | undefined, text: string): void {
+  if (!turnId) return;
+  handedOver.delete(turnId);
+  if (!text) return;
+  handedOver.set(turnId, text);
+  if (handedOver.size > HANDOVERS) handedOver.delete(handedOver.keys().next().value!);
 }
 
-/** Where a reply's record should begin its reveal: where the reply being written left off, when it
- * was this reply and it had not shown it all. Asked again for the same reply, the same answer
- * (React may build a view twice); `endHandover` once that reveal is over. */
-export function takeHandover(full: string): number | null {
-  const was = handedOver;
-  if (!was || Date.now() - was.at > 10_000) return null;
-  const shown = was.text.trimEnd();
+/** Where the record of turn `turnId` should begin its reveal: where its reply being written left
+ * off, when that had not shown it all. Asked again for the same turn, the same answer (React may
+ * build a view twice); `endHandover` once that reveal is over. */
+export function takeHandover(turnId: string, full: string): number | null {
+  const shown = handedOver.get(turnId)?.trimEnd();
+  // The record is the reply as kept (markers off, scrubbed): it goes on only from words it shares.
   if (!shown || shown.length >= full.length || !full.startsWith(shown)) return null;
   return shown.length;
 }
 
-export function endHandover(): void {
-  handedOver = null;
+export function endHandover(turnId: string): void {
+  handedOver.delete(turnId);
 }

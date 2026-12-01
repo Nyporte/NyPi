@@ -41,10 +41,6 @@ impl Paths {
     pub fn bridge_socket(&self) -> PathBuf {
         self.home.join("run").join("telegram.sock")
     }
-    /// Where runtimes find the board service (`nypi board`).
-    pub fn board_socket(&self) -> PathBuf {
-        self.home.join("run").join("board.sock")
-    }
     pub fn sessions(&self) -> PathBuf {
         self.home.join("sessions")
     }
@@ -140,11 +136,6 @@ impl Paths {
     /// The hub's links up now, each direct (with its address) or relayed (decision D94).
     pub fn links(&self) -> PathBuf {
         self.home.join("run").join("links.json")
-    }
-    /// Where the hub hands the board browsers that came through the entry; the board asks every
-    /// request there for a browser session and never takes its local token (decision D94).
-    pub fn board_public_socket(&self) -> PathBuf {
-        self.home.join("run").join("board-public.sock")
     }
     /// A personal node's standby copy of the hub's state (decision D95): `home/` as the hub has
     /// it, the master key, and `manifest.json`. No tool reads it.

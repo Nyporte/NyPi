@@ -493,11 +493,6 @@ export const golden = {
       }
     },
     {
-      "event": "delta",
-      "process": "p1",
-      "text": "Removing build/"
-    },
-    {
       "chat": {
         "live": null,
         "model": "provider/model-a",
@@ -531,6 +526,37 @@ export const golden = {
         ]
       },
       "event": "chat"
+    },
+    {
+      "event": "chatTurns",
+      "turns": [
+        {
+          "at": "2026-11-30T09:00:00Z",
+          "attachments": [],
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "cost": 0.0,
+          "durationMs": 0,
+          "focus": null,
+          "inputTokens": 0,
+          "model": "",
+          "origin": "userSay",
+          "outputTokens": 0,
+          "parentTurnId": null,
+          "recalledMemories": [],
+          "replyText": "On it.",
+          "signals": [],
+          "skipped": false,
+          "stimulus": null,
+          "thinking": "",
+          "tokens": 0,
+          "toolCalls": [],
+          "traceId": "tr-1",
+          "ttftMs": 0,
+          "turnId": "turn-1",
+          "userText": "clean the build"
+        }
+      ]
     },
     {
       "activation": {
@@ -580,15 +606,129 @@ export const golden = {
       "event": "plane",
       "live": {
         "at": "2026-11-30T09:00:00Z",
+        "brief": false,
         "id": "c-1",
         "model": "provider/model-a",
         "origin": "clean the build",
+        "originKind": "userSay",
         "plane": "chat",
         "seq": 3,
         "startedAt": "2026-11-30T09:00:00Z",
         "step": "Writing",
         "tail": "On",
         "text": "On",
+        "thinking": "",
+        "thinkingNow": false,
+        "tools": [],
+        "traceId": "turn-2",
+        "turnId": "turn-2"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "at": "2026-11-30T09:00:00Z",
+        "brief": false,
+        "id": "c-2",
+        "model": "provider/model-a",
+        "origin": "a lookup for the user: clean the build",
+        "originKind": "chatLookup",
+        "plane": "chat",
+        "seq": 3,
+        "startedAt": "2026-11-30T09:00:00Z",
+        "step": "Writing",
+        "tail": "On",
+        "text": "On",
+        "thinking": "",
+        "thinkingNow": false,
+        "tools": [],
+        "traceId": "turn-2",
+        "turnId": "turn-3"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "activationId": "a-7",
+        "at": "2026-11-30T09:00:00Z",
+        "brief": false,
+        "id": "c-3",
+        "model": "provider/model-a",
+        "origin": "the Principal: build cleaned",
+        "originKind": "principalStimulus",
+        "plane": "chat",
+        "seq": 3,
+        "startedAt": "2026-11-30T09:00:00Z",
+        "step": "Writing",
+        "tail": "On",
+        "text": "On",
+        "thinking": "",
+        "thinkingNow": false,
+        "tools": [],
+        "traceId": "turn-2",
+        "turnId": "turn-4"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "activationId": "a-7",
+        "at": "2026-11-30T09:00:00Z",
+        "brief": false,
+        "id": "a-7",
+        "model": "provider/model-a",
+        "origin": "clean the build",
+        "originKind": "activation",
+        "plane": "principal",
+        "seq": 3,
+        "startedAt": "2026-11-30T09:00:00Z",
+        "step": "Calling start_task",
+        "tail": "On",
+        "text": "On",
+        "thinking": "",
+        "thinkingNow": false,
+        "tools": [],
+        "traceId": "turn-2"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "activationId": "a-7",
+        "at": "2026-11-30T09:00:00Z",
+        "brief": false,
+        "id": "r3",
+        "model": "provider/model-a",
+        "origin": "Clean the build",
+        "originKind": "task",
+        "plane": "worker",
+        "seq": 3,
+        "startedAt": "2026-11-30T09:00:00Z",
+        "step": "Calling bash",
+        "tail": "On",
+        "taskId": "t1",
+        "text": "On",
+        "thinking": "",
+        "thinkingNow": false,
+        "tools": [],
+        "traceId": "turn-2"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "at": "",
+        "brief": true,
+        "id": "a-8",
+        "model": "provider/model-a",
+        "origin": "",
+        "originKind": "other",
+        "plane": "principal",
+        "seq": 0,
+        "startedAt": "2026-11-30T09:00:00Z",
+        "step": "Thinking",
+        "tail": "",
+        "text": "",
         "thinking": "",
         "thinkingNow": false,
         "tools": []
@@ -833,9 +973,11 @@ export const golden = {
           "decisionsToday": 3,
           "live": {
             "at": "",
+            "brief": false,
             "id": "a-7",
             "model": "",
             "origin": "",
+            "originKind": "other",
             "plane": "principal",
             "seq": 0,
             "startedAt": "",
@@ -933,6 +1075,14 @@ export const golden = {
       ]
     }
   ] satisfies wire.Now[],
+  OriginKind: [
+    "other",
+    "userSay",
+    "chatLookup",
+    "principalStimulus",
+    "activation",
+    "task"
+  ] satisfies wire.OriginKind[],
   SettingsView: [
     {
       "catalog": [

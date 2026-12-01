@@ -16,13 +16,15 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use nypi_board_proto::{Action, ActionResult, ChatView, LiveEvent};
+use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent};
+use std::collections::{HashMap, HashSet};
 
 use nypi_core::audit_log;
 use nypi_core::board_link::CommittedLog;
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
 use nypi_core::read_model::audit;
+use nypi_hub::board_host::{Place, Said};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -33,7 +35,6 @@ use super::hub::{Change, FlightChange, Reach};
 use super::planes;
 use super::public;
 use super::records::{self, ActivityFilter};
-use super::talk::{Place, Said};
 
 pub(super) type Body = BoxBody<Bytes, Infallible>;
 
@@ -50,28 +51,44 @@ const HINT_SETTLE: Duration = Duration::from_millis(50);
 const MAX_ACTION: usize = 3 * nypi_core::prompt_book::MAX_PROMPT_BYTES;
 /// How often a live stream through the entry checks that its browser is still admitted.
 const SESSION_LOOK: Duration = Duration::from_secs(2);
+/// How many of the conversation's turns a stream follows; a turn older than these that changes
+/// is not sent again.
+const CHAT_FOLLOWED: usize = planes::CHAT_TURNS;
 
-/// Serve the browsers that came through the entry, which the hub hands over on `listener`
-/// (`run/board-public.sock`, decision D94). The local token is never taken there: a request
-/// needs a browser session the user admitted, and without one gets only the page that asks.
-pub async fn serve_public(listener: tokio::net::UnixListener, board: Arc<Board>) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+/// How long a connection may take to send a request's head: a client that opens a connection
+/// and says nothing does not hold a task of the board's for long.
+const HEAD_WAIT: Duration = Duration::from_secs(20);
+
+/// The server side of one connection, with the head of each request timed.
+fn http1() -> hyper::server::conn::http1::Builder {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(HEAD_WAIT);
+    builder
+}
+
+/// Serve one browser that came through the entry, which the hub hands over in the process
+/// (decisions D94, D127). The local token is never taken there: a request needs a browser
+/// session the user admitted, and without one gets only the page that asks.
+pub async fn serve_public(board: Arc<Board>, connection: Box<dyn nypi_hub::board_host::Connection>) {
+    let service = service_fn(move |request| {
         let board = board.clone();
-        tokio::spawn(async move {
-            let service = service_fn(move |request| {
-                let board = board.clone();
-                async move {
-                    let response = match public::session(&board, &request) {
-                        Some(key) => routes(board, request, Some(key)).await,
-                        None => public::admission(&board, &request).await,
-                    };
-                    Ok::<_, Infallible>(response)
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-        });
-    }
+        async move {
+            let key = public::session_key(&request);
+            let shared = board.clone();
+            let admitted = match key {
+                Some(key) => tokio::task::spawn_blocking(move || public::admitted(&shared.paths, &key).then_some(key))
+                    .await
+                    .unwrap_or(None),
+                None => None,
+            };
+            let response = match admitted {
+                Some(key) => routes(board, request, Some(key)).await,
+                None => public::admission(&board, &request).await,
+            };
+            Ok::<_, Infallible>(response)
+        }
+    });
+    let _ = http1().serve_connection(TokioIo::new(connection), service).await;
 }
 
 pub async fn serve(listener: TcpListener, board: Arc<Board>) {
@@ -80,7 +97,7 @@ pub async fn serve(listener: TcpListener, board: Arc<Board>) {
         let board = board.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| handle(board.clone(), request));
-            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+            let _ = http1().serve_connection(TokioIo::new(stream), service).await;
         });
     }
 }
@@ -462,15 +479,16 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, _) if path.starts_with("/api/trace/") => {
             let id = decode_path(&path["/api/trace/".len()..]);
             let live = flights(&board);
+            let secrets = board.secrets();
             let detail = read_through(&board, move |reads, paths, settings| {
-                super::traces::detail(reads, paths, settings, &id, &live)
+                super::traces::detail(reads, paths, settings, &id, &live, &secrets)
             })
             .await;
             found(&board, detail, "no such trace")
         }
         (&Method::GET, "/api/telemetry") => {
             let days = param(&query, "days").and_then(|n| n.parse().ok()).unwrap_or(7u32).clamp(1, 30);
-            let dropped: u64 = board.hub.processes().iter().map(|process| process.dropped).sum();
+            let dropped = board.hub.dropped();
             answer(
                 &board,
                 read_through(&board, move |reads, paths, settings| {
@@ -629,7 +647,7 @@ async fn story(board: &Arc<Board>, id: String) -> Result<Option<nypi_board_proto
 /// rebuilt it about once a second. A settled task does not depend on the audit log growing; one
 /// still under way does, and on whether its process lives, which is looked at again every ten
 /// seconds.
-fn kept_story(
+pub(super) fn kept_story(
     reads: &nypi_core::read_model::ReadCache,
     paths: &Paths,
     id: &str,
@@ -747,11 +765,10 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             let Some(text) = super::typing_due(&board.typing, &text, std::time::Instant::now()) else {
                 return json(board, StatusCode::OK, &ActionResult { ok: true, message: String::new() });
             };
-            let board = board.clone();
-            tokio::spawn(async move {
-                // Over the board's one connection (decision D122), from wherever it is.
-                let _ = board.talk.say(None, serde_json::json!({ "type": "typing", "text": text })).await;
-            });
+            // Into the hub's conversation in the process (decision D127), from wherever it is.
+            if let Some(voice) = board.voice() {
+                voice.typing(&text);
+            }
             ActionResult { ok: true, message: String::new() }
         }
         Action::Admit { code, exec_only } => {
@@ -798,21 +815,28 @@ fn acted(board: &Board, outcome: Result<ActionResult, Failed>) -> Response<Body>
 
 /// Say `text` to Lucia as the user, in the hub's conversation (decision D86): the board is
 /// one more interface, so chat answers it as it answers any. Said from a place (decision D102),
-/// a folder on the hub or on a device, the board's connection moves its focus there first, and
-/// the hub checks it as it checks any interface's. One connection carries every message
-/// (decision D122).
+/// a folder on the hub or on a device, the hub checks it as it checks any interface's focus.
+/// Inside the hub it goes straight into the conversation (decision D127); a board on its own,
+/// with no hub, says so.
 async fn say(board: &Board, text: &str, device: Option<&str>, folder: Option<&str>) -> ActionResult {
+    let Some(voice) = board.voice() else {
+        let message = match board.hosted {
+            true => "The hub is still starting; try again in a moment.",
+            false => "The hub is not running: start it with nypi hub up. This board only shows what is kept.",
+        };
+        return ActionResult { ok: false, message: message.into() };
+    };
     let place = Place::of(device, folder);
-    let message = nypi_hub::link::message(&nypi_hub::link::new_id(), text);
-    match board.talk.say(Some(&place), message).await {
+    let text = text.to_string();
+    // The place is checked against the folders and devices on disk: off the async threads.
+    let said = tokio::task::spawn_blocking(move || voice.say(&place, &text)).await;
+    match said {
         Ok(Said::Sent) => ActionResult { ok: true, message: "Sent.".into() },
-        Ok(Said::NoHub) => {
-            ActionResult { ok: false, message: "The hub is not running: start it with nypi hub up.".into() }
-        }
+        Ok(Said::NoHub) => ActionResult { ok: false, message: "The hub is stopping; the message was not sent.".into() },
         Ok(Said::Refused(why)) => {
             ActionResult { ok: false, message: format!("Not sent: the hub refused that place: {why}") }
         }
-        Err(error) => ActionResult { ok: false, message: format!("Not sent: {error:#}") },
+        Err(_) => ActionResult { ok: false, message: "Not sent: the board failed while saying it.".into() },
     }
 }
 
@@ -822,16 +846,9 @@ fn fingerprint(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
     Some((meta.len(), meta.modified().ok()?))
 }
 
-/// Undoes a viewer's watch when its stream ends.
-struct Watching {
-    board: Arc<Board>,
-    process: Option<String>,
-}
-
-impl Drop for Watching {
-    fn drop(&mut self) {
-        self.board.hub.watch(self.process.as_deref(), false);
-    }
+/// The stamps of `files`, looked at off the async threads.
+async fn fingerprints(files: Arc<Vec<std::path::PathBuf>>) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    tokio::task::spawn_blocking(move || files.iter().map(|file| fingerprint(file)).collect()).await.unwrap_or_default()
 }
 
 /// One server-sent event, scrubbed whole (`Board::scrub`); None when it cannot be written as JSON,
@@ -840,8 +857,8 @@ fn event(board: &Board, event: &LiveEvent) -> Option<Bytes> {
     let name = match event {
         LiveEvent::Now { .. } => "now",
         LiveEvent::Task { .. } => "task",
-        LiveEvent::Delta { .. } => "delta",
         LiveEvent::Chat { .. } => "chat",
+        LiveEvent::ChatTurns { .. } => "chatTurns",
         LiveEvent::Activation { .. } => "activation",
         LiveEvent::Plane { .. } => "plane",
         LiveEvent::PlaneDelta { .. } => "planeDelta",
@@ -871,37 +888,76 @@ fn join_answer(board: &Board, code: &str, answer: nypi_hub::pairing::JoinAnswer)
     outcome
 }
 
-/// The live stream: the home screen whenever it changes; with `watch=<process>` (or `*`, every
-/// process) the reply text as it is written; with `task=<id>` that task's story as it grows;
-/// with `chat=1` the conversation's turns when one is added; with `activation=<id>` that
-/// activation's story as it grows, with the Principal's stack (decision D86); with `traces=1`
-/// the traces that changed (decision D122). What a plane writes reaches it at once, by the hint
-/// its process sends (`Change::Committed`); a look at the logs every `Board::look` finds what
-/// was written without one. While it is open, it is one of the board's viewers (decision D104),
-/// unless it says `passive=1`: then it brings the same events and counts as no one reading, so
-/// the hub still sends its notices (Telegram, the outbox) while the only pages open are out of
-/// sight (a hidden tab, NyPi.app's menu-bar item or closed window).
+/// What one live stream asked to follow.
+struct Following {
+    passive: bool,
+    /// Every run (`watch=*`), or one run's card (`watch=<card>`).
+    everyone: bool,
+    process: Option<String>,
+    task: Option<String>,
+    chat: bool,
+    activation: Option<String>,
+    traces: bool,
+}
+
+impl Following {
+    fn of(query: &str) -> Following {
+        let watch = param(query, "watch");
+        Following {
+            passive: param(query, "passive").is_some_and(|value| value != "0"),
+            everyone: watch.as_deref() == Some("*"),
+            process: watch.filter(|watch| watch != "*"),
+            task: param(query, "task"),
+            chat: param(query, "chat").is_some(),
+            activation: param(query, "activation"),
+            traces: param(query, "traces").is_some(),
+        }
+    }
+
+    /// A stream a page opened for one task or activation only (decision D127): it gets what that
+    /// page shows, not the home screen.
+    fn page_only(&self) -> bool {
+        (self.task.is_some() || self.activation.is_some())
+            && !self.chat
+            && !self.traces
+            && !self.everyone
+            && self.process.is_none()
+    }
+
+    /// Whether the flight `id` of `plane` is one this stream shows; `runs` are the cards whose run
+    /// is of the stream's task.
+    fn shows_flight(&self, plane: &str, id: &str, runs: &HashSet<String>) -> bool {
+        let watching = self.everyone || self.process.is_some();
+        match plane {
+            "chat" => watching || self.chat,
+            "principal" => watching || self.activation.as_deref() == Some(id),
+            _ => self.everyone || self.process.as_deref() == Some(id) || runs.contains(id),
+        }
+    }
+}
+
+/// The live stream: the home screen whenever it changes (unless the stream is a page's own for
+/// one task or activation); with `watch=*` every flight, chat's, the Principal's, and every
+/// task's run, as they are written, and with `watch=<card>` that run's; with `task=<id>` that
+/// task's story as it grows and its runs' flights; with `chat=1` the conversation, whole as the
+/// stream opens and then the turns added or changed (decision D127), and chat's flights; with
+/// `activation=<id>` that activation's story as it grows, with the Principal's stack, and its
+/// flight (decision D86); with `traces=1` the traces that changed (decision D122). What a plane
+/// writes reaches it at once, by its hint (`Change::Committed`); a look at the logs every
+/// `Board::look` finds what was written without one. While it is open, it is one of the board's
+/// viewers (decision D104), unless it says `passive=1`: then it brings the same events and counts
+/// as no one reading, so the hub still sends its notices (Telegram, the outbox) while the only
+/// pages open are out of sight (a hidden tab, NyPi.app's menu-bar item or closed window).
 fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Body> {
-    let passive = param(query, "passive").is_some_and(|value| value != "0");
-    let watch = param(query, "watch");
-    let task = param(query, "task");
-    let chat = param(query, "chat").is_some();
-    let activation = param(query, "activation");
-    let follows_traces = param(query, "traces").is_some();
+    let ask = Following::of(query);
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     let board = board.clone();
     tokio::spawn(async move {
         // Counted until the page closes, so the hub sends no notice of what is read here (D104).
-        let _viewer = (!passive).then(|| board.hub.viewer());
-        let everyone = watch.as_deref() == Some("*");
-        let process = watch.filter(|w| w != "*");
-        let _watching = (process.is_some() || everyone).then(|| {
-            board.hub.watch(process.as_deref(), true);
-            Watching { board: board.clone(), process: process.clone() }
-        });
+        let _viewer = (!ask.passive).then(|| board.hub.viewer());
         // Followed before anything is sent, so a trace that changes while the page reads the
         // list is told too.
-        let (mut traces, _following) = match follows_traces {
+        let (mut traces, _following) = match ask.traces {
             true => {
                 let (updates, following) = board.feed.follow();
                 (Some(updates), Some(following))
@@ -910,22 +966,30 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         };
         let mut now = board.now.subscribe();
         let mut changes = board.hub.subscribe();
-        let current = LiveEvent::Now { now: (**now.borrow_and_update()).clone() };
-        if let Some(first) = event(&board, &current)
-            && tx.send(first).await.is_err()
-        {
-            return;
+        let page_only = ask.page_only();
+        if !page_only {
+            let current = LiveEvent::Now { now: (**now.borrow_and_update()).clone() };
+            if let Some(first) = event(&board, &current)
+                && tx.send(first).await.is_err()
+            {
+                return;
+            }
         }
+        // The cards whose run is of the stream's task, as their flights say (decision D127).
+        let mut runs: HashSet<String> = HashSet::new();
         // What is being written now, whole, so a page opened mid-turn misses nothing; the
         // pieces that follow carry a `seq` that says whether they are in it (decision D101).
-        // Watching everything, every task's run in flight too (decision D107).
-        let workers = if everyone {
-            board.hub.worker_flights()
-        } else {
-            process.as_deref().and_then(|process| board.hub.flight(process)).into_iter().collect()
-        };
-        let flying = ["chat", "principal"].into_iter().filter_map(|plane| board.hub.plane(plane)).chain(workers);
+        let flying = ["chat", "principal"]
+            .into_iter()
+            .filter_map(|plane| board.hub.plane(plane))
+            .chain(board.hub.worker_flights());
         for live in flying {
+            if ask.task.is_some() && live.task_id == ask.task {
+                runs.insert(live.id.clone());
+            }
+            if !ask.shows_flight(&live.plane, &live.id, &runs) {
+                continue;
+            }
             if let Some(flight) = event(&board, &LiveEvent::Plane { live })
                 && tx.send(flight).await.is_err()
             {
@@ -935,33 +999,35 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         let mut story_due: Option<tokio::time::Instant> = None;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.tick().await;
-        // The planes' logs are files another process writes: read when its hint names them
-        // (`planes_due`), and looked at now and then for what came without one.
+        // The planes' logs are read when a hint names them (`planes_due`), and looked at now and
+        // then for what came without one.
         let mut planes_look = tokio::time::interval(board.look);
         let mut planes_due: Option<tokio::time::Instant> = None;
-        let watched: Vec<std::path::PathBuf> = {
+        let watched: Arc<Vec<std::path::PathBuf>> = Arc::new({
             let paths = &board.paths;
             let mut files = Vec::new();
-            if chat {
+            if ask.chat {
                 files.push(paths.chat_turns());
             }
-            if let Some(id) = &activation {
+            if let Some(id) = &ask.activation {
                 files.extend([paths.activation_log(id), paths.principal_status()]);
             }
             files
-        };
+        });
         // None until the first look, which always sends what the stream shows: a home with no
         // `chat/turns.jsonl` yet has the same fingerprint as "not looked at" (None), and a page
         // never sent chat's empty view waits on it for good.
         let mut seen: Option<Vec<Option<(u64, std::time::SystemTime)>>> = None;
-        let follows = |plane: &str, id: &str| plane != "worker" || everyone || process.as_deref() == Some(id);
+        // The turns this stream sent, to send only what changed after (decision D127); None until
+        // the whole conversation went out, and again after the stream fell behind.
+        let mut sent_turns: Option<HashMap<String, ChatTurn>> = None;
         // Whether a plane's record is one this stream shows.
         let shows = |log: CommittedLog, ids: &[String]| match log {
-            CommittedLog::ChatTurn => chat,
+            CommittedLog::ChatTurn => ask.chat,
             CommittedLog::Activation | CommittedLog::Activations => {
-                activation.as_ref().is_some_and(|id| ids.contains(id))
+                ask.activation.as_ref().is_some_and(|id| ids.contains(id))
             }
-            CommittedLog::PrincipalStatus => activation.is_some(),
+            CommittedLog::PrincipalStatus => ask.activation.is_some(),
             CommittedLog::Decision | CommittedLog::Ledger => false,
         };
         let soon = |due: Option<tokio::time::Instant>| {
@@ -989,7 +1055,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 }
             };
             let message = tokio::select! {
-                changed = now.changed() => {
+                changed = now.changed(), if !page_only => {
                     if changed.is_err() {
                         break;
                     }
@@ -998,17 +1064,14 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 }
                 change = changes.recv() => {
                     match change {
-                        Ok(Change::Delta { process: from, text }) if process.as_deref() == Some(from.as_str()) => {
-                            event(&board, &LiveEvent::Delta { process: from, text })
-                        }
-                        Ok(Change::Story { process: from }) if task.is_some() && story_due.is_none() => {
-                            let runs = task.as_deref().and_then(|t| board.hub.running(t));
+                        Ok(Change::Story { process: from }) if ask.task.is_some() && story_due.is_none() => {
+                            let runs = ask.task.as_deref().and_then(|t| board.hub.running(t));
                             if runs.as_deref() == Some(from.as_str()) {
                                 story_due = Some(tokio::time::Instant::now() + STORY_EVERY);
                             }
                             None
                         }
-                        Ok(Change::Stored) if task.is_some() && story_due.is_none() => {
+                        Ok(Change::Stored) if ask.task.is_some() && story_due.is_none() => {
                             story_due = Some(tokio::time::Instant::now() + STORY_EVERY);
                             None
                         }
@@ -1017,22 +1080,32 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             if shows(log, &ids) && !watched.is_empty() {
                                 planes_due = soon(planes_due);
                             }
-                            if log == CommittedLog::Ledger && task.as_ref().is_some_and(|id| ids.contains(id)) {
+                            if log == CommittedLog::Ledger && ask.task.as_ref().is_some_and(|id| ids.contains(id)) {
                                 story_due = soon(story_due);
                             }
                             None
                         }
-                        // What a plane is doing goes to every viewer: the home screen's cards,
-                        // the chat page, and the activation being written (decision D88); a
-                        // task's run only to a stream that watches its process (decision D101).
-                        Ok(Change::Plane(live)) if follows(&live.plane, &live.id) => {
-                            event(&board, &LiveEvent::Plane { live })
+                        // A flight begun or told whole names its task: a stream of that task
+                        // follows that run from now on.
+                        Ok(Change::Plane(live)) => {
+                            if ask.task.is_some() && live.task_id == ask.task {
+                                runs.insert(live.id.clone());
+                            }
+                            match ask.shows_flight(&live.plane, &live.id, &runs) {
+                                true => event(&board, &LiveEvent::Plane { live }),
+                                false => None,
+                            }
                         }
-                        Ok(Change::Flight(change)) if follows(change.of().0, change.of().1) => {
+                        Ok(Change::Flight(change)) if ask.shows_flight(change.of().0, change.of().1, &runs) => {
+                            if let FlightChange::End { id, .. } = &change {
+                                runs.remove(id);
+                            }
                             event(&board, &flight_event(change))
                         }
-                        // Hints may be among what was missed: look at the logs.
+                        // Hints may be among what was missed: look at the logs, and send the
+                        // conversation whole again.
                         Err(broadcast::error::RecvError::Lagged(_)) if !watched.is_empty() => {
+                            sent_turns = None;
                             planes_due = soon(planes_due);
                             None
                         }
@@ -1057,7 +1130,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 },
                 _ = story_wait => {
                     story_due = None;
-                    match task.clone() {
+                    match ask.task.clone() {
                         Some(id) => match story(&board, id).await {
                             Ok(Some(task)) => event(&board, &LiveEvent::Task { task: Box::new(task) }),
                             Ok(None) | Err(Failed) => None,
@@ -1067,32 +1140,34 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 }
                 _ = planes_wait => {
                     planes_due = None;
-                    let now: Vec<_> = watched.iter().map(|file| fingerprint(file)).collect();
+                    let now = fingerprints(watched.clone()).await;
                     if seen.as_ref() == Some(&now) {
                         None
                     } else {
                         // A read that failed is tried again at the next look.
-                        let read = planes_event(&board, chat, activation.clone()).await;
+                        let read = planes_event(&board, ask.chat, ask.activation.clone(), &mut sent_turns).await;
                         seen = read.is_ok().then_some(now);
                         read.unwrap_or_default()
                     }
                 }
                 // Its first tick comes at once: the stream's first view of what it shows.
                 _ = planes_look.tick(), if !watched.is_empty() => {
-                    let now: Vec<_> = watched.iter().map(|file| fingerprint(file)).collect();
+                    let now = fingerprints(watched.clone()).await;
                     if seen.as_ref() == Some(&now) {
                         None
                     } else {
-                        // A read that failed is tried again at the next look.
-                        let read = planes_event(&board, chat, activation.clone()).await;
+                        let read = planes_event(&board, ask.chat, ask.activation.clone(), &mut sent_turns).await;
                         seen = read.is_ok().then_some(now);
                         read.unwrap_or_default()
                     }
                 }
                 _ = keepalive.tick() => Some(Bytes::from_static(b": still here\n\n")),
-                // A browser session removed with `nypi devices remove` sees no more.
+                // A browser session removed with `nypi devices remove` sees no more. The register
+                // is a file: read off the async threads.
                 _ = session_look.tick(), if session.is_some() => {
-                    if !session.as_deref().is_some_and(|key| public::admitted(&board.paths, key)) {
+                    let (paths, key) = (board.paths.clone(), session.clone().unwrap_or_default());
+                    let admitted = tokio::task::spawn_blocking(move || public::admitted(&paths, &key)).await;
+                    if !admitted.unwrap_or(false) {
                         break;
                     }
                     None
@@ -1125,26 +1200,55 @@ fn flight_event(change: FlightChange) -> LiveEvent {
     }
 }
 
-/// What changed in the planes a viewer follows, as stream events; `Failed` when the read did.
-async fn planes_event(board: &Arc<Board>, chat: bool, activation: Option<String>) -> Result<Option<Bytes>, Failed> {
+/// What changed in the planes a stream follows, as its events: the conversation whole the first
+/// time (`sent` None) and then only the turns added or changed since (decision D127), and the
+/// activation's story; `Failed` when the read did.
+async fn planes_event(
+    board: &Arc<Board>,
+    chat: bool,
+    activation: Option<String>,
+    sent: &mut Option<HashMap<String, ChatTurn>>,
+) -> Result<Option<Bytes>, Failed> {
     let live = board.hub.plane("principal");
     let chat_live = board.hub.plane("chat");
     let read = read_through(board, move |reads, paths, settings| {
-        let mut events = Vec::new();
-        if chat {
-            let view =
-                ChatView { live: chat_live, ..planes::chat_view_shared(reads, paths, settings, planes::CHAT_TURNS) };
-            events.push(LiveEvent::Chat { chat: Box::new(view) });
-        }
-        if let Some(detail) = activation.and_then(|id| planes::activation_detail(paths, &id)) {
+        let view = chat.then(|| planes::chat_view_shared(reads, paths, settings, CHAT_FOLLOWED));
+        let detail = activation.and_then(|id| planes::activation_detail(paths, &id)).map(|detail| {
             let principal = planes::principal_view(paths, settings, chrono::Utc::now()).card;
-            let principal = nypi_board_proto::PrincipalCard { live: live.clone(), ..principal };
-            events.push(LiveEvent::Activation { activation: Box::new(detail), principal: Box::new(principal) });
-        }
-        events
+            (detail, nypi_board_proto::PrincipalCard { live: live.clone(), ..principal })
+        });
+        (view, detail)
     })
     .await;
-    let bytes: Vec<Bytes> = read?.iter().filter_map(|live| event(board, live)).collect();
+    let (view, detail) = read?;
+    let mut events = Vec::new();
+    if let Some(view) = view {
+        match sent.as_mut() {
+            Some(known) => {
+                let changed: Vec<ChatTurn> =
+                    view.turns.iter().filter(|turn| known.get(&turn.turn_id) != Some(*turn)).cloned().collect();
+                for turn in &changed {
+                    known.insert(turn.turn_id.clone(), turn.clone());
+                }
+                // What scrolled out of the followed turns is forgotten with them.
+                if known.len() > CHAT_FOLLOWED * 2 {
+                    let followed: HashSet<&str> = view.turns.iter().map(|turn| turn.turn_id.as_str()).collect();
+                    known.retain(|id, _| followed.contains(id.as_str()));
+                }
+                if !changed.is_empty() {
+                    events.push(LiveEvent::ChatTurns { turns: changed });
+                }
+            }
+            None => {
+                *sent = Some(view.turns.iter().map(|turn| (turn.turn_id.clone(), turn.clone())).collect());
+                events.push(LiveEvent::Chat { chat: Box::new(ChatView { live: chat_live, ..view }) });
+            }
+        }
+    }
+    if let Some((detail, principal)) = detail {
+        events.push(LiveEvent::Activation { activation: Box::new(detail), principal: Box::new(principal) });
+    }
+    let bytes: Vec<Bytes> = events.iter().filter_map(|live| event(board, live)).collect();
     Ok((!bytes.is_empty()).then(|| Bytes::from(bytes.concat())))
 }
 
@@ -1209,7 +1313,8 @@ mod tests {
     fn bare_board() -> (tempfile::TempDir, std::sync::Arc<super::Board>) {
         let home = tempfile::tempdir().unwrap();
         let paths = nypi_core::config::Paths { home: home.path().to_path_buf() };
-        let board = super::Board::new(paths, super::super::Host::bare(), "0123456789abcdef0123456789abcdef".into());
+        let board =
+            super::Board::new(paths, super::super::Host::bare(), "0123456789abcdef0123456789abcdef".into(), None);
         (home, board)
     }
 

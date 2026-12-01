@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use nypi_agent::AgentEvent;
 use nypi_ai::{Message, StopReason, StreamEvent};
+use nypi_core::flight::{FlightMeta, FlightTool, FlightTracker, Keeping, Plane, ToolState};
 use nypi_core::inspector::Alert;
 use nypi_core::retry::RetryNotice;
 use nypi_core::runtime::RuntimeEvent;
-use nypi_core::worker::{ToolActivity, ToolState};
 use serde_json::Value;
 
 use super::input::Input;
@@ -55,29 +55,32 @@ pub struct ApprovalView {
     pub waiting: usize,
 }
 
-/// The task under way, as the panel shows it.
+/// The task under way, as the panel shows it: its tool calls as the one tracker every plane uses
+/// works them out (decision D127).
 #[derive(Clone, Debug)]
 pub struct TaskView {
     pub task: String,
     pub started: Instant,
-    pub tools: Vec<ToolActivity>,
+    flight: FlightTracker,
 }
 
 impl TaskView {
     fn new(task: &str) -> Self {
-        TaskView { task: task.to_string(), started: Instant::now(), tools: Vec::new() }
+        let flight = FlightTracker::new(FlightMeta::new(Plane::Worker, ""), Keeping::CurrentReply);
+        TaskView { task: task.to_string(), started: Instant::now(), flight }
+    }
+
+    /// Its newest tool calls, oldest first.
+    pub fn tools(&self) -> &[FlightTool] {
+        let tools = &self.flight.flight().tools;
+        &tools[tools.len().saturating_sub(TOOLS_KEPT)..]
     }
 
     /// A few lines for `/task`.
     pub fn describe(&self) -> String {
         let mut text = format!("Running for {} s: {}", self.started.elapsed().as_secs(), self.task);
-        for tool in &self.tools {
-            let state = match tool.state {
-                ToolState::Running => "running",
-                ToolState::Ok => "ok",
-                ToolState::Failed => "failed",
-            };
-            text.push_str(&format!("\n- {} {} ({state})", tool.tool, tool.summary));
+        for tool in self.tools() {
+            text.push_str(&format!("\n- {} {} ({})", tool.name, tool.summary, tool.state.as_str()));
         }
         text
     }
@@ -388,31 +391,15 @@ impl App {
 
     /// Keep the task panel's tool list and the activity panel in step with the worker.
     fn tool_activity(&mut self, event: &AgentEvent) {
+        if let Some(task) = &mut self.task {
+            task.flight.observe(event);
+        }
         match event {
-            AgentEvent::ToolExecutionStart { call_id, tool_name, arguments } => {
-                self.act(format!("{tool_name} started"));
-                if let Some(task) = &mut self.task {
-                    task.tools.push(ToolActivity {
-                        call_id: call_id.clone(),
-                        tool: tool_name.clone(),
-                        summary: tool_summary(tool_name, arguments),
-                        state: ToolState::Running,
-                        ..Default::default()
-                    });
-                    let extra = task.tools.len().saturating_sub(TOOLS_KEPT);
-                    task.tools.drain(..extra);
-                }
-            }
-            AgentEvent::ToolExecutionEnd { call_id, tool_name, output, duration_ms } => {
-                let state = if output.is_error { ToolState::Failed } else { ToolState::Ok };
+            AgentEvent::ToolExecutionStart { tool_name, .. } => self.act(format!("{tool_name} started")),
+            AgentEvent::ToolExecutionEnd { tool_name, output, duration_ms, .. } => {
                 let result = if output.is_error { "failed" } else { "ok" };
                 let took = duration_ms.map(|ms| format!(" {ms} ms")).unwrap_or_default();
                 self.act(format!("{tool_name} {result}{took}"));
-                if let Some(tool) =
-                    self.task.iter_mut().flat_map(|task| &mut task.tools).find(|t| &t.call_id == call_id)
-                {
-                    tool.state = state;
-                }
             }
             _ => {}
         }
@@ -562,7 +549,7 @@ mod tests {
             &json!({ "type": "tool_execution_start", "module": "worker", "call_id": "t1", "tool_name": "bash",
                                "arguments": { "command": "ls | wc -l" } }),
         );
-        assert_eq!(app.task.as_ref().unwrap().tools[0].state, ToolState::Running);
+        assert_eq!(app.task.as_ref().unwrap().tools()[0].state, ToolState::Running);
         app.on_record(&json!({ "type": "tool_execution_end", "module": "worker", "call_id": "t1", "tool_name": "bash",
                                "output": { "content": [{ "type": "text", "text": "boom" }], "isError": true } }));
         assert_eq!(
@@ -576,7 +563,7 @@ mod tests {
             ],
             "one's own words are shown once"
         );
-        assert_eq!(app.task.as_ref().unwrap().tools[0].state, ToolState::Failed);
+        assert_eq!(app.task.as_ref().unwrap().tools()[0].state, ToolState::Failed);
 
         app.on_record(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "counted" } }));
         assert!(app.task.is_none());

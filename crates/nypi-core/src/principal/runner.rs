@@ -709,10 +709,13 @@ impl Runner {
         let mut suspended_by: Option<String> = None;
         let mut nudged = false;
         // One reporter for the whole activation, so the board keeps all it wrote (decision D101).
-        let origin = format!("{} · {}", activation.priority.label(), activation.topic);
-        let mut plane =
-            crate::board_link::PlaneReporter::new(self.parts.board.clone(), "principal", activation.id.clone())
-                .describe(origin, agent.config.model.id.clone());
+        let mut flight = crate::flight::FlightMeta::new(crate::flight::Plane::Principal, activation.id.clone());
+        flight.origin = format!("{} · {}", activation.priority.label(), activation.topic);
+        flight.origin_kind = crate::flight::FlightOrigin::Activation;
+        flight.model = agent.config.model.id.clone();
+        flight.activation_id = Some(activation.id.clone());
+        flight.trace_id = Some(activation.trace_id.clone());
+        let mut plane = crate::board_link::PlaneReporter::new(self.parts.board.as_deref(), flight.clone());
         // A reply that failed with a transient error is asked for again, as chat and the worker
         // do (decision D104), instead of ending the activation.
         let retry = RetryState::default();
@@ -744,7 +747,7 @@ impl Runner {
             drop(tx);
             plane = match logger.await {
                 Ok(plane) => plane,
-                Err(_) => crate::board_link::PlaneReporter::new(None, "principal", activation.id.clone()),
+                Err(_) => crate::board_link::PlaneReporter::new(None, flight.clone()),
             };
             activation.spent.run_ms += u64::try_from(run_began.elapsed().as_millis()).unwrap_or(u64::MAX);
             for message in &added {

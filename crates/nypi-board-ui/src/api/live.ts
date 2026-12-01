@@ -5,16 +5,12 @@
 import { useEffect, useRef } from "react";
 import { liveAddress, watchAttendance } from "@/lib/attendance";
 import { useBoard } from "@/store";
-import { get, hello } from "./client";
-import type { LiveEvent, Now } from "./types";
+import { enc, get, hello } from "./client";
+import type { LiveEvent, Now, PlaneLive, TaskDetail } from "./types";
 
 /** Every server-sent event name the board uses, one per `LiveEvent` (src/api/contract.test.ts
  * holds the two together). */
-export const EVENTS = ["now", "task", "delta", "chat", "activation", "plane", "planeDelta", "planeTool", "planeEnd", "traces"] as const satisfies readonly LiveEvent["event"][];
-
-/** The conversation's length as the stream sends it (`CHAT_TURNS` on the board): one length
- * everywhere, so a read and the stream never swap 120 turns for 200 and back. */
-export const CHAT_TURNS = 200;
+export const EVENTS = ["now", "task", "chat", "chatTurns", "activation", "plane", "planeDelta", "planeTool", "planeEnd", "traces"] as const satisfies readonly LiveEvent["event"][];
 
 /** Events that arrived since the last frame, taken in together: React draws once per frame, not
  * once per piece of a reply. */
@@ -42,24 +38,41 @@ function enqueue(event: LiveEvent): void {
   timer = window.setTimeout(flush, document.hidden ? 250 : 100);
 }
 
-/** Read the flights again after a piece went missing, at most once a second. */
-let resyncing = false;
-function resync(): void {
-  if (resyncing) return;
-  resyncing = true;
+/** The reads under way that bring flights again whole, by what they read. */
+const resyncing = new Set<string>();
+
+/** Read `live` again whole after a piece of it went missing, one read at a time for each source.
+ * The held flight stays as it stood meanwhile (true, only behind): the pieces after the gap are not
+ * joined to it, and the whole flight read replaces it, as it is further on (`acceptSnapshot`).
+ * - Chat and the Principal: `/api/now`, which (unlike the stream's `now`) carries their flights whole.
+ * - A worker: its task's page, `/api/task/<taskId>`, whose `flight` is whole (`/api/now` carries
+ *   no worker's). A worker's flight that names no task (a board before D127) cannot be read
+ *   again: it is dropped, and the run's next whole `plane` event brings it back. */
+export function recoverFlight(live: PlaneLive): void {
+  const board = useBoard.getState();
+  if (live.plane === "worker" && !live.taskId) {
+    board.endPlane("worker", live.id);
+    return;
+  }
+  const source = live.plane === "worker" ? `/api/task/${enc(live.taskId!)}` : "/api/now";
+  if (resyncing.has(source)) return;
+  resyncing.add(source);
   window.setTimeout(() => {
-    void get<Now>("/api/now")
-      .then((now) => {
-        const board = useBoard.getState();
-        for (const live of [now.planes?.chat.live, now.planes?.principal.live]) if (live) board.takePlane(live);
+    const read: Promise<(PlaneLive | null | undefined)[]> =
+      live.plane === "worker"
+        ? get<TaskDetail>(source).then((task) => [task.flight])
+        : get<Now>(source).then((now) => [now.planes?.chat.live, now.planes?.principal.live]);
+    void read
+      .then((flights) => {
+        for (const flight of flights) if (flight) useBoard.getState().takePlane(flight);
       })
       .catch(() => {})
       .finally(() => {
-        resyncing = false;
+        resyncing.delete(source);
       });
   }, 300);
 }
-useBoard.setState({ onGap: resync });
+useBoard.setState({ onGap: recoverFlight });
 
 function parse(data: unknown): LiveEvent | null {
   if (typeof data !== "string") return null;
@@ -79,6 +92,9 @@ export function takeLive(event: LiveEvent): void {
       break;
     case "chat":
       board.setChat(event.chat);
+      break;
+    case "chatTurns":
+      board.takeChatTurns(event.turns);
       break;
     case "plane":
       board.takePlane(event.live);
@@ -181,8 +197,9 @@ export function usePageStream(query: string | null, onEvent: (event: LiveEvent) 
       for (const name of EVENTS) {
         opened.addEventListener(name, (e) => {
           const event = parse((e as MessageEvent).data);
-          // The root stream already brings home-screen and plane events; this page wants its own.
-          if (event && (event.event === "task" || event.event === "activation" || event.event === "delta")) {
+          // The root stream brings the home screen and every flight (a worker's too, decision
+          // D127); this page wants only its own story.
+          if (event && (event.event === "task" || event.event === "activation")) {
             handler.current(event);
           }
         });

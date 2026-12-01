@@ -18,6 +18,7 @@ pub mod embedding;
 pub mod evidence;
 pub mod export_html;
 pub mod fabric;
+pub mod flight;
 pub mod goals;
 pub mod guardian;
 pub mod html;

@@ -3,10 +3,16 @@
 import { create } from "zustand";
 import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
 import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
+import { same, shareById } from "@/lib/share";
 import { applyTraces, emptyIndex, loadTraces, type TraceIndex } from "@/lib/traceIndex";
 import { drawerReduce, initialDrawer, type DrawerEvent, type DrawerState } from "./drawer";
 
 export type Conn = "connecting" | "live" | "down";
+
+/** The conversation's length as the stream sends it (`CHAT_TURNS` on the board): one length
+ * everywhere, so a read and the stream never swap 120 turns for 200 and back, and the turns that
+ * come one by one (`chatTurns`) never grow it past what a whole `chat` would hold. */
+export const CHAT_TURNS = 200;
 
 export type InspectorTarget =
   | { kind: "span"; traceId: string; span: TraceSpan }
@@ -57,13 +63,16 @@ interface BoardState {
   takeTraces(traces: TraceSummary[], removed: string[], resync: boolean): void;
   resyncTraces(): void;
   setNow(now: Now): void;
+  /** The whole conversation (a `chat` event or read): it replaces the list. */
   setChat(chat: ChatView): void;
+  /** Turns added or changed since (`chatTurns`, decision D127), each whole, put in by `turnId`. */
+  takeChatTurns(turns: ChatTurn[]): void;
   takePlane(live: PlaneLive): void;
   takeDelta(plane: string, id: string, seq: number, thinking: boolean, text: string): void;
   takeTool(plane: string, id: string, seq: number, tool: ToolLive): void;
   endPlane(plane: string, id: string): void;
-  /** A piece of a flight went missing: read the flights again (set by the stream). */
-  onGap: () => void;
+  /** A piece of `live` went missing: read it again whole (set by the stream, api/live.ts). */
+  onGap: (live: PlaneLive) => void;
   setConn(conn: Conn): void;
   setLocked(locked: boolean): void;
   setCsrf(csrf: string): void;
@@ -101,16 +110,76 @@ function fromNow(slot: string, current: PlaneLive | null, next: PlaneLive | null
   return isFresher(next, current) ? next : current;
 }
 
-/** A conversation whose unchanged turns are the very objects held before, so what draws them
- * (memoized by object) is not drawn again when one new turn arrives. */
+function byTime(a: ChatTurn, b: ChatTurn): number {
+  return a.at < b.at ? -1 : a.at > b.at ? 1 : 0;
+}
+
+/** The newest `CHAT_TURNS`, oldest first, by time: a record written out of order still reads in
+ * order. (The sort is stable, so turns of the same second keep the order they came in.) */
+function inOrder(turns: ChatTurn[], sorted: boolean): ChatTurn[] {
+  const list = sorted ? turns : turns.sort(byTime);
+  return list.length > CHAT_TURNS ? list.slice(list.length - CHAT_TURNS) : list;
+}
+
+/** The turns `held`, with each of `incoming` put in by its `turnId`: a changed one replaces its
+ * old self where it stood, a new one is added. Turns not named keep their objects, so what draws
+ * them (memoized by object) is not drawn again when one turn arrives. */
+export function upsertTurns(held: ChatTurn[], incoming: ChatTurn[]): ChatTurn[] {
+  if (!incoming.length) return held;
+  const index = new Map<string, number>();
+  held.forEach((turn, i) => index.set(turn.turnId, i));
+  const next = held.slice();
+  let sorted = true;
+  for (const turn of incoming) {
+    const at = index.get(turn.turnId);
+    if (at === undefined) {
+      if (next.length && byTime(next[next.length - 1], turn) > 0) sorted = false;
+      index.set(turn.turnId, next.length);
+      next.push(turn);
+    } else {
+      if (next[at].at !== turn.at) sorted = false;
+      next[at] = turn;
+    }
+  }
+  return inOrder(next, sorted);
+}
+
+/** A whole conversation whose unchanged turns are the very objects held before. It comes whole
+ * only as a stream opens or after it fell behind, so comparing each turn here is rare. */
 function shareTurns(before: ChatTurn[] | undefined, after: ChatTurn[]): ChatTurn[] {
   if (!before?.length) return after;
-  const held = new Map<string, { turn: ChatTurn; json: string }>();
-  for (const turn of before) held.set(turn.turnId, { turn, json: JSON.stringify(turn) });
+  const held = new Map<string, ChatTurn>();
+  for (const turn of before) held.set(turn.turnId, turn);
   return after.map((turn) => {
     const old = held.get(turn.turnId);
-    return old && old.json === JSON.stringify(turn) ? old.turn : turn;
+    return old && same(old, turn) ? old : turn;
   });
+}
+
+/** A home snapshot whose inbox and processes are the very objects held before where nothing in
+ * them changed: each snapshot is a new object, and what draws them (the inbox's cards, a run's
+ * card) compares by object. */
+function shareNow(before: Now | null, now: Now): Now {
+  if (!before) return now;
+  const inbox = same(before.inbox, now.inbox) ? before.inbox : now.inbox;
+  const processes = shareById(before.processes, now.processes, (p) => p.id);
+  return inbox === now.inbox && processes === now.processes ? now : { ...now, inbox, processes };
+}
+
+/** What the conversation's turns `turns` settle of chat's flights: a reply that finished and
+ * waits for its record lets go once the record is here, and so does the flight being written
+ * (its record arriving is its end; its `planeEnd` may come after). */
+function settleChat(state: BoardState, turns: ChatTurn[], live: PlaneLive | null): Partial<BoardState> {
+  const patch: Partial<BoardState> = {};
+  const settling = state.chatSettling.filter((l) => !recorded(l, turns));
+  if (settling.length !== state.chatSettling.length) patch.chatSettling = settling;
+  if (live && live.turnId && recorded(live, turns)) {
+    noteEnded(live.id);
+    patch.chatLive = null;
+  } else if (live !== state.chatLive) {
+    patch.chatLive = live;
+  }
+  return patch;
 }
 
 /** Something runs on the Principal or a worker: what opens the drawer by itself. */
@@ -131,6 +200,26 @@ function withActivity(state: BoardState, patch: Partial<BoardState>): Partial<Bo
 
 function slotOf(plane: string): "chatLive" | "principalLive" | null {
   return plane === "chat" ? "chatLive" : plane === "principal" ? "principalLive" : null;
+}
+
+/** The flight a piece names, held by the page: a worker's by its run, chat's or the Principal's
+ * only while it is the one in its slot. */
+function flightOf(state: BoardState, plane: string, id: string): { live: PlaneLive; slot: "chatLive" | "principalLive" | null } | null {
+  if (plane === "worker") {
+    const live = state.workers[id];
+    return live ? { live, slot: null } : null;
+  }
+  const slot = slotOf(plane);
+  const live = slot && state[slot];
+  return slot && live && live.id === id ? { live, slot } : null;
+}
+
+/** The patch that puts `next` where `held` was, or none when the piece changed nothing. */
+function withFlight(state: BoardState, plane: string, held: PlaneLive, next: PlaneLive): Partial<BoardState> {
+  if (next === held) return {};
+  if (plane === "worker") return { workers: { ...state.workers, [held.id]: next } };
+  const slot = slotOf(plane);
+  return slot ? { [slot]: next } : {};
 }
 
 export const useBoard = create<BoardState>((set, get) => ({
@@ -171,10 +260,13 @@ export const useBoard = create<BoardState>((set, get) => ({
   resyncTraces() {
     set((state) => ({ traceSync: state.traceSync + 1 }));
   },
-  setNow(now) {
+  setNow(fresh) {
     const s = get();
+    const now = shareNow(s.now, fresh);
     const patch: Partial<BoardState> = { now };
-    const chat = fromNow("chatLive", s.chatLive, now.planes?.chat.live ?? null);
+    // A brief keeps the turn it names: one whose record is here is over, however `now` saw it.
+    const named = now.planes?.chat.live ?? null;
+    const chat = fromNow("chatLive", s.chatLive, named?.turnId && recorded(named, s.chat?.turns ?? []) ? null : named);
     const principal = fromNow("principalLive", s.principalLive, now.planes?.principal.live ?? null);
     if (chat !== s.chatLive) patch.chatLive = chat;
     if (principal !== s.principalLive) patch.principalLive = principal;
@@ -185,17 +277,18 @@ export const useBoard = create<BoardState>((set, get) => ({
     set((state) => withActivity(state, patch));
   },
   setChat(chat) {
-    // Oldest first, by time: a record written out of order still reads in order.
-    const sorted = [...chat.turns].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
-    const turns = shareTurns(get().chat?.turns, sorted);
-    const patch: Partial<BoardState> = { chat: { ...chat, turns } };
-    const settling = get().chatSettling.filter((live) => !recorded(live, turns));
-    if (settling.length !== get().chatSettling.length) patch.chatSettling = settling;
-    if (chat.live !== undefined) {
-      const live = fromNow("chatLive", get().chatLive, chat.live);
-      if (live !== get().chatLive) patch.chatLive = live;
-    }
-    set(patch);
+    const s = get();
+    const turns = shareTurns(s.chat?.turns, inOrder([...chat.turns], false));
+    const live = chat.live !== undefined ? fromNow("chatLive", s.chatLive, chat.live) : s.chatLive;
+    set((state) => ({ chat: { ...chat, turns }, ...settleChat(state, turns, live) }));
+  },
+  takeChatTurns(incoming) {
+    const s = get();
+    // Every stream sends the whole conversation first; turns before it have no list to go into,
+    // and the whole one that follows holds them.
+    if (!s.chat || !incoming.length) return;
+    const turns = upsertTurns(s.chat.turns, incoming);
+    set((state) => ({ chat: { ...s.chat!, turns }, ...settleChat(state, turns, state.chatLive) }));
   },
   takePlane(live) {
     const s = get();
@@ -209,44 +302,36 @@ export const useBoard = create<BoardState>((set, get) => ({
     }
     const slot = slotOf(live.plane);
     if (!slot) return;
+    // A reply whose turn is already here is over, whatever its flight still says.
+    if (slot === "chatLive" && live.turnId && recorded(live, s.chat?.turns ?? [])) return;
     heard[slot] = Date.now();
     ended.delete(live.id);
     set((state) => withActivity(state, { [slot]: snapshot(state[slot], live) }));
   },
   takeDelta(plane, id, seq, thinking, text) {
     set((state) => {
-      if (plane === "worker") {
-        const live = state.workers[id];
-        if (!live) return {};
-        const next = takeDelta(live, seq, thinking, text);
-        return next === live ? {} : { workers: { ...state.workers, [id]: next } };
-      }
-      const slot = slotOf(plane);
-      const live = slot && state[slot];
-      if (!slot || !live || live.id !== id) return {};
-      heard[slot] = Date.now();
+      const held = flightOf(state, plane, id);
+      if (!held) return {};
+      if (held.slot) heard[held.slot] = Date.now();
       // A piece missing between: joining around it would garble the reply. Read the flight again.
-      if (isGap(live, seq)) {
-        state.onGap();
+      if (isGap(held.live, seq)) {
+        state.onGap(held.live);
         return {};
       }
-      const next = takeDelta(live, seq, thinking, text);
-      return next === live ? {} : { [slot]: next };
+      return withFlight(state, plane, held.live, takeDelta(held.live, seq, thinking, text));
     });
   },
   takeTool(plane, id, seq, tool) {
     set((state) => {
-      if (plane === "worker") {
-        const live = state.workers[id];
-        if (!live) return {};
-        const next = takeTool(live, seq, tool);
-        return next === live ? {} : { workers: { ...state.workers, [id]: next } };
+      const held = flightOf(state, plane, id);
+      if (!held) return {};
+      if (held.slot) heard[held.slot] = Date.now();
+      // A tool call's change is a piece like a word: one missing means the calls shown are wrong.
+      if (isGap(held.live, seq)) {
+        state.onGap(held.live);
+        return {};
       }
-      const slot = slotOf(plane);
-      const live = slot && state[slot];
-      if (!slot || !live || live.id !== id) return {};
-      const next = takeTool(live, seq, tool);
-      return next === live ? {} : { [slot]: next };
+      return withFlight(state, plane, held.live, takeTool(held.live, seq, tool));
     });
   },
   endPlane(plane, id) {
@@ -262,8 +347,10 @@ export const useBoard = create<BoardState>((set, get) => ({
       heard[slot ?? plane] = Date.now();
       if (!slot || state[slot]?.id !== id) return {};
       const live = state[slot];
-      // Chat's reply stays as it stood until its turn is read (or a few seconds pass).
-      if (slot === "chatLive" && live && (live.text.trim() || live.tools.length)) {
+      // Chat's reply stays as it stood until its turn is read (or a few seconds pass), unless the
+      // turn is here already.
+      const turns = state.chat?.turns ?? [];
+      if (slot === "chatLive" && live && (live.text.trim() || live.tools.length) && !(live.turnId && recorded(live, turns))) {
         const done = { ...live, step: "Done", thinkingNow: false };
         window.setTimeout(() => {
           set((s) => (s.chatSettling.includes(done) ? { chatSettling: s.chatSettling.filter((l) => l !== done) } : {}));
@@ -304,8 +391,10 @@ export const useBoard = create<BoardState>((set, get) => ({
 /** How long a finished reply waits for its turn before it gives way anyway. */
 const SETTLE_MS = 8000;
 
-/** Whether a finished reply's turn is among `turns`: a turn of chat's that ended after it began. */
+/** Whether a reply's turn is among `turns`: the turn of the id the flight writes (decision D127). A
+ * flight from a board before D127 names none; for it, a turn of chat's that ended after it began. */
 function recorded(live: PlaneLive, turns: ChatTurn[]): boolean {
+  if (live.turnId) return turns.some((turn) => turn.turnId === live.turnId);
   const began = Date.parse(live.startedAt || live.at);
   if (Number.isNaN(began)) return true;
   // A turn is logged when it ends: one logged after the reply began is its record.

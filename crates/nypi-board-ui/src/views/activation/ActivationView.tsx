@@ -1,7 +1,7 @@
 // An activation (`/activation/:id`): what woke the Principal, the Briefing Pack put before it, its
 // steps with their usage, and how it disposed of what started it. While it runs, it streams. Its
 // trace is a link away (the board finds a trace by any activation in it).
-import { shareByJson } from "@/lib/share";
+import { shareList } from "@/lib/share";
 import { ArrowLeft, ArrowUpRight, Waypoints } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import { usePageStream } from "@/api/live";
@@ -34,7 +34,7 @@ function ActivationPage({ id }: { id: string }) {
   usePageStream(id ? `activation=${encodeURIComponent(id)}` : null, (e) => {
     // Its steps that did not change stay the same objects: only new ones are drawn again.
     if (e.event === "activation" && e.activation.row.id === id)
-      set((was) => (was ? { ...e.activation, steps: shareByJson(was.steps, e.activation.steps) } : e.activation));
+      set((was) => (was ? { ...e.activation, steps: shareList(was.steps, e.activation.steps) } : e.activation));
   });
   if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={10} className="p-10" />;
   const r = data.row;

@@ -118,17 +118,18 @@ never edit that tree.
   older lines still read. What reports on the planes reads them through the read model (`nypi-core/src/read_model/`,
   decision D121): one causal graph keyed by the `trace_id` every plane writes (a new record that continues a piece of
   work carries it on), one economics, and one cache hit rate, `cache_read / (input + cache_read + cache_write)`, which
-  `nypi-board-proto` and the page repeat. What is kept between reads is a `ReadCache` its reader owns; never add a
-  process-wide cache. A plane that writes a record the board shows calls `board_link::committed` after the write
-  (decision D122): the hint rides the link's bounded queue and is dropped when full, never waited on, and the board's
-  streams read what it names at once, keeping only a slow look (`FALLBACK_LOOK`) for what came without one. Traces
-  reach a page as the summaries that changed (`LiveEvent::Traces`, scrubbed like every event); a view applies them in
-  place (`lib/traceIndex.ts`) and reads the list again only on reconnect or `resync`, never on a key built from the
-  planes' counters. What the user says on the board goes over the one connection the board keeps (`talk.rs`),
-  attached with `follows: false`, so it never counts as somebody reading. A live stream counts as the user watching
-  (and holds back notices elsewhere) unless it is opened with `passive=1` (decision D125): NyPi.app's menu-bar stream
-  always is, and the page's streams are while it is hidden. `[tN]` stays between a worker's report and the Principal's review, and is kept out of
-  chat's bubbles.
+  `nypi-board-proto` and the page repeat. What is kept between reads is a `ReadCache` its reader owns; never add a process-wide cache. The board runs inside the
+  hub's process on a dedicated Tokio runtime (decision D127): `nypi-hub` defines `board_host::HostedBoard` + `Voice`,
+  `nypi-board` implements `Hosted`, and `nypi-cli` wires them (`nypi_board::host`) without inverting crate layering;
+  standalone `nypi board` stays as a read-only/settings recovery fallback when no hub is running. Runtimes report live
+  flights (`nypi-core/src/flight.rs`, `FlightTracker`, `FlightMeta` carrying explicit `turn_id`, `task_id`,
+  `activation_id`, `trace_id`, `origin_kind`, `brief`), approvals, and commits in process through the home's `Desk`
+  (`board_link::committed`), with no `board.sock`, `board-public.sock`, or `talk.rs`. Traces and chat turns reach pages
+  incrementally (`LiveEvent::Traces`, `LiveEvent::ChatTurns`, scrubbed like every event); page-scoped streams omit
+  unrelated broadcasts. What the user says on the board goes straight into `PrimaryStream` via `Voice` (never counted as
+  somebody reading). A live stream counts as the user watching (and holds back notices elsewhere) unless it is opened
+  with `passive=1` (decision D125): NyPi.app's menu-bar stream always is, and the page's streams are while it is hidden.
+  `[tN]` stays between a worker's report and the Principal's review, and is kept out of chat's bubbles.
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
   `Port`. What a channel takes from outside the user (the inbound webhook) is saved as material and given to the
@@ -235,8 +236,9 @@ never edit that tree.
   instance id, passes a link's frames unread (the pinned TLS runs inside them), and takes the hub's control connection
   only when the hub key signs its challenge. It believes a forwarded client address only from a connection on
   loopback (where Cloudflare's `cloudflared` or the reverse proxy runs), and then only the named `trustedHeader` or a
-  list's last entry (decision D99). Browsers through the entry reach the board only on
-  `run/board-public.sock`, which never takes the local token: a request needs a browser session the user admitted.
+  list's last entry (decision D99). Browsers through the entry are handed straight in process to the hosted board
+  (`HostedBoard::serve_public`, decision D127), which never takes the local token: a request needs a browser session the
+  user admitted.
   Join requests (machines' and browsers') are limited, expire, and never reach the conversation or wake the
   Principal.
 - There is exactly one hub (decision D95): the relay takes only the highest epoch, nodes refuse a lower one, and a hub

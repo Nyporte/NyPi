@@ -12,6 +12,8 @@ use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::{Value, json};
 
 use super::*;
+use nypi_core::board_link::FlightReport;
+use tokio::net::UnixListener;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -55,14 +57,45 @@ impl Client {
     }
 }
 
+/// A board as the hub hosts it (decision D127): it holds the home's desk, so every runtime made
+/// afterwards in this test's process reports to it.
 async fn start_board(home: &std::path::Path) -> Client {
+    hosted_board(home, LOOK_HOSTED).await.1
+}
+
+/// A board as the hub hosts it, looking at the planes' logs itself every `look`.
+async fn hosted_board(home: &std::path::Path, look: Duration) -> (Arc<Board>, Client) {
     let paths = Paths { home: home.to_path_buf() };
-    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board").unwrap();
+    let (desk, reports) = Desk::open(home).expect("one board for the home");
+    let board = Board::with_look(paths, test_host(), TOKEN.into(), Some(desk), look);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(start(Board::new(paths, test_host(), TOKEN.into()), links, listener));
+    tokio::spawn(start(board.clone(), listener, Some(reports), tokio_util::sync::CancellationToken::new()));
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    Client { http, address }
+    (board, Client { http, address })
+}
+
+/// Hand the board `report` as a runtime of the process would.
+fn report(home: &std::path::Path, report: Report) {
+    Desk::of(home).expect("a board holds the desk").hand(report);
+}
+
+/// Chat's turn `id` in flight, as its reporter tells it whole.
+fn chat_began(id: &str) -> Report {
+    use nypi_core::flight::{FlightMeta, FlightOrigin, FlightTracker, Keeping, Plane};
+    let mut meta = FlightMeta::new(Plane::Chat, id);
+    meta.origin = "the user".into();
+    meta.origin_kind = FlightOrigin::UserSay;
+    meta.model = "fast".into();
+    meta.turn_id = Some(format!("turn-{id}"));
+    Report::Flight(FlightReport::Began(Box::new(FlightTracker::new(meta, Keeping::Whole).flight().clone())))
+}
+
+/// A piece chat's turn `id` wrote.
+fn chat_wrote(id: &str, thinking: bool, text: &str) -> Report {
+    use nypi_core::flight::{FlightChange, FlightKey, Plane};
+    let key = FlightKey { plane: Plane::Chat, id: id.into() };
+    Report::Flight(FlightReport::Changed { key, change: FlightChange::Delta { thinking, text: text.into() } })
 }
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
@@ -442,24 +475,21 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let csrf = hello["csrf"].as_str().unwrap().to_string();
     let said = client.act(&csrf, json!({ "action": "say", "text": "hello" })).await;
     assert_eq!(said["ok"], false);
-    assert!(said["message"].as_str().unwrap().contains("hub is not running"), "{said}");
+    // A board the hub hosts before the hub's conversation is up says to try again.
+    assert!(said["message"].as_str().unwrap().contains("try again"), "{said}");
 }
 
 /// A chat turn already in flight when the Chat screen opens is shown at once (decision D89):
 /// `/api/chat` carries what chat is doing, as the process's link last said.
 #[tokio::test]
 async fn the_chat_screen_opens_on_a_turn_in_flight() {
-    use tokio::io::AsyncWriteExt;
     let home = tempfile::tempdir().unwrap();
-    let paths = Paths { home: home.path().to_path_buf() };
     let client = start_board(home.path()).await;
     let view: nypi_board_proto::ChatView = client.json("/api/chat").await;
     assert!(view.live.is_none(), "nothing in flight");
 
-    let mut process = tokio::net::UnixStream::connect(paths.board_socket()).await.unwrap();
-    let plane =
-        json!({ "ch": "1", "op": "plane", "plane": "chat", "id": "p-1", "step": "Writing", "tail": "Atlas renews" });
-    process.write_all(format!("{plane}\n").as_bytes()).await.unwrap();
+    report(home.path(), chat_began("p-1"));
+    report(home.path(), chat_wrote("p-1", false, "Atlas renews"));
     let mut live = None;
     for _ in 0..100 {
         let view: nypi_board_proto::ChatView = client.json("/api/chat").await;
@@ -471,24 +501,20 @@ async fn the_chat_screen_opens_on_a_turn_in_flight() {
     }
     let live = live.expect("the turn in flight");
     assert_eq!((live.step.as_str(), live.tail.as_str()), ("Writing", "Atlas renews"));
+    assert_eq!((live.turn_id.as_deref(), live.brief), (Some("turn-p-1"), false), "what it is about, whole");
+    let now: Now = client.json("/api/now").await;
+    assert_eq!(now.planes.chat.live.map(|live| live.text), Some("Atlas renews".into()), "/api/now has it whole");
 }
 
 /// A page opened in the middle of a turn has everything written so far, from `/api/chat` and
 /// from the live stream's first events, and then each piece once (decision D101).
 #[tokio::test]
 async fn a_page_opened_mid_turn_catches_up_and_then_streams() {
-    use tokio::io::AsyncWriteExt;
     let home = tempfile::tempdir().unwrap();
-    let paths = Paths { home: home.path().to_path_buf() };
     let client = start_board(home.path()).await;
-    let mut process = tokio::net::UnixStream::connect(paths.board_socket()).await.unwrap();
-    let send = async |process: &mut tokio::net::UnixStream, line: Value| {
-        process.write_all(format!("{line}\n").as_bytes()).await.unwrap();
-    };
-    let flight = json!({ "plane": "chat", "id": "p-1", "origin": "the user", "model": "fast" });
-    send(&mut process, json!({ "ch": "1", "op": "flight", "flight": flight, "whole": false })).await;
-    send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": true, "delta": "Check the renewal." })).await;
-    send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": false, "delta": "Atlas renews " })).await;
+    report(home.path(), chat_began("p-1"));
+    report(home.path(), chat_wrote("p-1", true, "Check the renewal."));
+    report(home.path(), chat_wrote("p-1", false, "Atlas renews "));
     let mut caught = None;
     for _ in 0..100 {
         let view: nypi_board_proto::ChatView = client.json("/api/chat").await;
@@ -518,7 +544,7 @@ async fn a_page_opened_mid_turn_catches_up_and_then_streams() {
     let first: nypi_board_proto::LiveEvent = serde_json::from_str(&first_plane).unwrap();
     let nypi_board_proto::LiveEvent::Plane { live } = first else { panic!("{first_plane}") };
     assert_eq!((live.text.as_str(), live.seq), ("Atlas renews ", 2));
-    send(&mut process, json!({ "ch": "1", "op": "flightDelta", "plane": "chat", "id": "p-1", "thinking": false, "delta": "on 3 June." })).await;
+    report(home.path(), chat_wrote("p-1", false, "on 3 June."));
     // The piece itself, not chat's view, which the stream sends as it opens with the flight whole.
     read_until(&mut body, &mut seen, "\"text\":\"on 3 June.\"").await;
     let delta = seen.split("event: planeDelta\ndata: ").nth(1).unwrap().split("\n\n").next().unwrap();
@@ -579,12 +605,9 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
     let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
     store.set(&nypi_vault::secrets::Handle::parse("cred://shop/key").unwrap(), SECRET).unwrap();
 
-    // The board, on its local port and on the public socket.
-    let board = Board::new(paths.clone(), test_host(), TOKEN.into());
-    let public = nypi_hub::owner_socket::bind(&paths.board_public_socket(), "board for browsers").unwrap();
-    tokio::spawn(web::serve_public(public, board.clone()));
-    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board").unwrap();
-    tokio::spawn(start(board, links, TcpListener::bind("127.0.0.1:0").await.unwrap()));
+    // The board as the hub hosts it (decision D127): on a runtime of its own, handed the entry's
+    // browsers in the process.
+    let hosted = super::host(&paths, test_host(), true, 0).unwrap();
 
     // The relay, and the hub registered at it.
     let relay = nypi_hub::relay::Relay::new(&Paths { home: relay_home.path().to_path_buf() }, RelaySettings::default());
@@ -602,7 +625,7 @@ async fn a_browser_through_the_entry_is_admitted_like_a_machine() {
         follow_entry: false,
         public_address: None,
         port_mapping: false,
-        board: None,
+        board: Some(hosted.clone()),
     };
     tokio::spawn(nypi_hub::daemon::serve_hub(
         runtime(home.path(), work.path(), &faux),
@@ -753,14 +776,16 @@ fn a_running_board_is_opened_in_the_app_or_the_browser() {
     }
 }
 
-/// One request to the board's public socket, as the hub hands it over: the status, the head
-/// (lowercased), and the body.
-async fn public_request(socket: &std::path::Path, head: &str) -> (u16, String, String) {
-    let mut stream = UnixStream::connect(socket).await.unwrap();
+/// One request of a browser through the entry, handed to the board in the process as the hub
+/// hands it over (decision D127): the status, the head (lowercased), and the body.
+async fn public_request(board: &Arc<Board>, head: &str) -> (u16, String, String) {
+    use tokio::io::AsyncWriteExt;
+    let (mut browser, hub_side) = tokio::io::duplex(1 << 16);
+    tokio::spawn(web::serve_public(board.clone(), Box::new(hub_side)));
     let request = format!("{head}\r\nHost: nypi.example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
+    browser.write_all(request.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut answer).await.unwrap();
+    tokio::io::AsyncReadExt::read_to_end(&mut browser, &mut answer).await.unwrap();
     let answer = String::from_utf8_lossy(&answer).into_owned();
     let (top, body) = answer.split_once("\r\n\r\n").unwrap_or((answer.as_str(), ""));
     let status = top.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
@@ -779,18 +804,15 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     use nypi_hub::pairing::{self, JoinAnswer, Trust};
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
-    let board = Board::new(paths.clone(), test_host(), TOKEN.into());
-    let socket = paths.board_public_socket();
-    let public = nypi_hub::owner_socket::bind(&socket, "board for browsers").unwrap();
-    tokio::spawn(web::serve_public(public, board.clone()));
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
 
     for _ in 0..50 {
-        let (status, head, body) = public_request(&socket, "GET / HTTP/1.1").await;
+        let (status, head, body) = public_request(&board, "GET / HTTP/1.1").await;
         assert_eq!(status, 200);
         assert!(header_of(&head, "set-cookie").is_none(), "{head}");
         assert_eq!(header_of(&head, "cache-control").as_deref(), Some("no-store"));
         assert!(body.contains("action=\"/pair?next=/\"") && body.contains("Request access"), "{body}");
-        let (status, head, body) = public_request(&socket, "HEAD / HTTP/1.1").await;
+        let (status, head, body) = public_request(&board, "HEAD / HTTP/1.1").await;
         assert_eq!(status, 200);
         assert!(header_of(&head, "set-cookie").is_none() && body.is_empty(), "{head}{body}");
     }
@@ -798,22 +820,22 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     assert!(!paths.join_requests().exists(), "and the day's count is untouched");
 
     // Where the browser was going is carried by the button, as a path of the board's own.
-    let (_, _, body) = public_request(&socket, "GET /chat?activation=a-1 HTTP/1.1").await;
+    let (_, _, body) = public_request(&board, "GET /chat?activation=a-1 HTTP/1.1").await;
     assert!(body.contains("action=\"/pair?next=/chat%3Factivation%3Da-1\""), "{body}");
     assert!(body.contains("href=\"/chat?activation=a-1\""), "an admitted browser that came from elsewhere: {body}");
     for other in ["PUT / HTTP/1.1", "POST / HTTP/1.1", "DELETE /chat HTTP/1.1", "GET /pair HTTP/1.1"] {
-        let (status, ..) = public_request(&socket, other).await;
+        let (status, ..) = public_request(&board, other).await;
         let expected = if other.starts_with("GET") { 200 } else { 405 };
         assert_eq!(status, expected, "{other}");
     }
-    assert_eq!(public_request(&socket, "POST /api/action HTTP/1.1").await.0, 401);
+    assert_eq!(public_request(&board, "POST /api/action HTTP/1.1").await.0, 401);
     assert!(pairing::pending(&paths).is_empty());
 
     // The button asks: one request, the pending session's cookie, and on to where it was going.
-    let (status, head, _) = public_request(&socket, "POST /pair?next=%2F%2Fevil.example.com HTTP/1.1").await;
+    let (status, head, _) = public_request(&board, "POST /pair?next=%2F%2Fevil.example.com HTTP/1.1").await;
     assert_eq!(status, 303);
     assert_eq!(header_of(&head, "location").as_deref(), Some("/"), "never off the board");
-    let (status, head, _) = public_request(&socket, "POST /pair?next=%2Fchat%3Factivation%3Da-1 HTTP/1.1").await;
+    let (status, head, _) = public_request(&board, "POST /pair?next=%2Fchat%3Factivation%3Da-1 HTTP/1.1").await;
     assert_eq!(status, 303);
     assert_eq!(header_of(&head, "location").as_deref(), Some("/chat?activation=a-1"));
     let set = header_of(&head, "set-cookie").expect("the pending session's cookie");
@@ -823,22 +845,22 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     let with = |line: &str| format!("{line}\r\nCookie: {cookie}");
 
     // Pressed again, the button asks nothing more.
-    let (status, head, _) = public_request(&socket, &with("POST /pair?next=%2Fchat HTTP/1.1")).await;
+    let (status, head, _) = public_request(&board, &with("POST /pair?next=%2Fchat HTTP/1.1")).await;
     assert_eq!((status, header_of(&head, "location").as_deref()), (303, Some("/chat")));
     assert!(header_of(&head, "set-cookie").is_none());
     assert_eq!(pairing::pending(&paths).len(), 2);
 
     // Waiting, then admitted: the same cookie is the session.
-    let (status, _, body) = public_request(&socket, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
+    let (status, _, body) = public_request(&board, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
     assert_eq!(status, 401);
     let request =
         pairing::pending(&paths).into_iter().find(|request| body.contains(&nypi_node::identity::spaced(&request.code)));
     let request = request.expect("the waiting page shows this browser's code");
-    assert_eq!(public_request(&socket, &with("GET /api/now HTTP/1.1")).await.0, 401);
+    assert_eq!(public_request(&board, &with("GET /api/now HTTP/1.1")).await.0, 401);
     pairing::answer(&paths, &request.code, JoinAnswer::Admit { trust: Trust::Personal }).unwrap();
-    let (status, head, _) = public_request(&socket, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
+    let (status, head, _) = public_request(&board, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
     assert_eq!((status, header_of(&head, "location").as_deref()), (303, Some("/chat?activation=a-1")));
-    assert_eq!(public_request(&socket, &with("GET /api/now HTTP/1.1")).await.0, 200);
+    assert_eq!(public_request(&board, &with("GET /api/now HTTP/1.1")).await.0, 200);
 }
 
 /// The Settings page (decision D106): every model setting and prompt is served, scrubbed like
@@ -1066,16 +1088,9 @@ fn the_weeks_cost_counts_only_its_days_and_follows_appends() {
 /// A board on a home with one secret in its store, looking at the planes' logs itself every
 /// `look`, and how to reach it.
 async fn board_looking_every(home: &std::path::Path, look: Duration) -> (Arc<Board>, Client) {
-    let paths = Paths { home: home.to_path_buf() };
     let store = nypi_vault::secrets::SecretStore::open(home).unwrap();
     store.set(&nypi_vault::secrets::Handle::parse("cred://deploy/key").unwrap(), DEPLOY_SECRET).unwrap();
-    let board = Board::with_look(paths.clone(), test_host(), TOKEN.into(), look);
-    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board").unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(start(board.clone(), links, listener));
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    (board, Client { http, address })
+    hosted_board(home, look).await
 }
 
 const DEPLOY_SECRET: &str = "sk-deploy-9f8e7d6c5b4a39281706";
@@ -1116,8 +1131,14 @@ impl<S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin> Events<S>
 
 /// Whether a stream's events hold chat's view with turn `id`, and a trace of that turn.
 fn told_of_turn(read: &[(String, Value)], id: &str) -> bool {
+    // Whole as the stream opened, or among the turns that changed since (decision D127).
     let chat = read.iter().any(|(name, data)| {
-        name == "chat" && data["chat"]["turns"].as_array().is_some_and(|turns| turns.iter().any(|t| t["turnId"] == id))
+        let turns = match name.as_str() {
+            "chat" => &data["chat"]["turns"],
+            "chatTurns" => &data["turns"],
+            _ => return false,
+        };
+        turns.as_array().is_some_and(|turns| turns.iter().any(|t| t["turnId"] == id))
     });
     let traced = read.iter().any(|(name, data)| {
         name == "traces"
@@ -1175,7 +1196,7 @@ async fn a_planes_hint_wakes_its_streams_at_once_and_the_changed_trace_goes_out_
 
     let written = std::time::Instant::now();
     append_line(&paths.chat_turns(), &user_turn("c-9"));
-    nypi_core::board_link::committed(&paths.chat_turns(), CommittedLog::ChatTurn, Vec::new());
+    nypi_core::board_link::committed(&paths.chat_turns(), CommittedLog::ChatTurn, vec!["c-9".into()]);
     let read = events.until(Duration::from_secs(3), |read| told_of_turn(read, "c-9")).await;
     let read = read.expect("the turn and its trace, at the hint");
     assert!(written.elapsed() < Duration::from_secs(3), "long before the stream's own look");
@@ -1244,12 +1265,9 @@ async fn a_passive_stream_brings_the_same_events_without_counting_as_a_viewer() 
     assert_eq!(board.hub.viewers(), 1, "an active stream is somebody reading");
 
     drop(active);
-    // The passive stream goes on bringing what changes: here, what chat is doing, as a process
-    // tells the board over its link. The closed stream finds it is closed as it tries to send it.
-    use tokio::io::AsyncWriteExt;
-    let mut process = tokio::net::UnixStream::connect(paths.board_socket()).await.unwrap();
-    let plane = json!({ "ch": "1", "op": "plane", "plane": "chat", "id": "p-1", "step": "Writing", "tail": "Atlas" });
-    process.write_all(format!("{plane}\n").as_bytes()).await.unwrap();
+    // The passive stream goes on bringing what changes: here, what chat is doing, as its runtime
+    // tells the board. The closed stream finds it is closed as it tries to send it.
+    report(home.path(), chat_began("p-1"));
     let told =
         |read: &[(String, Value)]| read.iter().any(|(name, data)| name == "plane" && data["live"]["id"] == "p-1");
     assert!(passive.until(Duration::from_secs(5), told).await.is_some(), "what a plane does reaches it");
@@ -1319,10 +1337,7 @@ async fn pairing_is_asked_only_from_the_gate_page_itself() {
     use nypi_hub::pairing;
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
-    let board = Board::new(paths.clone(), test_host(), TOKEN.into());
-    let socket = paths.board_public_socket();
-    let public = nypi_hub::owner_socket::bind(&socket, "board for browsers").unwrap();
-    tokio::spawn(web::serve_public(public, board.clone()));
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
     let press = "POST /pair?next=%2F HTTP/1.1";
     for refused in [
         "Sec-Fetch-Site: cross-site",
@@ -1333,7 +1348,7 @@ async fn pairing_is_asked_only_from_the_gate_page_itself() {
         // The browser's own word wins over an `Origin` that would match.
         "Sec-Fetch-Site: cross-site\r\nOrigin: https://nypi.example.com",
     ] {
-        let (status, head, body) = public_request(&socket, &format!("{press}\r\n{refused}")).await;
+        let (status, head, body) = public_request(&board, &format!("{press}\r\n{refused}")).await;
         assert_eq!(status, 403, "{refused}");
         assert!(header_of(&head, "set-cookie").is_none(), "{refused}");
         assert!(body.contains("Not from this page"), "{body}");
@@ -1349,7 +1364,7 @@ async fn pairing_is_asked_only_from_the_gate_page_itself() {
         // A program: no browser to borrow, held by the day's limit.
         "User-Agent: curl/8",
     ] {
-        let (status, head, _) = public_request(&socket, &format!("{press}\r\n{allowed}")).await;
+        let (status, head, _) = public_request(&board, &format!("{press}\r\n{allowed}")).await;
         assert_eq!(status, 303, "{allowed}");
         assert!(header_of(&head, "set-cookie").is_some(), "{allowed}");
         let waiting = pairing::pending(&paths);
@@ -1357,4 +1372,42 @@ async fn pairing_is_asked_only_from_the_gate_page_itself() {
         // Out of the way: only three may wait at once.
         pairing::forget_request(&paths, &waiting[0].id);
     }
+}
+
+/// Decision D127: the hub hosts the board in its own process, on a runtime of the board's own.
+/// `run/board.json` names the hub's process, so NyPi.app and `nypi board --link` find it as before;
+/// a runtime the hub makes afterwards reports to it; and it goes with the hub.
+#[tokio::test]
+async fn the_hub_hosts_the_board_in_its_own_process() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let hosted = super::host(&paths, test_host(), true, 0).unwrap();
+    let serving = running(&paths).expect("board.json names the board");
+    assert_eq!(serving.pid, std::process::id(), "the hub's own process");
+    assert!(super::host(&paths, test_host(), true, 0).is_err(), "one board for a home in a process");
+    let token = web::token(&paths, false).unwrap();
+    let http = reqwest::Client::new();
+    let address = format!("http://127.0.0.1:{}", serving.port);
+    let faux = FauxProvider::new(vec![]);
+    let _runtime = runtime(home.path(), work.path(), &faux);
+    let mut cards = 0;
+    for _ in 0..100 {
+        let now: Now = http
+            .get(format!("{address}/api/now"))
+            .header("cookie", format!("nypi_board={token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        cards = now.processes.len();
+        if cards == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cards, 1, "the hub's runtime reports to its board");
+    drop(hosted);
+    assert!(running(&paths).is_none(), "the board goes with the hub");
 }

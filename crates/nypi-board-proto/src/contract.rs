@@ -46,7 +46,7 @@ wire_types! {
     // What the page and NyPi.app send.
     Action,
     // What the fixture also holds on its own.
-    InboxItem, Step, StoryStep, Tone, NodeState, EdgeKind, TraceSummary, ChatTurn, TurnAttachment, ActivationStep,
+    InboxItem, Step, StoryStep, Tone, OriginKind, NodeState, EdgeKind, TraceSummary, ChatTurn, TurnAttachment, ActivationStep,
     SpanPayload, PlaneLive, ToolLive,
 }
 

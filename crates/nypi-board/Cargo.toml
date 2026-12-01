@@ -26,9 +26,9 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true
-tokio-util.workspace = true

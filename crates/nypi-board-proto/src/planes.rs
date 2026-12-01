@@ -63,6 +63,65 @@ pub struct PlaneLive {
     /// How many pieces it has taken in. A `planeDelta` or `planeTool` event whose `seq` is not
     /// above this is already in it.
     pub seq: u64,
+    /// What it answers, by kind (decision D127): a page tells a lookup from a reply, or the
+    /// Principal's update from the user's turn, by this, never by the words of `origin`.
+    pub origin_kind: OriginKind,
+    /// The chat turn it writes, minted before the turn began, so the turn's record (`ChatTurn`)
+    /// carries the same id when it arrives (decision D127).
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// The ledger task a worker's run is of.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// The Principal's activation it is, or that the update it conveys came from.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_id: Option<String>,
+    /// The causal trace it belongs to (`/api/trace/<id>`), when it is known as it starts.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    /// Named only, without its words, tools, or `seq` (the home snapshot's, decision D120): a
+    /// page keeps the flight it holds and never takes this one as newer.
+    pub brief: bool,
+}
+
+/// What a flight answers (decision D127).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OriginKind {
+    /// Not said (a flight from a board before D127).
+    #[default]
+    Other,
+    /// Chat's first reply to what the user said.
+    UserSay,
+    /// Chat's lookup after a reply that promised one (decision D114).
+    ChatLookup,
+    /// Chat conveying what the Principal asked it to tell the user.
+    PrincipalStimulus,
+    /// One of the Principal's activations.
+    Activation,
+    /// A worker's run of a task.
+    Task,
+}
+
+impl PlaneLive {
+    /// The flight as the home snapshot names it: who and at what step, without its words.
+    pub fn in_brief(&self) -> PlaneLive {
+        PlaneLive {
+            tail: String::new(),
+            at: String::new(),
+            thinking: String::new(),
+            text: String::new(),
+            tools: Vec::new(),
+            seq: 0,
+            brief: true,
+            ..self.clone()
+        }
+    }
 }
 
 /// One tool call of a plane's or a task's reply under way (decision D101).

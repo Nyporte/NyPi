@@ -181,10 +181,13 @@ impl Runtime {
             return None;
         }
         *self.task.lock().unwrap() = Some(id.clone());
+        let (_, activation) = self.campaign();
         self.report_task(Some(crate::board_link::LinkTask {
             id: id.0.clone(),
-            goal: title,
+            title,
             pulse: Some(pulse.0.clone()),
+            activation,
+            trace_id: self.trace(),
         }));
         Some(id)
     }
@@ -279,8 +282,10 @@ impl Runtime {
         *self.task.lock().unwrap() = Some(id.clone());
         self.report_task(Some(crate::board_link::LinkTask {
             id: id.0.clone(),
-            goal: record.title(),
+            title: record.title(),
             pulse: Some(pulse.0.clone()),
+            activation: record.spawned_by_activation.clone(),
+            trace_id: record.trace_id.clone(),
         }));
         self.inspector.set_cause(Some(pulse.clone()));
         let outcome = self.continue_interrupted(&record, &pulse, sink).await;

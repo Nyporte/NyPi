@@ -5,6 +5,7 @@
 // change keeps its object, so only what shows the changed trace draws again. The index is changed
 // in place and counted by `rev`; what draws from it depends on the count.
 import type { TraceList, TraceSummary } from "@/api/types";
+import { same } from "./share";
 
 /** How many changes are remembered for a list that applies them later (the Traces page). */
 export const CHANGES_KEPT = 500;
@@ -27,7 +28,7 @@ export function emptyIndex(): TraceIndex {
 
 /** Whether two summaries of a trace say the same: one summary's fields, not the list's. */
 export function sameTrace(a: TraceSummary, b: TraceSummary): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return same(a, b);
 }
 
 function forget(index: TraceIndex, was: TraceSummary): void {

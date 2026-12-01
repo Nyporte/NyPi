@@ -1,14 +1,15 @@
 //! The traces that changed, for the live streams that follow them (`traces=1`, decision D122).
 //! A page reads the list of traces once (`/api/traces`) and is told afterwards only which of them
 //! changed, each whole, instead of reading the whole list again whenever any plane moved. The
-//! board reads the traces once for every page: when a plane says it wrote a record
-//! (`Change::Committed`), when chat's turn for the user begins or ends (it is a trace while in
-//! flight), and, for what was written with no word to this board, when its look finds the
-//! planes' logs changed. It compares what it read with what it read before and sends the
-//! difference; each event goes out through `Board::scrub` like every other (`web::event`).
-//! Nothing is read while no page follows.
+//! board reads for every page at once, and only what moved (decision D127): when a plane says it
+//! wrote a record (`Change::Committed`), the traces its ids (the turn, the activation, the tasks)
+//! are in, and when chat's turn for the user begins, moves, or ends, the trace in flight. The whole
+//! window is read only when a page first follows, when the feed fell behind, and when its look
+//! finds the planes' logs changed (what was written with no word to this board). It compares what
+//! it read with what it read before and sends the difference; each event goes out through
+//! `Board::scrub` like every other (`web::event`). Nothing is read while no page follows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -84,10 +85,13 @@ impl Drop for Following<'_> {
     }
 }
 
-/// Whether a change may have moved a trace.
-fn moves_traces(change: &Change) -> bool {
+/// What a change says may have moved: the traces of these ids, the turn in flight, or nothing.
+fn moved(change: &Change, ids: &mut HashSet<String>) -> bool {
     match change {
-        Change::Committed { .. } | Change::Stored => true,
+        Change::Committed { ids: named, .. } => {
+            ids.extend(named.iter().cloned());
+            !named.is_empty()
+        }
         // Chat's turn for the user is a trace of its own while in flight (`traces::live_traces`).
         Change::Plane(live) => live.plane == "chat",
         Change::Flight(FlightChange::End { plane, .. }) => plane == "chat",
@@ -147,54 +151,89 @@ pub async fn follow(board: Arc<Board>) {
     // None until the first read: that one only sets what is known.
     let mut known: Option<HashMap<String, TraceSummary>> = None;
     let mut seen: Vec<Stamp> = Vec::new();
-    let mut due = true;
+    // What to read: everything, or only the traces of these ids and the turn in flight.
+    let mut whole = true;
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut flying = false;
     loop {
         tokio::select! {
             change = changes.recv() => match change {
-                Ok(change) => due |= moves_traces(&change),
-                Err(broadcast::error::RecvError::Lagged(_)) => due = true,
+                Ok(change) => flying |= moved(&change, &mut ids),
+                Err(broadcast::error::RecvError::Lagged(_)) => whole = true,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             _ = look.tick() => {
                 if board.feed.followed() {
                     let paths = board.paths.clone();
                     let now = tokio::task::spawn_blocking(move || stamps(&paths)).await.unwrap_or_default();
-                    due |= now != seen;
+                    whole |= now != seen;
                 }
             }
-            _ = board.feed.woken.notified() => {}
+            _ = board.feed.woken.notified() => whole = true,
         }
+        let due = whole || flying || !ids.is_empty();
         if !due || !board.feed.followed() {
             continue;
         }
         tokio::time::sleep(SETTLE).await;
-        while changes.try_recv().is_ok() {}
-        due = false;
+        // What came while it settled is in this read: the turn in flight is always read again.
+        while let Ok(change) = changes.try_recv() {
+            moved(&change, &mut ids);
+        }
         let live = super::web::flights(&board);
         let (paths, reads) = (board.paths.clone(), board.reads.clone());
+        let ask = match whole || known.is_none() {
+            true => None,
+            false => Some(std::mem::take(&mut ids)),
+        };
+        let read_whole = ask.is_none();
+        (whole, flying) = (false, false);
+        ids.clear();
         let read = tokio::task::spawn_blocking(move || {
             let seen = stamps(&paths);
             let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
-            let ask = super::traces::TraceQuery { hours: HOURS, limit: usize::MAX, ..Default::default() };
-            let list = super::traces::list(&reads, &paths, &settings, &ask, &live);
-            (seen, list.traces)
+            let fresh = match ask {
+                None => {
+                    let ask = super::traces::TraceQuery { hours: HOURS, limit: usize::MAX, ..Default::default() };
+                    super::traces::list(&reads, &paths, &settings, &ask, &live).traces
+                }
+                Some(ids) => super::traces::summaries_of(&reads, &paths, HOURS, &ids, &live),
+            };
+            (seen, fresh)
         })
         .await;
         let Ok((stamped, fresh)) = read else { continue };
         board.feed.reads.fetch_add(1, Ordering::SeqCst);
-        seen = stamped;
+        if read_whole {
+            seen = stamped;
+        }
         let cutoff = chrono::Utc::now().timestamp_millis() - i64::from(HOURS) * 3_600_000;
-        match known.as_mut() {
+        let update = match known.as_mut() {
             // What a first read finds is in the list a page reads as it opens: it is only kept.
-            None => known = Some(fresh.into_iter().map(|summary| (summary.id.clone(), summary)).collect()),
-            Some(known) => {
-                let update = diff(known, fresh, cutoff);
-                if !update.traces.is_empty() || !update.removed.is_empty() {
-                    let _ = board.feed.updates.send(Arc::new(update));
-                }
+            None => {
+                known = Some(fresh.into_iter().map(|summary| (summary.id.clone(), summary)).collect());
+                continue;
             }
+            Some(known) if read_whole => diff(known, fresh, cutoff),
+            Some(known) => changed(known, fresh),
+        };
+        if !update.traces.is_empty() || !update.removed.is_empty() {
+            let _ = board.feed.updates.send(Arc::new(update));
         }
     }
+}
+
+/// What changed among the traces read again (`fresh`, a few) against those known, which keep the
+/// rest as they were.
+fn changed(known: &mut HashMap<String, TraceSummary>, fresh: Vec<TraceSummary>) -> TraceUpdate {
+    let mut update = TraceUpdate::default();
+    for summary in fresh {
+        if known.get(&summary.id) != Some(&summary) {
+            known.insert(summary.id.clone(), summary.clone());
+            update.traces.push(summary);
+        }
+    }
+    update
 }
 
 #[cfg(test)]
@@ -209,6 +248,21 @@ mod tests {
             status: status.into(),
             ..Default::default()
         }
+    }
+
+    /// Decision D127: a read of the traces a hint named changes only those; the rest are kept as
+    /// they were, and none is taken for removed.
+    #[test]
+    fn a_read_of_a_few_traces_changes_only_those() {
+        let mut known = HashMap::new();
+        let one = trace("c-1", "2026-11-30T11:00:00Z", 5_000, "running");
+        let two = trace("c-2", "2026-11-30T11:05:00Z", 5_000, "ok");
+        diff(&mut known, vec![one.clone(), two.clone()], 0);
+        let done = trace("c-1", "2026-11-30T11:00:00Z", 9_000, "ok");
+        let update = changed(&mut known, vec![done.clone(), two.clone()]);
+        assert_eq!(update, TraceUpdate { traces: vec![done], removed: Vec::new() });
+        assert_eq!(known.len(), 2, "the trace not read again is kept");
+        assert_eq!(changed(&mut known, vec![two]), TraceUpdate::default());
     }
 
     #[test]

@@ -1,34 +1,51 @@
-import { describe, expect, it } from "vitest";
-import type { ChatView, Now, PlaneLive } from "@/api/types";
-import { isBrief, isFresher } from "@/lib/flight";
-import { useBoard } from "./index";
+// The store as the live stream drives it: brief and whole flights, the conversation's turns put in
+// by id, replies settled by the turn they write, pieces that skip one, and snapshots that keep
+// what did not change.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, TaskDetail } from "@/api/types";
+import { recoverFlight } from "@/api/live";
+import { CHAT_TURNS, upsertTurns, useBoard } from "./index";
 
 function flight(over: Partial<PlaneLive>): PlaneLive {
-  return { plane: "chat", id: "f", step: "Writing", tail: "", at: "2026-11-30T10:00:00Z", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, ...over };
+  return { plane: "chat", id: "f", step: "Writing", tail: "", at: "2026-11-30T10:00:00Z", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
 }
 
-/** A flight as `now` names it (the board's `flight_in_brief`): no words, tools, sequence, or time. */
+/** A flight as `now` names it (the board's `in_brief`): no words, tools, sequence, or time. */
 function brief(id: string): PlaneLive {
-  return flight({ id, at: "", step: "Thinking" });
+  return flight({ id, at: "", step: "Thinking", brief: true });
 }
 
-function nowWith(chat: PlaneLive | null): Now {
-  return { processes: [], planes: { chat: { live: chat }, principal: { live: null } } } as unknown as Now;
+function turn(turnId: string, at: string, over: Partial<ChatTurn> = {}): ChatTurn {
+  return { turnId, at, origin: "userSay", parentTurnId: null, ttftMs: 0, focus: null, userText: "hi", stimulus: null, recalledMemories: [], thinking: "", toolCalls: [], signals: [], replyText: "Hello.", skipped: false, tokens: 0, cost: 0, model: "", durationMs: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, traceId: null, attachments: [], ...over };
 }
 
-function chatWith(live: PlaneLive | null): ChatView {
-  return { model: "m", turns: [], live } as unknown as ChatView;
+function process(id: string, over: Partial<Process> = {}): Process {
+  return { id, pid: 1, frontEnd: "hub", agent: "a", model: "m", cwd: "/", sessionId: "s", connectedAt: "", task: { id: "t1", goal: "g" }, step: { kind: "thinking", since: "" }, contextTokens: 0, contextWindow: 0, runCost: 0, runStarted: null, dropped: 0, ...over } as Process;
 }
+
+function nowWith(chat: PlaneLive | null, over: Partial<Now> = {}): Now {
+  return { processes: [], inbox: [], planes: { chat: { live: chat }, principal: { live: null } }, ...over } as unknown as Now;
+}
+
+function chatWith(live: PlaneLive | null, turns: ChatTurn[] = []): ChatView {
+  return { model: "m", turns, live } as ChatView;
+}
+
+const gaps: PlaneLive[] = [];
+
+beforeAll(() => {
+  // The store keeps a finished reply for a while, and the stream reads again, on the window's timers.
+  vi.stubGlobal("window", globalThis);
+});
+afterAll(() => {
+  vi.unstubAllGlobals();
+});
+beforeEach(() => {
+  gaps.length = 0;
+  useBoard.setState({ now: null, chat: null, chatLive: null, chatSettling: [], principalLive: null, workers: {}, onGap: (live) => gaps.push(live) });
+});
 
 describe("a brief flight and a whole one (decision D120)", () => {
-  it("tells a brief from a flight that has only just begun", () => {
-    expect(isBrief(brief("a"))).toBe(true);
-    expect(isBrief(flight({ id: "a" }))).toBe(false);
-    expect(isFresher(brief("a"), flight({ id: "a", seq: 3, text: "Hel" }))).toBe(false);
-    expect(isFresher(flight({ id: "a" }), brief("a"))).toBe(true);
-    expect(isFresher(flight({ id: "a", seq: 2 }), flight({ id: "a", seq: 3 }))).toBe(false);
-  });
-
   it("fills in a brief from the chat view's whole flight, and no brief overwrites a flight", () => {
     const board = useBoard.getState();
     // `now` names a new flight before its own `plane` event arrives: the page holds its brief.
@@ -41,9 +58,10 @@ describe("a brief flight and a whole one (decision D120)", () => {
     // The words go on by its own events.
     board.takeDelta("chat", "c-1", 5, false, " there");
     expect(useBoard.getState().chatLive?.text).toBe("Hello there");
-    // A later brief, or an older whole flight, changes nothing.
+    // A later brief, by `now` or by a `plane` event, or an older whole flight, changes nothing.
     const held = useBoard.getState().chatLive;
     board.setNow(nowWith(brief("c-1")));
+    board.takePlane(brief("c-1"));
     board.setChat(chatWith(flight({ id: "c-1", seq: 3, text: "Hel" })));
     expect(useBoard.getState().chatLive).toBe(held);
     // One further on is taken.
@@ -57,5 +75,172 @@ describe("a brief flight and a whole one (decision D120)", () => {
     board.setNow(nowWith(brief("c-2")));
     board.takeDelta("chat", "c-2", 1, false, "Hi");
     expect(useBoard.getState().chatLive).toMatchObject({ id: "c-2", text: "Hi", seq: 1 });
+  });
+});
+
+describe("the conversation's turns, one by one (decision D127)", () => {
+  it("puts each turn in by its id, keeping the others as they were, in time order", () => {
+    const board = useBoard.getState();
+    const [a, b, c] = [turn("t-a", "2026-11-30T10:00:00Z"), turn("t-b", "2026-11-30T10:01:00Z"), turn("t-c", "2026-11-30T10:02:00Z")];
+    board.setChat(chatWith(null, [c, a, b]));
+    const held = useBoard.getState().chat!.turns;
+    expect(held.map((t) => t.turnId)).toEqual(["t-a", "t-b", "t-c"]);
+
+    // A changed turn replaces its old self where it stood; a new one comes after; the rest stay.
+    const changed = turn("t-b", "2026-11-30T10:01:00Z", { replyText: "Hello again." });
+    const added = turn("t-d", "2026-11-30T10:03:00Z");
+    board.takeChatTurns([changed, added]);
+    const turns = useBoard.getState().chat!.turns;
+    expect(turns.map((t) => t.turnId)).toEqual(["t-a", "t-b", "t-c", "t-d"]);
+    expect(turns[0]).toBe(held[0]);
+    expect(turns[1]).toBe(changed);
+    expect(turns[2]).toBe(held[2]);
+    expect(turns[3]).toBe(added);
+
+    // A turn written out of order still reads in order.
+    const late = turn("t-early", "2026-11-30T09:59:00Z");
+    board.takeChatTurns([late]);
+    expect(useBoard.getState().chat!.turns.map((t) => t.turnId)).toEqual(["t-early", "t-a", "t-b", "t-c", "t-d"]);
+  });
+
+  it("takes nothing before the whole conversation, and a whole one later replaces the list", () => {
+    const board = useBoard.getState();
+    board.takeChatTurns([turn("t-x", "2026-11-30T10:00:00Z")]);
+    expect(useBoard.getState().chat).toBeNull();
+
+    const a = turn("t-a", "2026-11-30T10:00:00Z");
+    board.setChat(chatWith(null, [a, turn("t-b", "2026-11-30T10:01:00Z")]));
+    const held = useBoard.getState().chat!.turns;
+    // After the stream fell behind: the whole list again, one turn gone, one unchanged.
+    board.setChat(chatWith(null, [turn("t-a", "2026-11-30T10:00:00Z"), turn("t-c", "2026-11-30T10:02:00Z")]));
+    const turns = useBoard.getState().chat!.turns;
+    expect(turns.map((t) => t.turnId)).toEqual(["t-a", "t-c"]);
+    expect(turns[0]).toBe(held[0]);
+  });
+
+  it("never grows past the length a whole conversation has", () => {
+    const many = Array.from({ length: CHAT_TURNS }, (_, i) => turn(`t-${i}`, new Date(Date.UTC(2026, 10, 30, 0, 0, i)).toISOString()));
+    const next = upsertTurns(many, [turn("t-new", "2026-12-01T00:00:00Z")]);
+    expect(next).toHaveLength(CHAT_TURNS);
+    expect(next[0].turnId).toBe("t-1");
+    expect(next[CHAT_TURNS - 1].turnId).toBe("t-new");
+    expect(upsertTurns(many, [])).toBe(many);
+  });
+});
+
+describe("a reply and its record, by the turn it writes (decision D127)", () => {
+  it("keeps a finished reply until the record of its own turn arrives", () => {
+    const board = useBoard.getState();
+    board.setChat(chatWith(null, [turn("turn-1", "2026-11-30T10:00:00Z")]));
+    board.takePlane(flight({ id: "c-10", turnId: "turn-2", seq: 2, text: "On it" }));
+    board.endPlane("chat", "c-10");
+    expect(useBoard.getState().chatSettling.map((l) => l.turnId)).toEqual(["turn-2"]);
+    // Another turn, even a newer one, is not its record.
+    board.takeChatTurns([turn("turn-9", "2026-11-30T11:00:00Z")]);
+    expect(useBoard.getState().chatSettling).toHaveLength(1);
+    board.takeChatTurns([turn("turn-2", "2026-11-30T09:00:00Z")]);
+    expect(useBoard.getState().chatSettling).toHaveLength(0);
+  });
+
+  it("lets the reply being written go when its record arrives first, and keeps it gone", () => {
+    const board = useBoard.getState();
+    board.setChat(chatWith(null, []));
+    board.takePlane(flight({ id: "c-11", turnId: "turn-3", seq: 2, text: "Done" }));
+    board.takeChatTurns([turn("turn-3", "2026-11-30T10:00:00Z")]);
+    expect(useBoard.getState().chatLive).toBeNull();
+    // Its end, a piece, its flight sent again, or a snapshot naming it bring nothing back.
+    board.endPlane("chat", "c-11");
+    board.takePlane(flight({ id: "c-11", turnId: "turn-3", seq: 3, text: "Done." }));
+    board.setNow(nowWith(brief("c-11")));
+    expect(useBoard.getState().chatLive).toBeNull();
+    expect(useBoard.getState().chatSettling).toHaveLength(0);
+  });
+
+  it("goes by time only for a flight that names no turn (a board before D127)", () => {
+    const board = useBoard.getState();
+    board.setChat(chatWith(null, []));
+    board.takePlane(flight({ id: "c-12", originKind: "other", seq: 2, text: "Old", startedAt: "2026-11-30T10:00:00Z" }));
+    board.endPlane("chat", "c-12");
+    expect(useBoard.getState().chatSettling).toHaveLength(1);
+    board.takeChatTurns([turn("t-old", "2026-11-30T10:00:05Z")]);
+    expect(useBoard.getState().chatSettling).toHaveLength(0);
+  });
+});
+
+describe("a piece that skips one (isGap)", () => {
+  it("asks for every plane's flight again, for words and tool calls alike, and joins nothing around it", () => {
+    const board = useBoard.getState();
+    board.takePlane(flight({ id: "c-20", seq: 3, text: "Hi" }));
+    board.takePlane(flight({ plane: "principal", id: "a-20", originKind: "activation", activationId: "a-20", seq: 3 }));
+    board.takePlane(flight({ plane: "worker", id: "r-20", originKind: "task", taskId: "t-20", seq: 3 }));
+    const tool = { callId: "k", name: "bash", summary: "ls", status: "running", durationMs: null, outputTail: "" };
+
+    board.takeDelta("chat", "c-20", 5, false, " there");
+    board.takeTool("principal", "a-20", 6, tool);
+    board.takeDelta("worker", "r-20", 9, false, "x");
+    board.takeTool("worker", "r-20", 7, tool);
+    expect(gaps.map((l) => l.id)).toEqual(["c-20", "a-20", "r-20", "r-20"]);
+    const s = useBoard.getState();
+    expect(s.chatLive?.text).toBe("Hi");
+    expect(s.principalLive?.tools).toEqual([]);
+    expect(s.workers["r-20"].seq).toBe(3);
+
+    // The next piece in order is taken as ever.
+    board.takeTool("worker", "r-20", 4, tool);
+    expect(useBoard.getState().workers["r-20"].tools).toEqual([tool]);
+  });
+});
+
+describe("reading a flight again after a gap (api/live.ts)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("reads a worker's flight again from its task, and the chat's from /api/now", async () => {
+    vi.useFakeTimers();
+    const asked: string[] = [];
+    const whole = flight({ plane: "worker", id: "r-30", originKind: "task", taskId: "t-30", seq: 12, text: "all of it" });
+    const chatWhole = flight({ id: "c-30", seq: 9, text: "Hello there" });
+    vi.stubGlobal("fetch", async (path: string) => {
+      asked.push(path);
+      const body = path.startsWith("/api/task/") ? ({ flight: whole } as Partial<TaskDetail>) : nowWith(chatWhole);
+      return { ok: true, status: 200, json: async () => body } as Response;
+    });
+    // The stream's own recovery, as api/live.ts sets it on the store.
+    useBoard.setState({ onGap: recoverFlight });
+    const board = useBoard.getState();
+    board.takePlane(flight({ plane: "worker", id: "r-30", originKind: "task", taskId: "t-30", seq: 3, text: "all" }));
+    board.takePlane(flight({ id: "c-30", seq: 3, text: "Hel" }));
+    board.takeDelta("worker", "r-30", 8, false, "!");
+    board.takeDelta("worker", "r-30", 9, false, "!");
+    board.takeDelta("chat", "c-30", 7, false, "!");
+    await vi.advanceTimersByTimeAsync(400);
+    // One read for each source, however many pieces went missing meanwhile.
+    expect(asked).toEqual(["/api/task/t-30", "/api/now"]);
+    expect(useBoard.getState().workers["r-30"]).toEqual(whole);
+    expect(useBoard.getState().chatLive).toEqual(chatWhole);
+    vi.stubGlobal("fetch", undefined);
+  });
+
+  it("drops a worker's flight that names no task, which cannot be read again", () => {
+    const board = useBoard.getState();
+    board.takePlane(flight({ plane: "worker", id: "r-31", originKind: "other", seq: 3 }));
+    recoverFlight(useBoard.getState().workers["r-31"]);
+    expect(useBoard.getState().workers["r-31"]).toBeUndefined();
+  });
+});
+
+describe("a home snapshot", () => {
+  it("keeps the inbox and each unchanged process as the objects held before", () => {
+    const board = useBoard.getState();
+    const inbox = [{ kind: "approval", key: "approval:1", id: "1" }] as unknown as InboxItem[];
+    board.setNow(nowWith(null, { inbox, processes: [process("p1"), process("p2")] }));
+    const held = useBoard.getState().now!;
+    board.setNow(nowWith(null, { inbox: structuredClone(inbox), processes: [process("p1"), process("p2", { runCost: 0.5 })] }));
+    const now = useBoard.getState().now!;
+    expect(now.inbox).toBe(held.inbox);
+    expect(now.processes[0]).toBe(held.processes[0]);
+    expect(now.processes[1]).not.toBe(held.processes[1]);
+    expect(now.processes[1].runCost).toBe(0.5);
   });
 });

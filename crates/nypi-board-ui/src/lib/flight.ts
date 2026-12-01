@@ -27,23 +27,19 @@ export function takeTool(live: PlaneLive, seq: number, tool: ToolLive): PlaneLiv
   return { ...live, seq, thinkingNow: false, tools };
 }
 
-/** Whether a snapshot should replace what is held: not when it is an older state of the same flight. */
+/** Whether a snapshot should replace what is held: not when it is an older state of the same
+ * flight, nor when it only names the flight held (`brief`, decision D120). */
 export function acceptSnapshot(current: PlaneLive | null | undefined, next: PlaneLive): boolean {
-  if (!current) return true;
-  return !(current.id === next.id && next.seq < current.seq);
+  if (!current || current.id !== next.id) return true;
+  return !next.brief && next.seq >= current.seq;
 }
 
-/** A flight as the home snapshot names it (decision D120, `flight_in_brief`): its identity and step,
- * without its words, tools, sequence, or time. */
-export function isBrief(live: PlaneLive): boolean {
-  return live.seq === 0 && !live.at && !live.text && !live.thinking && live.tools.length === 0;
-}
-
-/** Whether `next`, of the same flight as `current`, should replace it: never a brief, and a whole
- * flight when it is further on or when what is held is only a brief. */
+/** Whether `next`, of the same flight as `current`, should replace it: never a brief (the board
+ * marks the home snapshot's, `brief`), and a whole flight when it is further on or when what is
+ * held is only a brief. */
 export function isFresher(next: PlaneLive, current: PlaneLive): boolean {
-  if (isBrief(next)) return false;
-  return next.seq > current.seq || isBrief(current);
+  if (next.brief) return false;
+  return next.seq > current.seq || current.brief;
 }
 
 /** A flight that is doing nothing is no flight. */

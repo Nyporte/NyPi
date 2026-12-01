@@ -2,7 +2,7 @@
 // the Evidence Manifest, the goal's plan, its brief and findings, and the whole story step by step.
 // While it runs, its own stream keeps it current and the bar on top steers or stops it. Each task
 // is its own page (keyed by id): another task opens blank and at the top, never on this one's end.
-import { shareByJson } from "@/lib/share";
+import { shareList } from "@/lib/share";
 import clsx from "clsx";
 import { ArrowLeft, ArrowUpRight, CircleCheck, MessageSquareText, Square, TriangleAlert, Waypoints } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -69,7 +69,7 @@ function TaskPage({ id }: { id: string }) {
   usePageStream(id ? `task=${encodeURIComponent(id)}` : null, (e) => {
     // The story comes again whole about once a second while the task runs: its steps that did
     // not change stay the same objects, so only new or changed steps are drawn again.
-    if (e.event === "task" && e.task.id === id) set((was) => (was ? { ...e.task, steps: shareByJson(was.steps, e.task.steps) } : e.task));
+    if (e.event === "task" && e.task.id === id) set((was) => (was ? { ...e.task, steps: shareList(was.steps, e.task.steps) } : e.task));
   });
   useEffect(() => {
     if (!lit) return;

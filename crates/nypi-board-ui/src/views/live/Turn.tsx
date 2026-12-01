@@ -115,7 +115,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
             )}
             <span className="num text-ink-3">{clock(turn.at)}</span>
           </div>
-          {failure ? <Failure {...failure} /> : <ReplyText text={turn.replyText} onCite={onCite} />}
+          {failure ? <Failure {...failure} /> : <ReplyText turnId={turn.turnId} text={turn.replyText} onCite={onCite} />}
           <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}
           <div className="-ml-1.5 mt-1.5 flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100 hover-none:opacity-100">
@@ -136,24 +136,25 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
 });
 
 /** A reply's text. The record of a reply still being revealed when it arrived goes on from where
- * the reveal stood, at the same pace, its new words fading in, rather than showing the rest at once
- * (lib/pace.ts). Once the last word has faded in, it is the plain reply with its citations. */
-function ReplyText({ text, onCite }: { text: string; onCite: (ref: string) => void }) {
-  const [from] = useState(() => takeHandover(text));
+ * the reveal of the same turn (by its id) stood, at the same pace, its new words fading in, rather
+ * than showing the rest at once (lib/pace.ts). Once the last word has faded in, it is the plain
+ * reply with its citations. */
+function ReplyText({ turnId, text, onCite }: { turnId: string; text: string; onCite: (ref: string) => void }) {
+  const [from] = useState(() => takeHandover(turnId, text));
   const [settled, setSettled] = useState(from === null);
   if (settled || from === null) return <Markdown text={text} onCite={onCite} />;
-  return <PacedReply text={text} from={from} onSettled={() => setSettled(true)} />;
+  return <PacedReply turnId={turnId} text={text} from={from} onSettled={() => setSettled(true)} />;
 }
 
-function PacedReply({ text, from, onSettled }: { text: string; from: number; onSettled: () => void }) {
+function PacedReply({ turnId, text, from, onSettled }: { turnId: string; text: string; from: number; onSettled: () => void }) {
   const shown = usePacedText(text, true, from);
   const whole = shown.length >= text.length;
   useEffect(() => {
     if (!whole) return;
-    endHandover();
+    endHandover(turnId);
     // After the last word's fade (index.css `.word`).
     const timer = window.setTimeout(onSettled, 800);
     return () => window.clearTimeout(timer);
-  }, [whole, onSettled]);
+  }, [whole, onSettled, turnId]);
   return <StreamingMarkdown text={shown} from={from} />;
 }

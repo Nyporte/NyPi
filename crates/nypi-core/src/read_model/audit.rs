@@ -55,8 +55,11 @@ pub(super) fn slim(record: Value) -> Option<Value> {
     let kept = match source.as_str() {
         "pulse" => {
             let inner = &payload["payload"];
-            json!({ "id": payload["id"], "causation": payload["causation"],
-                    "payload": { "kind": inner["kind"], "callId": inner["callId"], "durationMs": inner["durationMs"] } })
+            let alert = &inner["alert"];
+            json!({ "id": payload["id"], "causation": payload["causation"], "module": payload["source"]["module"],
+                    "payload": { "kind": inner["kind"], "callId": inner["callId"], "durationMs": inner["durationMs"],
+                                 "isError": inner["isError"], "status": inner["status"]["kind"],
+                                 "alert": alert.is_object().then(|| json!({ "level": alert["level"], "message": alert["message"], "at": alert["at"] })) } })
         }
         "agent" if payload["type"] == "message_end" => {
             json!({ "type": "message_end", "message": message(&payload["message"])? })
@@ -70,13 +73,12 @@ pub(super) fn slim(record: Value) -> Option<Value> {
         "harness" | "chat" | "principal" if payload["retry"].is_object() || payload["compaction"].is_object() => {
             json!({ "retry": payload["retry"], "compaction": payload["compaction"], "activation": payload["activation"] })
         }
-        // Health counts the alerts by their level only.
-        "alert" => json!({ "level": payload["level"] }),
+        // The inbox shows an alert by its level, words, and time.
+        "alert" => json!({ "level": payload["level"], "message": payload["message"], "at": payload["at"] }),
         _ => return None,
     };
-    Some(
-        json!({ "ts": record["ts"], "session": record["session"], "cause": record["cause"], "source": source, "payload": kept }),
-    )
+    Some(json!({ "ts": record["ts"], "session": record["session"], "seq": record["seq"], "cause": record["cause"],
+                 "source": source, "payload": kept }))
 }
 
 /// A model call or tool result without what no scan reads.
@@ -238,6 +240,34 @@ pub struct AuditScan {
     pub fabric_errors: u32,
     /// Alerts raised at the error level.
     pub alert_errors: u32,
+    /// The pulses since `since`, in brief: what the day's counts read (decision D127).
+    pub pulse_notes: Vec<PulseNote>,
+    /// The alerts since `since`, oldest first, as the inbox shows them.
+    pub alerts: Vec<AlertNote>,
+    /// The records since `since` a scan read.
+    pub records: u32,
+}
+
+/// A pulse in brief.
+pub struct PulseNote {
+    pub at: i64,
+    /// The module that published it.
+    pub module: String,
+    pub kind: String,
+    /// A settled run's status kind (`done`, `blocked`, `failed`, ...).
+    pub settled: Option<String>,
+    /// A finished tool call that failed.
+    pub is_error: bool,
+}
+
+/// An alert, however it was recorded (an `alert` record, or a pulse of kind `alert`).
+pub struct AlertNote {
+    /// The record's key (`<session>:<seq>`), which the inbox item names.
+    pub key: String,
+    pub level: String,
+    pub message: String,
+    /// When it was raised.
+    pub since: String,
 }
 
 fn u32_of(value: &Value) -> u32 {
@@ -279,11 +309,26 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             {
                 durations.insert(call.to_string(), ms);
             }
+            if at >= since {
+                audit.records += 1;
+                let kind = inner["kind"].as_str().unwrap_or_default().to_string();
+                if kind == "alert" {
+                    audit.alerts.extend(alert_note(record, &inner["alert"]));
+                }
+                audit.pulse_notes.push(PulseNote {
+                    at,
+                    module: payload["module"].as_str().unwrap_or_default().to_string(),
+                    kind,
+                    settled: inner["status"].as_str().map(str::to_string),
+                    is_error: inner["isError"] == true,
+                });
+            }
             continue;
         }
         if at < since {
             continue;
         }
+        audit.records += 1;
         let cause = record["cause"].as_str().unwrap_or_default().to_string();
         let session = record["session"].as_str().unwrap_or_default().to_string();
         if source == "approval" && payload["stage"] == "guardian" {
@@ -298,7 +343,10 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             audit.fabric_errors += u32::from(payload["result"]["isError"] == true);
         }
         match source {
-            "alert" => audit.alert_errors += u32::from(payload["level"] == "error"),
+            "alert" => {
+                audit.alert_errors += u32::from(payload["level"] == "error");
+                audit.alerts.extend(alert_note(record, payload));
+            }
             "agent" if payload["type"] == "message_end" => {
                 let message = &payload["message"];
                 match message["role"].as_str().unwrap_or_default() {
@@ -420,6 +468,16 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
         tool.duration_ms = durations.get(&tool.call_id).copied().or(tool.ended.map(|ended| (ended - tool.at) as u64));
     }
     audit
+}
+
+/// An alert as the inbox shows it, from its record and the alert itself.
+fn alert_note(record: &Value, alert: &Value) -> Option<AlertNote> {
+    Some(AlertNote {
+        key: format!("{}:{}", record["session"].as_str().unwrap_or_default(), record["seq"]),
+        level: alert["level"].as_str()?.to_lowercase(),
+        message: alert["message"].as_str()?.to_string(),
+        since: alert["at"].as_str().or(record["ts"].as_str()).unwrap_or_default().to_string(),
+    })
 }
 
 impl AuditScan {

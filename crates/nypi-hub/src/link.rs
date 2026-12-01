@@ -2,7 +2,8 @@
 //! protocol over it. It goes to the daemon's socket when the daemon runs, and otherwise to a hub
 //! the same process runs for itself (`daemon::Local`), so there is one way of talking to Lucia.
 //! What an interface draws and how it reads its keys is not here (nypi-cli/src/client.rs). A
-//! `speaker` link only speaks for the user and reads nothing back (the board's, decision D122).
+//! `speaker` link only speaks for the user and reads nothing back (decision D122; the board the hub
+//! hosts speaks in the process instead, through `board_host::Voice`, decision D127).
 //! `deliver` and `thread_session` are for a process that is not an interface: it hands the
 //! daemon a prompt that is nobody's words, or asks which conversation a folder's thread holds.
 
@@ -56,7 +57,7 @@ impl Link {
     /// Attach to the daemon's conversation as a speaker (decision D122): what this link sends is
     /// the user's, as from any interface, but nothing of the conversation comes back on it but the
     /// hub's answers to its own lines, and it is never counted as somebody reading (so the
-    /// notices nobody would see are still posted). The board holds one for as long as it runs.
+    /// notices nobody would see are still posted).
     /// None when no daemon listens.
     pub async fn speaker(paths: &Paths) -> anyhow::Result<Option<Link>> {
         Link::attach(paths, serde_json::to_value(nypi_hub_proto::ToHub::speaker())?).await

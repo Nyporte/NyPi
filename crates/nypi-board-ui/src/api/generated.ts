@@ -345,12 +345,12 @@ export type InboxItem = { key: string, } & (
   | { "kind": "join", id: string, asker: string, name: string, system: string, from: string, code: string, expires: string, }
 );
 
-/** What the live stream carries (server-sent event names: `now`, `task`, `delta`, `chat`, `activation`). */
+/** What the live stream carries; the server-sent event's name is the variant's tag (`now`, `task`, `chat`, `chatTurns`, `activation`, `plane`, ...). */
 export type LiveEvent =
   | { "event": "now", now: Now, }
   | { "event": "task", task: TaskDetail, }
-  | { "event": "delta", process: string, text: string, }
   | { "event": "chat", chat: ChatView, }
+  | { "event": "chatTurns", turns: Array<ChatTurn>, }
   | { "event": "activation", activation: ActivationDetail, principal: PrincipalCard, }
   | { "event": "plane", live: PlaneLive, }
   | { "event": "planeDelta", plane: string, id: string, seq: number, thinking: boolean, text: string, }
@@ -442,6 +442,9 @@ export type Now = {
   campaigns: Array<GoalGroup>,
 };
 
+/** What a flight answers (decision D127). */
+export type OriginKind = "other" | "userSay" | "chatLookup" | "principalStimulus" | "activation" | "task";
+
 export type OutboxItem = {
   id: string,
   at: string,
@@ -484,6 +487,18 @@ export type PlaneLive = {
   tools: Array<ToolLive>,
   /** How many pieces it has taken in. A `planeDelta` or `planeTool` event whose `seq` is not above this is already in it. */
   seq: number,
+  /** What it answers, by kind (decision D127): a page tells a lookup from a reply, or the Principal's update from the user's turn, by this, never by the words of `origin`. */
+  originKind: OriginKind,
+  /** The chat turn it writes, minted before the turn began, so the turn's record (`ChatTurn`) carries the same id when it arrives (decision D127). */
+  turnId?: string,
+  /** The ledger task a worker's run is of. */
+  taskId?: string,
+  /** The Principal's activation it is, or that the update it conveys came from. */
+  activationId?: string,
+  /** The causal trace it belongs to (`/api/trace/<id>`), when it is known as it starts. */
+  traceId?: string,
+  /** Named only, without its words, tools, or `seq` (the home snapshot's, decision D120): a page keeps the flight it holds and never takes this one as newer. */
+  brief: boolean,
 };
 
 /** The same measures for one plane or one model. */

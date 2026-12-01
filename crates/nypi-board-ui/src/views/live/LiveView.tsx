@@ -32,7 +32,7 @@ const CLICK_HOLD_MS = 900;
 function PlanningLine() {
   const active = useBoard((s) => s.now?.planes?.principal.active ?? null);
   const flying = useBoard((s) => isFlying(s.principalLive));
-  const liveId = useBoard((s) => s.principalLive?.id ?? null);
+  const liveId = useBoard((s) => (s.principalLive ? (s.principalLive.activationId ?? s.principalLive.id) : null));
   const liveOrigin = useBoard((s) => s.principalLive?.origin ?? "");
   const send = useBoard((s) => s.drawerSend);
   if (!active && !flying) return null;
@@ -110,11 +110,12 @@ function Tail({ pending }: { pending: Pending[] }) {
   );
 }
 
-/** The inbox as it stands, the same array while nothing in it changed. */
+/** The inbox as it stands: the same array while nothing in it changed (the store keeps it so). */
 function useInbox(): InboxItem[] {
-  const key = useBoard((s) => JSON.stringify(s.now?.inbox ?? []));
-  return useMemo(() => JSON.parse(key) as InboxItem[], [key]);
+  return useBoard((s) => s.now?.inbox ?? NO_ITEMS);
 }
+
+const NO_ITEMS: InboxItem[] = [];
 
 export function LiveView() {
   const chat = useBoard((s) => s.chat);

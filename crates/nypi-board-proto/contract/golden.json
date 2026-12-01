@@ -223,7 +223,9 @@
             "thinkingNow": false,
             "text": "",
             "tools": [],
-            "seq": 0
+            "seq": 0,
+            "originKind": "other",
+            "brief": false
           }
         }
       },
@@ -459,6 +461,14 @@
     "warning",
     "bad"
   ],
+  "OriginKind": [
+    "other",
+    "userSay",
+    "chatLookup",
+    "principalStimulus",
+    "activation",
+    "task"
+  ],
   "NodeState": [
     "active",
     "ready",
@@ -586,11 +596,6 @@
       }
     },
     {
-      "event": "delta",
-      "process": "p1",
-      "text": "Removing build/"
-    },
-    {
       "event": "chat",
       "chat": {
         "model": "provider/model-a",
@@ -624,6 +629,37 @@
         ],
         "live": null
       }
+    },
+    {
+      "event": "chatTurns",
+      "turns": [
+        {
+          "turnId": "turn-1",
+          "at": "2026-11-30T09:00:00Z",
+          "origin": "userSay",
+          "parentTurnId": null,
+          "ttftMs": 0,
+          "focus": null,
+          "userText": "clean the build",
+          "stimulus": null,
+          "recalledMemories": [],
+          "thinking": "",
+          "toolCalls": [],
+          "signals": [],
+          "replyText": "On it.",
+          "skipped": false,
+          "tokens": 0,
+          "cost": 0.0,
+          "model": "",
+          "durationMs": 0,
+          "inputTokens": 0,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "outputTokens": 0,
+          "traceId": "tr-1",
+          "attachments": []
+        }
+      ]
     },
     {
       "event": "activation",
@@ -684,7 +720,121 @@
         "thinkingNow": false,
         "text": "On",
         "tools": [],
-        "seq": 3
+        "seq": 3,
+        "originKind": "userSay",
+        "turnId": "turn-2",
+        "traceId": "turn-2",
+        "brief": false
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "plane": "chat",
+        "id": "c-2",
+        "step": "Writing",
+        "tail": "On",
+        "at": "2026-11-30T09:00:00Z",
+        "origin": "a lookup for the user: clean the build",
+        "model": "provider/model-a",
+        "startedAt": "2026-11-30T09:00:00Z",
+        "thinking": "",
+        "thinkingNow": false,
+        "text": "On",
+        "tools": [],
+        "seq": 3,
+        "originKind": "chatLookup",
+        "turnId": "turn-3",
+        "traceId": "turn-2",
+        "brief": false
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "plane": "chat",
+        "id": "c-3",
+        "step": "Writing",
+        "tail": "On",
+        "at": "2026-11-30T09:00:00Z",
+        "origin": "the Principal: build cleaned",
+        "model": "provider/model-a",
+        "startedAt": "2026-11-30T09:00:00Z",
+        "thinking": "",
+        "thinkingNow": false,
+        "text": "On",
+        "tools": [],
+        "seq": 3,
+        "originKind": "principalStimulus",
+        "turnId": "turn-4",
+        "traceId": "turn-2",
+        "brief": false,
+        "activationId": "a-7"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "plane": "principal",
+        "id": "a-7",
+        "step": "Calling start_task",
+        "tail": "On",
+        "at": "2026-11-30T09:00:00Z",
+        "origin": "clean the build",
+        "model": "provider/model-a",
+        "startedAt": "2026-11-30T09:00:00Z",
+        "thinking": "",
+        "thinkingNow": false,
+        "text": "On",
+        "tools": [],
+        "seq": 3,
+        "originKind": "activation",
+        "traceId": "turn-2",
+        "brief": false,
+        "activationId": "a-7"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "plane": "worker",
+        "id": "r3",
+        "step": "Calling bash",
+        "tail": "On",
+        "at": "2026-11-30T09:00:00Z",
+        "origin": "Clean the build",
+        "model": "provider/model-a",
+        "startedAt": "2026-11-30T09:00:00Z",
+        "thinking": "",
+        "thinkingNow": false,
+        "text": "On",
+        "tools": [],
+        "seq": 3,
+        "originKind": "task",
+        "traceId": "turn-2",
+        "brief": false,
+        "taskId": "t1",
+        "activationId": "a-7"
+      }
+    },
+    {
+      "event": "plane",
+      "live": {
+        "plane": "principal",
+        "id": "a-8",
+        "step": "Thinking",
+        "tail": "",
+        "at": "",
+        "origin": "",
+        "model": "provider/model-a",
+        "startedAt": "2026-11-30T09:00:00Z",
+        "thinking": "",
+        "thinkingNow": false,
+        "text": "",
+        "tools": [],
+        "seq": 0,
+        "originKind": "other",
+        "brief": true
       }
     },
     {

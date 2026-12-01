@@ -73,6 +73,19 @@ impl PrimaryStream {
     }
 
     /// The conversation.
+    /// Hand `command` to the conversation as the user's, said from `focus` (where none, from
+    /// wherever the conversation is): the board's voice (decision D127). False when the
+    /// conversation is closed.
+    pub(crate) fn say(&self, command: Value, focus: Option<&AmbientFocus>) -> bool {
+        let thread = self.thread();
+        thread.hub.note_command(&command);
+        let line = match focus {
+            Some(focus) => nypi_hub_proto::with_focus(command, focus),
+            None => command,
+        };
+        thread.send(line.to_string())
+    }
+
     pub(crate) fn thread(&self) -> Arc<Thread> {
         self.thread.touch();
         self.thread.clone()

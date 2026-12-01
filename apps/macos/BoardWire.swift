@@ -23,14 +23,18 @@ enum BoardAction {
     }
 }
 
-/// The live stream's events the app follows. Each event's JSON holds what it carries under the
-/// event's own name (`{"event": "now", "now": {…}}`), and the stream names the event the same way.
+/// The live stream's events the app follows, by the name the stream gives them (the `event` tag of
+/// their JSON). `now` and `chat` hold what they carry under their own name
+/// (`{"event": "now", "now": {…}}`); `chatTurns` holds a list under `turns`.
 enum LiveEventName {
     static let now = "now"
+    /// The whole conversation: as the stream opens, and again after it fell behind.
     static let chat = "chat"
+    /// The turns added or changed since the stream last said (decision D127), each whole.
+    static let chatTurns = "chatTurns"
 }
 
-/// What an event of the live stream carries, when it is one the app follows.
+/// What a `now` or `chat` event of the live stream carries.
 func liveBody(_ name: String, _ json: [String: Any]) -> [String: Any]? {
     guard name == LiveEventName.now || name == LiveEventName.chat else { return nil }
     return json[name] as? [String: Any]
@@ -76,25 +80,9 @@ struct InboxEntry {
         default:
             need = .other(kind: kind)
         }
-        // An alert from before decision D123 had its own `key` and no `record`.
-        let sent = kind == "alert" && item["record"] == nil ? nil : item["key"] as? String
-        guard let key = sent ?? InboxEntry.derivedKey(item, kind: kind) else { return nil }
+        // The board names every item (decision D123); the app never works a key out itself.
+        guard let key = item["key"] as? String, !key.isEmpty else { return nil }
         self.key = key
-    }
-
-    /// The key `InboxItem::key` gives, for an item from a board that did not send it.
-    static func derivedKey(_ item: [String: Any], kind: String) -> String? {
-        switch kind {
-        case "approval", "join":
-            return (item["id"] as? String).map { "\(kind):\($0)" }
-        case "blocked", "stuck":
-            guard let task = (item["task"] as? [String: Any])?["id"] as? String, let since = item["since"] as? String else { return nil }
-            return "\(kind):\(task)@\(since)"
-        case "alert":
-            return ((item["record"] as? String) ?? (item["key"] as? String)).map { "alert:\($0)" }
-        default:
-            return nil
-        }
     }
 }
 
@@ -125,4 +113,10 @@ struct ChatTurnEntry {
 /// The conversation's turns (`ChatView.turns`), the ones the app can read.
 func chatTurns(_ view: [String: Any]) -> [ChatTurnEntry] {
     (view["turns"] as? [[String: Any]] ?? []).compactMap(ChatTurnEntry.init)
+}
+
+/// The turns a `chatTurns` event carries (`LiveEvent::ChatTurns`), the ones the app can read. The
+/// event and a `ChatView` both hold them under `turns`.
+func changedTurns(_ event: [String: Any]) -> [ChatTurnEntry] {
+    chatTurns(event)
 }

@@ -5,7 +5,7 @@
 import clsx from "clsx";
 import { Check, ChevronDown, CircleAlert, Search, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { PlaneLive, ToolLive } from "@/api/types";
+import type { OriginKind, PlaneLive, ToolLive } from "@/api/types";
 import { toolTally } from "@/lib/flight";
 import { duration, plural } from "@/lib/format";
 import { StreamingMarkdown } from "@/components/Markdown";
@@ -14,11 +14,11 @@ import { usePacedText } from "@/lib/usePaced";
 import { Reveal } from "@/components/detail/parts";
 import { Spinner } from "@/components/ui";
 
-/** What a flight's origin says it is: chat's reply to the user, its lookup after a reply, or what
- * the Principal had it say (the names `chat.rs` gives its flights). */
-function kindOf(origin: string): "reply" | "lookup" | "update" {
-  if (origin.startsWith("a lookup")) return "lookup";
-  if (origin.startsWith("the Principal")) return "update";
+/** What a flight answers, as the board says it (`originKind`, decision D127): chat's reply to the
+ * user, its lookup after a reply, or what the Principal had it say. */
+function kindOf(kind: OriginKind): "reply" | "lookup" | "update" {
+  if (kind === "chatLookup") return "lookup";
+  if (kind === "principalStimulus") return "update";
   return "reply";
 }
 
@@ -30,9 +30,10 @@ export function LiveReply({ live }: { live: PlaneLive }) {
   const text = usePacedText(live.text, done);
   // What was written before this view saw the reply (a page opened mid-reply) does not fade in again.
   const [from] = useState(() => live.text.length);
-  // Where the reveal stands, for the reply's record to go on from when it replaces this.
-  useEffect(() => noteShown(text), [text]);
-  const kind = kindOf(live.origin);
+  // Where the reveal stands, for the reply's record (the turn of the same id) to go on from when it
+  // replaces this.
+  useEffect(() => noteShown(live.turnId, text), [live.turnId, text]);
+  const kind = kindOf(live.originKind);
   const state = done ? "" : writing && !live.thinkingNow ? "writing" : live.step === "Thinking" || live.thinkingNow ? "thinking" : live.step.toLowerCase();
   return (
     <div className={clsx(kind === "lookup" && "-mt-4")}>

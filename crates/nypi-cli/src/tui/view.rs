@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use super::app::{App, Entry, Level, Speaker, one_line};
-use nypi_core::worker::ToolState;
+use nypi_core::flight::ToolState;
 
 /// Below this width the task panel is hidden.
 const PANEL_MIN_WIDTH: u16 = 90;
@@ -188,13 +188,13 @@ fn task_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     for row in wrap(&one_line(&task.task, width * 3), width).into_iter().take(3) {
         lines.push(Line::from(row));
     }
-    for tool in task.tools.iter().rev().take(4).rev() {
+    for tool in task.tools().iter().rev().take(4).rev() {
         let (mark, style) = match tool.state {
             ToolState::Running => ("◌", Style::new().fg(Color::Cyan)),
             ToolState::Ok => ("·", dim),
             ToolState::Failed => ("✗", Style::new().fg(Color::Red)),
         };
-        let text = format!("{mark} {} {}", tool.tool, tool.summary);
+        let text = format!("{mark} {} {}", tool.name, tool.summary);
         lines.push(Line::from(Span::styled(one_line(&text, width.saturating_sub(1)), style)));
     }
     lines

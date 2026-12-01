@@ -40,6 +40,12 @@ pub(super) struct LookupRequest {
 pub(super) struct Shown {
     /// Who or what the turn answers, for the board.
     origin: String,
+    /// What the turn is about, for the board's flight (decision D127): its kind, the turn's id
+    /// (minted before it began, so its record carries the same), the activation, and the trace.
+    kind: crate::flight::FlightOrigin,
+    turn_id: String,
+    activation: Option<String>,
+    trace: Option<String>,
     /// None: as they happen, since the user asked. Some: held while the reply could still be
     /// `SKIP`, then as they happen; the flag says whether they began to go out (decision D101).
     gate: Option<Arc<AtomicBool>>,
@@ -48,8 +54,35 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    fn new(origin: impl Into<String>, gate: Option<Arc<AtomicBool>>) -> Shown {
-        Shown { origin: origin.into(), gate, first_text: Arc::default() }
+    fn new(origin: impl Into<String>, kind: crate::flight::FlightOrigin, gate: Option<Arc<AtomicBool>>) -> Shown {
+        Shown {
+            origin: origin.into(),
+            kind,
+            turn_id: new_turn_id(),
+            activation: None,
+            trace: None,
+            gate,
+            first_text: Arc::default(),
+        }
+    }
+
+    /// The same turn as part of `activation`'s work and of the trace `trace`.
+    fn of(mut self, activation: Option<String>, trace: Option<String>) -> Shown {
+        self.activation = activation;
+        self.trace = trace;
+        self
+    }
+
+    /// The board's flight for this turn, with the pulse that caused it as its id.
+    fn flight(&self, cause: &PulseId, model: &str) -> crate::flight::FlightMeta {
+        let mut meta = crate::flight::FlightMeta::new(crate::flight::Plane::Chat, cause.0.clone());
+        meta.origin = self.origin.clone();
+        meta.origin_kind = self.kind;
+        meta.model = model.to_string();
+        meta.turn_id = Some(self.turn_id.clone());
+        meta.activation_id = self.activation.clone();
+        meta.trace_id = self.trace.clone();
+        meta
     }
 
     fn open(&self) -> bool {
@@ -136,8 +169,8 @@ impl Module {
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (out, inspector, cause) = (self.out.clone(), self.inspector.clone(), cause.clone());
         let (shown, preempted) = (shown.clone(), self.preempted.clone());
-        let mut plane = crate::board_link::PlaneReporter::new(self.board.clone(), "chat", cause.0.clone())
-            .describe(shown.origin.clone(), agent.config.model.id.clone());
+        let mut plane =
+            crate::board_link::PlaneReporter::new(self.board.as_deref(), shown.flight(&cause, &agent.config.model.id));
         let forwarder = tokio::spawn(async move {
             let mut kept = Vec::new();
             let mut held = Vec::new();
@@ -381,7 +414,11 @@ impl Module {
         attach_status(&mut message, self.runtime_status());
         prompts.push(message);
 
-        let shown = Shown::new("the user", None);
+        // The user's turn begins a causal trace under its own id (decision D121): whatever it
+        // hands up, and whatever that starts, carries it. Minted now, so the board's flight and
+        // the turn's record name the same turn (decision D127).
+        let shown = Shown::new("the user", crate::flight::FlightOrigin::UserSay, None);
+        let shown = shown.clone().of(None, Some(shown.turn_id.clone()));
         let (mut added, seen) = self.run_turn(agent, prompts, &pulse, &shown).await;
         let ttft_ms = shown.ttft_ms(began);
         let action = strip_reply(&mut added);
@@ -403,9 +440,7 @@ impl Module {
             _ => None,
         });
         let focus = self.focus.lock().unwrap().clone();
-        // The user's turn begins a causal trace under its own id (decision D121): whatever it
-        // hands up, and whatever that starts, carries it.
-        let turn_id = new_turn_id();
+        let turn_id = shown.turn_id.clone();
         if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
             strip_tool_turns(&mut agent.messages);
             trim_history(&mut agent.messages, self.history);
@@ -541,7 +576,13 @@ impl Module {
             "chat-lookup-opening",
             &[("conversation", conversation.as_str()), ("status", &status), ("opening", request.opening.trim())],
         );
-        let shown = Shown::new(format!("a lookup for the user: {}", clip(&request.user_text, 80)), None);
+        let shown = Shown::new(
+            format!("a lookup for the user: {}", clip(&request.user_text, 80)),
+            crate::flight::FlightOrigin::ChatLookup,
+            None,
+        )
+        // A lookup is of the trace its turn began.
+        .of(None, Some(request.parent_turn_id.clone()));
         let (mut added, seen) = self.run_turn(lookup, vec![Message::user_text(opening)], &request.pulse, &shown).await;
         self.live.lookup.store(false, Ordering::SeqCst);
         let user_aborted = self.live.lookup_aborted.swap(false, Ordering::SeqCst);
@@ -576,6 +617,7 @@ impl Module {
             return;
         }
         let record = |reply_text: String, signals_fired: Vec<SignalFired>| TurnRecord {
+            turn_id: shown.turn_id.clone(),
             origin: "chatLookup".into(),
             parent_turn_id: Some(request.parent_turn_id.clone()),
             // A lookup is of the trace its turn began.
@@ -659,7 +701,12 @@ impl Module {
         let mut note =
             Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
         attach_status(&mut note, self.runtime_status());
-        let shown = Shown::new(format!("the Principal: {}", stimulus.headline), Some(Arc::default()));
+        let shown = Shown::new(
+            format!("the Principal: {}", stimulus.headline),
+            crate::flight::FlightOrigin::PrincipalStimulus,
+            Some(Arc::default()),
+        )
+        .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
         let (mut added, seen) = self.run_turn(agent, vec![note], &cause, &shown).await;
         // A marker means nothing here: what the Principal sent is the Principal's already.
         strip_reply(&mut added);
@@ -692,6 +739,7 @@ impl Module {
                 .unwrap_or_else(|| "unknown error".into());
             self.log_turn(
                 TurnRecord {
+                    turn_id: shown.turn_id.clone(),
                     origin: "principalStimulus".into(),
                     trace_id: stimulus.trace_id.clone(),
                     stimulus: Some(stimulus),
@@ -715,6 +763,7 @@ impl Module {
             || reply.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
         self.log_turn(
             TurnRecord {
+                turn_id: shown.turn_id.clone(),
                 origin: "principalStimulus".into(),
                 trace_id: stimulus.trace_id.clone(),
                 stimulus: Some(stimulus.clone()),

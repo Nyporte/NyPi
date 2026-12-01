@@ -161,8 +161,14 @@ async fn stop_work(remote: &Arc<remote::Remote>) {
     let _ = tokio::time::timeout(Duration::from_secs(30), handover.work_ended()).await;
 }
 
-/// The board stops with the hub: what it shows is the new hub's now.
-fn stop_board(paths: &Paths) {
+/// The board stops with the hub: what it shows is the new hub's now. The board this hub hosts
+/// (decision D127) is stopped in the process; a board of its own process, as before D127, by the
+/// pid its file names.
+fn stop_board(remote: &remote::Remote) {
+    if let Some(board) = &remote.board {
+        board.stop();
+    }
+    let paths = &remote.paths;
     let serving: Value = std::fs::read_to_string(paths.home.join("run").join("board.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -243,7 +249,7 @@ where
     // Told where the hub is now, they link to it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     remote.live.close_all();
-    stop_board(paths);
+    stop_board(remote);
     nypi_core::runtime::handing_over(&paths.home, false);
     let _ = standby::say(write, &Said::Released { epoch: next }).await;
     log(&format!("{} is the hub now, at epoch {next}; this machine is its node", peer.name));

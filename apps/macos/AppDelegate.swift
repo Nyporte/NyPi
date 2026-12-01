@@ -93,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        stream?.stop()
+        stopStream()
         client?.invalidate()
         hotKey?.unregister()
         home.removeAppStatus()
@@ -126,8 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         let board = home.board
         if board == nil { bootstrap() }
         if board != client?.address {
-            stream?.stop()
-            stream = nil
+            stopStream()
             client?.invalidate()
             client = board.map { BoardClient(address: $0) }
             nextStream = .distantPast
@@ -138,9 +137,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
                 self?.live(name, json)
             }, ended: { [weak self] in
                 self?.stream = nil
+                self?.notifier.streamEnded()
                 self?.nextStream = Date().addingTimeInterval(3)
             })
         }
+        // Only an open stream may say an item left the inbox.
+        if stream != nil { notifier.sweep() }
         if board == nil { waiting = Waiting() }
         refreshWindow()
         updateStatus()
@@ -153,9 +155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             updateStatus()
         case LiveEventName.chat:
             if let chat = liveBody(name, json) { notifier.chat(chat) }
+        case LiveEventName.chatTurns:
+            notifier.changed(json)
         default:
             break
         }
+    }
+
+    private func stopStream() {
+        stream?.stop()
+        stream = nil
+        notifier.streamEnded()
     }
 
     private func updateStatus() {
@@ -207,8 +217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
                 shown = .loading
             } else if !slowShown && Date().timeIntervalSince(loadingSince) > 20 {
                 slowShown = true
+                // The hub serves the board itself (decision D127): no board means no hub serving yet.
                 main.showLoading("Starting NyPi…",
-                                 detail: "The board has not started yet. Its log is \(home.root.path)/logs/board.log.")
+                                 detail: "The hub has not started serving the board yet. Its log is \(home.root.path)/logs/hub.log.")
             }
         }
     }
@@ -331,8 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
     }
 
     func reloadState() -> BoardAddress? {
-        stream?.stop()
-        stream = nil
+        stopStream()
         client?.invalidate()
         client = nil
         nextStream = .distantPast

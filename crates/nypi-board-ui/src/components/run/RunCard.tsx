@@ -89,9 +89,9 @@ export function ToolLine({ tool }: { tool: ToolLive }) {
 
 type RunCardProps = { process: Process; flight: PlaneLive | null; large?: boolean };
 
-/** Drawn again only when its process says something new or its flight moved: every snapshot of
- * the home screen brings new process objects with the same content. */
-export const RunCard = memo(RunCardView, (a, b) => a.flight === b.flight && a.large === b.large && JSON.stringify(a.process) === JSON.stringify(b.process));
+/** Drawn again only when its process says something new or its flight moved: the store keeps a
+ * process that did not change as the same object from one snapshot of the home screen to the next. */
+export const RunCard = memo(RunCardView);
 
 function RunCardView({ process, flight, large }: RunCardProps) {
   const [steering, setSteering] = useState(false);

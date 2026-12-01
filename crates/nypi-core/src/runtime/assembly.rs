@@ -891,19 +891,26 @@ impl Runtime {
         let handle = runtime.agent.handle();
         handle.steering.set_mode(runtime.settings.steering_mode);
         handle.follow_up.set_mode(runtime.settings.follow_up_mode);
+        // A board this process hosts hears of the runtime (decision D127); without one, nothing.
         let board = crate::board_link::BoardLink::start(crate::board_link::LinkParts {
-            socket: runtime.paths.board_socket(),
-            agent_name: runtime.settings.agent_name.clone(),
-            model: runtime.agent.config.model.reference(),
-            context_window: runtime.agent.config.model.context_window,
-            cwd: runtime.cwd.display().to_string(),
-            session_id: runtime.session_id(),
+            home: runtime.paths.home.clone(),
+            card: crate::board_link::RunCard {
+                front_end: runtime.input().channel().to_string(),
+                agent: runtime.settings.agent_name.clone(),
+                model: runtime.agent.config.model.reference(),
+                context_window: runtime.agent.config.model.context_window,
+                cwd: runtime.cwd.display().to_string(),
+                session_id: runtime.session_id(),
+                task: None,
+            },
             agent: runtime.agent.handle(),
             input: runtime.input(),
             inspector: runtime.inspector.clone(),
         });
-        runtime.bus.tap(board.clone());
-        runtime.board = Some(board);
+        if let Some(board) = &board {
+            runtime.bus.tap(board.clone());
+        }
+        runtime.board = board;
         runtime.agent.config.turn_hooks =
             Some(Arc::new(TurnPreparation { compactor: runtime.compactor(), run: runtime.turn_run.clone() }));
         runtime.refresh_system_prompt();

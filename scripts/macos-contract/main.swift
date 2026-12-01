@@ -69,7 +69,7 @@ for event in events {
     if name == LiveEventName.now { nows.append(body) } else { chats.append(body) }
 }
 
-// The inbox: every item read, by the board's key; a board that sends no key gets the same one.
+// The inbox: every item read, by the board's key only (decision D123): an item without one is not read.
 for now in nows {
     let items = now["inbox"] as? [[String: Any]] ?? []
     check(inboxEntries(now).count == items.count, "the app reads \(inboxEntries(now).count) of \(items.count) inbox items")
@@ -87,14 +87,7 @@ for now in nows {
         }
         var bare = item
         bare.removeValue(forKey: "key")
-        check(InboxEntry(bare)?.key == entry.key, "inbox \(kind) without its key: the app works out \(InboxEntry(bare)?.key ?? "nothing"), the board \(entry.key)")
-        if kind == "alert", let record = item["record"] {
-            // As a board before decision D123 sent it: its record under `key`.
-            var old = bare
-            old.removeValue(forKey: "record")
-            old["key"] = record
-            check(InboxEntry(old)?.key == entry.key, "an alert from an older board is keyed \(InboxEntry(old)?.key ?? "nothing"), not \(entry.key)")
-        }
+        check(InboxEntry(bare) == nil, "inbox \(kind) without its key is read anyway: the app must take the board's key only")
     }
     let devices = now["devices"] as? [[String: Any]] ?? []
     check(devices.allSatisfy { $0["connected"] is Bool }, "a device without `connected`: \(devices)")
@@ -105,6 +98,11 @@ for now in nows {
 for turn in examples("ChatTurn") {
     check(ChatTurnEntry(turn) != nil, "the app cannot read the turn \(turn)")
 }
+for event in events where event["event"] as? String == LiveEventName.chatTurns {
+    let turns = event["turns"] as? [Any] ?? []
+    check(!turns.isEmpty && changedTurns(event).count == turns.count, "the app reads \(changedTurns(event).count) of \(turns.count) turns of a chatTurns event")
+}
+check(events.contains { $0["event"] as? String == LiveEventName.chatTurns }, "the fixture has no chatTurns event")
 for chat in chats {
     let turns = chat["turns"] as? [Any] ?? []
     check(chatTurns(chat).count == turns.count, "the app reads \(chatTurns(chat).count) of \(turns.count) turns of a chat event")

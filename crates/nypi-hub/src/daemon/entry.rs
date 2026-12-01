@@ -1,8 +1,8 @@
 //! The hub at the entry (decision D94): its control connection to the relay, kept open with
 //! backoff, and the data connections the relay asks it for. A data connection of kind `link` is
 //! a machine's link, handed to `remote.rs` exactly as one that came straight over TCP: the
-//! pinned TLS runs inside it. One of kind `board` is a browser's request, handed to the board's
-//! public socket, where every request needs a browser session.
+//! pinned TLS runs inside it. One of kind `board` is a browser's request, handed in the process to
+//! the board the hub hosts (decision D127), which asks every such request for a browser session.
 
 use super::*;
 use crate::relay::{self, Control};
@@ -19,7 +19,6 @@ const SILENCE: Duration = Duration::from_secs(80);
 pub(crate) struct AtEntry {
     pub(crate) entry: Entry,
     pub(crate) remote: Arc<remote::Remote>,
-    pub(crate) board: PathBuf,
 }
 
 /// How often a hub that follows its settings looks at the entry they name.
@@ -29,7 +28,7 @@ const ENTRY_LOOK: Duration = if cfg!(test) { Duration::from_millis(100) } else {
 /// `follow` the settings; else whatever `settings.json` names now, so an entry saved later with
 /// `nypi hub up --entry` is taken without a restart. With no entry nothing is tried, and nothing
 /// is said: the hub is on the local network only.
-pub(crate) async fn follow(remote: Arc<remote::Remote>, board: PathBuf, entry: Option<String>, follow: bool) {
+pub(crate) async fn follow(remote: Arc<remote::Remote>, entry: Option<String>, follow: bool) {
     let now = |paths: &Paths| match follow {
         true => nypi_core::config::Settings::load(paths, &paths.home).ok().and_then(|settings| settings.entry()),
         false => entry.clone(),
@@ -46,7 +45,7 @@ pub(crate) async fn follow(remote: Arc<remote::Remote>, board: PathBuf, entry: O
         };
         match current.as_deref().and_then(Entry::parse) {
             Some(entry) => {
-                let at = Arc::new(AtEntry { entry, remote: remote.clone(), board: board.clone() });
+                let at = Arc::new(AtEntry { entry, remote: remote.clone() });
                 tokio::select! {
                     _ = keep(at) => {}
                     _ = changed => log("the entry changed; the hub registers at the one the settings name now"),
@@ -160,15 +159,18 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
 async fn open(at: &Arc<AtEntry>, id: &str, token: &str, kind: &str, from: String) -> std::io::Result<()> {
     let path = format!("{}{id}", relay::DATA_PATH);
     let (reader, writer) = ws::dial(&at.entry, &path, &[(relay::TOKEN_HEADER, token)]).await?;
-    let mut stream = ws::into_stream(reader, writer);
+    let stream = ws::into_stream(reader, writer);
     match kind {
         "link" => at.remote.take(stream, from, remote::Via::Relayed).await,
-        "board" => {
-            let mut board = UnixStream::connect(&at.board).await.map_err(|error| {
-                std::io::Error::new(error.kind(), "the board is not running, so browsers cannot reach it")
-            })?;
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut board).await;
-        }
+        "board" => match &at.remote.board {
+            Some(board) => board.serve_public(Box::new(stream)),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "this hub runs no board, so browsers cannot reach it",
+                ));
+            }
+        },
         _ => {}
     }
     Ok(())

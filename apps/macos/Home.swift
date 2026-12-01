@@ -1,5 +1,6 @@
 // What NyPi.app reads from, and writes to, the NyPi home (decision D103): what this Mac is
-// (`instance.json`), where the local board serves (`run/board.json`, `run/board.token`), whether
+// (`instance.json`), where the local board serves (`run/board.json`, `run/board.token`; the hub
+// serves the board in its own process, so the file names the hub's pid, decision D127), whether
 // the supervisor is doing its rounds (`run/supervisor.json`), whether an update is under way
 // (`run/update-pending.json`), and the app's own `run/app.json`, which tells `nypi` that the app
 // runs and shows desktop notices. Nothing here is a secret the app sends anywhere but to the board
@@ -82,7 +83,9 @@ struct NyPiHome {
         return .node(name: name, trust: instance["trust"] as? String ?? "", stopped: stopped)
     }
 
-    /// The board that serves now: its file names a live process and its token is there.
+    /// The board that serves now: its file names a live process (the hub that serves it) and its
+    /// token is there. A hub started again may serve on another port or with another token: the
+    /// file is read again each time, and a 401 makes the app read it again at once.
     var board: BoardAddress? {
         guard let serving = json(run.appendingPathComponent("board.json")),
               let port = serving["port"] as? Int, let pid = serving["pid"] as? Int, alive(pid),

@@ -458,18 +458,52 @@ impl TaskRecord {
         }
     }
 
-    /// Not finished, and its process is gone: the task was cut off. A task that waits for the
-    /// user or for a schedule has no process by design.
+    /// How the task stands now, its record read with whether its process lives, by `alive`
+    /// (decision D127): the one reading the board's views, the watchdog, and the resume share.
+    pub fn standing(&self, alive: impl Fn(u32) -> bool) -> Standing {
+        match self.state {
+            state if state.is_terminal() => Standing::Recorded(state),
+            // A task that waits for the user or for a schedule has no process by design.
+            state @ (TaskState::BlockedOnUser | TaskState::Waiting) => Standing::Recorded(state),
+            // No process named yet: as recorded.
+            state if self.pid == 0 => Standing::Recorded(state),
+            state if self.pid == std::process::id() || alive(self.pid) => match state {
+                TaskState::Running => Standing::Running,
+                state => Standing::Recorded(state),
+            },
+            _ => Standing::Interrupted,
+        }
+    }
+
+    /// Not finished, and its process is gone: the task was cut off.
     pub fn is_interrupted(&self) -> bool {
-        !self.state.is_terminal()
-            && !matches!(self.state, TaskState::BlockedOnUser | TaskState::Waiting)
-            && self.pid != std::process::id()
-            && !process_alive(self.pid)
+        self.standing(process_alive) == Standing::Interrupted
     }
 
     /// The run is over, with a result the user can judge: finished, or waiting for them.
     pub fn is_settled(&self) -> bool {
         self.state.is_terminal() || self.state == TaskState::BlockedOnUser
+    }
+}
+
+/// How a task stands now (`TaskRecord::standing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Its run is under way in a process that lives.
+    Running,
+    /// Not finished, and its process is gone.
+    Interrupted,
+    /// As its record says: planned, blocked on the user, waiting, stalled, or finished.
+    Recorded(TaskState),
+}
+
+impl Standing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Standing::Running => "running",
+            Standing::Interrupted => "interrupted",
+            Standing::Recorded(state) => state.label(),
+        }
     }
 }
 
@@ -880,6 +914,33 @@ mod tests {
             })
             .unwrap();
         task
+    }
+
+    /// Decision D127: how a task stands is read one way for every view: a run of a live process
+    /// is running, a task whose process is gone is interrupted, one that waits by design or names
+    /// no process is as recorded, and this process's own tasks live.
+    #[test]
+    fn a_tasks_standing_is_read_one_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().join("ledger.jsonl"));
+        let gone = created(&ledger, 999_999);
+        let own = created(&ledger, std::process::id());
+        let none = created(&ledger, 0);
+        let blocked = created(&ledger, 999_999);
+        for (task, state) in
+            [(&gone, TaskState::Running), (&own, TaskState::Running), (&blocked, TaskState::BlockedOnUser)]
+        {
+            ledger.append(&LedgerEvent::State { task: task.clone(), at: now(), state, note: String::new() }).unwrap();
+        }
+        let tasks = ledger.load();
+        let dead = |_: u32| false;
+        assert_eq!(tasks[&gone].standing(dead), Standing::Interrupted);
+        assert!(tasks[&gone].is_interrupted());
+        assert_eq!(tasks[&gone].standing(|_| true), Standing::Running);
+        assert_eq!(tasks[&own].standing(dead), Standing::Running, "this process's own run lives");
+        assert_eq!(tasks[&none].standing(dead), Standing::Recorded(TaskState::Planned), "no process named yet");
+        assert_eq!(tasks[&blocked].standing(dead), Standing::Recorded(TaskState::BlockedOnUser));
+        assert_eq!(Standing::Interrupted.label(), "interrupted");
     }
 
     #[test]

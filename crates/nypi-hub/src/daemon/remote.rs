@@ -149,6 +149,8 @@ pub(crate) struct Remote {
     /// standby copy may take over a relayed link.
     pub(crate) relay_kbps: std::sync::atomic::AtomicU64,
     acceptor: tokio_rustls::TlsAcceptor,
+    /// The board this hub hosts (decision D127): the entry's browsers go to it, and a move stops it.
+    pub(crate) board: Option<Arc<dyn crate::board_host::HostedBoard>>,
 }
 
 impl Remote {
@@ -159,10 +161,11 @@ impl Remote {
         live: Arc<LivePeers>,
         directions: Arc<crate::direct::Directions>,
         handover: Arc<super::Handover>,
+        board: Option<Arc<dyn crate::board_host::HostedBoard>>,
     ) -> std::io::Result<Arc<Remote>> {
         let acceptor = Identity::load_or_create(&paths.hub_key())?.acceptor()?;
         let relay_kbps = std::sync::atomic::AtomicU64::new(0);
-        Ok(Arc::new(Remote { paths, primary, nodes, live, directions, handover, relay_kbps, acceptor }))
+        Ok(Arc::new(Remote { paths, primary, nodes, live, directions, handover, relay_kbps, acceptor, board }))
     }
 
     /// Take one machine's connection, from `from`, that came `via`: its handshake, then `peer`.

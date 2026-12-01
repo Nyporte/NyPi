@@ -42,6 +42,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private let defaults = UserDefaults.standard
     /// The keys of inbox items already notified, kept across launches so a restart says nothing twice.
     private var notified: Set<String>
+    /// When a snapshot of the stream now open first lacked a notified item. An item is forgotten
+    /// (and its banner taken away) only once it has stayed out of the inbox for `goneAfter` on one
+    /// live stream: a snapshot made while the hub was still reading its stores, or a reconnect,
+    /// must not make every item that waits on the user be posted again.
+    private var missingSince: [String: Date] = [:]
+    static let goneAfter: TimeInterval = 10
     /// The conversation's turns seen since the stream started; None until the first look.
     private var seenTurns: Set<String>?
 
@@ -77,6 +83,26 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// A new stream: its first look at the conversation is a baseline, not news.
     func streamStarted() {
         seenTurns = nil
+        missingSince = [:]
+    }
+
+    /// The stream stopped (dropped, or the board moved): what it last lacked is not known to be
+    /// gone, so nothing is forgotten until a stream says so again.
+    func streamEnded() {
+        missingSince = [:]
+    }
+
+    /// While a stream is open: forget the items that have stayed out of its inbox long enough.
+    /// The board sends the home screen again when it changes, so a quiet stream still says it.
+    func sweep() {
+        let now = Date()
+        let gone = Set(missingSince.filter { now.timeIntervalSince($0.value) >= Notifier.goneAfter }.keys)
+        guard !gone.isEmpty else { return }
+        // Answered elsewhere: its banner goes, and it is forgotten.
+        center?.removeDeliveredNotifications(withIdentifiers: Array(gone))
+        for key in gone { missingSince.removeValue(forKey: key) }
+        notified.subtract(gone)
+        defaults.set(Array(notified), forKey: "notifiedInbox")
     }
 
     // MARK: What the live stream says
@@ -112,20 +138,28 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 continue
             }
         }
-        // Answered elsewhere: its banner goes, and it is forgotten.
-        let gone = notified.subtracting(current)
-        if !gone.isEmpty {
-            center?.removeDeliveredNotifications(withIdentifiers: Array(gone))
-        }
-        notified = current
+        // Out of this snapshot: perhaps answered, perhaps not yet read again (`sweep` decides).
+        let now = Date()
+        for key in notified.subtracting(current) where missingSince[key] == nil { missingSince[key] = now }
+        for key in current { missingSince.removeValue(forKey: key) }
         defaults.set(Array(notified), forKey: "notifiedInbox")
+        sweep()
         return waiting
     }
 
-    /// The conversation (`chat` event): a banner for each new reply Lucia gave on her own (a
+    /// The whole conversation (`chat` event): a banner for each new reply Lucia gave on her own (a
     /// stimulus from the Principal: a settled task's report, a reminder, an alert).
     func chat(_ view: [String: Any]) {
-        let turns = chatTurns(view)
+        turns(chatTurns(view))
+    }
+
+    /// Turns added or changed since (`chatTurns` event, decision D127): the same, by turn id, so a
+    /// turn that changed is not news again.
+    func changed(_ event: [String: Any]) {
+        turns(changedTurns(event))
+    }
+
+    private func turns(_ turns: [ChatTurnEntry]) {
         guard var seen = seenTurns else {
             seenTurns = Set(turns.map(\.id))
             return

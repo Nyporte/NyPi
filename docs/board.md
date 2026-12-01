@@ -226,26 +226,20 @@ modules. The state of each module is read fresh from the linked processes, the s
 heartbeats, the settings, the stores, and the last day of the audit log.
 
 **What only exists inside a running process** (the current step, the reply being generated, a pending approval, the
-steering queue, context usage, a retry wait, MCP connection state) is published by that process:
+steering queue, context usage, a retry wait) is published directly in process (decision D127):
 
-- The board service listens on `~/.nypi/run/board.sock` (owner-only, Inspector-protected, like the bridge socket).
-- Every NyPi process with a runtime (terminal, TUI, RPC, Telegram, print runs, native specialists) has a **board
-  link**: when the socket exists it connects and announces itself (pid, front end, agent, session, cwd); when it does
-  not, the link does nothing.
-- The link sends a **snapshot** on connect and then **events**: the runtime's existing events (agent events,
-  pulses, retry and compaction notices, alerts), plus state changes the runtime already tracks (task started and
-  settled, approval waiting and answered, queue changes, context usage after each turn).
-- Streamed reply deltas are sent only while a board client is viewing that process (the board tells the link).
-- **Non-interference**: the link is a bounded channel drained by its own task. A full channel drops events and
-  counts the drops; the agent never waits on the board. No board, no cost beyond one failed connect at start and a
-  retry every 30 s.
-- **Actions** travel back on the same socket: approve or deny a pending approval, stop the run, steer it with a
-  message, acknowledge an alert. Each is an explicit user action recorded in the audit log, routed into the
-  mechanisms that already exist (the approval desk, the abort handle, the steering queue). Tasks of a dead process
-  are resumed or cancelled through the ledger, as `nypi tasks` does.
-
-The board is a long-lived service (`nypi board`, with a launchd script like the Telegram bridge's), so it is there
-when processes start. It keeps a bounded in-memory index of recent activity, rebuilt from disk at start.
+- When `nypi hub run` starts with `board.enabled`, it hosts `nypi-board` inside its own process on a dedicated Tokio
+  runtime (`nypi_board::host`, implementing `nypi_hub::board_host::HostedBoard`) so heavy board reads never contend
+  with the hub's agent loop. Standalone `nypi board` stays available as a read-only/settings recovery fallback when no
+  hub is running.
+- Every runtime in the hub reports live flights (`FlightTracker` + `FlightMeta` carrying explicit `turn_id`, `task_id`,
+  `activation_id`, `trace_id`, `origin_kind`, and `brief`), pending approvals, and log commits directly to the home's
+  in-process `Desk` (`board_link.rs`), with no `board.sock` Unix socket.
+- **Non-interference**: reports ride a bounded in-process channel (`try_send`, drops counted); the agent never waits on
+  the board.
+- **Actions** run directly in process against the `Desk`'s `RunControl` (approve/deny, stop, steer, `interruptTool`) and
+  `board_host::Voice` (`say`/`typing` straight into `PrimaryStream`, never counted as somebody reading). Tasks of a dead
+  process are resumed or cancelled through the ledger, as `nypi tasks` does.
 
 **The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`, `/api/principal`,
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
@@ -279,9 +273,9 @@ works in temporary homes of its own and never shows on the board.
 
 - Served on the LAN behind a token, as decided for D55 (HttpOnly cookie after a one-time link); `--local` for this
   Mac only.
-- Through the entry (decision D94): a phone opens the user's own entry (`https://nypi.example.com` here; without one,
+- Through the entry (decision D94, D127): a phone opens the user's own entry (`https://nypi.example.com` here; without one,
   decision D97, the board is on the LAN only); the relay passes the request to the hub,
-  and the hub to the board's public socket (`run/board-public.sock`), where the local token is never taken. A browser
+  and the hub hands the stream straight in process to the hosted board (`HostedBoard::serve_public`), where the local token is never taken. A browser
   without a session sees only a page asking to be admitted, with a six-digit code; the user is asked wherever join
   requests go and admits it (always as their own) or refuses it; admitted, the page goes on by itself and keeps a
   session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`) whose hash is in the register of peers. The live stream works

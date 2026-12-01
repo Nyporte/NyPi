@@ -55,17 +55,22 @@ export async function hello(): Promise<void> {
 export async function act(action: Action, opts: { quiet?: boolean; silent?: boolean; done?: string } = {}): Promise<ActionResult> {
   const board = useBoard.getState();
   if (!board.csrf) await hello();
-  let result = await post(action);
-  // A stale CSRF value (the board restarted): learn the new one and send the action again, once.
-  if (!result.ok && result.message.startsWith("Reload")) {
+  let [result, status] = await post(action);
+  // A stale CSRF value (the board started again): the board answers 403, whatever its words. Learn
+  // the new value and send the action again, once.
+  if (status === CSRF_REFUSED) {
     await hello();
-    result = await post(action);
+    [result] = await post(action);
   }
   if (!opts.silent && (!opts.quiet || !result.ok)) board.toast(result.ok, result.ok && opts.done ? opts.done : result.message || (result.ok ? "Done" : "That did not work"));
   return result;
 }
 
-async function post(action: Action): Promise<ActionResult> {
+/** The status the board refuses an action with when its CSRF value is not the board's now. */
+const CSRF_REFUSED = 403;
+
+/** Send an action once: what the board said, and its HTTP status (0 when it did not answer). */
+async function post(action: Action): Promise<[ActionResult, number]> {
   const abort = new AbortController();
   const timer = window.setTimeout(() => abort.abort(), ACTION_MS);
   try {
@@ -78,10 +83,11 @@ async function post(action: Action): Promise<ActionResult> {
     });
     if (response.status === 401) void confirmLocked();
     const body = (await response.json().catch(() => null)) as Partial<ActionResult> | null;
-    return { ...body, ok: !!body?.ok && response.ok, message: body?.message ?? (response.ok ? "" : `${response.status} ${response.statusText}`) } as ActionResult;
+    const result = { ...body, ok: !!body?.ok && response.ok, message: body?.message ?? (response.ok ? "" : `${response.status} ${response.statusText}`) } as ActionResult;
+    return [result, response.status];
   } catch (error) {
     const why = abort.signal.aborted ? `no answer in ${ACTION_MS / 1000} s` : error instanceof Error ? error.message : String(error);
-    return { ok: false, message: `The board did not answer: ${why}` };
+    return [{ ok: false, message: `The board did not answer: ${why}` }, 0];
   } finally {
     window.clearTimeout(timer);
   }

@@ -104,15 +104,3 @@ describe("withoutFrontMatter", () => {
     expect(withoutFrontMatter("# No front matter\n---\nrule")).toBe("# No front matter\n---\nrule");
   });
 });
-
-describe("shareByJson", () => {
-  it("keeps what did not change as the same objects", async () => {
-    const { shareByJson } = await import("./share");
-    const a = [{ k: 1 }, { k: 2 }];
-    expect(shareByJson(a, [{ k: 1 }, { k: 2 }])).toBe(a);
-    const grown = shareByJson(a, [{ k: 1 }, { k: 2 }, { k: 3 }]);
-    expect(grown).not.toBe(a);
-    expect(grown[0]).toBe(a[0]);
-    expect(grown[1]).toBe(a[1]);
-  });
-});

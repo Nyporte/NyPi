@@ -1,6 +1,6 @@
-//! Browsers that come through the entry (decision D94). The hub hands them to the board on
-//! `run/board-public.sock`, where the local token is never taken: a request needs a browser
-//! session the user admitted. A browser without one that only looks (`GET`, `HEAD`) gets a page
+//! Browsers that come through the entry (decision D94). The hub hands them to the board it hosts
+//! in the process (decision D127), where the local token is never taken: a request needs a
+//! browser session the user admitted. A browser without one that only looks (`GET`, `HEAD`) gets a page
 //! with a button and nothing more: no join request, no notice, so monitors, link previews, and
 //! crawlers cost nothing (decision D104). The button (`POST /pair`) opens a request, within the
 //! same limits as machines', and sets the pending session's cookie (`HttpOnly`, `Secure`,
@@ -42,10 +42,10 @@ pub fn admitted(paths: &Paths, key: &str) -> bool {
     Peers::open(paths).get(key).is_some_and(|peer| peer.kind == PeerKind::Browser)
 }
 
-/// The key of the request's admitted session, or None.
-pub fn session(board: &Board, request: &Request<Incoming>) -> Option<String> {
-    let key = pairing::session_key(&cookie(request, SESSION_COOKIE)?);
-    admitted(&board.paths, &key).then_some(key)
+/// The key of the session the request names, admitted or not: the board looks it up off its
+/// async threads (`admitted` reads the register of peers).
+pub fn session_key(request: &Request<Incoming>) -> Option<String> {
+    Some(pairing::session_key(&cookie(request, SESSION_COOKIE)?))
 }
 
 fn header_text(request: &Request<Incoming>, name: impl header::AsHeaderName) -> String {
@@ -312,7 +312,7 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
         store.set(&nypi_vault::secrets::Handle::parse("cred://gate/key").unwrap(), SECRET).unwrap();
-        let board = crate::Board::new(paths, crate::Host::bare(), "0123456789abcdef0123456789abcdef".into());
+        let board = crate::Board::new(paths, crate::Host::bare(), "0123456789abcdef0123456789abcdef".into(), None);
         let reason = format!("<script>alert('x')</script> & {SECRET}");
         let response = reason_page(&board, StatusCode::CONFLICT, "Not admitted", &reason);
         assert_eq!(response.status(), StatusCode::CONFLICT);

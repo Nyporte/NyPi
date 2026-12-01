@@ -7,11 +7,13 @@ use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     ActivityRow, DeviceCard, InboxItem, StoryStep, TaskDetail, TaskNode, TaskRef, Today, Tone, Upcoming, VaultNote,
 };
-use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
-use nypi_core::schedule::{Schedule, Trigger, next_daily, parse_time};
+use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
+use nypi_core::read_model::audit::{AlertNote, AuditScan, Note};
+use nypi_core::schedule::{Schedule, parse_time};
 use serde_json::Value;
 
-use super::hub::{Approval, argument_summary};
+use super::hub::Approval;
+use nypi_core::flight::argument_summary;
 
 /// Tool output kept in a story step; the evidence view has the rest.
 const OUTPUT_LIMIT: usize = 20_000;
@@ -28,18 +30,15 @@ fn pulse_kind(record: &Value) -> &str {
     record["payload"]["payload"]["kind"].as_str().unwrap_or_default()
 }
 
-/// The workers' day so far (the last 24 hours of audit records): what they did and how it went.
-/// What any plane spent is not counted here: `today_across` takes it from the read model.
-pub fn today(day: &[&Value]) -> Today {
+/// The day so far as the read model's scan of the audit log has it (decision D127): what the
+/// workers did and how it went, from the same records every view reads. What any plane spent is
+/// not counted here: `today_across` takes it from the read model's economics.
+pub fn today(day: &AuditScan) -> Today {
     let mut today = Today::default();
-    for record in day {
-        let payload = &record["payload"];
-        if record["source"] == "agent" && payload["type"] == "message_end" && payload["message"]["role"] == "assistant"
-        {
-            today.errors += u32::from(payload["message"]["stopReason"] == "error");
-        }
-        match pulse_kind(record) {
-            "runSettled" => match payload["payload"]["status"]["kind"].as_str().unwrap_or_default() {
+    today.errors += day.calls.iter().filter(|call| call.error).count() as u32;
+    for pulse in &day.pulse_notes {
+        match pulse.kind.as_str() {
+            "runSettled" => match pulse.settled.as_deref().unwrap_or_default() {
                 "done" => today.done += 1,
                 "blocked" => today.blocked += 1,
                 "failed" => today.failed += 1,
@@ -47,33 +46,32 @@ pub fn today(day: &[&Value]) -> Today {
             },
             "toolFinished" => {
                 today.tool_calls += 1;
-                if payload["payload"]["isError"] == true {
+                if pulse.is_error {
                     today.tool_failures += 1;
                     today.errors += 1;
                 }
             }
             _ => {}
         }
-        if record["source"] == "harness" {
-            match payload["retry"]["type"].as_str() {
-                Some("auto_retry_start") if payload["retry"]["attempt"] == 1 => today.retries += 1,
-                Some("auto_retry_end") if payload["retry"]["success"] == true => today.retries_recovered += 1,
-                _ => {}
-            }
+    }
+    for note in day.harness.iter().filter(|note| note.plane == "worker") {
+        match &note.note {
+            Note::Retry { attempt: 1, .. } => today.retries += 1,
+            Note::RetryEnd { success: true, .. } => today.retries_recovered += 1,
+            _ => {}
         }
     }
     today
 }
 
-/// The day so far across the three planes (decision D107): the workers' audit records of the
-/// last 24 hours (`day`) for what they did, chat's failed reads, and what every plane spent in
+/// The day so far across the three planes (decision D107): the read model's scan of the last 24
+/// hours (`day`) for what the workers did, chat's failed reads, and what every plane spent in
 /// those hours and the seven days before, as the read model counts it (decision D121), so the
 /// strip and `inspect_system` say the same.
 pub fn today_across(
     reads: &nypi_core::read_model::ReadCache,
     paths: &nypi_core::config::Paths,
-    day: &[&Value],
-    week: &nypi_core::read_model::Economics,
+    day: &AuditScan,
     now: DateTime<Utc>,
 ) -> Today {
     use nypi_core::read_model::{Economics, Plane};
@@ -96,6 +94,8 @@ pub fn today_across(
     today.worker_cost = spent.plane(Plane::Worker).usage.cost;
     today.cost = total.cost;
     today.cache_hit_pct = total.cache_hit_pct();
+    let now_ms = now.timestamp_millis();
+    let week = Economics::over(reads, paths, now_ms - 8 * 86_400_000, now_ms - 86_400_000);
     today.cost_week_average = week.total.usage.cost / 7.0;
     today
 }
@@ -104,7 +104,7 @@ pub fn today_across(
 pub fn inbox(
     approvals: &[Approval],
     tasks: &BTreeMap<TaskId, TaskRecord>,
-    day: &[&Value],
+    alerts: &[AlertNote],
     acknowledged: &HashSet<String>,
     alive: impl Fn(u32) -> bool,
 ) -> Vec<InboxItem> {
@@ -125,21 +125,19 @@ pub fn inbox(
     tasks.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
     for task in tasks {
         let task_ref = TaskRef { id: task.id.0.clone(), goal: task.title() };
-        let item = match task.state {
-            TaskState::BlockedOnUser => Some(InboxItem::Blocked {
+        let item = match task.standing(&alive) {
+            Standing::Recorded(TaskState::BlockedOnUser) => Some(InboxItem::Blocked {
                 task: task_ref,
                 question: task.note.clone(),
                 since: task.heartbeat_at.clone(),
             }),
-            TaskState::Stalled => Some(InboxItem::Stuck {
+            Standing::Recorded(TaskState::Stalled) => Some(InboxItem::Stuck {
                 task: task_ref,
                 state: "stalled".into(),
                 note: task.note.clone(),
                 since: task.heartbeat_at.clone(),
             }),
-            // A task waiting on a schedule has no process by design.
-            TaskState::Waiting => None,
-            state if !state.is_terminal() && task.pid != 0 && !alive(task.pid) => Some(InboxItem::Stuck {
+            Standing::Interrupted => Some(InboxItem::Stuck {
                 task: task_ref,
                 state: "interrupted".into(),
                 note: "Its process ended before the task did.".into(),
@@ -153,13 +151,16 @@ pub fn inbox(
     }
     // The same alert raised again shows once, at its newest.
     let mut seen = HashSet::new();
-    for record in day.iter().rev() {
-        let Some((level, message, at)) = alert(record) else { continue };
-        if level == "notice" || !seen.insert(message.to_string()) {
+    for alert in alerts.iter().rev() {
+        if alert.level == "notice" || !seen.insert(alert.message.as_str()) {
             continue;
         }
-        let key = record_key(record);
-        let item = InboxItem::Alert { record: key, level, message: message.into(), since: at.into() };
+        let item = InboxItem::Alert {
+            record: alert.key.clone(),
+            level: alert.level.clone(),
+            message: alert.message.clone(),
+            since: alert.since.clone(),
+        };
         if !acknowledged.contains(&item.key()) {
             items.push(item);
         }
@@ -179,25 +180,12 @@ fn alert(record: &Value) -> Option<(String, &str, &str)> {
     Some((level, alert["message"].as_str()?, at))
 }
 
-fn record_key(record: &Value) -> String {
-    format!("{}:{}", record["session"].as_str().unwrap_or_default(), record["seq"])
-}
-
 /// The next firings, soonest first. Conditions have no time; they are listed after.
 pub fn upcoming(schedules: &[Schedule], now: DateTime<Utc>, limit: usize) -> Vec<Upcoming> {
     let mut timed = Vec::new();
     let mut waiting = Vec::new();
     for schedule in schedules {
-        let since = schedule.last_fired.as_deref().unwrap_or(&schedule.created);
-        let since = parse_time(since).unwrap_or(now);
-        let next = match &schedule.trigger {
-            Trigger::At { at } => parse_time(at),
-            Trigger::Every { minutes } => Some(since + chrono::Duration::minutes(*minutes as i64)),
-            Trigger::Daily { time, weekdays } => {
-                next_daily(since.max(now - chrono::Duration::minutes(1)), time, weekdays)
-            }
-            Trigger::FileChanged { .. } | Trigger::Command { .. } => None,
-        };
+        let next = schedule.next_fire(now);
         let label = format!("{} — {}", schedule.trigger.describe(), schedule.action.text());
         match next {
             Some(at) => timed.push((at, label)),
@@ -206,7 +194,7 @@ pub fn upcoming(schedules: &[Schedule], now: DateTime<Utc>, limit: usize) -> Vec
     }
     timed.sort();
     let mut list: Vec<Upcoming> =
-        timed.into_iter().map(|(at, label)| Upcoming { at: at.max(now).to_rfc3339(), label }).collect();
+        timed.into_iter().map(|(at, label)| Upcoming { at: at.to_rfc3339(), label }).collect();
     list.extend(waiting);
     list.truncate(limit);
     list
@@ -227,10 +215,9 @@ pub fn graph(
     let recent = |task: &TaskRecord| {
         parse_time(&task.heartbeat_at).is_some_and(|at| (now - at).num_minutes() < GRAPH_RECENT_MINUTES)
     };
-    let shown = |task: &TaskRecord| match task.state {
-        TaskState::Waiting | TaskState::BlockedOnUser => true,
-        state if state.is_terminal() => recent(task),
-        _ => alive(task.pid) || recent(task),
+    let shown = |task: &TaskRecord| match task.standing(&alive) {
+        Standing::Running | Standing::Recorded(TaskState::Waiting | TaskState::BlockedOnUser) => true,
+        _ => recent(task),
     };
     let folder = |path: &std::path::Path| {
         path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
@@ -238,7 +225,7 @@ pub fn graph(
     let node = |task: &TaskRecord, depth: u32| TaskNode {
         id: task.id.0.clone(),
         goal: task.title(),
-        state: task.state.label().to_string(),
+        state: task.standing(&alive).label().to_string(),
         depth,
         place: match &task.remote {
             Some(remote) => format!("{} on {}", folder(std::path::Path::new(&remote.folder)), remote.device),
@@ -501,12 +488,9 @@ pub fn activity(
     rows
 }
 
+/// How a task stands now, as every view of the board says it (`TaskRecord::standing`).
 fn task_state(task: &TaskRecord, alive: impl Fn(u32) -> bool) -> String {
-    let has_no_process_by_design = matches!(task.state, TaskState::BlockedOnUser | TaskState::Waiting);
-    if !task.state.is_terminal() && !has_no_process_by_design && task.pid != 0 && !alive(task.pid) {
-        return "interrupted".into();
-    }
-    task.state.label().into()
+    task.standing(alive).label().into()
 }
 
 fn capitalize(text: &str) -> String {
@@ -1125,17 +1109,13 @@ mod tests {
         let mut running = task("t2", TaskState::Running, None, "s1");
         running.pid = 999_999;
         tasks.insert(TaskId("t2".into()), running);
-        let alert = |seq, message: &str| {
-            record(
-                seq,
-                "2026-11-05T10:00:00+00:00",
-                "alert",
-                json!({ "level": "warning", "message": message, "at": "x" }),
-                None,
-            )
+        let alert = |seq: u32, message: &str| AlertNote {
+            key: format!("s1:{seq}"),
+            level: "warning".into(),
+            message: message.into(),
+            since: "x".into(),
         };
-        let records = [alert(1, "disk"), alert(2, "disk"), alert(3, "network")];
-        let day: Vec<&Value> = records.iter().collect();
+        let day = [alert(1, "disk"), alert(2, "disk"), alert(3, "network")];
         let items = inbox(&[], &tasks, &day, &HashSet::new(), |_| false);
         let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
         let (t1, t2) = (&tasks[&TaskId("t1".into())].heartbeat_at, &tasks[&TaskId("t2".into())].heartbeat_at);

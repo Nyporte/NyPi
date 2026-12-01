@@ -21,6 +21,7 @@ use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
 use nypi_core::principal::{self, ActivationEvent, Decision, DecisionJournal};
 use nypi_vault::secrets::SecretScrubber;
 
+use nypi_core::read_model::traces::Store;
 use nypi_core::read_model::{Inputs, ReadCache};
 
 /// Turns `/api/chat` sends at most.
@@ -340,61 +341,76 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
 /// Every activation, newest first: its course from the index, its decision from the journal.
 /// One the index left running whose process is gone is `stopped`: it went with the process.
 fn activation_rows(paths: &Paths) -> Vec<ActivationRow> {
-    let live = principal::saved_status(paths).map(|saved| saved.status);
-    let alive = |id: &str| {
-        live.as_ref().is_some_and(|status| {
-            status.active.iter().chain(&status.suspended).chain(&status.queued).any(|view| view.id == id)
-        })
-    };
+    let lines = principal::activation_index(paths);
+    let decisions = DecisionJournal::new(paths).load();
+    let alive = alive_activations(paths);
     let mut rows: BTreeMap<String, ActivationRow> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for line in principal::activation_index(paths).iter() {
+    for line in lines.iter() {
         let row = rows.entry(line.id.clone()).or_insert_with(|| {
             order.push(line.id.clone());
             ActivationRow { id: line.id.clone(), created: line.at.clone(), ..Default::default() }
         });
-        if let Some(priority) = line.priority {
-            row.priority = priority.label().into();
-        }
-        if !line.kind.is_empty() {
-            row.kind = line.kind.clone();
-        }
-        if !line.topic.is_empty() {
-            row.topic = line.topic.clone();
-        }
-        row.state = match line.state.as_str() {
-            "created" => "queued",
-            "started" | "resumed" => "active",
-            other => other,
-        }
-        .to_string();
-        if matches!(line.state.as_str(), "finished" | "joined") {
-            row.finished = Some(line.at.clone());
-            row.summary = line.summary.clone();
-        }
+        take_line(row, line);
     }
-    for decision in DecisionJournal::new(paths).load() {
+    for decision in decisions {
         if let Some(row) = rows.get_mut(&decision.activation_id) {
-            row.summary = decision.summary;
-            row.tokens = decision.tokens;
-            row.cost = decision.cost;
-            row.tasks = decision.tasks_touched;
-            row.goals = decision.goals_touched;
-            row.stimulated_chat = decision.stimulated_chat;
-            row.disposition = decision.disposition;
+            take_decision(row, decision);
         }
     }
-    order
-        .into_iter()
-        .rev()
-        .filter_map(|id| rows.remove(&id))
-        .map(|mut row| {
-            if matches!(row.state.as_str(), "queued" | "active" | "suspended") && !alive(&row.id) {
-                row.state = "stopped".into();
-            }
-            row
+    order.into_iter().rev().filter_map(|id| rows.remove(&id)).map(|row| stopped_unless_alive(row, &alive)).collect()
+}
+
+/// The activations the Principal's process says it holds now (running, set aside, or queued).
+fn alive_activations(paths: &Paths) -> std::collections::HashSet<String> {
+    principal::saved_status(paths)
+        .map(|saved| {
+            let status = saved.status;
+            status.active.iter().chain(&status.suspended).chain(&status.queued).map(|view| view.id.clone()).collect()
         })
-        .collect()
+        .unwrap_or_default()
+}
+
+/// What one line of the activations' index says of its activation.
+fn take_line(row: &mut ActivationRow, line: &principal::ActivationLine) {
+    if let Some(priority) = line.priority {
+        row.priority = priority.label().into();
+    }
+    if !line.kind.is_empty() {
+        row.kind = line.kind.clone();
+    }
+    if !line.topic.is_empty() {
+        row.topic = line.topic.clone();
+    }
+    row.state = match line.state.as_str() {
+        "created" => "queued",
+        "started" | "resumed" => "active",
+        other => other,
+    }
+    .to_string();
+    if matches!(line.state.as_str(), "finished" | "joined") {
+        row.finished = Some(line.at.clone());
+        row.summary = line.summary.clone();
+    }
+}
+
+/// What the Principal's decision says of its activation.
+fn take_decision(row: &mut ActivationRow, decision: nypi_core::principal::Decision) {
+    row.summary = decision.summary;
+    row.tokens = decision.tokens;
+    row.cost = decision.cost;
+    row.tasks = decision.tasks_touched;
+    row.goals = decision.goals_touched;
+    row.stimulated_chat = decision.stimulated_chat;
+    row.disposition = decision.disposition;
+}
+
+/// An activation the index leaves under way whose process no longer holds it was stopped.
+fn stopped_unless_alive(mut row: ActivationRow, alive: &std::collections::HashSet<String>) -> ActivationRow {
+    if matches!(row.state.as_str(), "queued" | "active" | "suspended") && !alive.contains(&row.id) {
+        row.state = "stopped".into();
+    }
+    row
 }
 
 /// `/api/principal`.
@@ -416,13 +432,30 @@ pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, output: &str) -
     }
 }
 
-/// `/api/activation/:id`.
+/// `/api/activation/:id`, read once through the read model (decision D127).
 pub fn activation_detail(paths: &Paths, id: &str) -> Option<ActivationDetail> {
-    let events = principal::read_activation(paths, id);
-    if events.is_empty() {
-        return None;
+    let now = chrono::Utc::now().timestamp_millis();
+    let store = Store::open(paths, now, now);
+    activation_detail_in(&store, id)
+}
+
+/// An activation's detail from what `store` holds: its row from the index's and the journal's
+/// lines of that activation alone, and its story from its log as the store read it once. A
+/// trace's detail asks this of every activation in it without reading the logs again.
+pub fn activation_detail_in(store: &Store, id: &str) -> Option<ActivationDetail> {
+    let act = store.act(id)?;
+    let mut row = ActivationRow { id: id.to_string(), ..Default::default() };
+    for line in store.lines.iter().filter(|line| line.id == id) {
+        if row.created.is_empty() {
+            row.created = line.at.clone();
+        }
+        take_line(&mut row, line);
     }
-    let row = activation_rows(paths).into_iter().find(|row| row.id == id).unwrap_or_default();
+    for decision in store.decisions.iter().filter(|decision| decision.activation_id == id) {
+        take_decision(&mut row, decision.clone());
+    }
+    let row = stopped_unless_alive(row, &store.alive);
+    let events = act.events.clone();
     let mut detail = ActivationDetail { row, ..Default::default() };
     for event in events {
         let step = match event {

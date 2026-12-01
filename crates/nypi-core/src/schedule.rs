@@ -203,6 +203,26 @@ impl Schedule {
     pub fn is_one_shot(&self) -> bool {
         matches!(self.trigger, Trigger::At { .. }) || (self.trigger.is_condition() && !self.repeat)
     }
+
+    /// When it fires next as the scheduler sees it (decision D127, the one reading the board and
+    /// the scheduler share): one that is due fires on the scheduler's next round, so never before
+    /// `now`. None for a condition (`FileChanged`, `Command`), which has no time, and for one that
+    /// is over.
+    pub fn next_fire(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.finished {
+            return None;
+        }
+        let since = parse_time(self.last_fired.as_deref().unwrap_or(&self.created)).unwrap_or(now);
+        let next = match &self.trigger {
+            Trigger::At { at } => parse_time(at),
+            Trigger::Every { minutes } => Some(since + chrono::Duration::minutes(*minutes as i64)),
+            Trigger::Daily { time, weekdays } => {
+                next_daily(since.max(now - chrono::Duration::minutes(1)), time, weekdays)
+            }
+            Trigger::FileChanged { .. } | Trigger::Command { .. } => None,
+        };
+        next.map(|at| at.max(now))
+    }
 }
 
 /// A schedule that is due now.
@@ -633,6 +653,28 @@ mod tests {
         assert!(store.get(&at).unwrap().finished, "a one-shot is done once it fired");
         assert_eq!(store.active().len(), 1);
         assert!(store.due(later, &mut checked).await.is_empty(), "a repeating timer waits a full interval again");
+    }
+
+    /// Decision D127: when a schedule fires next is read one way, by the board and the scheduler
+    /// alike: never before now, from its last firing, and nothing for a condition or one done.
+    #[test]
+    fn next_fire_is_read_one_way_for_every_view() {
+        let (dir, store) = store();
+        let notify = |t: &str| Action::Notify { text: t.into() };
+        let every = store.add(Trigger::Every { minutes: 60 }, notify("stretch"), "user", dir.path(), false).unwrap();
+        let file = store.add(Trigger::FileChanged { path: "x".into() }, notify("x"), "user", dir.path(), true).unwrap();
+        let now = Utc::now();
+        let every = store.get(&every).unwrap();
+        let next = every.next_fire(now).unwrap();
+        assert!(next > now + chrono::Duration::minutes(59) && next <= now + chrono::Duration::minutes(60));
+        assert_eq!(
+            every.next_fire(now + chrono::Duration::hours(3)),
+            Some(now + chrono::Duration::hours(3)),
+            "due now"
+        );
+        assert_eq!(store.get(&file).unwrap().next_fire(now), None, "a condition has no time");
+        let done = Schedule { finished: true, ..every };
+        assert_eq!(done.next_fire(now), None);
     }
 
     #[test]

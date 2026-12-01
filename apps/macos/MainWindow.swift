@@ -260,9 +260,10 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        // A cookie the board no longer takes (its token was made again, or the board started on
-        // another port): through the link once more, with the token and port `run/` holds now. The
-        // address this window kept is what the board refused, so it is not tried again.
+        // A cookie the board no longer takes (its token was made again, or the hub that serves it
+        // started again on another port): through the link once more, with the token and port
+        // `run/` holds now. The address this window kept is what the board refused, so it is not
+        // tried again.
         if navigationResponse.isForMainFrame, (navigationResponse.response as? HTTPURLResponse)?.statusCode == 401,
            Date().timeIntervalSince(lastRetry) > 10, let url = navigationResponse.response.url {
             lastRetry = Date()

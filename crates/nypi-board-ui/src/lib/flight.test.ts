@@ -1,7 +1,7 @@
 // The seq rule of PlaneLive::take_delta and take_tool: a piece not above the flight's seq is already in it.
 import { describe, expect, it } from "vitest";
 import { TAIL_CHARS, type PlaneLive, type ToolLive } from "@/api/types";
-import { acceptSnapshot, isFlying, isGap, takeDelta, takeTool, toolTally } from "./flight";
+import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool, toolTally } from "./flight";
 
 const live = (over: Partial<PlaneLive> = {}): PlaneLive => ({
   plane: "chat",
@@ -17,6 +17,8 @@ const live = (over: Partial<PlaneLive> = {}): PlaneLive => ({
   text: "",
   tools: [],
   seq: 3,
+  originKind: "userSay",
+  brief: false,
   ...over,
 });
 const tool = (callId: string, status: string): ToolLive => ({ callId, name: "bash", summary: "ls", status, durationMs: null, outputTail: "" });
@@ -68,6 +70,21 @@ describe("snapshots", () => {
     expect(acceptSnapshot(live({ seq: 8 }), live({ seq: 8 }))).toBe(true);
     expect(acceptSnapshot(live({ seq: 8 }), live({ id: "p2", seq: 1 }))).toBe(true);
     expect(acceptSnapshot(null, live())).toBe(true);
+  });
+  it("never takes a brief of the flight held, but starts one it does not hold", () => {
+    const brief = live({ seq: 0, brief: true, text: "" });
+    expect(acceptSnapshot(live({ seq: 0 }), brief)).toBe(false);
+    expect(acceptSnapshot(live({ seq: 8, text: "Hel" }), brief)).toBe(false);
+    expect(acceptSnapshot(live({ id: "p0" }), brief)).toBe(true);
+  });
+  it("tells a fresher flight by the board's `brief`, not by what it lacks", () => {
+    // A whole flight that has only just begun looks like a brief but is not one.
+    const begun = live({ seq: 0, at: "", text: "" });
+    const brief = live({ seq: 0, at: "", text: "", brief: true });
+    expect(isFresher(brief, live({ seq: 3, text: "Hel" }))).toBe(false);
+    expect(isFresher(begun, brief)).toBe(true);
+    expect(isFresher(live({ seq: 2 }), live({ seq: 3 }))).toBe(false);
+    expect(isFresher(live({ seq: 4 }), live({ seq: 3 }))).toBe(true);
   });
   it("treats an idle flight as none", () => {
     expect(isFlying(live({ step: "idle" }))).toBe(false);

@@ -29,13 +29,14 @@ type Props = { principal: Principal | null; live: PlaneLive | null; large?: bool
 export const PrincipalCard = memo(function PrincipalCard({ principal, live, large }: Props) {
   const flying = isFlying(live);
   const active = principal?.active ?? null;
-  const id = (flying ? live!.id : null) ?? active?.id ?? null;
+  // A Principal's flight is one activation; older boards named it only by the flight's id.
+  const id = (flying ? (live!.activationId ?? live!.id) : null) ?? active?.id ?? null;
   const busy = flying || !!active;
   const suspended = principal?.suspended ?? [];
   const queued = principal?.queued ?? [];
   const running = flying ? live!.tools.filter((t) => t.status === "running") : [];
   const done = flying ? live!.tools.filter((t) => t.status !== "running").slice(-3) : [];
-  const title = active?.topic || (flying ? live!.origin.replace(/^the Principal:\s*/, "") : "") || (busy ? "Deciding" : "Between activations");
+  const title = active?.topic || (flying ? live!.origin : "") || (busy ? "Deciding" : "Between activations");
   const model = shortModel((flying && live!.model) || principal?.model || "");
 
   return (

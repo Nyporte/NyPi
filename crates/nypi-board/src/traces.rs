@@ -8,15 +8,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{ChatTurn, PlaneLive, SpanPayload, TraceDetail, TraceList, TraceSpan, TraceSummary};
+use nypi_board_proto::{ChatTurn, OriginKind, PlaneLive, SpanPayload, TraceDetail, TraceList, TraceSpan, TraceSummary};
 use nypi_core::config::{Paths, Settings};
-use nypi_core::ledger::{self, TaskRecord, TaskState};
+use nypi_core::ledger::{self, Standing, TaskRecord, TaskState};
 use nypi_core::principal::ActivationEvent;
 pub(super) use nypi_core::read_model::audit::ms_of;
 use nypi_core::read_model::audit::{AuditScan, HarnessNote, Note};
 use nypi_core::read_model::traces::{Act, Graph, Node, Store, Work, assign, turn_end, turn_start};
 use nypi_core::read_model::{ReadCache, Usage};
-use serde_json::Value;
 
 /// A trace longer than this from start to end is `slow`.
 const SLOW_MS: i64 = 30_000;
@@ -83,19 +82,66 @@ pub fn list(reads: &ReadCache, paths: &Paths, _settings: &Settings, ask: &TraceQ
     let cutoff = now - i64::from(ask.hours.clamp(1, 24 * 90)) * 3_600_000;
     let store = Store::open(paths, now, cutoff);
     let audit = reads.audit_scan(&paths.audit(), now, cutoff);
-    let built = Built::new(reads, &store, &audit, &[], cutoff, live, false);
+    let unread = nypi_vault::secrets::SecretScrubber::default();
+    let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
     let mut traces: Vec<(TraceSummary, String)> = built
         .traces()
         .into_iter()
         .filter(|trace| trace.end >= cutoff)
         .map(|trace| (trace.summary, trace.text))
         .collect();
-    traces.extend(built.live_traces().into_iter().map(|trace| (trace.summary, trace.text)));
+    // A turn whose record is written already is its trace; the flight still ending adds nothing.
+    let stored: HashSet<String> = traces.iter().map(|(summary, _)| summary.id.clone()).collect();
+    traces.extend(
+        built
+            .live_traces()
+            .into_iter()
+            .filter(|trace| !stored.contains(&trace.summary.id))
+            .map(|trace| (trace.summary, trace.text)),
+    );
     traces.retain(|(summary, text)| ask.admits(summary, text));
     traces.sort_by(|a, b| b.0.started_at.cmp(&a.0.started_at));
     let total = traces.len() as u32;
     traces.truncate(ask.limit.max(1));
     TraceList { traces: traces.into_iter().map(|(summary, _)| summary).collect(), total }
+}
+
+/// The summaries of the traces that `ids` (turns, activations, tasks) are in, and of the turn in
+/// flight, as `list` gives them over `hours` (decision D127): what the trace feed reads when a
+/// plane says which records it wrote, instead of every trace of the window.
+pub fn summaries_of(
+    reads: &ReadCache,
+    paths: &Paths,
+    hours: u32,
+    ids: &HashSet<String>,
+    live: &[PlaneLive],
+) -> Vec<TraceSummary> {
+    let now = Utc::now().timestamp_millis();
+    let cutoff = now - i64::from(hours.clamp(1, 24 * 90)) * 3_600_000;
+    let store = Store::open(paths, now, cutoff);
+    let audit = reads.audit_scan(&paths.audit(), now, cutoff);
+    let unread = nypi_vault::secrets::SecretScrubber::default();
+    let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
+    let mut roots: Vec<Node> = Vec::new();
+    for id in ids {
+        if let Some(node) = store.node_of(id) {
+            let root = store.root_of(&node);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    let mut summaries: Vec<TraceSummary> = roots
+        .iter()
+        .filter_map(|root| built.trace(root))
+        .filter(|trace| trace.end >= cutoff)
+        .map(|trace| trace.summary)
+        .collect();
+    let stored: HashSet<String> = summaries.iter().map(|summary| summary.id.clone()).collect();
+    summaries.extend(
+        built.live_traces().into_iter().map(|trace| trace.summary).filter(|summary| !stored.contains(&summary.id)),
+    );
+    summaries
 }
 
 /// `/api/trace/:id`: the trace `id` names, or the one a turn, activation, or task of it is in.
@@ -105,6 +151,7 @@ pub fn detail(
     _settings: &Settings,
     id: &str,
     live: &[PlaneLive],
+    secrets: &nypi_vault::secrets::SecretScrubber,
 ) -> Option<TraceDetail> {
     let now = Utc::now().timestamp_millis();
     let floor = now - DETAIL_DAYS * 86_400_000;
@@ -120,13 +167,9 @@ pub fn detail(
         nypi_core::read_model::audit::parse,
     );
     let audit = nypi_core::read_model::audit::scan(&records, from);
-    let built = Built::new(reads, &store, &audit, &records, from, live, true);
-    if let Some(trace) = built.live_traces().into_iter().find(|trace| trace.summary.id == id) {
-        return Some(TraceDetail { summary: trace.summary, spans: trace.spans });
-    }
-    let node = store.node_of(id)?;
-    let root = store.root_of(&node);
-    let trace = built.trace(&root)?;
+    let built = Built::new(reads, &store, &audit, secrets, from, live, true);
+    let stored = store.node_of(id).and_then(|node| built.trace(&store.root_of(&node)));
+    let trace = stored.or_else(|| built.live_traces().into_iter().find(|trace| trace.summary.id == id))?;
     Some(TraceDetail { summary: trace.summary, spans: trace.spans })
 }
 
@@ -200,8 +243,8 @@ struct Built<'s, 'p> {
     reads: &'s ReadCache,
     store: &'s Store<'p>,
     audit: &'s AuditScan,
-    /// The audit records themselves, for the tasks' stories; empty for a list.
-    records: &'s [Value],
+    /// The secrets as the store read when the answer began, for the tasks' stories.
+    secrets: &'s nypi_vault::secrets::SecretScrubber,
     work: HashMap<String, Work>,
     graph: Graph,
     full: bool,
@@ -218,32 +261,27 @@ impl<'s, 'p> Built<'s, 'p> {
         reads: &'s ReadCache,
         store: &'s Store<'p>,
         audit: &'s AuditScan,
-        records: &'s [Value],
+        secrets: &'s nypi_vault::secrets::SecretScrubber,
         cutoff: i64,
         live: &[PlaneLive],
         full: bool,
     ) -> Self {
         let graph = Graph::new(store, cutoff);
         let work = assign(audit, &store.tasks);
+        let workers = live.iter().filter(|flight| flight.plane == "worker");
         let mut flying_calls = HashSet::new();
-        for flight in live.iter().filter(|flight| flight.plane == "worker") {
+        let mut flying_tasks = HashSet::new();
+        // A run's flight names its task (decision D127): nothing is matched by its tool calls.
+        for flight in workers {
             flying_calls
                 .extend(flight.tools.iter().filter(|tool| tool.status == "running").map(|tool| tool.call_id.clone()));
-        }
-        let mut flying_tasks = HashSet::new();
-        for flight in live.iter().filter(|flight| flight.plane == "worker") {
-            let calls: HashSet<&str> = flight.tools.iter().map(|tool| tool.call_id.as_str()).collect();
-            for (task, done) in &work {
-                if done.tools.iter().any(|&index| calls.contains(audit.tools[index].call_id.as_str())) {
-                    flying_tasks.insert(task.clone());
-                }
-            }
+            flying_tasks.extend(flight.task_id.clone());
         }
         Built {
             reads,
             store,
             audit,
-            records,
+            secrets,
             work,
             graph,
             full,
@@ -267,25 +305,19 @@ impl<'s, 'p> Built<'s, 'p> {
             && (self.store.alive.contains(&act.id) || self.live_of("principal").is_some_and(|live| live.id == act.id))
     }
 
-    fn task_running(&self, task: &TaskRecord) -> bool {
-        if self.flying_tasks.contains(&task.id.0) {
-            return true;
-        }
-        matches!(task.state, TaskState::Running | TaskState::Planned)
-            && task.pid != 0
-            && ledger::process_alive(task.pid)
-    }
-
+    /// How a task's span stands, from the one reading every view shares (`TaskRecord::standing`,
+    /// decision D127), with a run in flight counted as running whatever the ledger says yet.
     fn task_status(&self, task: &TaskRecord) -> &'static str {
-        if self.task_running(task) {
+        if self.flying_tasks.contains(&task.id.0) {
             return "running";
         }
-        match task.state {
-            TaskState::Done => "ok",
-            TaskState::Failed | TaskState::Stalled => "error",
-            TaskState::BlockedOnUser | TaskState::Waiting => "waiting",
-            // Its process ended before it did.
-            TaskState::Cancelled | TaskState::Running | TaskState::Planned => "cancelled",
+        match task.standing(ledger::process_alive) {
+            Standing::Running => "running",
+            Standing::Interrupted => "interrupted",
+            Standing::Recorded(TaskState::Done) => "ok",
+            Standing::Recorded(TaskState::Failed | TaskState::Stalled) => "error",
+            Standing::Recorded(TaskState::BlockedOnUser | TaskState::Waiting | TaskState::Planned) => "waiting",
+            Standing::Recorded(TaskState::Cancelled | TaskState::Running) => "cancelled",
         }
     }
 
@@ -461,7 +493,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let mut steps = Vec::new();
         let mut cursor = start;
         for (n, call) in turn.tool_calls.iter().enumerate() {
-            let summary = nypi_core::board_link::argument_summary(&call.arguments);
+            let summary = nypi_core::flight::argument_summary(&call.arguments);
             let label = if summary.is_empty() {
                 call.name.clone()
             } else {
@@ -556,7 +588,7 @@ impl<'s, 'p> Built<'s, 'p> {
         span.is_error = act.error;
         set_usage(&mut span, &act.usage);
         span.ref_id = Some(act.id.clone());
-        let detail = self.full.then(|| super::planes::activation_detail(self.store.paths, &act.id)).flatten();
+        let detail = self.full.then(|| super::planes::activation_detail_in(self.store, &act.id)).flatten();
         if let Some(detail) = &detail {
             span.detail = SpanPayload::Principal {
                 priority: act.priority.clone(),
@@ -638,7 +670,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 ActivationEvent::ToolResult { at, tool, call_id, arguments, output, duration_ms, is_error } => {
                     let at = ms_of(at).unwrap_or(act.created);
                     let start = at - *duration_ms as i64;
-                    let summary = nypi_core::board_link::argument_summary(arguments);
+                    let summary = nypi_core::flight::argument_summary(arguments);
                     let label =
                         if summary.is_empty() { tool.clone() } else { format!("{tool}: {}", one_line(&summary, 80)) };
                     let mut span =
@@ -748,7 +780,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let mut steps = Vec::new();
         for &index in &work.tools {
             let tool = &self.audit.tools[index];
-            let summary = nypi_core::board_link::argument_summary(&tool.arguments);
+            let summary = nypi_core::flight::argument_summary(&tool.arguments);
             let label = if summary.is_empty() {
                 tool.name.clone()
             } else {
@@ -857,20 +889,10 @@ impl<'s, 'p> Built<'s, 'p> {
         (Draft { start, end, span }, steps)
     }
 
-    /// The task's whole story, as `/api/task/:id` tells it.
+    /// The task's whole story, as `/api/task/:id` tells it: the same view, kept in the board's
+    /// `ReadCache` for each state of what it is read from (decision D127), not built again here.
     fn story(&self, task: &TaskRecord) -> Option<nypi_board_proto::TaskDetail> {
-        let mut detail =
-            super::records::task_detail(&self.store.tasks, &task.id.0, self.records, ledger::process_alive)?;
-        // The board scrubs the whole answer as it sends it.
-        super::planes::task_extras(
-            self.reads,
-            self.store.paths,
-            task,
-            &mut detail,
-            &nypi_vault::secrets::SecretScrubber::default(),
-            &mut nypi_core::read_model::Inputs::default(),
-        );
-        Some(detail)
+        super::web::kept_story(self.reads, self.store.paths, &task.id.0, self.secrets)
     }
 
     fn harness_span(&self, note: &HarnessNote, id: &str, parent: &str, depth: u32) -> Option<Draft> {
@@ -1060,11 +1082,18 @@ impl<'s, 'p> Built<'s, 'p> {
 
     /// Chat's turn under way for the user, not in the log yet: a trace of its own.
     fn live_traces(&self) -> Vec<Trace> {
-        let Some(live) = self.live_of("chat").filter(|live| live.origin == "the user") else { return Vec::new() };
-        let id: String = format!("live-{}", live.id)
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
+        let Some(live) = self.live_of("chat").filter(|live| live.origin_kind == OriginKind::UserSay) else {
+            return Vec::new();
+        };
+        // Under the trace id its turn's record will carry (decision D127), so the trace in flight
+        // becomes the settled one in place; a flight of a board before D127 has none.
+        let id: String = match &live.trace_id {
+            Some(trace) => trace.clone(),
+            None => format!("live-{}", live.id),
+        }
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
         let start = ms_of(&live.started_at).unwrap_or(self.store.now);
         let mut span = self.span(format!("live:{}", live.id), None, 0, "chat", "turn", "Chat turn in progress".into());
         span.status = "running".into();
@@ -1099,6 +1128,7 @@ fn set_usage(span: &mut TraceSpan, usage: &Usage) {
 /// A NyPi home in a temporary folder, written line by line as the planes write their logs.
 #[cfg(test)]
 pub(super) mod fixture {
+    use serde_json::Value;
     use std::io::Write;
 
     use nypi_core::principal::{self, Settled, Trigger};
@@ -1471,7 +1501,15 @@ mod tests {
         let trace = &list.traces[0];
         assert_eq!((trace.id.as_str(), trace.origin.as_str()), ("c-1", "user"));
         assert_eq!(trace.turn_ids, ["c-1", "c-1l", "c-2"]);
-        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-1l", &[]).unwrap();
+        let detail = detail(
+            &ReadCache::new(),
+            &home.paths,
+            &settings(),
+            "c-1l",
+            &[],
+            &nypi_vault::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1l").as_deref(), Some("turn:c-1"));
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1l"));
@@ -1502,7 +1540,15 @@ mod tests {
         assert_eq!(trace.cache_hit_pct, Some(trace.cache_read_tokens as f64 * 100.0 / prompt));
         assert!((trace.total_cost - (0.001 + 0.01 + 0.02 + 0.005 + 0.004 + 0.0005)).abs() < 1e-9);
 
-        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-1", &[]).unwrap();
+        let detail = detail(
+            &ReadCache::new(),
+            &home.paths,
+            &settings(),
+            "c-1",
+            &[],
+            &nypi_vault::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1"), None);
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1"));
@@ -1539,7 +1585,20 @@ mod tests {
         );
         assert_eq!(detail.summary.span_count as usize, detail.spans.len());
         // Asked by any id in it, the same trace.
-        assert_eq!(super::detail(&ReadCache::new(), &home.paths, &settings(), "t-2", &[]).unwrap().summary.id, "c-1");
+        assert_eq!(
+            super::detail(
+                &ReadCache::new(),
+                &home.paths,
+                &settings(),
+                "t-2",
+                &[],
+                &nypi_vault::secrets::SecretScrubber::default()
+            )
+            .unwrap()
+            .summary
+            .id,
+            "c-1"
+        );
 
         // `?turn=` finds the trace a turn is in, and each turn carries its trace.
         let found = super::list(&ReadCache::new(), &home.paths, &settings(), &query("turn=c-2"), &[]);
@@ -1562,7 +1621,7 @@ mod tests {
             json!({ "event": "assistantTurn", "at": home.ago(85), "thinking": "", "text": "ok", "toolCalls": [], "stopReason": "stop" }),
             json!({ "event": "finished", "at": home.ago(80), "summary": "done", "tokens": 50, "cost": 0.03 }),
         ];
-        home.activation_lines("a-old", &lines.iter().map(Value::to_string).collect::<Vec<_>>());
+        home.activation_lines("a-old", &lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>());
         home.decision(json!({ "seq": 1, "activationId": "a-old", "at": home.ago(80), "triggerKind": "schedulePrompt",
             "summary": "done", "tokens": 50, "cost": 0.03 }));
         assert_eq!(principal::read_activation(&home.paths, "a-old").len(), 4, "every old line parses");
@@ -1574,7 +1633,15 @@ mod tests {
         assert_eq!((by_id("c-old").origin.as_str(), by_id("c-old").total_cost), ("user", 0.1));
         let old = by_id("a-old");
         assert_eq!((old.origin.as_str(), old.total_cost, old.cache_hit_pct), ("schedule", 0.03, None));
-        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "a-old", &[]).unwrap();
+        let detail = detail(
+            &ReadCache::new(),
+            &home.paths,
+            &settings(),
+            "a-old",
+            &[],
+            &nypi_vault::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         assert_eq!(span(&detail, "act:a-old").duration_ms, 10_000);
     }
 
@@ -1609,7 +1676,15 @@ mod tests {
             "stimulus": { "activation": "a-d0", "kind": "result", "headline": "Look it up", "mustConvey": ["The answer"] },
             "replyText": "The answer" }));
 
-        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-3", &[]).unwrap();
+        let detail = detail(
+            &ReadCache::new(),
+            &home.paths,
+            &settings(),
+            "c-3",
+            &[],
+            &nypi_vault::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         let delivery = span(&detail, "delivery:c-4");
         assert_eq!((delivery.kind.as_str(), delivery.parent_id.as_deref()), ("delivery", Some("task:t-3")));
         assert_eq!(delivery.ref_id.as_deref(), Some("c-4"));
@@ -1696,7 +1771,17 @@ mod tests {
         assert_eq!((cut.traces.len(), cut.total), (2, 4));
         // Only what is within the hours asked for.
         assert!(ids("hours=1").contains(&"a-s".to_string()));
-        assert!(detail(&ReadCache::new(), &home.paths, &settings(), "a-none", &[]).is_none());
+        assert!(
+            detail(
+                &ReadCache::new(),
+                &home.paths,
+                &settings(),
+                "a-none",
+                &[],
+                &nypi_vault::secrets::SecretScrubber::default()
+            )
+            .is_none()
+        );
     }
 
     /// A running task between commands is waiting on its model: that shows as a row of its own,
@@ -1722,6 +1807,7 @@ mod tests {
             plane: "worker".into(),
             id: "process-2".into(),
             step: "Thinking".into(),
+            task_id: Some("t-think".into()),
             tools: vec![nypi_board_proto::ToolLive {
                 call_id: "w-1".into(),
                 name: "ls".into(),
@@ -1730,7 +1816,15 @@ mod tests {
             }],
             ..Default::default()
         }];
-        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "t-think", &flights).unwrap();
+        let detail = detail(
+            &ReadCache::new(),
+            &home.paths,
+            &settings(),
+            "t-think",
+            &flights,
+            &nypi_vault::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         assert_eq!(span(&detail, "task:t-think").status, "running");
         assert_eq!(span(&detail, "task:t-think/tool:w-1").status, "ok");
         let now = span(&detail, "task:t-think/now");
@@ -1778,6 +1872,7 @@ mod tests {
                 plane: "worker".into(),
                 id: "process-1".into(),
                 step: "Calling bash".into(),
+                task_id: Some("t-run".into()),
                 tools: vec![nypi_board_proto::ToolLive {
                     call_id: "w-run".into(),
                     name: "bash".into(),
@@ -1791,6 +1886,7 @@ mod tests {
                 id: "p-chat".into(),
                 step: "Writing".into(),
                 origin: "the user".into(),
+                origin_kind: nypi_board_proto::OriginKind::UserSay,
                 started_at: home.ago(2),
                 ..Default::default()
             },
@@ -1799,7 +1895,15 @@ mod tests {
         let trace = list.traces.iter().find(|trace| trace.id == "c-5").unwrap();
         assert_eq!((trace.status.as_str(), trace.ended_at.as_ref()), ("running", None));
         assert!(trace.duration_ms >= 60_000);
-        let detail = detail(&ReadCache::new(), &home.paths, &settings(), "c-5", &flights).unwrap();
+        let detail = detail(
+            &ReadCache::new(),
+            &home.paths,
+            &settings(),
+            "c-5",
+            &flights,
+            &nypi_vault::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         assert_eq!(span(&detail, "act:a-run").status, "running");
         assert_eq!(span(&detail, "task:t-run").status, "running");
         assert_eq!(span(&detail, "task:t-run/tool:w-run").status, "running");
@@ -1815,7 +1919,17 @@ mod tests {
         // Chat's turn for the user, not logged yet, is a trace of its own.
         let live = list.traces.iter().find(|trace| trace.id == "live-p-chat").expect("the turn in flight");
         assert_eq!((live.status.as_str(), live.origin.as_str()), ("running", "user"));
-        assert!(super::detail(&ReadCache::new(), &home.paths, &settings(), "live-p-chat", &flights).is_some());
+        assert!(
+            super::detail(
+                &ReadCache::new(),
+                &home.paths,
+                &settings(),
+                "live-p-chat",
+                &flights,
+                &nypi_vault::secrets::SecretScrubber::default()
+            )
+            .is_some()
+        );
         assert!(list.traces.iter().filter(|trace| trace.status == "running").count() == 2);
     }
 
@@ -1856,9 +1970,13 @@ mod tests {
             ],
         );
         let reads = ReadCache::new();
-        let first = detail(&reads, &home.paths, &settings(), "t-a", &[]).unwrap();
+        let first =
+            detail(&reads, &home.paths, &settings(), "t-a", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         assert!(first.spans.iter().any(|span| span.kind == "activation" && span.ref_id.as_deref() == Some("a-batch")));
-        let second = detail(&reads, &home.paths, &settings(), "t-b", &[]).unwrap();
+        let second =
+            detail(&reads, &home.paths, &settings(), "t-b", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         assert_eq!(second.summary.id, "t-b", "a trace of its own");
         assert!(!second.spans.iter().any(|span| span.kind == "activation"));
         let review = second.spans.iter().find(|span| span.kind == "review").expect("where it was reviewed");

@@ -77,13 +77,28 @@ describe("cutAt and the handover", () => {
     expect(cutAt("a😀b", 2)).toBe("a");
   });
 
-  it("lets a reply's record go on from where its stream left off, until that is over", () => {
-    noteShown("Hello there, this is");
-    expect(takeHandover("Hello there, this is the whole reply.")).toBe(20);
-    expect(takeHandover("Hello there, this is the whole reply.")).toBe(20);
-    endHandover();
-    expect(takeHandover("Hello there, this is the whole reply.")).toBeNull();
-    noteShown("Something else");
-    expect(takeHandover("Hello there")).toBeNull();
+  it("lets a turn's record go on from where its reply's stream left off, until that is over", () => {
+    noteShown("turn-1", "Hello there, this is");
+    expect(takeHandover("turn-1", "Hello there, this is the whole reply.")).toBe(20);
+    expect(takeHandover("turn-1", "Hello there, this is the whole reply.")).toBe(20);
+    endHandover("turn-1");
+    expect(takeHandover("turn-1", "Hello there, this is the whole reply.")).toBeNull();
+    noteShown("turn-2", "Something else");
+    expect(takeHandover("turn-2", "Hello there")).toBeNull();
+  });
+
+  it("hands over by the turn's id, not by time or by which reply wrote last", () => {
+    // A reply and its lookup written one after the other: each record takes its own.
+    noteShown("turn-a", "The reply so");
+    noteShown("turn-b", "The lookup so");
+    expect(takeHandover("turn-a", "The reply so far, whole.")).toBe(12);
+    expect(takeHandover("turn-b", "The lookup so far, whole.")).toBe(13);
+    // Another turn with the same words takes nothing.
+    expect(takeHandover("turn-c", "The reply so far, whole.")).toBeNull();
+    // A flight that names no turn (a board before D127) hands nothing over.
+    noteShown(undefined, "The reply so");
+    expect(takeHandover("", "The reply so far, whole.")).toBeNull();
+    endHandover("turn-a");
+    endHandover("turn-b");
   });
 });

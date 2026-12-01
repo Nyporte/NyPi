@@ -59,9 +59,19 @@ describe("the golden contract fixture (decision D123)", () => {
     const [chat] = one("chat");
     takeLive(chat);
     expect(useBoard.getState().chat?.turns.map((t) => t.turnId)).toEqual(chat.chat.turns.map((t) => t.turnId));
+    // Turns that changed since come one by one and are put in by id.
+    const [turns] = one("chatTurns");
+    takeLive(turns);
+    const ids = new Set(chat.chat.turns.map((t) => t.turnId));
+    for (const t of turns.turns) ids.add(t.turnId);
+    expect(useBoard.getState().chat?.turns.map((t) => t.turnId)).toEqual([...ids]);
+    for (const t of turns.turns) expect(useBoard.getState().chat?.turns.find((held) => held.turnId === t.turnId)).toBe(t);
 
     // A flight: whole, then a piece, a tool call, and its end.
-    const [plane] = one("plane");
+    const planes = one("plane");
+    const [plane] = planes;
+    expect(plane.live).toMatchObject({ plane: "chat", originKind: "userSay", brief: false });
+    expect(plane.live.turnId).toBeTruthy();
     takeLive(plane);
     expect(useBoard.getState().chatLive?.id).toBe(plane.live.id);
     const [delta] = one("planeDelta");
@@ -73,7 +83,26 @@ describe("the golden contract fixture (decision D123)", () => {
     const [end] = one("planeEnd");
     takeLive(end);
     expect(useBoard.getState().chatLive).toBeNull();
+    // Its turn has no record yet: the reply stays as it stood, and goes when the record comes.
     expect(useBoard.getState().chatSettling.map((l) => l.text)).toEqual([plane.live.text + delta.text]);
+    takeLive({ event: "chatTurns", turns: [{ ...turns.turns[0], turnId: plane.live.turnId! }] });
+    expect(useBoard.getState().chatSettling).toEqual([]);
+
+    // Every kind of flight the fixture holds names what it answers by kind, never by its words.
+    const kinds = new Set(planes.map((p) => p.live.originKind));
+    for (const kind of ["userSay", "chatLookup", "principalStimulus", "activation", "task"] as const) expect(kinds.has(kind)).toBe(true);
+    // A worker's flight goes in under its run, with its task.
+    const worker = planes.find((p) => p.live.plane === "worker")!;
+    takeLive(worker);
+    expect(useBoard.getState().workers[worker.live.id]?.taskId).toBe(worker.live.taskId);
+    // The Principal's, by its activation; a brief of the same flight leaves it as it is.
+    const principal = planes.find((p) => p.live.plane === "principal" && !p.live.brief)!;
+    takeLive(principal);
+    const held = useBoard.getState().principalLive;
+    expect(held?.activationId).toBe(principal.live.activationId);
+    const named = planes.find((p) => p.live.brief)!;
+    takeLive({ event: "plane", live: { ...named.live, id: principal.live.id } });
+    expect(useBoard.getState().principalLive).toBe(held);
 
     // Changed traces go into the index by id and by turn; a resync asks for the list again.
     const [changed, resync] = one("traces");
@@ -89,7 +118,7 @@ describe("the golden contract fixture (decision D123)", () => {
 
     // The events only a page of its own takes leave the store as it was.
     const before = useBoard.getState();
-    for (const e of [...one("task"), ...one("activation"), ...one("delta")]) takeLive(e);
+    for (const e of [...one("task"), ...one("activation")]) takeLive(e);
     expect(useBoard.getState()).toBe(before);
   });
 

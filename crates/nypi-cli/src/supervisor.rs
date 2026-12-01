@@ -1,7 +1,7 @@
 //! The supervisor (principle B6, decisions D60, D64, D93): `nypi supervisor` is a small process
 //! with no model and no session that keeps running whatever this machine is. Every round it
-//! reads `instance.json`: on the hub it keeps the daemon (`nypi hub run`) and the board there,
-//! starting one that is not running, killing and starting again one that hangs, and telling the
+//! reads `instance.json`: on the hub it keeps the daemon (`nypi hub run`, which serves the board
+//! in its own process, decision D127) there, starting one that is not running, killing and starting again one that hangs, and telling the
 //! user when it had to (a service that keeps stopping is retried more slowly and reported as an
 //! error); and it does the rounds that must not depend on the daemon being well (due schedules
 //! and DMN passes, stalled and interrupted tasks, notices no channel has taken), sharing the
@@ -116,6 +116,8 @@ pub struct Service {
 }
 
 pub const DAEMON: Service = Service { name: "The hub", after_restart: " Any task it was on is resumed." };
+/// A board in a process of its own (`nypi board`, or one an older version ran beside the hub):
+/// stopped with the services, never kept (decision D127).
 pub const BOARD: Service = Service { name: "The board", after_restart: "" };
 pub const NODE: Service = Service { name: "This machine's node", after_restart: "" };
 pub const RELAY: Service = Service { name: "The relay", after_restart: "" };
@@ -123,7 +125,7 @@ pub const RELAY: Service = Service { name: "The relay", after_restart: "" };
 /// What the supervisor keeps running on this machine (decisions D93, D94).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Services {
-    /// The daemon, the board, and the hub's rounds.
+    /// The daemon (which serves the board) and the hub's rounds.
     pub hub: bool,
     /// `nypi node run`.
     pub node: bool,
@@ -285,7 +287,6 @@ pub struct State {
     checked: BTreeMap<String, DateTime<Utc>>,
     last_watchdog: Option<Instant>,
     daemon: Kept,
-    board: Kept,
     node: Kept,
     relay: Kept,
     /// Since when every service of this machine has been up together, while an update is
@@ -327,25 +328,6 @@ fn start_service(arguments: &[String], cwd: &Path, log_file: &Path) -> anyhow::R
         .with_context(|| format!("cannot start nypi {} in {}", arguments.join(" "), cwd.display()))
 }
 
-/// The board is there when the process that said it serves is alive, whoever started it. Its
-/// socket file says nothing: a killed board leaves it behind.
-fn board_health(paths: &Paths) -> Health {
-    if nypi_board::running(paths).is_some() { Health::Alive } else { Health::Down }
-}
-
-pub fn board_log(paths: &Paths) -> PathBuf {
-    paths.home.join("logs").join("board.log")
-}
-
-/// The arguments the supervisor starts the board with.
-fn board_arguments(settings: &Settings) -> Vec<String> {
-    let mut arguments = vec!["board".to_string(), "--port".to_string(), settings.board.port.to_string()];
-    if settings.board.local {
-        arguments.push("--local".into());
-    }
-    arguments
-}
-
 fn signal(pid: u32, signal: libc::c_int) {
     // SAFETY: kill takes any pid and signal and reports failure through its return value.
     unsafe { libc::kill(pid as libc::pid_t, signal) };
@@ -363,10 +345,9 @@ async fn exit(kept: &mut Kept) {
 
 /// Resolves when a service this supervisor started exits.
 async fn any_exit(state: &mut State) {
-    let State { daemon, board, node, relay, .. } = state;
+    let State { daemon, node, relay, .. } = state;
     tokio::select! {
         _ = exit(daemon) => {}
-        _ = exit(board) => {}
         _ = exit(node) => {}
         _ = exit(relay) => {}
     }
@@ -414,13 +395,20 @@ async fn stop(service: Service, kept: &mut Kept, pid: Option<u32>, why: &str) {
     *kept = Kept::default();
 }
 
+/// A board serving from a process of its own (`run/board.json` naming a process other than the
+/// daemon's): one `nypi board` started, or one an older version kept beside the hub.
+fn board_of_its_own(paths: &Paths) -> Option<u32> {
+    let serving = nypi_board::running(paths)?;
+    (Some(serving.pid) != daemon::running_pid(paths)).then_some(serving.pid)
+}
+
 /// The processes of this machine's services as their own files record them: those this
 /// supervisor started, and those an earlier one did.
 fn recorded_pids(paths: &Paths) -> [Option<u32>; 4] {
     [
         // A hub of before decision D100 recorded itself in `run/daemon.json`.
         daemon::running_pid(paths),
-        nypi_board::running(paths).map(|serving| serving.pid),
+        board_of_its_own(paths),
         crate::node::read_status(paths).map(|status| status.pid).filter(|pid| process_alive(*pid)),
         nypi_hub::relay::running(paths),
     ]
@@ -432,7 +420,7 @@ fn recorded_pids(paths: &Paths) -> [Option<u32>; 4] {
 async fn stop_everything(paths: &Paths, state: &mut State, why: &str) {
     let [daemon_pid, board_pid, node_pid, relay_pid] = recorded_pids(paths);
     stop(DAEMON, &mut state.daemon, daemon_pid, why).await;
-    stop(BOARD, &mut state.board, board_pid, why).await;
+    stop(BOARD, &mut Kept::default(), board_pid, why).await;
     stop(NODE, &mut state.node, node_pid, why).await;
     stop(RELAY, &mut state.relay, relay_pid, why).await;
 }
@@ -497,9 +485,8 @@ async fn stop_others(paths: &Paths, wanted: Services, state: &mut State) {
         if state.daemon.child.is_some() || daemon_pid.is_some_and(process_alive) {
             stop(DAEMON, &mut state.daemon, daemon_pid, MODE_CHANGED).await;
         }
-        let board_pid = nypi_board::running(paths).map(|serving| serving.pid);
-        if state.board.child.is_some() || board_pid.is_some() {
-            stop(BOARD, &mut state.board, board_pid, MODE_CHANGED).await;
+        if let Some(board_pid) = board_of_its_own(paths) {
+            stop(BOARD, &mut Kept::default(), Some(board_pid), MODE_CHANGED).await;
         }
     }
     if !wanted.node {
@@ -533,15 +520,6 @@ fn keep_services(paths: &Paths, settings: &Settings, wanted: Services, state: &m
             start_service(&run, &daemon::working_dir(settings.hub.cwd.as_deref()), &daemon_log)
         },
     );
-    let board_log = board_log(paths);
-    let board = keep(
-        BOARD,
-        &mut state.board,
-        wanted.hub && settings.board.enabled,
-        || board_health(paths),
-        &board_log,
-        || start_service(&board_arguments(settings), &home, &board_log),
-    );
     let node_log = paths.home.join("logs").join("node.log");
     let node = keep(
         NODE,
@@ -560,16 +538,15 @@ fn keep_services(paths: &Paths, settings: &Settings, wanted: Services, state: &m
         &relay_log,
         || start_service(&["relay".to_string(), "run".to_string()], &home, &relay_log),
     );
-    daemon.into_iter().chain(board).chain(node).chain(relay).collect()
+    daemon.into_iter().chain(node).chain(relay).collect()
 }
 
 /// Whether every service this machine runs is up now.
 fn all_alive(paths: &Paths, settings: &Settings, wanted: Services) -> bool {
     let daemon = !(wanted.hub && settings.hub.enabled) || daemon_health(paths, Utc::now()) == Health::Alive;
-    let board = !(wanted.hub && settings.board.enabled) || board_health(paths) == Health::Alive;
     let node = !wanted.node || node_health(paths) == Health::Alive;
     let relay = !wanted.relay || relay_health(paths) == Health::Alive;
-    daemon && board && node && relay
+    daemon && node && relay
 }
 
 /// A pending update this round: wait, confirm it, or roll it back and end the supervisor.
@@ -585,8 +562,7 @@ pub(crate) async fn watch_update(
         true => Some(state.healthy_since.unwrap_or(now)),
         false => None,
     };
-    let crashed =
-        [&state.daemon, &state.board, &state.node, &state.relay].iter().any(|kept| kept.starts.len() >= CRASH_STARTS);
+    let crashed = [&state.daemon, &state.node, &state.relay].iter().any(|kept| kept.starts.len() >= CRASH_STARTS);
     let up = state.healthy_since.map(|since| now.duration_since(since));
     match crate::update::verdict(pending, Utc::now(), up, crashed) {
         crate::update::Verdict::Wait => None,
@@ -794,7 +770,8 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
     loop {
         tokio::select! {
             _ = ticks.tick() => {}
-            // The daemon or the board went away: do not wait for the next round to bring it back.
+            // The daemon (and the board it serves) went away: do not wait for the next round to
+            // bring it back.
             _ = any_exit(&mut state) => {}
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
@@ -1168,8 +1145,8 @@ pub fn uninstall(paths: &Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// SIGTERM to every service of this machine its own file records as running: the daemon, the
-/// board, the node, and the relay.
+/// SIGTERM to every service of this machine its own file records as running: the daemon, a board
+/// of its own process, the node, and the relay.
 fn term_recorded(paths: &Paths) {
     let me = std::process::id();
     for pid in recorded_pids(paths).into_iter().flatten().filter(|pid| *pid != me && process_alive(*pid)) {

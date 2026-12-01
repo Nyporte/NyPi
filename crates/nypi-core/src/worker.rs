@@ -10,10 +10,8 @@ use std::time::Instant;
 use futures::future::BoxFuture;
 use nypi_agent::{AgentEvent, AgentHandle};
 use nypi_ai::Message;
-use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::inspector::call_summary;
 use crate::ledger::TaskRecord;
 use crate::pulse::{Delivery, PulseBus, PulseId, PulsePayload, PulseSource};
 use crate::runtime::{Job, RunOutcome, Runtime, RuntimeEvent};
@@ -86,29 +84,7 @@ impl RunSetup {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolState {
-    #[default]
-    Running,
-    Ok,
-    Failed,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ToolActivity {
-    pub call_id: String,
-    pub tool: String,
-    pub summary: String,
-    pub state: ToolState,
-    /// When it began, so a status report can say how long it has been running.
-    #[serde(skip)]
-    pub started_at: Option<Instant>,
-    /// How long it took, once it ended.
-    pub duration_ms: Option<u64>,
-    /// The last lines of what it printed so far, while it runs (scrubbed of secrets).
-    pub live_tail: Option<String>,
-}
+pub use crate::flight::ToolState;
 
 /// The task the worker is running.
 #[derive(Clone, Debug)]
@@ -118,7 +94,10 @@ pub struct TaskInfo {
     pub task: String,
     pub pulse: PulseId,
     pub started: Instant,
-    pub tools: Vec<ToolActivity>,
+    /// The run's reply and tool calls, as one tracker works them out for every plane (D127).
+    pub flight: crate::flight::FlightTracker,
+    /// Each running command's last lines, scrubbed, by its call.
+    tails: std::collections::HashMap<String, String>,
     /// The last sign of progress: the run's start, or a tool call starting, printing, or ending.
     pub last_progress: Instant,
 }
@@ -126,25 +105,37 @@ pub struct TaskInfo {
 impl TaskInfo {
     fn new(id: Option<crate::ledger::TaskId>, task: String, pulse: PulseId) -> TaskInfo {
         let now = Instant::now();
-        TaskInfo { id, task, pulse, started: now, tools: Vec::new(), last_progress: now }
+        let flight = crate::flight::FlightTracker::new(
+            crate::flight::FlightMeta::new(
+                crate::flight::Plane::Worker,
+                id.as_ref().map(|id| id.0.clone()).unwrap_or_default(),
+            ),
+            crate::flight::Keeping::CurrentReply,
+        );
+        TaskInfo { id, task, pulse, started: now, flight, tails: Default::default(), last_progress: now }
+    }
+
+    /// Its newest tool calls, oldest first.
+    pub fn tools(&self) -> &[crate::flight::FlightTool] {
+        let tools = &self.flight.flight().tools;
+        &tools[tools.len().saturating_sub(RECENT_TOOLS)..]
     }
 
     /// A few lines for the chat module's prompt and the `task_status` tool.
     pub fn describe(&self) -> String {
         let mut text = format!("Running for {} s: {}", self.started.elapsed().as_secs(), self.task);
-        if self.tools.is_empty() {
+        if self.tools().is_empty() {
             text.push_str("\nNo tool calls yet (the worker is thinking).");
         } else {
             text.push_str("\nRecent tool calls, oldest first:");
-            for tool in &self.tools {
-                let state = match (tool.state, tool.started_at) {
-                    (ToolState::Running, Some(at)) => format!("running for {} s", at.elapsed().as_secs()),
-                    (ToolState::Running, None) => "running".into(),
-                    (ToolState::Ok, _) => "ok".into(),
-                    (ToolState::Failed, _) => "failed".into(),
+            for tool in self.tools() {
+                let state = match tool.state {
+                    ToolState::Running => format!("running for {} s", tool.started.elapsed().as_secs()),
+                    ToolState::Ok => "ok".into(),
+                    ToolState::Failed => "failed".into(),
                 };
-                text.push_str(&format!("\n- {} {} ({state})", tool.tool, tool.summary));
-                if let Some(tail) = tool.live_tail.as_deref().filter(|tail| !tail.is_empty()) {
+                text.push_str(&format!("\n- {} {} ({state})", tool.name, tool.summary));
+                if let Some(tail) = self.tails.get(&tool.call_id).filter(|tail| !tail.is_empty()) {
                     text.push_str(&format!("\n  latest output: {}", tail.replace('\n', "\n    ")));
                 }
             }
@@ -551,47 +542,40 @@ fn observe(state: &Mutex<Option<TaskInfo>>, event: &RuntimeEvent, scrubber: &nyp
     let RuntimeEvent::Agent { event } = event else { return };
     let mut state = state.lock().unwrap();
     let Some(task) = state.as_mut() else { return };
-    match event {
-        AgentEvent::ToolExecutionStart { call_id, tool_name, arguments } => {
-            task.last_progress = Instant::now();
-            task.tools.push(ToolActivity {
-                call_id: call_id.clone(),
-                tool: tool_name.clone(),
-                summary: call_summary(tool_name, arguments).chars().take(120).collect(),
-                state: ToolState::Running,
-                started_at: Some(Instant::now()),
-                ..Default::default()
-            });
-            if task.tools.len() > RECENT_TOOLS {
-                task.tools.remove(0);
+    if matches!(
+        event,
+        AgentEvent::ToolExecutionStart { .. }
+            | AgentEvent::ToolExecutionUpdate { .. }
+            | AgentEvent::ToolExecutionEnd { .. }
+    ) {
+        task.last_progress = Instant::now();
+    }
+    let changed = task.flight.observe(event);
+    // A running command's output as the tracker keeps it, held here short and scrubbed: a
+    // status report goes into chat's prompt.
+    let tool = match (&changed, event) {
+        (Some(crate::flight::FlightChange::Tool(tool)), _) => Some(tool.clone()),
+        (None, AgentEvent::ToolExecutionUpdate { call_id, .. }) => {
+            task.flight.flight().tools.iter().find(|tool| tool.call_id == *call_id).cloned()
+        }
+        _ => None,
+    };
+    if let Some(tool) = tool {
+        match tool.state {
+            ToolState::Running if !tool.output_tail.is_empty() => {
+                task.tails.insert(tool.call_id.clone(), scrubber.scrub(&output_tail(&tool.output_tail)));
+            }
+            ToolState::Running => {}
+            _ => {
+                task.tails.remove(&tool.call_id);
             }
         }
-        AgentEvent::ToolExecutionUpdate { call_id, partial, .. } => {
-            task.last_progress = Instant::now();
-            if let Some(tool) = task.tools.iter_mut().find(|t| &t.call_id == call_id && t.state == ToolState::Running) {
-                let tail = output_tail(&nypi_ai::text_of(&partial.content));
-                tool.live_tail = (!tail.is_empty()).then(|| scrubber.scrub(&tail));
-            }
-        }
-        AgentEvent::ToolExecutionEnd { call_id, output, duration_ms, .. } => {
-            task.last_progress = Instant::now();
-            if let Some(tool) = task.tools.iter_mut().find(|t| &t.call_id == call_id) {
-                tool.state = if output.is_error { ToolState::Failed } else { ToolState::Ok };
-                tool.duration_ms = duration_ms.or_else(|| tool.started_at.map(|at| at.elapsed().as_millis() as u64));
-                tool.live_tail = None;
-            }
-        }
-        _ => {}
     }
 }
 
-/// The last few lines of what a tool printed so far. A progress bar redraws its line with
-/// `\r`, so of each line only what was drawn last counts.
+/// The last few lines of what a tool printed so far, for a status report.
 fn output_tail(text: &str) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.split('\r').rev().map(str::trim_end).find(|part| !part.trim().is_empty()))
-        .collect();
+    let lines: Vec<&str> = text.lines().collect();
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
     let chars = tail.chars().count();
     if chars <= TAIL_CHARS { tail } else { format!("…{}", tail.chars().skip(chars - TAIL_CHARS).collect::<String>()) }
@@ -630,8 +614,9 @@ mod tests {
             arguments: serde_json::json!({ "command": "whisper talk.mp3" }),
         };
         observe(&state, &agent(start), &scrubber);
-        state.lock().unwrap().as_mut().unwrap().tools[0].started_at =
-            Some(Instant::now() - std::time::Duration::from_secs(42));
+        let mut tracked = state.lock().unwrap().as_ref().unwrap().flight.clone();
+        tracked.backdate_tools(std::time::Duration::from_secs(42));
+        state.lock().unwrap().as_mut().unwrap().flight = tracked;
         let printed = "loading model\n\ndecoding  10%\rdecoding  55%\rdecoding  80%\r\nchunk 3 of 9 written\n";
         let update = AgentEvent::ToolExecutionUpdate {
             call_id: "c1".into(),
@@ -655,8 +640,8 @@ mod tests {
         };
         observe(&state, &agent(end), &scrubber);
         let info = state.lock().unwrap().clone().unwrap();
-        assert_eq!((info.tools[0].state, info.tools[0].duration_ms), (ToolState::Ok, Some(42_000)));
-        assert!(info.tools[0].live_tail.is_none() && !info.describe().contains("latest output"));
+        assert_eq!((info.tools()[0].state, info.tools()[0].duration_ms), (ToolState::Ok, Some(42_000)));
+        assert!(info.tails.is_empty() && !info.describe().contains("latest output"));
     }
 
     #[test]

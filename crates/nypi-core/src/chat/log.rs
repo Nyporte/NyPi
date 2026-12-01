@@ -161,7 +161,8 @@ pub(super) fn append(paths: &crate::config::Paths, scrubber: &nypi_vault::secret
     scrubber.scrub_value(&mut clean);
     let turns = paths.chat_turns();
     if crate::jsonl::append(&turns, &clean).is_ok() {
-        crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, Vec::new());
+        // The turn's id says which trace moved (decision D127).
+        crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, vec![record.turn_id.clone()]);
     }
 }
 

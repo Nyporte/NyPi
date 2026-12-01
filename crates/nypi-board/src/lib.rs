@@ -1,11 +1,15 @@
 //! `nypi board`: the user's board (decision D56, design in docs/board.md), a crate of its own
-//! between the hub and the program (decision D122). A long-lived service: every NyPi runtime
-//! links to it over `~/.nypi/run/board.sock` and reports what it does, and tells it when a plane
-//! wrote a record (`LinkUp::LogCommitted`); the board joins that with what NyPi stores (ledger,
-//! audit log, the planes' logs, schedules) and serves it to the page built from
-//! `crates/nypi-board-ui`, live, with the user's actions (approve, deny, stop, message) going
-//! back the same way. What the program that runs it knows (the page's files, the supervisor) it
-//! hands in as a `Host`.
+//! between the hub and the program (decision D122). It runs inside the hub (decision D127):
+//! `nypi hub run` hosts it (`host`) on a Tokio runtime of its own, so heavy reads and many
+//! browsers never take the threads the conversation, the channels, and the nodes run on; the
+//! hub's runtimes report to it in the process (`board_link::Desk`), the user's words go into the
+//! conversation through the hub's `Voice`, and the browsers that came through the entry are
+//! handed to it in the process. It joins that with what NyPi stores (ledger, audit log, the
+//! planes' logs, schedules) and serves it to the page built from `crates/nypi-board-ui`, live,
+//! with the user's actions (approve, deny, stop, message) going back to the runs. With no hub
+//! running, `nypi board` serves the same page on its own (`run`): what is kept, the settings, and
+//! the prompts, for a look or a repair while the hub is down. What the program that runs it knows
+//! (the page's files, the supervisor) it hands in as a `Host`.
 
 mod brain;
 mod feed;
@@ -14,7 +18,6 @@ mod planes;
 mod public;
 mod records;
 mod settings;
-mod talk;
 mod telemetry;
 mod topology;
 mod traces;
@@ -26,28 +29,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nypi_board_proto::Now;
-use nypi_core::audit_log::AuditTail;
-use nypi_core::board_link::{LinkDown, LinkUp};
+use nypi_core::board_link::{Desk, Report};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
 use nypi_core::schedule::ScheduleStore;
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use nypi_hub::board_host::{Connection, HostedBoard, Voice};
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use hub::{Change, Hub};
 
 /// How long changes gather before the home screen is sent again.
 const SETTLE: Duration = Duration::from_millis(200);
-/// How often the board looks at the audit log when nothing is linked.
+/// How often the home screen is read again when nothing said it changed.
 const LOOK: Duration = Duration::from_secs(2);
 /// Inbox items the owner took out, remembered across restarts.
 const ACKNOWLEDGED_KEPT: usize = 500;
 /// How often a live stream, and the trace feed, look at the planes' logs themselves (decision
-/// D122): what a plane writes reaches them at once by its hint over `board.sock`; this look is
-/// for what was written without one (a process with no link to this board, a hint dropped).
-const FALLBACK_LOOK: Duration = Duration::from_secs(5);
+/// D122). Inside the hub, what its planes write reaches them at once by its hint; the look is for
+/// what another process wrote (`nypi tasks`, a terminal of its own). On its own, with no hub,
+/// it is the only way the board hears of a change.
+const LOOK_HOSTED: Duration = Duration::from_secs(30);
+const LOOK_ALONE: Duration = Duration::from_secs(5);
+/// The board's own threads inside the hub (decision D127): its server and streams, and its reads
+/// of the stores, which wait on files.
+const BOARD_THREADS: usize = 2;
+const BOARD_READERS: usize = 4;
 
 /// What the program running the board knows and the board does not (decision D122): the page's
 /// files, embedded into the program at build time (`nypi-cli/build.rs`, from
@@ -81,22 +89,21 @@ pub struct Board {
     /// Required on every action, so only the board's own page can act.
     csrf: String,
     hub: Hub,
-    day: Mutex<Day>,
     acknowledged: Mutex<VecDeque<String>>,
     now: watch::Sender<Arc<Now>>,
-    /// Store counts for the System screen, and when they were read.
-    slow: Mutex<Option<(Instant, topology::Slow)>>,
     /// Every secret's value, to take out of whatever the board sends (decision D86), current
-    /// with the store (decision D87).
+    /// with the store (decision D87): the home's one, shared with the hub it runs in.
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
     /// When a draft was last passed to the hub (`typing_due`).
     typing: Mutex<Option<Instant>>,
-    /// The one connection to the hub the user's messages and drafts go over (decision D122),
-    /// opened when first needed and again after the hub restarts.
-    talk: talk::Talk,
+    /// The hub's way into its conversation (decision D127), once the hub that hosts the board has
+    /// its conversation up; never on a board of its own.
+    voice: Mutex<Option<Voice>>,
+    /// Whether the board runs inside the hub.
+    hosted: bool,
     /// The traces that changed, for the live streams that follow them (decision D122).
     feed: feed::TraceFeed,
-    /// How often streams and the feed look at the logs without a hint (`FALLBACK_LOOK`).
+    /// How often streams and the feed look at the logs without a hint.
     look: Duration,
     /// What the read model keeps between the board's reads (decision D121): the audit log's
     /// records, window marks, and model calls, parsed sessions, and the views pages share. The
@@ -125,118 +132,30 @@ fn typing_due(last: &Mutex<Option<Instant>>, text: &str, now: Instant) -> Option
     Some(text.chars().take(TYPING_CHARS).collect())
 }
 
-/// The last 24 hours of audit records, kept current by following the log.
-struct Day {
-    records: VecDeque<Value>,
-    keys: HashSet<String>,
-    tail: Option<AuditTail>,
-    /// What the planes spent in the seven days before, and when it was counted.
-    week: nypi_core::read_model::Economics,
-    week_at: Option<Instant>,
-}
-
-/// A day's record as far as the home snapshot reads it (today's counts, the inbox's alerts, the
-/// map's counts): its tool outputs and file bodies were held in memory for a day (D120).
-fn day_slim(record: Value) -> Value {
-    let payload = &record["payload"];
-    let kept = match record["source"].as_str().unwrap_or_default() {
-        "agent" if payload["type"] == "message_end" => {
-            let message = &payload["message"];
-            serde_json::json!({ "type": "message_end", "message": { "role": message["role"], "usage": message["usage"], "stopReason": message["stopReason"] } })
-        }
-        "agent" => serde_json::json!({ "type": payload["type"] }),
-        "harness" => {
-            let mut kept = serde_json::Map::new();
-            for field in ["retry", "compaction"] {
-                if let Some(value) = payload.get(field) {
-                    kept.insert(field.into(), value.clone());
-                }
-            }
-            Value::Object(kept)
-        }
-        "pulse" => {
-            let inner = &payload["payload"];
-            serde_json::json!({ "id": payload["id"], "causation": payload["causation"], "source": payload["source"],
-                "payload": { "kind": inner["kind"], "isError": inner["isError"], "status": { "kind": inner["status"]["kind"] }, "alert": inner["alert"] } })
-        }
-        "alert" => payload.clone(),
-        _ => Value::Null,
-    };
-    serde_json::json!({ "ts": record["ts"], "session": record["session"], "seq": record["seq"], "cause": record["cause"],
-        "source": record["source"], "payload": kept })
-}
-
-fn key(record: &Value) -> String {
-    format!("{}:{}", record["session"].as_str().unwrap_or_default(), record["seq"])
-}
-
-impl Day {
-    fn new() -> Self {
-        Day { records: VecDeque::new(), keys: HashSet::new(), tail: None, week: Default::default(), week_at: None }
-    }
-
-    fn refresh(&mut self, reads: &nypi_core::read_model::ReadCache, paths: &Paths) {
-        let dir = paths.audit();
-        let dir = dir.as_path();
-        let fresh = match self.tail.as_mut() {
-            Some(tail) => tail.poll(),
-            None => {
-                // Marked before reading, so a record written meanwhile is read twice, not missed.
-                let mark = AuditTail::mark(dir);
-                let oldest = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-                let records = reads.load_window(dir, 2, &oldest, nypi_core::read_model::audit::parse);
-                self.tail = Some(match mark.and_then(|(file, offset)| AuditTail::at(dir, &file, offset)) {
-                    Some(tail) => tail,
-                    None => AuditTail::from_now(dir),
-                });
-                records
-            }
-        };
-        for record in fresh {
-            if self.keys.insert(key(&record)) {
-                self.records.push_back(day_slim(record));
-            }
-        }
-        let oldest = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-        while self.records.front().is_some_and(|r| r["ts"].as_str().is_none_or(|ts| ts < oldest.as_str())) {
-            if let Some(record) = self.records.pop_front() {
-                self.keys.remove(&key(&record));
-            }
-        }
-        // The week before is counted as the day is (decision D121), once an hour: the workers'
-        // model calls of each past file are read once and kept by the read model.
-        if self.week_at.is_none_or(|at| at.elapsed() > Duration::from_secs(3600)) {
-            let now = chrono::Utc::now().timestamp_millis();
-            self.week = nypi_core::read_model::Economics::over(reads, paths, now - 8 * 86_400_000, now - 86_400_000);
-            self.week_at = Some(Instant::now());
-        }
-    }
-}
-
 impl Board {
-    fn new(paths: Paths, host: Host, token: String) -> Arc<Self> {
-        Board::with_look(paths, host, token, FALLBACK_LOOK)
+    fn new(paths: Paths, host: Host, token: String, desk: Option<Arc<Desk>>) -> Arc<Self> {
+        let look = if desk.is_some() { LOOK_HOSTED } else { LOOK_ALONE };
+        Board::with_look(paths, host, token, desk, look)
     }
 
-    fn with_look(paths: Paths, host: Host, token: String, look: Duration) -> Arc<Self> {
+    fn with_look(paths: Paths, host: Host, token: String, desk: Option<Arc<Desk>>, look: Duration) -> Arc<Self> {
         let acknowledged = std::fs::read_to_string(acknowledged_file(&paths))
             .ok()
             .and_then(|text| serde_json::from_str::<VecDeque<String>>(&text).ok())
             .unwrap_or_default();
         let scrubber = nypi_core::shared::live_scrubber(&paths.home);
         Arc::new(Board {
-            talk: talk::Talk::new(paths.clone()),
             paths,
             host,
             token,
             csrf: uuid::Uuid::new_v4().simple().to_string(),
-            hub: Hub::new(scrubber.clone()),
-            day: Mutex::new(Day::new()),
+            hosted: desk.is_some(),
+            hub: Hub::new(scrubber.clone(), desk),
             acknowledged: Mutex::new(acknowledged),
             now: watch::Sender::new(Arc::new(Now::default())),
-            slow: Mutex::new(None),
             scrubber,
             typing: Mutex::new(None),
+            voice: Mutex::new(None),
             feed: feed::TraceFeed::new(),
             look,
             reads: Arc::default(),
@@ -263,24 +182,30 @@ impl Board {
         self.scrubber.current()
     }
 
+    /// The hub's way into its conversation, once it has one (decision D127).
+    fn voice(&self) -> Option<Voice> {
+        self.voice.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
     /// The home screen as it is now.
     fn compute_now(&self) -> Now {
         let tasks = Ledger::new(self.paths.ledger()).load();
-        let mut day = self.day.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        day.refresh(&self.reads, &self.paths);
-        let records: Vec<&Value> = day.records.iter().collect();
+        let now = chrono::Utc::now();
+        // The day as the read model scans it (decision D127): the same records, kept by the
+        // board's `ReadCache` and read again only from where it was left, that every view reads.
+        let now_ms = now.timestamp_millis();
+        let day = self.reads.audit_scan(&self.paths.audit(), now_ms, now_ms - 86_400_000);
         let acknowledged: HashSet<String> =
             self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect();
         let mut processes = self.hub.processes();
         processes.sort_by(|a, b| b.run_started.is_some().cmp(&a.run_started.is_some()).then(a.id.cmp(&b.id)));
         let schedules = ScheduleStore::new(self.paths.schedules()).active();
-        let now = chrono::Utc::now();
         let settings = nypi_core::config::Settings::load(&self.paths, &self.paths.home).unwrap_or_default();
         let graph = records::graph(&tasks, now, ledger::process_alive, |task| self.hub.running(task));
         Now {
             inbox: {
                 let mut inbox =
-                    records::inbox(&self.hub.approvals(), &tasks, &records, &acknowledged, ledger::process_alive);
+                    records::inbox(&self.hub.approvals(), &tasks, &day.alerts, &acknowledged, ledger::process_alive);
                 // Join requests first: someone is waiting at a screen for them (decision D93).
                 let joins = nypi_hub::pairing::pending(&self.paths).into_iter().map(|request| {
                     nypi_board_proto::InboxItem::Join {
@@ -299,7 +224,7 @@ impl Board {
                 joins.chain(inbox.drain(..)).collect()
             },
             processes,
-            today: records::today_across(&self.reads, &self.paths, &records, &day.week, now),
+            today: records::today_across(&self.reads, &self.paths, &day, now),
             upcoming: records::upcoming(&schedules, now, 3),
             // The whole hub at a look (decision D80): the tree of tasks, the devices, and
             // what last changed in the vault, read from where the hub keeps them.
@@ -309,8 +234,8 @@ impl Board {
                 // Which flight runs and at what step, not what it wrote (decision D120): the
                 // words go out as the flight's own events, and a snapshot that carried them
                 // changed at every word, so it was sent again (whole) every 200 ms.
-                planes.chat.live = self.hub.plane("chat").map(flight_in_brief);
-                planes.principal.live = self.hub.plane("principal").map(flight_in_brief);
+                planes.chat.live = self.hub.plane("chat").map(|live| live.in_brief());
+                planes.principal.live = self.hub.plane("principal").map(|live| live.in_brief());
                 planes
             },
             graph,
@@ -342,24 +267,52 @@ fn acknowledged_file(paths: &Paths) -> std::path::PathBuf {
     paths.home.join("run").join("board-acknowledged.json")
 }
 
-/// Serve until interrupted. `local` keeps the page on this machine.
+/// Serve on its own until interrupted (decision D127): the board of a home whose hub is not
+/// running, for a look at what is kept, the settings, and the prompts. Nothing reports to it, so
+/// it shows no run, and what the user says on it is not sent. `local` keeps the page on this
+/// machine.
 pub async fn run(paths: &Paths, host: Host, local: bool, port: u16, new_token: bool) -> anyhow::Result<i32> {
+    let listener = TcpListener::from_std(bind(local, port)?)?;
+    // Only a board that will run may replace the token.
+    let token = web::token(paths, new_token)?;
+    let port = listener.local_addr()?.port();
+    println!("NyPi board for {} (on its own: the hub is not running). Open:", paths.home.display());
+    print_addresses(port, &token, local);
+    if !host.ui_built() {
+        println!("The page is not built yet: run scripts/build-board.sh, then rebuild nypi.");
+    }
+    let board = Board::new(paths.clone(), host, token, None);
+    // Where this board serves, for `nypi board --link` and the supervisor's status.
+    let serving = Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local };
+    let _ = status_file(paths).write(&serving);
+    let stop = CancellationToken::new();
+    let served = start(board, listener, None, stop.clone());
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = served => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+    stop.cancel();
+    status_file(paths).remove_own();
+    Ok(0)
+}
+
+/// The port the board listens on, on this machine only when `local`.
+fn bind(local: bool, port: u16) -> anyhow::Result<std::net::TcpListener> {
     let address: IpAddr = if local { [127, 0, 0, 1].into() } else { [0, 0, 0, 0].into() };
-    // The port first: a board that cannot serve must not take the socket runtimes link to.
-    let listener = TcpListener::bind(SocketAddr::new(address, port)).await.map_err(|error| {
+    let listener = std::net::TcpListener::bind(SocketAddr::new(address, port)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
             anyhow::anyhow!("port {port} is in use (another board, or an old `nypi observe`?); stop it or pass --port")
         } else {
             error.into()
         }
     })?;
-    let links = nypi_hub::owner_socket::bind(&paths.board_socket(), "board")?;
-    // Browsers that came through the entry, handed over by the hub (decision D94).
-    let public = nypi_hub::owner_socket::bind(&paths.board_public_socket(), "board for browsers")?;
-    // Only a board that will run may replace the token.
-    let token = web::token(paths, new_token)?;
-    let port = listener.local_addr()?.port();
-    println!("NyPi board for {}. Open:", paths.home.display());
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn print_addresses(port: u16, token: &str, local: bool) {
     println!("  http://127.0.0.1:{port}/?token={token}");
     if !local {
         for (address, what) in web::reachable_addresses() {
@@ -367,25 +320,93 @@ pub async fn run(paths: &Paths, host: Host, local: bool, port: u16, new_token: b
         }
         println!("The board can approve and stop work. Plain HTTP: use it on networks you trust.");
     }
-    if !host.ui_built() {
-        println!("The page is not built yet: run scripts/build-board.sh, then rebuild nypi.");
-    }
-    let board = Board::new(paths.clone(), host, token);
-    // Where this board serves, for `nypi board --link` and the supervisor's status.
+}
+
+/// The board inside the hub (decision D127), on a Tokio runtime of its own: what the hub's
+/// `Network` names as its `HostedBoard`.
+pub struct Hosted {
+    board: Arc<Board>,
+    /// The board's own runtime, so a crowd of browsers or a heavy read never takes the threads
+    /// the hub's conversation, channels, and nodes run on. Shut down without waiting when the
+    /// hosted board goes.
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    stop: CancellationToken,
+}
+
+/// Start the board inside the hub that runs in this process (decision D127): bind its port, open
+/// the home's desk before the hub's runtimes start (so each reports to it from its first event),
+/// write `run/board.json` with this process's pid, and serve on a runtime of the board's own.
+/// Call before the hub's conversation starts, and hand the result to the hub's `Network`.
+pub fn host(paths: &Paths, host: Host, local: bool, port: u16) -> anyhow::Result<Arc<Hosted>> {
+    let listener = bind(local, port)?;
+    let port = listener.local_addr()?.port();
+    let token = web::token(paths, false)?;
+    let Some((desk, reports)) = Desk::open(&paths.home) else {
+        anyhow::bail!("a board already runs in this process for {}", paths.home.display());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(BOARD_THREADS)
+        .max_blocking_threads(BOARD_READERS)
+        .thread_name("nypi-board")
+        .enable_all()
+        .build()?;
+    let board = Board::new(paths.clone(), host, token, Some(desk));
+    let stop = CancellationToken::new();
+    let listener = {
+        let _inside = runtime.enter();
+        TcpListener::from_std(listener)
+    };
+    let listener = match listener {
+        Ok(listener) => listener,
+        Err(error) => {
+            // Called from the hub's async code, where a runtime may not be dropped in place.
+            runtime.shutdown_background();
+            return Err(error.into());
+        }
+    };
+    runtime.spawn(start(board.clone(), listener, Some(reports), stop.clone()));
     let serving = Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local };
     let _ = status_file(paths).write(&serving);
-    tokio::spawn(web::serve_public(public, board.clone()));
-    let served = start(board.clone(), links, listener);
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = served => {}
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate.recv() => {}
+    Ok(Arc::new(Hosted { board, runtime: Mutex::new(Some(runtime)), stop }))
+}
+
+impl Hosted {
+    /// Where the board serves.
+    pub fn port(&self) -> Option<u16> {
+        status_file(&self.board.paths).running().map(|serving| serving.port)
     }
-    let _ = std::fs::remove_file(paths.board_socket());
-    let _ = std::fs::remove_file(paths.board_public_socket());
-    status_file(paths).remove_own();
-    Ok(0)
+}
+
+impl HostedBoard for Hosted {
+    fn attach(&self, voice: Voice) {
+        *self.board.voice.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(voice);
+    }
+
+    fn serve_public(&self, connection: Box<dyn Connection>) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let runtime = self.runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = runtime.as_ref() {
+            runtime.spawn(web::serve_public(self.board.clone(), connection));
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.cancel();
+        status_file(&self.board.paths).remove_own();
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        status_file(&self.board.paths).remove_own();
+        // Dropped from the hub's async code: the board's threads are told to stop and not waited on.
+        if let Some(runtime) = self.runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Where a running board serves (`run/board.json`, decision D126).
@@ -465,111 +486,48 @@ fn opener(link: &str, app: Option<&std::path::Path>) -> Option<(&'static str, Ve
 /// `nypi board --link`: the addresses of the board that is running, with its token.
 pub fn print_link(paths: &Paths) -> anyhow::Result<i32> {
     let Some(serving) = running(paths) else {
-        println!("No board is running. The supervisor starts one on the hub (nypi hub up), or run: nypi board");
+        println!("No board is running. The hub serves one (nypi hub up), or, with no hub, run: nypi board");
         return Ok(1);
     };
     let token = web::token(paths, false)?;
     println!("NyPi board (pid {}). Open:", serving.pid);
-    println!("  http://127.0.0.1:{}/?token={token}", serving.port);
+    print_addresses(serving.port, &token, serving.local);
     if serving.local {
         println!(
             "It serves this machine only. For your phone, set \"board\": {{ \"local\": false }} in settings.json."
         );
-    } else {
-        for (address, what) in web::reachable_addresses() {
-            println!("  http://{address}:{}/?token={token}   ({what})", serving.port);
-        }
-        println!("The board can approve and stop work. Plain HTTP: use it on networks you trust.");
     }
     Ok(0)
 }
 
-/// Take links, keep the home screen current, and serve the page.
-async fn start(board: Arc<Board>, links: UnixListener, listener: TcpListener) {
+/// Keep the home screen current, take what the hub's runtimes report (inside the hub), and
+/// serve the page, until `stop`.
+async fn start(
+    board: Arc<Board>,
+    listener: TcpListener,
+    reports: Option<mpsc::Receiver<Report>>,
+    stop: CancellationToken,
+) {
+    if let Some(mut reports) = reports {
+        let taking = board.clone();
+        tokio::spawn(async move {
+            while let Some(report) = reports.recv().await {
+                taking.hub.apply(report);
+            }
+        });
+    }
     let first = board.clone();
     if let Ok(now) = tokio::task::spawn_blocking(move || first.compute_now()).await {
         board.now.send_replace(Arc::new(now));
     }
-    tokio::spawn(accept_links(board.clone(), links));
-    tokio::spawn(publish_now(board.clone()));
-    tokio::spawn(feed::follow(board.clone()));
-    web::serve(listener, board).await;
-}
-
-async fn accept_links(board: Arc<Board>, listener: UnixListener) {
-    while let Ok((stream, _)) = listener.accept().await {
-        tokio::spawn(link(board.clone(), stream));
+    let publishing = tokio::spawn(publish_now(board.clone()));
+    let feeding = tokio::spawn(feed::follow(board.clone()));
+    tokio::select! {
+        _ = web::serve(listener, board) => {}
+        _ = stop.cancelled() => {}
     }
-}
-
-/// One process's link, from its first hello until it goes away. Every runtime of the process
-/// reports on a channel of its own (decision D80), and each channel is a card on the board.
-async fn link(board: Arc<Board>, stream: UnixStream) {
-    use nypi_core::board_link::Framed;
-    let (read, mut write) = stream.into_split();
-    let (down, mut commands) = mpsc::unbounded_channel::<Framed<LinkDown>>();
-    // Channel to the board's name for the runtime on it.
-    let mut channels: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut lines = BufReader::new(read).lines();
-    loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break };
-                let Ok(framed) = serde_json::from_str::<Framed<LinkUp>>(&line) else { continue };
-                // A record a plane wrote (decision D122): the process's, not a runtime's, so it
-                // makes no card.
-                if let LinkUp::LogCommitted { log, ids } = framed.message {
-                    board.hub.committed(log, ids);
-                    continue;
-                }
-                if matches!(framed.message, LinkUp::Bye) {
-                    if let Some(id) = channels.remove(&framed.ch) {
-                        board.hub.disconnect(&id);
-                    }
-                    continue;
-                }
-                let id = channels.entry(framed.ch.clone()).or_insert_with(|| {
-                    // What the owner does to this card goes back on its channel.
-                    let (to_channel, mut from_board) = mpsc::unbounded_channel::<LinkDown>();
-                    let (down, ch) = (down.clone(), framed.ch.clone());
-                    tokio::spawn(async move {
-                        while let Some(message) = from_board.recv().await {
-                            if down.send(Framed { ch: ch.clone(), message }).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    board.hub.connect(to_channel)
-                });
-                board.hub.apply(id, framed.message);
-            }
-            command = commands.recv() => {
-                let Some(command) = command else { break };
-                let Ok(mut line) = serde_json::to_vec(&command) else { continue };
-                line.push(b'\n');
-                if write.write_all(&line).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    for id in channels.values() {
-        board.hub.disconnect(id);
-    }
-}
-
-/// A flight as the home snapshot names it: its identity and step, without its words, tools, or
-/// sequence (`/api/now` fills the whole flights back in for a page that lost some, D120).
-fn flight_in_brief(live: nypi_board_proto::PlaneLive) -> nypi_board_proto::PlaneLive {
-    nypi_board_proto::PlaneLive {
-        tail: String::new(),
-        at: String::new(),
-        thinking: String::new(),
-        text: String::new(),
-        tools: Vec::new(),
-        seq: 0,
-        ..live
-    }
+    publishing.abort();
+    feeding.abort();
 }
 
 /// Send the home screen again when something on it changed, a moment after the change so a
