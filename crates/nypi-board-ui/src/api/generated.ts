@@ -21,6 +21,8 @@ export type Action =
   | { "action": "refuse", code: string, }
   | { "action": "setModel", key: string, model: string | null, }
   | { "action": "setThinking", key: string, level: string, }
+  | { "action": "setPrincipalRunner", runner: string, }
+  | { "action": "setPrincipalFallback", enabled: boolean, }
   | { "action": "savePrompt", name: string, text: string, }
   | { "action": "resetPrompt", name: string, };
 
@@ -557,6 +559,24 @@ export type PrincipalCard = {
   live: PlaneLive | null,
 };
 
+/** Who runs the Principal (decision D137): a coding agent over ACP, or NyPi's own loop on the Planning model, and what happens when the agent fails. */
+export type PrincipalSetting = {
+  /** `principal.runner`: `native`, `auto`, or a coding agent's name. */
+  runner: string,
+  /** What it may be set to, and what it is set to when that is none of them. */
+  choices: Array<RunnerChoice>,
+  /** The coding agent that comes to, `auto` followed to what it names; None for NyPi's own loop. */
+  agent?: string,
+  /** The agent's own model (`principal.acpModel`); what it chooses itself without one. */
+  agentModel?: string,
+  /** Why the agent cannot run as the settings are: turned off, or not set up. */
+  problem?: string,
+  /** Whether NyPi's own loop takes an activation over when the agent fails. */
+  fallbackToNative: boolean,
+  /** The model of NyPi's own loop: `principal.model`, else the Work model; None when neither is set. */
+  nativeModel?: string,
+};
+
 /** `/api/principal`: the stack and queue now, and every activation, newest first. */
 export type PrincipalView = {
   card: PrincipalCard,
@@ -634,6 +654,16 @@ export type ReliabilityMetrics = {
   fabricErrors: number,
 };
 
+/** Something the Principal may be set to run on. */
+export type RunnerChoice = {
+  /** What `setPrincipalRunner` takes. */
+  runner: string,
+  /** The coding agent it comes to; None for NyPi's own loop. */
+  agent?: string,
+  /** Whether the settings let it run. Whether the program starts is known when it is tried. */
+  available: boolean,
+};
+
 export type ScheduleItem = {
   id: string,
   /** `at`, `every`, `daily`, `fileChanged`, `command`, ... */
@@ -677,6 +707,7 @@ export type SettingsView = {
   /** The thinking levels there are, lowest first. */
   levels: Array<string>,
   prompts: Array<PromptSetting>,
+  principal: PrincipalSetting,
 };
 
 /** What chat handed up, and the activation it became. */

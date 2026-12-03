@@ -990,6 +990,14 @@
       "level": "low"
     },
     {
+      "action": "setPrincipalRunner",
+      "runner": "agy"
+    },
+    {
+      "action": "setPrincipalFallback",
+      "enabled": true
+    },
+    {
       "action": "savePrompt",
       "name": "chat",
       "text": "Be brief."
@@ -1503,7 +1511,32 @@
           "builtin": "Work.",
           "edited": false
         }
-      ]
+      ],
+      "principal": {
+        "runner": "auto",
+        "choices": [
+          { "runner": "agy", "agent": "agy", "available": true },
+          { "runner": "other", "agent": "other", "available": false },
+          { "runner": "native", "available": true },
+          { "runner": "auto", "agent": "other", "available": false }
+        ],
+        "agent": "other",
+        "agentModel": "model-c",
+        "problem": "The coding agent other is turned off.",
+        "fallbackToNative": true,
+        "nativeModel": "provider/model-a"
+      }
+    },
+    {
+      "models": [],
+      "catalog": [],
+      "levels": [],
+      "prompts": [],
+      "principal": {
+        "runner": "native",
+        "choices": [{ "runner": "native", "available": true }],
+        "fallbackToNative": false
+      }
     }
   ]
 }

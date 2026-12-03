@@ -102,6 +102,15 @@ never edit that tree.
   (`Inspector::allowed_unasked`) or longer than 1.5 seconds, and neither does `web_fetch` (refused rather than asked). What
   the planes log (`chat/turns.jsonl`, `principal/activations/`, `stores/decisions.jsonl`) goes through the secret
   store's `SecretScrubber` first.
+- The Principal runs on an ACP agent (`principal.runner`, `agy` by default) or in NyPi's own loop on `principal.model`,
+  which also takes over when the agent fails (decision D137, `principal/{acp,lockdown,fallback}.rs`). An agent there has
+  the Principal's own tools over its session's MCP server and nothing else: each call goes through
+  `AgentConfig::carry_out`, no other permission question is answered yes or put to anybody, and a tool it ran unasked
+  stops its turn. An activation it dropped is never done twice: from the start only when nothing was changed, else from
+  its transcript. Each activation has a session of its own in the one warm program. `runner`, `fallbackToNative`,
+  `fallbackCooldownSeconds`, and `acpModel` are in `USER_ONLY_SETTINGS`, and `acpModel` is never `model`. Who runs it is
+  read through `PrincipalSettings::runner_for`, and on the board through `settings::principal` alone; the board's two
+  actions take only what it offers. `nypi eval` pins it to `native`.
 - A goal's campaign is `10-projects/<slug>/plan.md` in the vault (decision D85). What the Principal starts or sets for
   a goal carries it (`goal` on `TaskBrief` and `start_task`, `goal_id` in the ledger, `goal` on a schedule), with
   the activation that started it. Idle time, timed goal reviews, fired schedules, and webhook material reach the

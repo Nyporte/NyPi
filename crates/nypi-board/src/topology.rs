@@ -134,7 +134,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "principal",
         "lucia",
         "Principal",
-        "Decides what is done: one activation at a time, a user's signal first; starts and reviews tasks, keeps the stores.",
+        "Decides what is done: one activation at a time, a user's signal first; starts and reviews tasks, keeps the stores. Runs on a coding agent that has no tools but the Principal's, or in NyPi's own loop, which also takes over when the agent fails (decision D137).",
         "crates/nypi-core/src/principal/mod.rs",
     ),
     (
@@ -253,7 +253,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "acp",
         "resources",
         "Coding agents",
-        "Tasks carried out by a coding agent over the Agent Client Protocol (agy by default), inside NyPi's sandbox, its questions put through the Inspector.",
+        "Tasks carried out by a coding agent over the Agent Client Protocol (agy by default), inside NyPi's sandbox, its questions put through the Inspector; the Principal's activations run on one too.",
         "crates/nypi-core/src/acp_worker/mod.rs",
     ),
     (
@@ -324,7 +324,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
 use EdgeKind::{Message, Notice, Record, Watch, Work};
 
 /// Every connection: from, to, what goes over it, of which kind.
-const LINKS: [(&str, &str, &str, EdgeKind); 69] = [
+const LINKS: [(&str, &str, &str, EdgeKind); 71] = [
     ("owner", "terminal", "you type", Message),
     ("owner", "attach", "you type", Message),
     ("owner", "telegram", "you message", Message),
@@ -340,6 +340,8 @@ const LINKS: [(&str, &str, &str, EdgeKind); 69] = [
     ("chat", "principal", "signals what needs doing", Message),
     ("principal", "chat", "what the user must hear", Message),
     ("principal", "worker", "starts, steers, reviews tasks", Message),
+    ("principal", "acp", "its activations, on a coding agent", Work),
+    ("principal", "models", "asks the model, in NyPi's own loop", Work),
     ("thinking", "worker", "steers a run off course", Message),
     ("webhook", "hub", "material for the inbox", Message),
     ("scheduler", "principal", "a fired prompt, with chat in front", Work),
@@ -530,6 +532,32 @@ fn presence(processes: &[&Process]) -> (NodeState, String) {
     }
 }
 
+/// What the Principal is set to run on (decision D137): the state that gives it, a few words, and
+/// the facts. Whether the agent failed lately is known to the Principal alone (`inspect_system`).
+fn principal_runner(runs: &nypi_board_proto::PrincipalSetting) -> (NodeState, String, Vec<Fact>) {
+    let own = runs.native_model.as_deref().unwrap_or("the worker's model");
+    let Some(agent) = &runs.agent else {
+        let facts = vec![fact("Runs on", "NyPi's own loop"), fact("Model", own)];
+        return (NodeState::Ready, format!("NyPi's own loop on {own}"), facts);
+    };
+    let mut facts = vec![fact("Runs on", format!("{agent} (principal.runner {})", runs.runner))];
+    facts.extend(runs.agent_model.iter().map(|model| fact("Its model", model)));
+    facts.extend(runs.problem.iter().map(|problem| fact("Problem", problem)));
+    let fails = if runs.fallback_to_native {
+        format!("NyPi's own loop takes over on {own}")
+    } else {
+        "the activation fails (principal.fallbackToNative is off)".into()
+    };
+    facts.push(fact("When it fails", fails));
+    let (state, status) = match (runs.problem.is_some(), runs.fallback_to_native) {
+        (false, true) => (NodeState::Ready, format!("on {agent}, else {own}")),
+        (false, false) => (NodeState::Ready, format!("on {agent}, no fallback")),
+        (true, true) => (NodeState::Ready, format!("{agent} cannot run: {own} instead")),
+        (true, false) => (NodeState::Down, format!("{agent} cannot run, and there is no fallback")),
+    };
+    (state, status, facts)
+}
+
 /// What a module is doing now: state, a few words, facts for the detail panel, and a link.
 fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<String>) {
     let settings = &input.settings;
@@ -692,21 +720,21 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
             None => (NodeState::Off, "off: one agent does everything".into(), vec![], None),
             Some(_) => {
                 let card = &input.planes.principal;
-                let facts = vec![
+                let runs = super::settings::principal(settings);
+                let (state, on, runner) = principal_runner(&runs);
+                let mut facts = runner;
+                facts.extend([
                     fact("Decisions today", card.decisions_today),
                     fact("Suspended", card.suspended.len()),
                     fact("Queued", card.queued.len()),
-                ];
+                ]);
                 match &card.active {
                     Some(active) => {
                         let topic: String = active.topic.chars().take(60).collect();
                         let status = format!("{}: {topic}", active.priority);
                         (NodeState::Active, status, facts, Some(format!("/activation/{}", active.id)))
                     }
-                    None => {
-                        let model = settings.principal.model.clone().unwrap_or_else(|| "the worker's model".into());
-                        (NodeState::Ready, format!("idle; {model}"), facts, Some("/principal".into()))
-                    }
+                    None => (state, format!("idle; {on}"), facts, Some("/principal".into())),
                 }
             }
         },
@@ -887,12 +915,26 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
         "acp" => {
             let tasks = &settings.tasks;
             let facts = tasks.acp_agent_names().into_iter().map(|name| fact("Agent", &name)).collect();
-            match &tasks.default_runner {
-                nypi_core::config::WorkerRunner::Acp(agent) => {
-                    (NodeState::Ready, format!("tasks go to {agent} by default"), facts, None)
+            let task_agent = match &tasks.default_runner {
+                nypi_core::config::WorkerRunner::Acp(agent) => Some(agent.clone()),
+                _ => None,
+            };
+            // There is a Principal only with chat in front.
+            let principal = settings.chat.model.as_ref().and_then(|_| settings.principal.runner_for(tasks));
+            let status = match (task_agent, principal) {
+                (Some(agent), Some(principal)) if agent == principal => {
+                    format!("the Principal runs on {agent}, and tasks by default")
                 }
-                _ => (NodeState::Off, "tasks run on NyPi's own worker".into(), facts, None),
-            }
+                (Some(agent), Some(principal)) => {
+                    format!("tasks go to {agent} by default, the Principal to {principal}")
+                }
+                (Some(agent), None) => format!("tasks go to {agent} by default"),
+                (None, Some(principal)) => format!("the Principal runs on {principal}; tasks on NyPi's own worker"),
+                (None, None) => {
+                    return (NodeState::Off, "tasks run on NyPi's own worker".into(), facts, None);
+                }
+            };
+            (NodeState::Ready, status, facts, None)
         }
         "skills" => match input.skills {
             0 => (NodeState::Off, "none installed".into(), vec![], None),
@@ -1247,7 +1289,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.notify.telegram = false;
         let quiet = build(&Inputs { settings, sandbox_here: true, ..Default::default() });
-        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
+        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 71));
         assert_eq!(node(&quiet, "acp").status, "tasks go to agy by default");
         let state = |id: &str| (node(&quiet, id).state, node(&quiet, id).status.as_str());
         assert_eq!(state("supervisor"), (NodeState::Off, "not installed: nypi hub up"));
@@ -1264,6 +1306,59 @@ mod tests {
         assert_eq!(state("owner"), (NodeState::Ready, "nothing waits for you"));
         assert!(quiet.edges.iter().all(|edge| !edge.active), "nothing moves on a quiet machine");
         assert_eq!(node(&quiet, "worker").source, "crates/nypi-core/src/runtime/mod.rs");
+    }
+
+    /// Decision D137: the map says what the Principal is set to run on, never that the Planning
+    /// model always runs it.
+    #[test]
+    fn the_principal_says_what_it_runs_on_and_what_happens_when_that_fails() {
+        let shown = |settings: serde_json::Value| {
+            let settings: Settings = serde_json::from_value(settings).unwrap();
+            let map = build(&Inputs { settings, ..Default::default() });
+            let principal = node(&map, "principal");
+            let facts: Vec<(String, String)> =
+                principal.facts.iter().map(|fact| (fact.label.clone(), fact.value.clone())).collect();
+            let acp = (node(&map, "acp").state, node(&map, "acp").status.clone());
+            (principal.state, principal.status.clone(), facts, acp)
+        };
+        let has = |facts: &[(String, String)], label: &str, value: &str| {
+            assert!(facts.contains(&(label.into(), value.into())), "{label}: {value} in {facts:?}");
+        };
+
+        let chat = json!({ "model": "a/fast" });
+        let (state, status, facts, acp) =
+            shown(json!({ "chat": chat, "defaultModel": "a/work", "principal": { "acpModel": "theirs" } }));
+        assert_eq!((state, status.as_str()), (NodeState::Ready, "idle; on agy, else a/work"));
+        has(&facts, "Runs on", "agy (principal.runner agy)");
+        has(&facts, "Its model", "theirs");
+        has(&facts, "When it fails", "NyPi's own loop takes over on a/work");
+        assert_eq!(acp, (NodeState::Ready, "the Principal runs on agy, and tasks by default".into()));
+
+        let (state, status, facts, acp) = shown(json!({ "chat": chat, "tasks": { "defaultRunner": "native" },
+            "principal": { "runner": "native", "model": "a/plan" } }));
+        assert_eq!((state, status.as_str()), (NodeState::Ready, "idle; NyPi's own loop on a/plan"));
+        has(&facts, "Runs on", "NyPi's own loop");
+        has(&facts, "Model", "a/plan");
+        assert!(!facts.iter().any(|(label, _)| label == "When it fails"));
+        assert_eq!(acp.0, NodeState::Off);
+
+        let (_, status, facts, acp) = shown(json!({ "chat": chat, "tasks": { "defaultRunner": "native" },
+            "principal": { "fallbackToNative": false } }));
+        assert_eq!(status, "idle; on agy, no fallback");
+        has(&facts, "When it fails", "the activation fails (principal.fallbackToNative is off)");
+        assert_eq!(acp.1, "the Principal runs on agy; tasks on NyPi's own worker");
+
+        // An agent the settings do not let run.
+        let off = json!({ "agy": { "enabled": false } });
+        let (state, status, ..) = shown(json!({ "chat": chat, "tasks": off, "defaultModel": "a/work" }));
+        assert_eq!((state, status.as_str()), (NodeState::Ready, "idle; agy cannot run: a/work instead"));
+        let (state, ..) = shown(json!({ "chat": chat, "tasks": off, "principal": { "fallbackToNative": false } }));
+        assert_eq!(state, NodeState::Down);
+
+        // With no chat in front there is no Principal, whatever its runner says.
+        let (_, status, _, acp) = shown(json!({ "tasks": { "defaultRunner": "native" } }));
+        assert_eq!(status, "off: one agent does everything");
+        assert_eq!(acp.0, NodeState::Off);
     }
 
     #[test]

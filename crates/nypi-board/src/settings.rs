@@ -1,12 +1,14 @@
 //! The Settings page's side of the board (decision D106): what every model setting and every
-//! prompt say now, and the four actions that change them. A model choice is written into
-//! `settings.json` and a prompt into `~/.nypi/prompt/<name>.md`; the hub's planes read both
-//! again at the start of their next turn, planning step, or task (`LiveSettings`,
-//! `PromptBook`), so nothing needs a restart. The board writes these as the user: it is the
-//! user's interface, and nothing the agent can call reaches either file (`Protected`).
+//! prompt say now, who runs the Principal (decision D137), and the actions that change them. A
+//! choice is written into `settings.json` and a prompt into `~/.nypi/prompt/<name>.md`; the hub's
+//! planes read both again at the start of their next turn, planning step, or task
+//! (`LiveSettings`, `PromptBook`), so nothing needs a restart. The board writes these as the user:
+//! it is the user's interface, and nothing the agent can call reaches either file (`Protected`).
 
-use nypi_board_proto::{ActionResult, ModelChoice, ModelSetting, PromptSetting, SettingsView};
-use nypi_core::config::{Paths, Settings};
+use nypi_board_proto::{
+    ActionResult, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, RunnerChoice, SettingsView,
+};
+use nypi_core::config::{Paths, Settings, TaskSettings, WorkerRunner};
 use nypi_core::live_settings::{MODEL_SLOTS, value_at};
 use nypi_core::prompt_book::{PROMPTS, PromptBook};
 
@@ -84,7 +86,59 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
         })
         .collect();
     let levels = nypi_ai::ThinkingLevel::ALL.iter().map(|level| level.as_str().to_string()).collect();
-    Ok(SettingsView { models, catalog, levels, prompts })
+    Ok(SettingsView { models, catalog, levels, prompts, principal: principal(&settings) })
+}
+
+/// Why the settings do not let the coding agent `name` run; None when they do.
+fn agent_problem(tasks: &TaskSettings, name: &str) -> Option<String> {
+    match tasks.acp_agent(name) {
+        None => Some(format!("No coding agent named {name} is set up (tasks.acpAgents).")),
+        Some(profile) if !profile.enabled => Some(format!("The coding agent {name} is turned off.")),
+        Some(_) => None,
+    }
+}
+
+/// Who runs the Principal as the settings say (decision D137), for the Settings page, the System
+/// map, and the Principal's card alike.
+pub fn principal(settings: &Settings) -> PrincipalSetting {
+    let (principal, tasks) = (&settings.principal, &settings.tasks);
+    let choice = |runner: WorkerRunner| {
+        let would = nypi_core::config::PrincipalSettings { runner, ..principal.clone() };
+        let agent = would.runner_for(tasks);
+        let available = agent.as_deref().is_none_or(|agent| agent_problem(tasks, agent).is_none());
+        RunnerChoice { runner: would.runner.name().into(), agent, available }
+    };
+    let named = tasks.acp_agent_names().into_iter().map(WorkerRunner::Acp);
+    // A name a setting cannot say (`WorkerRunner::parse` reads lowercase, and two words of its own)
+    // would be saved as one thing and read as another.
+    let named = named.filter(|runner| WorkerRunner::parse(runner.name()) == *runner);
+    let mut choices: Vec<RunnerChoice> = named.chain([WorkerRunner::Native, WorkerRunner::Auto]).map(choice).collect();
+    if !choices.iter().any(|choice| choice.runner == principal.runner.name()) {
+        choices.push(choice(principal.runner.clone()));
+    }
+    let agent = principal.runner_for(tasks);
+    // An empty name is none, as the planes read it.
+    let named = |model: &Option<String>| model.clone().filter(|model| !model.trim().is_empty());
+    PrincipalSetting {
+        runner: principal.runner.name().into(),
+        choices,
+        problem: agent.as_deref().and_then(|agent| agent_problem(tasks, agent)),
+        agent_model: named(&principal.acp_model).filter(|_| agent.is_some()),
+        agent,
+        fallback_to_native: principal.fallback_to_native,
+        native_model: named(&principal.model).or_else(|| named(&settings.default_model)),
+    }
+}
+
+/// What the Principal is set to run on, as a model's name is shown: `agy`, `agy/<its model>`, or
+/// NyPi's own `provider/id`.
+pub fn principal_model(settings: &Settings) -> String {
+    let principal = principal(settings);
+    match (principal.agent, principal.agent_model) {
+        (Some(agent), Some(model)) => format!("{agent}/{model}"),
+        (Some(agent), None) => agent,
+        (None, _) => principal.native_model.unwrap_or_default(),
+    }
 }
 
 fn done(message: &str) -> ActionResult {
@@ -95,7 +149,12 @@ fn refused(message: impl Into<String>) -> ActionResult {
     ActionResult { ok: false, message: message.into() }
 }
 
+/// Write one key. Only into a file that reads as settings (decision D135): `save_global` itself
+/// refuses what is not JSON, and would put an object in the place of a section that is not one.
 fn save(paths: &Paths, key: &str, value: serde_json::Value, message: &str) -> ActionResult {
+    if let Err(error) = load(paths) {
+        return refused(format!("Could not save it: {error}."));
+    }
     let parts: Vec<&str> = key.split('.').collect();
     match Settings::save_global(paths, &parts, value) {
         Ok(()) => done(message),
@@ -123,6 +182,11 @@ pub fn set_model(paths: &Paths, key: &str, model: Option<&str>) -> ActionResult 
                 let reference = found.reference();
                 let when = match key {
                     "chat.model" => "from the next turn",
+                    "principal.model"
+                        if load(paths).is_ok_and(|now| now.principal.runner_for(&now.tasks).is_some()) =>
+                    {
+                        "when NyPi's own loop takes over from the coding agent"
+                    }
                     "principal.model" => "from the next planning step",
                     _ => "from the next task",
                 };
@@ -140,6 +204,37 @@ pub fn set_thinking(paths: &Paths, key: &str, level: &str) -> ActionResult {
         return refused(format!("There is no thinking level {level}."));
     };
     save(paths, key, serde_json::json!(level.as_str()), &format!("{} thinks at {}.", slot.title, level.as_str()))
+}
+
+/// Choose who runs the Principal (decision D137): a runner the Settings page offers, written
+/// exactly so. The next activation reads it; one under way finishes as it began.
+pub fn set_principal_runner(paths: &Paths, runner: &str) -> ActionResult {
+    let settings = match load(paths) {
+        Ok(settings) => settings,
+        Err(error) => return refused(format!("Could not save it: {error}.")),
+    };
+    let runner = runner.trim();
+    let choice = principal(&settings).choices.into_iter().find(|choice| choice.runner == runner);
+    let problem = match &choice {
+        Some(choice) => choice.agent.as_deref().and_then(|agent| agent_problem(&settings.tasks, agent)),
+        None => Some(format!("There is no runner {runner:?} for the Principal.")),
+    };
+    if let Some(problem) = problem {
+        return refused(problem);
+    }
+    let on = choice.and_then(|choice| choice.agent).unwrap_or_else(|| "NyPi's own loop".into());
+    let message = format!("The Principal runs on {on} from the next planning step.");
+    save(paths, "principal.runner", serde_json::json!(runner), &message)
+}
+
+/// Whether NyPi's own loop takes over when the Principal's coding agent fails (decision D137).
+pub fn set_principal_fallback(paths: &Paths, enabled: bool) -> ActionResult {
+    let message = if enabled {
+        "When the coding agent fails, NyPi's own loop takes over."
+    } else {
+        "When the coding agent fails, the planning step fails, and you are told."
+    };
+    save(paths, "principal.fallbackToNative", serde_json::json!(enabled), message)
 }
 
 pub fn save_prompt(paths: &Paths, name: &str, text: &str) -> ActionResult {
@@ -210,6 +305,94 @@ mod tests {
         assert_eq!(Settings::load(&paths, &paths.home).unwrap().principal.thinking, "low");
     }
 
+    /// Decision D137: the Principal's runner is one the settings know and let run, written alone.
+    #[test]
+    fn the_principals_runner_is_one_there_is_and_is_read_again_by_the_planes() {
+        let (_dir, paths) = home();
+        let own = view(&paths).unwrap().principal;
+        assert_eq!((own.runner.as_str(), own.agent.as_deref()), ("agy", Some("agy")));
+        assert!(own.fallback_to_native && own.problem.is_none());
+        let offered = |own: &PrincipalSetting| -> Vec<(String, bool)> {
+            own.choices.iter().map(|choice| (choice.runner.clone(), choice.available)).collect()
+        };
+        let plain = [("agy", true), ("native", true), ("auto", true)].map(|(runner, on)| (runner.to_string(), on));
+        assert_eq!(offered(&own), plain);
+
+        std::fs::write(
+            paths.settings(),
+            r#"{ "entry": "nypi.example.com:443", "defaultModel": "a/work",
+                 "principal": { "acpModel": "theirs", "thinking": "low" },
+                 "tasks": { "defaultRunner": "other", "acpAgents": {
+                   "other": { "binary": "other" }, "asleep": { "enabled": false }, "Upper": {}, "native": {} } } }"#,
+        )
+        .unwrap();
+        // The planes follow the file the board writes, with no restart.
+        let started = Settings::load(&paths, &paths.home).unwrap();
+        let live = nypi_core::live_settings::LiveSettings::new(&paths, &paths.home, &started);
+        let runs_on = |live: &nypi_core::live_settings::LiveSettings| {
+            let now = live.settings();
+            (now.principal.runner_for(&now.tasks), now.principal.fallback_to_native)
+        };
+        assert_eq!(runs_on(&live), (Some("agy".into()), true));
+
+        let before = std::fs::read(paths.settings()).unwrap();
+        for refused in ["nobody", "", "AGY", "nypi", "Upper", "upper", "asleep", "../agy", "agy --yolo"] {
+            let answer = set_principal_runner(&paths, refused);
+            assert!(!answer.ok && !answer.message.is_empty(), "{refused:?}: {answer:?}");
+        }
+        assert_eq!(std::fs::read(paths.settings()).unwrap(), before, "a refusal writes nothing");
+        assert!(set_principal_runner(&paths, "asleep").message.contains("turned off"));
+
+        assert!(set_principal_runner(&paths, "other").ok);
+        assert_eq!(runs_on(&live), (Some("other".into()), true));
+        assert!(set_principal_runner(&paths, "native").ok);
+        assert_eq!(runs_on(&live), (None, true));
+        let now = view(&paths).unwrap().principal;
+        assert_eq!((now.agent, now.agent_model, now.native_model.as_deref()), (None, None, Some("a/work")));
+        assert_eq!(principal_model(&load(&paths).unwrap()), "a/work");
+        assert!(set_principal_fallback(&paths, false).ok);
+        assert!(set_principal_runner(&paths, "auto").ok);
+        assert_eq!(runs_on(&live), (Some("other".into()), false), "auto is what tasks run on");
+        let now = view(&paths).unwrap().principal;
+        assert_eq!((now.runner.as_str(), now.agent.as_deref()), ("auto", Some("other")));
+        assert_eq!((now.agent_model.as_deref(), now.fallback_to_native), (Some("theirs"), false));
+        assert_eq!(principal_model(&load(&paths).unwrap()), "other/theirs");
+        let expected = [("agy", true), ("asleep", false), ("other", true), ("native", true), ("auto", true)];
+        assert_eq!(offered(&now), expected.map(|(runner, on)| (runner.to_string(), on)));
+
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();
+        assert_eq!(file["entry"], "nypi.example.com:443");
+        assert_eq!(file["principal"]["thinking"], "low", "the rest of the section is kept");
+        assert_eq!(file["principal"]["fallbackToNative"], false);
+
+        // The Planning model's answer says what it is for.
+        let known = registry(&paths).all()[0].reference();
+        assert!(set_model(&paths, "principal.model", Some(&known)).message.contains("takes over"));
+        assert!(set_principal_runner(&paths, "native").ok);
+        assert!(set_model(&paths, "principal.model", Some(&known)).message.contains("next planning step"));
+    }
+
+    /// A runner written by hand that names nobody is shown as it is, with what is wrong.
+    #[test]
+    fn a_runner_that_is_not_set_up_is_shown_with_its_problem() {
+        let (_dir, paths) = home();
+        std::fs::write(paths.settings(), r#"{ "principal": { "runner": "ghost" } }"#).unwrap();
+        let now = view(&paths).unwrap().principal;
+        assert_eq!((now.runner.as_str(), now.agent.as_deref()), ("ghost", Some("ghost")));
+        assert!(now.problem.unwrap().contains("ghost"));
+        assert_eq!(now.choices.last().map(|choice| (choice.runner.as_str(), choice.available)), Some(("ghost", false)));
+        assert!(!set_principal_runner(&paths, "ghost").ok);
+        // `auto` that leads to nobody is refused as that agent is.
+        std::fs::write(paths.settings(), r#"{ "tasks": { "defaultRunner": "ghost" } }"#).unwrap();
+        assert!(!set_principal_runner(&paths, "auto").ok);
+        assert!(set_principal_runner(&paths, "agy").ok);
+        // A model named by nothing is none.
+        let empty = r#"{ "defaultModel": "a/work", "principal": { "model": " ", "acpModel": "" } }"#;
+        std::fs::write(paths.settings(), empty).unwrap();
+        let now = view(&paths).unwrap().principal;
+        assert_eq!((now.native_model.as_deref(), now.agent_model), (Some("a/work"), None));
+    }
+
     /// Decision D135: only a file that is not there is the defaults. One that is there and does not
     /// read is an error that names none of its content, and nothing is written over it.
     #[test]
@@ -225,12 +408,28 @@ mod tests {
             assert!(view(&paths).is_err());
             assert!(!set_model(&paths, "principal.model", Some(&known)).ok, "{text:?}");
             assert!(!set_thinking(&paths, "principal.thinking", "low").ok, "{text:?}");
+            for answer in [set_principal_runner(&paths, "native"), set_principal_fallback(&paths, false)] {
+                assert!(!answer.ok && !answer.message.contains("sk-"), "{text:?}: {answer:?}");
+            }
             assert_eq!(std::fs::read(paths.settings()).unwrap(), text, "left as it was");
         }
         // A setting of the wrong kind: its value stays out of the words too.
         std::fs::write(paths.settings(), r#"{ "watchdog": { "enabled": "sk-value" } }"#).unwrap();
         let why = load(&paths).unwrap_err().to_string();
         assert!(!why.contains("sk-"), "{why}");
+        // JSON, and no settings: a section that is not one is not replaced either.
+        for text in [r#"{ "principal": "sk-value" }"#, r#"{ "watchdog": { "enabled": "sk-value" } }"#] {
+            std::fs::write(paths.settings(), text).unwrap();
+            for answer in [
+                set_principal_runner(&paths, "native"),
+                set_principal_fallback(&paths, false),
+                set_thinking(&paths, "principal.thinking", "low"),
+                set_model(&paths, "principal.model", Some(&known)),
+            ] {
+                assert!(!answer.ok && !answer.message.contains("sk-"), "{answer:?}");
+            }
+            assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), text, "left as it was");
+        }
         // There, and not a file to be read.
         std::fs::remove_file(paths.settings()).unwrap();
         std::fs::create_dir(paths.settings()).unwrap();

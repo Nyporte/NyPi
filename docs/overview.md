@@ -149,7 +149,7 @@ flowchart TB
 sequenceDiagram
     actor User as "用户"
     participant Chat as "Chat 层 (快模型 · 唯一发声口)"
-    participant Prin as "Principal 层 (旗舰模型 · 激活调度栈)"
+    participant Prin as "Principal 层 (默认 agy 编码代理, 可回退到 NyPi 自己的模型 · 激活调度栈)"
     participant Vault as "金库与存储 (Vault / Ledger / Goals)"
     participant Pool as "TaskPool (并发 Worker / Specialist)"
 
@@ -192,6 +192,7 @@ sequenceDiagram
 - **按优先级抢占的独占激活栈（`Activation`）**：同一时刻最多运行一个激活，分三级优先级：
   - `P0`（用户通过 `Chat` 转交的诉求）> `P1`（任务结项验收、定时任务触发、Webhook 外部素材入库）> `P2`（系统空闲期的目标巡检与金库整理）。
   - 当 `P0` 到来打断正在运行的 `P1`/`P2` 时，**已完成的多步推理与工具结果原样保留挂起（`Suspended`）**；等 `P0` 处理完写入决策日志（`DecisionJournal`）后，被挂起的激活弹出恢复，并在末尾自动补上 `<resumption_delta>` 告知刚才期间发生了什么新决定。
+- **由谁运行（D137）**：默认在编码代理 `agy` 上经 ACP 运行，只能使用 `Principal` 自己的工具；代理失败时自动回退到 NyPi 自己的循环（`principal.model`），不重复已做过的事。也可设为 `native` 直接使用 Planning 模型（详见第六节 2ac）。
 - **四层同心上下文（`briefing.rs`）**：
   1. **缓存稳定的系统提示词**：`principal.md`（规则 + 做事方法）+ 用户画像 `<portrait>` + 自我规则 `<self>`，跨轮次与跨激活字节级不变，最大化命中大模型前缀缓存；
   2. **全局态势（`<situational_radar>`）**：按双时钟排序的目标状态、在途任务、挂起/排队激活、未来 48 小时日程、当前焦点与在线设备、最近 15 条历史决策；
@@ -306,9 +307,9 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **记忆与 `bash`**：`memory` 的 `remember` / `update` 最多等嵌入 250 毫秒，超时先写入（可按词、标签、时间检索），嵌入稍后在后台补上；`bash` 只在输出增长时才上报进度。
 
 ### 2d. 提示词与模型集中配置、全量外置热更新与占位符校验（D106 / D108）
-- **全部提示词零硬编码、热更新并校验占位符**：模型读到的全部 53 份提示词均作为独立 Markdown 文件存放在 `crates/nypi-core/prompts/<名称>.md`，统一注册于 `prompt_book.rs`（包括 `chat`、`principal`、`worker` 三份主提示词——原 `core.md` 已更名为 `worker.md`——工人通用与工具规则、任务简报/工作区/项目计划/专家/段落导语、三平面间通信与 Principal 各触发开场白及审阅准则、入站 Webhook 归档任务、目标复盘、反思、用户画像、空闲思考及其笔记整理、旁观者、三段摘要提示词及全部宿主提醒）。用户版本存为 `~/.nypi/prompt/<名称>.md`，在每次使用处热读取，下一轮/下一次规划或任务即生效且不影响进行中的运行。保存与磁盘热加载都会严格校验必填 `{{...}}` 占位符是否齐全（缺失则在保存时拒收、磁盘手改缺项时安全回退内置文本并向 Inspector 告警），模板替换采用单遍扫描防止用户输入或工具输出中的字面 `{{...}}` 被二次展开；单份上限 128 KB，与内置一致即恢复默认。
+- **全部提示词零硬编码、热更新并校验占位符**：模型读到的全部 55 份提示词均作为独立 Markdown 文件存放在 `crates/nypi-core/prompts/<名称>.md`，统一注册于 `prompt_book.rs`（包括 `chat`、`principal`、`worker` 三份主提示词——原 `core.md` 已更名为 `worker.md`——工人通用与工具规则、任务简报/工作区/项目计划/专家/段落导语、三平面间通信与 Principal 各触发开场白及审阅准则、入站 Webhook 归档任务、目标复盘、反思、用户画像、空闲思考及其笔记整理、旁观者、三段摘要提示词及全部宿主提醒）。用户版本存为 `~/.nypi/prompt/<名称>.md`，在每次使用处热读取，下一轮/下一次规划或任务即生效且不影响进行中的运行。保存与磁盘热加载都会严格校验必填 `{{...}}` 占位符是否齐全（缺失则在保存时拒收、磁盘手改缺项时安全回退内置文本并向 Inspector 告警），模板替换采用单遍扫描防止用户输入或工具输出中的字面 `{{...}}` 被二次展开；单份上限 128 KB，与内置一致即恢复默认。
 - **全部模型一处可选**：`live_settings.rs` 跟踪 `settings.json` 中各模型槽位（`chat.model`、`principal.model`、`defaultModel`、`reflection.model`、`portrait.model`、`dmn.model`、`thinking.model`、`approval.guardian.model`）与各自的思考等级；文件变化（长度或修改时间）时才重读，写了一半的文件不算数。`Chat` 在下一轮、`Principal` 在下一次规划、工人在下一次运行或新任务、单次调用的旁路（画像等）在下一次调用时换用新模型，无需重启 Hub。进程启动后文件未改动的键不会覆盖 `--model` 等命令行选择；每个平面对同一次修改只采纳一次，之后用户用 `/model` 另选也不会被改回。未知模型会告警并保持原模型；开关 `Chat` 平面仍需重启。
-- **工作台 `Settings` 页（`/settings`）**：列出每个模型槽位（可选已有密钥的模型，也可显示无密钥的模型）与思考等级，以及每段提示词（可编辑、撤销、查看内置文本、恢复默认）。读写经 `/api/settings` 与 `setModel`、`setThinking`、`savePrompt`、`resetPrompt` 四个动作，只能改这些具名的键与文件。
+- **工作台 `Settings` 页（`/settings`）**：列出每个模型槽位（可选已有密钥的模型，也可显示无密钥的模型）与思考等级，以及每段提示词（可编辑、撤销、查看内置文本、恢复默认）。“Planning” 卡片还可选择由谁运行 `Principal` 以及是否自动回退（D137，见 2ac）。读写经 `/api/settings` 与 `setModel`、`setThinking`、`setPrincipalRunner`、`setPrincipalFallback`、`savePrompt`、`resetPrompt` 六个动作，只能改这些具名的键与文件。
 
 ### 2e. 延迟与前缀缓存优化（D113）
 依据生产日志（简单请求端到端 4–6 分钟，而工具实际只运行几秒）所做的修正：
@@ -478,6 +479,14 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **模块化**：`nypi-cli` 拆为 `main.rs`、`cli.rs`、`admin.rs`、`dispatch.rs`；可由个人机器转交的命令只有一张表（`ADMIN_COMMANDS` / `NOT_CARRIED`）；守护进程以 `Managed` 统一管理 Hub、节点与中继，并行停止，总时长不超过一次 10 秒等待；`config.rs` 拆出 `config/{project,surfaces,tests}.rs`，远端受信文件夹的设置按 `REMOTE_TRUSTED_SETTINGS` 白名单读取。
 - **日程与评测**：夏令时跳过的时刻取跳变后的第一个有效时刻；显示的下次触发与实际触发同源（`due_at`）；有 Chat 时不再发“已启动定时任务”的通知；定时任务的包装文字成为提示词 `scheduled-task`；三平面评测等到 Chat 不再欠任何话（`is_busy`），工具失败按 `tool_call_id` 归属。
 - **终端、通知与文件**：`30分` 之类的时长不再崩溃，五行以下的终端可以绘制，SIGTERM/SIGHUP 时恢复终端，表情、旗帜与组合字符整体移动、删除和换行；Webhook 不跟随重定向；桌面通知在 NyPi.app 取走文件后才算送达，否则收回并改用 `osascript`；发件箱过大时压缩早已送达的旧通知；`telegram.code` 与 `telegram.json` 以 0600 整写。
+
+### 2ac. `Principal` 运行在编码代理上，并自动回退到 NyPi 自己的循环（D137）
+- **由谁运行**：`principal.runner` 默认为 `agy`，也可以是 `tasks.acpAgents` 下的其他代理、`native`（NyPi 自己的循环）或 `auto`（与 `tasks.defaultRunner` 相同）；每次激活开始时读取，改动无需重启。`principal.acpModel` 是代理自己的模型，`principal.model` 始终是 NyPi 自己循环的模型，也就是回退模型（未设则用 Work 模型）。这四项设置（`runner`、`fallbackToNative`、`fallbackCooldownSeconds`、`acpModel`）只取自用户自己的设置（`USER_ONLY_SETTINGS`）。
+- **常驻程序、每次激活一个会话**（`principal/acp.rs`）：由本机 Node 在沙箱内、空的临时文件夹中启动，程序在激活之间保持运行；每次激活各开一个会话，结束即关闭，被挂起的激活保留自己的会话并在其中继续。
+- **只有 `Principal` 自己的工具**（D84，`lockdown.rs`）：工具经仅限本机回环的 MCP 服务提供（随机令牌、无法猜测的服务名），每次调用都由 `AgentConfig::carry_out` 执行，先过 Inspector 的门禁，再经脱敏。代理自带工具的请求一律立即拒绝且不打扰用户；未经询问就运行的，立即停止该轮。
+- **不重复副作用的自动回退**（`fallback.rs`）：代理无法启动、登录、完成或违规时，尚未改变任何东西的激活在 NyPi 自己的循环中从头开始；已经做过事的则带着全部调用与结果继续，不重复执行；已由最后一次调用结束的就此结束。之后代理进入冷却（默认 300 秒，连续失败逐次翻倍，最长一小时），故障开始与恢复时各通知用户一次。关闭 `fallbackToNative` 时，该次激活失败并告知用户。
+- **看板**：`Settings` 的 “Planning” 卡片可切换运行者与自动回退，并说明所选模型此时是回退模型还是直接运行每次规划；服务端只接受已配置且未关闭的名称，`settings.json` 读不出来时拒绝写入。系统拓扑图与 `Principal` 卡片显示实际配置的运行者。
+- **评测**：`nypi eval` 的临时主目录固定 `principal.runner` 与 `tasks.defaultRunner` 为 `native`，只测量指定的模型。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

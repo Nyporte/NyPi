@@ -811,6 +811,18 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
                 off_thread(board, move |board| super::settings::set_thinking(&board.paths, &key, &level)).await,
             );
         }
+        Action::SetPrincipalRunner { runner } => {
+            return acted(
+                board,
+                off_thread(board, move |board| super::settings::set_principal_runner(&board.paths, &runner)).await,
+            );
+        }
+        Action::SetPrincipalFallback { enabled } => {
+            return acted(
+                board,
+                off_thread(board, move |board| super::settings::set_principal_fallback(&board.paths, enabled)).await,
+            );
+        }
         Action::SavePrompt { name, text } => {
             return acted(
                 board,

@@ -536,6 +536,14 @@ pub enum Action {
         key: String,
         level: String,
     },
+    /// Choose who runs the Principal (decision D137): one of the Settings page's `choices`.
+    SetPrincipalRunner {
+        runner: String,
+    },
+    /// Whether NyPi's own loop takes an activation over when the Principal's coding agent fails.
+    SetPrincipalFallback {
+        enabled: bool,
+    },
     /// Save the user's version of a prompt.
     SavePrompt {
         name: String,

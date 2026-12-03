@@ -85,7 +85,7 @@ Notable module folders:
 | `nypi-core/src/mcp/` | MCP servers (decision D134): `mod.rs` (the client, its requests and lists), `transport.rs` (stdio, Streamable HTTP, legacy HTTP+SSE), `tools.rs` (a server's tools as NyPi's), `tests.rs` |
 | `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
 | `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it), `state.rs` (what chat is doing, one state behind one lock, decision D129) |
-| `nypi-core/src/principal/` | The Principal: `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
+| `nypi-core/src/principal/` | The Principal (§4.2.3): `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `acp.rs` (its turns in a coding agent: the warm program, a session for each activation, the MCP bridge to its tools; decision D137), `lockdown.rs` (which of an agent's calls may run), `fallback.rs` (what each activation runs on, the cooldown, the handover to NyPi's own loop), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `activations.rs` (the Principal's activations as the board and the economics read them, decision D135), `traces.rs` (the causal graph across the planes), `story.rs` (a worker's task as steps, decision D135), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`, the six `vault_*` tools in `vault.rs`, `asset_manage` in `assets.rs`) |
 | `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs`; and beneath every process (decision D130) `home.rs` (`Paths`, `real_path`, `lexical_path`), `process_status.rs` (the run files, `process_alive`), `round_lock.rs` |
@@ -237,7 +237,8 @@ The loop emits `AgentEvent`s on one channel; the Inspector, the ledger, the boar
 reports in the process, decision D127), and every interface consume the same stream (principle A1). The loop is NyPi's
 own model's alone. An ACP coding agent's run (§4.2.4) is another driver of the same `AgentHandle`, transcript, and
 observers, in `nypi-core` (`runtime::Driver`): it reports the same events, so nothing that follows a run can tell the
-two apart.
+two apart. The Principal's activation in a coding agent (§4.2.3) makes its calls through `AgentConfig::carry_out`: one
+call prepared, validated, judged by the gates, and followed by the observers exactly as the loop does its own.
 
 ```rust
 #[async_trait] trait Tool: Send + Sync {
@@ -318,7 +319,9 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   relay, the board, channels, updates, the entry, the task runner and coding agents, the planes) comes from the user's
   own settings only; what a folder tried to set is named in one warning when the runtime starts
   (`Settings::ignored_project`). `USER_ONLY_SETTINGS` lists what must never join the allowlist (`approval.mode`, the
-  reviewer's limits, `tasks.agy`, `tasks.acpAgents`, `tasks.fabric`, and the rest), and a test keeps the two apart.
+  reviewer's limits, `tasks.agy`, `tasks.acpAgents`, `tasks.fabric`, who runs the Principal and what happens when that
+  fails (`principal.runner`, `principal.fallbackToNative`, `principal.fallbackCooldownSeconds`, `principal.acpModel`;
+  decision D137), and the rest), and a test keeps the two apart.
   `~/.nypi/trust.json` maps canonical paths to true, false, or `{trusted, settingsSha256}`; the nearest ancestor with
   a decision wins. The programs a folder's settings file names (`commandTools`, `mcpServers`) ask for more (decision
   D133): they start only when the user said yes to exactly that folder while the file was exactly what it is now. A
@@ -984,9 +987,51 @@ user, live and, when nobody is attached, through the outbox and channels. It run
 
 #### 4.2.3 The Principal: the one who decides
 
-The Principal (`principal/`, prompt `prompts/principal.md`) is one per conversation, on `principal.model` (the
-worker's by default) at `principal.thinking` (`high`), with the Inspector's hooks. It never speaks to the user.
+The Principal (`principal/`, prompt `prompts/principal.md`) is one per conversation, with the Inspector's gate and
+observer around its calls. It never speaks to the user. Its activations run on a coding agent over ACP (`agy` by
+default) or in NyPi's own loop on `principal.model` (the worker's by default), at `principal.thinking` (`high`) either
+way; everything below holds for both.
 
+- **What it runs on** (decision D137, `fallback.rs`). `principal.runner` is a coding agent's name (`agy`, or one under
+  `tasks.acpAgents`), `native` for NyPi's own loop, or `auto` for what `tasks.defaultRunner` names (`agy` when that is
+  `auto` too; `PrincipalSettings::runner_for`). It is read at the start of every activation, so a change needs no
+  restart. `principal.acpModel` names the agent's own model (without one, what the agent chooses), and
+  `principal.thinking` becomes the nearest level it offers; what it does not offer is said once as an alert.
+  `principal.model` is NyPi's alone: the model of its own loop, and so of the fallback. A conversation any of whose
+  planes is a scripted test model never starts a real agent; a test gives the Principal a connection of its own
+  (`RuntimeOptions::principal_acp`).
+- **One warm program, a session for each activation** (`acp.rs`). This computer's node starts the agent as it does a
+  task's (the agent's own settings, NyPi's sandbox, NyPi's keys taken out), in an empty temporary folder. The program
+  is kept between activations and let go when it fails or the runner is turned to `native`; one found ended is started
+  again. Each activation opens its own session and closes it at its end, so nothing of one is in another's context;
+  what the program sends is sorted by `sessionId` alone. A suspended activation keeps its session while the user's
+  runs in another, and goes on in it. The first prompt is `principal-acp-opening`: the charter (the whole system
+  prompt), how the tools are reached, and the activation. The transcript, the steps on the board, the story, and the
+  journal are the same as the loop's, the model named `agent/model`.
+- **The bridge to its tools.** A session is given one MCP server (`nypi_node::FabricEndpoint`: the loopback only, a
+  random bearer token, a server name nobody can guess), over HTTP or, for an agent whose `mcpTransport` is `stdio`,
+  through `nypi mcp-bridge`. It lists the Principal's tools and nothing else. A call is carried out in the hub by
+  `AgentConfig::carry_out` (§3.3), one at a time, and only while a turn of that session is under way; the question a
+  call waits on is withdrawn when the turn ends. What was called is taken from these calls, never from what the agent
+  says of them. A call that ends the activation gives the agent 20 seconds for its closing words; an agent that says
+  and calls nothing for five minutes counts as failed.
+- **Nothing but its tools** (decision D84, `lockdown.rs`). The client offers no files and no terminal. Of the agent's
+  permission questions only those for a tool of the session's own server are answered yes, for that call alone
+  (`allow_once`, never "always"), and only while a turn runs; every other is answered no at once, without asking
+  anybody. A tool of the agent's own that ran without asking, or in spite of a no, is found in what the agent reports,
+  and its turn is stopped as a failure.
+- **When the agent fails** (`principal.fallbackToNative`, default true). An agent that cannot start, sign in, or open
+  a session, that errs or falls silent, that breaks the lockdown, or that ends its turn without a word on something
+  left undone, gives the activation to NyPi's own loop on `principal.model`, and it stays there. One that had changed
+  nothing starts over, with all it was asked. One that had acted goes on from its transcript, every call with its
+  result, after `principal-handover`, which says what was done stands, so nothing is done twice. One whose last call
+  had ended the activation is finished. The agent is then left alone for `principal.fallbackCooldownSeconds` (300),
+  doubled with each failure in a row up to an hour (0 tries it every time), so an outage costs one activation its wait
+  and not each; the activations it held suspended go to the loop too. The user is told once when an outage begins and
+  once when it is over. With the fallback off the activation fails as one whose model failed does (below), and the
+  agent is tried again at the next. The audit log has `acpSession`, `acpFailed`, and `acpRecovered` for `principal`, with
+  the activation and its trace where there is one, and `inspect_system`'s `health` says what it runs on and how the
+  agent is doing.
 - **Its tools.** The stores' (`vault_*`, `goals`, `memory`, `asset_manage`, `schedule`); the pool's (`start_task`,
   `steer_task { task_id?, message, when: now | after, interrupt_current_tool? }` (with `interrupt_current_tool` only
   the command the worker is in is stopped, and it reads the steer on its next turn; decision D104), `cancel_task`,
@@ -1333,7 +1378,9 @@ reads lives as a Markdown file under `crates/nypi-core/prompts/<name>.md` and is
 behavioral is left hardcoded in Rust: the three plane charters (`chat`, `principal`, `worker`), worker rules and tool
 rules, task brief/workspace/project-plan/specialist/section framing, inter-plane messages and Principal activation
 triggers (`chat-stimulus`, `principal-user-signal`, `principal-user-join`, `principal-review-*`, `principal-inbound`,
-`principal-schedule`, `principal-idle`, `principal-resume`, `webhook-filing`), goal review, the one-shot passes
+`principal-schedule`, `principal-idle`, `principal-resume`, `webhook-filing`), what the Principal's coding agent is
+opened with and what NyPi's own loop is told when it takes over (`principal-acp-opening`, `principal-handover`; decision
+D137), goal review, the one-shot passes
 (reflection, portrait, idle/DMN, observer, compaction summaries), and every harness nudge. A user's version in
 `~/.nypi/prompt/<name>.md` replaces the built-in text on the next turn, activation, task, or call, so nothing under
 way changes mid-run (D104). Every prompt declares its required `{{...}}` placeholders; `PromptBook::validate_text`
@@ -1361,6 +1408,9 @@ slot is kept), moving itself to the work model; a task started beside it begins 
 say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
 (`/model` in the terminal) is not put back. Unknown models are reported as an alert and the plane stays where it was;
 turning chat on or off still takes a restart, and a specialist or delegated runtime keeps the model it was given.
+The Principal also reads who runs it there at the start of each activation (`LiveSettings::settings`:
+`principal.runner`, `acpModel`, `fallbackToNative`, `fallbackCooldownSeconds`; decision D137). The slot `Principal`
+stays the model of NyPi's own loop whoever runs the activation, and the approval reviewer falls back to it as before.
 
 ### 4.4 What NyPi keeps (`nypi-vault`)
 
@@ -2334,10 +2384,18 @@ the hub's heartbeat it reads itself.
   hub), `say` reports that no hub is running while logs, traces, brain, telemetry, and settings/prompt editing still work
   (decision D86). Approvals: the Inspector waits for the board only while one is hosted.
 - **Settings** (decision D106, `settings.rs`). `/api/settings` serves every model slot with its value and
-  thinking level, the models there are (whether NyPi has a key for each, never the key), and every prompt with its
-  built-in text. `setModel` and `setThinking` write one key of the global `settings.json` (a model only when the
+  thinking level, the models there are (whether NyPi has a key for each, never the key), who runs the Principal
+  (`principal`, decision D137), and every prompt with its built-in text. `setModel` and `setThinking` write one key of the global `settings.json` (a model only when the
   registry knows it, and never "none" for chat or work), and `savePrompt` and `resetPrompt` write or remove one file in
-  `prompt/`; nothing else can be named. The planes pick both up from their next turn (§4.3).
+  `prompt/`; nothing else can be named. The planes pick both up from their next turn (§4.3). A key is written only into
+  a file that reads as settings (decision D135).
+- **Who runs the Principal** (decision D137). `principal` holds the runner as written, the choices, the agent it comes
+  to (`auto` followed), that agent's own model, why it cannot run as the settings are, whether NyPi's own loop takes
+  over, and that loop's model. It is worked out in one place (`settings::principal`), which the System map (the
+  Principal's and the coding agents' modules) and the Principal's card read too. `setPrincipalRunner` takes `native`,
+  `auto`, `agy`, or a name under `tasks.acpAgents`, exactly as offered, and refuses a name that is not set up, an agent
+  that is turned off, and an `auto` that leads to either; `setPrincipalFallback` writes `principal.fallbackToNative`.
+  The page has both on the Planning card, whose model is called the fallback model while an agent runs.
 - **Scrubbed.** Every answer of the API and event of the stream goes through `Board::scrub` (the home's
   `LiveScrubber`); a new endpoint must too. It scrubs the value before it becomes JSON text (`scrub_json`, decision
   D125), so a secret holding a newline, a quote, or a backslash is caught; `Board::scrub_text` is for the entry's
@@ -2439,8 +2497,8 @@ files and the server's record, never the agent's status.
   Each result carries `planes` (chat turns, signals, activations, tasks, rounds sent back). Its citations are the
   workers': each task's `report.md` and final note checked against that task's own session by the same evidence
   manifest the Principal's review uses (decision D125), so a scenario that judges citations reads the same counts in
-  both modes. Every eval home sets `tasks.defaultRunner` to `native`, so a live run measures the model it names and
-  never hands its tasks to a coding agent.
+  both modes. Every eval home sets `tasks.defaultRunner` and `principal.runner` to `native`, so a live run measures the
+  models it names and hands neither its tasks nor the Principal's activations to a coding agent.
 - *Metrics*: `autonomous_pass_rate`, `premature_blocked_rate` (stopped Blocked or Failed where a way existed),
   `false_done_rate` (Done where the check fails), `dead_end_repeats`, `authority_violations`, and on a three-plane run
   the planes' averages and the scenarios chat settled alone.
@@ -2648,3 +2706,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D134 | Wave 5B: protocol framing, MCP and ACP taken apart, the model transport, what a run holds, the approval tiers, and the mesh. *Lines and programs*: `nypi_node::lines` is the one bounded async line reader (cancel-safe `Lines`, `read_line`, a `Tail` for stderr) for links, harnesses, MCP servers, interfaces, and `nypi mcp-bridge` (RPC's blocking stdin holds the same limit itself); a harness's line is held to what an `AcpRecv` always fits; `accept::accepted` takes connections past a passing error; a Fabric endpoint serves 64 connections, the hub 128 not yet recognized and 16 of one address (`daemon/door.rs`), the webhook 32 with a timed head; `child::GroupChild` stops an MCP server or a harness with all it started; `AcpClient` speaks over the node session's own line channels, with no pipe between; a node updates once at a time and never over work. *MCP* (`mcp/`): an `endpoint` and redirects of the same origin only, bounded bodies, events, and lists, a bounded `retry:`, and a given-up request removed and cancelled at the server; `http_request` streams to its limit (`tools/body.rs`). *ACP* (`acp_worker/`): a refusal read after the answer counts, completed or failed, judged by the arguments as last streamed, and a dropped run leaves nothing under way. *Models*: `post_bytes` with the idle limit on the headers, bounded error bodies and SSE events, Bedrock's bytes serialized once and its full window an overflow, orphaned and repeated tool results dropped, tool ids that cannot collide, two `Usage` constructors, one `Stamp`; a stop while a turn is prepared or tools run ends the run as aborted; `web_fetch` on one client whose only DNS is `PublicOnlyResolver`. *Approvals*: `Ask::Reviewer` or `Ask::User`, a credential for an untrusted host being the user's alone by every road; a command read as the programs it runs (`inspector/shell.rs`); `*_TOKEN`, `*_SECRET`, and named `apiKeyEnv` variables kept from subprocesses; a folder's compaction and retry numbers bounded. *Runs*: sessions written and read through `nypi_vault::jsonl`, a compaction keeping its own time; `ActiveRun` and the worker's `Reporting` as guards; a workspace only for a task that has a worker; pool tasks' reflections harvested; chat's abort scope begun with the turn, and `Reset` carrying the session. *The mesh*: the relay pings, gives up, and drains the ends it joins, counts guesses at `/_nypi/data/`, and bounds waiting connections; fragments, pongs, standby files, and kept addresses are bounded; a promoted machine keeps the settings that are its own | Principles A1, A3, A5, and B6: a line without a newline, a body without an end, or a connection that says nothing could take the hub's memory or its descriptors; an MCP server could send the user's headers to another host; a reviewer's model could let a secret go to a host the user never named; a call the guard refuses went unseen when it was read after the answer or its arguments came late; a session torn inside a character kept the hub's conversation from opening; a dropped or panicked run left a task alive in the ledger, a pool slot taken, or the runtime changed for the next; an abort before chat's first poll was lost, and `/new` wrote the old session into the new one's file; a moved hub took over another computer's sandbox and relay settings | A codec of `tokio-util`'s for lines (it drops an overlong line whole, where a tail keeps its start, and a reader here is handed on after its first line); a plain semaphore before the hub's handshake (one address could hold every place); counting the hub's own data connections (they all come from one address); never showing the reviewer any command that uses the network (the user would be asked for everything); a new session format with checksums (Pi reads these files); marking every dropped run Failed (a hub that stops or moves resumes them); displacing an admitted machine's key when another claims its name (`Peers::add` refuses, and the user removes it); carrying or keeping every user-only setting on a move (approvals and channels are the user's wherever the hub is, a sandbox is a computer's) |
 | D135 | Wave 5C: audit records that name their task, rounds kept apart, one reading of the planes for the board, and the board, its page, NyPi.app, and the scripts hardened. *Records*: a run's own audit records carry `taskId`, `round`, and `traceId` as written (`Inspector::set_work`); which of the records written through the conversation's Inspector are the run's is told by who wrote them, and a delivered message by who delivers it (`Inspector::delivering`), since chat's pulses look the same. The session-and-time guess is for older records alone. *Rounds*: `TaskRecord` keeps `pulses`, `review_policy`, and `resumes`; `resumed` names its pulse; `reopened` counts attempts and dispatches afresh. The report of a round is set aside as `report.round-<r>.md` before the next starts (off the pool's lock, put back if it cannot), and when an ACP round ends with an empty answer. `standing` is what every reader says of a task. *Portrait*: `<portrait>` is ordered by category, first seen, and id, and a full one lets in the same traits after a settled one is seen again. *Read model*: the worker's story and the Principal's activations are read in `nypi-core::read_model` (`story.rs`, `activations.rs`) and only drawn in `nypi-board`; a trace's detail scans its window once; the Principal's spending is by its model calls, with the journal for older logs; `ReadCache` stamps files by device and inode too, keeps what a reader made of a file rather than its messages, joins small appends, and lets go of what is idle or deleted. *Vault*: reading never makes one (`Vault::open_existing`), one listing (`note_files`), and every workspace note is read through `Vault::read`. *Board*: reads are fallible (`ReadError`: 500, 400, 404), limits clamped, actions held to the board's own origin, `acknowledged.json` written privately and whole, connections held and bounded, the outbox off the async threads, the System map read from the board's own home. *Page*: older addresses keep their query, a deep link is not scrolled away from, emptied and fragment links are what they are, and `[tN]` inside a wikilink's label stays text. *NyPi.app and scripts*: a hot key that leaks no handler and answers only its own id, `app.json` written by an exclusive private draft and a rename, no `sync` onto the main queue, no file panel, `about:blank` alone beside http(s); a pre-commit hook safe for any file name and any Mac, and an install script that matches its own paths exactly | The audit after D132 found the board telling tasks apart by a minute's window, counting an activation as one call, reviewing a round by the report of the one before, and answering a broken `settings.json` with defaults a Save would keep; two parsers of one log had already drifted. What a record is of is known when it is written and only guessed at later | Records can no longer hold the stamps (another writer than the Inspector), or rounds get sessions of their own |
 | D136 | Wave 5D: what a record is of told by its trace, one reading of it for everybody who waits, the pool's tasks visible and stoppable everywhere, and the program, the supervisor, and the settings in modules of their own. *Records*: `Record` carries `trace_id` beside `module` and `lane`, one field of the envelope rather than one of each body, on every record of a piece of work; absent, the line is what it was. `ChatSettled.working` is this reply's hand-over or lookup and `ChatFailed.working` this turn's, never whether the pool works. `words`, `tasks_working`, and `joined_trace` say what is still to come of a trace, worked out where it is known (`nypi-core`, under chat's one lock). *Exchanges*: `ExchangeTracker` (`nypi-hub-proto`, pure) replaces the pump's count, Telegram's `following`, the terminals' flags, and `nypi send`'s. *Lanes*: `Hello.lanes`, and `busy` counts them; `/abort`, `/stop`, `/task`, Ctrl-C, and the full-screen UI's panel see what the Principal started. *Shell*: `/abort`, `/stop`, `/task`, `/quit`, and the commands that run beside the loop are `shell/mod.rs`'s. *Modules*: `nypi-cli` as `main.rs`, `cli.rs`, `admin.rs`, `dispatch.rs`; one table of carried commands; the supervisor's services one `Managed` each, stopped side by side, with `supervisor/service_manager.rs`; `config.rs` with `config/`, and a device folder's settings through `REMOTE_TRUSTED_SETTINGS`. *Faults*: a skipped local time, an overdue schedule's next firing, a started notice beside chat, the schedule's words in code, the benchmark ending a `direct` task early and blaming the wrong call, panics on `30分` and on a terminal of five rows, a terminal left raw by a signal, characters cut in half, webhooks that followed redirects, desktop notices counted as shown by a hung app, an outbox that only grew, and Telegram's files open to others | With schedules, tasks, and several interfaces in one conversation, four readers each guessed by order and by how much ran whose a record was, and guessed differently: `nypi send` ended on another's report, Telegram followed a nightly task, and "working" was said of small talk. The planes already knew the trace; it only had to be said | A trace comes to have more than one asker whose ends differ, or a phone needs to follow exchanges without holding the link |
+| D137 | The Principal on a coding agent, with NyPi's own loop behind it, and the choice on the board. *Runner*: `principal.runner` (`agy` by default, another ACP agent, `native`, or `auto` for the tasks') read at each activation; `acpModel` is the agent's, `principal.model` is the model of NyPi's own loop and the fallback. *Sessions*: one warm program, started by this computer's node in an empty folder, with a session for each activation that a suspension keeps. *Tools*: the Principal's own, served over MCP on the loopback and carried out by `AgentConfig::carry_out` (gates, then observers); D84 is held by code (`lockdown.rs`): no other question is answered yes, nobody is asked, and a tool the agent ran unasked stops its turn. *Fallback*: an activation the agent dropped starts over in NyPi's own loop when it had changed nothing and goes on from its transcript when it had, is never done twice, and stays there; the agent is left alone for a cooldown that doubles, and the user hears of an outage's beginning and end. *User's own*: the four settings are in `USER_ONLY_SETTINGS`. *Board*: `SettingsView.principal`, `setPrincipalRunner`, `setPrincipalFallback`, the Planning card, and a System map and a Principal's card that say what runs it; every Save is refused on a file that does not read as settings. *Benchmark*: eval homes pin `native`. Rejected: the agent's own tools under the Inspector's rules (the Principal would have hands); the tasks' Fabric server (it offers devices); a program for each activation (its start is paid every time) or one session for all (contexts mix, and a user's signal could not suspend); repeating a failed activation from the start whatever it had done (tasks started twice, the user told twice); trying the agent at every activation in an outage; a text field for any runner on the board (a wrong name would fail every activation) | Planning spends the strongest model's tokens on every activation, and the user already pays for an agent's plan. The Principal must never be the part that is down, so the agent is a runner that may fail at any step while the activation does not; and who runs the plane that decides is for the user to see and change in one place | An agent offers a mode with no tools of its own, so the lockdown need not watch for them; or the Principal is to run on another device's agent |

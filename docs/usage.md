@@ -472,11 +472,31 @@ chat's answer when she answers herself, and the worker's report when she hands t
 - If the chat model fails, your message goes straight to the Principal.
 - With nobody attached, what chat tells you for the Principal arrives as a notice (Telegram, `notify.channels`).
 
-**The Principal.** It uses the worker's model unless you name one, at high reasoning effort:
+**The Principal.** It runs on a coding agent you already use (`agy`, the Antigravity CLI, by default), which spends
+that agent's plan, at high reasoning effort. The agent gets the Principal's own tools and no others: no shell, files,
+or web. When it cannot start, sign in, or finish, NyPi's own loop takes the work over on `principal.model` (the worker's
+model unless you name one), without doing anything twice; you are told when that begins and when it is over.
 
 ```json
-{ "principal": { "model": "anthropic/claude-opus-5-5", "thinking": "high", "maxActivationsQueued": 32 } }
+{
+  "principal": {
+    "runner": "agy",
+    "fallbackToNative": true,
+    "fallbackCooldownSeconds": 300,
+    "acpModel": null,
+    "model": "anthropic/claude-opus-5-5",
+    "thinking": "high",
+    "maxActivationsQueued": 32
+  }
+}
 ```
+
+`runner` is `agy`, the name of an agent under `tasks.acpAgents`, `native` (NyPi's own loop, on `model`), or `auto` (what
+`tasks.defaultRunner` says). `acpModel` is the agent's own model, as the agent names it; `model` is always NyPi's.
+After a failure the agent is left alone for `fallbackCooldownSeconds`, longer after each failure in a row, up to an
+hour. With `fallbackToNative` off, what the agent fails at fails, and you are told. The board's Settings page has the
+runner and the fallback on its Planning card; a change applies from the next planning step, with no restart. The first
+four are read from your own settings only.
 
 Nothing you hand it is dropped in silence: whatever it handles ends with a task, a change to its notes, goals, or
 schedules, a word to you, or a stated reason why none is needed (`noted_only`, `already_handled`,

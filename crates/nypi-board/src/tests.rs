@@ -229,7 +229,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
         (node.state, node.status.clone())
     };
     let quiet: Topology = client.json("/api/topology").await;
-    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
+    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 71));
     assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 runtimes reporting".into()));
     assert_eq!(state(&quiet, "terminal"), (NodeState::Absent, "not open".into()));
     assert_eq!(state(&quiet, "hub").0, NodeState::Absent);
@@ -890,6 +890,17 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     assert_eq!(unknown["ok"], false);
     let thinking = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
     assert_eq!(thinking["ok"], true, "{thinking}");
+    assert_eq!((view.principal.runner.as_str(), view.principal.fallback_to_native), ("agy", true));
+    let shown: Value = client.json("/api/principal").await;
+    assert_eq!(shown["card"]["model"], "agy", "the Principal's card names what it runs on: {shown}");
+    let runner = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "native" })).await;
+    assert_eq!(runner["ok"], true, "{runner}");
+    let nobody = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "nobody" })).await;
+    assert_eq!(nobody["ok"], false);
+    let forged = client.act("not-the-csrf", json!({ "action": "setPrincipalRunner", "runner": "agy" })).await;
+    assert_eq!(forged["ok"], false, "{forged}");
+    let fallback = client.act(&csrf, json!({ "action": "setPrincipalFallback", "enabled": false })).await;
+    assert_eq!(fallback["ok"], true, "{fallback}");
     let invalid = client.act(&csrf, json!({ "action": "savePrompt", "name": "chat", "text": "Be brief." })).await;
     assert_eq!(invalid["ok"], false, "missing required placeholders must be refused");
     let custom = "Be brief, {{agent_name}}, for {{user_ref}} work.";
@@ -901,6 +912,8 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     let view: nypi_board_proto::SettingsView = client.json("/api/settings").await;
     let chat = view.models.iter().find(|slot| slot.key == "chat.model").unwrap();
     assert_eq!((chat.model.as_deref(), chat.thinking.as_deref()), (Some("faux/faux-1"), Some("low")));
+    assert_eq!((view.principal.runner.as_str(), view.principal.agent.as_deref()), ("native", None));
+    assert!(!view.principal.fallback_to_native);
     let prompt = view.prompts.iter().find(|prompt| prompt.name == "chat").unwrap();
     assert!(prompt.edited && prompt.text == custom);
     let file: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
@@ -1596,6 +1609,10 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
     let saved = client.act(&csrf, json!({ "action": "setModel", "key": "chat.model", "model": "faux/faux-1" })).await;
     assert_eq!(saved["ok"], false, "{saved}");
     let saved = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
+    assert_eq!(saved["ok"], false, "{saved}");
+    let saved = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "native" })).await;
+    assert_eq!(saved["ok"], false, "{saved}");
+    let saved = client.act(&csrf, json!({ "action": "setPrincipalFallback", "enabled": false })).await;
     assert_eq!(saved["ok"], false, "{saved}");
     assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), broken, "left as it was");
     let custom = "Be brief, {{agent_name}}, for {{user_ref}} work.";

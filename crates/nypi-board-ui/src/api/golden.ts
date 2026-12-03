@@ -81,6 +81,14 @@ export const golden = {
       "level": "low"
     },
     {
+      "action": "setPrincipalRunner",
+      "runner": "agy"
+    },
+    {
+      "action": "setPrincipalFallback",
+      "enabled": true
+    },
+    {
       "action": "savePrompt",
       "name": "chat",
       "text": "Be brief."
@@ -1117,6 +1125,35 @@ export const golden = {
           "title": "Principal"
         }
       ],
+      "principal": {
+        "agent": "other",
+        "agentModel": "model-c",
+        "choices": [
+          {
+            "agent": "agy",
+            "available": true,
+            "runner": "agy"
+          },
+          {
+            "agent": "other",
+            "available": false,
+            "runner": "other"
+          },
+          {
+            "available": true,
+            "runner": "native"
+          },
+          {
+            "agent": "other",
+            "available": false,
+            "runner": "auto"
+          }
+        ],
+        "fallbackToNative": true,
+        "nativeModel": "provider/model-a",
+        "problem": "The coding agent other is turned off.",
+        "runner": "auto"
+      },
       "prompts": [
         {
           "builtin": "Be brief.",
@@ -1138,6 +1175,22 @@ export const golden = {
           "title": "Worker"
         }
       ]
+    },
+    {
+      "catalog": [],
+      "levels": [],
+      "models": [],
+      "principal": {
+        "choices": [
+          {
+            "available": true,
+            "runner": "native"
+          }
+        ],
+        "fallbackToNative": false,
+        "runner": "native"
+      },
+      "prompts": []
     }
   ] satisfies wire.SettingsView[],
   SpanPayload: [

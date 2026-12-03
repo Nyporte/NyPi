@@ -253,8 +253,8 @@ steering queue, context usage, a retry wait) is published directly in process (d
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
 verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks), `/api/system`
 (the map; `/api/topology` is the same), `/api/activity`, `/api/settings` (every model setting, the models there
-are, and every prompt; decision D106, changed by the `setModel`, `setThinking`, `savePrompt`, and `resetPrompt`
-actions). The live stream `/api/live` takes `chat=1` (a `chat` event
+are, who runs the Principal, and every prompt; decisions D106, D137, changed by the `setModel`, `setThinking`,
+`setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`. The planes' logs are files: the stream reads one when its writer says it wrote to it
 (`Report::Committed`, decisions D122, D127), and looks at them itself every 30 seconds inside the hub, or every five on

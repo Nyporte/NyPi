@@ -1,5 +1,5 @@
 // Settings (`/settings`, decision D106): the model and thinking level each part of Lucia runs on,
-// and every prompt she reads, editable with ⌘S, the built-in text one click away, and Restore
+// who runs the Principal (decision D137, on the Planning card), and every prompt she reads, editable with ⌘S, the built-in text one click away, and Restore
 // default asked twice. A change applies from the next turn, planning step, or task. An unsaved
 // draft is never overwritten by the board's own text and is not left behind without asking:
 // closing or reloading the page asks (beforeunload), and so does following a link inside the
@@ -9,18 +9,22 @@ import clsx from "clsx";
 import { ChevronRight, Cpu, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { act } from "@/api/client";
-import type { ModelChoice, ModelSetting, PromptSetting, SettingsView as SettingsData } from "@/api/types";
+import type { Action, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, SettingsView as SettingsData } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { byProvider, modelLabel, offered } from "@/lib/models";
+import { planningWords, runnerLabel } from "@/lib/principal";
 import { Reveal } from "@/components/detail/parts";
 import { Button, CopyButton, ErrorNote, PageHead, SectionTitle, Skeleton, TwoStepButton } from "@/components/ui";
 import { Link } from "react-router-dom";
 
-function ModelSlot({ setting, catalog, levels, all, reload }: { setting: ModelSetting; catalog: ModelChoice[]; levels: string[]; all: boolean; reload: () => void }) {
+/** `principal` is given to the Planning card alone: who runs the Principal is chosen there, beside
+ * the model that NyPi's own loop plans on or falls back to. */
+export function ModelSlot({ setting, catalog, levels, all, reload, principal }: { setting: ModelSetting; catalog: ModelChoice[]; levels: string[]; all: boolean; reload: () => void; principal?: PrincipalSetting }) {
   const [busy, setBusy] = useState(false);
   const chosen = setting.model ?? null;
   const groups = byProvider(offered(catalog, all, chosen));
-  const now = chosen ?? (setting.fallback ? `Same as ${setting.fallback}` : "None chosen");
+  const planning = principal && planningWords(principal);
+  const now = planning?.now ?? chosen ?? (setting.fallback ? `Same as ${setting.fallback}` : "None chosen");
   const choose = async (value: string) => {
     setBusy(true);
     await act({ action: "setModel", key: setting.key, model: value || null }, { done: "Saved: applies from the next turn" });
@@ -34,8 +38,15 @@ function ModelSlot({ setting, catalog, levels, all, reload }: { setting: ModelSe
     setBusy(false);
     reload();
   };
+  // The board's own answer is shown: it says from when, or why not.
+  const run = async (action: Action) => {
+    setBusy(true);
+    await act(action);
+    setBusy(false);
+    reload();
+  };
   return (
-    <article className={clsx("flex flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70")} aria-busy={busy || undefined}>
+    <article className={clsx("flex flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70", principal && "md:col-span-2")} aria-busy={busy || undefined}>
       <div className="flex items-start justify-between gap-3">
         <h3 className="h-card">{setting.title}</h3>
         <code className="mt-1 max-w-[50%] truncate rounded-sm bg-ink/[0.05] px-1.5 py-0.5 text-2xs text-ink-2" title={`Now: ${now}`}>
@@ -43,9 +54,28 @@ function ModelSlot({ setting, catalog, levels, all, reload }: { setting: ModelSe
         </code>
       </div>
       <p className="mt-1.5 text-sm text-ink-2">{setting.about}</p>
+      {planning && <p className="mt-2 text-sm text-ink">{planning.runs}</p>}
+      {planning?.problem && (
+        <p className="mt-2 flex items-center gap-2 text-xs text-warn" role="status">
+          <span className="dot shrink-0 bg-warn" />
+          {planning.problem}
+        </p>
+      )}
       <div className="mt-auto flex flex-wrap gap-3 pt-4">
+        {principal && (
+          <label className="min-w-[200px] flex-[2]">
+            <span className="text-2xs font-medium text-ink-3">Runs on</span>
+            <select className="field mt-1 text-sm touch:text-base" value={principal.runner} disabled={busy} onChange={(e) => run({ action: "setPrincipalRunner", runner: e.target.value })}>
+              {principal.choices.map((c) => (
+                <option key={c.runner} value={c.runner} disabled={!c.available && c.runner !== principal.runner}>
+                  {runnerLabel(c)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="min-w-[200px] flex-[3]">
-          <span className="text-2xs font-medium text-ink-3">Model</span>
+          <span className="text-2xs font-medium text-ink-3">{planning?.modelLabel ?? "Model"}</span>
           <select className="field mt-1 text-sm touch:text-base" value={chosen ?? ""} disabled={busy} onChange={(e) => choose(e.target.value)}>
             {setting.fallback ? <option value="">Same as {setting.fallback}</option> : !chosen && <option value="" disabled>Choose a model</option>}
             {groups.map(([provider, models]) => (
@@ -74,6 +104,18 @@ function ModelSlot({ setting, catalog, levels, all, reload }: { setting: ModelSe
           </label>
         )}
       </div>
+      {principal?.agent && (
+        <label className="mt-4 flex w-fit cursor-pointer items-center gap-2.5 text-sm text-ink-2">
+          <input
+            type="checkbox"
+            className="h-4 w-4 accent-accent"
+            checked={principal.fallbackToNative}
+            disabled={busy}
+            onChange={(e) => run({ action: "setPrincipalFallback", enabled: e.target.checked })}
+          />
+          Fall back to NyPi&apos;s own loop when {principal.agent} fails
+        </label>
+      )}
     </article>
   );
 }
@@ -231,7 +273,7 @@ export function SettingsView() {
               </SectionTitle>
               <div className="grid gap-3 md:grid-cols-2">
                 {data.models.map((m) => (
-                  <ModelSlot key={m.key} setting={m} catalog={data.catalog} levels={data.levels} all={all} reload={reload} />
+                  <ModelSlot key={m.key} setting={m} catalog={data.catalog} levels={data.levels} all={all} reload={reload} principal={m.key === "principal.model" ? data.principal : undefined} />
                 ))}
               </div>
             </section>

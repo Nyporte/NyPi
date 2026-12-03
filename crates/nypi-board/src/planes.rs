@@ -95,7 +95,7 @@ fn principal_card(reads: &ReadCache, paths: &Paths, settings: &Settings, now: Da
     let spends = economics::principal_spends(reads, paths, start.timestamp_millis(), now.timestamp_millis() + 1);
     PrincipalCard {
         on: settings.chat.model.is_some(),
-        model: settings.principal.model.clone().or_else(|| settings.default_model.clone()).unwrap_or_default(),
+        model: super::settings::principal_model(settings),
         active: status.active.as_ref().map(card_of),
         suspended: status.suspended.iter().map(card_of).collect(),
         queued: status.queued.iter().map(card_of).collect(),
