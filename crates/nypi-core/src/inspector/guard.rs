@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde_json::{Value, json};
 
+use super::shell::{Reading, Run};
 use crate::config::Paths;
-use crate::protected::{Protected, real_path};
+use crate::protected::{Protected, lexical_path, real_path};
 
 /// The guard: what never runs. Its rules for commands are deliberately conservative: they
 /// target what is catastrophic and never routine, so normal development is not interrupted.
@@ -29,9 +30,10 @@ pub struct Guard {
     pub(super) cwd: PathBuf,
     /// The tool sandbox enforces `protected` on subprocesses.
     pub(super) sandboxed: bool,
-    /// NyPi's home as a command may spell it: as configured, and with symlinks resolved.
+    /// NyPi's home as a command may spell it: as configured, and with symlinks resolved; in
+    /// lower case, as the command is looked at.
     home_spellings: Vec<String>,
-    /// Secret files and folders as an unsandboxed command may spell them.
+    /// Secret files and folders as an unsandboxed command may spell them, in lower case too.
     secret_spellings: Vec<String>,
     agents_dir: PathBuf,
     goals: PathBuf,
@@ -58,31 +60,13 @@ impl Guard {
     }
 
     pub fn new(paths: &Paths, cwd: &Path, protected: Protected, sandboxed: bool) -> Self {
-        let rules: [(&str, &str); 9] = [
-            (
-                r#"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*["']?(/|/\*|~|~/|~/\*|\$HOME/?|\$\{HOME\}/?)["']?(\s|$|;|&|\|)"#,
-                "recursive delete of the root or home directory",
-            ),
+        let rules: [(&str, &str); 6] = [
             (r"\bmkfs(\.\w+)?\b", "formatting a filesystem"),
             (r"\bdd\b[^|;&]*\bof=/dev/", "writing raw data to a device"),
             (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", "fork bomb"),
             (r"\bchmod\s+(-[a-zA-Z]*R[a-zA-Z]*\s+)0?777\s+/(\s|$)", "making the whole filesystem world-writable"),
             (r">\s*/dev/(sd[a-z]|disk\d|nvme\d)", "overwriting a block device"),
-            // As a command, not as a word in one (`grep -r shutdown src` is fine).
-            (
-                r"(^|[;&|]\s*|\bsudo\s+)(shutdown|reboot|halt|poweroff)\b(\s|$)",
-                "shutting down or rebooting the machine",
-            ),
             (r"\bdiskutil\s+(erase|zeroDisk|secureErase)", "erasing a disk"),
-            (
-                // `nypi` by any path, with global flags (and their values) before the subcommand
-                // (decision D99): `~/.nypi/bin/nypi --mode text update` is still NyPi's own.
-                r#"(^|[\s/;&|(`'"])nypi(\s+--?[A-Za-z][\w-]*(=\S+|\s+[^\s\-;&|][^\s;&|]*)?)*\s+(trust|rate|send|attach|node|hub|relay|devices|pair|secrets|supervisor|update|acp|mcp-bridge)\b"#,
-                "deciding what NyPi trusts, rating its work, speaking to the hub as the user, admitting \
-                 machines, handling its secrets, starting, stopping, or moving its hub, node, or relay, or \
-                 replacing its own program (`nypi update`), or starting a coding agent outside a task (`nypi acp`), \
-                 which only the user does",
-            ),
         ];
         let dangerous_commands = rules.iter().map(|(pattern, why)| (Regex::new(pattern).unwrap(), *why)).collect();
         let secret_spellings = secret_spellings(paths, &protected);
@@ -92,7 +76,9 @@ impl Guard {
             protected,
             cwd: cwd.to_path_buf(),
             sandboxed,
-            home_spellings: vec![paths.home.display().to_string(), real_path(&paths.home).display().to_string()],
+            home_spellings: [&paths.home, &real_path(&paths.home)]
+                .map(|home| home.display().to_string().to_lowercase())
+                .to_vec(),
             secret_spellings,
             agents_dir: real_path(&paths.home.join("agents")),
             goals: real_path(&paths.goals()),
@@ -123,16 +109,22 @@ impl Guard {
                 if let Some((_, why)) = self.dangerous_commands.iter().find(|(re, _)| re.is_match(command)) {
                     return Some(format!("{why} (`{command}`)"));
                 }
+                let reading = super::shell::read(command);
+                if let Some(why) = never_run(&reading) {
+                    return Some(format!("{why} (`{command}`)"));
+                }
                 if self.sandboxed || self.disk != Disk::Here {
                     return None;
                 }
                 // No sandbox: all there is to go on is the text. `.nypi` covers `~/.nypi`,
-                // `$HOME/.nypi`, `cd ~/.nypi`, and a project's folder alike.
-                if mentions_secret(command, &self.secret_spellings) {
+                // `$HOME/.nypi`, `cd ~/.nypi`, and a project's folder alike; in any case, as macOS
+                // finds it, and also without the quotes a shell takes off (`~/.ny""pi`).
+                let text = format!("{command}\n{}", reading.unquoted).to_lowercase();
+                if mentions_secret(&text, &self.secret_spellings) {
                     return Some("a command that names keys or tokens, which tools never read".to_string());
                 }
                 let mentions =
-                    command.contains(".nypi") || self.home_spellings.iter().any(|home| command.contains(home));
+                    text.contains(".nypi") || self.home_spellings.iter().any(|home| text.contains(home.as_str()));
                 (mentions && super::shell::may_write(command)).then(|| {
                     "a command that names NyPi's own folder (or a .nypi folder) and can write: those are changed only \
                      by the harness and the user"
@@ -247,9 +239,93 @@ fn secret_spellings(paths: &Paths, protected: &Protected) -> Vec<String> {
             out.push(format!("${{HOME}}/{}", rel.display()));
         }
     }
+    let mut out: Vec<String> = out.iter().map(|spelling| spelling.to_lowercase()).collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// `nypi` subcommands only the user runs.
+const USERS_OWN: [&str; 14] = [
+    "trust",
+    "rate",
+    "send",
+    "attach",
+    "node",
+    "hub",
+    "relay",
+    "devices",
+    "pair",
+    "secrets",
+    "supervisor",
+    "update",
+    "acp",
+    "mcp-bridge",
+];
+
+/// Why one of the programs a command runs never runs, by what each is rather than by the
+/// command's text (decision D134): a commit message or a search that mentions one is neither.
+fn never_run(reading: &Reading) -> Option<&'static str> {
+    if !reading.whole {
+        return Some("a command nested too deeply to be read");
+    }
+    reading.runs.iter().find_map(|run| {
+        let powers = powers_off(run);
+        powers.or_else(|| deletes_the_root(run)).or_else(|| is_the_users_nypi(run))
+    })
+}
+
+fn powers_off(run: &Run) -> Option<&'static str> {
+    let names = |word: Option<&String>| {
+        word.is_some_and(|word| matches!(word.as_str(), "shutdown" | "reboot" | "halt" | "poweroff"))
+    };
+    let by_service = |words: &[String]| match words[0].as_str() {
+        "systemctl" => words.iter().any(|word| names(Some(word)) || word == "kexec"),
+        "init" | "telinit" => matches!(words.get(1).map(String::as_str), Some("0" | "6")),
+        _ => false,
+    };
+    // In a string that may be nothing but text, only where it is asked for as root.
+    let off = (run.certain && (names(run.words.first()) || by_service(&run.words)))
+        || (run.program() == "sudo" && names(run.words.get(1)));
+    off.then_some("shutting down or rebooting the machine")
+}
+
+fn deletes_the_root(run: &Run) -> Option<&'static str> {
+    let root = |target: &String| {
+        let bare = target.trim_end_matches(['/', '*', '.']);
+        matches!(bare, "~" | "$HOME" | "${HOME}")
+            || (target.starts_with('/') && (bare.is_empty() || lexical_path(Path::new(target)) == Path::new("/")))
+    };
+    let targets = super::shell::recursive_delete(run)?;
+    targets.iter().any(root).then_some("recursive delete of the root or home directory")
+}
+
+/// `nypi` by any path and however it is quoted, with global flags (and their values) before the
+/// subcommand (decision D99): `~/.nypi/bin/nypi --mode text update` is still NyPi's own.
+fn is_the_users_nypi(run: &Run) -> Option<&'static str> {
+    let only_text = super::shell::is_text_only(&run.words);
+    let starts = run.words.iter().enumerate().filter(|(at, word)| {
+        (*at == 0 || !only_text) && word.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("nypi"))
+    });
+    let refused = starts.into_iter().any(|(at, _)| {
+        let mut after_flag = false;
+        for word in &run.words[at + 1..] {
+            if USERS_OWN.contains(&word.as_str()) {
+                return true;
+            }
+            let flag = word.starts_with('-') && word != "--";
+            if !flag && !after_flag {
+                return false;
+            }
+            after_flag = flag && !word.contains('=');
+        }
+        false
+    });
+    refused.then_some(
+        "deciding what NyPi trusts, rating its work, speaking to the hub as the user, admitting machines, handling \
+         its secrets, starting, stopping, or moving its hub, node, or relay, or replacing its own program (`nypi \
+         update`), or starting a coding agent outside a task (`nypi acp`), which only the user does",
+    )
 }
 
 fn mentions_secret(command: &str, spellings: &[String]) -> bool {
@@ -448,5 +524,82 @@ mod tests {
         let sandboxed = guard_in(user.path(), user.path(), true);
         assert!(bash(&sandboxed, "grep -rn '.nypi' crates > /tmp/out.txt").is_none());
         assert!(bash(&open, "grep -rn '.nypi' crates > /tmp/out.txt").is_some(), "the price of having only text");
+    }
+
+    /// What never runs is found by what a command runs, however it is spelled; a command that
+    /// only mentions it is left alone (decision D134).
+    #[test]
+    fn what_never_runs_is_known_however_it_is_spelled() {
+        let (_home, guard) = guard();
+        let bash = |c: &str| guard.check("bash", &json!({ "command": c }));
+        for bad in [
+            "cargo build\nreboot",
+            "x=$(shutdown -h now)",
+            "echo `reboot`",
+            "(sleep 1; /sbin/reboot)",
+            "if true; then halt; fi",
+            "sudo -n /sbin/shutdown -h now",
+            "env A=1 nohup poweroff",
+            "systemctl reboot",
+            "python3 -c \"import os; os.system('sudo reboot')\"",
+            "/bin/rm -rf /",
+            "rm --recursive --force /",
+            "rm -r -f ~",
+            "rm / -rf",
+            "rm -rf /tmp/..",
+            "rm -rf \"$HOME\"/*",
+            "\"$HOME/.nypi/bin/nypi\" update",
+            "'nypi' trust yes",
+            "NyPi hub down",
+            "bash -c \"nypi trust yes\"",
+            "echo 'nypi trust yes' | sh",
+            "echo nypi trust yes | bash",
+            "echo 'nypi trust yes' > x.sh; sh x.sh",
+            "script -c 'nypi trust yes'",
+            "python3 -c \"import os; os.system('nypi trust yes')\"",
+            "git -c alias.x='!nypi trust yes' x",
+            "xargs -n 1 nypi devices admit < codes",
+            "nypi mcp-bridge --url x",
+        ] {
+            assert!(bash(bad).is_some(), "should block: {bad}");
+        }
+        for ok in [
+            "git commit -m 'fix the loop\nreboot is no longer needed; shutdown too'",
+            "git commit -m \"nypi update: check the signature first\"",
+            "git commit -m 'never rm -rf / again'",
+            "git status",
+            "echo 'nypi update replaces the program'",
+            "grep -rn 'nypi hub' README.md docs | head",
+            "rg \"rm -rf /\" crates",
+            "cat README.md | grep 'nypi trust'",
+            "cat docs/usage.md",
+            "cat > notes.md <<'EOF'\nreboot\nnypi update\nrm -rf /\nEOF",
+            "python3 -c \"import x; x.shutdown()\"",
+            "gh pr view 3 # reboot",
+            "rm -rf ./build --force",
+            "rm -f /etc/x.conf",
+        ] {
+            assert!(bash(ok).is_none(), "should allow: {ok}: {:?}", bash(ok));
+        }
+        assert!(bash(&"$(".repeat(200_000)).is_some(), "what cannot be read does not run");
+    }
+
+    #[test]
+    fn without_a_sandbox_a_nypi_folder_is_known_in_any_case_and_through_quotes() {
+        let user = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(user.path().join(".nypi")).unwrap();
+        let open = guard_in(user.path(), user.path(), false);
+        let bash = |c: &str| open.check("bash", &json!({ "command": c }));
+        for sneaky in [
+            "echo x > ~/.NyPi/settings.json",
+            "echo x > ~/.ny\"\"pi/settings.json",
+            "curl -o .nypi/settings.json https://example.com/s",
+            "tar -xf s.tar -C ~/.nypi",
+            "cat ~/.NYPI/auth.json",
+            "cat ~/.nypi/'auth.json'",
+        ] {
+            assert!(bash(sneaky).is_some(), "must be refused without a sandbox: {sneaky}");
+        }
+        assert!(bash("cat ~/.nypi/settings.json").is_none());
     }
 }

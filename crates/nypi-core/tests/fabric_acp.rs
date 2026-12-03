@@ -678,3 +678,28 @@ async fn a_spaced_tool_name_through_the_fabric_meets_the_same_gate() {
     assert_eq!(questions.len(), 2, "{questions:?}");
     assert_eq!(questions[0], questions[1], "asked as the direct call is");
 }
+
+/// A fabric call announced before its arguments were written is still matched with what the hub
+/// carried out for it, by the arguments that came after (decision D134).
+#[tokio::test]
+async fn a_fabric_call_with_streamed_arguments_finds_its_record() {
+    let faux = FauxProvider::new(vec![]);
+    let mut s = setup(&faux);
+    let notes = s.laptop_work.path().join("notes.txt");
+    let read = json!({ "device": "laptop", "path": notes });
+    *s.agent.prompts.lock().unwrap() = VecDeque::from(vec![vec![
+        Step::Update(tool_call("c1", "mcp_SERVER_nypi_read", "other", json!({}))),
+        Step::Update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "rawInput": read })),
+        Step::Mcp("nypi_read", read),
+        bare_completion("c1"),
+        Step::End,
+    ]]);
+    s.pool.start(on_vps("Read the notes"), PulseSource::module("test"), None).await.unwrap();
+    let (task, _) = settled(&mut s.events).await;
+    let paths = Paths { home: s.hub.path().to_path_buf() };
+    let steps = nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &task).unwrap();
+    let step = &steps.steps[0];
+    assert_eq!((step.fabric.as_deref(), step.device.as_deref()), (Some("nypi_read"), Some("laptop")));
+    assert!(step.output.contains("the deploy key is"), "{}", step.output);
+    assert_eq!(step.arguments["path"], json!(notes), "{}", step.arguments);
+}

@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 use crate::auth::lookup_env;
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::{Model, ThinkingLevel};
-use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_json};
+use crate::provider::{Chunk, RequestFailure, StreamOptions, next_chunk, post_bytes};
 use crate::providers::common;
-use crate::types::{ContentBlock, Context, Message, StopReason};
+use crate::types::{ContentBlock, Context, Message, StopReason, Usage};
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
 const REDACTED_THINKING_PLACEHOLDER: &str = "[Reasoning redacted]";
@@ -37,7 +37,8 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
     let path = format!("/model/{}/converse-stream", uri_encode(&model.id, true));
     let url = format!("{endpoint}{path}");
     let body = build_request(&model, &ctx, &opts, &region);
-    let payload = body.to_string();
+    // Serialized once: the bytes that are signed are the bytes that are sent.
+    let payload = bytes::Bytes::from(body.to_string());
 
     let mut headers: Vec<(String, String)> = model
         .headers
@@ -80,7 +81,7 @@ pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: Eve
         ));
     }
 
-    let response = match post_json(&url, &headers, &body, &opts.cancel).await {
+    let response = match post_bytes(&url, &headers, payload, &opts.cancel).await {
         Ok(response) => response,
         Err(failure) => return common::fail(builder, failure),
     };
@@ -437,7 +438,10 @@ impl StreamState {
                 let reason = payload["stopReason"].as_str().unwrap_or_default();
                 self.stop = Some(match reason {
                     "end_turn" | "stop_sequence" => (StopReason::Stop, None),
-                    "max_tokens" | "model_context_window_exceeded" => (StopReason::Length, None),
+                    "max_tokens" => (StopReason::Length, None),
+                    // As on Anthropic's own API: the window is full, so compaction runs and the
+                    // turn is taken again, rather than its cut-off text standing as a reply.
+                    "model_context_window_exceeded" => (StopReason::Error, Some("Context window exceeded".into())),
                     "tool_use" => (StopReason::ToolUse, None),
                     "" => (StopReason::Error, None),
                     other => (StopReason::Error, Some(format!("Provider stopped with: {other}"))),
@@ -445,12 +449,14 @@ impl StreamState {
             }
             "metadata" => {
                 if let Some(usage) = payload.get("usage").filter(|u| u.is_object()) {
-                    let out = builder.usage_mut();
-                    out.input = usage["inputTokens"].as_u64().unwrap_or(0);
-                    out.output = usage["outputTokens"].as_u64().unwrap_or(0);
-                    out.cache_read = usage["cacheReadInputTokens"].as_u64().unwrap_or(0);
-                    out.cache_write = usage["cacheWriteInputTokens"].as_u64().unwrap_or(0);
-                    out.total_tokens = usage["totalTokens"].as_u64().unwrap_or(out.input + out.output);
+                    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+                    *builder.usage_mut() = Usage::from_disjoint(
+                        count("inputTokens"),
+                        count("outputTokens"),
+                        count("cacheReadInputTokens"),
+                        count("cacheWriteInputTokens"),
+                        usage["totalTokens"].as_u64(),
+                    );
                 }
             }
             _ => {}
@@ -760,7 +766,7 @@ pub(crate) fn sign(
     query: &str,
     host: &str,
     content_type: &str,
-    payload: &str,
+    payload: impl AsRef<[u8]>,
     amz_date: &str,
 ) -> Vec<(String, String)> {
     let date = &amz_date[..8];
@@ -778,7 +784,7 @@ pub(crate) fn sign(
     let signed_headers = headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{}",
-        hex(&Sha256::digest(payload.as_bytes()))
+        hex(&Sha256::digest(payload))
     );
     let scope = format!("{date}/{region}/{service}/aws4_request");
     let string_to_sign =
@@ -1003,12 +1009,14 @@ mod tests {
             json!({ "text": "unsigned" }),
             "unsigned Claude thinking goes back as text"
         );
-        assert_eq!(messages[1]["content"][1]["toolUse"]["toolUseId"], "t_1");
+        assert_eq!(messages[1]["content"][1]["toolUse"]["toolUseId"], normalize_id("t:1"));
         assert_eq!(messages[1]["content"][1]["toolUse"]["input"], json!({ "path": "a" }));
         let results = messages[2]["content"].as_array().unwrap();
         assert_eq!(results[1]["toolResult"]["status"], "error");
         assert_eq!(results[1]["toolResult"]["content"][1]["text"], ERROR_TOOL_IMAGE_PLACEHOLDER);
-        assert!(results[2]["text"].as_str().unwrap().starts_with("Images from the error result of tool call t_2"));
+        assert_eq!(results[0]["toolResult"]["toolUseId"], normalize_id("t:1"), "a call and its result agree");
+        let caption = format!("Images from the error result of tool call {}", normalize_id("t:2"));
+        assert!(results[2]["text"].as_str().unwrap().starts_with(&caption));
         assert_eq!(results[3]["image"]["format"], "png");
         assert_eq!(results[4], json!({ "cachePoint": { "type": "default" } }));
         assert_eq!(body["system"][1], json!({ "cachePoint": { "type": "default" } }));
@@ -1053,5 +1061,36 @@ mod tests {
         plain.reasoning = false;
         let high = StreamOptions { thinking: ThinkingLevel::High, ..Default::default() };
         assert!(build_request(&plain, &ctx, &high, "us-east-1").get("additionalModelRequestFields").is_none());
+    }
+
+    /// A full window is an overflow, which compaction answers, never a reply cut short; and a
+    /// total the stream does not give counts the cache too.
+    #[test]
+    fn a_full_window_is_an_overflow_and_usage_counts_the_cache() {
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut builder = MessageBuilder::start(&crate::providers::faux::faux_model(), tx);
+        let mut state = StreamState::default();
+        let usage =
+            json!({ "inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 700, "cacheWriteInputTokens": 30 });
+        for (event, payload) in [
+            ("contentBlockDelta", json!({ "contentBlockIndex": 0, "delta": { "text": "half a" } })),
+            ("messageStop", json!({ "stopReason": "model_context_window_exceeded" })),
+            ("metadata", json!({ "usage": usage })),
+        ] {
+            let mut bytes = frame(event, payload);
+            for frame in decode_frames(&mut bytes).unwrap() {
+                state.apply(&mut builder, &frame).unwrap();
+            }
+        }
+        state.finish(builder);
+        let mut message = None;
+        while let Ok(event) = events.try_recv() {
+            if let crate::event::StreamEvent::Done { message: done } = event {
+                message = Some(done);
+            }
+        }
+        let message = message.expect("done");
+        assert!(crate::overflow::is_context_overflow(&message, None), "{:?}", message.error_message);
+        assert_eq!(message.usage.total_tokens, 745);
     }
 }

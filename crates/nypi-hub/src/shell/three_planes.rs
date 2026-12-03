@@ -363,19 +363,26 @@ impl Planes for ThreePlanes {
                 shell.records.handled(&id, "The hub keeps this conversation; /detach leaves it.")
             }
             _ => {
-                if line == "/new" {
-                    self.chat.reset();
-                }
                 // On the worker's runtime, off the loop: it waits for a running task to end, and
                 // approvals and output keep flowing meanwhile. It works where its sender is, as
                 // behind the worker alone (a `!` command, a skill's prompt).
-                let worker = self.chat.worker().clone();
+                let (worker, chat) = (self.chat.worker().clone(), self.chat.clone());
                 let done = self.commands_ran.clone();
                 let sent_from = focus.clone();
                 tokio::spawn(async move {
                     let result = worker
                         .with(move |runtime| {
-                            Box::pin(async move { commands::run_command(runtime, &line, focus).await })
+                            Box::pin(async move {
+                                let before = runtime.session_id();
+                                let ran = commands::run_command(runtime, &line, focus).await;
+                                // Another session (`/new`): chat moves to it, told by its id and
+                                // only once there is one (decision D134).
+                                let session = runtime.session_id();
+                                if session != before {
+                                    chat.reset(session);
+                                }
+                                ran
+                            })
                         })
                         .await;
                     let (text, result) =
@@ -495,11 +502,18 @@ impl Planes for ThreePlanes {
         let (worker, chat, records) = (self.chat.worker().clone(), self.chat.clone(), shell.records.clone());
         tokio::spawn(async move {
             let changes = command.changes_conversation();
-            let result = worker.with(move |runtime| Box::pin(command.run(runtime))).await;
+            let result = worker
+                .with(move |runtime| {
+                    Box::pin(async move {
+                        let result = command.run(runtime).await;
+                        if changes && result.is_ok() {
+                            chat.reset(runtime.session_id());
+                        }
+                        result
+                    })
+                })
+                .await;
             let result = result.unwrap_or_else(|| Err("the worker has stopped".into()));
-            if changes && result.is_ok() {
-                chat.reset();
-            }
             records.respond(&id, &kind, result);
         });
     }

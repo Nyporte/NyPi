@@ -32,9 +32,11 @@ use nypi_core::ledger::{TaskId, process_alive};
 use nypi_core::place::DeviceFolder;
 use nypi_core::pulse::PulseBus;
 use nypi_core::runtime::{Job, Runtime};
+use nypi_node::accept::accepted;
+use nypi_node::lines::Lines;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -42,10 +44,12 @@ use tokio_util::sync::CancellationToken;
 use nypi_hub_proto::{AmbientFocus, ToHub};
 
 use crate::bridge::{self, BridgeRequest};
+use crate::link::MAX_RECORD;
 use crate::notify::{self, Notice, Notifier, Outlets, Progress, STALL_CHECK_INTERVAL, format_duration};
 use crate::protocol::{Admin, AdminContext};
 use crate::records::{FromHub, Hello, Outgoing, RunEvent};
 
+mod door;
 mod entry;
 mod handover;
 mod heartbeat;
@@ -108,6 +112,17 @@ fn refused(reason: impl Into<String>) -> FromHub<RunEvent> {
     FromHub::HubRefused { reason: reason.into() }
 }
 
+/// What an interface said could not be read (a line longer than `MAX_RECORD`, or one that is not
+/// text): it is told, and its connection ends here, since nothing after such a line is one.
+async fn unreadable(write: &mut (impl AsyncWrite + Unpin), error: &std::io::Error) {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        log(&format!("an interface's connection was closed: it sent {error}"));
+        // It may be writing still, and reading nothing until it is done.
+        let said = write_own(write, refused(format!("this connection is closed: it sent {error}")));
+        let _ = tokio::time::timeout(ATTACH_WAIT, said).await;
+    }
+}
+
 /// One connection to the daemon's socket, until it leaves. A process the daemon started itself
 /// is turned away. The first line may say where the interface is
 /// (`{"type":"attach","cwd":...,"answers":...}`, nypi-hub-proto); without one its focus is the
@@ -133,10 +148,11 @@ async fn client(
         let _ = write_own(&mut write, refused("only the user talks to the hub, not its own tools")).await;
         return;
     }
-    let mut lines = BufReader::new(read).lines();
+    let mut lines = Lines::new(BufReader::new(read), MAX_RECORD);
     let first = match tokio::time::timeout(ATTACH_WAIT, lines.next_line()).await {
         Ok(Ok(Some(line))) => Some(line),
-        Ok(_) => return,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => return unreadable(&mut write, &error).await,
         Err(_) => None,
     };
     // The owner unpaired a device: its links close now (decision D83). Only this socket asks.
@@ -173,7 +189,7 @@ async fn client(
 async fn attach_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     primary: Arc<PrimaryStream>,
     first: Option<String>,
-    lines: tokio::io::Lines<BufReader<R>>,
+    lines: Lines<BufReader<R>>,
     mut write: W,
     own_device: Option<String>,
     stop: Option<CancellationToken>,
@@ -249,7 +265,7 @@ impl Seat {
 async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     thread: Arc<Thread>,
     mut records: Option<broadcast::Receiver<Arc<Outgoing>>>,
-    mut lines: tokio::io::Lines<BufReader<R>>,
+    mut lines: Lines<BufReader<R>>,
     mut write: W,
     seat: Seat,
     mut carried: Option<String>,
@@ -341,7 +357,11 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     None => thread.send(line),
                 };
             }
-            _ => open = false,
+            Ok(None) => open = false,
+            Err(error) => {
+                unreadable(&mut write, &error).await;
+                open = false;
+            }
         }
     }
     let count = if follows { hub.clients.fetch_sub(1, Ordering::SeqCst) - 1 } else { hub.attached() };
@@ -472,17 +492,12 @@ pub async fn serve_hub(
             let mut clients = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => match accepted {
-                        Ok((stream, _)) => {
-                            clients.spawn(client(threads.clone(), stream, live.clone(), paths.clone(), admin.clone()));
-                        }
-                        Err(_) => break,
-                    },
+                    (stream, _) = accepted(|| listener.accept()) => {
+                        clients.spawn(client(threads.clone(), stream, live.clone(), paths.clone(), admin.clone()));
+                    }
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 }
             }
-            // The listener is gone: the interfaces still attached are served until they leave.
-            while clients.join_next().await.is_some() {}
         }
     });
     // Machines, each held to the trust it was admitted with, directly and through the entry;

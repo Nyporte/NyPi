@@ -93,7 +93,7 @@ impl Runtime {
         cmd.arg("-c").arg(command).current_dir(self.folder_at(focus.as_ref()));
         // The keys NyPi was started with are not the shell's either: what it prints joins the
         // conversation (decision D133).
-        crate::sandbox::scrub_env(&mut cmd, &[]);
+        self.sandbox.scrub_env(&mut cmd, &[]);
         let captured = crate::tools::bash::capture(cmd, None, None, &cancel, true, |_| {}).await?;
         let exit_code = captured.exit_code();
         // Scrubbed once, for every place it goes: the model's context, the session, interfaces.

@@ -21,6 +21,11 @@ pub const MAX_HEAD: usize = 16 * 1024;
 /// The longest message taken in one piece. A link's frames are much smaller; a larger one is
 /// not NyPi's.
 pub const MAX_MESSAGE: usize = 1 << 20;
+/// The most fragments one message may come in: one of `MAX_MESSAGE` in pieces of a few hundred
+/// bytes fits. Empty fragments add nothing to a message's size, so their number is the limit.
+const MAX_FRAGMENTS: usize = 4096;
+/// Pongs waiting to be sent: a peer that pings faster than it reads gets fewer of them.
+const PONGS: usize = 4;
 /// How long a dial may take, connection and upgrade together.
 const DIAL_WAIT: Duration = Duration::from_secs(10);
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -144,11 +149,13 @@ pub struct Reader<R> {
     /// A fragmented message so far (its opcode and bytes). Kept here, not in `next`, because
     /// RFC 6455 lets a ping or a pong come between its fragments, and `next` returns those.
     gathered: Option<(u8, Vec<u8>)>,
+    /// How many fragments it came in so far.
+    fragments: usize,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
     pub fn new(inner: R) -> Self {
-        Reader { inner, gathered: None }
+        Reader { inner, gathered: None, fragments: 0 }
     }
 
     /// The next whole message; None when the connection ended without a close.
@@ -196,10 +203,19 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 0x9 => return Ok(Some(Message::Ping(payload))),
                 0xA => return Ok(Some(Message::Pong(payload))),
                 0x0 => match self.gathered.as_mut() {
-                    Some((_, bytes)) => bytes.extend_from_slice(&payload),
+                    Some((_, bytes)) => {
+                        bytes.extend_from_slice(&payload);
+                        self.fragments += 1;
+                        if self.fragments > MAX_FRAGMENTS {
+                            return Err(invalid("a message in more fragments than the link takes"));
+                        }
+                    }
                     None => return Err(invalid("a continuation with nothing to continue")),
                 },
-                0x1 | 0x2 if self.gathered.is_none() => self.gathered = Some((opcode, payload)),
+                0x1 | 0x2 if self.gathered.is_none() => {
+                    self.gathered = Some((opcode, payload));
+                    self.fragments = 1;
+                }
                 _ => return Err(invalid("a frame this side does not take")),
             }
             if fin {
@@ -282,7 +298,7 @@ where
 {
     let (ours, theirs) = tokio::io::duplex(4 * PIECE);
     let (mut from_us, mut to_us) = tokio::io::split(ours);
-    let (pong, mut pongs) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (pong, mut pongs) = tokio::sync::mpsc::channel::<Vec<u8>>(PONGS);
     // Dropped when the writing task ends, however it ends.
     let (writing, mut written) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -301,10 +317,11 @@ where
                     }
                 }
                 Message::Ping(bytes) => {
-                    let _ = pong.send(bytes);
+                    let _ = pong.try_send(bytes);
                 }
-                Message::Close => break,
-                Message::Text(_) | Message::Pong(_) => {}
+                // A byte stream is binary frames: text is not its peer's.
+                Message::Close | Message::Text(_) => break,
+                Message::Pong(_) => {}
             }
         }
         let _ = to_us.shutdown().await;
@@ -507,6 +524,55 @@ mod tests {
         long_ping.extend_from_slice(&200u16.to_be_bytes());
         long_ping.extend(std::iter::repeat_n(0u8, 200));
         assert!(Reader::new(&long_ping[..]).next().await.is_err());
+    }
+
+    /// Empty fragments never end and never grow a message: their number is bounded (decision D134).
+    #[tokio::test]
+    async fn a_message_of_endless_empty_fragments_is_refused() {
+        let mut wire = vec![0x02, 0];
+        wire.extend([0x00, 0].repeat(MAX_FRAGMENTS));
+        wire.extend([0x80, 0]);
+        let refused = Reader::new(&wire[..]).next().await.unwrap_err();
+        assert!(refused.to_string().contains("fragments"), "{refused}");
+        // Each message is counted from its own start.
+        let mut wire = Vec::new();
+        for _ in 0..2 {
+            wire.extend([0x02, 0]);
+            wire.extend([0x00, 0].repeat(MAX_FRAGMENTS - 2));
+            wire.extend([0x80, 1, b'x']);
+        }
+        let mut reader = Reader::new(&wire[..]);
+        for _ in 0..2 {
+            assert_eq!(reader.next().await.unwrap(), Some(Message::Binary(b"x".to_vec())));
+        }
+    }
+
+    /// A peer that pings without reading the pongs holds a few of them here, not all it asked for,
+    /// and the stream still carries what it carries.
+    #[tokio::test]
+    async fn pongs_nobody_reads_do_not_pile_up() {
+        let (ours, peer) = tokio::io::duplex(256);
+        let (read, write) = tokio::io::split(ours);
+        let mut stream = into_stream(Reader::new(read), Writer::new(write, false));
+        let (peer_read, peer_write) = tokio::io::split(peer);
+        let mut to_us = Writer::new(peer_write, true);
+        let pinging = async {
+            for _ in 0..2_000 {
+                to_us.send(&Message::Ping(vec![1; 100])).await.unwrap();
+            }
+            to_us.send(&Message::Binary(b"after".to_vec())).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), pinging).await.expect("reading never waits on the pongs");
+        let mut got = [0u8; 5];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"after");
+        drop(stream);
+        let mut from_us = Reader::new(peer_read);
+        let mut pongs = 0;
+        while let Ok(Some(Message::Pong(_))) = from_us.next().await {
+            pongs += 1;
+        }
+        assert!((1..=PONGS + 4).contains(&pongs), "{pongs}");
     }
 
     #[test]

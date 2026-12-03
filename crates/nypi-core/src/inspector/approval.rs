@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::Trail;
 use super::alerts::{Alert, AlertLevel};
+use super::policy::Ask;
 use crate::guardian::{ApprovalOrigin, Guardian, ReviewInput, Verdict};
 
 /// A tool call waiting for the user's decision. Answer with `approve` or `deny`; dropping it denies.
@@ -131,8 +132,8 @@ pub(super) struct Review<'a> {
     pub(super) summary: String,
     pub(super) arguments: &'a Value,
     pub(super) locations: &'a [String],
-    /// Why NyPi's rules (or the asking agent's) ask.
-    pub(super) reason: String,
+    /// Why NyPi's rules (or the asking agent's) ask, and who may answer.
+    pub(super) ask: Ask,
     pub(super) cwd: &'a Path,
 }
 
@@ -321,9 +322,11 @@ impl ApprovalGate {
 
     /// The two stages after the guard (decision D109): the reviewer answers what is plainly safe
     /// and part of the task; anything else, and any failure of the reviewer, is the user's
-    /// question, with the reviewer's reason and the timeout said with it.
+    /// question, with the reviewer's reason and the timeout said with it. What only the user
+    /// answers goes straight to them (decision D134).
     pub(super) async fn review_and_ask(&self, trail: &Trail, review: Review<'_>) -> Decision {
-        let guardian = self.guardian.read().unwrap().clone();
+        let reviewable = matches!(review.ask, Ask::Reviewer(_));
+        let guardian = self.guardian.read().unwrap().clone().filter(|_| reviewable);
         let mut note = None;
         if let Some(guardian) = guardian.filter(|guardian| guardian.enabled()) {
             self.reviewing.fetch_add(1, Ordering::SeqCst);
@@ -339,7 +342,7 @@ impl ApprovalGate {
                 summary: &review.summary,
                 arguments: review.arguments,
                 locations: review.locations,
-                policy_reason: &review.reason,
+                policy_reason: review.ask.reason(),
                 task_context: &task,
                 recent_steps: &steps,
             };
@@ -376,7 +379,7 @@ impl ApprovalGate {
         let question = format!(
             "{} {}.{} Denied if not answered within {} s.",
             review.origin.tag(),
-            review.reason.trim_end_matches('.'),
+            review.ask.reason().trim_end_matches('.'),
             note.unwrap_or_default(),
             self.timeout.as_secs()
         );
@@ -441,7 +444,7 @@ mod tests {
             summary: "git push".into(),
             arguments,
             locations: &[],
-            reason: "pushing to a remote repository".into(),
+            ask: Ask::Reviewer("pushing to a remote repository".into()),
             cwd,
         }
     }

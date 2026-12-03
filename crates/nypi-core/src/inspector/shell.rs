@@ -1,22 +1,598 @@
-//! What a shell command may change, read from its text alone (decision D129): the one list the
-//! guard (an unsandboxed command that names NyPi's own folder) and the approval policy (one that
-//! names the user's shell or security setup) both go by, so neither misses a writer the other
-//! knows. A sandbox, where there is one, is what really keeps files; this is the check without.
+//! What a shell command would run and may change, read from its text alone (decisions D129, D134):
+//! the one reading the guard and the approval policy both go by, so neither misses what the other
+//! knows. `read` splits a command as a shell would (quotes, newlines, pipelines, subshells,
+//! `$(...)`, backticks, here-documents) into the programs it runs, so `/usr/bin/git -C site push`
+//! is a `git push`, `x=$(sudo reboot)` is a reboot, and a commit message about either is neither.
+//! A shell can spell things endlessly (a variable, a script written first): a sandbox, where there
+//! is one, is what really keeps files, and this is the check of what is said plainly.
 
-/// Program names and shell syntax that change files.
-const WRITERS: [&str; 22] = [
-    ">", "rm ", "mv ", "cp ", "tee", "sed -i", "perl -i", "truncate", "chmod", "chown", "ln ", "dd ", "install ",
-    "touch ", "mkdir", "rmdir", "unlink", "rsync", "-delete", "open(", "python3 ", "python ",
+/// One program a command would run.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Run {
+    /// Its words without their quotes; the program by its file name alone, in lower case (macOS
+    /// finds `RM` too), and `git` without the options before its subcommand.
+    pub(super) words: Vec<String>,
+    /// The shell runs it. False for a string given to a program nothing is known of, or code of
+    /// another language: it may be run, or be nothing but text.
+    pub(super) certain: bool,
+}
+
+impl Run {
+    pub(super) fn program(&self) -> &str {
+        self.words.first().map_or("", String::as_str)
+    }
+
+    /// The words as one line for a pattern to match; a quoted text stays one word of it.
+    pub(super) fn line(&self) -> String {
+        let words = self.words.iter().map(|word| word.replace(char::is_whitespace, "_"));
+        words.collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// A command as read.
+pub(super) struct Reading {
+    pub(super) runs: Vec<Run>,
+    /// Every word of it without quotes, so `~/.ny""pi` is found as what it is.
+    pub(super) unquoted: String,
+    /// False when it nests so deeply that reading it was given up.
+    pub(super) whole: bool,
+}
+
+/// Text still to be read, and what is known of it.
+struct Piece {
+    text: String,
+    certain: bool,
+    /// Code of another language, whose quoted strings may be commands.
+    foreign: bool,
+    /// Something around it runs what is written or piped to it.
+    fed: bool,
+}
+
+/// What a command says it would run. Never fails: what a shell would refuse is read as far as it
+/// goes.
+pub(super) fn read(command: &str) -> Reading {
+    let mut reading = Reading { runs: Vec::new(), unquoted: String::new(), whole: true };
+    // Each piece is part of the one it came from, so this ends; the budget keeps a text of nothing
+    // but `$(` from costing its length squared.
+    let mut budget = (command.len() * 64).max(1 << 20);
+    let mut pieces = vec![Piece { text: command.to_string(), certain: true, foreign: false, fed: false }];
+    while let Some(piece) = pieces.pop() {
+        let Some(left) = budget.checked_sub(piece.text.len() + 1) else {
+            reading.whole = false;
+            break;
+        };
+        budget = left;
+        let (commands, nested) = scan(&piece.text);
+        let layered: Vec<(Vec<Vec<String>>, &Command)> =
+            commands.iter().map(|command| (layers(&command.words), command)).collect();
+        let runs_code = |layers: &[Vec<String>]| layers.iter().any(|words| executes(&words[0]));
+        let fed = piece.fed || layered.iter().any(|(layers, _)| runs_code(layers));
+        for text in nested {
+            pieces.push(Piece { text, certain: piece.certain, foreign: false, fed });
+        }
+        for (at, (layers, command)) in layered.iter().enumerate() {
+            let after = || layered[at + 1..].iter().take_while(|(_, next)| next.pipeline == command.pipeline);
+            for words in layers {
+                let mut push = |text: &String, certain: bool, foreign: bool| {
+                    pieces.push(Piece { text: text.clone(), certain: certain && piece.certain, foreign, fed });
+                };
+                let program = words[0].as_str();
+                let texts = || words[1..].iter().filter(|word| word.contains(char::is_whitespace));
+                if piece.foreign && program.contains(char::is_whitespace) {
+                    push(&words[0], false, true);
+                } else if WRAPPERS.contains(&program) {
+                    // What it runs is a layer of its own.
+                } else if SHELLS.contains(&program) || executes(program) {
+                    let foreign = !SHELLS.contains(&program) && !RUN_TEXT.contains(&program);
+                    let code = words.windows(2).filter(|pair| takes_code(&pair[0])).map(|pair| &pair[1]);
+                    code.chain(&command.data).for_each(|text| push(text, !foreign, foreign));
+                    texts().for_each(|text| push(text, RUN_TEXT.contains(&program), foreign));
+                } else if TELLERS.contains(&program) {
+                    // Text, unless something takes it as commands or runs a file it was put in.
+                    if fed || after().any(|(next, _)| !next.iter().any(|words| is_text_only(words))) {
+                        texts().chain(&command.data).for_each(|text| push(text, fed, false));
+                        if words.len() > 1 {
+                            push(&words[1..].join(" "), fed, false);
+                        }
+                    }
+                } else if is_text_only(words) {
+                    if after().any(|(next, _)| runs_code(next)) {
+                        texts().for_each(|text| push(text, true, false));
+                    }
+                } else {
+                    texts().chain(&command.data).for_each(|text| push(text, false, false));
+                }
+                reading.runs.push(Run { words: words.clone(), certain: piece.certain && !piece.foreign });
+            }
+            for word in command.words.iter().chain(&command.targets) {
+                reading.unquoted.push_str(word);
+                reading.unquoted.push(' ');
+            }
+        }
+    }
+    reading
+}
+
+/// Programs that run the program named after their own options.
+const WRAPPERS: [&str; 22] = [
+    "sudo",
+    "doas",
+    "env",
+    "nohup",
+    "nice",
+    "ionice",
+    "time",
+    "timeout",
+    "gtimeout",
+    "command",
+    "builtin",
+    "exec",
+    "stdbuf",
+    "setsid",
+    "caffeinate",
+    "xargs",
+    "parallel",
+    "watch",
+    "strace",
+    "arch",
+    "chroot",
+    "busybox",
+];
+const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "tcsh"];
+/// Programs whose every argument is a command's text.
+const RUN_TEXT: [&str; 3] = ["eval", "ssh", "su"];
+/// Programs that only repeat what they are given, perhaps to something that runs it.
+const TELLERS: [&str; 4] = ["echo", "printf", "cat", "tee"];
+/// Programs that only look at what they are given.
+const READERS: [&str; 25] = [
+    "grep", "egrep", "fgrep", "rg", "ag", "less", "more", "head", "tail", "ls", "wc", "jq", "man", "which", "type",
+    "file", "stat", "diff", "cd", "test", "[", "sort", "uniq", "cut", "pbcopy",
+];
+/// What `git` subcommands only keep or look for text.
+const GIT_TEXT: [&str; 11] =
+    ["commit", "log", "grep", "tag", "show", "notes", "merge", "stash", "diff", "blame", "status"];
+/// Shell words before a program that are not part of it.
+const RESERVED: [&str; 12] =
+    ["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc", "function"];
+
+/// Whether a program runs code it is given, or is itself a file that was perhaps just written.
+fn executes(program: &str) -> bool {
+    const LANGUAGES: [&str; 14] = [
+        "perl",
+        "ruby",
+        "node",
+        "deno",
+        "bun",
+        "php",
+        "osascript",
+        "source",
+        ".",
+        "xargs",
+        "parallel",
+        "awk",
+        "lua",
+        "expect",
+    ];
+    SHELLS.contains(&program)
+        || RUN_TEXT.contains(&program)
+        || LANGUAGES.contains(&program)
+        || program.starts_with("python")
+        || program.ends_with(".sh")
+}
+
+/// Whether the word after this option is code: `-c`, `-lc`, `-e`, `--eval`.
+fn takes_code(option: &str) -> bool {
+    matches!(option, "--eval" | "--command" | "--execute")
+        || option.strip_prefix('-').is_some_and(|letters| {
+            !letters.starts_with('-') && letters.ends_with(['c', 'e']) && letters.chars().all(char::is_alphanumeric)
+        })
+}
+
+/// Whether what a program is given is text to it, never something it runs.
+pub(super) fn is_text_only(words: &[String]) -> bool {
+    let program = words[0].as_str();
+    TELLERS.contains(&program)
+        || READERS.contains(&program)
+        || program == "gh"
+        || (program == "git" && words.get(1).is_some_and(|subcommand| GIT_TEXT.contains(&subcommand.as_str())))
+}
+
+/// A program as it is judged: its file name, in lower case.
+fn file_name(word: &str) -> String {
+    if word.contains(char::is_whitespace) {
+        return word.to_string();
+    }
+    word.rsplit('/').next().unwrap_or(word).to_lowercase()
+}
+
+/// A command's words as the programs it runs: itself, and whatever a wrapper (`sudo -u root`,
+/// `timeout 5`, `find -exec`) starts. Where a wrapper's option may take a value, both readings.
+fn layers(words: &[String]) -> Vec<Vec<String>> {
+    let assigned = |word: &String| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            let name = name.trim_end_matches('+');
+            !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut starts = vec![0];
+    while let Some(start) = starts.pop() {
+        let skipped = words[start..].iter().take_while(|word| assigned(word) || RESERVED.contains(&word.as_str()));
+        let start = start + skipped.count();
+        // At most this many readings: a long run of options is not read in every way there is.
+        if start >= words.len() || seen.len() > 64 || !seen.insert(start) {
+            continue;
+        }
+        let mut layer = words[start..].to_vec();
+        layer[0] = file_name(&layer[0]);
+        if WRAPPERS.contains(&layer[0].as_str()) {
+            let mut after_option = false;
+            for (at, word) in words.iter().enumerate().skip(start + 1) {
+                if word.starts_with('-') {
+                    after_option = true;
+                } else if !assigned(word) {
+                    starts.push(at);
+                    let amount = word.starts_with(|c: char| c.is_ascii_digit());
+                    if !after_option && !amount {
+                        break;
+                    }
+                    after_option = false;
+                }
+            }
+        }
+        if !is_text_only(&layer) {
+            for (at, pair) in layer.windows(2).enumerate() {
+                let runs = matches!(pair[0].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                    || (at > 0 && SHELLS.contains(&file_name(&pair[0]).as_str()) && pair[1].starts_with('-'));
+                if runs {
+                    starts.push(start + at + usize::from(pair[0].starts_with('-')));
+                }
+            }
+        }
+        if layer[0] == "git" {
+            out.extend(git_aliases(&layer));
+            layer = without_git_options(layer);
+        }
+        out.push(layer);
+    }
+    out
+}
+
+/// Options of `git` itself that take the next word.
+const GIT_VALUES: [&str; 8] =
+    ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"];
+
+/// `git` with the options before its subcommand taken out: `git -C x --no-pager push` is a push.
+fn without_git_options(mut words: Vec<String>) -> Vec<String> {
+    while words.get(1).is_some_and(|word| word.starts_with('-')) {
+        let taken = if GIT_VALUES.contains(&words[1].as_str()) { 2 } else { 1 };
+        words.drain(1..words.len().min(1 + taken));
+    }
+    words
+}
+
+/// What an alias given on the command line (`git -c alias.x='push --force' x`) stands for.
+fn git_aliases(words: &[String]) -> Vec<Vec<String>> {
+    let values = words.windows(2).filter(|pair| pair[0] == "-c").map(|pair| &pair[1]);
+    let aliases = values.filter(|value| value.to_lowercase().starts_with("alias.")).filter_map(|v| v.split_once('='));
+    aliases
+        .map(|(_, alias)| match alias.strip_prefix('!') {
+            Some(command) => vec!["sh".into(), "-c".into(), command.into()],
+            None => std::iter::once("git").chain(alias.split_whitespace()).map(str::to_string).collect(),
+        })
+        .collect()
+}
+
+/// One simple command as it is written.
+#[derive(Default)]
+struct Command {
+    words: Vec<String>,
+    /// What it is given on its standard input in the text itself: here-documents and here-strings.
+    data: Vec<String>,
+    /// Files its redirections name.
+    targets: Vec<String>,
+    /// Which pipeline it is in.
+    pipeline: usize,
+}
+
+/// Where the next finished word goes.
+enum Slot {
+    Word,
+    Target,
+    HereString,
+    /// A here-document's end, and whether its lines may begin with tabs.
+    Delimiter {
+        tabs: bool,
+    },
+}
+
+struct Scan {
+    commands: Vec<Command>,
+    current: Command,
+    word: Option<String>,
+    slot: Slot,
+    /// Here-documents whose text begins after this line: their end, and the command they are for
+    /// (an index into `commands`, where a command still open will be).
+    heredocs: Vec<(String, bool, usize)>,
+}
+
+impl Scan {
+    fn end_word(&mut self) {
+        let Some(word) = self.word.take() else { return };
+        match std::mem::replace(&mut self.slot, Slot::Word) {
+            Slot::Word => self.current.words.push(word),
+            Slot::Target => self.current.targets.push(word),
+            Slot::HereString => self.current.data.push(word),
+            Slot::Delimiter { tabs } => {
+                // The command is kept even without words, so the index holds.
+                self.heredocs.push((word, tabs, self.commands.len()));
+            }
+        }
+    }
+
+    fn end_command(&mut self, pipe: bool) {
+        self.end_word();
+        let pipeline = self.current.pipeline;
+        let here = self.commands.len();
+        let done = std::mem::take(&mut self.current);
+        if !done.words.is_empty() || !done.targets.is_empty() || self.heredocs.iter().any(|(.., of)| *of == here) {
+            self.commands.push(done);
+        }
+        self.current.pipeline = pipeline + usize::from(!pipe);
+    }
+}
+
+/// The simple commands of a text, and the texts inside its substitutions, which run too.
+fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut nested = Vec::new();
+    let mut scan =
+        Scan { commands: Vec::new(), current: Command::default(), word: None, slot: Slot::Word, heredocs: Vec::new() };
+    let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
+    let mut i = 0;
+    let mut quoted = false;
+    while i < chars.len() {
+        let c = chars[i];
+        // What a double quote does not hide.
+        if c == '\\' {
+            match at(i + 1) {
+                '\n' => {}
+                next if quoted && !matches!(next, '"' | '\\' | '$' | '`') => {
+                    scan.word.get_or_insert_default().push('\\');
+                    i += 1;
+                    continue;
+                }
+                next => scan.word.get_or_insert_default().push(next),
+            }
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            let end = (i + 1..chars.len()).find(|&j| chars[j] == '`' && chars[j - 1] != '\\').unwrap_or(chars.len());
+            nested.push(chars[i + 1..end].iter().collect::<String>().replace("\\`", "`"));
+            scan.word.get_or_insert_default().push_str("$()");
+            i = end + 1;
+            continue;
+        }
+        if c == '$' && at(i + 1) == '(' {
+            let end = closing(&chars, i + 2);
+            nested.push(chars[i + 2..end].iter().collect());
+            scan.word.get_or_insert_default().push_str("$()");
+            i = end + 1;
+            continue;
+        }
+        if c == '"' {
+            scan.word.get_or_insert_default();
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        if quoted {
+            scan.word.get_or_insert_default().push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => {
+                let end = (i + 1..chars.len()).find(|&j| chars[j] == '\'').unwrap_or(chars.len());
+                scan.word.get_or_insert_default().extend(&chars[i + 1..end]);
+                i = end;
+            }
+            // `$'...'` and `$"..."` are quotes too.
+            '$' if matches!(at(i + 1), '\'' | '"') => {}
+            '#' if scan.word.is_none() => {
+                while at(i + 1) != '\n' && i + 1 < chars.len() {
+                    i += 1;
+                }
+            }
+            '\n' => {
+                scan.end_command(false);
+                for (end, tabs, of) in std::mem::take(&mut scan.heredocs) {
+                    let mut body = String::new();
+                    while i + 1 < chars.len() {
+                        let stop = (i + 1..chars.len()).find(|&j| chars[j] == '\n').unwrap_or(chars.len());
+                        let line: String = chars[i + 1..stop].iter().collect();
+                        i = stop;
+                        if (if tabs { line.trim_start_matches('\t') } else { &line }) == end {
+                            break;
+                        }
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    // Substitutions in it run unless its end was quoted, which is not told apart.
+                    substitutions(&body, &mut nested);
+                    if let Some(command) = scan.commands.get_mut(of) {
+                        command.data.push(body);
+                    }
+                }
+            }
+            c if c.is_whitespace() => scan.end_word(),
+            '<' | '>' if at(i + 1) == '(' => {
+                let end = closing(&chars, i + 2);
+                nested.push(chars[i + 2..end].iter().collect());
+                scan.word.get_or_insert_default().push_str("$()");
+                i = end;
+            }
+            '<' | '>' => {
+                // `2>`: the number is the redirection's.
+                if scan.word.as_ref().is_some_and(|word| word.chars().all(|c| c.is_ascii_digit())) {
+                    scan.word = None;
+                }
+                scan.end_word();
+                scan.slot = Slot::Target;
+                if c == '<' && at(i + 1) == '<' {
+                    i += 1;
+                    if at(i + 1) == '<' {
+                        i += 1;
+                        scan.slot = Slot::HereString;
+                    } else {
+                        let tabs = at(i + 1) == '-';
+                        i += usize::from(tabs);
+                        scan.slot = Slot::Delimiter { tabs };
+                    }
+                } else if matches!(at(i + 1), '>' | '&' | '|') {
+                    i += 1;
+                }
+            }
+            '&' if at(i + 1) == '>' => {}
+            '|' if at(i + 1) != '|' => {
+                i += usize::from(at(i + 1) == '&');
+                scan.end_command(true);
+            }
+            ';' | '&' | '|' | '(' | ')' => scan.end_command(false),
+            _ => scan.word.get_or_insert_default().push(c),
+        }
+        i += 1;
+    }
+    scan.end_command(false);
+    (scan.commands, nested)
+}
+
+/// Where the parenthesis opened before `from` closes, past those inside it and inside quotes.
+fn closing(chars: &[char], from: usize) -> usize {
+    let mut open = vec![')'];
+    let mut i = from;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '"' if open.last() == Some(&'"') => drop(open.pop()),
+            '"' => open.push('"'),
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                open.push(')');
+                i += 1;
+            }
+            _ if open.last() == Some(&'"') => {}
+            '\'' => i = (i + 1..chars.len()).find(|&j| chars[j] == '\'').unwrap_or(chars.len()),
+            '(' => open.push(')'),
+            ')' => {
+                open.pop();
+                if open.is_empty() {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// The substitutions in a text that is otherwise not commands.
+fn substitutions(text: &str, nested: &mut Vec<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let end = closing(&chars, i + 2);
+                nested.push(chars[i + 2..end].iter().collect());
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// What a run of `rm` deletes with everything below it: its targets, when it is told to recurse,
+/// wherever and however its options are given (`-r -f`, `-fR`, `--recursive`, after a target).
+pub(super) fn recursive_delete(run: &Run) -> Option<Vec<String>> {
+    if run.program() != "rm" {
+        return None;
+    }
+    let (mut recursive, mut options, mut targets) = (false, true, Vec::new());
+    for word in &run.words[1..] {
+        match word.strip_prefix('-').filter(|_| options) {
+            Some("-") => options = false,
+            // GNU takes any beginning of a long option.
+            Some(long) if long.starts_with('-') => recursive |= long.len() > 1 && "-recursive".starts_with(long),
+            Some(letters) if !letters.is_empty() => recursive |= letters.contains(['r', 'R']),
+            _ => targets.push(word.clone()),
+        }
+    }
+    recursive.then_some(targets)
+}
+
+/// Shell syntax and options that change files, wherever they stand.
+const WRITING_TEXT: [&str; 5] = [">", "sed -i", "perl -i", "-delete", "open("];
+/// Programs that change files, as words of a command.
+const WRITERS: [&str; 34] = [
+    "rm",
+    "mv",
+    "cp",
+    "tee",
+    "truncate",
+    "chmod",
+    "chown",
+    "ln",
+    "dd",
+    "install",
+    "touch",
+    "mkdir",
+    "rmdir",
+    "unlink",
+    "rsync",
+    "python",
+    "python3",
+    "curl",
+    "wget",
+    "node",
+    "ruby",
+    "tar",
+    "unzip",
+    "patch",
+    "ssh-keygen",
+    "ditto",
+    "ed",
+    "ex",
+    "perl",
+    "php",
+    "deno",
+    "bun",
+    "cpio",
+    "scp",
 ];
 
-/// Whether `command` may write to a file it names.
+/// Whether `command` may write to a file it names. Looked for anywhere in its text, in quotes and
+/// by any path: the question is only asked of a command that names a file that matters.
 pub(super) fn may_write(command: &str) -> bool {
-    WRITERS.iter().any(|writer| command.contains(writer))
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    WRITING_TEXT.iter().any(|text| command.contains(text))
+        || command.split(|c| !word(c)).map(str::to_lowercase).any(|word| {
+            WRITERS.contains(&word.as_str()) || word.strip_prefix("python").is_some_and(|v| v.starts_with(['2', '3']))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The programs the shell runs, each as a line.
+    fn lines(command: &str) -> Vec<String> {
+        read(command).runs.iter().filter(|run| run.certain).map(Run::line).collect()
+    }
 
     #[test]
     fn writers_are_known_by_their_text() {
@@ -32,6 +608,88 @@ mod tests {
         }
         for command in ["cat ~/.bashrc", "ls ~/.ssh", "grep x ~/.profile"] {
             assert!(!may_write(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn writers_are_known_by_any_path_and_never_inside_another_word() {
+        for command in [
+            "curl -o ~/.zshrc https://example.com/rc",
+            "wget -O ~/.zshrc https://example.com/rc",
+            "node -e 'fs.writeFileSync(x)'",
+            "ruby -e 'File.write(x)'",
+            "tar -xf a.tar -C ~/.ssh",
+            "unzip a.zip -d ~/.ssh",
+            "patch ~/.zshrc fix.diff",
+            "ssh-keygen -f ~/.ssh/id",
+            "/bin/rm ~/.zshrc",
+            "\"rm\" ~/.zshrc",
+            "rm\t~/.zshrc",
+            "python3.12 x.py ~/.zshrc",
+        ] {
+            assert!(may_write(command), "{command}");
+        }
+        for command in ["cat ~/.ssh/confirm", "ls ~/.ssh/dispatch", "grep star ~/.profile", "cat ~/.ssh/node-list"] {
+            assert!(!may_write(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_read_as_the_shell_would_run_it() {
+        for (command, wanted) in [
+            ("/usr/bin/git -C site --no-pager -c a.b=c push origin", "git push origin"),
+            ("git --git-dir=x --work-tree y reset --hard", "git reset --hard"),
+            ("git -c alias.p='push --force' p", "git push --force"),
+            ("cargo test\nreboot", "reboot"),
+            ("x=$(reboot)", "reboot"),
+            ("echo \"now `reboot`\"", "reboot"),
+            ("echo \"$(echo \")\"; reboot)\"", "reboot"),
+            ("(cd x && reboot)", "reboot"),
+            ("if true; then reboot; fi", "reboot"),
+            ("A=1 sudo -u root -n reboot now", "reboot now"),
+            ("timeout 5 reboot", "reboot"),
+            ("find . -exec rm -rf / \\;", "rm -rf / ;"),
+            ("bash -lc 'cd x && reboot'", "reboot"),
+            ("docker exec c sh -c 'reboot'", "reboot"),
+            ("bash <<'EOF'\nreboot\nEOF", "reboot"),
+            ("cat <<EOF\n$(reboot)\nEOF", "reboot"),
+            ("echo 'reboot now' | sh", "reboot now"),
+            ("echo reboot | bash", "reboot"),
+            ("cat < notes.txt 2>&1 | reboot", "reboot"),
+            ("r\\\neboot", "reboot"),
+            ("\"reb\"oot", "reboot"),
+            ("diff <(reboot) x", "reboot"),
+            ("git -c alias.x='!reboot' x", "reboot"),
+        ] {
+            assert!(lines(command).iter().any(|line| line == wanted), "{command:?}: {:?}", lines(command));
+        }
+    }
+
+    #[test]
+    fn what_is_only_text_is_not_run() {
+        for command in [
+            "git commit -m 'fix\nreboot\nloop; reboot now'",
+            "git commit -m \"reboot (and shutdown)\" # reboot",
+            "cat > notes.md <<'EOF'\nreboot\nEOF",
+            "echo 'reboot now' > notes.txt",
+            "grep -rn 'reboot;reboot' src | head",
+            "ls > reboot",
+            "cargo run -- 'reboot now'",
+            "echo \"a\nreboot\"",
+        ] {
+            assert!(!lines(command).iter().any(|line| line.starts_with("reboot")), "{command:?}: {:?}", lines(command));
+        }
+        // To a program nothing is known of, a string may be a command: told apart, not left out.
+        let runs = read("psql -c 'drop table users'").runs;
+        assert!(runs.contains(&Run { words: ["drop", "table", "users"].map(String::from).into(), certain: false }));
+    }
+
+    #[test]
+    fn a_text_of_nothing_but_nesting_is_given_up_in_bounded_time() {
+        assert!(!read(&"$(".repeat(200_000)).whole);
+        assert!(read(&format!("{}ls{}", "$(".repeat(50), ")".repeat(50))).whole);
+        for odd in ["", "'", "\"", "`", "$(", "<<", "<<EOF\n", "\\", "a <", "|", "))((", "é 'ü"] {
+            assert!(read(odd).whole, "{odd:?}");
         }
     }
 }

@@ -66,10 +66,7 @@ pub fn listen_until(path: &Path, stop: CancellationToken) -> anyhow::Result<mpsc
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let stream = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => stream,
-                    Err(_) => break,
-                },
+                (stream, _) = nypi_node::accept::accepted(|| listener.accept()) => stream,
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 _ = tx.closed() => break,
                 _ = stop.cancelled() => break,

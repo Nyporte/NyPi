@@ -13,4 +13,10 @@ pub struct MeshSettings {
     pub env_files: Vec<String>,
     /// How long the hub must have been silent before `nypi hub here --force` takes over.
     pub force_after_seconds: u64,
+    /// Settings that say what this computer may do and run, not what the user wants of Lucia, as
+    /// paths into `settings.json` (`tasks.agy`): when this machine becomes the hub they stay what
+    /// they are here, and one it does not set is unset, whatever the hub before had (decision D134).
+    pub machine_settings: &'static [&'static str],
+    /// Settings where this machine's own value goes first and the hub's stands when it has none.
+    pub machine_settings_first: &'static [&'static str],
 }

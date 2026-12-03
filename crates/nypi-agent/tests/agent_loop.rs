@@ -435,3 +435,64 @@ async fn dropping_a_run_mid_call_leaves_no_stale_state() {
     assert_eq!(last.text(), "second run");
     assert!(!handle.is_running());
 }
+
+/// Stops the run while its next turn is being prepared.
+struct StopWhilePreparing(nypi_agent::AgentHandle);
+
+#[async_trait]
+impl nypi_agent::TurnHooks for StopWhilePreparing {
+    async fn before_next_turn(
+        &self,
+        _config: &AgentConfig,
+        _messages: &[Message],
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> nypi_agent::TurnUpdate {
+        self.0.abort();
+        nypi_agent::TurnUpdate { messages: vec![Message::user_text("a section changed")], ..Default::default() }
+    }
+}
+
+/// A stop during the preparation of the next turn begins no request, and what the user had
+/// steered meanwhile is still in the queue for whoever stopped the run.
+#[tokio::test]
+async fn a_stop_while_the_next_turn_is_prepared_sends_nothing_and_loses_no_message() {
+    let faux = FauxProvider::new(vec![calls(vec![("c1", json!({ "text": "a" }))]), FauxResponse::text("never")]);
+    let mut agent = agent(&faux, vec![]);
+    let handle = agent.handle();
+    agent.config.turn_hooks = Some(Arc::new(StopWhilePreparing(handle.clone())));
+    handle.steer(Message::user_text("first"));
+    handle.steer(Message::user_text("second"));
+    handle.steer(Message::user_text("third"));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
+    assert_eq!(faux.requests().len(), 1);
+    assert!(matches!(added.last(), Some(Message::Assistant(reply)) if reply.stop_reason == StopReason::Aborted));
+    let left: Vec<String> = handle
+        .take_queued()
+        .iter()
+        .map(|message| match message {
+            Message::User(user) => text_of(&user.content),
+            other => other.role().to_string(),
+        })
+        .collect();
+    assert_eq!(left, ["second", "third"], "in their order; the first went with the first request");
+}
+
+/// A run stopped while its tools were running ends as a stopped one, not on their call.
+#[tokio::test]
+async fn a_stop_during_the_tools_ends_the_run_as_stopped() {
+    let faux = FauxProvider::new(vec![calls(vec![("c1", json!({ "text": "x", "delay_ms": 20 }))])]);
+    let mut agent = agent(&faux, vec![]);
+    let handle = agent.handle();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentEvent::ToolExecutionStart { .. }) {
+                handle.abort();
+            }
+        }
+    });
+    let added = agent.prompt(vec![Message::user_text("go")], &scope(&agent), &tx).await;
+    assert!(matches!(added.last(), Some(Message::Assistant(reply)) if reply.stop_reason == StopReason::Aborted));
+    assert_eq!(faux.requests().len(), 1);
+}

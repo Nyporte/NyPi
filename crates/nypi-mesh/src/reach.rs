@@ -27,6 +27,11 @@ use crate::pairing::{self, Linked, Purpose, Way};
 pub const DIRECT_WAIT: Duration = Duration::from_millis(1500);
 /// How long the first hub to answer waits for another at a higher epoch.
 const GRACE: Duration = Duration::from_millis(200);
+/// The most direct addresses of the hub kept (the one that worked last first): a hub has a few, and
+/// a list that only grew would be tried in full at every connect (decision D134).
+const MAX_DIRECT: usize = 16;
+/// The most direct ways tried at one connect. What mDNS says is anyone's on the network.
+const MAX_TRIED: usize = 64;
 /// How often a relayed node looks for a direct way.
 pub const RETRY_DIRECT: Duration = Duration::from_secs(60);
 
@@ -105,7 +110,7 @@ pub async fn best_direct(paths: &Paths, instance: &Instance, reach: &Reach) -> O
                 Some(hub) if hub.fingerprint == fingerprint && hub.epoch >= known => {
                     target = target.max(hub.epoch);
                     for address in hub.addresses.iter().map(ToString::to_string) {
-                        if !tried.contains(&address) {
+                        if tried.len() < MAX_TRIED && !tried.contains(&address) {
                             tried.push(address.clone());
                             probes.push(probe(address));
                         }
@@ -171,6 +176,7 @@ pub fn remember_hub(
             list.push(address.clone());
         }
     }
+    list.truncate(MAX_DIRECT);
     instance.direct = list;
     instance.epoch = instance.epoch.max(epoch);
     // Kept only when it is the hub key's and of the epoch known now: one that is neither would
@@ -364,4 +370,27 @@ pub fn jittered(wait: Duration) -> Duration {
         Err(_) => 0.5,
     };
     wait.mul_f64(0.75 + spread * 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The addresses kept are few, however many ways worked over time or a hub names, and the one
+    /// that worked last stays first.
+    #[test]
+    fn the_addresses_of_the_hub_kept_are_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        Instance { mode: crate::instance::Mode::Node, epoch: 1, ..Default::default() }.save(&paths).unwrap();
+        for n in 0..3 * MAX_DIRECT {
+            remember_hub(&paths, 1, &[], None, Some(format!("192.0.2.{n}:7681")));
+        }
+        let kept = Instance::load(&paths).unwrap().direct;
+        assert_eq!((kept.len(), kept[0].as_str()), (MAX_DIRECT, "192.0.2.47:7681"));
+        let named: Vec<String> = (0..1000).map(|n| format!("198.51.100.1:{n}")).collect();
+        remember_hub(&paths, 1, &named, None, Some("192.0.2.1:7681".into()));
+        let kept = Instance::load(&paths).unwrap().direct;
+        assert_eq!((kept.len(), kept[0].as_str()), (MAX_DIRECT, "192.0.2.1:7681"));
+    }
 }

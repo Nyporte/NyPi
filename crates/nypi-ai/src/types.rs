@@ -80,6 +80,29 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Counts that do not overlap: what Anthropic and Bedrock report, where `input` leaves out
+    /// what the cache held. A total the server gave stands unless it leaves some of them out.
+    pub fn from_disjoint(input: u64, output: u64, cache_read: u64, cache_write: u64, total: Option<u64>) -> Usage {
+        let sum = input.saturating_add(output).saturating_add(cache_read).saturating_add(cache_write);
+        let total_tokens = total.unwrap_or(0).max(sum);
+        Usage { input, output, cache_read, cache_write, total_tokens, cost: Cost::default() }
+    }
+
+    /// Counts where `prompt` includes what was read from and written to the cache: OpenAI's two
+    /// APIs and Gemini's. The server's own total stands when it gives one.
+    pub fn from_inclusive_prompt(
+        prompt: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        total: Option<u64>,
+    ) -> Usage {
+        let input = prompt.saturating_sub(cache_read).saturating_sub(cache_write);
+        let mut usage = Usage::from_disjoint(input, output, cache_read, cache_write, None);
+        usage.total_tokens = total.filter(|total| *total > 0).unwrap_or(usage.total_tokens);
+        usage
+    }
+
     /// Tokens the request occupied in the context window (input side plus generated output).
     pub fn context_tokens(&self) -> u64 {
         if self.total_tokens > 0 {

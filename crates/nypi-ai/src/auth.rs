@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+
+use crate::stamp::{Stamp, path_key, stamp_of};
 
 /// The variable Pi reads each provider's key from: the one table both the lookup and the list
 /// of what a subprocess must never be given are made from.
@@ -79,13 +80,6 @@ pub fn is_provider_env_var(name: &str) -> bool {
     PROVIDER_ENV_VARS.iter().any(|(_, var)| *var == name) || OTHER_PROVIDER_CREDENTIALS.contains(&name)
 }
 
-/// A file read for what it holds, with the modification time and size it had then.
-type Stamp = (Option<SystemTime>, u64);
-
-fn stamp_of(path: &Path) -> Option<Stamp> {
-    std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len()))
-}
-
 /// One env file as last read.
 struct EnvFile {
     stamp: Option<Stamp>,
@@ -132,38 +126,6 @@ struct EnvFiles {
 }
 
 static ENV_FILES: Mutex<Option<EnvFiles>> = Mutex::new(None);
-
-/// The key a home or a file is kept under: the path as it is really reached, symlinks followed,
-/// so `~/.nypi` named through a link and by its target is one entry. This is the meaning of
-/// `nypi_vault::home::real_path`, which every other table keyed by a path uses; `nypi-ai` sits
-/// below `nypi-vault` and cannot call it, so each part that exists is resolved by the system, one
-/// that does not is kept as spelled, and `..` climbs out of either (`gone/../link` is `link`).
-fn path_key(path: &Path) -> PathBuf {
-    let absolute = if path.is_relative() {
-        std::env::current_dir().map(|dir| dir.join(path)).unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
-    if let Ok(resolved) = std::fs::canonicalize(&absolute) {
-        return resolved;
-    }
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                resolved.pop();
-            }
-            part => {
-                resolved.push(part);
-                if let Ok(real) = std::fs::canonicalize(&resolved) {
-                    resolved = real;
-                }
-            }
-        }
-    }
-    resolved
-}
 
 fn with_env_files<R>(look: impl FnOnce(&mut EnvFiles) -> R) -> R {
     let mut table = ENV_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

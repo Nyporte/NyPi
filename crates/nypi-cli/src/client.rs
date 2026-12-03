@@ -17,7 +17,9 @@ use nypi_agent::AgentEvent;
 use nypi_core::config::{Paths, Settings};
 use nypi_core::inspector::{Alert, AlertLevel, call_summary};
 use nypi_core::runtime::RuntimeEvent;
+use nypi_hub::link::MAX_RECORD;
 use nypi_hub::records::{FromHub, Hello, HubRecord, RunEvent};
+use nypi_node::lines::read_line;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -633,15 +635,15 @@ async fn rate_walk_here(paths: &Paths, reach: &nypi_mesh::reach::Reach, days: i6
 /// One of the hub's commands typed on the hub that needs its daemon (`update --node`, `--all`):
 /// asked of the daemon on its socket, its text printed here (decision D98).
 pub async fn hub_command_on_hub(paths: &Paths, argv: Vec<String>) -> anyhow::Result<i32> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let stream = tokio::net::UnixStream::connect(paths.hub_socket())
         .await
         .map_err(|_| anyhow::anyhow!("the hub is not running (nypi hub up starts it)"))?;
     let (read, mut write) = stream.into_split();
     let line = format!("{}\n", json!({ "type": "admin", "argv": argv }));
     write.write_all(line.as_bytes()).await?;
-    let mut lines = tokio::io::BufReader::new(read).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut read = tokio::io::BufReader::new(read);
+    while let Some(line) = read_line(&mut read, MAX_RECORD).await? {
         if let Some((output, code)) = admin_result(&line) {
             print!("{output}");
             return Ok(code);
@@ -664,7 +666,7 @@ pub async fn admin(
     linked.write.write_all(line.as_bytes()).await?;
     linked.write.flush().await?;
     loop {
-        let Some(line) = nypi_node::link::read_line(&mut linked.read, 64 << 20).await? else {
+        let Some(line) = read_line(&mut linked.read, MAX_RECORD).await? else {
             anyhow::bail!("the hub closed the link without an answer");
         };
         if let Some(result) = admin_result(&line) {

@@ -95,6 +95,9 @@ enum Kind {
 pub struct Sandbox {
     kind: Kind,
     allow_env: Arc<[String]>,
+    /// The home whose `models.json` and settings name more variables that hold keys; none for a
+    /// sandbox made of nothing.
+    home: Option<Arc<Path>>,
 }
 
 /// A path as a Seatbelt string literal.
@@ -278,25 +281,41 @@ fn groups_below(pid: i32, stats: impl Iterator<Item = String>) -> Vec<i32> {
 
 /// Whether a variable's name marks a key or a token that a tool's subprocess has no business
 /// with: the model providers' and clouds' own names, and the common shapes (`*_API_KEY`,
-/// `*_SECRET_KEY`, `NYPI_*_TOKEN`). Ordinary developer variables (`PATH`, `HOME`, `SSH_AUTH_SOCK`,
-/// `CARGO_HOME`, ...) match none of these and are left alone.
+/// `*_SECRET_KEY`, `*_TOKEN`, `*_SECRET`; decision D134). Ordinary developer variables (`PATH`,
+/// `HOME`, `SSH_AUTH_SOCK`, `CARGO_HOME`, ...) match none of these and are left alone, as is
+/// `NYPI_FABRIC_AUTH`, named so that it reaches the bridge an agent starts. A variable a program
+/// does need is let through by name (`sandbox.allowEnv`).
 pub fn is_secret_env(name: &str) -> bool {
-    const NAMED: [&str; 6] =
-        ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "HF_TOKEN"];
+    const SHAPES: [&str; 4] = ["_API_KEY", "_SECRET_KEY", "_TOKEN", "_SECRET"];
     let name = name.to_ascii_uppercase();
-    NAMED.contains(&name.as_str())
+    name == "AWS_SECRET_ACCESS_KEY"
         || nypi_ai::auth::is_provider_env_var(&name)
-        || name.ends_with("_API_KEY")
-        || name.ends_with("_SECRET_KEY")
-        || (name.starts_with("NYPI_") && name.ends_with("_TOKEN"))
+        || SHAPES.iter().any(|shape| name.ends_with(shape))
+}
+
+/// The variables this home's own files say hold a key, whatever they are called: those of custom
+/// models (`apiKeyEnv` in `models.json`) and of the embedding endpoint. Read when a program is
+/// started, since a hub runs for days and the user edits them meanwhile.
+fn named_keys(home: &Path) -> Vec<String> {
+    let paths = crate::config::Paths { home: home.to_path_buf() };
+    let mut names = nypi_ai::models::key_env_vars(&paths.models());
+    let settings = std::fs::read_to_string(paths.settings()).unwrap_or_default();
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
+    // One source, or a list of them.
+    let embeddings = &settings["memory"]["embeddings"];
+    let sources = embeddings.as_array().map_or(std::slice::from_ref(embeddings), Vec::as_slice);
+    names.extend(sources.iter().filter_map(|source| source["apiKeyEnv"].as_str()).map(str::to_string));
+    names
 }
 
 /// Take the secrets this process was started with out of `command`'s environment, except the
-/// names in `allow`. What the caller sets on the command afterwards (a tool's own `env`) stays.
-pub fn scrub_env(command: &mut std::process::Command, allow: &[String]) {
+/// names in `allow`; `also` names those that hold keys here though nothing in them says so. What
+/// the caller sets on the command afterwards (a tool's own `env`) stays.
+fn scrub_env(command: &mut std::process::Command, allow: &[String], also: &[String]) {
+    let among = |names: &[String], name: &str| names.iter().any(|one| one.eq_ignore_ascii_case(name));
     for (name, _) in std::env::vars_os() {
         let Some(text) = name.to_str() else { continue };
-        if is_secret_env(text) && !allow.iter().any(|allowed| allowed.eq_ignore_ascii_case(text)) {
+        if (is_secret_env(text) || among(also, text)) && !among(allow, text) {
             command.env_remove(&name);
         }
     }
@@ -359,13 +378,14 @@ impl Sandbox {
     /// the caller tells the user that only the guard's checks apply.
     pub fn detect(settings: &SandboxSettings, protected: &Protected) -> (Self, Option<String>) {
         let allow_env: Arc<[String]> = settings.allow_env.clone().into();
-        let unsandboxed = Sandbox { kind: Kind::None, allow_env: allow_env.clone() };
+        let home: Option<Arc<Path>> = Some(protected.home.as_path().into());
+        let unsandboxed = Sandbox { kind: Kind::None, allow_env: allow_env.clone(), home: home.clone() };
         if settings.mode == SandboxMode::Off {
             return (unsandboxed, None);
         }
         if cfg!(target_os = "macos") {
             return match seatbelt_available() {
-                Ok(()) => (Sandbox { kind: Kind::Seatbelt(profile(protected).into()), allow_env }, None),
+                Ok(()) => (Sandbox { kind: Kind::Seatbelt(profile(protected).into()), allow_env, home }, None),
                 Err(why) => (unsandboxed, Some(why)),
             };
         }
@@ -379,7 +399,7 @@ impl Sandbox {
                         mask_args: masks.into(),
                         home: protected.home.as_path().into(),
                     };
-                    (Sandbox { kind, allow_env }, None)
+                    (Sandbox { kind, allow_env, home }, None)
                 }
                 Err(why) => (unsandboxed, Some(why)),
             };
@@ -419,7 +439,7 @@ impl Sandbox {
             mask_args: mask_args.clone(),
             home: home.clone(),
         };
-        Sandbox { kind, allow_env: self.allow_env.clone() }
+        Sandbox { kind, allow_env: self.allow_env.clone(), home: self.home.clone() }
     }
 
     /// A command that runs `program`, sandboxed when the sandbox is active, and without the
@@ -439,8 +459,16 @@ impl Sandbox {
             }
             Kind::None => std::process::Command::new(program),
         };
-        scrub_env(&mut command, &self.allow_env);
+        self.scrub_env(&mut command, &self.allow_env);
         command
+    }
+
+    /// Take this process's secrets out of `command`'s environment, except the names in `allow`:
+    /// `scrub_env`, with those only this home's files name. For a program that is started outside
+    /// the sandbox all the same (the user's own `!command`).
+    pub fn scrub_env(&self, command: &mut std::process::Command, allow: &[String]) {
+        let named = self.home.as_deref().map(named_keys).unwrap_or_default();
+        scrub_env(command, allow, &named);
     }
 
     /// The secret-looking variables the owner lets tool subprocesses keep.
@@ -602,6 +630,9 @@ mod tests {
             "NYPI_BOARD_TOKEN",
             "AWS_BEARER_TOKEN_BEDROCK",
             "AWS_ACCESS_KEY_ID",
+            "NPM_TOKEN",
+            "cargo_registry_token",
+            "SLACK_CLIENT_SECRET",
         ] {
             assert!(is_secret_env(secret), "{secret}");
         }
@@ -622,6 +653,10 @@ mod tests {
             "NVM_DIR",
             "NYPI_HOME",
             "NYPI_PARENT_TASK",
+            nypi_node::fabric_mcp::AUTH_ENV,
+            "NYPI_SECRETS_KEYCHAIN",
+            "TOKENIZERS_PARALLELISM",
+            "SECRETARY",
             "EDITOR",
         ] {
             assert!(!is_secret_env(ordinary), "{ordinary}");
@@ -670,6 +705,7 @@ mod tests {
                 home: protected.home.as_path().into(),
             },
             allow_env: Arc::from([]),
+            home: None,
         }
         .in_folder(&user_home);
         let cmd_args: Vec<String> = scoped.command("sh").get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -712,7 +748,7 @@ mod tests {
             mask_args: Arc::from([OsString::from("--masks")]),
             home: home.as_path().into(),
         };
-        let sandbox = Sandbox { kind, allow_env: Arc::from([]) };
+        let sandbox = Sandbox { kind, allow_env: Arc::from([]), home: None };
         let mounts = |folder: &str| -> Vec<String> {
             let sandbox = sandbox.in_folder(&root.join(folder));
             sandbox.command("sh").get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
@@ -789,5 +825,39 @@ mod tests {
         // The secret is gone, the allowed one and the ordinary one stay, and what the caller
         // sets itself is the caller's to give.
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[][sk-test-2][plain][given]");
+    }
+
+    /// A custom model's key is taken out by the name its file gives it, and follows the file; what
+    /// the settings let through and what a server's own configuration sets still arrive.
+    #[test]
+    fn a_key_only_the_models_file_names_is_taken_out_too() {
+        // SAFETY: the variables are this test's own names; nothing else reads them.
+        unsafe {
+            std::env::set_var("SANDBOX_TEST_GATEWAY", "sk-gateway");
+            std::env::set_var("SANDBOX_TEST_EMBEDDER", "sk-embedder");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let protected = Protected::from_parts(home.path(), None, Vec::new(), Vec::new());
+        let shown = |allow: &[&str], given: Option<&str>| {
+            let allow_env = allow.iter().map(|name| name.to_string()).collect();
+            let (sandbox, _) = Sandbox::detect(&SandboxSettings { mode: SandboxMode::Off, allow_env }, &protected);
+            let mut command = sandbox.in_folder(home.path()).command("sh");
+            command.arg("-c").arg("echo \"[$SANDBOX_TEST_GATEWAY][$SANDBOX_TEST_EMBEDDER]\"");
+            if let Some(given) = given {
+                command.env("SANDBOX_TEST_GATEWAY", given);
+            }
+            String::from_utf8_lossy(&command.output().unwrap().stdout).trim().to_string()
+        };
+        assert_eq!(shown(&[], None), "[sk-gateway][sk-embedder]", "nothing names them yet");
+        std::fs::write(home.path().join("models.json"), r#"[{ "apiKeyEnv": "SANDBOX_TEST_GATEWAY" }]"#).unwrap();
+        let settings = r#"{ "memory": { "embeddings": { "apiKeyEnv": "SANDBOX_TEST_EMBEDDER" } } }"#;
+        std::fs::write(home.path().join("settings.json"), settings).unwrap();
+        assert_eq!(shown(&[], None), "[][]");
+        let listed =
+            r#"{ "memory": { "embeddings": [{ "provider": "gemini" }, { "apiKeyEnv": "SANDBOX_TEST_EMBEDDER" }] } }"#;
+        std::fs::write(home.path().join("settings.json"), listed).unwrap();
+        assert_eq!(shown(&[], None), "[][]", "the list form too");
+        assert_eq!(shown(&["SANDBOX_TEST_GATEWAY"], None), "[sk-gateway][]");
+        assert_eq!(shown(&[], Some("given")), "[given][]", "what is configured for the program is its own");
     }
 }

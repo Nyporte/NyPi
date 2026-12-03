@@ -33,8 +33,8 @@ pub struct FabricCallRecord {
     pub tool: String,
     /// The device it was carried out on.
     pub device: Option<String>,
+    /// Scrubbed, as the output is.
     pub arguments: Value,
-    /// Already scrubbed.
     pub output: String,
     pub is_error: bool,
     pub duration_ms: u64,
@@ -337,11 +337,14 @@ impl FabricSession {
         is_error: bool,
         started: Instant,
     ) {
+        // Scrubbed as the agent's own report of the call is, which `take_record` finds it by.
+        let mut arguments = arguments.clone();
+        self.scrubber.scrub_value(&mut arguments);
         let mut log = self.log.lock().unwrap();
         log.push_back(FabricCallRecord {
             tool: tool.to_string(),
             device,
-            arguments: arguments.clone(),
+            arguments,
             output: output.to_string(),
             is_error,
             duration_ms: started.elapsed().as_millis() as u64,

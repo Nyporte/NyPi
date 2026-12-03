@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::event::{EventSender, MessageBuilder};
 use crate::models::Model;
 use crate::provider::{StreamOptions, post_json};
-use crate::providers::common::{self, Ended, Next};
-use crate::types::{AssistantMessage, ContentBlock, Context, Message, StopReason, text_of};
+use crate::providers::common::{self, Ended, Next, short_hash};
+use crate::types::{AssistantMessage, ContentBlock, Context, Message, StopReason, Usage, text_of};
 
 /// Providers whose tool call ids carry a Responses item id (`call_id|item_id`) worth replaying.
 const ITEM_ID_PROVIDERS: [&str; 3] = ["openai", "openai-codex", "opencode"];
@@ -215,15 +215,14 @@ impl StreamState {
 
     fn complete(&mut self, builder: &mut MessageBuilder, response: &Value) {
         if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
-            let cached = usage["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
-            let cache_write = usage["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0);
-            let out = builder.usage_mut();
-            // OpenAI counts cached and cache-write tokens inside input_tokens.
-            out.input = usage["input_tokens"].as_u64().unwrap_or(0).saturating_sub(cached + cache_write);
-            out.output = usage["output_tokens"].as_u64().unwrap_or(0);
-            out.cache_read = cached;
-            out.cache_write = cache_write;
-            out.total_tokens = usage["total_tokens"].as_u64().unwrap_or(0);
+            let details = &usage["input_tokens_details"];
+            *builder.usage_mut() = Usage::from_inclusive_prompt(
+                usage["input_tokens"].as_u64().unwrap_or(0),
+                usage["output_tokens"].as_u64().unwrap_or(0),
+                details["cached_tokens"].as_u64().unwrap_or(0),
+                details["cache_write_tokens"].as_u64().unwrap_or(0),
+                usage["total_tokens"].as_u64(),
+            );
         }
         let reason = response["incomplete_details"]["reason"].as_str();
         let (mut stop, error) = match response["status"].as_str() {
@@ -464,13 +463,16 @@ fn normalize_call_id(model: &Model, source: &AssistantMessage, id: &str) -> Stri
     format!("{}|{item}", normalize_part(call_id))
 }
 
+/// One half of an id as OpenAI takes it: safe, at most 64 characters, and (Pi's rule) not ending
+/// in an underscore. Whatever had to be changed ends in a hash, as in `common::safe_tool_id`.
 fn normalize_part(part: &str) -> String {
-    let sanitized: String = part
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(64)
-        .collect();
-    sanitized.trim_end_matches('_').to_string()
+    if part.is_empty() {
+        String::new()
+    } else if part.ends_with('_') {
+        common::hashed_tool_id(part)
+    } else {
+        common::safe_tool_id(part)
+    }
 }
 
 fn tool_output(model: &Model, content: &[ContentBlock]) -> Value {
@@ -502,33 +504,6 @@ fn tool_output(model: &Model, content: &[ContentBlock]) -> Value {
 
 fn input_image(data: &str, mime_type: &str) -> Value {
     json!({ "type": "input_image", "detail": "auto", "image_url": format!("data:{mime_type};base64,{data}") })
-}
-
-/// Pi's `shortHash` (utils/hash.ts), kept identical so ids match what Pi would send.
-pub(crate) fn short_hash(text: &str) -> String {
-    let (mut h1, mut h2): (u32, u32) = (0xdeadbeef, 0x41c6ce57);
-    for unit in text.encode_utf16() {
-        let ch = u32::from(unit);
-        h1 = (h1 ^ ch).wrapping_mul(2654435761);
-        h2 = (h2 ^ ch).wrapping_mul(1597334677);
-    }
-    h1 = (h1 ^ (h1 >> 16)).wrapping_mul(2246822507) ^ (h2 ^ (h2 >> 13)).wrapping_mul(3266489909);
-    h2 = (h2 ^ (h2 >> 16)).wrapping_mul(2246822507) ^ (h1 ^ (h1 >> 13)).wrapping_mul(3266489909);
-    format!("{}{}", radix36(h2), radix36(h1))
-}
-
-fn radix36(mut n: u32) -> String {
-    if n == 0 {
-        return "0".into();
-    }
-    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = Vec::new();
-    while n > 0 {
-        out.push(digits[(n % 36) as usize]);
-        n /= 36;
-    }
-    out.reverse();
-    String::from_utf8(out).expect("ascii digits")
 }
 
 #[cfg(test)]

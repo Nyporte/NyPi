@@ -96,6 +96,14 @@ impl MessageQueue {
         self.inner.lock().unwrap().push_back(message);
     }
 
+    /// Put back what a drain took and the run did not get to, before whatever came since.
+    fn put_back(&self, messages: Vec<Message>) {
+        let mut queue = self.inner.lock().unwrap();
+        for message in messages.into_iter().rev() {
+            queue.push_front(message);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap().len()
     }
@@ -325,6 +333,13 @@ impl Agent {
                     if let Some(transcript) = update.transcript {
                         self.messages = transcript;
                     }
+                    // Stopped while it was being prepared: no turn is taken, and what the user had
+                    // typed goes back to the queue, where whoever stopped the run takes it from
+                    // (`take_queued`), rather than into a turn that never was.
+                    if cancel.is_cancelled() {
+                        self.handle.steering.put_back(pending);
+                        return self.end_stopped(new_messages, sink);
+                    }
                     // Preparing can take a while (compaction): pick up what the user typed meanwhile.
                     if pending.is_empty() {
                         pending = self.handle.steering.drain();
@@ -370,7 +385,7 @@ impl Agent {
                 }
                 emit(sink, AgentEvent::TurnEnd { message: assistant, tool_results });
                 if cancel.is_cancelled() {
-                    return;
+                    return self.end_stopped(new_messages, sink);
                 }
                 pending = self.handle.steering.drain();
             }
@@ -380,6 +395,19 @@ impl Agent {
             }
             pending = follow_ups;
         }
+    }
+
+    /// End a run stopped between two requests with the aborted reply a request would have ended
+    /// with (as Pi's loop does): it is what everything after the run knows a stop by, and a run
+    /// left on its tool calls' reply would be read as one that finished (decision D134).
+    fn end_stopped(&mut self, new_messages: &mut Vec<Message>, sink: &EventSink) {
+        emit(sink, AgentEvent::TurnStart);
+        let model = &self.config.model;
+        let reply = AssistantMessage::empty(model.api.as_str(), &model.provider, &model.id);
+        let reply = finish_without_stream(reply, StopReason::Aborted, "Request aborted", sink);
+        self.messages.push(Message::Assistant(reply.clone()));
+        new_messages.push(Message::Assistant(reply.clone()));
+        emit(sink, AgentEvent::TurnEnd { message: reply, tool_results: vec![] });
     }
 
     /// Declare tool set changes to the model, as Pi's agent loop does: when the transcript carries

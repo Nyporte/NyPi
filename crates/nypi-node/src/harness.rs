@@ -6,23 +6,24 @@
 //! (its program, flags, environment, sandbox) is the host's, read from the device's own settings;
 //! the hub names a harness and a folder, never a program.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nypi_node_proto::{FabricError, FabricTransport, HarnessDeclaration, McpServerConfig};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::fabric_mcp::FabricEndpoint;
-use crate::link::{MAX_LINE, read_line};
+use crate::lines::{Lines, Tail};
+use crate::link::MAX_LINE;
 
-/// Lines of a harness's stderr kept for why it ended.
-const STDERR_LINES: usize = 20;
-/// The most of one stderr line taken as a line of its own.
-const STDERR_LINE: u64 = 4 << 10;
+/// The longest line taken from a harness: as JSON text (which holds no bare control character) it
+/// at most doubles when it is put inside an `AcpRecv`, and with the session's id and the rest of
+/// that message it is still a line a link carries (decision D134). Anything else that grows past
+/// the link's limit is caught where the message is made (`link::carry_acp`), which says so.
+const HARNESS_LINE: usize = (MAX_LINE - (4 << 10)) / 2;
 
 /// What the hub asks a node to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,34 +160,19 @@ pub(crate) async fn host_session(
     let (stderr, killer) = (process.stderr.take(), process.killer.take());
     drop(process);
     let killer = Arc::new(Mutex::new(killer));
-    let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    let tail = Tail::default();
     let mut tasks = Vec::new();
     if let Some(stderr) = stderr {
-        let tail = tail.clone();
-        tasks.push(tokio::spawn(async move {
-            let mut stderr = BufReader::new(stderr);
-            let mut line = Vec::new();
-            // Read to its end whatever it holds (a long line comes in pieces): a harness whose
-            // stderr nobody reads stops at its next write.
-            while matches!((&mut stderr).take(STDERR_LINE).read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
-                let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
-                line.clear();
-                let mut tail = tail.lock().unwrap();
-                tail.push_back(text);
-                while tail.len() > STDERR_LINES {
-                    tail.pop_front();
-                }
-            }
-        }));
+        tasks.push(tokio::spawn(tail.clone().keep(stderr)));
     }
     let (to_hub, rx_lines) = mpsc::unbounded_channel::<AcpIncoming>();
     {
         let tail = tail.clone();
         tasks.push(tokio::spawn(async move {
-            let mut lines = BufReader::new(reader);
+            let mut lines = Lines::new(BufReader::new(reader), HARNESS_LINE);
             // A line longer than a link carries ends the session instead of filling memory.
             let reason = loop {
-                match read_line(&mut lines, MAX_LINE).await {
+                match lines.next_line().await {
                     Ok(Some(line)) => {
                         if to_hub.send(AcpIncoming::Line(line)).is_err() {
                             return;
@@ -198,7 +184,7 @@ pub(crate) async fn host_session(
             };
             // Its stderr may still be arriving: a moment for the last lines.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let text = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+            let text = tail.text();
             let stderr_tail = (!text.trim().is_empty()).then_some(text);
             let _ = to_hub.send(AcpIncoming::Closed { reason: Some(reason), stderr_tail });
         }));
@@ -232,4 +218,63 @@ pub(crate) async fn host_session(
         }
     });
     Ok(NodeAcpSession::new(mcp_server, rx_lines, tx_lines, rx_fabric, tx_fabric, close))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A harness that says one line of `length` bytes and then keeps its pipes open.
+    struct OneLine {
+        length: usize,
+    }
+
+    #[async_trait]
+    impl HarnessHost for OneLine {
+        fn declarations(&self) -> Vec<HarnessDeclaration> {
+            Vec::new()
+        }
+
+        async fn spawn(&self, _agent: &str, _cwd: &str, _task: Option<&str>) -> Result<HarnessProcess, String> {
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            // What grows the most of what JSON text holds.
+            let line = "\"".repeat(self.length);
+            tokio::spawn(async move {
+                let _ = far.write_all(line.as_bytes()).await;
+                let _ = far.write_all(b"\n").await;
+                std::future::pending::<()>().await;
+            });
+            Ok(HarnessProcess {
+                reader: Box::new(near),
+                writer: Box::new(tokio::io::sink()),
+                stderr: Some(Box::new(&b"why\n"[..])),
+                killer: None,
+            })
+        }
+    }
+
+    async fn said(length: usize) -> AcpIncoming {
+        let host: Arc<dyn HarnessHost> = Arc::new(OneLine { length });
+        let request = AcpOpenRequest {
+            session_id: "a-1".into(),
+            agent: "one".into(),
+            cwd: "/".into(),
+            task: None,
+            fabric_server_name: None,
+            fabric_transport: None,
+        };
+        let mut session = host_session(&host, request).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), session.rx_lines.recv()).await.unwrap().unwrap()
+    }
+
+    /// The longest line taken from a harness is still one a link carries when every byte of it is
+    /// escaped; a longer one ends the session, saying so, instead of growing (decision D134).
+    #[tokio::test]
+    async fn a_harness_line_always_fits_the_link_or_ends_the_session() {
+        let AcpIncoming::Line(line) = said(HARNESS_LINE - 1).await else { panic!("taken") };
+        assert!(crate::frame::fits(&nypi_node_proto::FromNode::AcpRecv { id: "a-1".repeat(200), line }));
+        let AcpIncoming::Closed { reason, stderr_tail } = said(HARNESS_LINE).await else { panic!("ended") };
+        assert!(reason.unwrap().contains("a line longer than"));
+        assert_eq!(stderr_tail.as_deref(), Some("why"));
+    }
 }

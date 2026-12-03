@@ -63,7 +63,7 @@ pub(crate) use render::self_section;
 
 use history::load_history;
 use render::{BasePrompt, settled_note, user_ref};
-use state::{Live, Stop};
+use state::{Live, Said, Stop};
 use stimuli::{Stimuli, Waiting};
 use turn::{Conveyed, LookupRequest};
 
@@ -131,10 +131,12 @@ pub struct ChatOptions {
 
 enum ChatInput {
     /// The user's words, and where they were when they said them.
-    Say(String, Option<crate::place::Focus>),
+    Say(Said),
     /// The Principal asks chat to tell the user something; kept on disk until it is told.
     Stimulus(Waiting),
-    Reset,
+    /// The conversation moved to the session of this id (`/new`, a resume, a fork). What came
+    /// before it is of the old session and kept in its file, what comes after it of this one.
+    Reset(String),
     Context(Box<Message>),
 }
 
@@ -161,8 +163,8 @@ impl ChatHandle {
     /// instead of waiting for a turn of its own.
     pub fn say_from(&self, text: impl Into<String>, focus: Option<crate::place::Focus>) {
         let text = text.into();
-        if !self.live.join(&text, focus.clone()) {
-            let _ = self.inputs.send(ChatInput::Say(text, focus));
+        if let Err(said) = self.live.join(&text, focus) {
+            let _ = self.inputs.send(ChatInput::Say(said));
         }
     }
 
@@ -172,9 +174,13 @@ impl ChatHandle {
         let _ = self.inputs.send(ChatInput::Context(Box::new(message)));
     }
 
-    /// Forget the chat history (with a new worker session).
-    pub fn reset(&self) {
-        let _ = self.inputs.send(ChatInput::Reset);
+    /// The worker's conversation is now `session`: chat goes on with what it said in that one
+    /// (nothing, in a new one). Called where the session changed, inside the worker's own turn,
+    /// so two changes reach chat in the order they were made (decision D134).
+    pub fn reset(&self, session: impl Into<String>) {
+        self.live.reset(|| {
+            let _ = self.inputs.send(ChatInput::Reset(session.into()));
+        });
     }
 
     /// Stop the chat turn (including any read-only lookup under way) and every working task.
@@ -216,12 +222,6 @@ impl ChatHandle {
     pub fn worker(&self) -> &WorkerHandle {
         &self.worker
     }
-}
-
-/// Chat's side of the conversation as it was kept beside the worker's session, so a restart of the
-/// hub or a thread closed when idle does not cost the user what was said.
-fn earlier_history(paths: &crate::config::Paths, runtime: &Runtime) -> Vec<Message> {
-    load_history(&paths.home.join("chat"), &runtime.session_id())
 }
 
 /// Split the runtime into its three planes (decision D84): the runtime becomes the worker, the
@@ -307,7 +307,10 @@ pub fn start(
     let place = runtime.place().clone();
     // One scrubber for both planes, current with the store (decision D87).
     let scrubber = crate::shared::live_scrubber(&paths.home);
-    let mut agent = Agent::new(config, earlier_history(&paths, &runtime));
+    // Chat's side of the conversation is kept beside the worker's session, so a restart of the
+    // hub or a thread closed when idle does not cost the user what was said.
+    let (history_dir, session) = (paths.home.join("chat"), runtime.session_id());
+    let mut agent = Agent::new(config, load_history(&history_dir, &session));
     let live = Arc::new(Live::new(agent.handle(), bus.clone(), channel.clone()));
     // What chat may read itself, and the Principal's stores, from the worker's own tools,
     // before they move with it. Its reads of the devices work where the user is (D129).
@@ -343,9 +346,6 @@ pub fn start(
         crate::config::ReviewMode::Auto => agent.config.model.api != nypi_ai::Api::Faux,
     };
     let max_rounds = settings.tasks.max_review_rounds;
-    // Chat's side of the conversation is kept beside the worker's session, so a restart of the
-    // hub or a thread closed when idle does not cost the user what was said.
-    let history_dir = paths.home.join("chat");
     let mut runtime = runtime;
     runtime.set_task_owner("worker");
     let (worker, mut worker_events) = worker::spawn(runtime);
@@ -475,13 +475,13 @@ pub fn start(
         channel,
         bus,
         inspector,
-        worker,
         out,
         valve,
         portrait,
         portrait_file: (settings.portrait.mode != crate::portrait::PortraitMode::Off).then_some(portrait_file),
         retry: settings.retry.clone(),
         history_dir,
+        session,
         pool,
         live,
         principal,
@@ -510,20 +510,21 @@ pub fn start(
             if let Some(at) = says {
                 let input = pending.remove(at).expect("found");
                 match input {
-                    ChatInput::Say(text, focus) => {
-                        // Several messages that arrived together are one turn.
-                        let (mut texts, mut focus) = (vec![text], focus);
-                        while let Some(ChatInput::Say(..)) = pending.get(at) {
-                            let Some(ChatInput::Say(text, more)) = pending.remove(at) else { break };
-                            texts.push(text);
-                            focus = more.or(focus);
+                    ChatInput::Say(Said { text, mut focus, aborts }) => {
+                        // Several messages that arrived together are one turn, unless the user
+                        // aborted between them.
+                        let mut texts = vec![text];
+                        while matches!(pending.get(at), Some(ChatInput::Say(more)) if more.aborts == aborts) {
+                            let Some(ChatInput::Say(more)) = pending.remove(at) else { break };
+                            texts.push(more.text);
+                            focus = more.focus.or(focus);
                         }
                         module.live.set_focus(focus);
-                        let left = module.turn(&mut agent, &texts.join("\n\n")).await;
+                        let left = module.turn(&mut agent, &texts.join("\n\n"), aborts).await;
                         // What joined the answer too late for it is the next turn, from where
                         // it was said.
-                        for (text, focus) in left.into_iter().rev() {
-                            pending.push_front(ChatInput::Say(text, focus));
+                        for said in left.into_iter().rev() {
+                            pending.push_front(ChatInput::Say(said));
                         }
                         // The lookup the reply promised runs next, unless the user already
                         // said more, reset the session, or aborted (decision D114).
@@ -531,12 +532,13 @@ pub fn start(
                             while let Ok(input) = inbox.try_recv() {
                                 pending.push_back(input);
                             }
-                            let superseded =
-                                pending.iter().any(|input| matches!(input, ChatInput::Say(..) | ChatInput::Reset));
-                            let aborted = matches!(module.live.stopped(), Some(Stop::Abort | Stop::Closed));
-                            if superseded || aborted {
+                            let said = pending.iter().any(|input| matches!(input, ChatInput::Say(..)));
+                            let moved = pending.iter().any(|input| matches!(input, ChatInput::Reset(_)));
+                            if said || moved || module.live.stopped().is_some() {
                                 module.live.finish();
-                                if aborted && !superseded {
+                                // Nothing else of chat's answers the promise: it settles without
+                                // words.
+                                if !said {
                                     let _ = module.out.send(ModuleEvent::Replied {
                                         text: String::new(),
                                         pulse: request.pulse,
@@ -558,7 +560,13 @@ pub fn start(
                             }
                         }
                     }
-                    ChatInput::Reset => agent.messages.clear(),
+                    ChatInput::Reset(session) => {
+                        // The history and the session it is of change together, so nothing said
+                        // in the one is ever written into the file of the other.
+                        agent.messages = load_history(&module.history_dir, &session);
+                        module.session = session;
+                        module.live.reset_done();
+                    }
                     ChatInput::Context(message) => agent.messages.push(*message),
                     ChatInput::Stimulus(_) => unreachable!("taken below"),
                 }
@@ -610,8 +618,19 @@ pub fn start(
     Ok((handle, events))
 }
 
+/// What came in while a turn the user does not see yet runs: their words, and a move to another
+/// session, stop it.
+fn stop_for(live: &Live, input: &ChatInput) {
+    match input {
+        ChatInput::Say(..) => live.stop_unseen(Stop::Message),
+        ChatInput::Reset(_) => live.stop_unseen(Stop::Reset),
+        ChatInput::Stimulus(_) | ChatInput::Context(_) => false,
+    };
+}
+
 /// Phrase a stimulus for the user, watching for them meanwhile. A message from them stops the
-/// turn, to be phrased again after the user has been answered; the hub letting go of the
+/// turn, to be phrased again after the user has been answered, and a move to another session, to
+/// be phrased again there; the hub letting go of the
 /// conversation stops it too, and leaves it for the next start (decision D133).
 async fn convey_unseen(
     module: &mut Module,
@@ -621,11 +640,9 @@ async fn convey_unseen(
     pending: &mut VecDeque<ChatInput>,
     open: &mut bool,
 ) -> Conveyed {
-    let (live, abort, out) = (module.live.clone(), agent.handle(), module.out.clone());
-    if !live.begin_convey() {
-        return Conveyed::Left;
-    }
-    let turn = module.convey(agent, stimulus);
+    let (live, out) = (module.live.clone(), module.out.clone());
+    let Some(scope) = live.begin_convey() else { return Conveyed::Left };
+    let turn = module.convey(agent, stimulus, scope);
     tokio::pin!(turn);
     loop {
         tokio::select! {
@@ -636,9 +653,7 @@ async fn convey_unseen(
             _ = out.closed(), if !live.closing() => live.close(),
             input = inbox.recv(), if *open => match input {
                 Some(input) => {
-                    if matches!(input, ChatInput::Say(..)) && live.stop_unseen() {
-                        abort.abort();
-                    }
+                    stop_for(&live, &input);
                     pending.push_back(input);
                 }
                 None => *open = false,
@@ -659,21 +674,16 @@ async fn investigate_unseen(
     open: &mut bool,
 ) {
     let mut lookup = module.lookup_agent(agent);
-    let abort = lookup.handle();
     let live = module.live.clone();
-    if live.lookup_runs(abort.clone()) {
-        abort.abort();
-    }
-    let run = module.investigate(agent, &mut lookup, request);
+    let scope = live.lookup_runs(lookup.handle());
+    let run = module.investigate(agent, &mut lookup, request, scope);
     tokio::pin!(run);
     loop {
         tokio::select! {
             () = &mut run => return,
             input = inbox.recv(), if *open => match input {
                 Some(input) => {
-                    if matches!(input, ChatInput::Say(..) | ChatInput::Reset) && live.stop_unseen() {
-                        abort.abort();
-                    }
+                    stop_for(&live, &input);
                     pending.push_back(input);
                 }
                 None => *open = false,
@@ -691,7 +701,6 @@ struct Module {
     channel: String,
     bus: PulseBus,
     inspector: Arc<Inspector>,
-    worker: WorkerHandle,
     out: mpsc::UnboundedSender<ModuleEvent>,
     /// Chat is where conversation happens, so it gets relevant memories too (decision D32).
     valve: Option<crate::valve::MemoryValve>,
@@ -701,6 +710,8 @@ struct Module {
     retry: nypi_ai::retry::RetryPolicy,
     /// Where chat's history is kept, one file per worker session.
     history_dir: std::path::PathBuf,
+    /// The worker session chat's history is of.
+    session: String,
     pool: TaskPool,
     /// What chat is doing, shared with the user's side, and where the user was (decision D129).
     live: Arc<Live>,

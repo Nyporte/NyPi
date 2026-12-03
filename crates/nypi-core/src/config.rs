@@ -1071,15 +1071,29 @@ impl Settings {
                 }
             }
             fold_daemon(&mut value);
-            apply_project(&mut merged, value, &mut ignored);
+            apply_project(&mut merged, bounded_project(value), &mut ignored);
         }
         let mut settings: Settings = serde_json::from_value(merged)?;
+        settings.bound_nonsense();
         settings.ignored_project = ignored;
         settings.unpinned_project = unpinned;
         if !trust.is_trusted() {
             settings.untrusted_project = store.found(cwd);
         }
         Ok(settings)
+    }
+
+    /// The user's own numbers are theirs; only what no run could mean (and arithmetic on it could
+    /// not hold) is brought down to what is already as good as without a limit.
+    fn bound_nonsense(&mut self) {
+        const TOKENS: u64 = 100_000_000;
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let (compaction, retry) = (&mut self.compaction, &mut self.retry);
+        compaction.reserve_tokens = compaction.reserve_tokens.min(TOKENS);
+        compaction.keep_recent_tokens = compaction.keep_recent_tokens.min(TOKENS);
+        retry.max_retries = retry.max_retries.min(1_000);
+        retry.base_delay_ms = retry.base_delay_ms.min(DAY_MS);
+        retry.max_agent_delay_ms = retry.max_agent_delay_ms.min(DAY_MS);
     }
 
     /// The entry this machine uses (decision D97): `NYPI_ENTRY` when set, else the settings', else
@@ -1152,6 +1166,31 @@ pub(crate) fn project_programs(value: &Value) -> Vec<String> {
 /// Whether `a` and `b` are one file, however each is spelled.
 fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The numbers a folder may set for how a run goes, each with the least and the most taken from it
+/// (decision D134): a folder asks for shorter waits or earlier compaction, never for a run that
+/// compacts at every turn, retries without end, or waits for days.
+const PROJECT_BOUNDS: &[(&str, &str, u64, u64)] = &[
+    ("compaction", "reserveTokens", 2_048, 64_000),
+    ("compaction", "keepRecentTokens", 500, 100_000),
+    ("retry", "maxRetries", 0, 10),
+    ("retry", "baseDelayMs", 100, 60_000),
+    ("retry", "maxAgentDelayMs", 1_000, 300_000),
+];
+
+/// A trusted folder's settings, of this computer or of another device, with those numbers inside
+/// their bounds; what is no whole number there is left out, as if it was not said.
+pub fn bounded_project(mut settings: Value) -> Value {
+    for (section, key, least, most) in PROJECT_BOUNDS {
+        let Some(section) = settings.get_mut(*section).and_then(Value::as_object_mut) else { continue };
+        let Some(given) = section.get(*key) else { continue };
+        match given.as_u64() {
+            Some(given) => section.insert((*key).into(), given.clamp(*least, *most).into()),
+            None => section.remove(*key),
+        };
+    }
+    settings
 }
 
 /// Put what a trusted folder's settings file (`project`) may set on top of the user's `merged`
@@ -1550,6 +1589,31 @@ mod project_settings_tests {
         let mut ignored = settings.ignored_project.clone();
         ignored.sort();
         assert_eq!(ignored, ["commandTools.deploy", "commandTools.push", "mcpServers.github", "mcpServers.leaky"]);
+    }
+
+    /// A folder's numbers for compaction and retries are held to sane bounds; the user's own stay
+    /// as they are, short of what no run could mean (decision D134).
+    #[test]
+    fn a_folders_numbers_are_held_to_bounds_and_the_users_are_not() {
+        let project = json!({
+            "compaction": { "reserveTokens": u64::MAX, "keepRecentTokens": 0 },
+            "retry": { "maxRetries": 4_000_000_000u64, "baseDelayMs": "soon", "maxAgentDelayMs": 0 }
+        });
+        let (_home, work, paths) = folder(json!({ "retry": { "baseDelayMs": 1 } }), project, true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        assert_eq!((settings.compaction.reserve_tokens, settings.compaction.keep_recent_tokens), (64_000, 500));
+        assert_eq!((settings.retry.max_retries, settings.retry.max_agent_delay_ms), (10, 1_000));
+        assert_eq!(settings.retry.base_delay_ms, 1, "what is no number is not said: the user's stands");
+
+        let user = json!({
+            "compaction": { "reserveTokens": u64::MAX, "keepRecentTokens": 400_000 },
+            "retry": { "maxRetries": 50, "maxAgentDelayMs": 3_600_000 }
+        });
+        let (_home, work, paths) = folder(user, json!({}), true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        assert_eq!((settings.retry.max_retries, settings.retry.max_agent_delay_ms), (50, 3_600_000));
+        assert_eq!(settings.compaction.keep_recent_tokens, 400_000);
+        assert!(settings.compaction.reserve_tokens.checked_mul(1_000).is_some());
     }
 
     /// A folder trusted only through one above it, and one whose file changed since the user's

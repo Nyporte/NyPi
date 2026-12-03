@@ -1,0 +1,462 @@
+//! An ACP agent's updates turned into the shape of a NyPi run: an assistant message per step, its
+//! tool calls' events, and their results, with the transcript they are added to. Nothing here
+//! waits, judges, or speaks to the agent: the driver (`mod.rs`) does.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use nypi_agent::{AgentEvent, EventSink, ToolOutput};
+use nypi_ai::{AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, ToolCall, ToolResultMessage};
+use nypi_vault::secrets::LiveScrubber;
+use serde_json::{Value, json};
+
+/// Where a result's details keep the arguments an agent gave after it announced the call.
+pub(crate) const ARGUMENTS_DETAIL: &str = "acpArguments";
+
+/// One run of the agent, as the runtime's events and transcript see it.
+pub(super) struct AcpTurn<'a> {
+    pub(super) messages: &'a mut Vec<Message>,
+    pub(super) new_messages: Vec<Message>,
+    pub(super) sink: &'a EventSink,
+    /// A turn was opened (`TurnStart`) and not closed yet: one owner of every turn's bounds.
+    pub(super) turn_open: bool,
+}
+
+impl AcpTurn<'_> {
+    pub(super) fn emit(&self, event: AgentEvent) {
+        let _ = self.sink.send(event);
+    }
+
+    /// Open a turn unless one is open.
+    pub(super) fn open_turn(&mut self) {
+        if !self.turn_open {
+            self.emit(AgentEvent::TurnStart);
+            self.turn_open = true;
+        }
+    }
+
+    /// Close the open turn with `message` and its results.
+    fn end_turn(&mut self, message: AssistantMessage, tool_results: Vec<ToolResultMessage>) {
+        self.emit(AgentEvent::TurnEnd { message, tool_results });
+        self.turn_open = false;
+    }
+
+    /// Add a message to the transcript and the run, as the loop's own messages are added.
+    pub(super) fn append(&mut self, message: Message) {
+        self.emit(AgentEvent::MessageStart { message: message.clone() });
+        self.emit(AgentEvent::MessageEnd { message: message.clone() });
+        self.messages.push(message.clone());
+        self.new_messages.push(message);
+    }
+
+    /// Add a message that was already shown streaming (its start and updates were emitted).
+    fn finish(&mut self, message: Message) {
+        self.emit(AgentEvent::MessageEnd { message: message.clone() });
+        self.messages.push(message.clone());
+        self.new_messages.push(message);
+    }
+}
+
+/// A tool call the agent is carrying out.
+pub(super) struct ToolRun {
+    pub(super) name: String,
+    pub(super) kind: String,
+    title: String,
+    /// As the agent last gave them, scrubbed: some agents announce a call before they have
+    /// written its arguments, and send those in the updates that follow.
+    pub(super) arguments: Value,
+    /// The arguments changed after the call was announced, so the transcript's call has older ones.
+    refined: bool,
+    pub(super) locations: Vec<String>,
+    started: Instant,
+}
+
+/// Turns the agent's updates into the shape of a NyPi run: an assistant message per step, its
+/// tool call's events, and its result.
+pub(super) struct Translate {
+    model: String,
+    agent: String,
+    /// The assistant message being written, shown streaming.
+    open: Option<AssistantMessage>,
+    last: Option<AssistantMessage>,
+    pub(super) tools: HashMap<String, ToolRun>,
+    /// The results of the calls of the turn under way: the turn ends, with all of them, when
+    /// the last call open at once has ended (an agent may run calls side by side).
+    results: Vec<ToolResultMessage>,
+    /// The session's Fabric server name and the calls the hub carried out through it.
+    fabric: Option<(String, crate::fabric::FabricCallLog)>,
+}
+
+impl Translate {
+    pub(super) fn new(model: &str, agent: &str) -> Translate {
+        Translate {
+            model: model.to_string(),
+            agent: agent.to_string(),
+            open: None,
+            last: None,
+            tools: HashMap::new(),
+            results: Vec::new(),
+            fabric: None,
+        }
+    }
+
+    /// Nothing of the prompt was shown yet.
+    pub(super) fn is_untouched(&self) -> bool {
+        self.open.is_none() && self.last.is_none() && self.tools.is_empty()
+    }
+
+    pub(super) fn with_fabric(mut self, server: Option<&str>, log: Option<&crate::fabric::FabricCallLog>) -> Translate {
+        if let (Some(server), Some(log)) = (server, log) {
+            self.fabric = Some((server.to_string(), log.clone()));
+        }
+        self
+    }
+
+    fn open(&mut self, turn: &mut AcpTurn<'_>) -> &mut AssistantMessage {
+        if self.open.is_none() {
+            turn.open_turn();
+            let message = AssistantMessage::empty("acp", &self.agent, &self.model);
+            turn.emit(AgentEvent::MessageStart { message: Message::Assistant(message.clone()) });
+            self.open = Some(message);
+        }
+        self.open.as_mut().unwrap()
+    }
+
+    pub(super) fn delta(&mut self, turn: &mut AcpTurn<'_>, thinking: bool, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let message = self.open(turn);
+        let index = match (message.content.last_mut(), thinking) {
+            (Some(ContentBlock::Thinking { thinking, .. }), true) => {
+                thinking.push_str(text);
+                message.content.len() - 1
+            }
+            (Some(ContentBlock::Text { text: current, .. }), false) => {
+                current.push_str(text);
+                message.content.len() - 1
+            }
+            _ => {
+                message.content.push(if thinking {
+                    ContentBlock::Thinking { thinking: text.to_string(), signature: None, redacted: false }
+                } else {
+                    ContentBlock::Text { text: text.to_string(), text_signature: None }
+                });
+                message.content.len() - 1
+            }
+        };
+        let event = if thinking {
+            StreamEvent::ThinkingDelta { index, delta: text.to_string() }
+        } else {
+            StreamEvent::TextDelta { index, delta: text.to_string() }
+        };
+        turn.emit(AgentEvent::MessageUpdate { event });
+    }
+
+    /// A call was announced: the step's message ends with it. Returns it for the run's observers.
+    pub(super) fn start_tool(
+        &mut self,
+        turn: &mut AcpTurn<'_>,
+        id: &str,
+        update: &Value,
+        scrubber: &LiveScrubber,
+    ) -> ToolCall {
+        let name = tool_name(update);
+        let mut arguments = arguments_of(update);
+        scrubber.scrub_value(&mut arguments);
+        let run = ToolRun {
+            name: name.clone(),
+            kind: update["kind"].as_str().unwrap_or("other").to_string(),
+            title: update["title"].as_str().unwrap_or_default().to_string(),
+            arguments: arguments.clone(),
+            refined: false,
+            locations: locations_of(update),
+            started: Instant::now(),
+        };
+        // The step's message ends with its call, as a model's reply does.
+        let mut message = self.open(turn).clone();
+        self.open = None;
+        message.content.push(ContentBlock::ToolCall {
+            id: id.to_string(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+            arguments_error: None,
+            thought_signature: None,
+        });
+        message.stop_reason = StopReason::ToolUse;
+        turn.finish(Message::Assistant(message.clone()));
+        self.last = Some(message);
+        turn.emit(AgentEvent::ToolExecutionStart {
+            call_id: id.to_string(),
+            tool_name: name.clone(),
+            arguments: arguments.clone(),
+        });
+        self.tools.insert(id.to_string(), run);
+        ToolCall { id: id.to_string(), name, arguments, arguments_error: None }
+    }
+
+    /// Later updates may fill in what the first left out, or give it whole where the first had
+    /// only its beginning.
+    pub(super) fn refresh_tool(&mut self, id: &str, update: &Value, scrubber: &LiveScrubber) {
+        let Some(run) = self.tools.get_mut(id) else { return };
+        if let Some(mut arguments) = raw_input(update).cloned() {
+            scrubber.scrub_value(&mut arguments);
+            run.refined |= arguments != run.arguments;
+            run.arguments = arguments;
+        }
+        if let Some(kind) = update["kind"].as_str() {
+            run.kind = kind.to_string();
+        }
+        if let Some(title) = update["title"].as_str() {
+            run.title = title.to_string();
+        }
+        let more = locations_of(update);
+        if !more.is_empty() {
+            run.locations = more;
+        }
+    }
+
+    pub(super) fn progress(&mut self, turn: &AcpTurn<'_>, id: &str, partial: &str) {
+        let Some(run) = self.tools.get(id) else { return };
+        turn.emit(AgentEvent::ToolExecutionUpdate {
+            call_id: id.to_string(),
+            tool_name: run.name.clone(),
+            partial: ToolOutput::text(partial),
+        });
+    }
+
+    /// A call ended: it is no longer open, and this is its result as the agent, or the fabric's
+    /// own record of the call, tells it. `finish_tool` adds it once the run's observers saw it.
+    pub(super) fn end_tool(
+        &mut self,
+        id: &str,
+        update: &Value,
+        mut failed: bool,
+        scrubber: &LiveScrubber,
+    ) -> Option<(ToolRun, ToolOutput)> {
+        let run = self.tools.remove(id)?;
+        let reported = output_text(update).filter(|text| !text.trim().is_empty());
+        let mut details = json!({ "acpKind": run.kind, "acpTitle": run.title, "agent": self.agent });
+        if run.refined {
+            // The transcript's call was written when it was announced; evidence reads these.
+            details[ARGUMENTS_DETAIL] = run.arguments.clone();
+        }
+        // A Fabric call an agent reports without its output (agy 1.5.13 does): what the hub
+        // carried out and kept is the evidence.
+        let mut text = reported.map(|text| scrubber.scrub(&text));
+        if let Some((server, log)) = &self.fabric
+            && let Some(tool) = crate::fabric::fabric_tool(&run.name, server)
+            && let Some(record) = crate::fabric::take_record(log, tool, &run.arguments)
+        {
+            if text.is_none() {
+                text = Some(record.output.clone());
+                failed = failed || record.is_error;
+            }
+            details["fabricTool"] = json!(record.tool);
+            details["fabricDevice"] = json!(record.device);
+        }
+        let text = match text {
+            Some(text) => text,
+            None if failed => "The call failed.".to_string(),
+            None => "Done.".to_string(),
+        };
+        let mut output = if failed { ToolOutput::error(text) } else { ToolOutput::text(text) };
+        output.details = Some(details);
+        Some((run, output))
+    }
+
+    /// The oldest call still open, taken off: the prompt ended without finishing it.
+    pub(super) fn take_open(&mut self) -> Option<(String, ToolRun)> {
+        let id = self.tools.iter().min_by_key(|(_, run)| run.started)?.0.clone();
+        self.tools.remove_entry(&id)
+    }
+
+    /// Add one call's result, as the run's observers left it, to the transcript. When it was the
+    /// last call open, the turn ends with every result it had.
+    pub(super) fn finish_tool(&mut self, turn: &mut AcpTurn<'_>, id: &str, run: ToolRun, output: ToolOutput) {
+        let duration = Some(run.started.elapsed().as_millis() as u64);
+        turn.emit(AgentEvent::ToolExecutionEnd {
+            call_id: id.to_string(),
+            tool_name: run.name.clone(),
+            output: output.clone(),
+            duration_ms: duration,
+        });
+        let result = ToolResultMessage {
+            tool_call_id: id.to_string(),
+            tool_name: run.name,
+            content: output.content,
+            details: output.details,
+            is_error: output.is_error,
+            timestamp: nypi_ai::now_ms(),
+            duration_ms: duration,
+        };
+        turn.append(Message::ToolResult(result.clone()));
+        self.results.push(result);
+        if self.tools.is_empty() {
+            self.end_step(turn);
+        }
+    }
+
+    /// The calls of a step have all ended: its turn ends with their results, and what the agent
+    /// writes from here on opens the next one.
+    fn end_step(&mut self, turn: &mut AcpTurn<'_>) {
+        let results = std::mem::take(&mut self.results);
+        if let Some(message) = self.last.clone()
+            && turn.turn_open
+        {
+            turn.end_turn(message, results);
+        }
+        // A message the agent began while its calls ran belongs to the next turn.
+        if self.open.is_some() {
+            turn.open_turn();
+        }
+    }
+
+    /// End the prompt's last message.
+    pub(super) fn close(
+        &mut self,
+        turn: &mut AcpTurn<'_>,
+        reason: StopReason,
+        error: Option<String>,
+        usage: nypi_ai::Usage,
+    ) {
+        let mut message = match self.open.take() {
+            Some(message) => message,
+            None => {
+                turn.open_turn();
+                let message = AssistantMessage::empty("acp", &self.agent, &self.model);
+                turn.emit(AgentEvent::MessageStart { message: Message::Assistant(message.clone()) });
+                message
+            }
+        };
+        message.stop_reason = reason;
+        message.error_message = error;
+        message.usage = usage;
+        turn.finish(Message::Assistant(message.clone()));
+        turn.end_turn(message, vec![]);
+    }
+}
+
+pub(super) fn finish_failed(turn: &mut AcpTurn<'_>, model: &str, error: &str) {
+    let mut tr = Translate::new(model, model);
+    tr.close(turn, StopReason::Error, Some(error.to_string()), nypi_ai::Usage::default());
+}
+
+/// The text of an ACP content block (`{ "type": "text", "text": ... }`).
+pub(super) fn chunk_text(content: &Value) -> String {
+    content["text"].as_str().map(str::to_string).unwrap_or_default()
+}
+
+/// What a tool call is called: the agent's own name for it when it gives one (agy does, beyond
+/// the protocol), else its ACP kind.
+pub(super) fn tool_name(call: &Value) -> String {
+    call["name"]
+        .as_str()
+        .or_else(|| call["kind"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("tool")
+        .to_string()
+}
+
+/// The arguments an agent gives a call: the protocol's `rawInput`, else what the agent adds.
+fn raw_input(call: &Value) -> Option<&Value> {
+    ["rawInput", "args"]
+        .map(|key| &call[key])
+        .into_iter()
+        .find(|given| given.as_object().is_some_and(|m| !m.is_empty()))
+}
+
+/// A call's arguments, or its title while it has none.
+pub(super) fn arguments_of(call: &Value) -> Value {
+    raw_input(call).cloned().unwrap_or_else(|| json!({ "title": call["title"].as_str().unwrap_or_default() }))
+}
+
+pub(super) fn locations_of(call: &Value) -> Vec<String> {
+    call["locations"]
+        .as_array()
+        .map(|items| items.iter().filter_map(|item| item["path"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+pub(super) fn summary_of(call: &Value, tool: &str, arguments: &Value) -> String {
+    match call["title"].as_str().filter(|title| !title.trim().is_empty()) {
+        Some(title) => title.chars().take(200).collect(),
+        None => crate::inspector::call_summary(tool, arguments).chars().take(200).collect(),
+    }
+}
+
+/// What a call produced: the protocol's `content` (text, diffs), else `rawOutput` in whatever
+/// shape the agent gives it.
+pub(super) fn output_text(update: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in update["content"].as_array().into_iter().flatten() {
+        match item["type"].as_str().unwrap_or_default() {
+            "content" => {
+                if let Some(text) = item["content"]["text"].as_str() {
+                    parts.push(text.to_string());
+                }
+            }
+            "diff" => {
+                let path = item["path"].as_str().unwrap_or_default();
+                let new = item["newText"].as_str().unwrap_or_default();
+                parts.push(format!("Changed {path}:\n{new}"));
+            }
+            _ => {}
+        }
+    }
+    if !parts.is_empty() {
+        return Some(parts.join("\n"));
+    }
+    let raw = &update["rawOutput"];
+    match raw {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        Value::Object(map) => {
+            let text = ["output", "stdout", "result", "text", "content"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(Value::as_str))
+                .map(str::to_string);
+            Some(text.unwrap_or_else(|| serde_json::to_string_pretty(raw).unwrap_or_default()))
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+pub(super) fn usage_of(usage: &Value) -> nypi_ai::Usage {
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let (input, output, read, write) =
+        (count("inputTokens"), count("outputTokens"), count("cachedReadTokens"), count("cachedWriteTokens"));
+    nypi_ai::Usage {
+        input,
+        output,
+        cache_read: read,
+        cache_write: write,
+        total_tokens: usage["totalTokens"].as_u64().unwrap_or(input + output + read + write),
+        // The agent's own plan pays; NyPi records no price for it.
+        cost: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_read_from_the_protocol_first_and_any_raw_shape_after() {
+        let standard = json!({ "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }] });
+        assert_eq!(output_text(&standard).as_deref(), Some("ok"));
+        assert_eq!(output_text(&json!({ "rawOutput": { "output": "total 8" } })).as_deref(), Some("total 8"));
+        assert_eq!(output_text(&json!({ "rawOutput": "plain" })).as_deref(), Some("plain"));
+        assert!(output_text(&json!({ "rawOutput": { "exit": 0 } })).unwrap().contains("\"exit\""));
+        assert_eq!(output_text(&json!({})), None);
+    }
+
+    #[test]
+    fn a_call_is_named_by_the_agent_or_by_its_kind() {
+        assert_eq!(tool_name(&json!({ "name": "run_command", "kind": "execute" })), "run_command");
+        assert_eq!(tool_name(&json!({ "kind": "edit" })), "edit");
+        assert_eq!(tool_name(&json!({})), "tool");
+        assert_eq!(arguments_of(&json!({ "rawInput": { "a": 1 }, "args": { "b": 2 } })), json!({ "a": 1 }));
+        assert_eq!(arguments_of(&json!({ "title": "ls" })), json!({ "title": "ls" }));
+    }
+}

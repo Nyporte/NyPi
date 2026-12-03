@@ -1,6 +1,9 @@
 //! Running: a prompt becomes a task, the agent loop runs with recall, retries, recovery and
 //! compaction around it, the status line is enforced, and a reflection looks back afterwards.
 
+use tokio_util::task::AbortOnDropHandle;
+
+use super::active::ActiveRun;
 use super::*;
 
 /// What one run is (decision D129): given to the run it shapes, and gone with it. Every field
@@ -67,17 +70,17 @@ impl Runtime {
     ) -> anyhow::Result<RunOutcome> {
         let text = message_text(&message);
         let mut message = message;
-        let scope = self.begin_run(request, &text);
+        let (mut run, scope) = ActiveRun::begin(self, request, &text);
         // An ACP agent is given its brief whole: no memories are added to it (D111).
-        if matches!(self.driver, Driver::Model) {
-            self.open_valve(&mut message, &text, &pulse).await;
+        if matches!(run.driver, Driver::Model) {
+            run.open_valve(&mut message, &text, &pulse).await;
         }
-        let task = self.begin_task(&text, &pulse, sink);
-        self.inspector.set_cause(Some(pulse.clone()));
-        let outcome = self.run_prompt(Some(message), &pulse, &scope, sink).await;
-        self.inspector.set_cause(None);
-        let outcome = self.end_task(task, outcome, sink);
-        self.end_run();
+        let task = run.begin_task(&text, &pulse, sink);
+        run.of_task(task);
+        run.inspector.set_cause(Some(pulse.clone()));
+        let outcome = run.run_prompt(Some(message), &pulse, &scope, sink).await;
+        let outcome = run.settle(outcome, sink);
+        drop(run);
         if let Ok(outcome) = &outcome {
             self.reflect_on(&text, outcome);
         }
@@ -103,7 +106,8 @@ impl Runtime {
     /// The run is over: nothing of its request is left for the next, nor its prompt for an
     /// approval asked outside any run.
     pub(super) fn end_run(&mut self) {
-        *self.run.lock().unwrap() = RunState::default();
+        // Also after a panic that left the lock poisoned (`ActiveRun`).
+        *self.run.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = RunState::default();
         self.inspector.set_task_context("");
     }
 
@@ -168,7 +172,7 @@ impl Runtime {
         let (stream_fn, paths, inspector, goal) =
             (self.agent.config.stream_fn.clone(), self.paths.clone(), self.inspector.clone(), goal.to_string());
         let retry = self.settings.retry.clone();
-        self.reflections.push(tokio::spawn(async move {
+        self.reflections.add(tokio::spawn(async move {
             let reflection = match crate::reflection::reflect(
                 &model,
                 &stream_fn,
@@ -203,24 +207,21 @@ impl Runtime {
         }));
     }
 
-    /// Summaries of reflections that have finished, without waiting for the others.
+    /// Summaries of reflections that have finished, without waiting for the others: this runtime's
+    /// own, and those on tasks of the runtimes beside it (`Reflections`).
     pub fn finished_reflections(&mut self) -> Vec<String> {
-        let (done, running): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.reflections).into_iter().partition(|h| h.is_finished());
-        self.reflections = running;
-        done.into_iter().filter_map(futures::FutureExt::now_or_never).filter_map(|r| r.ok().flatten()).collect()
+        self.reflections.finished()
     }
 
     /// Wait up to `limit` for running reflections (a process about to exit).
     pub async fn wait_reflections(&mut self, limit: std::time::Duration) -> Vec<String> {
-        let handles = std::mem::take(&mut self.reflections);
         let mut summaries = Vec::new();
         let deadline = tokio::time::Instant::now() + limit;
         // A portrait pass on the last messages is background work of the same kind.
         if let Some(portrait) = &self.portrait {
             portrait.wait(limit).await;
         }
-        for handle in handles {
+        for handle in self.reflections.take() {
             if let Ok(Ok(Some(summary))) = tokio::time::timeout_at(deadline, handle).await {
                 summaries.push(summary);
             }
@@ -269,12 +270,11 @@ impl Runtime {
         self.ensure_observer();
         self.refresh_folder(sink);
         self.refresh_live(sink);
-        let mut changes = RunChanges::default();
         if model {
             // A run at a folder on another device reads that folder's context files there.
             let context = self.place.remote_context(scope.focus.as_ref()).await;
             self.run.lock().unwrap().place_context = context;
-            changes = self.apply_run();
+            self.changed = self.apply_run();
             self.refresh_system_prompt();
             // As in Pi, an abort during this compaction is an abort of the prompt: the run's
             // scope is cancelled, and its request ends aborted.
@@ -417,7 +417,6 @@ impl Runtime {
                 Alert::new(AlertLevel::Error, format!("Run failed: {}", outcome.error.clone().unwrap_or_default())),
             );
         }
-        self.restore_run(changes);
         Ok(outcome)
     }
 
@@ -436,9 +435,7 @@ impl Runtime {
             let Next::Retry { delay_ms } = next else { break };
             let heartbeat = self.spawn_heartbeat();
             let waited = nypi_ai::retry::back_off(delay_ms, &scope.cancel).await;
-            if let Some(heartbeat) = heartbeat {
-                heartbeat.abort();
-            }
+            drop(heartbeat);
             if !waited {
                 if let Some(notice) = retry.cancelled() {
                     report_retry(&self.inspector, self.board.as_deref(), sink, notice);
@@ -487,11 +484,12 @@ impl Runtime {
         self.agent.config.tools.iter().any(|tool| tool.definition().name == "schedule")
     }
 
-    /// Tell the ledger the running task is alive until the handle is aborted; none without a task.
-    fn spawn_heartbeat(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// Tell the ledger the running task is alive for as long as the handle is held, so a run that
+    /// was dropped or panicked is never reported alive (decision D134); none without a task.
+    fn spawn_heartbeat(&self) -> Option<AbortOnDropHandle<()>> {
         self.task.lock().unwrap().clone().map(|task| {
             let (ledger, inspector) = (self.ledger.clone(), self.inspector.clone());
-            tokio::spawn(async move {
+            AbortOnDropHandle::new(tokio::spawn(async move {
                 let mut beat = tokio::time::interval(HEARTBEAT_INTERVAL);
                 beat.tick().await;
                 loop {
@@ -501,7 +499,7 @@ impl Runtime {
                         inspector.alert(Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
                     }
                 }
-            })
+            }))
         })
     }
 
@@ -527,7 +525,13 @@ impl Runtime {
             // The turn's tool calls and what each came to, for the observer of the run's course.
             let mut asked: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             let mut digest: Vec<String> = Vec::new();
+            let mut under_way = false;
             while let Some(event) = rx.recv().await {
+                match &event {
+                    AgentEvent::AgentStart => under_way = true,
+                    AgentEvent::AgentEnd { .. } => under_way = false,
+                    _ => {}
+                }
                 match &event {
                     AgentEvent::ToolExecutionStart { call_id, tool_name, arguments } => {
                         let summary: String = call_summary(tool_name, arguments).chars().take(160).collect();
@@ -599,6 +603,11 @@ impl Runtime {
                     report_retry(&inspector, board.as_deref(), &outer, notice);
                 }
             }
+            // The run was dropped or panicked before it could say it ended: the board is told, or
+            // it would show the run working for good.
+            if under_way && let Some(board) = &board {
+                board.event(&RuntimeEvent::Agent { event: AgentEvent::AgentEnd { new_messages: Vec::new() } });
+            }
         });
         let prompts: Vec<Message> = prompt.into_iter().collect();
         let added = match &self.driver {
@@ -608,19 +617,16 @@ impl Runtime {
         *self.turn_run.lock().unwrap() = None;
         drop(tx);
         let _ = forwarder.await;
-        if let Some(heartbeat) = heartbeat {
-            heartbeat.abort();
-        }
-        if let Some(stuck) = stuck {
-            stuck.abort();
-        }
+        drop((heartbeat, stuck));
         added
     }
 
     /// Stop the run once nothing at all has happened in it for `stuckMinutes`: the heartbeat
     /// says the process lives, not that the run moves, so without this a hung stream or tool
     /// would keep its conversation busy, and everything queued behind it waiting, for good.
-    fn spawn_stuck_watch(&self, progress: &Arc<Mutex<tokio::time::Instant>>) -> Option<tokio::task::JoinHandle<()>> {
+    /// It watches for as long as the handle is held: left behind by a dropped run, it would stop
+    /// the next one for that one's silence (decision D134).
+    fn spawn_stuck_watch(&self, progress: &Arc<Mutex<tokio::time::Instant>>) -> Option<AbortOnDropHandle<()>> {
         let limit = std::time::Duration::try_from_secs_f64(self.settings.stuck_minutes * 60.0).ok()?;
         if limit.is_zero() {
             return None;
@@ -628,7 +634,7 @@ impl Runtime {
         let (progress, stuck, agent, inspector) =
             (progress.clone(), self.stuck.clone(), self.agent.handle(), self.inspector.clone());
         let check = (limit / 10).clamp(std::time::Duration::from_millis(50), std::time::Duration::from_secs(30));
-        Some(tokio::spawn(async move {
+        Some(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(check).await;
                 if inspector.is_asking() {
@@ -649,7 +655,7 @@ impl Runtime {
                     return;
                 }
             }
-        }))
+        })))
     }
 
     /// Whether the run's final reply calls for context recovery (Pi's `_checkCompaction`, cases 1

@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub(crate) mod bash;
+pub(crate) mod body;
 pub mod command;
 mod edit;
 mod files;

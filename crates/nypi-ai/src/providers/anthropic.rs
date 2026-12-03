@@ -9,7 +9,7 @@ use crate::models::{Model, ThinkingLevel};
 use crate::provider::{StreamOptions, post_json};
 use crate::providers::common::{self, Ended, Next, safe_tool_id};
 use crate::sse::SseEvent;
-use crate::types::{ContentBlock, Context, Message, StopReason};
+use crate::types::{ContentBlock, Context, Message, StopReason, Usage};
 
 const API_VERSION: &str = "2023-06-01";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
@@ -118,22 +118,18 @@ impl StreamState {
     }
 }
 
+/// Each count as last said: `message_start` says the prompt's, `message_delta` the reply's, and
+/// either may say any of them.
 fn apply_usage(builder: &mut MessageBuilder, usage: &Value) {
-    let usage_out = builder.usage_mut();
-    let read = |key: &str| usage[key].as_u64();
-    if let Some(v) = read("input_tokens") {
-        usage_out.input = v;
-    }
-    if let Some(v) = read("output_tokens") {
-        usage_out.output = v;
-    }
-    if let Some(v) = read("cache_read_input_tokens") {
-        usage_out.cache_read = v;
-    }
-    if let Some(v) = read("cache_creation_input_tokens") {
-        usage_out.cache_write = v;
-    }
-    usage_out.total_tokens = usage_out.input + usage_out.output + usage_out.cache_read + usage_out.cache_write;
+    let held = builder.usage_mut();
+    let latest = |key: &str, before: u64| usage[key].as_u64().unwrap_or(before);
+    *held = Usage::from_disjoint(
+        latest("input_tokens", held.input),
+        latest("output_tokens", held.output),
+        latest("cache_read_input_tokens", held.cache_read),
+        latest("cache_creation_input_tokens", held.cache_write),
+        None,
+    );
 }
 
 fn map_stop_reason(reason: Option<&str>) -> (StopReason, Option<String>) {
@@ -372,6 +368,6 @@ mod tests {
 
     #[test]
     fn normalizes_foreign_tool_ids() {
-        assert_eq!(safe_tool_id("call:abc|1"), "call_abc_1");
+        assert!(safe_tool_id("call:abc|1").starts_with("call_abc_1_"));
     }
 }

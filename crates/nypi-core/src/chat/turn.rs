@@ -13,12 +13,13 @@ use nypi_agent::{Agent, AgentConfig, AgentEvent, EventSink, ExecutionMode};
 use nypi_ai::{ContentBlock, Message, StopReason};
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::history::*;
 use super::log::{SignalFired, TurnRecord, new_turn_id};
 use super::marker::{HandoffAction, MarkerFilter, strip_reply};
 use super::render::*;
-use super::state::Stop;
+use super::state::{Said, Stop};
 use super::{CHAT_MODULE, Module, ModuleEvent};
 use crate::principal::{Stimulus, Trigger};
 use crate::pulse::{Delivery, PulseId, PulsePayload, PulseSource};
@@ -43,7 +44,7 @@ pub(super) enum Conveyed {
     /// Nothing was said: the conversation told them already, or the user aborted it. The pulse
     /// of the turn.
     Quiet(PulseId),
-    /// The user spoke first: it is phrased again once they are answered.
+    /// The user spoke first, or moved to another session: it is phrased again after that.
     Again,
     /// The conversation closed first: it waits on disk for the next start.
     Left,
@@ -141,19 +142,24 @@ impl Module {
     /// Run a chat turn, retrying a reply that failed with a transient error as worker runs do
     /// (decision D43). Its events and retry notices go out as they happen once `shown` lets
     /// them (decision D101). Every event is returned, for the turn log and to show a turn the
-    /// gate held whole after all.
+    /// gate held whole after all. `scope` was begun by whoever prepared the turn (`Live`) and
+    /// covers its retries too: an abort stops the wait between them. A turn stopped before it
+    /// came to its first request makes none (decision D134); what it was to answer joins the
+    /// transcript as it would have, and the caller reads from `Live` why it was stopped.
     async fn run_turn(
         &self,
         agent: &mut Agent,
         prompts: Vec<Message>,
-        focus: Option<crate::place::Focus>,
+        scope: nypi_agent::RunScope,
         cause: &PulseId,
         shown: &Shown,
     ) -> (Vec<Message>, Vec<AgentEvent>) {
+        if scope.cancel.is_cancelled() {
+            agent.messages.extend(prompts);
+            return (Vec::new(), Vec::new());
+        }
         let retry = RetryState::default();
         let mut seen = Vec::new();
-        // One abort scope for the turn and its retries: an abort stops the wait between them too.
-        let scope = nypi_agent::RunScope { cancel: agent.handle().begin_scope(), focus };
         let mut added = self.run_once(agent, Some(prompts), &scope, cause, shown, &mut seen).await;
         let mut batch = 0;
         loop {
@@ -222,7 +228,7 @@ impl Module {
                             text.push_str(delta);
                         }
                         held.push(event);
-                        if may_be_skip(&text) || live.stopped_by_message() {
+                        if may_be_skip(&text) || live.superseded() {
                             continue;
                         }
                         gate.store(true, Ordering::SeqCst);
@@ -237,7 +243,7 @@ impl Module {
                 let aborted = kept.iter().rev().any(|event| {
                     matches!(event, AgentEvent::TurnEnd { message, .. } if message.stop_reason == StopReason::Aborted)
                 });
-                match live.stopped_by_message() || aborted {
+                match live.superseded() || aborted {
                     true => plane.cancel(),
                     false => plane.finish(),
                 }
@@ -381,13 +387,13 @@ impl Module {
         Agent::new(config, Vec::new())
     }
 
-    /// A turn the user sees. Messages that arrive meanwhile join it; what arrived too late for
-    /// it is returned, each with where it was said, to be the next turn.
-    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str) -> Vec<(String, Option<crate::place::Focus>)> {
+    /// A turn the user sees, for `text`, said when they had aborted `aborts` times. Messages that
+    /// arrive meanwhile join it; what arrived too late for it is returned, to be the next turn.
+    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str, aborts: u64) -> Vec<Said> {
         let mut conversation = agent.messages.clone();
         conversation.push(Message::user_text(text));
-        self.live.begin_answer(conversation);
-        self.answer(agent, text).await;
+        let cancel = self.live.begin_answer(conversation, aborts);
+        self.answer(agent, text, nypi_agent::RunScope { cancel, focus: None }).await;
         // What joined after the answer's last request is taken here, once nothing joins any more.
         self.live.end_answer();
         self.live.left_over(agent.handle().steering.take_all())
@@ -395,8 +401,8 @@ impl Module {
 
     /// The first reply to the user's message (decision D114): at once, with no tools and
     /// memories by words only. Its marker says what follows: nothing, a lookup, or the
-    /// Principal.
-    async fn answer(&mut self, agent: &mut Agent, text: &str) {
+    /// Principal. `scope` is the answer's from its preparation on.
+    async fn answer(&mut self, agent: &mut Agent, text: &str, scope: nypi_agent::RunScope) {
         let began = Instant::now();
         let pulse = self.bus.publish(
             PulseSource::user(&self.channel),
@@ -426,7 +432,7 @@ impl Module {
         // the turn's record name the same turn (decision D127).
         let shown = Shown::new("the user", crate::flight::FlightOrigin::UserSay, None);
         let shown = shown.clone().of(None, Some(shown.turn_id.clone()));
-        let (mut added, seen) = self.run_turn(agent, prompts, None, &pulse, &shown).await;
+        let (mut added, seen) = self.run_turn(agent, prompts, scope, &pulse, &shown).await;
         let ttft_ms = shown.ttft_ms(began);
         if self.live.answer_aborted() || ended_aborted(&added) {
             return self.answer_stopped(agent, text, &pulse, &shown, (&added, &seen), recalled, ttft_ms);
@@ -623,7 +629,13 @@ impl Module {
     /// read side by side, told what chat already said, whose reply goes out as a second one and
     /// joins chat's history after the first. Its own steps never do. Ending with
     /// `[[PRINCIPAL]]`, it hands the request up with what it read.
-    pub(super) async fn investigate(&mut self, chat: &mut Agent, lookup: &mut Agent, request: LookupRequest) {
+    pub(super) async fn investigate(
+        &mut self,
+        chat: &mut Agent,
+        lookup: &mut Agent,
+        request: LookupRequest,
+        cancel: CancellationToken,
+    ) {
         let began = Instant::now();
         let conversation = conversation_slice(&chat.messages).unwrap_or_default();
         let status = self.runtime_status();
@@ -638,11 +650,11 @@ impl Module {
         )
         // A lookup is of the trace its turn began.
         .of(None, Some(request.parent_turn_id.clone()));
-        let (mut added, seen) = self
-            .run_turn(lookup, vec![Message::user_text(opening)], request.focus.clone(), &request.pulse, &shown)
-            .await;
+        let scope = nypi_agent::RunScope { cancel, focus: request.focus.clone() };
+        let (mut added, seen) =
+            self.run_turn(lookup, vec![Message::user_text(opening)], scope, &request.pulse, &shown).await;
         let stopped = self.live.finish();
-        let user_aborted = matches!(stopped, Some(Stop::Abort | Stop::Closed));
+        let ended = matches!(stopped, Some(Stop::Abort | Stop::Closed | Stop::Reset));
         if stopped == Some(Stop::Message) {
             // What had begun to show is not the answer: interfaces take it away (decision D101).
             if shown.showed_text() {
@@ -660,7 +672,7 @@ impl Module {
             Message::Assistant(a) => Some(a),
             _ => None,
         });
-        if user_aborted || last.is_some_and(|a| a.stop_reason == StopReason::Aborted) {
+        if ended || last.is_some_and(|a| a.stop_reason == StopReason::Aborted) {
             if shown.showed_text() {
                 let _ = self.out.send(ModuleEvent::ChatCancelled);
             }
@@ -748,7 +760,12 @@ impl Module {
     /// nothing. A phrasing that fails, and a `SKIP` of what the user has to hear
     /// (`must_be_told`), is told in the Principal's words instead, as a reply like any other
     /// (decision D133), so it reaches whoever follows the conversation, or the outbox, once.
-    pub(super) async fn convey(&mut self, agent: &mut Agent, stimulus: Stimulus) -> Conveyed {
+    pub(super) async fn convey(
+        &mut self,
+        agent: &mut Agent,
+        stimulus: Stimulus,
+        cancel: CancellationToken,
+    ) -> Conveyed {
         let cause = self.bus.publish(
             PulseSource::module(crate::principal::PRINCIPAL_MODULE),
             None,
@@ -765,7 +782,8 @@ impl Module {
             Some(Arc::default()),
         )
         .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
-        let (mut added, seen) = self.run_turn(agent, vec![note.clone()], None, &cause, &shown).await;
+        let scope = nypi_agent::RunScope { cancel, focus: None };
+        let (mut added, seen) = self.run_turn(agent, vec![note.clone()], scope, &cause, &shown).await;
         // A marker means nothing here: what the Principal sent is the Principal's already.
         strip_reply(&mut added);
         strip_reply(&mut agent.messages);
@@ -776,10 +794,10 @@ impl Module {
                 let _ = self.out.send(ModuleEvent::ChatCancelled);
             }
         };
-        if matches!(stopped, Some(Stop::Message | Stop::Closed)) {
+        if matches!(stopped, Some(Stop::Message | Stop::Reset | Stop::Closed)) {
             agent.messages = before;
             take_back();
-            return if stopped == Some(Stop::Message) { Conveyed::Again } else { Conveyed::Left };
+            return if stopped == Some(Stop::Closed) { Conveyed::Left } else { Conveyed::Again };
         }
         let record = |reply_text: String, skipped: bool| TurnRecord {
             turn_id: shown.turn_id.clone(),
@@ -919,9 +937,11 @@ const STATUS_APPROVALS: usize = 5;
 const STATUS_ALERTS: usize = 3;
 
 impl Module {
-    /// Write chat's history for the worker's current session; a failure is recorded, not raised.
+    /// Write chat's history for the session it is of; a failure is recorded, not raised. That
+    /// session is chat's own, changed only with the history (`ChatInput::Reset`): the worker's may
+    /// already be the next one while chat still says the last of this one (decision D134).
     fn keep(&self, messages: &[Message]) {
-        if let Err(error) = write_history(&self.history_dir, &self.worker.session_id(), messages, &self.scrubber) {
+        if let Err(error) = write_history(&self.history_dir, &self.session, messages, &self.scrubber) {
             self.inspector.record(CHAT_MODULE, json!({ "historyNotKept": error.to_string() }));
         }
     }

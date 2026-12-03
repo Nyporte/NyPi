@@ -473,6 +473,45 @@ impl Standby {
     }
 }
 
+/// The value at `path` (`tasks.agy`) in a settings file's JSON.
+fn setting<'a>(settings: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    path.split('.').try_fold(settings, |node, part| node.get(part))
+}
+
+/// Put `value` at `path`, or take away what is there.
+fn set_setting(settings: &mut serde_json::Value, path: &str, value: Option<serde_json::Value>) {
+    let (parents, last) = path.rsplit_once('.').map_or((None, path), |(parents, last)| (Some(parents), last));
+    let mut node = settings;
+    for part in parents.into_iter().flat_map(|parents| parents.split('.')) {
+        let Some(map) = node.as_object_mut() else { return };
+        if value.is_none() && !map.contains_key(part) {
+            return;
+        }
+        node = map.entry(part).or_insert_with(|| serde_json::json!({}));
+    }
+    let Some(map) = node.as_object_mut() else { return };
+    match value {
+        Some(value) => drop(map.insert(last.to_string(), value)),
+        None => drop(map.remove(last)),
+    }
+}
+
+/// The settings a machine becoming the hub runs with: the hub's, except what is this machine's own
+/// (`MeshSettings::machine_settings`): the relay that ran beside the old hub does not start here,
+/// and the sandbox, the agents' programs, and the updates of this computer stay as its user set
+/// them, and no stranger's path or looser rule comes with the state (decision D134).
+fn keep_own_settings(settings: &mut serde_json::Value, own: &serde_json::Value, kept: &MeshSettings) {
+    for path in kept.machine_settings {
+        set_setting(settings, path, setting(own, path).cloned());
+    }
+    for path in kept.machine_settings_first {
+        // `--entry` and a cleared setting leave null or an empty text: none of its own either.
+        if let Some(value) = setting(own, path).filter(|value| !value.is_null() && value.as_str() != Some("")) {
+            set_setting(settings, path, Some(value.clone()));
+        }
+    }
+}
+
 fn now_label() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
 }
@@ -487,12 +526,18 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Make the standby copy this machine's live NyPi home, at the hub's new `epoch` (decision D95).
 /// What this machine had of its own state is set aside under `diverged/node-<time>/`; its own
 /// key, instance, call journal, and models stay. Env files from outside the hub's home land under
-/// `env/`, the settings name them there, and this machine's own env files follow them. Nothing
-/// outside the NyPi home is written. The master key goes where `nypi secrets` keeps one.
+/// `env/`, the settings name them there, and this machine's own env files follow them; settings
+/// about the machine rather than the user stay this one's (`keep_own_settings`). Nothing outside
+/// the NyPi home is written. The master key goes where `nypi secrets` keeps one.
 pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow::Result<crate::instance::Instance> {
     let standby = Standby::at(paths);
     anyhow::ensure!(standby.exists(), "this machine has no standby copy of the hub's state");
     let own = crate::instance::Instance::load(paths).ok_or_else(|| anyhow::anyhow!("this machine is no node"))?;
+    let read_settings = || -> Option<serde_json::Value> {
+        std::fs::read(paths.settings()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    };
+    // Read before the home's files are moved aside.
+    let machine = read_settings().unwrap_or_default();
     let aside = paths.diverged().join(format!("node-{}", now_label()));
     for file in carried(paths, own_settings).into_iter().filter(|file| file.source.starts_with(&paths.home)) {
         move_file(&file.source, &aside.join(&file.path))?;
@@ -509,10 +554,7 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let mut settings: serde_json::Value = std::fs::read_to_string(paths.settings())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut settings = read_settings().unwrap_or_else(|| serde_json::json!({}));
     if settings.is_object() {
         let mut env_files: Vec<String> = settings["envFiles"]
             .as_array()
@@ -520,7 +562,10 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
             .unwrap_or_default();
         for named in env_files.iter_mut() {
             let copy = map.iter().find(|entry| entry["original"].as_str() == Some(named.as_str()));
-            if let Some(copy) = copy.and_then(|entry| entry["copy"].as_str()) {
+            // Only a file the copy brought: `../x`, or the store's or a key's own path, would have
+            // any file of this machine read as keys.
+            let copy = copy.and_then(|entry| entry["copy"].as_str()).and_then(plain);
+            if let Some(copy) = copy.filter(|copy| copy.starts_with("env/")) {
                 *named = paths.home.join(copy).display().to_string();
             }
         }
@@ -530,7 +575,8 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
             }
         }
         settings["envFiles"] = serde_json::json!(env_files);
-        nypi_vault::atomic::write(&paths.settings(), &serde_json::to_vec_pretty(&settings)?)?;
+        keep_own_settings(&mut settings, &machine, own_settings);
+        nypi_vault::atomic::write_private(&paths.settings(), &serde_json::to_vec_pretty(&settings)?)?;
     }
     if let Some(key) = std::fs::read_to_string(standby.root.join("master.key"))
         .ok()
@@ -833,5 +879,83 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&my_env).unwrap(), before_outside, "nothing outside the home written");
         assert_eq!(std::fs::read_to_string(&env).unwrap(), "TOKEN=abc\n");
         assert!(!node.standby().exists());
+    }
+
+    /// A node at `node` whose standby copy is the hub's state at `hub`, made the hub.
+    fn moved(hub: &Paths, node: &Paths, map: Option<serde_json::Value>, own: &MeshSettings) -> serde_json::Value {
+        crate::instance::Instance { mode: crate::instance::Mode::Node, epoch: 1, ..Default::default() }
+            .save(node)
+            .unwrap();
+        let standby = Standby::at(node);
+        send(hub, &standby, 1).unwrap();
+        if let Some(map) = map {
+            std::fs::write(node.standby().join("env-map.json"), map.to_string()).unwrap();
+        }
+        promote(node, own, 2).unwrap();
+        serde_json::from_slice(&std::fs::read(node.settings()).unwrap()).unwrap()
+    }
+
+    /// What is the user's comes with the hub; what is this computer's stays, set or unset, and the
+    /// settings file is the owner's alone (decision D134).
+    #[test]
+    fn a_promoted_machine_keeps_the_settings_that_are_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_hub_home, hub) = hub_home();
+        let carried = serde_json::json!({
+            "agentName": "Lucia",
+            "approval": { "mode": "risky", "trustedCredentials": ["cred://shop/key"] },
+            "channels": { "webhook": { "enabled": true } },
+            "sandbox": "off",
+            "relay": { "enabled": true, "listen": "127.0.0.1:7682" },
+            "entry": "nypi.example.com:443",
+            "hub": { "cwd": "/srv/old", "standbyMinutes": 2 },
+            "tasks": { "maxConcurrent": 7, "agy": { "binary": "/opt/old/agy" } },
+        });
+        write(&hub, "settings.json", &carried.to_string());
+        let (_node_home, node) = hub_home();
+        let mine = serde_json::json!({
+            "sandbox": "required",
+            "entry": "",
+            "hub": { "cwd": "/home/me" },
+            "approval": { "mode": "all" },
+        });
+        write(&node, "settings.json", &mine.to_string());
+        std::fs::set_permissions(node.settings(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let own = MeshSettings {
+            machine_settings: &["sandbox", "relay", "tasks.agy", "update.mode"],
+            machine_settings_first: &["entry", "hub.cwd"],
+            ..Default::default()
+        };
+        let now = moved(&hub, &node, None, &own);
+        let expected = serde_json::json!({
+            "agentName": "Lucia",
+            "approval": { "mode": "risky", "trustedCredentials": ["cred://shop/key"] },
+            "channels": { "webhook": { "enabled": true } },
+            "sandbox": "required",
+            "entry": "nypi.example.com:443",
+            "hub": { "cwd": "/home/me", "standbyMinutes": 2 },
+            "tasks": { "maxConcurrent": 7 },
+            "envFiles": [],
+        });
+        assert_eq!(now, expected);
+        assert_eq!(std::fs::metadata(node.settings()).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The map of env files is taken for files the copy brought under `env/` only.
+    #[test]
+    fn an_env_map_pointing_elsewhere_moves_nothing() {
+        let (_hub_home, hub) = hub_home();
+        let named = ["/work/a.env", "/work/b.env", "/work/c.env", "/work/d.env"];
+        write(&hub, "settings.json", &serde_json::json!({ "envFiles": named }).to_string());
+        let (_node_home, node) = hub_home();
+        let map = serde_json::json!([
+            { "original": named[0], "copy": "env/../../outside" },
+            { "original": named[1], "copy": "/etc/passwd" },
+            { "original": named[2], "copy": "secrets.key" },
+            { "original": named[3], "copy": "env/d.env" },
+        ]);
+        let now = moved(&hub, &node, Some(map), &no_env());
+        let copied = node.home.join("env/d.env").display().to_string();
+        assert_eq!(now["envFiles"], serde_json::json!([named[0], named[1], named[2], copied]));
     }
 }

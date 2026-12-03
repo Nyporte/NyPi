@@ -155,6 +155,8 @@ struct Harness {
     /// The hub's flag for a move, as the runtime holds it now: `share_handover` changes it after
     /// the runtime is made, and a delegation reads it when it starts.
     handing_over: Arc<Mutex<HandingOver>>,
+    /// The list its reflections, and those of the specialists it delegates to, are kept in.
+    reflections: crate::reflection::Reflections,
 }
 
 /// What an engine is fitted with on the harness: its tools, where they run, and the parts of
@@ -414,6 +416,7 @@ impl Harness {
             citations,
             device,
             handing_over: Arc::new(Mutex::new(options.handing_over.clone().unwrap_or_default())),
+            reflections: options.reflections.clone().unwrap_or_default(),
         })
     }
 
@@ -707,6 +710,7 @@ impl Fitting {
                 live_settings: harness.live_settings.clone(),
                 harness_host: options.harness_host.clone(),
                 handing_over: harness.handing_over.clone(),
+                reflections: harness.reflections.clone(),
             });
             delegate_tool = Some(tool.clone());
             if !specialists.is_empty() {
@@ -764,6 +768,7 @@ impl Runtime {
             citations,
             device,
             handing_over,
+            reflections,
             ..
         } = harness;
         let task_observer =
@@ -889,7 +894,8 @@ impl Runtime {
             handing_over: flag,
             shared_handover: handing_over,
             citations,
-            reflections: Vec::new(),
+            reflections,
+            changed: RunChanges::default(),
             valve: fitting.valve,
             portrait,
             prompt_parts: Default::default(),

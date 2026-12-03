@@ -16,12 +16,14 @@ use std::time::Duration;
 use nypi_node_proto::{FabricError, FabricTransport, HttpKind, McpServerConfig, NamedValue};
 use ring::hmac;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::accept::accepted;
 use crate::harness::FabricIncoming;
+use crate::lines::read_line;
 
 /// The largest request body taken.
 pub const MAX_FABRIC_BODY: usize = 2 << 20;
@@ -34,6 +36,9 @@ pub const FABRIC_CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IDLE: Duration = Duration::from_secs(120);
 /// How long an answer may take to be written to a client that does not read it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most connections served at once; one past them waits until another ends. An agent's calls
+/// run side by side, each on a connection of its own for as long as the user takes to answer.
+const MAX_CONNECTIONS: usize = 64;
 /// The MCP protocol version answered when the client names none.
 const DEFAULT_PROTOCOL: &str = "2025-11-25";
 /// The environment variable a stdio bridge reads the token from: not named like a key or token,
@@ -47,16 +52,14 @@ pub struct FabricEndpoint {
     pub url: String,
     token: String,
     waiting: Waiting,
-    task: tokio::task::JoinHandle<()>,
-    /// Ends every connection the endpoint took: an idle one at once, one in the middle of a
-    /// request once it has answered it.
+    /// Ends the listener and every connection it took: an idle one at once, one in the middle of
+    /// a request once it has answered it.
     stop: CancellationToken,
 }
 
 impl Drop for FabricEndpoint {
     fn drop(&mut self) {
         self.stop.cancel();
-        self.task.abort();
         // Whoever still waits is answered: the session is over.
         for (_, waiter) in self.waiting.lock().unwrap().drain() {
             let _ = waiter.send(Err(FabricError { code: -32000, message: "the session ended".into() }));
@@ -87,15 +90,8 @@ impl FabricEndpoint {
             stop: stop.child_token(),
         });
         let waiting = state.waiting.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let _ = serve_connection(stream, &state).await;
-                });
-            }
-        });
-        Ok(FabricEndpoint { url: format!("http://127.0.0.1:{port}/mcp"), token, waiting, task, stop })
+        tokio::spawn(serve(listener, state));
+        Ok(FabricEndpoint { url: format!("http://127.0.0.1:{port}/mcp"), token, waiting, stop })
     }
 
     /// Answer request `req_id` with the hub's result or error.
@@ -176,6 +172,27 @@ impl Reply {
     fn json(body: Value) -> Reply {
         Reply { status: "200 OK", body: Some(body), session: None }
     }
+}
+
+/// Take connections until the endpoint ends, at most `MAX_CONNECTIONS` at once, then let those in
+/// the middle of a request answer it.
+async fn serve(listener: TcpListener, state: Arc<State>) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let room = connections.len() < MAX_CONNECTIONS;
+        let stream = tokio::select! {
+            biased;
+            _ = state.stop.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            (stream, _) = accepted(|| listener.accept()), if room => stream,
+        };
+        let state = state.clone();
+        connections.spawn(async move {
+            let _ = serve_connection(stream, &state).await;
+        });
+    }
+    drop(listener);
+    while connections.join_next().await.is_some() {}
 }
 
 async fn serve_connection(stream: TcpStream, state: &State) -> std::io::Result<()> {
@@ -264,38 +281,23 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
     headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
 }
 
-/// One line of at most `limit` bytes, newline kept; None at the end. A longer one is
-/// `InvalidData`, found before more than the limit is held (decision D111).
-async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-) -> std::io::Result<Option<String>> {
-    let mut line = Vec::new();
-    let read = (&mut *reader).take(limit as u64 + 1).read_until(b'\n', &mut line).await?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if line.len() > limit {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a line too long"));
-    }
-    String::from_utf8(line).map(Some).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
+/// What ends a line of a request, left off by `read_line` and counted towards its limit.
+const LINE_END: usize = 2;
 
 async fn read_head<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<(String, String, Headers)>> {
-    let Some(first) = bounded_line(reader, MAX_HEAD).await? else { return Ok(None) };
-    let mut size = first.len();
+    let Some(first) = read_line(reader, MAX_HEAD).await? else { return Ok(None) };
+    let mut size = first.len() + LINE_END;
     let mut parts = first.split_whitespace();
     let (method, path) = (parts.next().unwrap_or_default().to_string(), parts.next().unwrap_or_default().to_string());
     let mut headers = Vec::new();
     loop {
-        let Some(line) = bounded_line(reader, MAX_HEAD.saturating_sub(size)).await? else { return Ok(None) };
-        size += line.len();
+        let Some(line) = read_line(reader, MAX_HEAD.saturating_sub(size)).await? else { return Ok(None) };
+        size += line.len() + LINE_END;
         if size > MAX_HEAD {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a request head too long"));
         }
-        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
         }
@@ -320,14 +322,14 @@ async fn read_chunked<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Res
     let io = Framing::Io;
     let mut body = Vec::new();
     loop {
-        let line = match bounded_line(reader, SIZE_LINE).await {
+        let line = match read_line(reader, SIZE_LINE).await {
             Ok(Some(line)) => line,
             Ok(None) => return Err(Framing::Malformed),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(Framing::Malformed),
             Err(error) => return Err(io(error)),
         };
         // The size, before any extension (`;name=value`).
-        let size = line.trim_end_matches(['\r', '\n']).split(';').next().unwrap_or_default().trim();
+        let size = line.split(';').next().unwrap_or_default().trim();
         let Ok(size) = usize::from_str_radix(size, 16) else { return Err(Framing::Malformed) };
         if size == 0 {
             break;
@@ -347,16 +349,16 @@ async fn read_chunked<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Res
     // Trailer lines, up to the empty one.
     let mut trailers = 0;
     loop {
-        let line = match bounded_line(reader, MAX_HEAD).await {
+        let line = match read_line(reader, MAX_HEAD).await {
             Ok(Some(line)) => line,
             Ok(None) => return Err(Framing::Malformed),
             Err(_) => return Err(Framing::Malformed),
         };
-        trailers += line.len();
+        trailers += line.len() + LINE_END;
         if trailers > MAX_HEAD {
             return Err(Framing::Malformed);
         }
-        if line.trim_end_matches(['\r', '\n']).is_empty() {
+        if line.is_empty() {
             return Ok(body);
         }
     }
@@ -613,6 +615,24 @@ mod tests {
         let mut rest = Vec::new();
         let ended = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
         assert!(ended.is_ok(), "the connection was closed when the endpoint ended");
+    }
+
+    /// Connections past the limit wait for one to end, and are then answered (decision D134).
+    #[tokio::test]
+    async fn connections_past_the_limit_wait_for_one_to_end() {
+        let (requests, _asked) = mpsc::unbounded_channel();
+        let endpoint = FabricEndpoint::start("a-5", requests).await.unwrap();
+        let address = endpoint.url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            idle.push(TcpStream::connect(&address).await.unwrap());
+        }
+        let mut asked = Box::pin(request(&endpoint.url, "GET", "/mcp", None, None));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut asked).await;
+        assert!(early.is_err(), "not taken beside the others");
+        idle.pop();
+        let answered = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("taken once there was room");
+        assert!(answered.0.contains("405"), "{}", answered.0);
     }
 
     /// One raw request over a fresh connection: the whole answer.

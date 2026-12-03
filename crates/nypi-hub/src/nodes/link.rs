@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nypi_node::NodeLink;
-use nypi_node::link::{MAX_LINE, read_line};
+use nypi_node::accept::accepted;
+use nypi_node::lines::read_line;
+use nypi_node::link::MAX_LINE;
 use nypi_node::proto::{FromNode, ToNode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -229,14 +231,13 @@ impl Nodes {
         }
     }
 
-    /// Take nodes' connections until the listener closes or this is dropped: the links taken
+    /// Take nodes' connections until this is dropped: the links taken
     /// here are held by it and end with it, so a hub that stops leaves no node linked to it.
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
         let mut links = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break };
+                (stream, _) = accepted(|| listener.accept()) => {
                     let nodes = self.clone();
                     links.spawn(async move {
                         if crate::daemon::started_by_this_process(&stream).await {
@@ -249,7 +250,6 @@ impl Nodes {
                 Some(_) = links.join_next(), if !links.is_empty() => {}
             }
         }
-        while links.join_next().await.is_some() {}
     }
 }
 

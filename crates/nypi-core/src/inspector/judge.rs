@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::Value;
 
 use super::guard::{Disk, Guard};
-use super::policy::{ApprovalSettings, Policy, sensitive_files};
+use super::policy::{ApprovalSettings, Ask, Policy, sensitive_files};
 use crate::config::Paths;
 use crate::place::{CallTarget, Focus, Judged};
 
@@ -147,12 +147,13 @@ impl Judge {
     }
 
     /// Why a tool needs approval because the folder the run works at asked for it.
-    pub(super) fn added_reason(&self, tool: &str) -> Option<String> {
+    pub(super) fn added_ask(&self, tool: &str) -> Option<Ask> {
         self.added_tools
             .read()
             .unwrap()
             .is_match(tool)
             .then(|| format!("{tool} needs approval in this folder (its .nypi/settings.json asks for it)"))
+            .map(Ask::Reviewer)
     }
 }
 
@@ -177,7 +178,7 @@ mod tests {
         let policy = &judge.home().1;
         for path in ["~/.ssh/authorized_keys", "/home/ubuntu/.bashrc", "../../home/ubuntu/.profile"] {
             let why = policy.check("write", &json!({ "path": path }));
-            assert!(why.is_some_and(|why| why.contains("/home/ubuntu/")), "{path} is the device's setup");
+            assert!(why.is_some_and(|why| why.reason().contains("/home/ubuntu/")), "{path} is the device's setup");
         }
         assert!(policy.check("write", &json!({ "path": "notes.md" })).is_none());
         assert!(policy.check("bash", &json!({ "command": "echo key >> ~/.ssh/authorized_keys" })).is_some());
@@ -204,11 +205,11 @@ mod tests {
         assert!(!Arc::ptr_eq(&at_here, judge.home()));
         assert_eq!(at_here.0.cwd, std::path::Path::new("/srv/site"));
         assert!(matches!(at_here.0.disk, super::super::guard::Disk::Here));
-        assert!(judge.added_reason("mcp__mail__send").is_none());
+        assert!(judge.added_ask("mcp__mail__send").is_none());
         judge.set_added_tools(&["mcp__mail__*".into(), "[".into()]);
-        assert!(judge.added_reason("mcp__mail__send").is_some());
+        assert!(judge.added_ask("mcp__mail__send").is_some());
         judge.set_added_tools(&[]);
-        assert!(judge.added_reason("mcp__mail__send").is_none());
+        assert!(judge.added_ask("mcp__mail__send").is_none());
     }
 
     /// Only the targets used lately keep their judges: past the limit, the least recently used

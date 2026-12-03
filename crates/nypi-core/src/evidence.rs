@@ -152,8 +152,13 @@ fn steps_of(messages: &[Message]) -> Vec<Step> {
             Message::ToolResult(result) => {
                 let text = text_of(&result.content);
                 let Some((reference, output)) = leading_reference(&text) else { continue };
-                let (tool, arguments) =
+                let (tool, mut arguments) =
                     calls.get(&result.tool_call_id).cloned().unwrap_or_else(|| (result.tool_name.clone(), Value::Null));
+                // What a coding agent gave only after it announced the call (decision D134).
+                if let Some(refined) = result.details.as_ref().and_then(|d| d.get(crate::acp_worker::ARGUMENTS_DETAIL))
+                {
+                    arguments = refined.clone();
+                }
                 steps.push(Step {
                     reference,
                     tool,

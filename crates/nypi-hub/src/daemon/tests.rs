@@ -7,6 +7,7 @@ use nypi_core::outbox::Outbox;
 use nypi_core::runtime::{RuntimeOptions, SessionMode};
 
 use super::*;
+use tokio::io::AsyncBufReadExt;
 
 pub(crate) fn runtime(home: &Path, work: &Path, faux: &FauxProvider) -> Runtime {
     runtime_on(home, work, faux, None)
@@ -1199,4 +1200,39 @@ async fn a_focus_is_a_folder_that_exists_or_a_device_that_is_connected() {
     assert_eq!(primary.focus_at(None, Some(&remote)).to_string(), "mini:/srv/app");
     assert_eq!(primary.focus_at(Some(Path::new("/code/site")), None).to_string(), "/code/site");
     assert_eq!(primary.totals(), (0, false, 1));
+}
+
+/// Decision D134: an interface that sends a line with no end is told so and its connection ends,
+/// with the conversation as it was, instead of the line growing until the hub is killed.
+#[tokio::test]
+async fn an_interface_whose_line_never_ends_is_told_and_let_go() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faux = FauxProvider::new(vec![]);
+    let primary = primary(runtime(home.path(), work.path(), &faux));
+    let (interface, hub_side) = tokio::io::duplex(1 << 10);
+    let (read, write) = tokio::io::split(hub_side);
+    let lines = Lines::new(BufReader::new(read), 1 << 12);
+    let attached = tokio::spawn(attach_from(primary.clone(), None, lines, write, None, None));
+    let (heard, mut say) = tokio::io::split(interface);
+    let streaming = tokio::spawn(async move {
+        let mut sent = 0;
+        while sent < 1 << 20 && say.write_all(&[b'x'; 256]).await.is_ok() {
+            sent += 256;
+        }
+        sent
+    });
+    let mut heard = BufReader::new(heard).lines();
+    let mut kinds = Vec::new();
+    while let Ok(Some(line)) = tokio::time::timeout(Duration::from_secs(10), heard.next_line()).await.unwrap() {
+        let record: Value = serde_json::from_str(&line).unwrap();
+        if record["type"] == "hub_refused" {
+            assert!(record["reason"].as_str().unwrap().contains("a line longer than 4096 bytes"), "{record}");
+        }
+        kinds.push(record["type"].as_str().unwrap().to_string());
+    }
+    assert_eq!((kinds.first().unwrap().as_str(), kinds.last().unwrap().as_str()), ("daemon_hello", "hub_refused"));
+    attached.await.unwrap();
+    drop(heard);
+    assert!(streaming.await.unwrap() < 1 << 20, "nothing more was taken");
+    assert_eq!(primary.thread().hub.attached(), 0);
 }

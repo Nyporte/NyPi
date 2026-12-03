@@ -635,3 +635,36 @@ async fn without_an_entry_the_hub_stays_on_its_network_until_one_is_saved() {
     nypi_core::config::Settings::save_global(&hub.paths, &["entry"], json!(entry)).unwrap();
     until("the hub registered at the entry saved later", || relay.has_hub()).await;
 }
+
+/// Decision D134: connections that never say who they are take only so many places, and each is
+/// given back when it goes; an admitted machine's link takes none, however many it holds.
+#[tokio::test]
+async fn silent_connections_take_so_many_places_and_admitted_links_none() {
+    let hub = start_hub(1, None, plain_network).await;
+    let (_home, laptop) = home_with(r#"{ "sandbox": "off", "envFiles": [] }"#);
+    let ways = [Way::Direct(hub.address.clone())];
+    let code = pairing::invite(&hub.paths, "laptop", Trust::Personal, chrono::Duration::hours(1)).unwrap();
+    pairing::join(&laptop, &ways, "x", Some(&code), "i-laptop", |_| {}).await.unwrap();
+
+    // More links of an admitted machine than one address has places, all kept open.
+    let mut links = Vec::new();
+    for _ in 0..door::FROM_ONE + 4 {
+        links.push(pairing::link(&laptop, &hub.fingerprint, &ways, Purpose::Talk, 0).await.unwrap());
+    }
+    // Silent ones beside them: every place, and one more, which is closed at once.
+    let mut silent = Vec::new();
+    for _ in 0..door::FROM_ONE {
+        silent.push(tokio::net::TcpStream::connect(&hub.address).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut over = tokio::net::TcpStream::connect(&hub.address).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), tokio::io::AsyncReadExt::read(&mut over, &mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "closed at once: {read:?}");
+    let refused = pairing::link(&laptop, &hub.fingerprint, &ways, Purpose::Talk, 0).await;
+    assert!(refused.is_err(), "this address has no place left");
+    // They go, and the next is taken.
+    silent.clear();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    links.push(pairing::link(&laptop, &hub.fingerprint, &ways, Purpose::Talk, 0).await.unwrap());
+}

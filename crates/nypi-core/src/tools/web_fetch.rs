@@ -8,9 +8,10 @@
 //! private, link-local or cloud metadata, shared, multicast, documentation, or reserved range,
 //! and an IPv4-mapped IPv6 address is judged by its IPv4; when a local TUN proxy returns a
 //! `198.18.0.0/15` Fake-IP for a domain name, public DNS-over-HTTPS must first confirm its real
-//! A/AAAA records are public unicast), and the request is then pinned to
-//! the addresses that were checked, so a second lookup cannot answer differently (DNS
-//! rebinding). Redirects are followed by hand, at most three, each hop checked again in full.
+//! A/AAAA records are public unicast). That check is the HTTP client's own resolver
+//! (`PublicOnlyResolver`, decision D134): a connection is opened to the addresses it passed and
+//! to no others, so there is no second lookup to answer differently (DNS rebinding). An address
+//! written in the URL never reaches a resolver and is judged before the request. Redirects are followed by hand, at most three, each hop checked again in full.
 //! No proxy, no cookies, no credentials: only `User-Agent` and `Accept` are sent. A call has a
 //! time limit, reads at most 256 KB of body, shows at most so many characters, turns HTML into
 //! plain text, and is scrubbed of every stored secret before the model sees it.
@@ -23,10 +24,12 @@ use async_trait::async_trait;
 use nypi_agent::{Tool, ToolContext, ToolOutput};
 use nypi_ai::ToolDefinition;
 use nypi_vault::secrets::LiveScrubber;
-use regex::Regex;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
 use serde_json::{Value, json};
+
+use super::body::read_limited;
 
 /// Chat's fetch: quick, so the reply is not held up.
 pub const CHAT_TIMEOUT: Duration = Duration::from_millis(3500);
@@ -38,6 +41,9 @@ pub const WORKER_MAX_CHARS: usize = 24_000;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const ACCEPT_VALUE: &str = "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5";
+/// How long an unused connection is kept for another fetch from the same host (an API asked twice,
+/// a redirect back). Short: a kept connection is one whose address was checked when it was opened.
+const KEPT_IDLE: Duration = Duration::from_secs(30);
 const DOH_ACCEPT: &str = "application/dns-json";
 const DOH_TIMEOUT: Duration = Duration::from_millis(1200);
 const DOH_MAX_BYTES: usize = 64 * 1024;
@@ -46,6 +52,9 @@ pub struct WebFetchTool {
     timeout: Duration,
     max_chars: usize,
     scrubber: Arc<LiveScrubber>,
+    /// One client for every fetch of this tool, made at the first. The tool's own, not the
+    /// process's: its connections belong to the Tokio runtime they were opened on.
+    client: OnceLock<Result<reqwest::Client, String>>,
     /// Tests only: `http://` and loopback addresses at the origin the call began at, so a test
     /// can serve the pages itself. Nothing outside this file can set it.
     allow_loopback_http: bool,
@@ -54,6 +63,7 @@ pub struct WebFetchTool {
 }
 
 #[cfg(test)]
+#[derive(Clone)]
 struct FakeIpTest {
     local_dns: Vec<IpAddr>,
     doh_urls: Vec<String>,
@@ -67,6 +77,7 @@ impl WebFetchTool {
             timeout: CHAT_TIMEOUT,
             max_chars: CHAT_MAX_CHARS,
             scrubber,
+            client: OnceLock::new(),
             allow_loopback_http: false,
             #[cfg(test)]
             fake_ip_test: None,
@@ -79,6 +90,7 @@ impl WebFetchTool {
             timeout: WORKER_TIMEOUT,
             max_chars: WORKER_MAX_CHARS,
             scrubber,
+            client: OnceLock::new(),
             allow_loopback_http: false,
             #[cfg(test)]
             fake_ip_test: None,
@@ -154,6 +166,32 @@ impl WebFetchTool {
         self.scrubber.scrub(text)
     }
 
+    /// Every domain name it is given goes through `PublicOnlyResolver`; no proxy, which would look
+    /// names up itself, and no redirect but by hand.
+    fn client(&self) -> Result<&reqwest::Client, String> {
+        self.client
+            .get_or_init(|| {
+                let resolver = PublicOnlyResolver {
+                    doh: Arc::default(),
+                    #[cfg(test)]
+                    fake_ip_test: self.fake_ip_test.clone(),
+                };
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .referer(false)
+                    .timeout(self.timeout)
+                    .connect_timeout(self.timeout)
+                    .pool_idle_timeout(KEPT_IDLE)
+                    .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
+                    .dns_resolver(Arc::new(resolver))
+                    .build()
+                    .map_err(|error| format!("web_fetch could not start: {error}"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Fetch `raw`, following redirects by hand; why not, as text the model can act on.
     async fn fetch(&self, raw: &str) -> Result<Fetched, String> {
         let mut url = parse(raw)?;
@@ -164,23 +202,13 @@ impl WebFetchTool {
             if let Some(why) = refused(&url, self.allow_loopback_http) {
                 return Err(why);
             }
-            let (domain, addresses) = self.resolve(&url, loopback).await?;
-            let mut client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .referer(false)
-                .timeout(self.timeout)
-                .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")));
-            if let Some(domain) = &domain {
-                client = client.resolve_to_addrs(domain, &addresses);
+            if let Some(why) = refused_literal(&url, loopback) {
+                return Err(why);
             }
-            let client = client.build().map_err(|error| format!("web_fetch could not start: {error}"))?;
-            let response = client
-                .get(url.clone())
-                .header(ACCEPT, ACCEPT_VALUE)
-                .send()
-                .await
-                .map_err(|error| format!("The fetch of {url} failed: {}", describe(&error)))?;
+            let response =
+                self.client()?.get(url.clone()).header(ACCEPT, ACCEPT_VALUE).send().await.map_err(|error| {
+                    refusal(&error).unwrap_or_else(|| format!("The fetch of {url} failed: {}", describe(&error)))
+                })?;
             let status = response.status();
             let location =
                 response.headers().get(LOCATION).map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
@@ -204,7 +232,9 @@ impl WebFetchTool {
                 .get(CONTENT_TYPE)
                 .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_lowercase())
                 .unwrap_or_default();
-            let (body, cut) = read_body(response).await.map_err(|error| format!("Reading {url} failed: {error}"))?;
+            let (body, cut) = read_limited(response, MAX_BODY_BYTES)
+                .await
+                .map_err(|error| format!("Reading {url} failed: {}", describe(&error)))?;
             return Ok(Fetched { url, status, content_type, body, cut, redirects: hop });
         }
     }
@@ -222,7 +252,11 @@ impl WebFetchTool {
             format!("(a binary body, {} bytes: not shown)", fetched.body.len())
         } else {
             let text = String::from_utf8_lossy(&fetched.body);
-            let mut text = if is_html(&fetched.content_type, &text) { html_to_text(&text) } else { text.into_owned() };
+            let mut text = if is_html(&fetched.content_type, &text) {
+                crate::html::html_to_text(&text)
+            } else {
+                text.into_owned()
+            };
             let total = text.chars().count();
             if total > self.max_chars {
                 text = text.chars().take(self.max_chars).collect();
@@ -291,59 +325,101 @@ fn url_rest(url: &Url) -> String {
     url.as_str().split_once("://").map(|(_, rest)| rest.to_string()).unwrap_or_default()
 }
 
-impl WebFetchTool {
-    /// Every address `url`'s host has, once each is known to be public (or loopback, when
-    /// `loopback` allows it), with the port the request goes to; and the host's name, when it is a
-    /// name and not an address, for the request to be pinned to those addresses.
-    async fn resolve(&self, url: &Url, loopback: bool) -> Result<(Option<String>, Vec<SocketAddr>), String> {
-        let port = url.port_or_known_default().unwrap_or(443);
-        // The URL parser has already put an address literal in its one canonical form.
-        let Some(host) = url.host_str() else { return Err(format!("{url} names no host")) };
-        let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-        let (domain, addresses): (Option<String>, Vec<SocketAddr>) = match literal.parse::<IpAddr>() {
-            Ok(ip) => (None, vec![SocketAddr::new(ip, port)]),
-            Err(_) => {
-                let found = self.lookup_domain(host, port).await?;
-                (Some(host.to_string()), found)
-            }
-        };
+/// Why an address written in `url` is not asked (loopback passes when `loopback` allows it), or
+/// None for one that is public, and for a name, which the client's resolver judges. The URL
+/// parser has already put an address in its one canonical form (`0x7f.1` is `127.0.0.1`).
+fn refused_literal(url: &Url, loopback: bool) -> Option<String> {
+    let host = url.host_str()?;
+    let ip: IpAddr = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).parse().ok()?;
+    if loopback && ip.is_loopback() { None } else { refused_address(host, ip) }
+}
+
+/// Why `host` is not asked at `ip`, or None.
+fn refused_address(host: &str, ip: IpAddr) -> Option<String> {
+    let kind = non_public(ip)?;
+    Some(format!(
+        "{host} is at {ip}, a {kind} address; web_fetch reads only the public internet. Something on this network or \
+         device is a worker's to look at."
+    ))
+}
+
+/// What the resolver refused a name for: an error of its own, so the model is told that and not
+/// that a connection failed.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The resolver's refusal beneath a failed request, if that is why it failed.
+fn refusal(error: &reqwest::Error) -> Option<String> {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(Refusal(why)) = cause.downcast_ref() {
+            return Some(why.clone());
+        }
+        source = cause.source();
+    }
+    None
+}
+
+/// Looks a name up and gives back its addresses only when every one of them is public. The
+/// client asks it whenever it opens a connection, and connects to nothing else.
+#[derive(Clone)]
+struct PublicOnlyResolver {
+    /// For the Fake-IP check, made at the first. It looks up no names: its two servers are at
+    /// fixed addresses, so it never comes back here.
+    doh: Arc<OnceLock<Result<reqwest::Client, String>>>,
+    #[cfg(test)]
+    fake_ip_test: Option<FakeIpTest>,
+}
+
+impl Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let resolver = self.clone();
+        Box::pin(async move {
+            let addresses = resolver.lookup_public(name.as_str()).await.map_err(Refusal)?;
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+impl PublicOnlyResolver {
+    /// Every address `host` has, once each is known to be public. Port 0 stands for the URL's.
+    async fn lookup_public(&self, host: &str) -> Result<Vec<SocketAddr>, String> {
+        let addresses = self.lookup_domain(host).await?;
         if addresses.is_empty() {
             return Err(format!("{host} has no address"));
         }
         let mut saw_fake_ip = false;
         for address in &addresses {
-            let ip = address.ip();
-            if loopback && ip.is_loopback() {
-                continue;
-            }
-            if domain.is_some() && is_fake_ip(ip) {
+            if is_fake_ip(address.ip()) {
                 saw_fake_ip = true;
-                continue;
-            }
-            if let Some(kind) = non_public(ip) {
-                return Err(format!(
-                    "{host} is at {ip}, a {kind} address; web_fetch reads only the public internet. Something on this \
-                     network or device is a worker's to look at."
-                ));
+            } else if let Some(why) = refused_address(host, address.ip()) {
+                return Err(why);
             }
         }
         if saw_fake_ip {
             self.verify_public_dns(host).await?;
         }
         #[cfg(test)]
-        let addresses = match self.fake_ip_test.as_ref().and_then(|test| test.dial) {
-            Some(dial) if domain.is_some() => vec![dial],
-            _ => addresses,
-        };
-        Ok((domain, addresses))
+        if let Some(dial) = self.fake_ip_test.as_ref().and_then(|test| test.dial) {
+            return Ok(vec![dial]);
+        }
+        Ok(addresses)
     }
 
-    async fn lookup_domain(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    async fn lookup_domain(&self, host: &str) -> Result<Vec<SocketAddr>, String> {
         #[cfg(test)]
         if let Some(test) = &self.fake_ip_test {
-            return Ok(test.local_dns.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+            return Ok(test.local_dns.iter().map(|ip| SocketAddr::new(*ip, 0)).collect());
         }
-        let found = tokio::net::lookup_host((host, port))
+        let found = tokio::net::lookup_host((host, 0))
             .await
             .map_err(|error| format!("{host} could not be looked up: {error}"))?;
         Ok(found.collect())
@@ -367,18 +443,31 @@ impl WebFetchTool {
         }
         #[cfg(test)]
         if let Some(test) = &self.fake_ip_test {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .referer(false)
-                .timeout(DOH_TIMEOUT)
-                .build()
-                .map_err(|error| format!("web_fetch DNS check could not start: {error}"))?;
-            return verify_against_doh(&client, &test.doh_urls, host).await;
+            return verify_against_doh(self.doh_client()?, &test.doh_urls, host).await;
         }
-        let client = doh_client()?;
         let endpoints: Vec<String> = DOH_RESOLVERS.iter().map(|resolver| resolver.url.to_string()).collect();
-        verify_against_doh(client, &endpoints, host).await
+        verify_against_doh(self.doh_client()?, &endpoints, host).await
+    }
+
+    fn doh_client(&self) -> Result<&reqwest::Client, String> {
+        self.doh
+            .get_or_init(|| {
+                // A loaded machine running the whole suite is no slow resolver.
+                let timeout = if cfg!(test) { Duration::from_secs(5) } else { DOH_TIMEOUT };
+                let mut builder = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .referer(false)
+                    .timeout(timeout)
+                    .pool_idle_timeout(KEPT_IDLE)
+                    .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")));
+                for resolver in &DOH_RESOLVERS {
+                    builder = builder.resolve_to_addrs(resolver.domain, &[resolver.addr]);
+                }
+                builder.build().map_err(|error| format!("web_fetch DNS check could not start: {error}"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -400,25 +489,6 @@ const DOH_RESOLVERS: [DohResolver; 2] = [
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 443),
     },
 ];
-
-fn doh_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let mut builder = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .referer(false)
-                .timeout(DOH_TIMEOUT)
-                .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")));
-            for resolver in &DOH_RESOLVERS {
-                builder = builder.resolve_to_addrs(resolver.domain, &[resolver.addr]);
-            }
-            builder.build().map_err(|error| format!("web_fetch DNS check could not start: {error}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
 
 #[derive(serde::Deserialize)]
 struct DohMessage {
@@ -500,7 +570,7 @@ async fn doh_query(client: &reqwest::Client, endpoint: &str, host: &str, rr_type
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
-    let (body, cut) = read_limited(response, DOH_MAX_BYTES).await?;
+    let (body, cut) = read_limited(response, DOH_MAX_BYTES).await.map_err(|error| describe(&error))?;
     if cut {
         return Err("DoH response too large".into());
     }
@@ -609,24 +679,6 @@ fn describe(error: &reqwest::Error) -> String {
     text
 }
 
-/// The body, at most `MAX_BODY_BYTES` of it, and whether there was more.
-async fn read_body(response: reqwest::Response) -> Result<(Vec<u8>, bool), String> {
-    read_limited(response, MAX_BODY_BYTES).await
-}
-
-async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<(Vec<u8>, bool), String> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| describe(&error))? {
-        let room = limit - body.len();
-        if chunk.len() > room {
-            body.extend_from_slice(&chunk[..room]);
-            return Ok((body, true));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok((body, false))
-}
-
 fn is_binary(content_type: &str, body: &[u8]) -> bool {
     let binary_type =
         ["image/", "audio/", "video/", "font/", "application/octet-stream", "application/pdf", "application/zip"]
@@ -646,92 +698,6 @@ fn is_html(content_type: &str, text: &str) -> bool {
     start.starts_with("<!doctype html") || start.starts_with("<html")
 }
 
-/// HTML as the text a reader sees: scripts, styles, and comments dropped, blocks on lines of
-/// their own, tags removed, entities decoded, and whitespace collapsed.
-pub(crate) fn html_to_text(html: &str) -> String {
-    struct Patterns {
-        hidden: Vec<Regex>,
-        comment: Regex,
-        block: Regex,
-        cell: Regex,
-        tag: Regex,
-        entity: Regex,
-    }
-    static PATTERNS: OnceLock<Patterns> = OnceLock::new();
-    let patterns = PATTERNS.get_or_init(|| Patterns {
-        hidden: ["script", "style", "noscript", "template", "svg"]
-            .iter()
-            .map(|tag| Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}\s*>")).expect("pattern compiles"))
-            .collect(),
-        comment: Regex::new(r"(?s)<!--.*?-->").expect("pattern compiles"),
-        block: Regex::new(
-            r"(?i)</?(?:p|div|br|hr|li|tr|h[1-6]|section|article|header|footer|nav|main|aside|table|thead|tbody|ul|ol|dl|dt|dd|pre|blockquote|title|form|figure|figcaption)\b[^>]*>",
-        )
-        .expect("pattern compiles"),
-        cell: Regex::new(r"(?i)</?(?:td|th)\b[^>]*>").expect("pattern compiles"),
-        tag: Regex::new(r"</?[a-zA-Z!?][^>]*>").expect("pattern compiles"),
-        entity: Regex::new(r"&(#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});").expect("pattern compiles"),
-    });
-    let mut text = html.to_string();
-    for hidden in &patterns.hidden {
-        text = hidden.replace_all(&text, " ").into_owned();
-    }
-    let text = patterns.comment.replace_all(&text, " ");
-    let text = patterns.block.replace_all(&text, "\n");
-    let text = patterns.cell.replace_all(&text, " ");
-    let text = patterns.tag.replace_all(&text, "");
-    // Decoded after the tags are gone, in one pass, so `&lt;b&gt;` stays text and `&amp;lt;`
-    // stays `&lt;`.
-    let text = patterns.entity.replace_all(&text, |found: &regex::Captures| {
-        decode_entity(&found[1]).map(String::from).unwrap_or_else(|| found[0].to_string())
-    });
-    let lines: Vec<String> = text
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect();
-    lines.join("\n")
-}
-
-/// The character an entity's name (without `&` and `;`) stands for; None for one not known.
-fn decode_entity(name: &str) -> Option<char> {
-    if let Some(number) = name.strip_prefix('#') {
-        let code = match number.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => number.parse().ok()?,
-        };
-        return char::from_u32(code).filter(|c| *c != '\0');
-    }
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => ' ',
-        "ndash" => '–',
-        "mdash" => '—',
-        "hellip" => '…',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "laquo" => '«',
-        "raquo" => '»',
-        "middot" => '·',
-        "bull" => '•',
-        "deg" => '°',
-        "copy" => '©',
-        "reg" => '®',
-        "trade" => '™',
-        "euro" => '€',
-        "pound" => '£',
-        "yen" => '¥',
-        "times" => '×',
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -744,7 +710,14 @@ mod tests {
 
     /// A tool against a server this test runs, on loopback.
     fn local(scrubber: Arc<LiveScrubber>, timeout: Duration) -> WebFetchTool {
-        WebFetchTool { timeout, max_chars: WORKER_MAX_CHARS, scrubber, allow_loopback_http: true, fake_ip_test: None }
+        WebFetchTool {
+            timeout,
+            max_chars: WORKER_MAX_CHARS,
+            scrubber,
+            client: OnceLock::new(),
+            allow_loopback_http: true,
+            fake_ip_test: None,
+        }
     }
 
     fn unscrubbed() -> Arc<LiveScrubber> {
@@ -1041,13 +1014,6 @@ mod tests {
         assert!(text.chars().count() < 300, "{}", text.chars().count());
     }
 
-    #[test]
-    fn entities_decode_once_and_unknown_ones_stay() {
-        assert_eq!(html_to_text("a &amp;amp; b &unknown; &#0; c"), "a &amp; b &unknown; &#0; c");
-        assert_eq!(html_to_text("x < y and y > z"), "x < y and y > z", "a bare < is text, not a tag");
-        assert_eq!(html_to_text("<td>1</td><td>2</td>"), "1 2");
-    }
-
     #[tokio::test]
     async fn fake_ip_domains_are_verified_through_public_doh_before_fetching() {
         let (origin_base, origin_asked) = serve(|_| ok("application/json", r#"{"forecast":"sunny"}"#)).await;
@@ -1150,5 +1116,74 @@ mod tests {
         let (text, failed) = fetch(&mixed, "http://weather.example.com/v1").await;
         assert!(failed && text.contains("10.0.0.5, a private address"), "{text}");
         assert!(doh_asked.lock().unwrap().is_empty(), "rejected before DoH");
+    }
+
+    /// The resolver is the check: what it refuses a name for is what the model is told, and the
+    /// name is never connected to, whatever else it resolves to.
+    #[tokio::test]
+    async fn a_name_at_a_private_address_is_refused_by_the_clients_own_resolver() {
+        let (origin, asked) = serve(|_| ok("text/plain", "inside")).await;
+        let dial: SocketAddr = origin.strip_prefix("http://").unwrap().parse().unwrap();
+        for local_dns in [vec!["10.0.0.5"], vec!["93.184.216.34", "127.0.0.1"], vec!["fd00::1"], vec![]] {
+            let tool = WebFetchTool {
+                fake_ip_test: Some(FakeIpTest {
+                    local_dns: local_dns.iter().map(|ip| ip.parse().unwrap()).collect(),
+                    doh_urls: Vec::new(),
+                    dial: Some(dial),
+                }),
+                ..local(unscrubbed(), Duration::from_secs(5))
+            };
+            let (text, failed) = fetch(&tool, "http://intranet.example.com/").await;
+            let said = if local_dns.is_empty() { "has no address" } else { "reads only the public internet" };
+            assert!(failed && text.starts_with("intranet.example.com ") && text.contains(said), "{text}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    /// One client is kept, and a name is judged again for every connection it opens: an answer
+    /// that changes between two fetches is not carried over from the first.
+    #[tokio::test]
+    async fn each_new_connection_is_checked_again() {
+        let (origin, asked) =
+            serve(
+                |path| if path == "/away" { redirect("http://inside.example.com/") } else { ok("text/plain", "hello") },
+            )
+            .await;
+        let dial: SocketAddr = origin.strip_prefix("http://").unwrap().parse().unwrap();
+        let (doh, questions) = serve(|path| {
+            let public = path.contains("name=open.example.com") && path.contains("type=1");
+            let address = if public { "93.184.216.34" } else { "169.254.169.254" };
+            let found = public || path.contains("inside.example.com");
+            let answer = if found { format!(r#"[{{"type":1,"data":"{address}"}}]"#) } else { "[]".into() };
+            ok("application/dns-json", &format!(r#"{{"Status":0,"Answer":{answer}}}"#))
+        })
+        .await;
+        let tool = WebFetchTool {
+            fake_ip_test: Some(FakeIpTest {
+                local_dns: vec!["198.18.0.9".parse().unwrap()],
+                doh_urls: vec![format!("{doh}/resolve")],
+                dial: Some(dial),
+            }),
+            ..local(unscrubbed(), Duration::from_secs(5))
+        };
+        for _ in 0..2 {
+            let (text, failed) = fetch(&tool, "http://open.example.com/").await;
+            assert!(!failed && text.contains("hello"), "{text}");
+        }
+        // The server closes after each answer, so each fetch opened a connection of its own.
+        assert_eq!(questions.lock().unwrap().len(), 4, "A and AAAA, twice");
+        let (text, failed) = fetch(&tool, "http://open.example.com/away").await;
+        assert!(failed && text.contains("link-local (cloud metadata)"), "{text}");
+        assert_eq!(asked.lock().unwrap().len(), 3, "the place it redirected to was never asked");
+    }
+
+    /// A page longer than what is read, cut inside a script, shows none of the script.
+    #[tokio::test]
+    async fn a_page_cut_inside_a_script_shows_only_its_text() {
+        let page = format!("<html><p>Seen</p><script>{}</script><p>Unread</p>", "track();".repeat(MAX_BODY_BYTES / 4));
+        let (base, _) = serve(move |_| ok("text/html", &page)).await;
+        let (text, failed) = fetch(&local(unscrubbed(), Duration::from_secs(5)), &format!("{base}/")).await;
+        assert!(!failed && text.contains("Seen") && text.contains("only the first 256 KB"), "{text}");
+        assert!(!text.contains("track()"), "the script's start was shown");
     }
 }

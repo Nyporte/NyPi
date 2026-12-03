@@ -1,7 +1,5 @@
 //! Make a transcript safe to replay to a given model (ported from Pi's transform-messages.ts).
 
-use std::collections::HashSet;
-
 use crate::models::Model;
 use crate::types::{ContentBlock, Message, StopReason, ToolResultMessage, now_ms};
 
@@ -11,16 +9,18 @@ const NON_VISION_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not suppo
 /// - errored or aborted assistant messages are dropped: they are incomplete turns;
 /// - thinking from a different model is dropped: signatures only verify for their producer;
 /// - images become placeholders for non-vision models;
-/// - tool calls without results get synthetic error results, since providers require pairs.
+/// - tool calls without results get synthetic error results, since providers require pairs;
+/// - a tool result without a call waiting for it is dropped (decision D134): its call was in a
+///   dropped turn or compacted away, or was answered already, and providers refuse a transcript
+///   with one in it, which would fail every request from then on.
 pub fn prepare_for_model(messages: &[Message], model: &Model) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::with_capacity(messages.len());
     let mut pending: Vec<(String, String)> = Vec::new();
-    let mut answered: HashSet<String> = HashSet::new();
 
     for message in messages {
         match message {
             Message::Assistant(assistant) => {
-                close_pending(&mut out, &mut pending, &mut answered);
+                close_pending(&mut out, &mut pending);
                 if matches!(assistant.stop_reason, StopReason::Error | StopReason::Aborted) {
                     continue;
                 }
@@ -42,39 +42,38 @@ pub fn prepare_for_model(messages: &[Message], model: &Model) -> Vec<Message> {
                 out.push(Message::Assistant(assistant));
             }
             Message::ToolResult(result) => {
-                answered.insert(result.tool_call_id.clone());
+                let Some(call) = pending.iter().position(|(id, _)| *id == result.tool_call_id) else { continue };
+                pending.remove(call);
                 let mut result = result.clone();
                 downgrade_images(&mut result.content, model);
                 out.push(Message::ToolResult(result));
             }
             Message::System(system) => out.push(Message::System(system.clone())),
             Message::User(user) => {
-                close_pending(&mut out, &mut pending, &mut answered);
+                close_pending(&mut out, &mut pending);
                 let mut user = user.clone();
                 downgrade_images(&mut user.content, model);
                 out.push(Message::User(user));
             }
         }
     }
-    close_pending(&mut out, &mut pending, &mut answered);
+    close_pending(&mut out, &mut pending);
     out
 }
 
-fn close_pending(out: &mut Vec<Message>, pending: &mut Vec<(String, String)>, answered: &mut HashSet<String>) {
+/// Answer the calls still in `pending`, which nothing answered.
+fn close_pending(out: &mut Vec<Message>, pending: &mut Vec<(String, String)>) {
     for (id, name) in pending.drain(..) {
-        if !answered.contains(&id) {
-            out.push(Message::ToolResult(ToolResultMessage {
-                tool_call_id: id,
-                tool_name: name,
-                content: vec![ContentBlock::text("No result provided")],
-                details: None,
-                is_error: true,
-                timestamp: now_ms(),
-                duration_ms: None,
-            }));
-        }
+        out.push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: id,
+            tool_name: name,
+            content: vec![ContentBlock::text("No result provided")],
+            details: None,
+            is_error: true,
+            timestamp: now_ms(),
+            duration_ms: None,
+        }));
     }
-    answered.clear();
 }
 
 fn downgrade_images(content: &mut [ContentBlock], model: &Model) {
@@ -123,5 +122,56 @@ mod tests {
         assert_eq!(roles, ["user", "assistant", "toolResult", "user"]);
         let Message::Assistant(kept) = &out[1] else { panic!() };
         assert_eq!(kept.content.len(), 1, "foreign thinking dropped");
+    }
+
+    /// A result whose call is in a dropped turn, was never there, or was answered already is
+    /// dropped; the results that answer a call stay, in order.
+    #[test]
+    fn drops_results_no_call_waits_for() {
+        let model = ModelRegistry::builtin().find("anthropic/claude-sonnet-5-5").unwrap().clone();
+        let calling = |ids: &[&str], stop_reason: StopReason| {
+            let mut reply = AssistantMessage::empty("anthropic-messages", "anthropic", &model.id);
+            reply.stop_reason = stop_reason;
+            let call = |id: &&str| ContentBlock::ToolCall {
+                id: id.to_string(),
+                name: "read".into(),
+                arguments: json!({}),
+                arguments_error: None,
+                thought_signature: None,
+            };
+            reply.content = ids.iter().map(call).collect();
+            Message::Assistant(reply)
+        };
+        let result = |id: &str, text: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "read".into(),
+                content: vec![ContentBlock::text(text)],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+                duration_ms: None,
+            })
+        };
+        let messages = [
+            result("compacted", "orphan"),
+            Message::user_text("a"),
+            calling(&["failed"], StopReason::Error),
+            result("failed", "orphan"),
+            calling(&["c1", "c2"], StopReason::ToolUse),
+            result("c2", "two"),
+            result("c2", "two again"),
+            result("c1", "one"),
+            Message::user_text("b"),
+            result("c1", "late"),
+        ];
+        let kept: Vec<String> = prepare_for_model(&messages, &model)
+            .iter()
+            .map(|message| match message {
+                Message::ToolResult(result) => crate::types::text_of(&result.content),
+                other => other.role().to_string(),
+            })
+            .collect();
+        assert_eq!(kept, ["user", "assistant", "two", "one", "user"]);
     }
 }

@@ -4,9 +4,12 @@
 //! each instruction is published as a pulse first (`delegated`, or `userMessage` when the user
 //! drives the worker directly), so the run traces back to it.
 
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use nypi_agent::{AgentEvent, AgentHandle};
 use nypi_ai::Message;
@@ -118,7 +121,7 @@ pub struct WorkerHandle {
     agent: AgentHandle,
     bus: PulseBus,
     /// A job (`with`) is running, such as a user's shell command or a compaction.
-    job_running: Arc<std::sync::atomic::AtomicBool>,
+    job_running: Arc<AtomicBool>,
     /// The runtime's session, as of its last command: a new session or a switch changes it.
     session: Arc<Mutex<String>>,
     /// Where every event of the worker goes; the task pool adds the events of the runs beside it.
@@ -330,7 +333,7 @@ impl WorkerHandle {
     /// Cancel the running task, or the running job (a user's shell command, a compaction);
     /// returns false when there was neither.
     pub fn abort(&self) -> bool {
-        let running = self.current().is_some() || self.job_running.load(std::sync::atomic::Ordering::SeqCst);
+        let running = self.current().is_some() || self.job_running.load(Ordering::SeqCst);
         if running {
             self.agent.abort();
         }
@@ -396,7 +399,7 @@ pub fn spawn_then(
 ) -> WorkerHandle {
     let (commands, mut inbox) = mpsc::unbounded_channel();
     let state = Arc::new(Mutex::new(None));
-    let job_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job_running = Arc::new(AtomicBool::new(false));
     let session = Arc::new(Mutex::new(runtime.session_id()));
     // What a running tool prints is shown in status reports: scrubbed with the store as it
     // reads at the time, since a worker runs for days.
@@ -416,46 +419,83 @@ pub fn spawn_then(
     let lane = task;
     tokio::spawn(async move {
         let mut runtime = runtime;
-        job_running.store(true, std::sync::atomic::Ordering::SeqCst);
-        first(&mut runtime).await;
-        job_running.store(false, std::sync::atomic::Ordering::SeqCst);
+        let inspector = runtime.inspector();
+        apart(&mut runtime, Box::new(first), &job_running, &inspector).await;
         while let Some(command) = inbox.recv().await {
-            match command {
-                Command::Run { text, pulse, request } => {
-                    let started = WorkerEvent::Started { task: lane.clone(), text: text.clone(), pulse: pulse.clone() };
-                    let _ = events.send(started);
-                    let work = Work::Task(&text, pulse.clone(), Box::new(request));
-                    let outcome = run(&mut runtime, work, &state, &lane, &events, &scrubber).await;
-                    *state.lock().unwrap() = None;
-                    let _ = events.send(WorkerEvent::Settled { task: lane.clone(), text, pulse, outcome });
-                }
-                Command::Resume { text, pulse, id } => {
-                    let started = WorkerEvent::Started { task: lane.clone(), text: text.clone(), pulse: pulse.clone() };
-                    let _ = events.send(started);
-                    let outcome = run(&mut runtime, Work::Resume(&id), &state, &lane, &events, &scrubber).await;
-                    *state.lock().unwrap() = None;
-                    let _ = events.send(WorkerEvent::Settled { task: lane.clone(), text, pulse, outcome });
-                }
+            let (text, pulse, work) = match command {
+                Command::Run { text, pulse, request } => (text, pulse, Work::Task(Box::new(request))),
+                Command::Resume { text, pulse, id } => (text, pulse, Work::Resume(id)),
                 Command::With(job) => {
-                    job_running.store(true, std::sync::atomic::Ordering::SeqCst);
-                    job(&mut runtime).await;
-                    job_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                    apart(&mut runtime, job, &job_running, &inspector).await;
+                    *session.lock().unwrap() = runtime.session_id();
+                    continue;
                 }
-            }
+            };
+            let mut reporting =
+                Reporting { state: &state, events: &events, lane: &lane, text, pulse: pulse.clone(), outcome: None };
+            let text = reporting.text.clone();
+            let _ = events.send(WorkerEvent::Started { task: lane.clone(), text: text.clone(), pulse: pulse.clone() });
+            // A panic is this run's end, told like any other, and not the worker's: those waiting
+            // for the task hear of it, its slot in the pool is free, and the next command is taken.
+            let ran = run(&mut runtime, work, (&text, pulse), &state, &lane, &events, &scrubber);
+            let outcome = AssertUnwindSafe(ran).catch_unwind().await;
+            reporting.outcome =
+                Some(outcome.unwrap_or_else(|panic| Err(format!("the run ended in a fault: {}", said(&*panic)))));
+            drop(reporting);
             *session.lock().unwrap() = runtime.session_id();
         }
     });
     handle
 }
 
-enum Work<'a> {
-    Task(&'a str, PulseId, Box<RunRequest>),
-    Resume(&'a TaskId),
+/// A run the worker took up, told to have settled when this goes (decision D134): as it came out,
+/// or, when the worker itself ends with the run in it, as one that did not get to its end. A task
+/// nobody reports on would hold its place among `tasks.maxConcurrent` for good.
+struct Reporting<'a> {
+    state: &'a Mutex<Option<TaskInfo>>,
+    events: &'a mpsc::UnboundedSender<WorkerEvent>,
+    lane: &'a Option<TaskId>,
+    text: String,
+    pulse: PulseId,
+    outcome: Option<Result<RunOutcome, String>>,
+}
+
+impl Drop for Reporting<'_> {
+    fn drop(&mut self) {
+        *self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let outcome = self.outcome.take().unwrap_or_else(|| Err("the worker stopped before the run ended".into()));
+        let (text, pulse) = (std::mem::take(&mut self.text), self.pulse.clone());
+        let _ = self.events.send(WorkerEvent::Settled { task: self.lane.clone(), text, pulse, outcome });
+    }
+}
+
+/// Do a job on the runtime between its runs, marked as running for as long as it takes. One that
+/// panics ends there: its caller is told the job gave no answer, and the worker goes on.
+async fn apart(runtime: &mut Runtime, job: WorkerJob, running: &AtomicBool, inspector: &crate::inspector::Inspector) {
+    running.store(true, Ordering::SeqCst);
+    let done = AssertUnwindSafe(async { job(runtime).await }).catch_unwind().await;
+    running.store(false, Ordering::SeqCst);
+    if let Err(panic) = done {
+        let message = format!("A job on the worker ended in a fault: {}", said(&*panic));
+        inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Error, message));
+    }
+}
+
+/// What a panic said.
+fn said(panic: &(dyn std::any::Any + Send)) -> &str {
+    let text = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    text.unwrap_or("a panic")
+}
+
+enum Work {
+    Task(Box<RunRequest>),
+    Resume(TaskId),
 }
 
 async fn run(
     runtime: &mut Runtime,
-    work: Work<'_>,
+    work: Work,
+    (text, pulse): (&str, PulseId),
     state: &Mutex<Option<TaskInfo>>,
     lane: &Option<TaskId>,
     events: &mpsc::UnboundedSender<WorkerEvent>,
@@ -465,10 +505,8 @@ async fn run(
     let agent = runtime.handle();
     let run = async {
         match work {
-            Work::Task(text, pulse, request) => {
-                runtime.prompt_caused(Message::user_text(text), pulse, *request, &tx).await
-            }
-            Work::Resume(id) => runtime.run_job(&Job::Resume(id.clone()), RunRequest::default(), &tx).await,
+            Work::Task(request) => runtime.prompt_caused(Message::user_text(text), pulse, *request, &tx).await,
+            Work::Resume(id) => runtime.run_job(&Job::Resume(id), RunRequest::default(), &tx).await,
         }
     };
     tokio::pin!(run);

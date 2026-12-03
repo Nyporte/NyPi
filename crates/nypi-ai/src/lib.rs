@@ -10,6 +10,7 @@ pub mod provider;
 pub mod providers;
 pub mod retry;
 pub mod sse;
+mod stamp;
 pub mod transcript;
 pub mod transform;
 pub mod types;

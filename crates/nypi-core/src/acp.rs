@@ -1,42 +1,57 @@
-//! A client of the Agent Client Protocol (ACP): JSON-RPC 2.0, one message per line, over a
-//! child's stdin and stdout (decision D109). It speaks to `agy acp --stdio` in use and to an
-//! in-memory stream in the tests, so the protocol is tested with no program installed.
+//! A client of the Agent Client Protocol (ACP): JSON-RPC 2.0, one message per line (decision
+//! D109). It speaks over two channels of lines (decision D134): those of a session a node hosts,
+//! here or on another device, passed on as they came, or an agent played in memory by the tests.
+//! Where the lines are read from a program's pipe, they are bounded there (`nypi_node::lines`).
 //!
 //! The reader never waits on the caller: a response completes the request that asked for it,
 //! and what the other side sends of its own (a `session/update`, a `session/request_permission`)
 //! goes to a channel at once. A request the other side makes is answered by whoever takes it from
 //! there, so an approval that waits on the user leaves the reader free to take a cancel or more
 //! updates meanwhile. Nothing the other side sends can make it panic: a line that is not JSON
-//! is skipped, and when the stream ends every request still waiting is answered with an error
-//! that carries the last lines the program wrote to stderr.
+//! is skipped, and when the connection ends every request still waiting is answered with an error
+//! that carries why it ended and the last lines the program wrote to stderr.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use futures::future::BoxFuture;
+use nypi_node::{AcpIncoming, HarnessProcess, NodeAcpSession, NodeLink};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::task::AbortOnDropHandle;
 
-/// Lines of the program's stderr kept for the error that says why it stopped.
-const STDERR_LINES: usize = 20;
-
-/// The two ends of a connection, and the program behind them when there is one.
+/// The two ends of a connection, and what runs behind it.
 pub struct AcpConnection {
-    pub reader: Box<dyn AsyncRead + Send + Unpin>,
-    pub writer: Box<dyn AsyncWrite + Send + Unpin>,
-    /// Killed when the connection's client is dropped.
-    pub child: Option<tokio::process::Child>,
-    /// The program's stderr, read into a short tail.
-    pub stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    /// What the agent says, line by line, and last why it ended.
+    pub incoming: mpsc::UnboundedReceiver<AcpIncoming>,
+    /// What is said to it, each a line without its newline.
+    pub outgoing: mpsc::UnboundedSender<String>,
     /// MCP servers that come with the connection, for `session/new` (decision D110): the task's
     /// Fabric server, which the agent's node serves.
-    pub mcp_servers: Vec<serde_json::Value>,
+    pub mcp_servers: Vec<Value>,
+    /// What the connection holds up (a node's session, the Fabric's serving of it): dropped when
+    /// the agent has ended or the client is dropped, whichever comes first.
+    pub behind: Box<dyn Send>,
 }
 
-/// How a connection for a task is made: by starting `agy acp`, or (in tests) in memory.
+impl AcpConnection {
+    /// The connection of a session a node hosts. `beside` ends with it.
+    pub fn of_session(mut session: NodeAcpSession, beside: impl Send + 'static) -> AcpConnection {
+        let incoming = std::mem::replace(&mut session.rx_lines, mpsc::unbounded_channel().1);
+        AcpConnection {
+            incoming,
+            outgoing: session.tx_lines.clone(),
+            mcp_servers: session.mcp_server.iter().map(nypi_node::proto::McpServerConfig::to_value).collect(),
+            behind: Box::new((beside, session)),
+        }
+    }
+}
+
+/// How a connection for a task is made: by a node that starts the agent, or (in tests) in memory.
 pub type AcpConnector = Arc<dyn Fn(AcpLaunch) -> BoxFuture<'static, Result<AcpConnection, String>> + Send + Sync>;
 
 /// What starting the program needs.
@@ -50,37 +65,62 @@ pub struct AcpLaunch {
     pub cwd: PathBuf,
 }
 
-/// Start the program a launch names, with its pipes as the connection. Its own process group,
-/// so stopping it stops what it started.
-pub fn spawn(launch: AcpLaunch) -> BoxFuture<'static, Result<AcpConnection, String>> {
+/// Start the program a launch names, for the node that hosts it. Its own process group, so
+/// stopping it stops what it started.
+pub fn spawn(launch: &AcpLaunch) -> Result<HarnessProcess, String> {
+    let mut command = tokio::process::Command::new(&launch.program);
+    command
+        .args(&launch.args)
+        .current_dir(&launch.cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for name in &launch.env_clear {
+        command.env_remove(name);
+    }
+    for (name, value) in &launch.env {
+        command.env(name, value);
+    }
+    let mut child = crate::child::GroupChild::spawn(&mut command)
+        .map_err(|error| format!("could not start {:?}: {error}", launch.program))?;
+    let (Some(writer), Some(reader), stderr) = child.pipes() else {
+        return Err(format!("{:?} was started without its pipes", launch.program));
+    };
+    Ok(HarnessProcess {
+        reader: Box::new(reader) as Box<dyn AsyncRead + Send + Unpin>,
+        writer: Box::new(writer) as Box<dyn AsyncWrite + Send + Unpin>,
+        stderr: stderr.map(|stderr| Box::new(stderr) as Box<dyn AsyncRead + Send + Unpin>),
+        killer: Some(Box::new(move || child.stop())),
+    })
+}
+
+/// Start the program a launch names and connect to it, with no task and no device's settings
+/// behind it (`nypi acp check`): hosted as a node hosts any, so its lines are read in one place.
+pub fn connect(launch: AcpLaunch) -> BoxFuture<'static, Result<AcpConnection, String>> {
+    struct Started(AcpLaunch);
+
+    #[async_trait]
+    impl nypi_node::HarnessHost for Started {
+        fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+            Vec::new()
+        }
+
+        async fn spawn(&self, _agent: &str, _cwd: &str, _task: Option<&str>) -> Result<HarnessProcess, String> {
+            spawn(&self.0)
+        }
+    }
+
     Box::pin(async move {
-        let mut command = tokio::process::Command::new(&launch.program);
-        command
-            .args(&launch.args)
-            .current_dir(&launch.cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        for name in &launch.env_clear {
-            command.env_remove(name);
-        }
-        for (name, value) in &launch.env {
-            command.env(name, value);
-        }
-        let mut child = command.spawn().map_err(|error| format!("could not start {:?}: {error}", launch.program))?;
-        let reader = child.stdout.take().ok_or("the program has no stdout")?;
-        let writer = child.stdin.take().ok_or("the program has no stdin")?;
-        let stderr = child.stderr.take().map(|stderr| Box::new(stderr) as Box<dyn AsyncRead + Send + Unpin>);
-        Ok(AcpConnection {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
-            child: Some(child),
-            stderr,
-            mcp_servers: Vec::new(),
-        })
+        let request = nypi_node::AcpOpenRequest {
+            session_id: format!("acp-{}", uuid::Uuid::now_v7().simple()),
+            agent: launch.program.to_string_lossy().to_string(),
+            cwd: launch.cwd.display().to_string(),
+            task: None,
+            fabric_server_name: None,
+            fabric_transport: None,
+        };
+        let node = nypi_node::Node::this_computer().with_harnesses(Arc::new(Started(launch)));
+        Ok(AcpConnection::of_session(node.open_acp(request).await?, ()))
     })
 }
 
@@ -99,79 +139,85 @@ pub enum Incoming {
     },
 }
 
-type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Waiting = Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
+
+/// What the client and its reader share.
+struct Shared {
+    waiting: Waiting,
+    /// The connection ended: nothing more will answer.
+    closed: AtomicBool,
+    /// Why it ended, once it has.
+    why: Mutex<Option<String>>,
+    behind: Mutex<Option<Box<dyn Send>>>,
+}
+
+impl Shared {
+    fn ended(&self) -> String {
+        self.why.lock().unwrap().clone().unwrap_or_else(|| "the agent's connection closed".into())
+    }
+
+    /// Let go of what runs behind the connection, once.
+    fn let_go(&self) {
+        // Taken in a statement of its own: what it drops may take a while, and not under the lock.
+        let behind = self.behind.lock().unwrap().take();
+        drop(behind);
+    }
+}
 
 /// A live connection. Dropping it ends the program.
 pub struct AcpClient {
     out: mpsc::UnboundedSender<String>,
-    waiting: Waiting,
     next: AtomicU64,
-    /// The stream ended: nothing more will answer.
-    closed: Arc<AtomicBool>,
-    stderr: Arc<Mutex<VecDeque<String>>>,
-    /// The program, killed on drop (and its process group with it).
-    child: Mutex<Option<tokio::process::Child>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    shared: Arc<Shared>,
+    _reading: AbortOnDropHandle<()>,
+}
+
+/// A request nobody waits for any more is off the list, answered or not.
+struct Asked<'a> {
+    waiting: &'a Waiting,
+    id: u64,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.waiting.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl AcpClient {
     /// Begin speaking over `connection`; what the other side sends of its own arrives on the
     /// returned receiver, which closes when the connection ends.
     pub fn start(connection: AcpConnection) -> (AcpClient, mpsc::UnboundedReceiver<Incoming>) {
-        let (out, mut lines) = mpsc::unbounded_channel::<String>();
+        let AcpConnection { incoming: mut lines, outgoing, mcp_servers: _, behind } = connection;
         let (incoming, receiver) = mpsc::unbounded_channel();
-        let waiting: Waiting = Arc::default();
-        let stderr: Arc<Mutex<VecDeque<String>>> = Arc::default();
-        let mut tasks = Vec::new();
-        let mut writer = connection.writer;
-        tasks.push(tokio::spawn(async move {
-            while let Some(line) = lines.recv().await {
-                if writer.write_all(line.as_bytes()).await.is_err()
-                    || writer.write_all(b"\n").await.is_err()
-                    || writer.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-        }));
-        if let Some(err) = connection.stderr {
-            let tail = stderr.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut tail = tail.lock().unwrap();
-                    tail.push_back(line);
-                    while tail.len() > STDERR_LINES {
-                        tail.pop_front();
+        let shared = Arc::new(Shared {
+            waiting: Mutex::default(),
+            closed: AtomicBool::new(false),
+            why: Mutex::default(),
+            behind: Mutex::new(Some(behind)),
+        });
+        let reader = shared.clone();
+        let reading = tokio::spawn(async move {
+            let why = loop {
+                match lines.recv().await {
+                    Some(AcpIncoming::Line(line)) => {
+                        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                        dispatch(message, &reader.waiting, &incoming);
                     }
+                    Some(AcpIncoming::Closed { reason, stderr_tail }) => break closed(reason, stderr_tail),
+                    None => break closed(None, None),
                 }
-            }));
-        }
-        let closed = Arc::new(AtomicBool::new(false));
-        let (pending, tail, ended_flag) = (waiting.clone(), stderr.clone(), closed.clone());
-        let reader = connection.reader;
-        tasks.push(tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-                dispatch(message, &pending, &incoming);
-            }
-            // The stream ended: nothing more will answer.
-            ended_flag.store(true, Ordering::SeqCst);
-            let why = ended(&tail);
-            for (_, sender) in pending.lock().unwrap().drain() {
+            };
+            *reader.why.lock().unwrap() = Some(why.clone());
+            reader.closed.store(true, Ordering::SeqCst);
+            let waiting = std::mem::take(&mut *reader.waiting.lock().unwrap());
+            for (_, sender) in waiting {
                 let _ = sender.send(Err(why.clone()));
             }
-        }));
-        let client = AcpClient {
-            out,
-            waiting,
-            next: AtomicU64::new(1),
-            closed,
-            stderr,
-            child: Mutex::new(connection.child),
-            tasks,
-        };
+            reader.let_go();
+        });
+        let client =
+            AcpClient { out: outgoing, next: AtomicU64::new(1), shared, _reading: AbortOnDropHandle::new(reading) };
         (client, receiver)
     }
 
@@ -179,14 +225,14 @@ impl AcpClient {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (sender, answer) = oneshot::channel();
-        self.waiting.lock().unwrap().insert(id, sender);
+        self.shared.waiting.lock().unwrap().insert(id, sender);
+        let _asked = Asked { waiting: &self.shared.waiting, id };
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
-        // Checked after the request is listed: a stream that ends from here on answers it.
-        if self.closed.load(Ordering::SeqCst) || self.out.send(line).is_err() {
-            self.waiting.lock().unwrap().remove(&id);
-            return Err(ended(&self.stderr));
+        // Checked after the request is listed: a connection that ends from here on answers it.
+        if self.shared.closed.load(Ordering::SeqCst) || self.out.send(line).is_err() {
+            return Err(self.shared.ended());
         }
-        answer.await.unwrap_or_else(|_| Err(ended(&self.stderr)))
+        answer.await.unwrap_or_else(|_| Err(self.shared.ended()))
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -202,32 +248,16 @@ impl AcpClient {
         let _ = self.out.send(line.to_string());
     }
 
-    /// The last lines the program wrote to stderr.
-    pub fn stderr_tail(&self) -> String {
-        self.stderr.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
-    }
-
-    /// Whether the program is still running (always true for a connection without one).
+    /// Whether the agent is still there.
     pub fn is_alive(&self) -> bool {
-        match self.child.lock().unwrap().as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)) && !self.closed.load(Ordering::SeqCst),
-            None => !self.closed.load(Ordering::SeqCst) && !self.out.is_closed(),
-        }
+        !self.shared.closed.load(Ordering::SeqCst) && !self.out.is_closed()
     }
 }
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            // The program and whatever it started (it leads its own process group).
-            if let Some(pid) = child.id() {
-                crate::sandbox::kill_group(pid);
-            }
-            let _ = child.start_kill();
-        }
+        // Now, not when the aborted reader is next looked at: the program ends with the client.
+        self.shared.let_go();
     }
 }
 
@@ -261,35 +291,33 @@ fn dispatch(message: Value, waiting: &Waiting, incoming: &mpsc::UnboundedSender<
     }
 }
 
-fn ended(stderr: &Mutex<VecDeque<String>>) -> String {
-    let tail = stderr.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-    if tail.trim().is_empty() {
-        "the agent's connection closed".to_string()
-    } else {
-        format!("the agent's connection closed; it last wrote:\n{tail}")
-    }
+/// Why the connection ended, with what the program last wrote.
+fn closed(reason: Option<String>, stderr_tail: Option<String>) -> String {
+    let said = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    let reason = said(reason).map(|reason| format!(" ({reason})")).unwrap_or_default();
+    let tail = said(stderr_tail).map(|tail| format!("; it last wrote:\n{tail}")).unwrap_or_default();
+    format!("the agent's connection closed{reason}{tail}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A connection in memory, and the agent's two ends of it.
+    fn in_memory(
+        behind: Box<dyn Send>,
+    ) -> (AcpConnection, mpsc::UnboundedSender<AcpIncoming>, mpsc::UnboundedReceiver<String>) {
+        let (say, incoming) = mpsc::unbounded_channel();
+        let (outgoing, heard) = mpsc::unbounded_channel();
+        (AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind }, say, heard)
+    }
+
     #[tokio::test]
     async fn requests_are_matched_and_what_comes_unasked_is_passed_on() {
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
-        let (our_read, our_write) = tokio::io::split(ours);
-        let connection = AcpConnection {
-            reader: Box::new(our_read),
-            writer: Box::new(our_write),
-            child: None,
-            stderr: None,
-            mcp_servers: Vec::new(),
-        };
+        let (connection, say, mut heard) = in_memory(Box::new(()));
         let (client, mut incoming) = AcpClient::start(connection);
-        let (their_read, mut their_write) = tokio::io::split(theirs);
         let server = tokio::spawn(async move {
-            let mut lines = BufReader::new(their_read).lines();
-            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let request: Value = serde_json::from_str(&heard.recv().await.unwrap()).unwrap();
             assert_eq!(request["method"], "initialize");
             let id = request["id"].clone();
             // Unasked traffic first, then a broken line, then the answer.
@@ -299,11 +327,10 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":"7","method":"session/request_permission","params":{}}).to_string(),
                 json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}}).to_string(),
             ] {
-                their_write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                say.send(AcpIncoming::Line(line)).unwrap();
             }
-            let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let reply: Value = serde_json::from_str(&heard.recv().await.unwrap()).unwrap();
             assert_eq!(reply, json!({"jsonrpc":"2.0","id":"7","result":{"ok":true}}));
-            drop(their_write);
         });
         let result = client.request("initialize", json!({})).await.unwrap();
         assert_eq!(result["protocolVersion"], 1);
@@ -316,5 +343,57 @@ mod tests {
         server.await.unwrap();
         // The other side is gone: a request now fails rather than waiting for ever.
         assert!(client.request("session/new", json!({})).await.is_err());
+        assert!(!client.is_alive());
+    }
+
+    /// Why an agent ended and what it last wrote reach the request that was waiting, and what
+    /// ran behind the connection is let go at once.
+    #[tokio::test]
+    async fn the_end_of_the_agent_answers_what_waits_and_lets_go_of_what_is_behind() {
+        let behind = Arc::new(());
+        let (connection, say, mut heard) = in_memory(Box::new(behind.clone()));
+        let (client, mut incoming) = AcpClient::start(connection);
+        tokio::spawn(async move {
+            heard.recv().await.unwrap();
+            let (reason, stderr_tail) = (Some("the harness ended".into()), Some("not signed in".into()));
+            say.send(AcpIncoming::Closed { reason, stderr_tail }).unwrap();
+            // Held open: the word of the end is the end.
+            let _ = heard.recv().await;
+        });
+        let error = client.request("session/new", json!({})).await.unwrap_err();
+        assert!(error.contains("the harness ended") && error.ends_with("it last wrote:\nnot signed in"), "{error}");
+        assert!(incoming.recv().await.is_none() && !client.is_alive());
+        assert_eq!(Arc::strong_count(&behind), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_let_go_and_a_request_given_up_leave_nothing() {
+        let behind = Arc::new(());
+        let (connection, _say, _heard) = in_memory(Box::new(behind.clone()));
+        let (client, _incoming) = AcpClient::start(connection);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(20), client.request("x", json!({}))).await;
+        assert!(waited.is_err());
+        assert!(client.shared.waiting.lock().unwrap().is_empty(), "a request given up is off the list");
+        drop(client);
+        assert_eq!(Arc::strong_count(&behind), 1, "at once, not when its reader is next polled");
+    }
+
+    /// A real program: its lines both ways, its stderr in the error, and its whole group ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_started_program_is_spoken_to_over_its_pipes() {
+        let answer =
+            r#"read line; echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'; read line; echo 'not signed in' >&2"#;
+        let launch = AcpLaunch {
+            program: "sh".into(),
+            args: vec!["-c".into(), answer.into()],
+            env: vec![],
+            env_clear: vec![],
+            cwd: std::env::temp_dir(),
+        };
+        let (client, _incoming) = AcpClient::start(connect(launch).await.unwrap());
+        assert_eq!(client.request("initialize", json!({})).await.unwrap()["ok"], true);
+        let error = client.request("session/new", json!({})).await.unwrap_err();
+        assert!(error.contains("not signed in"), "{error}");
     }
 }

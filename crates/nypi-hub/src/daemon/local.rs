@@ -55,7 +55,7 @@ impl Local {
         tokio::spawn(converse(
             thread.clone(),
             records,
-            BufReader::new(read).lines(),
+            Lines::new(BufReader::new(read), MAX_RECORD),
             write,
             super::Seat::reading(answers),
             None,

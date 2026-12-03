@@ -23,6 +23,32 @@ const MAX_SELF_PROMPT_BYTES: usize = 16 * 1024;
 const TRANSCRIPT_CHARS: usize = 24_000;
 const RESULT_CHARS: usize = 300;
 
+/// Reflections running in the background, each yielding a summary when it saved something. One
+/// list is shared by a conversation's runtime and the runtimes its tasks work in (decision D134):
+/// those are let go when their task is, and what they learned would be neither waited for when
+/// the process ends nor told.
+#[derive(Clone, Debug, Default)]
+pub struct Reflections(std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<Option<String>>>>>);
+
+impl Reflections {
+    pub fn add(&self, reflection: tokio::task::JoinHandle<Option<String>>) {
+        self.0.lock().unwrap().push(reflection);
+    }
+
+    /// Every one of them, for a caller that waits.
+    pub fn take(&self) -> Vec<tokio::task::JoinHandle<Option<String>>> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    /// The summaries of those that have ended; the others stay.
+    pub fn finished(&self) -> Vec<String> {
+        let mut running = self.0.lock().unwrap();
+        let (done, still): (Vec<_>, Vec<_>) = std::mem::take(&mut *running).into_iter().partition(|r| r.is_finished());
+        *running = still;
+        done.into_iter().filter_map(futures::FutureExt::now_or_never).filter_map(|r| r.ok().flatten()).collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReflectionMode {

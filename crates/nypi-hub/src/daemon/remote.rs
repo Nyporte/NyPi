@@ -158,6 +158,8 @@ pub(crate) struct Remote {
     /// standby copy may take over a relayed link.
     pub(crate) relay_kbps: std::sync::atomic::AtomicU64,
     acceptor: tokio_rustls::TlsAcceptor,
+    /// Who has not said who they are yet, however they came (decision D134).
+    door: Arc<super::door::Door>,
     /// The board this hub hosts (decision D127): the entry's browsers go to it, and a move stops it.
     pub(crate) board: Option<Arc<dyn crate::board_host::HostedBoard>>,
     /// How the hub runs its commands for a personal machine (decision D96).
@@ -201,6 +203,7 @@ impl Remote {
             higher,
             relay_kbps,
             acceptor,
+            door: Arc::default(),
             board,
             admin,
             told,
@@ -222,6 +225,10 @@ impl Remote {
                 std::future::pending::<()>().await;
             }
         };
+        let place = match self.door.enter(&from) {
+            Ok(place) => place,
+            Err(why) => return log(&format!("a link from {from} was not taken: {why}")),
+        };
         let taken = async {
             let handshake = tokio::time::timeout(FIRST_WAIT, self.acceptor.accept(stream)).await;
             let stream = match handshake {
@@ -231,7 +238,7 @@ impl Remote {
                 }
                 Err(_) => return log(&format!("a link from {from} was not taken: its handshake took too long")),
             };
-            if let Err(why) = peer(stream, from.clone(), via, self, &moving).await {
+            if let Err(why) = peer(stream, from.clone(), via, self, &moving, place).await {
                 log(&format!("a link from {from} was not taken: {why}"));
             }
         };
@@ -250,6 +257,8 @@ fn register_stamp(paths: &Paths) -> Option<std::time::SystemTime> {
 const FIRST_WAIT: Duration = Duration::from_secs(10);
 /// The longest first line: a hello with a token.
 const HELLO_BYTES: usize = 1 << 12;
+/// The longest notice a personal machine leaves for the user.
+const NOTICE_BYTES: usize = 1 << 16;
 
 /// Take machines' links on the direct `listeners` until dropped, and close the links of a
 /// machine removed from the register.
@@ -259,7 +268,8 @@ pub(super) async fn serve(listeners: Vec<tokio::net::TcpListener>, remote: Arc<R
     for listener in listeners {
         let remote = remote.clone();
         accepting.spawn(async move {
-            while let Ok((stream, from)) = listener.accept().await {
+            loop {
+                let (stream, from) = accepted(|| listener.accept()).await;
                 stream.set_nodelay(true).ok();
                 let remote = remote.clone();
                 tokio::spawn(async move { remote.take(stream, from.to_string(), Via::Direct).await });
@@ -289,6 +299,7 @@ async fn peer<S>(
     via: Via,
     remote: &Arc<Remote>,
     moving: &AtomicBool,
+    place: super::door::Place,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -298,7 +309,7 @@ where
     let join_value = nypi_node::identity::join_value_server(&stream);
     let (read, mut write) = tokio::io::split(stream);
     let mut read = BufReader::new(read);
-    let first = tokio::time::timeout(FIRST_WAIT, nypi_node::link::read_line(&mut read, HELLO_BYTES)).await;
+    let first = tokio::time::timeout(FIRST_WAIT, nypi_node::lines::read_line(&mut read, HELLO_BYTES)).await;
     let Ok(Ok(Some(line))) = first else { return Err("it said nothing".to_string()) };
     let hello: Hello = serde_json::from_str(&line).map_err(|_| "its first line was not a hello".to_string())?;
 
@@ -383,6 +394,8 @@ where
             return Err(reason);
         }
     };
+    // An admitted machine's link takes no room from those still to say who they are.
+    drop(place);
     // Registered before the welcome, so a removal from now on reaches this link.
     let record = LinkRecord {
         key: fingerprint.clone(),
@@ -414,10 +427,14 @@ where
         Purpose::Node => nodes.link_until(read, write, Some(&peer.name), stop.clone()).await,
         // Only a personal machine gets here (checked above): it talks as the user.
         Purpose::Talk => {
-            let mut lines = read.lines();
+            let mut lines = Lines::new(read, MAX_RECORD);
             let first = match tokio::time::timeout(ATTACH_WAIT, lines.next_line()).await {
                 Ok(Ok(Some(line))) => Some(line),
-                Ok(_) => None,
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    unreadable(&mut write, &error).await;
+                    None
+                }
                 Err(_) => Some(String::new()),
             };
             let command = first.as_deref().and_then(|line| serde_json::from_str::<Value>(line).ok());
@@ -454,7 +471,7 @@ where
             }
         }
         Purpose::Notice => {
-            let line = tokio::time::timeout(FIRST_WAIT, nypi_node::link::read_line(&mut read, 4096)).await;
+            let line = tokio::time::timeout(FIRST_WAIT, nypi_node::lines::read_line(&mut read, NOTICE_BYTES)).await;
             if let Ok(Ok(Some(line))) = line {
                 let text: Value = serde_json::from_str(&line).unwrap_or_default();
                 if let Some(text) = text["text"].as_str() {

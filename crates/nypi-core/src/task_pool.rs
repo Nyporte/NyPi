@@ -363,9 +363,31 @@ impl TaskPool {
         }
         // The brief carries the conversation as it was said, secrets and all (decision D133).
         let note = crate::shared::live_scrubber(&self.0.own.paths().home).scrub(&brief.brief_note(task));
-        vault.write(&format!("{path}/brief.md"), &note, nypi_vault::vault::WriteMode::Replace).ok()?;
-        vault.write(&format!("{path}/findings.md"), FINDINGS_START, nypi_vault::vault::WriteMode::Replace).ok()?;
+        for (name, text) in [("brief.md", note.as_str()), ("findings.md", FINDINGS_START)] {
+            if vault.write(&format!("{path}/{name}"), text, nypi_vault::vault::WriteMode::Replace).is_err() {
+                self.unprovision(&path, task);
+                return None;
+            }
+        }
         Some(path)
+    }
+
+    /// Take back the workspace `provision` made for `task`, whose start then failed. Only the two
+    /// notes written there go, while they are still what was written, and the folder only when
+    /// nothing else is in it: whatever anyone put there meanwhile stays.
+    fn unprovision(&self, workspace: &str, task: &TaskId) {
+        let Some(vault) = &self.0.vault else { return };
+        let Ok(folder) = vault.vault().resolve(workspace) else { return };
+        let of_task = format!("\ntask: {task}\n");
+        let written = |name: &str, ours: &dyn Fn(&str) -> bool| {
+            let path = folder.join(name);
+            if std::fs::read_to_string(&path).is_ok_and(|text| ours(&text)) {
+                let _ = std::fs::remove_file(&path);
+            }
+        };
+        written("brief.md", &|text| text.contains(&of_task));
+        written("findings.md", &|text| text == FINDINGS_START);
+        let _ = std::fs::remove_dir(&folder);
     }
 
     /// Hand a task over, in a runtime of its own beside the conversation's; refused when
@@ -393,10 +415,6 @@ impl TaskPool {
             Some(name) => Some(self.specialist(name)?),
             None => None,
         };
-        // A workspace is the principal's choice (decision D105); without one stated, a brief
-        // that says what counts as done is worth one. A quick lookup leaves nothing in the vault.
-        let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
-        let workspace = if worth { self.provision(&brief, &task) } else { None };
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
         // An ACP agent is started and its session opened before the task is handed to it, so an
         // agent that cannot run leaves the task to NyPi's own worker before anything was done.
@@ -422,20 +440,35 @@ impl TaskPool {
                 }
             }
         }
-        let text = match &runner {
-            WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
-            _ => brief.for_worker_with(workspace.as_deref(), &prompts),
-        };
         let worker = match acp_worker {
             Some(worker) => worker,
             None => self.beside(&task, specialist.as_ref()).await?,
+        };
+        // A workspace is the principal's choice (decision D105); without one stated, a brief
+        // that says what counts as done is worth one. A quick lookup leaves nothing in the vault,
+        // and neither does a task nothing could carry out: it is made once a worker is there
+        // (decision D134).
+        let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
+        let workspace = if worth { self.provision(&brief, &task) } else { None };
+        let text = match &runner {
+            WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
+            _ => brief.for_worker_with(workspace.as_deref(), &prompts),
         };
         let request = self.request(&brief, task.clone(), workspace.clone(), 0);
         // The task is known before its run can settle (decision D131): its settlement takes the
         // same lock, so one that comes at once waits for the entry rather than finding none, and
         // the run is neither lost nor left holding a `tasks.maxConcurrent` slot for good.
         let mut runs = self.0.runs.lock().unwrap();
-        let pulse = worker.start_with(&text, source, cause, request)?;
+        let pulse = match worker.start_with(&text, source, cause, request) {
+            Ok(pulse) => pulse,
+            Err(error) => {
+                drop(runs);
+                if let Some(workspace) = &workspace {
+                    self.unprovision(workspace, &task);
+                }
+                return Err(error);
+            }
+        };
         let run = Run {
             runner: runner.clone(),
             brief,
@@ -610,6 +643,7 @@ impl TaskPool {
                     handing_over: own.handing_over.clone(),
                     harness_host: own.harness_host.clone(),
                     registry: own.registry.clone(),
+                    reflections: own.reflections.clone(),
                     session: crate::runtime::SessionMode::New,
                     model: options.model.clone().or(own.model.clone()),
                     ..options

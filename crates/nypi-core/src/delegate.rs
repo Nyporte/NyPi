@@ -56,6 +56,9 @@ pub struct DelegateTool {
     pub(crate) live_settings: Arc<crate::live_settings::LiveSettings>,
     pub(crate) harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
     pub(crate) handing_over: Arc<Mutex<crate::runtime::HandingOver>>,
+    /// The specialist's runtime goes with the call: its reflections are the delegating one's to
+    /// wait for and tell (decision D134).
+    pub(crate) reflections: crate::reflection::Reflections,
 }
 
 #[async_trait]
@@ -144,6 +147,7 @@ impl DelegateTool {
             live_settings: self.live_settings.clone(),
             harness_host: self.harness_host.clone(),
             handing_over: self.handing_over.lock().unwrap().clone(),
+            reflections: self.reflections.clone(),
         })
     }
 }
@@ -167,6 +171,7 @@ struct Work {
     live_settings: Arc<crate::live_settings::LiveSettings>,
     harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
     handing_over: crate::runtime::HandingOver,
+    reflections: crate::reflection::Reflections,
 }
 
 struct Report {
@@ -199,6 +204,7 @@ impl Work {
         options.live_settings = Some(self.live_settings.clone());
         options.harness_host = self.harness_host.clone();
         options.handing_over = Some(self.handing_over.clone());
+        options.reflections = Some(self.reflections.clone());
         let mut runtime = Runtime::new(options)?;
         runtime.set_task_owner(&specialist.name);
         runtime.set_channel("delegate");

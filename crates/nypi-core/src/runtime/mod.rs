@@ -39,6 +39,7 @@ use crate::session::SessionStore;
 use crate::skills::{Skill, default_skill_dirs, load_skills};
 use crate::status::{self, RunStatus};
 
+mod active;
 mod assembly;
 mod compactor;
 mod controls;
@@ -163,6 +164,10 @@ pub struct RuntimeOptions {
     /// The model catalog of the runtime this one is made beside (`beside`), read instead of
     /// loading one; loaded from the built-in catalog and `models.json` when None.
     pub registry: Option<ModelRegistry>,
+    /// The reflections of the runtime this one is made beside (`beside`): what is learned from this
+    /// one's tasks is waited for and told there, since this one goes as soon as its task has been
+    /// reviewed (decision D134). A list of its own when None.
+    pub reflections: Option<crate::reflection::Reflections>,
     /// Made by `beside`: the runtime of one pool task, working beside the conversation's. The
     /// user does not talk to it, so it keeps no portrait of them.
     pub beside: bool,
@@ -369,8 +374,8 @@ pub struct Runtime {
     shared_handover: Arc<Mutex<HandingOver>>,
     /// The session's tool result references.
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
-    /// Reflections running in the background; each yields a summary when it saved something.
-    reflections: Vec<tokio::task::JoinHandle<Option<String>>>,
+    /// Reflections running in the background, with those of the runtimes made beside this one.
+    reflections: crate::reflection::Reflections,
     /// Attaches relevant memories to prompts; present when the memory tool is on.
     valve: Option<crate::valve::MemoryValve>,
     /// Learns the user portrait from what they say; the agent the user talks to only.
@@ -379,6 +384,8 @@ pub struct Runtime {
     prompt_parts: crate::prompt::PromptParts,
     /// Retries of the reply that keeps failing (crate::retry).
     retry: RetryState,
+    /// What the run under way changed of this runtime, put back when it ends or is dropped.
+    changed: RunChanges,
     /// The current request's settings for the turn hook (`TurnPreparation`).
     turn_run: Arc<Mutex<Option<TurnSettings>>>,
     /// Set when the run was stopped for making no progress (`stuckMinutes`): how long it was quiet.
@@ -501,6 +508,7 @@ impl Runtime {
             handing_over: Some(self.handing_over.clone()),
             engine: Engine::Model,
             registry: Some(self.registry.clone()),
+            reflections: Some(self.reflections.clone()),
             beside: true,
             ..self.made_from.clone()
         }
@@ -685,8 +693,9 @@ impl Runtime {
         changes
     }
 
-    /// Put back what `apply_run` changed for the run that ended.
-    fn restore_run(&mut self, changes: RunChanges) {
+    /// Put back what `apply_run` changed for the run that is over.
+    fn restore_run(&mut self) {
+        let changes = std::mem::take(&mut self.changed);
         if let Some(before) = changes.thinking {
             self.agent.config.thinking = before;
         }
@@ -735,6 +744,8 @@ impl Runtime {
     /// The approval mode, env files, MCP servers, the sandbox, channels, the hub, the board,
     /// and command tools are the hub's own and are never read from a device.
     fn apply_trusted_settings(&mut self, trusted: &serde_json::Value) -> PlaceBase {
+        // Its numbers within the bounds a folder here is held to as well (decision D134).
+        let trusted = &crate::config::bounded_project(trusted.clone());
         let base = PlaceBase {
             thinking: self.agent.config.thinking,
             compaction: self.settings.compaction.clone(),

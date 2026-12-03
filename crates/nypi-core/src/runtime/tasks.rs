@@ -300,8 +300,9 @@ impl Runtime {
             focus,
             ..Default::default()
         };
-        let scope = self.begin_run(request, &record.prompt);
-        let pulse = self.bus.publish(
+        let (mut run, scope) = super::active::ActiveRun::begin(self, request, &record.prompt);
+        run.of_task(Some(id.clone()));
+        let pulse = run.bus.publish(
             PulseSource::module("ledger"),
             record.pulse.clone(),
             PulsePayload::Delegated {
@@ -309,20 +310,19 @@ impl Runtime {
                 text: format!("resume {id} (attempt {}): {}", record.attempts + 1, record.goal),
             },
         );
-        self.inspector.record("harness", json!({ "taskResumed": id, "attempt": record.attempts + 1 }));
-        *self.task.lock().unwrap() = Some(id.clone());
-        self.report_task(Some(crate::board_link::LinkTask {
+        run.inspector.record("harness", json!({ "taskResumed": id, "attempt": record.attempts + 1 }));
+        *run.task.lock().unwrap() = Some(id.clone());
+        run.report_task(Some(crate::board_link::LinkTask {
             id: id.0.clone(),
             title: record.title(),
             pulse: Some(pulse.0.clone()),
             activation: record.spawned_by_activation.clone(),
             trace_id: record.trace_id.clone(),
         }));
-        self.inspector.set_cause(Some(pulse.clone()));
-        let outcome = self.continue_interrupted(&record, &pulse, &scope, sink).await;
-        self.inspector.set_cause(None);
-        let outcome = self.end_task(Some(id.clone()), outcome, sink);
-        self.end_run();
+        run.inspector.set_cause(Some(pulse.clone()));
+        let outcome = run.continue_interrupted(&record, &pulse, &scope, sink).await;
+        let outcome = run.settle(outcome, sink);
+        drop(run);
         if let Ok(outcome) = &outcome {
             self.reflect_on(&record.prompt, outcome);
         }
@@ -418,8 +418,8 @@ impl Runtime {
 
 /// How an ACP session is opened on `node` (decision D110): the node starts the harness by its own
 /// settings, and its lines become the connection the agent's client speaks over. The Fabric
-/// session, when there is one, answers the requests of the endpoint the node serves; it ends with
-/// the connection. What the harness last wrote reaches the client as its stderr.
+/// session, when there is one, answers the requests of the endpoint the node serves until the
+/// connection ends.
 fn node_connector(
     node: Arc<dyn nypi_node::NodeLink>,
     agent: &str,
@@ -442,67 +442,24 @@ fn node_connector(
         let (node, fabric) = (node.clone(), fabric.clone());
         Box::pin(async move {
             let session = node.open_acp(request).await?;
-            Ok(bridge(session, fabric))
+            Ok(connection_of(session, fabric))
         })
     })
 }
 
-/// The connection an `AcpClient` speaks over, made of a node's session.
-fn bridge(
+/// The connection an `AcpClient` speaks over, made of a node's session: its lines as they are
+/// (decision D134), with the Fabric session answering the endpoint's requests beside it.
+fn connection_of(
     mut session: nypi_node::NodeAcpSession,
     fabric: Option<Arc<crate::fabric::FabricSession>>,
 ) -> crate::acp::AcpConnection {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let (ours, theirs) = tokio::io::duplex(1 << 20);
-    let (err_ours, err_theirs) = tokio::io::duplex(1 << 14);
-    let mcp_servers = session.mcp_server.iter().map(nypi_node::proto::McpServerConfig::to_value).collect();
-    let serving = fabric.as_ref().map(|fabric| {
+    let serving = fabric.map(|fabric| {
         let requests = std::mem::replace(&mut session.rx_fabric, tokio::sync::mpsc::unbounded_channel().1);
-        // This connection's own: a later connection of the same session is served afresh.
+        // This connection's own: a later connection of the same session is served afresh, and
+        // the calls of this one still under way are withdrawn when it ends.
         let conn = tokio_util::sync::CancellationToken::new();
-        let serving = fabric.clone().serve(requests, session.tx_fabric.clone(), conn.clone());
-        (serving, conn)
+        let serving = fabric.serve(requests, session.tx_fabric.clone(), conn.clone());
+        (conn.drop_guard(), tokio_util::task::AbortOnDropHandle::new(serving))
     });
-    tokio::spawn(async move {
-        let (their_read, mut their_write) = tokio::io::split(theirs);
-        let mut err_write = err_theirs;
-        let mut from_client = tokio::io::BufReader::new(their_read).lines();
-        loop {
-            tokio::select! {
-                line = from_client.next_line() => match line {
-                    Ok(Some(line)) => { let _ = session.tx_lines.send(line); }
-                    // The client let go: the session ends.
-                    _ => break,
-                },
-                said = session.rx_lines.recv() => match said {
-                    Some(nypi_node::AcpIncoming::Line(line)) => {
-                        if their_write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(nypi_node::AcpIncoming::Closed { reason, stderr_tail }) => {
-                        let why = [reason, stderr_tail].into_iter().flatten().collect::<Vec<_>>().join("\n");
-                        let _ = err_write.write_all(format!("{why}\n").as_bytes()).await;
-                        break;
-                    }
-                    None => break,
-                },
-            }
-        }
-        if let Some((serving, conn)) = serving {
-            // Calls of this connection still under way are withdrawn; the session lives on.
-            conn.cancel();
-            serving.abort();
-        }
-        drop(fabric);
-        drop(session);
-    });
-    let (reader, writer) = tokio::io::split(ours);
-    crate::acp::AcpConnection {
-        reader: Box::new(reader),
-        writer: Box::new(writer),
-        child: None,
-        stderr: Some(Box::new(err_ours)),
-        mcp_servers,
-    }
+    crate::acp::AcpConnection::of_session(session, serving)
 }

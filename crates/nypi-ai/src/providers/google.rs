@@ -14,7 +14,7 @@ use crate::event::{EventSender, MessageBuilder};
 use crate::models::{Model, ThinkingLevel};
 use crate::provider::{StreamOptions, post_json};
 use crate::providers::common::{self, Ended, Next, safe_tool_id};
-use crate::types::{ContentBlock, Context, Message, StopReason, text_of};
+use crate::types::{ContentBlock, Context, Message, StopReason, Usage, text_of};
 
 /// Makes generated tool call ids unique within the process, as Pi's counter does.
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -109,13 +109,14 @@ impl StreamState {
             self.finish_reason = Some(reason.to_string());
         }
         if let Some(usage) = chunk.get("usageMetadata").filter(|u| u.is_object()) {
-            let cached = usage["cachedContentTokenCount"].as_u64().unwrap_or(0);
-            let out = builder.usage_mut();
-            out.input = usage["promptTokenCount"].as_u64().unwrap_or(0).saturating_sub(cached);
-            out.output =
-                usage["candidatesTokenCount"].as_u64().unwrap_or(0) + usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
-            out.cache_read = cached;
-            out.total_tokens = usage["totalTokenCount"].as_u64().unwrap_or(0);
+            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+            *builder.usage_mut() = Usage::from_inclusive_prompt(
+                count("promptTokenCount"),
+                count("candidatesTokenCount").saturating_add(count("thoughtsTokenCount")),
+                count("cachedContentTokenCount"),
+                0,
+                usage["totalTokenCount"].as_u64(),
+            );
         }
     }
 
@@ -672,11 +673,11 @@ mod tests {
         assert_eq!(contents.len(), 3);
         let parts = &contents[1]["parts"];
         assert_eq!(parts[0], json!({ "text": "", "thoughtSignature": "c2ln" }));
-        assert_eq!(parts[1]["functionCall"]["id"], "call_1");
+        assert_eq!(parts[1]["functionCall"]["id"], safe_tool_id("call|1"));
         assert_eq!(parts[1]["thoughtSignature"], "AAAA");
         assert!(parts[2].get("thoughtSignature").is_none(), "invalid signature dropped");
         assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2, "responses share one user turn");
-        assert_eq!(contents[2]["parts"][1]["functionResponse"]["id"], "call_2");
+        assert_eq!(contents[2]["parts"][1]["functionResponse"]["id"], safe_tool_id("call|2"));
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "sys");
         assert_eq!(
             body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["mode"],

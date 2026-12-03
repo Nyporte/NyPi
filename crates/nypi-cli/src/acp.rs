@@ -89,7 +89,7 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
     println!("Checking {name} ({}){}", profile.binary, if full { ", with a refused write" } else { "" });
     let fabric = settings.tasks.fabric.enabled.then_some(profile.mcp_transport);
     let lines =
-        nypi_core::acp_worker::check(&name, launch, std::sync::Arc::new(nypi_core::acp::spawn), full, fabric).await;
+        nypi_core::acp_worker::check(&name, launch, std::sync::Arc::new(nypi_core::acp::connect), full, fabric).await;
     let _ = std::fs::remove_dir_all(&folder);
     let mut failed = 0;
     for line in &lines {

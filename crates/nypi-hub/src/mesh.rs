@@ -9,12 +9,26 @@ use nypi_mesh::MeshSettings;
 use nypi_mesh::reach::ReadSettings;
 use nypi_mesh::relay::RelayConfig;
 
+/// What stays this computer's own when it becomes the hub (decision D134): whether tools run in its
+/// sandbox and with which variables, the relay it runs, how its program is updated, the programs of
+/// the coding agents on it, and the port its router forwards. All else of the user's (approvals,
+/// trusted credentials, channels, the board, the fabric, the default runner) comes with the hub's
+/// state. `envFiles` are put together in `state::promote`.
+const MACHINE_SETTINGS: &[&str] = &["sandbox", "relay", "update", "tasks.agy", "tasks.acpAgents", "hub.publicAddress"];
+
+/// Where this computer's own value goes first, and the hub's stands when it has none: the entry as
+/// it is reached from here, the folder to work in, and the addresses to listen on (dropped, a hub
+/// the user had open no port would open the default one).
+const MACHINE_SETTINGS_FIRST: &[&str] = &["entry", "hub.cwd", "hub.listen"];
+
 /// What the mesh uses of `settings`.
 pub fn settings(settings: &Settings) -> MeshSettings {
     MeshSettings {
         entry: settings.entry(),
         env_files: settings.env_files.clone(),
         force_after_seconds: settings.hub.force_after_seconds,
+        machine_settings: MACHINE_SETTINGS,
+        machine_settings_first: MACHINE_SETTINGS_FIRST,
     }
 }
 
@@ -58,5 +72,19 @@ mod tests {
         let own = Settings { env_files: vec!["~/work.env".into()], hub, ..Default::default() };
         let mesh = super::settings(&own);
         assert_eq!((mesh.env_files, mesh.force_after_seconds), (vec!["~/work.env".to_string()], 30));
+    }
+
+    /// What stays with a machine that becomes the hub names real settings, each in one list, and
+    /// never what is the user's wherever the hub is.
+    #[test]
+    fn what_stays_with_a_machine_are_settings_and_not_the_users_own() {
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        for path in MACHINE_SETTINGS.iter().chain(MACHINE_SETTINGS_FIRST) {
+            assert!(path.split('.').try_fold(&defaults, |node, part| node.get(part)).is_some(), "{path} is a setting");
+            for carried in ["approval", "channels", "notify", "board", "tasks.fabric", "tasks.defaultRunner"] {
+                assert!(!carried.starts_with(path) && !path.starts_with(carried), "{path} and {carried}");
+            }
+        }
+        assert!(MACHINE_SETTINGS.iter().all(|path| !MACHINE_SETTINGS_FIRST.contains(path)));
     }
 }

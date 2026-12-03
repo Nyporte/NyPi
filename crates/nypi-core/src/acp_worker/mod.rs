@@ -1,0 +1,714 @@
+//! A task carried out by a coding agent that speaks the Agent Client Protocol (decision D109):
+//! the Antigravity CLI (`agy acp`) by default, or any agent the user sets up under
+//! `tasks.acpAgents`. It is a runtime's driver (decision D129): it takes the run's prompts, drives
+//! the agent's handle (steering, follow-ups, the run's abort scope, `interrupt_tool`), and reports
+//! what happens as the in-process loop's events and messages, so the task is NyPi's in every
+//! other way: its ledger record and session file, the `[tN]` reference each tool result gets, the
+//! evidence manifest the Principal reviews by, the board's live card, steering, stopping, and a
+//! send-back that goes on in the same agent session. The run's observers (the Inspector's
+//! scrubbing, the ledger's record, the citations) follow its calls; its gate does not, since the
+//! agent's own questions already went through the Inspector (`ask`).
+//!
+//! The agent holds its own model, context, and tools. NyPi keeps it safe in three places:
+//! - The operating system: the agent and everything it starts run inside NyPi's tool sandbox,
+//!   which keeps them from what `Protected` names whatever the agent decides to ask about. (An
+//!   agent may run commands it judges safe without asking; agy does.)
+//! - Its questions: each `session/request_permission` goes through the Inspector, the guard
+//!   first, then the approval reviewer, then the user, with the same timeout as NyPi's own calls.
+//!   An approval is always for this call only, never "always".
+//! - What it reports: a call the guard would refuse that ran without asking stops the task.
+//!
+//! Only the protocol's standard fields are relied on (a tool call's `kind`, `title`, `content`,
+//! `locations`, `rawInput`, `rawOutput`, and the `stopReason` and `usage` of a prompt), so a new
+//! version of an agent works as long as it speaks ACP. What starts it is settings.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nypi_agent::{Agent, AgentEvent, AgentHandle, EventSink, RunScope, ToolObserver, ToolOutput};
+use nypi_ai::{Message, StopReason, ToolCall};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::acp::{AcpClient, AcpConnector, AcpLaunch, Incoming};
+use crate::guardian::{ApprovalOrigin, ExternalApprovalRequest};
+use crate::inspector::{Alert, AlertLevel, ExternalDecision, Inspector};
+use crate::ledger::TaskId;
+
+mod check;
+mod launch;
+mod translate;
+
+pub use check::{CheckLine, check};
+pub use launch::{LaunchInputs, launch, resolve_binary};
+pub(crate) use translate::ARGUMENTS_DETAIL;
+use translate::{
+    AcpTurn, ToolRun, Translate, arguments_of, chunk_text, finish_failed, locations_of, output_text, summary_of,
+    tool_name, usage_of,
+};
+
+/// The protocol version spoken.
+pub const PROTOCOL_VERSION: u64 = 1;
+/// How long an agent may take to end a prompt after it was asked to cancel it.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// What a runtime needs to run its turns in an ACP agent.
+pub struct AcpWorkerSetup {
+    pub agent: String,
+    pub launch: AcpLaunch,
+    pub connector: AcpConnector,
+    pub startup_timeout: Duration,
+    pub inspector: Arc<Inspector>,
+    /// The runtime's task in the ledger, for the approval requests' origin.
+    pub task: Arc<Mutex<Option<TaskId>>>,
+    pub home: PathBuf,
+    /// Where the agent runs when that is another device than the hub's (decision D110): its own
+    /// actions are judged against that device's home and folder.
+    pub target: Option<crate::place::CallTarget>,
+    /// The MCP servers given in `session/new`: the task's Fabric server, when there is one.
+    pub mcp_servers: Vec<Value>,
+    /// The Fabric server's name, a fresh nonce per session (`nypi_<hex>`): a permission request
+    /// for one of its tools is answered at once, since the hub's Fabric gate judges the call itself.
+    pub fabric_server_name: Option<String>,
+    /// The Fabric calls the hub carried out, for the evidence of calls the agent reports bare.
+    pub fabric_log: Option<crate::fabric::FabricCallLog>,
+    /// What the agent's brief says of the fabric (`worker-acp-fabric`), when it has one.
+    pub fabric_note: Option<String>,
+    /// The task's Fabric session: each prompt is a turn of it, and stopping or interrupting the
+    /// turn withdraws its calls (decision D111).
+    pub fabric_session: Option<Arc<crate::fabric::FabricSession>>,
+}
+
+/// An agent session that lives as long as the runtime, so a task sent back goes on where it
+/// stopped.
+struct Live {
+    client: Arc<AcpClient>,
+    id: String,
+    incoming: mpsc::UnboundedReceiver<Incoming>,
+}
+
+pub struct AcpWorker {
+    setup: AcpWorkerSetup,
+    live: tokio::sync::Mutex<Option<Live>>,
+    /// The model the agent named for its session, for the board and the session file.
+    model: Mutex<String>,
+    scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+}
+
+impl AcpWorker {
+    pub fn new(setup: AcpWorkerSetup) -> AcpWorker {
+        let scrubber = crate::shared::live_scrubber(&setup.home);
+        let model = Mutex::new(setup.agent.clone());
+        AcpWorker { setup, live: tokio::sync::Mutex::new(None), model, scrubber }
+    }
+
+    pub fn agent(&self) -> &str {
+        &self.setup.agent
+    }
+
+    /// What the agent's brief says of the task's fabric.
+    pub fn fabric_note(&self) -> Option<&str> {
+        self.setup.fabric_note.as_deref()
+    }
+
+    /// The agent's model as it named it, else the agent's name.
+    pub fn model(&self) -> String {
+        self.model.lock().unwrap().clone()
+    }
+
+    /// Start the agent and open its session, unless that is done; bounded by the startup
+    /// timeout. The error says why, for the user and for a fallback to NyPi's own worker.
+    pub async fn connect(&self) -> Result<(), String> {
+        let mut live = self.live.lock().await;
+        if live.as_ref().is_some_and(|live| live.client.is_alive()) {
+            return Ok(());
+        }
+        *live = None;
+        let opened = tokio::time::timeout(self.setup.startup_timeout, self.open()).await.unwrap_or_else(|_| {
+            Err(format!("{} did not start within {} s", self.setup.agent, self.setup.startup_timeout.as_secs()))
+        })?;
+        *live = Some(opened);
+        Ok(())
+    }
+
+    async fn open(&self) -> Result<Live, String> {
+        let connection = (self.setup.connector)(self.setup.launch.clone()).await?;
+        // The servers the setup names, and the ones the connection brought (the task's Fabric
+        // server, served by the agent's node).
+        let mut mcp_servers = self.setup.mcp_servers.clone();
+        mcp_servers.extend(connection.mcp_servers.iter().cloned());
+        let (client, incoming) = AcpClient::start(connection);
+        let client = Arc::new(client);
+        let init = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    // NyPi offers no file system or terminal of its own: the agent uses its
+                    // own tools, inside NyPi's sandbox.
+                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                    "clientInfo": { "name": "nypi", "version": env!("CARGO_PKG_VERSION") },
+                }),
+            )
+            .await
+            .map_err(|error| format!("{} did not start its protocol: {error}", self.setup.agent))?;
+        let version = init["protocolVersion"].as_u64().unwrap_or(0);
+        if version != PROTOCOL_VERSION {
+            return Err(format!(
+                "{} speaks ACP version {version}; NyPi speaks version {PROTOCOL_VERSION}",
+                self.setup.agent
+            ));
+        }
+        let session = client
+            .request(
+                "session/new",
+                json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers }),
+            )
+            .await
+            .map_err(|error| format!("{} could not open a session: {error}", self.setup.agent))?;
+        let id = session["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("{} opened a session without an id", self.setup.agent))?
+            .to_string();
+        let model = session["models"]["currentModelId"]
+            .as_str()
+            .or_else(|| {
+                session["configOptions"].as_array().and_then(|options| {
+                    options
+                        .iter()
+                        .find(|option| option["category"] == "model")
+                        .and_then(|option| option["currentValue"].as_str())
+                })
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| self.setup.agent.clone());
+        *self.model.lock().unwrap() = model;
+        Ok(Live { client, id, incoming })
+    }
+
+    fn origin(&self) -> ApprovalOrigin {
+        let task = self.setup.task.lock().unwrap().as_ref().map(|task| task.0.clone()).unwrap_or_default();
+        let device = self.setup.target.as_ref().and_then(|target| target.device.clone());
+        ApprovalOrigin::Acp { agent: self.setup.agent.clone(), task_id: task, device }
+    }
+}
+
+/// How one prompt ended.
+enum Ended {
+    /// The connection was gone before anything came back on it (the harness had ended between
+    /// turns): the prompt may be sent again on a new session (decision D111). Carries why, scrubbed.
+    Lost(String),
+    /// The agent did not end its turn when told to stop: the session is let go.
+    Unresponsive,
+    /// The agent finished its turn, or stopped at the user's request.
+    Done,
+    /// A tool call was cut short to take up a steer: the run goes on with it.
+    Interrupted,
+    /// The run is over: aborted, failed, or stopped for a refused call.
+    Over,
+}
+
+/// One run: its transcript, what stops it, the handle it answers to, and who follows its calls.
+struct Run<'a> {
+    turn: AcpTurn<'a>,
+    cancel: &'a CancellationToken,
+    handle: &'a AgentHandle,
+    observers: Vec<Arc<dyn ToolObserver>>,
+}
+
+/// The handle says a run is under way until this is dropped, however the run ends.
+struct Running<'a>(&'a AgentHandle);
+
+impl<'a> Running<'a> {
+    fn begin(handle: &'a AgentHandle) -> Running<'a> {
+        handle.set_running(true);
+        Running(handle)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set_running(false);
+    }
+}
+
+/// The calls open at once, as `interrupt_tool` reaches them: one token for all of them (decision
+/// D129), so a second never replaces the first's. Dropped with calls open, it cancels them.
+struct OpenCalls<'a> {
+    handle: &'a AgentHandle,
+    token: Option<CancellationToken>,
+}
+
+impl OpenCalls<'_> {
+    fn end(&mut self) {
+        self.handle.end_tools();
+        self.token = None;
+    }
+}
+
+impl Drop for OpenCalls<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = &self.token {
+            token.cancel();
+        }
+        self.handle.end_tools();
+    }
+}
+
+/// What a prompt holds open beyond itself: the questions it put to the user and its calls through
+/// the fabric. Both are withdrawn when it is stopped, and when it ends in any way.
+struct Outstanding<'a> {
+    questions: CancellationToken,
+    fabric: Option<&'a crate::fabric::FabricSession>,
+}
+
+impl<'a> Outstanding<'a> {
+    fn begin(fabric: Option<&'a crate::fabric::FabricSession>) -> Outstanding<'a> {
+        if let Some(fabric) = fabric {
+            fabric.begin_turn();
+        }
+        Outstanding { questions: CancellationToken::new(), fabric }
+    }
+
+    fn withdraw(&self) {
+        self.questions.cancel();
+        if let Some(fabric) = self.fabric {
+            fabric.cancel_turn();
+        }
+    }
+}
+
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+impl AcpWorker {
+    /// Carry out `prompts` and anything steered or queued as a follow-up meanwhile, within
+    /// `scope`, on `agent`'s transcript and handle. Returns every message the run added. Dropped
+    /// half way, it leaves the handle free, its questions and fabric calls withdrawn, and the
+    /// agent's session let go (decision D134).
+    pub async fn run(
+        &self,
+        agent: &mut Agent,
+        prompts: Vec<Message>,
+        scope: &RunScope,
+        sink: &EventSink,
+    ) -> Vec<Message> {
+        let (handle, observers) = (agent.handle(), agent.config.observers.clone());
+        let running = Running::begin(&handle);
+        let turn = AcpTurn { messages: &mut agent.messages, new_messages: Vec::new(), sink, turn_open: false };
+        let mut run = Run { turn, cancel: &scope.cancel, handle: &handle, observers };
+        run.turn.emit(AgentEvent::AgentStart);
+        run.turn.open_turn();
+        for message in prompts {
+            run.turn.append(message);
+        }
+        self.drive(&mut run).await;
+        let new_messages = std::mem::take(&mut run.turn.new_messages);
+        drop(running);
+        let _ = sink.send(AgentEvent::AgentEnd { new_messages: new_messages.clone() });
+        new_messages
+    }
+
+    async fn drive(&self, run: &mut Run<'_>) {
+        // The prompts are the user messages the run began with. A run continued with none (a
+        // retry, a resume) sends the transcript's last prompt again: the agent holds the rest.
+        let mut text = prompt_text(&run.turn.new_messages);
+        if text.trim().is_empty() {
+            text = last_prompt(run.turn.messages);
+        }
+        if let Err(error) = self.connect().await {
+            self.setup.inspector.alert(Alert::new(AlertLevel::Error, error.clone()));
+            finish_failed(&mut run.turn, &self.model(), &error);
+            return;
+        }
+        let mut live = self.live.lock().await;
+        let mut reopened = false;
+        while !text.trim().is_empty() {
+            // Taken out while a prompt is under way, and put back once it has ended: a run dropped
+            // half way lets the session go, rather than leave it working on what nobody follows,
+            // with the rest of that prompt waiting to be read as the next one's.
+            let Some(mut session) = live.take() else { break };
+            let ended = self.prompt(&mut session, &text, run).await;
+            if let Ended::Lost(why) = &ended {
+                // Its harness ended since the last turn: once, a new session takes the prompt.
+                drop(session);
+                let opened = match reopened {
+                    true => Err(why.clone()),
+                    false => tokio::time::timeout(self.setup.startup_timeout, self.open())
+                        .await
+                        .unwrap_or_else(|_| Err(format!("{} did not start again in time", self.setup.agent))),
+                };
+                reopened = true;
+                match opened {
+                    Ok(session) => {
+                        *live = Some(session);
+                        continue;
+                    }
+                    Err(error) => {
+                        finish_failed(&mut run.turn, &self.model(), &error);
+                        break;
+                    }
+                }
+            }
+            if matches!(ended, Ended::Over | Ended::Unresponsive) {
+                if matches!(ended, Ended::Over) && session.client.is_alive() {
+                    *live = Some(session);
+                }
+                break;
+            }
+            *live = Some(session);
+            // What was steered meanwhile goes next, then what was queued to follow.
+            let mut next = run.handle.steering.drain();
+            if next.is_empty() && matches!(ended, Ended::Done) {
+                next = run.handle.follow_up.drain();
+            }
+            text = next.iter().map(message_text).collect::<Vec<_>>().join("\n\n");
+            for message in next {
+                run.turn.append(message);
+            }
+            if run.cancel.is_cancelled() {
+                break;
+            }
+        }
+    }
+
+    /// Send one prompt and follow what the agent does until it answers.
+    async fn prompt(&self, session: &mut Live, text: &str, run: &mut Run<'_>) -> Ended {
+        let client = session.client.clone();
+        let id = session.id.clone();
+        let outstanding = Outstanding::begin(self.setup.fabric_session.as_deref());
+        let params = json!({ "sessionId": id, "prompt": [{ "type": "text", "text": text }] });
+        let mut answer = {
+            let client = client.clone();
+            AbortOnDropHandle::new(tokio::spawn(async move { client.request("session/prompt", params).await }))
+        };
+        let mut tr = Translate::new(&self.model(), &self.setup.agent)
+            .with_fabric(self.setup.fabric_server_name.as_deref(), self.setup.fabric_log.as_ref());
+        let mut calls = OpenCalls { handle: run.handle, token: None };
+        let mut asked: HashSet<String> = HashSet::new();
+        let mut cancel_sent: Option<Instant> = None;
+        let mut interrupted = false;
+        let mut refused: Option<String> = None;
+        let mut unresponsive = false;
+        // Whether anything came back on the connection, and whether it was found gone.
+        let (mut heard, mut lost) = (false, false);
+        // Ask the agent to stop. Nothing the stopped prompt asked or started through the fabric
+        // goes on while the agent winds down.
+        let stop = || {
+            client.notify("session/cancel", json!({ "sessionId": id }));
+            outstanding.withdraw();
+            Some(Instant::now())
+        };
+        let result = loop {
+            let tool = calls.token.clone();
+            let deadline = cancel_sent.map(|at| tokio::time::Instant::from_std(at + CANCEL_GRACE));
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled(), if cancel_sent.is_none() => cancel_sent = stop(),
+                _ = async { match &tool { Some(token) => token.cancelled().await, None => std::future::pending().await } },
+                    if cancel_sent.is_none() =>
+                {
+                    // `interrupt_tool`: cut the call short and take up what was steered.
+                    interrupted = true;
+                    cancel_sent = stop();
+                }
+                _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                    unresponsive = true;
+                    break Err(format!("{} did not stop within {} s of being asked to", self.setup.agent, CANCEL_GRACE.as_secs()));
+                }
+                done = &mut answer => {
+                    let task_lost = done.is_err();
+                    let done = done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
+                    // An error from a live agent (sign-in, quota, bad params) is its answer, not a
+                    // lost connection: sending it again on a new session would not change it.
+                    lost = task_lost || (done.is_err() && !client.is_alive());
+                    break done;
+                }
+                incoming = session.incoming.recv() => {
+                    let Some(incoming) = incoming else {
+                        // Closed only after every request on it was answered: with why it ended, or
+                        // with the agent's last word when it answered first.
+                        lost = true;
+                        break (&mut answer).await.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
+                    };
+                    heard = true;
+                    match incoming {
+                        Incoming::Notification { method, params } if method == "session/update" => {
+                            let why = self.update(&mut tr, &params["update"], run, &mut calls, &asked).await;
+                            if why.is_some() && refused.is_none() {
+                                refused = why;
+                                cancel_sent = stop();
+                            }
+                        }
+                        Incoming::Notification { .. } => {}
+                        Incoming::Request { id: request, method, params } if method == "session/request_permission" => {
+                            if let Some(call) = params["toolCall"]["toolCallId"].as_str() {
+                                asked.insert(call.to_string());
+                            }
+                            self.ask(&client, request, params, outstanding.questions.clone());
+                        }
+                        Incoming::Request { id: request, method, .. } => refuse_method(&client, request, &method),
+                    }
+                }
+            }
+        };
+        // What was sent before the answer and not read yet. A call the guard refuses counts here
+        // as it does during the prompt (decision D134).
+        while let Ok(incoming) = session.incoming.try_recv() {
+            match incoming {
+                Incoming::Notification { method, params } if method == "session/update" => {
+                    heard = true;
+                    let why = self.update(&mut tr, &params["update"], run, &mut calls, &asked).await;
+                    refused = refused.or(why);
+                }
+                Incoming::Notification { .. } => {}
+                // The prompt it belongs to is over: nobody is asked.
+                Incoming::Request { id: request, method, .. } if method == "session/request_permission" => {
+                    client.respond(request, json!({ "outcome": { "outcome": "cancelled" } }));
+                }
+                Incoming::Request { id: request, method, .. } => refuse_method(&client, request, &method),
+            }
+        }
+        // The turn is over: nothing it asked, or started through the fabric, goes on.
+        drop(outstanding);
+        // Calls the prompt ended without finishing are recorded as aborted, so every call has its
+        // result, and the observers see each one end, as they saw it start.
+        while let Some((id, tool)) = tr.take_open() {
+            self.finish_call(&mut tr, run, &mut calls, &id, tool, ToolOutput::error("Operation aborted")).await;
+        }
+        drop(calls);
+        let aborted = run.cancel.is_cancelled();
+        let turn = &mut run.turn;
+        let over = if unresponsive { Ended::Unresponsive } else { Ended::Over };
+        let usage = result.as_ref().map(|answer| usage_of(&answer["usage"])).unwrap_or_default();
+        // However the agent went on to end, what it ran is what the user is told.
+        if let Some(why) = refused {
+            let message = format!("{} ran a call NyPi never allows ({why}); the task was stopped", self.setup.agent);
+            self.setup.inspector.alert(Alert::new(AlertLevel::Error, message.clone()));
+            tr.close(turn, StopReason::Error, Some(message), usage);
+            return over;
+        }
+        match result {
+            // Gone before a word came back: nothing of this prompt happened, and it may go again.
+            Err(error) if lost && !heard && !aborted && tr.is_untouched() => Ended::Lost(self.scrubber.scrub(&error)),
+            // Stopped by the user is how it ended, even when the agent was slow to stop.
+            Err(_) if aborted => {
+                tr.close(turn, StopReason::Aborted, None, usage);
+                over
+            }
+            Err(error) => {
+                let error = self.scrubber.scrub(&error);
+                tr.close(turn, StopReason::Error, Some(error), usage);
+                over
+            }
+            Ok(_) if interrupted && !aborted => {
+                tr.close(turn, StopReason::Aborted, None, usage);
+                Ended::Interrupted
+            }
+            Ok(answer) => {
+                let reason = match answer["stopReason"].as_str().unwrap_or("end_turn") {
+                    _ if aborted => StopReason::Aborted,
+                    "cancelled" => StopReason::Aborted,
+                    "max_tokens" | "max_turn_requests" => StopReason::Length,
+                    _ => StopReason::Stop,
+                };
+                tr.close(turn, reason, None, usage);
+                if reason == StopReason::Aborted { Ended::Over } else { Ended::Done }
+            }
+        }
+    }
+
+    /// Put one `session/request_permission` to the Inspector, answering when it decides; a
+    /// prompt that ends first cancels the question.
+    fn ask(&self, client: &Arc<AcpClient>, request: Value, params: Value, questions: CancellationToken) {
+        let call = &params["toolCall"];
+        let options = params["options"].as_array().cloned().unwrap_or_default();
+        let pick = |kind: &str| {
+            options
+                .iter()
+                .find(|option| option["kind"] == kind)
+                .and_then(|option| option["optionId"].as_str())
+                .map(str::to_string)
+        };
+        // Only ever this call: an "always" answer would let later calls past NyPi's gate.
+        let (allow, reject) = (pick("allow_once"), pick("reject_once"));
+        let kind = call["kind"].as_str().map(str::to_string);
+        let arguments = arguments_of(call);
+        let locations = locations_of(call);
+        let tool = tool_name(call);
+        // A tool of this session's own Fabric server: the hub's Fabric gate judges the call when
+        // it arrives (guard, reviewer, user), so asking here too would ask the user twice. Only
+        // the session's unguessable server name counts; any other name is judged as usual.
+        if let (Some(server), Some(allow)) = (self.setup.fabric_server_name.as_deref(), allow.as_ref())
+            && crate::fabric::fabric_tool(&tool, server).is_some()
+        {
+            client.respond(request, json!({ "outcome": { "outcome": "selected", "optionId": allow } }));
+            return;
+        }
+        let summary = self.scrubber.scrub(&summary_of(call, &tool, &arguments));
+        let what = kind.clone().unwrap_or_else(|| "tool".into());
+        let req = ExternalApprovalRequest {
+            origin: self.origin(),
+            call_id: call["toolCallId"].as_str().unwrap_or_default().to_string(),
+            tool,
+            kind,
+            summary,
+            arguments,
+            locations,
+            policy_reason: format!("{} asks before this {what} action", self.setup.agent),
+            cwd: self.setup.launch.cwd.clone(),
+            target: self.setup.target.clone(),
+        };
+        let (inspector, client) = (self.setup.inspector.clone(), client.clone());
+        tokio::spawn(async move {
+            let decision = tokio::select! {
+                decision = inspector.approve_external(req) => Some(decision),
+                _ = questions.cancelled() => None,
+            };
+            let outcome = match (decision, allow, reject) {
+                (Some(ExternalDecision::Approve), Some(allow), _) => {
+                    json!({ "outcome": "selected", "optionId": allow })
+                }
+                (Some(ExternalDecision::Deny(_)), _, Some(reject)) => {
+                    json!({ "outcome": "selected", "optionId": reject })
+                }
+                // No answer, or no option that says just that: the question is withdrawn.
+                _ => json!({ "outcome": "cancelled" }),
+            };
+            client.respond(request, json!({ "outcome": outcome }));
+        });
+    }
+
+    /// Whether a tool the agent names is one of this session's Fabric server's.
+    fn is_fabric(&self, name: &str) -> bool {
+        self.setup
+            .fabric_server_name
+            .as_deref()
+            .is_some_and(|server| crate::fabric::fabric_tool(name, server).is_some())
+    }
+
+    /// Follow one `session/update`. Returns why the run must stop, when a call the guard
+    /// refuses ran without asking.
+    async fn update(
+        &self,
+        tr: &mut Translate,
+        update: &Value,
+        run: &mut Run<'_>,
+        calls: &mut OpenCalls<'_>,
+        asked: &HashSet<String>,
+    ) -> Option<String> {
+        match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_thought_chunk" => tr.delta(&mut run.turn, true, &chunk_text(&update["content"])),
+            "agent_message_chunk" => tr.delta(&mut run.turn, false, &chunk_text(&update["content"])),
+            "tool_call" | "tool_call_update" => {
+                let id = update["toolCallId"].as_str()?;
+                if tr.tools.contains_key(id) {
+                    tr.refresh_tool(id, update, &self.scrubber);
+                } else {
+                    let call = tr.start_tool(&mut run.turn, id, update, &self.scrubber);
+                    calls.token = Some(run.handle.begin_tools(run.cancel));
+                    for observer in &run.observers {
+                        observer.started(&call, &call.arguments).await;
+                    }
+                }
+                let status = update["status"].as_str().unwrap_or_default();
+                if matches!(status, "completed" | "failed") {
+                    let (tool, output) = tr.end_tool(id, update, status == "failed", &self.scrubber)?;
+                    // A call that failed was carried out too, as far as it went.
+                    let refused = if asked.contains(id) || self.is_fabric(&tool.name) {
+                        None
+                    } else {
+                        let target = self.setup.target.as_ref();
+                        self.setup.inspector.refused_unasked_at(target, &tool.kind, &tool.arguments, &tool.locations)
+                    };
+                    self.finish_call(tr, run, calls, id, tool, output).await;
+                    return refused;
+                } else if let Some(partial) = output_text(update).filter(|text| !text.is_empty()) {
+                    tr.progress(&run.turn, id, &self.scrubber.scrub(&partial));
+                }
+            }
+            // Other updates (a plan, the commands it offers, usage, a title) change nothing here.
+            _ => {}
+        }
+        None
+    }
+
+    /// End one call: its result goes through the run's observers (the Inspector's scrubbing, the
+    /// ledger, the `[tN]` reference) as every call's does, then into the transcript.
+    async fn finish_call(
+        &self,
+        tr: &mut Translate,
+        run: &mut Run<'_>,
+        calls: &mut OpenCalls<'_>,
+        id: &str,
+        tool: ToolRun,
+        mut output: ToolOutput,
+    ) {
+        let call = ToolCall {
+            id: id.to_string(),
+            name: tool.name.clone(),
+            arguments: tool.arguments.clone(),
+            arguments_error: None,
+        };
+        for observer in &run.observers {
+            output = observer.finished(&call, &tool.arguments, output).await;
+        }
+        tr.finish_tool(&mut run.turn, id, tool, output);
+        if tr.tools.is_empty() {
+            calls.end();
+        }
+    }
+}
+
+fn refuse_method(client: &AcpClient, request: Value, method: &str) {
+    client.respond_error(request, -32601, &format!("NyPi does not offer {method}"));
+}
+
+/// The text of the user messages a run was given.
+fn prompt_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .filter(|message| matches!(message, Message::User(_)))
+        .map(message_text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The text of the transcript's last user message.
+fn last_prompt(messages: &[Message]) -> String {
+    messages.iter().rev().find(|message| matches!(message, Message::User(_))).map(message_text).unwrap_or_default()
+}
+
+fn message_text(message: &Message) -> String {
+    match message {
+        Message::User(user) => nypi_ai::text_of(&user.content),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nypi_ai::AssistantMessage;
+
+    use super::*;
+
+    #[test]
+    fn a_continued_run_sends_the_last_prompt_again() {
+        let messages = vec![
+            Message::user_text("Fix the importer."),
+            Message::Assistant(AssistantMessage::empty("acp", "agy", "m")),
+            Message::user_text("And add a test."),
+            Message::Assistant(AssistantMessage::empty("acp", "agy", "m")),
+        ];
+        assert_eq!(last_prompt(&messages), "And add a test.");
+        assert_eq!(last_prompt(&[]), "");
+    }
+}

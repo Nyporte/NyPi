@@ -22,6 +22,11 @@
 //! alike), registrations being proven at once, connections waiting for the hub, the size of a
 //! request it holds, and `maxKbpsPerLink`. With no hub registered it refuses links and answers
 //! browsers 503.
+//!
+//! Nothing here waits on a peer for ever (decision D134): connections whose request has not come
+//! are few and timed; on a joined pair the relay pings both ends itself, so a quiet link stays up
+//! (through a proxy that drops idle ones too) while an end that answers nothing is given up after
+//! `QUIET`; and when one end is done, the other has `DRAIN` to finish what it was saying.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -60,6 +65,15 @@ const MAX_BODY: usize = 1 << 20;
 /// Both ends of the control connection say something this often; one silent for three times as
 /// long is gone.
 const PING_EVERY: Duration = Duration::from_secs(25);
+/// How long an end of a joined pair may say nothing, or take nothing, though pinged all the while.
+const QUIET: Duration = Duration::from_secs(3 * 25);
+/// How long one end has to finish what it was saying once the other is done.
+const DRAIN: Duration = Duration::from_secs(30);
+/// Connections whose request head has not come yet, at once: they cost their sender nothing and
+/// the relay a descriptor each, and no address is known to count them by before the head is read.
+const HEADS_AT_ONCE: usize = 128;
+/// Messages to the hub waiting on its control connection. A hub that takes none is not asked more.
+const CONTROL_QUEUE: usize = 256;
 
 type Socket = (ws::Reader<BufReader<OwnedReadHalf>>, ws::Writer<OwnedWriteHalf>);
 
@@ -124,7 +138,7 @@ struct Waiting {
 
 struct HubLink {
     number: u64,
-    say: mpsc::UnboundedSender<Message>,
+    say: mpsc::Sender<Message>,
     gone: CancellationToken,
 }
 
@@ -159,9 +173,28 @@ pub struct Relay {
     waiting: Mutex<HashMap<String, Waiting>>,
     per_address: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     registering: Arc<tokio::sync::Semaphore>,
+    heads: Arc<tokio::sync::Semaphore>,
     next: AtomicU64,
     /// Data connections the hub opened, for tests and the log: how much went through here.
     pub carried: AtomicU64,
+    /// Machines' links joined to the hub now.
+    links_open: AtomicU64,
+}
+
+/// Counts one open link, until it is dropped, however the link ended.
+struct OpenLink<'a>(&'a AtomicU64);
+
+impl<'a> OpenLink<'a> {
+    fn count(open: &'a AtomicU64) -> OpenLink<'a> {
+        open.fetch_add(1, Ordering::SeqCst);
+        OpenLink(open)
+    }
+}
+
+impl Drop for OpenLink<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Random bytes as hex, for a challenge, a waiting connection's id, and its one-time token. The
@@ -196,13 +229,20 @@ impl Relay {
             waiting: Mutex::default(),
             per_address: Mutex::default(),
             registering: Arc::new(tokio::sync::Semaphore::new(REGISTERING_AT_ONCE)),
+            heads: Arc::new(tokio::sync::Semaphore::new(HEADS_AT_ONCE)),
             next: AtomicU64::new(1),
             carried: AtomicU64::new(0),
+            links_open: AtomicU64::new(0),
         })
     }
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    /// How many machines' links are joined to the hub now.
+    pub fn links_open(&self) -> u64 {
+        self.links_open.load(Ordering::SeqCst)
     }
 
     pub fn has_hub(&self) -> bool {
@@ -264,6 +304,13 @@ impl Relay {
         true
     }
 
+    /// The connection waiting under `id`, when the request `head` carries its one-time token.
+    fn claim(&self, id: &str, head: &Head) -> Option<Waiting> {
+        let mut table = self.waiting.lock().unwrap();
+        let token = head.get(TOKEN_HEADER).unwrap_or_default();
+        table.get(id).is_some_and(|waiting| same(token, &waiting.token)).then(|| table.remove(id))?
+    }
+
     fn bytes_per_second(&self) -> u64 {
         self.settings.max_kbps_per_link * 1000 / 8
     }
@@ -281,8 +328,10 @@ impl Relay {
             waiting.insert(id.clone(), Waiting { token: token.clone(), socket });
         }
         let open = Control::Open { id: id.clone(), token, kind: kind.to_string(), from: from.to_string() };
-        let _ = say.send(Message::Text(serde_json::to_string(&open).unwrap_or_default()));
-        let socket = tokio::time::timeout(DATA_WAIT, arrives).await.ok().and_then(Result::ok);
+        let socket = match say.try_send(Message::Text(serde_json::to_string(&open).unwrap_or_default())) {
+            Ok(()) => tokio::time::timeout(DATA_WAIT, arrives).await.ok().and_then(Result::ok),
+            Err(_) => None,
+        };
         self.waiting.lock().unwrap().remove(&id);
         if socket.is_some() {
             self.carried.fetch_add(1, Ordering::SeqCst);
@@ -364,10 +413,12 @@ pub fn bind_error(listen: &str, error: std::io::Error) -> anyhow::Error {
 
 /// Take connections on `listener` until dropped.
 pub async fn serve(listener: tokio::net::TcpListener, relay: Arc<Relay>) {
-    while let Ok((stream, peer)) = listener.accept().await {
+    loop {
+        let (stream, peer) = nypi_node::accept::accepted(|| listener.accept()).await;
+        let Ok(head) = relay.heads.clone().try_acquire_owned() else { continue };
         stream.set_nodelay(true).ok();
         let relay = relay.clone();
-        tokio::spawn(async move { connection(relay, stream, peer).await });
+        tokio::spawn(async move { connection(relay, stream, peer, head).await });
     }
 }
 
@@ -376,12 +427,18 @@ async fn answer(write: &mut OwnedWriteHalf, status: u16, reason: &str, text: &st
     let _ = write.shutdown().await;
 }
 
-async fn connection(relay: Arc<Relay>, stream: TcpStream, peer: SocketAddr) {
+async fn connection(
+    relay: Arc<Relay>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    arriving: tokio::sync::OwnedSemaphorePermit,
+) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let Ok(Ok(Some(head))) = tokio::time::timeout(HEAD_WAIT, ws::read_head(&mut read, true)).await else {
         return answer(&mut write, 400, "Bad Request", "").await;
     };
+    drop(arriving);
     let client = relay.client(&head, peer);
     let path = head.path.split('?').next().unwrap_or_default().to_string();
     if path == HUB_PATH && head.is_upgrade() {
@@ -396,8 +453,14 @@ async fn connection(relay: Arc<Relay>, stream: TcpStream, peer: SocketAddr) {
     if let Some(id) = path.strip_prefix(DATA_PATH)
         && head.is_upgrade()
     {
-        let id = id.to_string();
-        return data(relay, id, head, read, write).await;
+        // The hub's own data connections are not counted: each was asked for by a client that was,
+        // and they all come from the hub's one address, often the one its browsers come from too.
+        // Whoever names no waiting connection, or not its token, is guessing, and is.
+        return match relay.claim(id, &head) {
+            Some(waiting) => data(waiting, head, read, write).await,
+            None if relay.within_rate(client) => answer(&mut write, 404, "Not Found", "").await,
+            None => answer(&mut write, 429, "Too Many Requests", "").await,
+        };
     }
     if !relay.within_rate(client) {
         return answer(&mut write, 429, "Too Many Requests", "Too many connections from this address; try later.\n")
@@ -453,7 +516,7 @@ async fn control(
     if writer.send(&Message::Text(registered)).await.is_err() {
         return;
     }
-    let (say, mut said) = mpsc::unbounded_channel::<Message>();
+    let (say, mut said) = mpsc::channel::<Message>(CONTROL_QUEUE);
     let gone = CancellationToken::new();
     let number = relay.next.fetch_add(1, Ordering::SeqCst);
     // A new registration takes the place of the one before: that hub is gone, or moved.
@@ -461,7 +524,7 @@ async fn control(
         earlier.gone.cancel();
     }
     log(&format!("a hub registered from {seen}"));
-    let writing = tokio::spawn({
+    let mut writing = tokio::spawn({
         let gone = gone.clone();
         async move {
             let mut pings = tokio::time::interval(PING_EVERY);
@@ -472,7 +535,7 @@ async fn control(
                     _ = gone.cancelled() => Message::Close,
                 };
                 let closing = message == Message::Close;
-                if writer.send(&message).await.is_err() || closing {
+                if !within(QUIET, writer.send(&message)).await || closing {
                     break;
                 }
             }
@@ -486,14 +549,17 @@ async fn control(
         };
         match heard {
             Ok(Ok(Some(Message::Ping(bytes)))) => {
-                let _ = say.send(Message::Pong(bytes));
+                // One that does not fit is left out: what waits says as much.
+                let _ = say.try_send(Message::Pong(bytes));
             }
             Ok(Ok(Some(Message::Close) | None)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(Some(_))) => {}
         }
     }
     gone.cancel();
-    let _ = writing.await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut writing).await.is_err() {
+        writing.abort();
+    }
     let mut hub = relay.hub.lock().unwrap();
     if hub.as_ref().is_some_and(|hub| hub.number == number) {
         *hub = None;
@@ -547,19 +613,18 @@ fn accept(
     Ok(())
 }
 
-/// The hub's data connection, for a connection waiting under `id`.
-async fn data(relay: Arc<Relay>, id: String, head: Head, read: BufReader<OwnedReadHalf>, mut write: OwnedWriteHalf) {
-    let waiting = {
-        let mut table = relay.waiting.lock().unwrap();
-        let matches =
-            table.get(&id).is_some_and(|waiting| same(head.get(TOKEN_HEADER).unwrap_or_default(), &waiting.token));
-        if matches { table.remove(&id) } else { None }
-    };
-    let Some(waiting) = waiting else { return answer(&mut write, 404, "Not Found", "").await };
+/// The hub's data connection, for the connection that waited for it.
+async fn data(waiting: Waiting, head: Head, read: BufReader<OwnedReadHalf>, mut write: OwnedWriteHalf) {
     if write.write_all(&ws::upgrade_response(&head)).await.is_err() {
         return;
     }
     let _ = waiting.socket.send((ws::Reader::new(read), ws::Writer::new(write, false)));
+}
+
+/// Whether `sending` was done within `limit`: a peer that takes nothing is as gone as one that
+/// closed.
+async fn within(limit: Duration, sending: impl Future<Output = std::io::Result<()>>) -> bool {
+    matches!(tokio::time::timeout(limit, sending).await, Ok(Ok(())))
 }
 
 /// At most `rate` bytes a second through one direction of one link; 0 for no limit.
@@ -587,23 +652,97 @@ impl Pace {
     }
 }
 
-/// Pass frames from one WebSocket to the other until either closes.
-async fn pass<R, W>(from: &mut ws::Reader<R>, to: &mut ws::Writer<W>, mut pace: Pace)
+/// A writer that its own direction, the pongs, and the relay's pings share, one frame at a time.
+type Shared<W> = tokio::sync::Mutex<ws::Writer<W>>;
+
+/// How a joined pair is kept and given up.
+#[derive(Clone, Copy)]
+struct Waits {
+    ping: Duration,
+    quiet: Duration,
+    drain: Duration,
+}
+
+const WAITS: Waits = Waits { ping: PING_EVERY, quiet: QUIET, drain: DRAIN };
+
+/// Send a ping or a pong unless the writer is busy: it is then sending something already, which
+/// says as much, and waiting for it here would make one direction wait on the other.
+async fn say_if_free<W: tokio::io::AsyncWrite + Unpin>(to: &Shared<W>, message: Message, quiet: Duration) {
+    if let Ok(mut to) = to.try_lock() {
+        let _ = within(quiet, to.send(&message)).await;
+    }
+}
+
+/// Pass binary frames from one WebSocket to the other until either is done: a close, an end, an
+/// end that went quiet, or a text frame, which no link of NyPi's has. Pings are answered here and
+/// pongs end here: each is about one of the two connections, and the relay's own ends must not
+/// depend on how quickly the far one answers. Every frame counts toward the rate.
+async fn pass<R, B, W>(from: &mut ws::Reader<R>, back: &Shared<B>, to: &Shared<W>, mut pace: Pace, quiet: Duration)
 where
     R: tokio::io::AsyncRead + Unpin,
+    B: tokio::io::AsyncWrite + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    while let Ok(Some(message)) = from.next().await {
-        if let Message::Binary(bytes) = &message {
-            pace.carry(bytes.len()).await;
-        }
-        let closing = message == Message::Close;
-        if to.send(&message).await.is_err() || closing {
-            break;
+    while let Ok(Ok(Some(message))) = tokio::time::timeout(quiet, from.next()).await {
+        match message {
+            Message::Binary(bytes) => {
+                pace.carry(bytes.len()).await;
+                if !within(quiet, async { to.lock().await.send(&Message::Binary(bytes)).await }).await {
+                    break;
+                }
+            }
+            Message::Ping(bytes) => {
+                pace.carry(CONTROL_FRAME).await;
+                say_if_free(back, Message::Pong(bytes), quiet).await;
+            }
+            Message::Pong(_) => pace.carry(CONTROL_FRAME).await,
+            Message::Text(_) | Message::Close => break,
         }
     }
-    let _ = to.send(&Message::Close).await;
-    to.shutdown().await;
+    let closing = async {
+        let mut to = to.lock().await;
+        let _ = to.send(&Message::Close).await;
+        to.shutdown().await;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
+}
+
+/// What a ping or pong counts as: about the most one is on the wire.
+const CONTROL_FRAME: usize = 128;
+
+/// Join two WebSockets until both are done, or one is and the other had its time to finish.
+async fn join<R1, W1, R2, W2>(
+    (mut near_reader, near_writer): (ws::Reader<R1>, ws::Writer<W1>),
+    (mut far_reader, far_writer): (ws::Reader<R2>, ws::Writer<W2>),
+    rate: u64,
+    waits: Waits,
+) where
+    R1: tokio::io::AsyncRead + Unpin,
+    W1: tokio::io::AsyncWrite + Unpin,
+    R2: tokio::io::AsyncRead + Unpin,
+    W2: tokio::io::AsyncWrite + Unpin,
+{
+    let (near, far) = (Shared::new(near_writer), Shared::new(far_writer));
+    let pinging = async {
+        loop {
+            tokio::time::sleep(waits.ping).await;
+            say_if_free(&near, Message::Ping(Vec::new()), waits.quiet).await;
+            say_if_free(&far, Message::Ping(Vec::new()), waits.quiet).await;
+        }
+    };
+    let passing = async {
+        let out = pass(&mut near_reader, &near, &far, Pace::new(rate), waits.quiet);
+        let back = pass(&mut far_reader, &far, &near, Pace::new(rate), waits.quiet);
+        tokio::pin!(out, back);
+        tokio::select! {
+            _ = &mut out => drop(tokio::time::timeout(waits.drain, back).await),
+            _ = &mut back => drop(tokio::time::timeout(waits.drain, out).await),
+        }
+    };
+    tokio::select! {
+        _ = passing => {}
+        _ = pinging => {}
+    }
 }
 
 /// A machine's link: joined to a data connection of the hub's, frames passed both ways, unread.
@@ -611,18 +750,15 @@ async fn link(relay: Arc<Relay>, head: Head, read: BufReader<OwnedReadHalf>, mut
     if !relay.has_hub() {
         return answer(&mut write, 503, "Service Unavailable", "No hub is registered at this entry.\n").await;
     }
-    let Some((mut hub_reader, mut hub_writer)) = relay.data_connection("link", from).await else {
+    let Some(hub) = relay.data_connection("link", from).await else {
         return answer(&mut write, 503, "Service Unavailable", "The hub did not answer.\n").await;
     };
     if write.write_all(&ws::upgrade_response(&head)).await.is_err() {
         return;
     }
-    let (mut reader, mut writer) = (ws::Reader::new(read), ws::Writer::new(write, false));
-    let rate = relay.bytes_per_second();
-    tokio::join!(
-        pass(&mut reader, &mut hub_writer, Pace::new(rate)),
-        pass(&mut hub_reader, &mut writer, Pace::new(rate))
-    );
+    let _open = OpenLink::count(&relay.links_open);
+    let machine = (ws::Reader::new(read), ws::Writer::new(write, false));
+    join(machine, hub, relay.bytes_per_second(), WAITS).await;
 }
 
 /// Send `bytes` as binary frames of at most `ws::PIECE` each. The hub reads a board connection
@@ -679,29 +815,48 @@ async fn board(
         return;
     }
     let mut pace = Pace::new(relay.bytes_per_second());
-    let mut ignored = [0u8; 512];
-    loop {
-        tokio::select! {
-            message = hub_reader.next() => match message {
-                Ok(Some(Message::Binary(bytes))) => {
+    let hub_writer = Shared::new(hub_writer);
+    // A future of its own: a message of the hub's half read when the browser says something more
+    // must not be dropped for it.
+    let answering = async {
+        while let Ok(Ok(Some(message))) = tokio::time::timeout(QUIET, hub_reader.next()).await {
+            match message {
+                Message::Binary(bytes) => {
                     pace.carry(bytes.len()).await;
-                    if write.write_all(&bytes).await.is_err() {
+                    if !within(QUIET, write.write_all(&bytes)).await {
                         break;
                     }
                 }
-                Ok(Some(Message::Ping(bytes))) => {
-                    let _ = hub_writer.send(&Message::Pong(bytes)).await;
-                }
-                Ok(Some(Message::Text(_) | Message::Pong(_))) => {}
-                _ => break,
-            },
-            // The browser went away (a closed tab ends its event stream).
-            gone = read.read(&mut ignored) => if matches!(gone, Ok(0) | Err(_)) { break },
+                Message::Ping(bytes) => say_if_free(&hub_writer, Message::Pong(bytes), QUIET).await,
+                Message::Text(_) | Message::Pong(_) => {}
+                Message::Close => break,
+            }
         }
+    };
+    // The browser went away (a closed tab ends its event stream).
+    let left = async {
+        let mut ignored = [0u8; 512];
+        while matches!(read.read(&mut ignored).await, Ok(heard) if heard > 0) {}
+    };
+    // An event stream may have nothing to say for long: the hub's end answers instead.
+    let pinging = async {
+        loop {
+            tokio::time::sleep(PING_EVERY).await;
+            say_if_free(&hub_writer, Message::Ping(Vec::new()), QUIET).await;
+        }
+    };
+    tokio::select! {
+        _ = answering => {}
+        _ = left => {}
+        _ = pinging => {}
     }
-    let _ = hub_writer.send(&Message::Close).await;
-    hub_writer.shutdown().await;
-    let _ = write.shutdown().await;
+    let closing = async {
+        let mut hub_writer = hub_writer.into_inner();
+        let _ = hub_writer.send(&Message::Close).await;
+        hub_writer.shutdown().await;
+        let _ = write.shutdown().await;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
 }
 
 #[cfg(test)]
@@ -821,6 +976,165 @@ mod tests {
         assert_eq!(ask(at).await, 503, "every registration slot is taken");
         drop(held);
         assert_eq!(ask(at).await, 101);
+    }
+
+    async fn started(settings: RelayConfig) -> (tempfile::TempDir, Arc<Relay>, SocketAddr) {
+        let (home, relay) = relay(settings);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, relay.clone()));
+        (home, relay, at)
+    }
+
+    async fn ask_path(at: SocketAddr, path: &str, token: &str) -> u16 {
+        let mut stream = TcpStream::connect(at).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: relay.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n{TOKEN_HEADER}: {token}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        ws::read_head(&mut BufReader::new(stream), false).await.unwrap().unwrap().status
+    }
+
+    /// Guesses at a data connection count toward the address's limit; the hub's own, with the
+    /// token it was given, always come through (decision D134).
+    #[tokio::test]
+    async fn guessed_data_connections_are_limited_and_the_hubs_own_are_not() {
+        let (_home, relay, at) = started(RelayConfig { per_ip_per_minute: 2, ..config() }).await;
+        let (socket, arrives) = oneshot::channel();
+        relay.waiting.lock().unwrap().insert("w".into(), Waiting { token: "right".into(), socket });
+        let path = format!("{DATA_PATH}w");
+        assert_eq!(ask_path(at, &path, "wrong").await, 404);
+        assert_eq!(ask_path(at, &path, "wrong").await, 404);
+        assert_eq!(ask_path(at, &path, "wrong").await, 429, "the third guess in a minute");
+        assert_eq!(ask_path(at, &path, "right").await, 101, "the hub, from the same address");
+        assert!(arrives.await.is_ok());
+    }
+
+    /// Connections that send no request are held only so many at once, and the place of one that
+    /// went is free again.
+    #[tokio::test]
+    async fn connections_without_a_request_are_few() {
+        let (_home, relay, at) = started(config()).await;
+        let held = relay.heads.clone().try_acquire_many_owned(HEADS_AT_ONCE as u32 - 1).unwrap();
+        let silent = TcpStream::connect(at).await.unwrap();
+        while relay.heads.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut turned_away = TcpStream::connect(at).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), turned_away.read(&mut [0u8; 8])).await.unwrap();
+        assert!(matches!(ended, Ok(0) | Err(_)), "closed at once, with no task or wait of its own");
+        drop(silent);
+        while relay.heads.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(ask_path(at, "/_nypi/nothing", "").await, 404);
+        drop(held);
+    }
+
+    type Near = (
+        ws::Reader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        ws::Writer<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+    );
+
+    /// The two ends of one connection, each as a WebSocket.
+    fn pair() -> (Near, Near) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let socket = |stream| {
+            let (read, write) = tokio::io::split(stream);
+            (ws::Reader::new(read), ws::Writer::new(write, false))
+        };
+        (socket(ours), socket(theirs))
+    }
+
+    const SHORT: Waits =
+        Waits { ping: Duration::from_millis(40), quiet: Duration::from_millis(250), drain: Duration::from_millis(400) };
+
+    /// A link nobody says anything on stays up, since both ends answer the relay's pings; once one
+    /// end answers nothing more (its machine is gone, its connection still open), the link ends.
+    #[tokio::test]
+    async fn a_quiet_link_stays_and_a_half_open_one_ends() {
+        use tokio::io::AsyncReadExt;
+        let ((machine, at_machine), (hub, at_hub)) = (pair(), pair());
+        let joined = tokio::spawn(join(at_machine, at_hub, 0, SHORT));
+        let mut machine = ws::into_stream(machine.0, machine.1);
+        let mut hub = ws::into_stream(hub.0, hub.1);
+        tokio::time::sleep(SHORT.quiet * 3).await;
+        assert!(!joined.is_finished(), "a quiet link is a healthy one");
+        machine.write_all(b"still here").await.unwrap();
+        let mut heard = [0u8; 10];
+        hub.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"still here");
+        drop((machine, hub));
+        tokio::time::timeout(Duration::from_secs(5), joined).await.expect("ended with its ends").unwrap();
+
+        let ((machine, at_machine), (hub, at_hub)) = (pair(), pair());
+        let joined = tokio::spawn(join(at_machine, at_hub, 0, SHORT));
+        let _hub = ws::into_stream(hub.0, hub.1);
+        // Held open, never read or written.
+        let _half_open = machine;
+        tokio::time::timeout(Duration::from_secs(5), joined).await.expect("the half-open end is given up").unwrap();
+    }
+
+    /// When one end is done, what the other was still saying arrives, for a while and no longer.
+    #[tokio::test]
+    async fn the_other_end_finishes_after_a_close_within_its_time() {
+        let ((mut machine, at_machine), (mut hub, at_hub)) = (pair(), pair());
+        let joined = tokio::spawn(join(at_machine, at_hub, 0, SHORT));
+        machine.1.send(&Message::Close).await.unwrap();
+        assert_eq!(hub.0.next().await.unwrap(), Some(Message::Close));
+        hub.1.send(&Message::Binary(b"the last of it".to_vec())).await.unwrap();
+        loop {
+            match machine.0.next().await.unwrap() {
+                Some(Message::Ping(_)) => {}
+                said => break assert_eq!(said, Some(Message::Binary(b"the last of it".to_vec()))),
+            }
+        }
+        // The hub's end keeps talking and never closes: it is cut off all the same.
+        let talking = tokio::spawn(async move {
+            while hub.1.send(&Message::Pong(Vec::new())).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), joined).await.expect("bounded").unwrap();
+        talking.await.unwrap();
+    }
+
+    /// A text frame is no link's: it would go past the rate, so it ends the link unpassed.
+    #[tokio::test]
+    async fn a_text_frame_ends_a_link() {
+        let ((mut machine, at_machine), (mut hub, at_hub)) = (pair(), pair());
+        let joined = tokio::spawn(join(at_machine, at_hub, 0, SHORT));
+        machine.1.send(&Message::Text("x".repeat(1000))).await.unwrap();
+        assert_eq!(hub.0.next().await.unwrap(), Some(Message::Close), "nothing of it reaches the hub");
+        tokio::time::timeout(Duration::from_secs(5), joined).await.unwrap().unwrap();
+    }
+
+    /// Pings count toward the rate as data does: a flood of them waits.
+    #[tokio::test]
+    async fn control_frames_are_paced() {
+        let ((mut machine, at_machine), (hub, at_hub)) = (pair(), pair());
+        let waits = Waits { ping: Duration::from_secs(60), quiet: Duration::from_secs(60), drain: SHORT.drain };
+        let joined = tokio::spawn(join(at_machine, at_hub, 10 * CONTROL_FRAME as u64, waits));
+        let started = Instant::now();
+        for _ in 0..8 {
+            machine.1.send(&Message::Ping(Vec::new())).await.unwrap();
+        }
+        for _ in 0..8 {
+            assert_eq!(machine.0.next().await.unwrap(), Some(Message::Pong(Vec::new())));
+        }
+        assert!(started.elapsed() >= Duration::from_millis(500), "{:?}", started.elapsed());
+        drop((machine, hub));
+        tokio::time::timeout(Duration::from_secs(5), joined).await.unwrap().unwrap();
+    }
+
+    /// An open link is counted until it ends, whatever way that is.
+    #[test]
+    fn open_links_are_counted_until_they_end() {
+        let open = AtomicU64::new(0);
+        let held = OpenLink::count(&open);
+        assert_eq!(open.load(Ordering::SeqCst), 1);
+        drop(held);
+        assert_eq!(open.load(Ordering::SeqCst), 0);
     }
 
     /// The state is written whole, and read back as written.

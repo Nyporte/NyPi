@@ -21,6 +21,12 @@ fn check(schema: &Value, value: &mut Value, path: &str, errors: &mut Vec<String>
             return;
         }
     }
+    // `10.0` is the integer 10, and tools read it as one (`as_u64` of a float is nothing at all).
+    if let Some(whole) =
+        value.as_f64().filter(|_| value.is_f64() && types.contains(&"integer") && !types.contains(&"number"))
+    {
+        *value = Value::from(whole as i64);
+    }
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
         && !allowed.contains(value)
     {
@@ -83,7 +89,14 @@ fn matches_type(expected: &str, value: &Value) -> bool {
     match expected {
         "string" => value.is_string(),
         "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|f| f.fract() == 0.0),
+        // A whole float is an integer only where one can hold it: a tool reads it as an `i64`, and
+        // `1e30` would reach it as no number at all, or as the largest there is. `i64::MAX` itself
+        // is no float, so the upper bound is the one above it, left out.
+        "integer" => {
+            value.is_i64()
+                || value.is_u64()
+                || value.as_f64().is_some_and(|f| f.fract() == 0.0 && (-(2f64.powi(63))..2f64.powi(63)).contains(&f))
+        }
         "boolean" => value.is_boolean(),
         "array" => value.is_array(),
         "object" => value.is_object(),
@@ -165,5 +178,18 @@ mod tests {
         let mut args = json!({ "note": null });
         validate_arguments(&schema, &mut args).unwrap();
         assert_eq!(args, json!({ "note": null }));
+    }
+
+    #[test]
+    fn a_float_out_of_an_integers_range_is_refused() {
+        for limit in [json!(1e30), json!(-1e30), json!(9.3e18), json!("1e30"), json!(1.5)] {
+            let error = validate_arguments(&schema(), &mut json!({ "path": "a", "limit": limit })).unwrap_err();
+            assert!(error.contains("limit: expected integer"), "{limit}: {error}");
+        }
+        for limit in [json!(10.0), json!(-9.0e18), json!(u64::MAX)] {
+            let mut args = json!({ "path": "a", "limit": limit });
+            validate_arguments(&schema(), &mut args).unwrap();
+            assert!(!args["limit"].is_f64(), "a tool reads it as an integer");
+        }
     }
 }

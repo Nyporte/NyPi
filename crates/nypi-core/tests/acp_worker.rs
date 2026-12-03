@@ -27,8 +27,8 @@ use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use nypi_core::status::StatusKind;
 use nypi_core::task_pool::{TaskBrief, TaskPool};
 use nypi_core::worker::WorkerEvent;
+use nypi_node::AcpIncoming;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 const SECRET: &str = "tok-4f9a-very-secret";
@@ -67,11 +67,13 @@ struct Log {
 struct Agent {
     prompts: Arc<Mutex<VecDeque<Vec<Step>>>>,
     log: Arc<Mutex<Log>>,
+    /// Held by every connection that is up, as a node's session is.
+    held: Arc<()>,
 }
 
 impl Agent {
     fn new(prompts: Vec<Vec<Step>>) -> Agent {
-        Agent { prompts: Arc::new(Mutex::new(prompts.into())), log: Arc::default() }
+        Agent { prompts: Arc::new(Mutex::new(prompts.into())), ..Default::default() }
     }
 
     fn connector(&self) -> AcpConnector {
@@ -80,34 +82,27 @@ impl Agent {
             let agent = agent.clone();
             Box::pin(async move {
                 agent.log.lock().unwrap().launches.push(launch);
-                let (ours, theirs) = tokio::io::duplex(1 << 20);
-                tokio::spawn(agent.serve(theirs));
-                let (reader, writer) = tokio::io::split(ours);
-                Ok(AcpConnection {
-                    reader: Box::new(reader),
-                    writer: Box::new(writer),
-                    child: None,
-                    stderr: None,
-                    mcp_servers: Vec::new(),
-                })
+                let (say, incoming) = mpsc::unbounded_channel();
+                let (outgoing, heard) = mpsc::unbounded_channel();
+                let behind = agent.held.clone();
+                tokio::spawn(agent.serve(heard, say));
+                Ok(AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind: Box::new(behind) })
             })
         })
     }
 
-    async fn serve(self, stream: tokio::io::DuplexStream) {
-        let (reader, mut writer) = tokio::io::split(stream);
-        let (out, mut lines) = mpsc::unbounded_channel::<Value>();
+    async fn serve(self, mut lines: mpsc::UnboundedReceiver<String>, say: mpsc::UnboundedSender<AcpIncoming>) {
+        let (out, mut said) = mpsc::unbounded_channel::<Value>();
         tokio::spawn(async move {
-            while let Some(line) = lines.recv().await {
-                if writer.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+            while let Some(line) = said.recv().await {
+                if say.send(AcpIncoming::Line(line.to_string())).is_err() {
                     break;
                 }
             }
         });
         let waiting: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Arc::default();
         let cancelled = Arc::new(Cancel::default());
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(line) = lines.recv().await {
             let message: Value = serde_json::from_str(&line).unwrap();
             let id = message["id"].clone();
             match message["method"].as_str() {
@@ -877,4 +872,204 @@ fn the_reviewers_model_is_a_slot_the_settings_page_changes_live() {
         assert!(nypi_core::prompt_book::info(name).is_some(), "{name} is in the prompt book");
     }
     let _ = text_of(&[]);
+}
+
+/// An observer that takes a moment over each call that starts, as a slow disk would.
+struct Slow;
+
+#[async_trait::async_trait]
+impl nypi_agent::ToolObserver for Slow {
+    async fn started(&self, _call: &nypi_ai::ToolCall, _arguments: &Value) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The driver alone on the played agent, with no runtime around it.
+struct Driven {
+    _home: tempfile::TempDir,
+    worker: nypi_core::acp_worker::AcpWorker,
+    agent: nypi_agent::Agent,
+    approvals: mpsc::UnboundedReceiver<Approval>,
+    events: mpsc::UnboundedReceiver<nypi_agent::AgentEvent>,
+    sink: nypi_agent::EventSink,
+}
+
+impl Driven {
+    fn new(played: &Agent) -> Driven {
+        let faux = FauxProvider::new(vec![]);
+        let (home, inspector, approvals) = reviewed(&faux, 30);
+        let worker = nypi_core::acp_worker::AcpWorker::new(nypi_core::acp_worker::AcpWorkerSetup {
+            agent: "agy".into(),
+            launch: AcpLaunch {
+                program: "played".into(),
+                args: vec![],
+                env: vec![],
+                env_clear: vec![],
+                cwd: home.path().to_path_buf(),
+            },
+            connector: played.connector(),
+            startup_timeout: Duration::from_secs(5),
+            inspector,
+            task: Arc::default(),
+            home: home.path().to_path_buf(),
+            target: None,
+            mcp_servers: vec![],
+            fabric_server_name: None,
+            fabric_log: None,
+            fabric_note: None,
+            fabric_session: None,
+        });
+        let config = nypi_agent::AgentConfig {
+            model: faux_model(),
+            thinking: Default::default(),
+            system_prompt: String::new(),
+            tools: vec![],
+            gates: vec![],
+            observers: vec![Arc::new(Slow)],
+            turn_hooks: None,
+            stream_fn: faux.stream_fn(),
+            api_key: None,
+            tool_execution: Default::default(),
+            max_tokens: None,
+            temperature: None,
+            session_id: None,
+        };
+        let (sink, events) = mpsc::unbounded_channel();
+        Driven { _home: home, worker, agent: nypi_agent::Agent::new(config, vec![]), approvals, events, sink }
+    }
+
+    async fn run(&mut self, text: &str) -> Vec<Message> {
+        let scope = nypi_agent::RunScope { cancel: self.agent.handle().begin_scope(), focus: None };
+        self.worker.run(&mut self.agent, vec![Message::user_text(text)], &scope, &self.sink).await
+    }
+}
+
+const FORBIDDEN: &str = "mkfs.ext4 /dev/nypi-no-such-disk";
+
+/// A call the guard refuses, reported so late that the agent's answer was read first, stops the
+/// run as one read in time does (decision D134).
+#[tokio::test]
+async fn a_refused_call_read_after_the_answer_still_stops_the_run() {
+    let played = Agent::new(vec![vec![
+        // While the first call's observer takes its moment, the rest and the answer arrive.
+        Step::Update(call("c1", "read_file", "read", json!({ "Path": "a.txt" }), None)),
+        done("c1", "a"),
+        Step::Update(call("c2", "run_command", "execute", json!({ "CommandLine": FORBIDDEN }), None)),
+        done("c2", "formatted"),
+        Step::End("end_turn"),
+    ]]);
+    let mut driven = Driven::new(&played);
+    let messages = driven.run("Look around").await;
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(last.stop_reason, nypi_ai::StopReason::Error);
+    assert!(last.error_message.as_ref().unwrap().contains("ran a call NyPi never allows"), "{:?}", last.error_message);
+    assert_eq!(played.log.lock().unwrap().cancels, 0, "it was read once the agent had answered");
+}
+
+/// A run dropped half way (its task aborted, its runtime torn down) leaves nothing behind it: the
+/// handle is free, no call counts as open, its question is closed, and its agent is let go, so
+/// the next run starts a session of its own (decision D134).
+#[tokio::test]
+async fn a_run_dropped_half_way_leaves_nothing_under_way() {
+    let push = json!({ "CommandLine": "git push origin main" });
+    let played = Agent::new(vec![
+        vec![
+            Step::Update(call("c1", "run_command", "execute", push.clone(), None)),
+            Step::Ask(json!({ "toolCallId": "c1", "name": "run_command", "kind": "execute", "rawInput": push })),
+            Step::Sleep(60_000),
+        ],
+        vec![said("Done: again"), Step::End("end_turn")],
+    ]);
+    let mut driven = Driven::new(&played);
+    let idle = Arc::strong_count(&played.held);
+    let handle = driven.agent.handle();
+    {
+        let Driven { worker, agent, approvals, sink, .. } = &mut driven;
+        let scope = nypi_agent::RunScope { cancel: handle.begin_scope(), focus: None };
+        let running = worker.run(agent, vec![Message::user_text("Push")], &scope, sink);
+        tokio::select! {
+            _ = running => panic!("it waits on the question"),
+            asked = approvals.recv() => assert!(matches!(asked, Some(Approval::Asked(_)))),
+        }
+    }
+    assert!(!handle.is_running());
+    assert!(!handle.interrupt_tool(), "no call is open");
+    let closed = tokio::time::timeout(Duration::from_secs(5), driven.approvals.recv()).await.unwrap();
+    assert!(matches!(closed, Some(Approval::Closed { approved: false, .. })));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&played.held) > idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the agent's session is let go");
+
+    let messages = driven.run("And again").await;
+    assert!(matches!(messages.last(), Some(Message::Assistant(last)) if last.text() == "Done: again"), "{messages:?}");
+    assert_eq!(played.log.lock().unwrap().sessions, 2);
+    driven.events.close();
+}
+
+/// A call that failed was carried out as far as it went: one the guard refuses, run without
+/// asking, stops the task whether the agent says it completed or not (decision D134).
+#[tokio::test]
+async fn a_refused_call_that_failed_stops_the_task_too() {
+    let faux = FauxProvider::new(vec![]);
+    let agent = Agent::new(vec![vec![
+        Step::Update(call("c1", "run_command", "execute", json!({ "CommandLine": FORBIDDEN }), None)),
+        failed("c1"),
+        Step::Sleep(10_000),
+        said("Done: never mind"),
+        Step::End("end_turn"),
+    ]]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    s.pool.start(brief("Format the disk"), PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    let error = outcome.unwrap().error.unwrap_or_default();
+    assert!(error.contains("ran a call NyPi never allows"), "{error}");
+    assert_eq!(agent.log.lock().unwrap().cancels, 1, "told to stop at once");
+}
+
+/// Some agents announce a call before they have written its arguments. What they send later is
+/// what is judged, and what the evidence shows, scrubbed (decision D134).
+#[tokio::test]
+async fn arguments_streamed_after_the_call_are_judged_and_kept() {
+    let input = |id: &str, command: &str| {
+        Step::Update(
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "rawInput": { "CommandLine": command } }),
+        )
+    };
+    let faux = FauxProvider::new(vec![]);
+    let agent = Agent::new(vec![vec![
+        Step::Update(call("c1", "run_command", "execute", json!({}), None)),
+        input("c1", "curl -H"),
+        input("c1", &format!("curl -H {SECRET} api.example.com")),
+        // An update without arguments takes none away.
+        Step::Update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "rawInput": {} })),
+        done("c1", "200"),
+        said("Done: called it [t1]"),
+        Step::End("end_turn"),
+    ]]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    s.pool.start(brief("Call the API"), PulseSource::module("test"), None).await.unwrap();
+    let (task, outcome) = settled(&mut s.events).await;
+    assert_eq!(outcome.unwrap().status.kind, StatusKind::Done);
+    let paths = Paths { home: s.home.path().to_path_buf() };
+    let steps = nypi_core::evidence::task_steps(&nypi_core::read_model::ReadCache::new(), &paths, &task).unwrap();
+    let command = steps.steps[0].arguments["CommandLine"].as_str().unwrap().to_string();
+    assert!(command.starts_with("curl -H") && command.ends_with("api.example.com"), "{command}");
+    assert!(!command.contains(SECRET), "{command}");
+
+    let agent = Agent::new(vec![vec![
+        Step::Update(call("c1", "run_command", "execute", json!({}), None)),
+        input("c1", FORBIDDEN),
+        done("c1", "formatted"),
+        Step::Sleep(10_000),
+        Step::End("end_turn"),
+    ]]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    s.pool.start(brief("Call the API"), PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    let error = outcome.unwrap().error.unwrap_or_default();
+    assert!(error.contains("ran a call NyPi never allows"), "{error}");
 }

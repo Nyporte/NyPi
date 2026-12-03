@@ -9,11 +9,14 @@ use crate::event::{EventSender, MessageBuilder};
 use crate::models::Model;
 use crate::provider::{StreamOptions, post_json};
 use crate::providers::common::{self, Ended, Next};
-use crate::types::{ContentBlock, Context, Message, StopReason, text_of};
+use crate::types::{ContentBlock, Context, Message, StopReason, Usage, text_of};
 
 /// Fields different servers use for streamed reasoning text. The field a block arrived in is
 /// stored as its signature so replay sends it back the same way.
 const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+
+/// The content of a reply that was only reasoning.
+const REASONING_ONLY: &str = "(no reply yet, only reasoning)";
 
 pub(crate) async fn run(model: Model, ctx: Context, opts: StreamOptions, tx: EventSender) {
     let mut builder = MessageBuilder::start(&model, tx);
@@ -77,16 +80,18 @@ struct StreamState {
 impl StreamState {
     fn apply(&mut self, builder: &mut MessageBuilder, chunk: &Value) {
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
-            let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
-            let cached = usage["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
-                .unwrap_or(0);
-            let out = builder.usage_mut();
-            out.input = prompt.saturating_sub(cached);
-            out.cache_read = cached;
-            out.output = usage["completion_tokens"].as_u64().unwrap_or(0);
-            out.total_tokens = usage["total_tokens"].as_u64().unwrap_or(prompt + out.output);
+            // Where the cached count is differs by server: OpenAI and OpenRouter put it in the
+            // details, DeepSeek and Kimi beside `prompt_tokens`. Writes are OpenRouter's, which
+            // counts them inside `prompt_tokens` too (Pi's `parseChunkUsage`).
+            let details = &usage["prompt_tokens_details"];
+            let cached = [&details["cached_tokens"], &usage["prompt_cache_hit_tokens"], &usage["cached_tokens"]];
+            *builder.usage_mut() = Usage::from_inclusive_prompt(
+                usage["prompt_tokens"].as_u64().unwrap_or(0),
+                usage["completion_tokens"].as_u64().unwrap_or(0),
+                cached.into_iter().find_map(Value::as_u64).unwrap_or(0),
+                details["cache_write_tokens"].as_u64().unwrap_or(0),
+                usage["total_tokens"].as_u64(),
+            );
         }
         let Some(choice) = chunk["choices"].get(0) else { return };
         self.received_any = true;
@@ -273,6 +278,7 @@ fn convert_messages(messages: &[Message], model: &Model) -> Vec<Value> {
                         text.push_str(thinking);
                     }
                 }
+                let reasoned = reasoning.values().any(|text| !text.trim().is_empty());
                 for (field, text) in reasoning {
                     entry[field] = json!(text);
                 }
@@ -292,7 +298,14 @@ fn convert_messages(messages: &[Message], model: &Model) -> Vec<Value> {
                 if has_calls {
                     entry["tool_calls"] = Value::Array(calls);
                 }
-                if !text.is_empty() || has_calls {
+                // Cut off (or stopped) while it was still thinking: left out, the model would lose
+                // the thought it is asked to go on with, and two user turns would stand side by
+                // side. Servers refuse an assistant message without content or calls, so it says
+                // that there is none (decision D134; Pi leaves the message out).
+                if text.is_empty() && !has_calls && reasoned {
+                    entry["content"] = json!(REASONING_ONLY);
+                }
+                if !text.is_empty() || has_calls || reasoned {
                     out.push(entry);
                 }
             }
@@ -426,5 +439,44 @@ mod tests {
         ] {
             assert!(!is_local(url), "{url}");
         }
+    }
+
+    /// A reply that was only reasoning goes back with its reasoning and valid content; one with
+    /// nothing at all is still left out.
+    #[test]
+    fn a_reasoning_only_reply_is_replayed() {
+        let registry = ModelRegistry::builtin();
+        let model = registry.all().iter().find(|m| m.provider == "deepseek" && m.reasoning).unwrap().clone();
+        let reply = |thinking: &str| {
+            let mut reply = crate::types::AssistantMessage::empty("openai-completions", &model.provider, &model.id);
+            let signature = Some("reasoning_content".to_string());
+            reply.content = vec![ContentBlock::Thinking { thinking: thinking.into(), signature, redacted: false }];
+            Message::Assistant(reply)
+        };
+        let messages = [Message::user_text("q"), reply("half a plan"), Message::user_text("go on"), reply(" ")];
+        let sent = convert_messages(&messages, &model);
+        assert_eq!(sent.len(), 3);
+        assert_eq!((&sent[1]["role"], &sent[1]["reasoning_content"]), (&json!("assistant"), &json!("half a plan")));
+        assert_eq!(sent[1]["content"], REASONING_ONLY);
+    }
+
+    /// Cached and written tokens are taken out of the prompt's, wherever the server says them.
+    #[test]
+    fn usage_is_split_by_cache() {
+        let usage = |usage: Value| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut builder = MessageBuilder::start(&crate::providers::faux::faux_model(), tx);
+            StreamState::default().apply(&mut builder, &json!({ "usage": usage }));
+            let usage = builder.usage_mut();
+            (usage.input, usage.cache_read, usage.cache_write, usage.output, usage.total_tokens)
+        };
+        let details = json!({ "cached_tokens": 60, "cache_write_tokens": 30 });
+        let counted = json!({ "prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": details });
+        assert_eq!(usage(counted), (10, 60, 30, 5, 105));
+        let beside = json!({ "prompt_tokens": 100, "completion_tokens": 5, "cached_tokens": 40, "total_tokens": 105 });
+        assert_eq!(usage(beside), (60, 40, 0, 5, 105));
+        // A server whose cached count is above its prompt's: no underflow.
+        let odd = json!({ "prompt_tokens": 1, "prompt_cache_hit_tokens": 9, "completion_tokens": 2 });
+        assert_eq!(usage(odd), (0, 9, 0, 2, 11));
     }
 }

@@ -4,8 +4,12 @@
 //! session's token from `NYPI_FABRIC_AUTH`, and writes each answer to stdout. It reaches nothing
 //! but `http://127.0.0.1:<port>/mcp` (no proxy, no redirect), and never prints the token.
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use nypi_node::lines::Lines;
+use tokio::io::{AsyncWriteExt, BufReader};
 
+/// The longest line taken from the agent: far past what the endpoint takes (`MAX_FABRIC_BODY`), so a
+/// call that is only too large is answered as that, and only a runaway ends the bridge.
+const MAX_LINE: usize = nypi_node::link::MAX_LINE;
 const ONLY: &str = "the bridge reaches only http://127.0.0.1:<port>/mcp";
 
 /// The loopback address and port a bridge may reach, or why `url` is not one.
@@ -49,7 +53,7 @@ where
         }
     });
     let mut calls = tokio::task::JoinSet::new();
-    let mut lines = BufReader::new(input).lines();
+    let mut lines = Lines::new(BufReader::new(input), MAX_LINE);
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;

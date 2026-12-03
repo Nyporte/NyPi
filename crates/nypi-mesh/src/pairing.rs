@@ -762,7 +762,7 @@ async fn answer_line(
     read: &mut tokio::io::BufReader<tokio::io::ReadHalf<LinkStream>>,
     wait: std::time::Duration,
 ) -> anyhow::Result<Answer> {
-    let line = tokio::time::timeout(wait, nypi_node::link::read_line(read, 1 << 16)).await;
+    let line = tokio::time::timeout(wait, nypi_node::lines::read_line(read, 1 << 16)).await;
     let Ok(Ok(Some(line))) = line else { anyhow::bail!("the hub closed the link without a word") };
     Ok(serde_json::from_str(&line)?)
 }
@@ -1000,6 +1000,25 @@ mod tests {
         assert!(full.reason.contains("waiting"), "{full:?}");
         forget_request(&paths, &first.id);
         assert!(request(&paths, &first.id).is_none(), "gone once taken");
+    }
+
+    /// A name is one machine's: another key asking for it is refused and the machine that has it
+    /// stays, until the user removes that one; a key already admitted keeps the name and trust it
+    /// was admitted with. So a newcomer never takes over an admitted machine's name, and one that
+    /// was installed anew joins again once the old entry is removed.
+    #[test]
+    fn a_name_is_never_taken_over_by_another_key() {
+        let home = tempfile::tempdir().unwrap();
+        let peers = Peers::open(&Paths { home: home.path().to_path_buf() });
+        let peer = |name: &str, trust: Trust| Peer { name: name.into(), trust, ..Default::default() };
+        peers.add("aa", peer("laptop", Trust::ExecOnly)).unwrap();
+        let refused = peers.add("bb", peer("laptop", Trust::Personal)).unwrap_err();
+        assert!(refused.contains("another machine is admitted as laptop"), "{refused}");
+        assert!(peers.get("bb").is_none() && peers.get("aa").is_some());
+        let again = peers.add("aa", peer("vps", Trust::Personal)).unwrap();
+        assert_eq!((again.name.as_str(), again.trust), ("laptop", Trust::ExecOnly));
+        assert_eq!(peers.remove("laptop").unwrap(), 1);
+        peers.add("bb", peer("laptop", Trust::Personal)).unwrap();
     }
 
     /// One handle for one devices folder, however its home is spelled.

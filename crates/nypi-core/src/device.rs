@@ -210,22 +210,7 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
             task: task.as_ref(),
             own_keys: &own_keys,
         })?;
-        let connection = crate::acp::spawn(launch).await?;
-        let mut child = connection.child;
-        Ok(nypi_node::HarnessProcess {
-            reader: connection.reader,
-            writer: connection.writer,
-            stderr: connection.stderr,
-            killer: Some(Box::new(move || {
-                if let Some(child) = child.as_mut() {
-                    // The process group the harness leads (`process_group(0)` in `acp::spawn`).
-                    if let Some(pid) = child.id() {
-                        crate::sandbox::kill_group(pid);
-                    }
-                    let _ = child.start_kill();
-                }
-            })),
-        })
+        crate::acp::spawn(&launch)
     }
 }
 

@@ -28,6 +28,8 @@ const MAX_FILE: u64 = 1 << 30;
 const MAX_PIECES: usize = 1_000_000;
 /// The most bytes one batch carries, all its files together.
 const MAX_BATCH: u64 = 4 << 30;
+/// What is set aside for a file before any of it has come.
+const CHUNK: u64 = 64 << 10;
 /// Between two batches over a relayed link, at least.
 pub const RELAYED_EVERY: Duration = Duration::from_secs(30 * 60);
 /// A decision of the Principal brings a batch forward, but not sooner than this after the last.
@@ -72,7 +74,7 @@ pub async fn say<W: AsyncWrite + Unpin>(write: &mut W, said: &Said) -> std::io::
 }
 
 pub async fn hear<R: AsyncBufRead + Unpin>(read: &mut R) -> std::io::Result<Said> {
-    let line = nypi_node::link::read_line(read, MAX_LINE)
+    let line = nypi_node::lines::read_line(read, MAX_LINE)
         .await?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the link closed"))?;
     serde_json::from_str(&line).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
@@ -125,7 +127,7 @@ async fn read_batch_within<R: AsyncBufRead + Unpin>(
     let mut pieces = Vec::with_capacity(count.min(1024));
     let mut total = 0u64;
     for _ in 0..count {
-        let line = nypi_node::link::read_line(read, 64 * 1024)
+        let line = nypi_node::lines::read_line(read, 64 * 1024)
             .await?
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the batch ended early"))?;
         let entry: Entry = serde_json::from_str(&line).map_err(|error| invalid(&error.to_string()))?;
@@ -136,11 +138,22 @@ async fn read_batch_within<R: AsyncBufRead + Unpin>(
         if total > most_bytes {
             return Err(invalid("a batch larger than a copy takes"));
         }
-        let mut bytes = vec![0u8; entry.bytes as usize];
-        read.read_exact(&mut bytes).await?;
+        let mut bytes = Vec::new();
+        read_file(read, entry.bytes, &mut bytes).await?;
         pieces.push(Piece { entry, bytes });
     }
     Ok(pieces)
+}
+
+/// Read a file of `size` bytes into `bytes`, which grows as they come: the size is only the
+/// header's word, and a gigabyte is not set aside for one that nothing follows (decision D134).
+async fn read_file<R: AsyncBufRead + Unpin>(read: &mut R, size: u64, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    bytes.reserve(size.min(CHUNK) as usize);
+    read.take(size).read_to_end(bytes).await?;
+    if bytes.len() as u64 != size {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the batch ended early"));
+    }
+    Ok(())
 }
 
 /// When the hub sends a node its next batch.
@@ -370,6 +383,40 @@ mod tests {
             bytes: n as u64,
         };
         Piece { entry, bytes }
+    }
+
+    /// A file that ends before the size its header gave is refused, and one as long as a copy takes
+    /// costs nothing until its bytes come.
+    #[tokio::test]
+    async fn a_file_is_held_only_as_its_bytes_come() {
+        let entry = Entry { bytes: MAX_FILE, ..piece(1).entry };
+        let line = format!("{}\nonly this", serde_json::to_string(&entry).unwrap());
+        let mut read = line.as_bytes();
+        let refused = read_batch_within(&mut read, 1, 10, MAX_BATCH).await.err().expect("refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let (mut write, mut read) = {
+            let (write, read) = tokio::io::duplex(1 << 10);
+            (write, tokio::io::BufReader::new(read))
+        };
+        write.write_all(b"the first of it").await.unwrap();
+        let mut bytes = Vec::new();
+        let waiting = read_file(&mut read, MAX_FILE, &mut bytes);
+        assert!(tokio::time::timeout(Duration::from_millis(50), waiting).await.is_err());
+        assert_eq!(bytes, b"the first of it");
+        assert!(bytes.capacity() <= 2 * CHUNK as usize, "{} set aside", bytes.capacity());
+
+        // A file of more than one chunk arrives whole, and the next one after it.
+        let (mut write, read) = tokio::io::duplex(1 << 12);
+        let sending = tokio::spawn(async move {
+            send_batch(&mut write, 1, false, vec![piece(3 * CHUNK as usize + 1), piece(5)], 0).await.unwrap();
+        });
+        let mut read = tokio::io::BufReader::new(read);
+        let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
+        let pieces = read_batch(&mut read, count).await.unwrap();
+        sending.await.unwrap();
+        assert_eq!(pieces.iter().map(|piece| piece.bytes.len()).collect::<Vec<_>>(), [3 * CHUNK as usize + 1, 5]);
+        assert!(pieces.iter().all(|piece| crate::state::sha(&piece.bytes) == piece.entry.sha));
     }
 
     /// A header's count and a batch's size are the hub's word: a count past the limit is refused

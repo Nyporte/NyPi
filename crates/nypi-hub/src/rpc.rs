@@ -4,11 +4,12 @@
 //! (docs/architecture.md, decision D16). The protocol itself is the hub's shell (`shell`,
 //! decision D123), here with the worker alone behind it; this is its stdio.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use nypi_core::runtime::Runtime;
 use tokio::sync::mpsc;
 
+use crate::link::MAX_RECORD;
 use crate::records::Outgoing;
 
 /// Room for a `get_tree` record of a session hundreds of thousands of entries long.
@@ -39,31 +40,40 @@ pub async fn serve(runtime: Runtime, commands: mpsc::UnboundedReceiver<String>, 
     crate::shell::worker_only::serve(runtime, commands, out, "rpc", Vec::new()).await;
 }
 
-/// Stdin split on LF only: Unicode line separators are valid inside JSON strings.
+/// Stdin's lines, for `serve`.
 fn spawn_line_reader() -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match stdin.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    while matches!(line.last(), Some(b'\n' | b'\r')) {
-                        line.pop();
-                    }
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
+        read_commands(std::io::stdin().lock(), MAX_RECORD, &tx);
     });
     rx
+}
+
+/// Hand over each line of `input`, split on LF only: Unicode line separators are valid inside JSON
+/// strings. A line longer than `limit` is read past without being kept (decision D134), and a word
+/// saying so goes in its place: it is no command, so the shell answers it as it answers any line
+/// it cannot parse, and the next line is taken as usual.
+fn read_commands(mut input: impl BufRead, limit: usize, commands: &mpsc::UnboundedSender<String>) {
+    loop {
+        let mut line = Vec::new();
+        match (&mut input).take(limit as u64 + 1).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.len() > limit {
+            let ended = line.last() == Some(&b'\n');
+            line = format!("<a line longer than {limit} bytes, left out>").into_bytes();
+            if !ended && input.skip_until(b'\n').is_err() {
+                return;
+            }
+        }
+        while matches!(line.last(), Some(b'\n' | b'\r')) {
+            line.pop();
+        }
+        if !line.is_empty() && commands.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +84,31 @@ mod tests {
     use nypi_core::config::Paths;
     use nypi_core::runtime::{RuntimeOptions, SessionMode};
     use serde_json::{Value, json};
+
+    /// A line past the limit costs itself: it is answered as a line that cannot be parsed, none of
+    /// it is kept, and the commands after it are taken (decision D134).
+    #[test]
+    fn a_line_past_the_limit_costs_only_itself() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let input = format!("{{\"a\":1}}\r\n\n{}\n{{\"b\":2}}\n{}", "x".repeat(1000), "y".repeat(1000));
+        read_commands(input.as_bytes(), 64, &tx);
+        drop(tx);
+        let lines: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let left_out = "<a line longer than 64 bytes, left out>";
+        assert_eq!(lines, ["{\"a\":1}", left_out, "{\"b\":2}", left_out]);
+        assert!(serde_json::from_str::<Value>(left_out).is_err());
+    }
+
+    /// One byte over with its newline, the line has been read whole: the next one is not skipped.
+    #[test]
+    fn a_line_one_byte_past_the_limit_takes_no_other_with_it() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        read_commands(format!("{}\nnext\n", "x".repeat(64)).as_bytes(), 64, &tx);
+        drop(tx);
+        let lines: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1], "next");
+    }
 
     async fn next_of(records: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Value {
         loop {

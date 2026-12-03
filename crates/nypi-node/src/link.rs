@@ -12,33 +12,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use nypi_node_proto::{FromNode, ToNode};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::Node;
+use crate::lines::read_line;
 
 /// How long calls go on after their link drops, for the hub to come back on another one (an
 /// SSH tunnel that flapped, a laptop lid shut for a moment). Their results wait in the journal.
 pub const LEASE: Duration = Duration::from_secs(120);
 /// The longest line either end takes: a call's result with an image fits, a runaway does not.
 pub const MAX_LINE: usize = 32 << 20;
-
-/// One line of `reader`, without its newline; None at the end. A line longer than `limit`
-/// ends the link with an error instead of filling memory.
-pub async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> std::io::Result<Option<String>> {
-    let mut line = Vec::new();
-    let read = (&mut *reader).take(limit as u64 + 1).read_until(b'\n', &mut line).await?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if line.len() > limit {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a line longer than the link takes"));
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
-    String::from_utf8(line).map(Some).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
 
 /// Serve `node` over the link until the hub closes it. Calls still running then go on for
 /// `LEASE`; if no other link has come up by then, they are withdrawn.
@@ -239,8 +223,14 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
     // Known before its harness starts: a close that comes while it starts stops it.
     let stop = tokio_util::sync::CancellationToken::new();
     let serial = ACP_OPENINGS.fetch_add(1, Ordering::SeqCst) + 1;
-    let replaced =
-        node.acp_sessions.lock().unwrap().insert(id.clone(), crate::ActiveAcp::Opening { serial, stop: stop.clone() });
+    let replaced = {
+        let mut sessions = node.acp_sessions.lock().unwrap();
+        if node.is_updating() {
+            drop(sessions);
+            return tell(&node, FromNode::AcpOpenFailed { id, reason: crate::UPDATING.into() });
+        }
+        sessions.insert(id.clone(), crate::ActiveAcp::Opening { serial, stop: stop.clone() })
+    };
     // The hub opened this id again: the harness of the earlier opening is stopped, never left
     // running unreachable beside the new one.
     if let Some(replaced) = replaced {
@@ -345,6 +335,8 @@ mod tests {
     use async_trait::async_trait;
     use nypi_node_proto::{Call, CallResult, ToolDeclaration};
     use serde_json::{Value, json};
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
     use super::*;
     use crate::{CallContext, NodeTool};

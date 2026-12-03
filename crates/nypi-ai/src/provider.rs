@@ -180,17 +180,43 @@ impl RequestFailure {
     }
 }
 
-/// POST `body` to `url` with `headers`, once. Nothing is retried here (decision D126): the one
-/// retry layer (`retry.rs`, Pi's `retryAssistantCall`, and the runtime's `RetryState` on the same
-/// rule) decides on every failure, a connection that failed included, where the user sees each
-/// retry and can stop it, and where quota and billing errors are known not to be worth a wait. A
-/// status the server answered with is returned with the wait it asked for (`Retry-After`, or
-/// `retry-after-ms`), in the one form `retry::server_wait_ms` reads back.
+/// POST `body` as JSON to `url`: `post_bytes` with what it serializes to.
 pub(crate) async fn post_json(
     url: &str,
     headers: &[(String, String)],
     body: &serde_json::Value,
     cancel: &CancellationToken,
+) -> Result<reqwest::Response, RequestFailure> {
+    let body = serde_json::to_vec(body).map_err(|error| RequestFailure::Failed(format!("Invalid request: {error}")))?;
+    post_bytes(url, headers, body.into(), cancel).await
+}
+
+/// POST `body`, which is JSON already, to `url` with `headers`, once. Nothing is retried here
+/// (decision D126): the one retry layer (`retry.rs`, Pi's `retryAssistantCall`, and the runtime's
+/// `RetryState` on the same rule) decides on every failure, a connection that failed included,
+/// where the user sees each retry and can stop it, and where quota and billing errors are known
+/// not to be worth a wait. A status the server answered with is returned with the wait it asked
+/// for (`Retry-After`, or `retry-after-ms`), in the one form `retry::server_wait_ms` reads back.
+/// The bytes are sent as they are, so an adapter that signs them (Bedrock) signs what is sent.
+pub(crate) async fn post_bytes(
+    url: &str,
+    headers: &[(String, String)],
+    body: bytes::Bytes,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, RequestFailure> {
+    post_within(url, headers, body, cancel, IDLE_TIMEOUT, ERROR_BODY_WAIT).await
+}
+
+/// `post_bytes`, waiting at most `idle` for the answer's headers (a gateway that takes a request
+/// and says nothing would otherwise hold a run for ever, decision D134) and `error_wait` for the
+/// text of an error.
+async fn post_within(
+    url: &str,
+    headers: &[(String, String)],
+    body: bytes::Bytes,
+    cancel: &CancellationToken,
+    idle: Duration,
+    error_wait: Duration,
 ) -> Result<reqwest::Response, RequestFailure> {
     if let Some(origin) = origin_of(url) {
         let now = std::time::Instant::now();
@@ -198,27 +224,51 @@ pub(crate) async fn post_json(
         origins.retain(|_, (used, _)| now.duration_since(*used) < WARM_FOR);
         origins.entry(origin).or_insert((now, None)).0 = now;
     }
-    let mut request = client().post(url).json(body);
-    for (name, value) in headers {
+    let mut request = client().post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body);
+    // The body is JSON whatever a model's own headers say, and a second value would not be one.
+    for (name, value) in headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("content-type")) {
         request = request.header(name, value);
     }
     let outcome = tokio::select! {
         _ = cancel.cancelled() => return Err(RequestFailure::Aborted),
-        result = request.send() => result,
+        result = tokio::time::timeout(idle, request.send()) => result,
     };
     match outcome {
-        Ok(response) if response.status().is_success() => Ok(response),
-        Ok(response) => {
+        Ok(Ok(response)) if response.status().is_success() => Ok(response),
+        Ok(Ok(response)) => {
             let status = response.status().as_u16();
             let wait = server_wait(response.headers());
             let body = tokio::select! {
                 _ = cancel.cancelled() => return Err(RequestFailure::Aborted),
-                body = response.text() => body.unwrap_or_default(),
+                body = error_text(response, error_wait) => body,
             };
             Err(RequestFailure::Failed(crate::retry::http_failure(status, wait, &truncate(&body, 2000))))
         }
-        Err(error) => Err(RequestFailure::Failed(format!("Request failed: {error}"))),
+        Ok(Err(error)) => Err(RequestFailure::Failed(format!("Request failed: {error}"))),
+        Err(_) => Err(RequestFailure::Failed(format!("Request timed out: no response for {}s", idle.as_secs()))),
     }
+}
+
+/// The most read of an error's body: more than the message shows.
+const MAX_ERROR_BODY: usize = 64 << 10;
+/// How long an error's body may take in all. The status is known by then, and the text only
+/// explains it.
+const ERROR_BODY_WAIT: Duration = Duration::from_secs(30);
+
+/// The start of an error's body: what had arrived at the limit, the end, or `wait`.
+async fn error_text(response: reqwest::Response, wait: Duration) -> String {
+    let mut body = response.bytes_stream();
+    let mut read: Vec<u8> = Vec::new();
+    let _ = tokio::time::timeout(wait, async {
+        while let Some(Ok(chunk)) = body.next().await {
+            read.extend_from_slice(&chunk[..chunk.len().min(MAX_ERROR_BODY - read.len())]);
+            if read.len() >= MAX_ERROR_BODY {
+                break;
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&read).into_owned()
 }
 
 /// The wait a server asked for before the next request, in milliseconds: `retry-after-ms`
@@ -271,4 +321,73 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}...", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A server that answers the first connection with `reply`, then says nothing more and holds
+    /// it open.
+    async fn stalling(reply: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(&reply).await;
+            std::future::pending::<()>().await;
+        });
+        url
+    }
+
+    async fn failure(url: &str, idle: Duration, cancel: &CancellationToken) -> RequestFailure {
+        let wait = Duration::from_millis(200);
+        let sent = post_within(url, &[], bytes::Bytes::from_static(b"{}"), cancel, idle, wait);
+        let answer = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("never hangs");
+        answer.expect_err("a failure")
+    }
+
+    fn message(failure: RequestFailure) -> String {
+        match failure {
+            RequestFailure::Failed(message) => message,
+            RequestFailure::Aborted => panic!("not aborted"),
+        }
+    }
+
+    /// A gateway that takes the request and never answers ends the request with an error the
+    /// retry layer takes up, and a stop during that wait is a stop.
+    #[tokio::test]
+    async fn a_server_that_never_answers_ends_the_request() {
+        let url = stalling(Vec::new()).await;
+        let cancel = CancellationToken::new();
+        let error = message(failure(&url, Duration::from_millis(200), &cancel).await);
+        let mut reply = AssistantMessage::empty("faux", "faux", "faux-1");
+        (reply.stop_reason, reply.error_message) = (StopReason::Error, Some(error));
+        assert!(crate::retry::is_retryable_assistant_error(&reply), "{:?}", reply.error_message);
+
+        let url = stalling(Vec::new()).await;
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.cancel();
+        });
+        assert!(matches!(failure(&url, Duration::from_secs(60), &cancel).await, RequestFailure::Aborted));
+    }
+
+    /// An error's body is read to a limit and for a while only; its status and the wait it asks
+    /// for are said all the same.
+    #[tokio::test]
+    async fn an_error_body_is_bounded_in_size_and_time() {
+        let head = "HTTP/1.1 503 Busy\r\nRetry-After: 2\r\nContent-Length: 999999999\r\n\r\n";
+        for body in ["overloaded".to_string(), "x".repeat(1 << 20)] {
+            let url = stalling(format!("{head}{body}").into_bytes()).await;
+            let error = message(failure(&url, Duration::from_secs(10), &CancellationToken::new()).await);
+            assert_eq!(crate::retry::server_wait_ms(&error), Some(2000), "{error}");
+            assert!(error.contains(&body[..10]) && error.len() < 3000);
+        }
+    }
 }

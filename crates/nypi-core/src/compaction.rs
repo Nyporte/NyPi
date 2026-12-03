@@ -281,7 +281,7 @@ mod tests {
         old.usage.total_tokens = 50_000;
         old.timestamp = 1;
         old.content = vec![ContentBlock::text("x".repeat(40))];
-        let summary = crate::session::summary_message("short");
+        let summary = crate::session::summary_message("short", nypi_ai::now_ms());
         let messages = vec![summary.clone(), Message::Assistant(old.clone())];
         assert!(context_tokens(&messages) < 100);
         let mut fresh = old;

@@ -13,6 +13,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -20,7 +21,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use nypi_core::config::{Paths, WebhookSettings};
 use nypi_core::pulse::PulseSource;
 use nypi_vault::secrets::{Handle, Secret, SecretStore};
@@ -38,6 +39,14 @@ pub const NAME: &str = "webhook";
 const MAX_BODY_BYTES: usize = 12 << 20;
 const MAX_LINKS: usize = 20;
 const MAX_ATTACHMENTS: usize = 8;
+/// The most connections served at once; one past them waits until another ends.
+const MAX_CONNECTIONS: usize = 32;
+/// How long a caller may take to send its request's head, and how long its body (decision D134): a
+/// connection that says nothing, or a byte now and then, holds its place no longer.
+const HEAD_WAIT: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(10) };
+const BODY_WAIT: Duration = Duration::from_secs(120);
+/// How long one connection lasts in all: its request, the filing, and an answer that is read.
+const CONNECTION_WAIT: Duration = Duration::from_secs(180);
 /// The shortest secret the channel starts with: a guessable one is no secret.
 const MIN_SECRET_CHARS: usize = 16;
 
@@ -207,8 +216,11 @@ impl IngestWebhookChannel {
         if !self.authorized(&request) {
             return (StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
         }
-        let Ok(body) = Limited::new(request.into_body(), MAX_BODY_BYTES).collect().await else {
-            return (StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": "the request is too large" }));
+        let body = Limited::new(request.into_body(), MAX_BODY_BYTES).collect();
+        let body = match tokio::time::timeout(BODY_WAIT, body).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": "the request is too large" })),
+            Err(_) => return (StatusCode::REQUEST_TIMEOUT, json!({ "error": "the request took too long" })),
         };
         let Ok(envelope) = serde_json::from_slice::<InboundEnvelope>(&body.to_bytes()) else {
             return (StatusCode::BAD_REQUEST, json!({ "error": "the body is not an envelope (JSON)" }));
@@ -247,13 +259,11 @@ impl IngestWebhookChannel {
         port.joined(NAME);
         let mut connections = tokio::task::JoinSet::new();
         loop {
+            let room = connections.len() < MAX_CONNECTIONS;
             let stream = tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => stream,
-                    Err(_) => continue,
-                },
+                (stream, _) = nypi_node::accept::accepted(|| listener.accept()), if room => stream,
             };
             let (channel, port) = (self.clone(), port.clone());
             connections.spawn(async move {
@@ -269,8 +279,14 @@ impl IngestWebhookChannel {
                         Ok::<_, Infallible>(response)
                     }
                 });
-                let _ =
-                    hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+                // One request to a connection: a caller without the secret cannot keep its place by
+                // asking again and again.
+                let serving = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEAD_WAIT)
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service);
+                let _ = tokio::time::timeout(CONNECTION_WAIT, serving).await;
             });
         }
     }
@@ -473,5 +489,38 @@ mod tests {
         let mut byte = [0u8; 1];
         let read = tokio::time::timeout(std::time::Duration::from_secs(5), idle.read(&mut byte)).await;
         assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "the connection was closed with the channel: {read:?}");
+    }
+
+    /// Decision D134: callers that connect and say nothing hold their places only until their
+    /// request was due, so however many there are, one that does ask is answered.
+    #[tokio::test]
+    async fn silent_callers_do_not_keep_others_out() {
+        use tokio::io::AsyncReadExt;
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let settings = WebhookSettings { enabled: true, ..Default::default() };
+        let handle = Handle::parse(&settings.secret).unwrap();
+        SecretStore::open(&paths.home).unwrap().set(&handle, "a-long-enough-webhook-secret").unwrap();
+        let channel = Arc::new(IngestWebhookChannel::new(&paths, &settings).unwrap());
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &FauxProvider::new(vec![])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn(channel.serve_on(listener, primary.thread().port(), shutdown.clone()));
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            silent.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asked = reqwest::Client::new().post(format!("http://{address}/ingest")).send();
+        let mut asked = Box::pin(asked);
+        assert!(tokio::time::timeout(Duration::from_millis(150), &mut asked).await.is_err(), "no place yet");
+        let answer = tokio::time::timeout(Duration::from_secs(10), asked).await.expect("a place came free").unwrap();
+        assert_eq!(answer.status(), 401);
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(5), silent[0].read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "a caller that said nothing was let go");
+        shutdown.cancel();
+        serving.await.unwrap();
     }
 }

@@ -167,7 +167,7 @@ never edit that tree.
   `channels.telegram.botTokenSecret`) is read from the secret store by handle, with the old environment variable only
   as a fallback; a handle that is named but holds nothing keeps the channel off (decision D91).
 - A task may run on a coding agent over the Agent Client Protocol (decisions D109, D110): agy by default, others by name
-  under `tasks.acpAgents`, as the task runtime's driver (`runtime::Driver::Acp`, `nypi-core/src/acp_worker.rs`),
+  under `tasks.acpAgents`, as the task runtime's driver (`runtime::Driver::Acp`, `nypi-core/src/acp_worker/`),
   so its ledger, session, `[tN]`, and review stay the harness's. A harness is a node's: every computer's node (the hub's
   own included) hosts it through `device::LocalHarnessHost`, from that device's own settings, and the hub only names it
   (`NodeLink::open_acp`); never send a program or a flag to a node. Start it only through `acp_worker::launch` (inside
@@ -188,13 +188,15 @@ never edit that tree.
 - Every approval question goes through one gate in the Inspector (decision D109): the guard (`Guard::check` /
   `check_external`), then the approval reviewer (`guardian.rs`), then the user. The reviewer may only let a call run
   (clean JSON, `allow`, risk at or under `maxAutoApproveRisk`, never above medium); every other outcome, its own errors
-  included, goes to the user. It never runs on chat's reads (`allowed_unasked`). A question unanswered within
-  `approval.timeoutSeconds` is denied and closed everywhere. A trusted folder's `.nypi/settings.json` sets only what
-  `PROJECT_SETTINGS` (an allowlist in `config.rs`, decision D125) names; a new setting is the user's own until it is
-  put there, and `USER_ONLY_SETTINGS` (approvals, the reviewer, trusted credentials, the sandbox, env files, the task
-  runner and coding agents, the hub, relay, board, channels, updates) lists what must never be. An approval is shown
-  and closed by its own id (`Approval::Asked`, `Approval::Closed`): never clear an interface's or the shell's open
-  approvals in bulk when a run settles, since a task beside it may still be asking.
+  included, goes to the user. It never runs on chat's reads (`allowed_unasked`), and never on an `Ask::User` (decision
+  D134: a credential for a host not trusted with it). What a shell command would run is read by `inspector/shell.rs`
+  alone. A question unanswered within `approval.timeoutSeconds` is denied and closed everywhere. A trusted folder's
+  `.nypi/settings.json` sets only what `PROJECT_SETTINGS` (an allowlist in `config.rs`, decision D125) names; a new
+  setting is the user's own until it is put there, and `USER_ONLY_SETTINGS` (approvals, the reviewer, trusted
+  credentials, the sandbox, env files, the task runner and coding agents, the hub, relay, board, channels, updates)
+  lists what must never be. An approval is shown and closed by its own id (`Approval::Asked`, `Approval::Closed`): never
+  clear an interface's or the shell's open approvals in bulk when a run settles, since a task beside it may still be
+  asking.
 - A trusted folder on another device may set only what shapes a run there and cannot weaken the hub (decision D91,
   `Runtime::apply_trusted_settings`): the thinking level, compaction, retries, and tools added to the approval list.
   Never read the approval mode, env files, MCP servers, the sandbox, channels, the hub, the board, or command tools
@@ -243,8 +245,9 @@ never edit that tree.
   around a call (how long it may wait) travels in its `ToolContext`, never in the model's arguments.
 - Retries have one authority (decision D126): `nypi_ai::retry::retry_delay` decides for `RetryState` and
   `retry_assistant_call` alike (a server's `Retry-After` honored up to `maxAgentDelayMs`, overflow left to
-  compaction). `post_json` sends once; never retry underneath. Keys are read through `nypi_ai::auth` (`AuthSnapshot`
-  for many models at once; each home's env files named by `Settings::use_env_files`, read again when they change).
+  compaction). `provider::post_bytes` (beneath `post_json`) sends once; never retry underneath. Keys are read through
+  `nypi_ai::auth` (`AuthSnapshot` for many models at once; each home's env files named by `Settings::use_env_files`,
+  read again when they change).
 - Nothing the agent can call may write inside NyPi's home (`~/.nypi`) or a project's `.nypi` folder, or read key
   files. `Protected` (nypi-core/src/protected.rs) is the one definition; the guard and the tool sandbox both use
   it. A new subprocess the agent can start goes through `Sandbox::command`. The vault (`~/.nypi/vault`) is
@@ -337,7 +340,14 @@ never edit that tree.
   `flock`: a child forked while an `flock` is held keeps it until it execs.
 - No secrets in logs, prompts, or URLs. Env files are loaded into a private lookup, never exported to tool
   subprocesses, and the keys NyPi itself was started with are taken out of every subprocess the agent can start
-  (`sandbox::scrub_env`, which `Sandbox::command` applies; decision D76).
+  (`Sandbox::scrub_env`, which `Sandbox::command` applies; decision D76).
+- What comes from outside is bounded as it is read (decision D134): lines through `nypi_node::lines` (`Lines` wherever
+  the wait may be dropped, in a `select!` or under a timeout; `Tail` for stderr), response bodies in `nypi-core` through
+  `tools/body.rs`, connections through `nypi_node::accept::accepted` and a limit on those not yet recognized. Never
+  Tokio's own `lines()` on what another program or machine sends, nor a response's `bytes()`, `text()`, or `json()` in
+  `nypi-core`. A program kept running beside NyPi is a `child::GroupChild`.
+- What a run holds, it holds by guards (decision D134): `runtime::ActiveRun`, `AbortOnDropHandle`, `worker::Reporting`,
+  and those of `acp_worker`; never a `set_x(true)` whose `set_x(false)` a dropped future or a panic would skip.
 
 ## Commands
 

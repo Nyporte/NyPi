@@ -14,15 +14,19 @@
 //! settings name, started in its own sandbox, their lines carried to the hub, with the task's
 //! Fabric MCP endpoint on the device's loopback (`fabric_mcp`).
 
+pub mod accept;
 pub mod fabric_mcp;
 mod frame;
 pub mod harness;
 pub mod identity;
 mod journal;
+pub mod lines;
 pub mod link;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 pub use harness::{
@@ -157,6 +161,20 @@ impl ActiveAcp {
     }
 }
 
+/// How long an update waits for the calls and sessions under way to end.
+const UPDATE_WAIT: Duration = Duration::from_secs(60);
+/// What a call or a session that comes while the machine updates is told.
+pub(crate) const UPDATING: &str = "this device is updating NyPi and starts again in a moment; ask again then";
+
+/// A mark taken off when this is dropped.
+struct Cleared<'a>(&'a AtomicBool);
+
+impl Drop for Cleared<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A call's place in `Node::running`, taken out when the call ends or is dropped.
 struct Running<'a> {
     node: &'a Node,
@@ -199,8 +217,14 @@ pub struct Node {
     hub_news: Mutex<Option<HubNews>>,
     /// How this machine updates itself when the hub asks (`ToNode::Update`, decision D98).
     updater: Mutex<Option<Updater>>,
+    /// An update was asked for and has not been answered: one at a time.
+    update_asked: AtomicBool,
+    /// The updater is at work, so nothing new starts here: it would be cut off by the restart.
+    /// Set only under the locks of `running` and `acp_sessions`, both found empty, and read under
+    /// the one a new call or session is entered in, so none starts in between (decision D134).
+    updating: AtomicBool,
     /// This machine runs the relay too.
-    relay: std::sync::atomic::AtomicBool,
+    relay: AtomicBool,
     /// How this device starts its coding harnesses, when it hosts any (decision D110).
     harnesses: Option<Arc<dyn HarnessHost>>,
     /// The ACP sessions links carry now, by id.
@@ -230,7 +254,9 @@ impl Node {
             current: Mutex::default(),
             hub_news: Mutex::default(),
             updater: Mutex::default(),
-            relay: std::sync::atomic::AtomicBool::new(false),
+            update_asked: AtomicBool::new(false),
+            updating: AtomicBool::new(false),
+            relay: AtomicBool::new(false),
             links: std::sync::atomic::AtomicU64::new(0),
             harnesses: None,
             acp_sessions: Mutex::default(),
@@ -285,21 +311,56 @@ impl Node {
 
     /// Say in the report that this machine runs the relay too.
     pub fn set_relay(&self, relay: bool) {
-        self.relay.store(relay, std::sync::atomic::Ordering::SeqCst);
+        self.relay.store(relay, Ordering::SeqCst);
     }
 
-    /// Update as the hub asked: once the calls under way have ended (or after a minute), with
-    /// the program's updater. Its answer, or why there is none.
+    /// Update as the hub asked: with the program's updater, once the calls and sessions under way
+    /// have ended. Its answer, or why there is none: an update is asked for already, or the node
+    /// was still at work after `UPDATE_WAIT` (an update ends whatever runs, so it never begins
+    /// over a call; the hub asks again).
     pub(crate) async fn update(&self, version: Option<String>) -> Result<String, String> {
+        self.update_within(version, UPDATE_WAIT).await
+    }
+
+    async fn update_within(&self, version: Option<String>, wait: Duration) -> Result<String, String> {
         let updater = self.updater.lock().unwrap().clone();
         let Some(updater) = updater else { return Err("this node cannot update itself".into()) };
-        for _ in 0..600 {
-            if self.running.lock().unwrap().is_empty() && self.acp_sessions.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if self.update_asked.swap(true, Ordering::SeqCst) {
+            return Err("an update of this machine is already under way".into());
         }
+        // Cleared however this ends: answered, refused, or dropped.
+        let _asked = Cleared(&self.update_asked);
+        let deadline = tokio::time::Instant::now() + wait;
+        while let Err(busy) = self.begin_updating() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "still at work after {} s ({busy} call(s) or session(s) under way), so nothing was changed; ask \
+                     again when they have ended",
+                    wait.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _updating = Cleared(&self.updating);
         updater(version).await
+    }
+
+    /// Let nothing new start, when nothing is under way; else how much is.
+    fn begin_updating(&self) -> Result<(), usize> {
+        let running = self.running.lock().unwrap();
+        let sessions = self.acp_sessions.lock().unwrap();
+        match running.len() + sessions.len() {
+            0 => {
+                self.updating.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            busy => Err(busy),
+        }
+    }
+
+    /// Whether the updater is at work: asked while holding `running` or `acp_sessions`.
+    pub(crate) fn is_updating(&self) -> bool {
+        self.updating.load(Ordering::SeqCst)
     }
 
     pub(crate) fn hub_said(&self, epoch: u64, direct: Vec<String>, proof: Option<nypi_node_proto::EpochProof>) {
@@ -335,7 +396,7 @@ impl Node {
         let mut running: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         running.extend(self.acp_sessions.lock().unwrap().keys().map(|id| format!("acp:{id}")));
         running.sort();
-        let relay = self.relay.load(std::sync::atomic::Ordering::SeqCst);
+        let relay = self.relay.load(Ordering::SeqCst);
         let harnesses = self.harnesses.as_ref().map(|host| host.declarations()).unwrap_or_default();
         Report { identity: self.identity.clone(), tools: self.declarations(), running, relay, harnesses }
     }
@@ -388,7 +449,14 @@ impl Node {
             return refuse(reason);
         }
         let cancel = CancellationToken::new();
-        self.running.lock().unwrap().insert(call.id.clone(), cancel.clone());
+        {
+            let mut running = self.running.lock().unwrap();
+            if self.is_updating() {
+                drop(running);
+                return refuse(UPDATING.to_string());
+            }
+            running.insert(call.id.clone(), cancel.clone());
+        }
         // Taken out however the call ends, the future dropped mid-run included, so the report
         // never names a call nothing runs and `update` never waits on one.
         let running = Running { node: self, id: &call.id, cancel: cancel.clone() };
@@ -635,14 +703,14 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let mut kinds = Vec::new();
         for _ in 0..2 {
-            let line = link::read_line(&mut reader, link::MAX_LINE).await.unwrap().unwrap();
+            let line = lines::read_line(&mut reader, link::MAX_LINE).await.unwrap().unwrap();
             kinds.push(serde_json::from_str::<Value>(&line).unwrap()["type"].clone());
         }
         assert_eq!(kinds, ["hello", "finished"]);
         for message in [proto::ToNode::Ack { id: "c-1".into() }, proto::ToNode::Ping] {
             to_node.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
         }
-        let pong = link::read_line(&mut reader, link::MAX_LINE).await.unwrap().unwrap();
+        let pong = lines::read_line(&mut reader, link::MAX_LINE).await.unwrap().unwrap();
         assert!(pong.contains("pong"));
         assert!(node.unacknowledged().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -661,5 +729,71 @@ mod tests {
         assert_eq!(node.report().running, ["acp:a-1"]);
         node.acp_sessions.lock().unwrap().remove("a-1");
         assert!(node.report().running.is_empty());
+    }
+
+    /// One update at a time, and while the updater is at work nothing new starts here: a call and
+    /// a session are refused, saying why, and taken again once it has answered (decision D134).
+    #[tokio::test]
+    async fn one_update_at_a_time_and_nothing_starts_under_it() {
+        let mut node = Node::this_computer();
+        node.register(Arc::new(Echo));
+        let node = Arc::new(node);
+        let (begun, finish) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        node.on_update(Arc::new({
+            let (begun, finish, runs) = (begun.clone(), finish.clone(), runs.clone());
+            move |_| {
+                let (begun, finish) = (begun.clone(), finish.clone());
+                runs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    begun.notify_one();
+                    finish.notified().await;
+                    Ok("in place".into())
+                })
+            }
+        }));
+        let first = tokio::spawn({
+            let node = node.clone();
+            async move { node.update(None).await }
+        });
+        begun.notified().await;
+        assert!(node.update(None).await.unwrap_err().contains("already under way"));
+        let refused = all(&node, call("c-1", "echo", json!({ "text": "hi" }))).await;
+        assert!(
+            matches!(&refused[..], [FromNode::Refused { reason, .. }] if reason.contains("updating")),
+            "{refused:?}"
+        );
+        assert!(node.report().running.is_empty());
+        finish.notify_one();
+        assert_eq!(first.await.unwrap().unwrap(), "in place");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(all(&node, call("c-2", "echo", json!({ "text": "hi" }))).await.len(), 3, "taken again");
+        // Asked again, it runs again; one dropped half way leaves nothing held either.
+        let again = tokio::time::timeout(Duration::from_millis(50), node.update(None)).await;
+        assert!(again.is_err() && runs.load(Ordering::SeqCst) == 2);
+        assert_eq!(all(&node, call("c-3", "echo", json!({ "text": "hi" }))).await.len(), 3);
+    }
+
+    /// A node still at work when the wait is over is not updated under the call: the updater never
+    /// runs, and the hub is told how much was under way.
+    #[tokio::test]
+    async fn an_update_never_begins_over_a_call_or_a_session() {
+        let mut node = Node::this_computer();
+        node.register(Arc::new(Echo));
+        let node = Arc::new(node);
+        node.on_update(Arc::new(|_| Box::pin(async { panic!("the updater ran over work under way") })));
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let running = tokio::spawn({
+            let node = node.clone();
+            async move { node.call(call("c-1", "echo", json!({ "wait": true })), events).await }
+        });
+        assert_eq!(heard.recv().await, Some(FromNode::Started { id: "c-1".into() }));
+        let refused = node.update_within(None, Duration::from_millis(150)).await.unwrap_err();
+        assert!(refused.contains("1 call(s)") && refused.contains("nothing was changed"), "{refused}");
+        node.cancel("c-1");
+        running.await.unwrap();
+        let session = ActiveAcp::Opening { serial: 1, stop: CancellationToken::new() };
+        node.acp_sessions.lock().unwrap().insert("a-1".into(), session);
+        assert!(node.update_within(None, Duration::ZERO).await.is_err());
     }
 }

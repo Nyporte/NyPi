@@ -293,7 +293,7 @@ async fn say(paths: &Paths, address: &str, fingerprint: &str, hello: &pairing::H
     let (read, mut write) = tokio::io::split(stream);
     write.write_all(format!("{}\n", serde_json::to_string(hello).unwrap()).as_bytes()).await.unwrap();
     let mut read = BufReader::new(read);
-    serde_json::from_str(&nypi_node::link::read_line(&mut read, 1 << 16).await.unwrap().unwrap()).unwrap()
+    serde_json::from_str(&nypi_node::lines::read_line(&mut read, 1 << 16).await.unwrap().unwrap()).unwrap()
 }
 
 /// With the relay out of reach, an old hub is shown the higher epoch by a node that was given the

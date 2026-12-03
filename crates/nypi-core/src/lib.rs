@@ -8,6 +8,7 @@ pub mod board_link;
 pub mod briefing;
 pub mod campaign;
 pub mod chat;
+pub mod child;
 pub mod citations;
 pub mod compaction;
 pub mod config;

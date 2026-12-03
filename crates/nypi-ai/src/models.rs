@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::stamp::{Stamp, path_key, stamp_of};
 use crate::types::Usage;
 
 /// Wire protocol a model is served through.
@@ -256,11 +257,27 @@ impl Model {
 
 const BUILTIN_MODELS: &str = include_str!("../data/models.json");
 
-/// A file's modification time and size, as last read.
-type Stamp = (Option<std::time::SystemTime>, u64);
-
 /// A catalog merged with a user's model file: the file, its stamp, and the models.
 type Loaded = (std::path::PathBuf, Stamp, std::sync::Arc<Vec<Model>>);
+
+/// The environment variables that hold the keys of the models in `path` (a user's model file)
+/// and the built-in catalog: what a program NyPi starts must not be given, beside
+/// `auth::provider_env_vars` (decision D134). A file the registry refuses still names them: the
+/// mistake elsewhere in it must not put a key back into every subprocess.
+pub fn key_env_vars(path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = match ModelRegistry::load(path) {
+        Ok(registry) => registry.all().iter().filter_map(|model| model.api_key_env.clone()).collect(),
+        Err(_) => {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let models: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let named = models.as_array().into_iter().flatten().filter_map(|model| model["apiKeyEnv"].as_str());
+            named.map(str::to_string).collect()
+        }
+    };
+    names.sort();
+    names.dedup();
+    names
+}
 
 /// The catalogs merged with a user's model file, newest first (`ModelRegistry::load`).
 static LOADED: std::sync::Mutex<Vec<Loaded>> = std::sync::Mutex::new(Vec::new());
@@ -328,9 +345,8 @@ impl ModelRegistry {
     /// the board and the runtimes ask for it on every settings read, and the file seldom
     /// changes. At most `KEPT_CATALOGS` are kept, and one whose file is gone is let go.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let Some(stamp) = std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len())) else {
-            return Ok(Self::builtin());
-        };
+        let path = &path_key(path);
+        let Some(stamp) = stamp_of(path) else { return Ok(Self::builtin()) };
         let mut kept = LOADED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, _, models)) = kept.iter().find(|(file, seen, _)| file == path && *seen == stamp) {
             return Ok(ModelRegistry { models: models.clone() });
@@ -479,5 +495,26 @@ mod tests {
         assert_eq!(model.native_effort(ThinkingLevel::Minimal).as_deref(), Some("low"));
         model.reasoning = false;
         assert_eq!(model.native_effort(ThinkingLevel::High), None);
+    }
+
+    /// A custom model's key variable is known also when the file does not load, and by whatever
+    /// path the file is named.
+    #[test]
+    fn the_key_variables_of_a_model_file_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        assert!(key_env_vars(&file).iter().all(|name| !name.starts_with("MY_")));
+        let model = |env: &str| {
+            let mut model = serde_json::to_value(crate::providers::faux::faux_model()).unwrap();
+            model["id"] = env.to_lowercase().into();
+            model["apiKeyEnv"] = env.into();
+            model
+        };
+        std::fs::write(&file, serde_json::json!([model("MY_GATEWAY"), model("MY_OTHER")]).to_string()).unwrap();
+        let names = key_env_vars(&dir.path().join("./gone/../models.json"));
+        assert!(names.contains(&"MY_GATEWAY".to_string()) && names.contains(&"MY_OTHER".to_string()));
+        std::fs::write(&file, r#"[{"apiKeyEnv":"MY_BROKEN"}]"#).unwrap();
+        assert!(ModelRegistry::load(&file).is_err());
+        assert_eq!(key_env_vars(&file), ["MY_BROKEN"]);
     }
 }

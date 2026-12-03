@@ -129,7 +129,8 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
         Some(Some(Control::Refused { reason, .. })) => anyhow::bail!("the relay refused this hub: {reason}"),
         _ => anyhow::bail!("the relay did not answer the registration"),
     }
-    let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    // Only pongs wait here, and a relay that pings faster than it reads gets fewer of them.
+    let (say, mut said) = tokio::sync::mpsc::channel::<Message>(4);
     // Dropped with this registration, which a stopped or handed-over hub drops: the relay's
     // connection then closes instead of being kept open by its pings.
     let _writing = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -150,7 +151,7 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
             Ok(Err(error)) => break Err(error.into()),
             Ok(Ok(None | Some(Message::Close))) => break Ok(()),
             Ok(Ok(Some(Message::Ping(bytes)))) => {
-                let _ = say.send(Message::Pong(bytes));
+                let _ = say.try_send(Message::Pong(bytes));
             }
             Ok(Ok(Some(Message::Text(text)))) => {
                 if let Ok(Control::Open { id, token, kind, from }) = serde_json::from_str(&text) {

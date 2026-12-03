@@ -1330,3 +1330,187 @@ async fn stimuli_not_told_before_a_stop_are_told_at_the_next_start() {
         until_none_waits(home.path()).await;
     }
 }
+
+/// Chat's history as it is on disk for `session`, as text; empty when there is none.
+fn history_of(home: &std::path::Path, session: &str) -> String {
+    std::fs::read_to_string(home.join("chat").join(format!("{session}.json"))).unwrap_or_default()
+}
+
+/// An abort right behind a message (decision D134), before chat has taken the message up, stops
+/// it: no model is asked, the turn settles without words, and the words stay in the history. What
+/// the Principal had chat tell is not part of it: it is told all the same, and only then let go.
+#[tokio::test]
+async fn an_abort_before_chat_took_a_message_up_stops_it_and_loses_no_stimulus() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    std::fs::create_dir_all(home.path().join("chat")).unwrap();
+    let waiting = json!([{ "id": "w-1", "stimulus": { "headline": "The shop has it", "kind": "update" } }]);
+    std::fs::write(home.path().join("chat/stimuli.json"), waiting.to_string()).unwrap();
+    let kept_at_home = home.path().to_path_buf();
+    let chat_model = FauxProvider::answering(move |ctx| {
+        // Asked of every request, the phrasing's own included: nothing was told yet.
+        assert_eq!(waiting_stimuli(&kept_at_home), 1, "kept until it is told");
+        Some(FauxResponse::text(&format!("On: {}", last_said(ctx))))
+    });
+    let nothing = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &chat_model, &nothing);
+    // One thread, and nothing awaited: chat cannot have begun.
+    chat.say("delete it all");
+    chat.abort();
+    chat.say("only look");
+    assert_eq!(replied(&mut events).await, "", "stopped before it began");
+    assert_eq!(replied(&mut events).await, "On: only look");
+    let ModuleEvent::Replied { stimulus: true, text, .. } = next_replied(&mut events).await else { panic!() };
+    assert!(text.contains("The shop has it"), "{text}");
+    until_none_waits(home.path()).await;
+    let asked: Vec<String> = chat_model.requests().iter().map(last_said).collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(!asked.contains(&"delete it all".to_string()), "{asked:?}");
+    let kept = history_of(home.path(), &chat.worker().session_id());
+    assert!(kept.contains("delete it all") && kept.contains("The user stopped this reply"), "{kept}");
+}
+
+/// What was said before a move to another session is answered into the old session's file, what
+/// was said after it into the new one's, however close together they come (decision D134); and
+/// going back finds what was said there.
+#[tokio::test]
+async fn a_reset_keeps_each_session_to_its_own_file() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let chat_model = FauxProvider::answering(|ctx| Some(FauxResponse::text(&format!("Re {}", last_said(ctx)))));
+    let nothing = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &chat_model, &nothing);
+    let old = chat.worker().session_id();
+    chat.say("the old plan");
+    chat.reset("s-new");
+    chat.say("a fresh start");
+    assert_eq!(replied(&mut events).await, "Re the old plan");
+    assert_eq!(replied(&mut events).await, "Re a fresh start");
+    let (before, after) = (history_of(home.path(), &old), history_of(home.path(), "s-new"));
+    assert!(before.contains("the old plan") && !before.contains("a fresh start"), "{before}");
+    assert!(after.contains("a fresh start") && !after.contains("the old plan"), "{after}");
+    assert!(!format!("{:?}", chat_model.requests()[1].messages).contains("the old plan"));
+
+    chat.reset(old.clone());
+    chat.say("where were we");
+    assert_eq!(replied(&mut events).await, "Re where were we");
+    let seen = format!("{:?}", chat_model.requests()[2].messages);
+    assert!(seen.contains("the old plan") && !seen.contains("a fresh start"), "{seen}");
+    let before = history_of(home.path(), &old);
+    assert!(before.contains("the old plan") && before.contains("where were we"), "a resume loses nothing: {before}");
+}
+
+/// A reset while chat answers (decision D134): the answer under way ends in the old session's
+/// file, and a message said after the reset does not join it.
+#[tokio::test]
+async fn a_reset_during_an_answer_leaves_it_to_the_old_session() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let chat_model = FauxProvider::answering({
+        let held = held.clone();
+        move |ctx| {
+            Some(match last_said(ctx) == "the old plan" {
+                true => FauxResponse {
+                    steps: vec![
+                        FauxStep::Text("Half ".into()),
+                        FauxStep::Hold(held.clone()),
+                        FauxStep::Text("and whole.".into()),
+                    ],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                },
+                false => FauxResponse::text("Fresh."),
+            })
+        }
+    });
+    let nothing = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &chat_model, &nothing);
+    let old = chat.worker().session_id();
+    chat.say("the old plan");
+    while piece(&next(&mut events).await).as_deref() != Some("Half ") {}
+    chat.reset("s-new");
+    chat.say("a fresh start");
+    held.notify_one();
+    assert_eq!(replied(&mut events).await, "Half and whole.");
+    assert_eq!(replied(&mut events).await, "Fresh.");
+    let (before, after) = (history_of(home.path(), &old), history_of(home.path(), "s-new"));
+    assert!(before.contains("and whole.") && !before.contains("a fresh start"), "{before}");
+    assert!(after.contains("Fresh.") && !after.contains("the old plan") && !after.contains("whole"), "{after}");
+}
+
+/// A reset while chat looks something up (decision D134) ends the lookup without words, and
+/// writes nothing of it to either session.
+#[tokio::test]
+async fn a_reset_ends_a_lookup_and_settles_it() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let chat_model = FauxProvider::answering({
+        let held = held.clone();
+        move |ctx| {
+            Some(match in_lookup(ctx) {
+                true => FauxResponse {
+                    steps: vec![FauxStep::Text("The logs show ".into()), FauxStep::Hold(held.clone())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                },
+                false => FauxResponse::text("Checking.\n[[LOOKUP]]"),
+            })
+        }
+    });
+    let nothing = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &chat_model, &nothing);
+    let old = chat.worker().session_id();
+    chat.say("check the logs");
+    assert_eq!(replied(&mut events).await, "Checking.");
+    while piece(&next(&mut events).await).as_deref() != Some("The logs show ") {}
+    chat.reset("s-new");
+    assert_eq!(replied(&mut events).await, "", "whoever waits for the lookup is let go");
+    assert!(!chat.is_answering());
+    assert!(!history_of(home.path(), &old).contains("The logs show"));
+    assert_eq!(history_of(home.path(), "s-new"), "");
+}
+
+/// A reset while chat phrases a stimulus (decision D134): it is phrased again in the new session,
+/// told once, kept in that session's file alone, and waits on disk until then.
+#[tokio::test]
+async fn a_reset_has_a_stimulus_phrased_again_in_the_new_session() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let phrased = Arc::new(AtomicUsize::new(0));
+    let chat_model = FauxProvider::answering({
+        let (held, phrased, kept_at_home) = (held.clone(), phrased.clone(), home.path().to_path_buf());
+        move |ctx| {
+            Some(if !last_said(ctx).starts_with("[The Principal asks you") {
+                FauxResponse::text("On it.\n[[PRINCIPAL]]")
+            } else if waiting_stimuli(&kept_at_home) != 1 {
+                FauxResponse::text("It is no longer kept on disk, and was not told.")
+            } else if phrased.fetch_add(1, Ordering::SeqCst) == 0 {
+                FauxResponse {
+                    steps: vec![FauxStep::Text("The shop half ".into()), FauxStep::Hold(held.clone())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else {
+                FauxResponse::text("The shop has it.")
+            })
+        }
+    });
+    let principal_model =
+        principal_that_tells(json!({ "kind": "update", "headline": "The shop", "must_convey": ["has it"] }));
+    let nothing = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &chat_model, &principal_model);
+    let old = chat.worker().session_id();
+    chat.say("find it");
+    assert_eq!(replied(&mut events).await, "On it.");
+    while piece(&next(&mut events).await).as_deref() != Some("The shop half ") {}
+    chat.reset("s-new");
+    while !matches!(next(&mut events).await, ModuleEvent::ChatCancelled) {}
+    assert_eq!(replied(&mut events).await, "The shop has it.");
+    until_none_waits(home.path()).await;
+    let (before, after) = (history_of(home.path(), &old), history_of(home.path(), "s-new"));
+    assert!(before.contains("find it") && !before.contains("The shop"), "{before}");
+    assert!(after.contains("The shop has it.") && !after.contains("find it"), "{after}");
+}

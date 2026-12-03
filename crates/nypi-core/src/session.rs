@@ -1,16 +1,21 @@
 //! JSONL session files in Pi's v3 format: a header line, then entries that form a tree via
 //! `parentId`. The active branch is the path from the root to the current leaf. A store given
 //! the home's secret scrubber (`scrub_with`) writes no known secret to its file.
+//!
+//! The file is written and read as every log of NyPi's is (`nypi_vault::jsonl`, decision D134):
+//! whole lines in one write, synced, under the file's one write lock, the user's alone; and a line
+//! a crash tore, inside a character or not, costs only itself. The tree (`tree`) is read and
+//! copied in a module of its own.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use nypi_ai::{ContentBlock, Message, UserMessage, content_from_string_or_blocks, now_ms, text_of};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod tree;
 
 pub const SESSION_VERSION: u32 = 3;
 
@@ -38,6 +43,14 @@ pub struct Meta {
     pub id: String,
     pub parent_id: Option<String>,
     pub timestamp: String,
+}
+
+impl Meta {
+    /// When the entry was made, in milliseconds; now, for a time that does not read (which no
+    /// reply before this moment can be newer than).
+    fn at_ms(&self) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(&self.timestamp).map_or_else(|_| now_ms(), |at| at.timestamp_millis())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -225,9 +238,11 @@ impl SessionStore {
 
     /// Load a session file; the leaf is the last entry.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("Cannot read session {}", path.display()))?;
-        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-        let header: Header = serde_json::from_str(lines.next().unwrap_or_default())
+        let bytes = std::fs::read(path).with_context(|| format!("Cannot read session {}", path.display()))?;
+        // Cut at newlines before decoding: bytes torn inside a character spoil only their own line.
+        let mut lines =
+            bytes.split(|byte| *byte == b'\n').map(String::from_utf8_lossy).filter(|line| !line.trim().is_empty());
+        let header: Header = serde_json::from_str(&lines.next().unwrap_or_default())
             .with_context(|| format!("Invalid session header in {}", path.display()))?;
         if header.kind != "session" {
             bail!("{} is not a session file", path.display());
@@ -241,15 +256,25 @@ impl SessionStore {
             header_written: true,
             scrubber: None,
         };
+        // Where the tree stood at the last line that could not be read, if there was one.
+        let mut before_lost: Option<Option<String>> = None;
         for line in lines {
-            if let Some(entry) = parse_entry(line) {
-                store.index(entry);
+            let Some(mut entry) = parse_entry(&line) else {
+                before_lost = Some(store.leaf.clone());
+                continue;
+            };
+            // What followed the lost entry follows the one before it: without that, everything
+            // said before a spoiled line would leave the branch, and the model's context with it.
+            if let Some(before) = &before_lost
+                && entry.meta().parent_id.as_ref().is_some_and(|parent| !store.by_id.contains_key(parent))
+            {
+                entry.set_parent(before.clone());
             }
+            store.index(entry);
         }
         Ok(store)
     }
 
-    /// Most recently modified session for `cwd`.
     /// The hub's one conversation (decision D79): the newest session in `sessions/primary`,
     /// whatever folder the hub was started in, or a new one there.
     pub fn primary(sessions_dir: &Path, cwd: &Path) -> anyhow::Result<Self> {
@@ -257,7 +282,9 @@ impl SessionStore {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
             .unwrap_or_default();
-        files.retain(|path| path.extension().is_some_and(|x| x == "jsonl"));
+        // A file whose first line never ended was torn before anything was said in it: the
+        // conversation is still the one before, or a new one, and the hub must start (D134).
+        files.retain(|path| path.extension().is_some_and(|x| x == "jsonl") && !torn_at_birth(path));
         // A session's file name begins with when it was made.
         files.sort();
         match files.pop() {
@@ -272,6 +299,7 @@ impl SessionStore {
         }
     }
 
+    /// Most recently modified session for `cwd`.
     pub fn most_recent(sessions_dir: &Path, cwd: &Path) -> Option<PathBuf> {
         Self::list(sessions_dir, cwd).into_iter().next().map(|info| info.path)
     }
@@ -437,115 +465,6 @@ impl SessionStore {
             .filter(|name| !name.is_empty())
     }
 
-    /// The newest label on each entry, with when it was set; a label without text clears it.
-    fn labels(&self) -> HashMap<String, (String, String)> {
-        let mut labels = HashMap::new();
-        for entry in &self.entries {
-            if let Entry::Other { meta, raw } = entry
-                && raw["type"] == "label"
-                && let Some(target) = raw["targetId"].as_str()
-            {
-                match raw["label"].as_str().filter(|l| !l.is_empty()) {
-                    Some(label) => labels.insert(target.to_string(), (label.to_string(), meta.timestamp.clone())),
-                    None => labels.remove(target),
-                };
-            }
-        }
-        labels
-    }
-
-    /// The whole tree as Pi's `getTree` gives it: each node's entry, its children oldest first,
-    /// and its label. Built from the leaves up, without recursion: an unbranched session is one
-    /// chain as deep as it is long.
-    pub fn tree_json(&self) -> Vec<Value> {
-        let labels = self.labels();
-        let mut children: Vec<Vec<(String, Value)>> = vec![Vec::new(); self.entries.len()];
-        let mut roots = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate().rev() {
-            let mut kids = std::mem::take(&mut children[index]);
-            kids.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut node = serde_json::Map::new();
-            node.insert("entry".into(), entry.to_json());
-            node.insert("children".into(), Value::Array(kids.into_iter().map(|(_, n)| n).collect()));
-            if let Some((label, at)) = labels.get(entry.id()) {
-                node.insert("label".into(), Value::String(label.clone()));
-                node.insert("labelTimestamp".into(), Value::String(at.clone()));
-            }
-            let item = (entry.meta().timestamp.clone(), Value::Object(node));
-            match entry.meta().parent_id.as_deref().filter(|p| *p != entry.id()).and_then(|p| self.by_id.get(p)) {
-                // A parent always comes earlier in the file, so it has not been built yet.
-                Some(&parent) if parent < index => children[parent].push(item),
-                _ => roots.push(item.1),
-            }
-        }
-        roots.reverse();
-        roots
-    }
-
-    /// A new session holding only the path from the root to `leaf_id`, naming this one as its
-    /// parent (Pi's `createBranchedSession`). Labels on the path come along, re-created at its
-    /// end, so the entries that followed a label are re-chained past it.
-    pub fn branched(&self, leaf_id: &str) -> anyhow::Result<SessionStore> {
-        if !self.by_id.contains_key(leaf_id) {
-            bail!("Entry {leaf_id} not found");
-        }
-        let mut store = if self.is_persistent() {
-            let mut store = Self::create(Path::new(""), Path::new(&self.header.cwd));
-            store.path = self.path.with_file_name(store.path.file_name().unwrap_or_default());
-            store.header.parent_session = Some(self.path.display().to_string());
-            store
-        } else {
-            Self::ephemeral(Path::new(&self.header.cwd))
-        };
-        store.scrubber = self.scrubber.clone();
-        let mut parent: Option<String> = None;
-        let mut skipped_labels: Vec<String> = Vec::new();
-        let mut moved: HashMap<String, String> = HashMap::new();
-        for entry in self.path_to(Some(leaf_id)) {
-            if entry.kind() == "label" {
-                skipped_labels.push(entry.id().to_string());
-                continue;
-            }
-            for label in skipped_labels.drain(..) {
-                moved.insert(label, entry.id().to_string());
-            }
-            let mut entry = entry.clone();
-            entry.set_parent(parent.clone());
-            if let Entry::Compaction { first_kept_entry_id, .. } = &mut entry
-                && let Some(next) = moved.get(first_kept_entry_id)
-            {
-                *first_kept_entry_id = next.clone();
-            }
-            parent = Some(entry.id().to_string());
-            store.append(entry)?;
-        }
-        let mut labels: Vec<(String, (String, String))> =
-            self.labels().into_iter().filter(|(target, _)| store.by_id.contains_key(target)).collect();
-        labels.sort_by(|a, b| a.1.1.cmp(&b.1.1));
-        for (target, (label, at)) in labels {
-            let meta = Meta { timestamp: at, ..store.next_meta() };
-            let raw = serde_json::json!({
-                "type": "label", "id": meta.id, "parentId": meta.parent_id, "timestamp": meta.timestamp,
-                "targetId": target, "label": label,
-            });
-            store.append(Entry::Other { meta, raw })?;
-        }
-        Ok(store)
-    }
-
-    /// A new, empty session naming this one as its parent (Pi's fork before the first message).
-    pub fn new_child(&self) -> SessionStore {
-        let mut store = Self::create(Path::new(""), Path::new(&self.header.cwd));
-        store.scrubber = self.scrubber.clone();
-        if self.is_persistent() {
-            store.path = self.path.with_file_name(store.path.file_name().unwrap_or_default());
-            store.header.parent_session = Some(self.path.display().to_string());
-        } else {
-            store.path = PathBuf::new();
-        }
-        store
-    }
-
     /// Model context for the active branch, honoring the latest compaction and context edits.
     pub fn context(&self) -> SessionContext {
         let branch = self.branch();
@@ -564,7 +483,9 @@ impl SessionStore {
             ctx.messages = branch.iter().filter_map(entry_message).collect();
             return ctx;
         };
-        let Entry::Compaction { summary, first_kept_entry_id, .. } = branch[compaction_index] else { unreachable!() };
+        let Entry::Compaction { meta, summary, first_kept_entry_id, .. } = branch[compaction_index] else {
+            unreachable!()
+        };
         let kept_from = branch[..compaction_index].iter().position(|e| e.id() == first_kept_entry_id);
         // The summarized part held the leading system message and any updates to it: their
         // replay leads the compacted transcript, so the prompt and tools survive compaction.
@@ -575,7 +496,7 @@ impl SessionStore {
         {
             ctx.messages.push(Message::System(head));
         }
-        ctx.messages.push(summary_message(summary));
+        ctx.messages.push(summary_message(summary, meta.at_ms()));
         if let Some(start) = kept_from {
             ctx.messages.extend(branch[start..compaction_index].iter().filter_map(entry_message));
         }
@@ -592,45 +513,33 @@ impl SessionStore {
     }
 
     fn append(&mut self, entry: Entry) -> anyhow::Result<String> {
-        if self.is_persistent() {
-            if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-            if !self.header_written {
-                writeln!(file, "{}", serde_json::to_string(&self.header)?)?;
-                self.header_written = true;
-            }
-            let line = self.line_of(&entry)?;
-            writeln!(file, "{line}")?;
-        }
         let id = entry.id().to_string();
-        self.index(entry);
+        self.append_all(vec![entry])?;
         Ok(id)
     }
 
-    /// `entry` as its line in the file. Typed entries keep their field order (Pi's), and a
-    /// system message its sections in theirs; the rest are written as they were read. An entry
-    /// holding a known secret is written scrubbed as a value (as JSON text, a secret holding a
-    /// newline or a quote is escaped and no longer matches), and loses only that order.
-    fn line_of(&self, entry: &Entry) -> anyhow::Result<String> {
-        let plain = || -> anyhow::Result<String> {
-            Ok(match entry {
-                Entry::Other { raw, .. } => raw.to_string(),
-                typed => serde_json::to_string(typed)?,
-            })
-        };
-        let Some(scrubber) = self.scrubber.as_ref().map(|scrubber| scrubber.current()) else { return plain() };
-        if scrubber.is_empty() {
-            return plain();
+    /// Add `entries`, each following the one before it, to the file in one write, then here: what
+    /// could not be written is not in the tree either.
+    fn append_all(&mut self, entries: Vec<Entry>) -> anyhow::Result<()> {
+        if self.is_persistent() && !entries.is_empty() {
+            // The header goes with the first entry, so a file holds both or is torn and held
+            // neither. One removed meanwhile begins again: without a header it could not be opened.
+            let mut lines = Vec::with_capacity(entries.len() + 1);
+            if !self.header_written || !self.path.exists() {
+                lines.push(Line::Header(&self.header));
+            }
+            let scrubber = self.scrubber.as_ref().map(|scrubber| scrubber.current());
+            let scrubber = scrubber.as_deref().filter(|scrubber| !scrubber.is_empty());
+            for entry in &entries {
+                lines.push(line_of(entry, scrubber)?);
+            }
+            nypi_vault::jsonl::append_all(&self.path, &lines)?;
+            self.header_written = true;
         }
-        let mut value = match entry {
-            Entry::Other { raw, .. } => raw.clone(),
-            typed => serde_json::to_value(typed)?,
-        };
-        let before = value.clone();
-        scrubber.scrub_value(&mut value);
-        if value == before { plain() } else { Ok(value.to_string()) }
+        for entry in entries {
+            self.index(entry);
+        }
+        Ok(())
     }
 
     fn index(&mut self, entry: Entry) {
@@ -638,6 +547,41 @@ impl SessionStore {
         self.by_id.insert(entry.id().to_string(), self.entries.len());
         self.entries.push(entry);
     }
+}
+
+/// One line of the file. Typed entries keep their field order (Pi's), and a system message its
+/// sections in theirs; the rest are written as they were read.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Line<'a> {
+    Header(&'a Header),
+    Typed(&'a Entry),
+    Raw(&'a Value),
+    Scrubbed(Value),
+}
+
+/// `entry` as its line. One holding a known secret is written scrubbed as a value (as JSON text,
+/// a secret holding a newline or a quote is escaped and no longer matches), and loses only that
+/// order.
+fn line_of<'a>(entry: &'a Entry, scrubber: Option<&nypi_vault::secrets::SecretScrubber>) -> anyhow::Result<Line<'a>> {
+    let plain = match entry {
+        Entry::Other { raw, .. } => Line::Raw(raw),
+        typed => Line::Typed(typed),
+    };
+    let Some(scrubber) = scrubber else { return Ok(plain) };
+    let before = serde_json::to_value(&plain)?;
+    let mut value = before.clone();
+    scrubber.scrub_value(&mut value);
+    Ok(if value == before { plain } else { Line::Scrubbed(value) })
+}
+
+/// Whether the file at `path` holds nothing but the start of its first line.
+fn torn_at_birth(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    // A header is a few hundred bytes; a first line longer than this is not one torn.
+    let mut start = Vec::new();
+    file.take(64 << 10).read_to_end(&mut start).is_ok() && start.len() < (64 << 10) && !start.contains(&b'\n')
 }
 
 fn parse_entry(line: &str) -> Option<Entry> {
@@ -711,7 +655,7 @@ struct PiContent(#[serde(deserialize_with = "content_from_string_or_blocks")] Ve
 
 /// The user-role message a Pi entry NyPi keeps as written puts in context, as Pi's
 /// `convertToLlm` turns its non-provider messages into user messages.
-fn pi_context_message(raw: &Value) -> Option<Message> {
+fn pi_context_message(meta: &Meta, raw: &Value) -> Option<Message> {
     let content = |value: &Value| serde_json::from_value::<PiContent>(value.clone()).ok().map(|c| c.0);
     let timestamp = |value: &Value| value.as_i64().unwrap_or_else(now_ms);
     let branch_summary = |summary: &str, at: i64| {
@@ -727,8 +671,8 @@ fn pi_context_message(raw: &Value) -> Option<Message> {
                 _ => None,
             }
         }
-        "custom_message" => Some(user_message(content(&raw["content"]).unwrap_or_default(), now_ms())),
-        "branch_summary" => raw["summary"].as_str().filter(|s| !s.is_empty()).map(|s| branch_summary(s, now_ms())),
+        "custom_message" => Some(user_message(content(&raw["content"]).unwrap_or_default(), meta.at_ms())),
+        "branch_summary" => raw["summary"].as_str().filter(|s| !s.is_empty()).map(|s| branch_summary(s, meta.at_ms())),
         _ => None,
     }
 }
@@ -737,8 +681,8 @@ fn pi_context_message(raw: &Value) -> Option<Message> {
 pub(crate) fn entry_message(entry: &Entry, edits: &Edits) -> Option<Message> {
     let (meta, message) = match entry {
         Entry::Message { meta, message } => (meta, message.clone()),
-        Entry::Other { meta, raw } => (meta, pi_context_message(raw)?),
-        Entry::Compaction { summary, .. } => return Some(summary_message(summary)),
+        Entry::Other { meta, raw } => (meta, pi_context_message(meta, raw)?),
+        Entry::Compaction { meta, summary, .. } => return Some(summary_message(summary, meta.at_ms())),
         _ => return None,
     };
     match edits.get(&meta.id) {
@@ -767,11 +711,13 @@ fn message_content(message: &Message) -> Vec<ContentBlock> {
     }
 }
 
-/// The user-role message a compaction summary becomes in model context.
-pub fn summary_message(summary: &str) -> Message {
+/// The user-role message a compaction summary becomes in model context, as of `at` (when the
+/// compaction was made, in milliseconds): usage reported by replies after that is of the compacted
+/// context, also in a session opened again long afterwards (decision D134).
+pub fn summary_message(summary: &str, at: i64) -> Message {
     Message::User(UserMessage {
         content: vec![ContentBlock::text(format!("{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"))],
-        timestamp: now_ms(),
+        timestamp: at,
     })
 }
 
@@ -1036,5 +982,111 @@ mod tests {
         .unwrap();
         let store = SessionStore::open(&path).unwrap();
         assert_eq!(store.context().messages.len(), 2);
+    }
+
+    /// What a crash leaves of a message that ended in `日`: cut inside that character.
+    fn tear(path: &Path) {
+        use std::io::Write;
+        let line =
+            r#"{"type":"message","id":"torn","parentId":null,"timestamp":"t","message":{"role":"user","content":"日"#;
+        let torn = &line.as_bytes()[..line.len() - 1];
+        assert!(std::str::from_utf8(torn).is_err());
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(torn).unwrap();
+    }
+
+    /// The primary conversation is what the hub starts on: a write cut off by a crash, inside a
+    /// character even, costs that line alone, and the next entry is a line of its own.
+    #[test]
+    fn a_tail_torn_inside_a_character_costs_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::primary(dir.path(), Path::new("/work")).unwrap();
+        store.append_message(Message::user_text("one")).unwrap();
+        tear(&store.path);
+
+        let mut reopened = SessionStore::primary(dir.path(), Path::new("/work")).unwrap();
+        assert_eq!(
+            (reopened.header.id.as_str(), texts(&reopened)),
+            (store.header.id.as_str(), vec!["one".to_string()])
+        );
+        reopened.append_message(Message::user_text("two")).unwrap();
+        let again = SessionStore::open(&store.path).unwrap();
+        assert_eq!(texts(&again), ["one", "two"]);
+        assert_eq!(again.entries().len(), 2);
+    }
+
+    /// A line spoiled between two that read: what follows it follows what came before it.
+    #[test]
+    fn what_followed_a_lost_line_stays_on_the_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::create(dir.path(), Path::new("/work"));
+        for text in ["one", "lost", "three", "four"] {
+            store.append_message(Message::user_text(text)).unwrap();
+        }
+        let file = std::fs::read_to_string(&store.path).unwrap();
+        let spoiled: Vec<String> =
+            file.lines().map(|line| if line.contains("lost") { line[..20].to_string() } else { line.into() }).collect();
+        std::fs::write(&store.path, spoiled.join("\n")).unwrap();
+        assert_eq!(texts(&SessionStore::open(&store.path).unwrap()), ["one", "three", "four"]);
+    }
+
+    /// A session torn inside its header held nothing: the conversation before it is the newest,
+    /// and a home with only that one begins a new conversation instead of never starting.
+    #[test]
+    fn a_session_torn_at_its_header_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join(PRIMARY_DIR);
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::write(primary.join("9999-torn.jsonl"), r#"{"type":"sess"#).unwrap();
+        let mut store = SessionStore::primary(dir.path(), Path::new("/work")).unwrap();
+        store.append_message(Message::user_text("hello")).unwrap();
+        assert_eq!(texts(&SessionStore::primary(dir.path(), Path::new("/work")).unwrap()), ["hello"]);
+        // One that is whole but not a session is still said, never passed over in silence.
+        std::fs::write(primary.join("9999-torn.jsonl"), "{\"type\":\"other\"}\n").unwrap();
+        assert!(SessionStore::primary(dir.path(), Path::new("/work")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_the_users_alone_and_two_stores_never_mix_their_lines() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = SessionStore::create(dir.path(), Path::new("/work"));
+        first.append_message(Message::user_text("start")).unwrap();
+        assert_eq!(std::fs::metadata(&first.path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let path = first.path.clone();
+                scope.spawn(move || {
+                    let mut store = SessionStore::open(&path).unwrap();
+                    for i in 0..5 {
+                        store.append_message(Message::user_text(format!("{writer} {i} {}", "x".repeat(9000)))).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(SessionStore::open(&first.path).unwrap().entries().len(), 21);
+    }
+
+    /// A compacted session opened again: the summary is as old as its compaction, so the usage a
+    /// reply since then reported counts, and the usage from before it does not.
+    #[test]
+    fn a_reopened_summary_keeps_the_time_of_its_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::create(dir.path(), Path::new("/work"));
+        let reply = |tokens: u64, at: i64| {
+            let mut reply = nypi_ai::AssistantMessage::empty("faux", "faux", "m");
+            reply.content = vec![ContentBlock::text("ok")];
+            reply.usage.total_tokens = tokens;
+            reply.timestamp = at;
+            Message::Assistant(reply)
+        };
+        let kept = store.append_message(reply(90_000, now_ms() - 1000)).unwrap();
+        store.append_compaction("SUMMARY".into(), kept, 90_000, None).unwrap();
+        let open = || crate::compaction::context_tokens(&SessionStore::open(&store.path).unwrap().context().messages);
+        assert!(open() < 1000, "the usage from before the compaction is of the context it replaced");
+        let mut again = SessionStore::open(&store.path).unwrap();
+        again.append_message(reply(4321, now_ms() + 5)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(open(), 4321);
     }
 }

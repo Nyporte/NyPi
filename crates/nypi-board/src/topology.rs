@@ -222,7 +222,13 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "Every program a tool starts runs where it cannot touch NyPi's own files or sockets.",
         "crates/nypi-core/src/sandbox.rs",
     ),
-    ("mcp", "resources", "MCP servers", "Tool servers from outside, named in settings.", "crates/nypi-core/src/mcp.rs"),
+    (
+        "mcp",
+        "resources",
+        "MCP servers",
+        "Tool servers from outside, named in settings.",
+        "crates/nypi-core/src/mcp/mod.rs",
+    ),
     (
         "devices",
         "resources",
@@ -242,7 +248,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "resources",
         "Coding agents",
         "Tasks carried out by a coding agent over the Agent Client Protocol (agy by default), inside NyPi's sandbox, its questions put through the Inspector.",
-        "crates/nypi-core/src/acp_worker.rs",
+        "crates/nypi-core/src/acp_worker/mod.rs",
     ),
     (
         "skills",
@@ -1202,6 +1208,8 @@ mod tests {
             // What runtimes of one process share by a home or a path while they hold it (D124):
             // part of the Worker, the Inspector, the vault, and the board link that use it.
             "shared.rs",
+            // A program kept running with all it starts (D134): part of MCP servers and Coding agents.
+            "child.rs",
             // The embedding sources as Memory and the Vault rank with them (D126): part of both.
             "embedding.rs",
         ];

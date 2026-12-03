@@ -17,7 +17,8 @@ use nypi_hub_proto::{AmbientFocus, ToHub};
 use serde_json::{Value, json};
 
 use crate::records::{FromHub, Hello, HubRecord};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use nypi_node::lines::{Lines, read_line};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::daemon::Local;
@@ -25,9 +26,14 @@ use crate::daemon::Local;
 const NOT_RUNNING: &str = "The hub is not running. Start it for good with: nypi hub up\n\
                            (or run it in a terminal of its own: nypi hub run)";
 
+/// The longest line an interface and the hub send each other, either way (decision D134): a prompt
+/// with its images and a long session's messages fit, and a peer that never ends a line is cut off
+/// before it fills memory.
+pub const MAX_RECORD: usize = 64 << 20;
+
 /// An interface's connection to one thread.
 pub struct Link {
-    lines: tokio::io::Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
+    lines: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
     write: Box<dyn AsyncWrite + Send + Unpin>,
     /// What the thread said about itself when this interface attached.
     pub hello: Hello,
@@ -42,7 +48,12 @@ impl Link {
         own: Option<Local>,
     ) -> Link {
         let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(read);
-        Link { lines: BufReader::new(read).lines(), write: Box::new(write), hello: Hello::default(), own }
+        Link {
+            lines: Lines::new(BufReader::new(read), MAX_RECORD),
+            write: Box::new(write),
+            hello: Hello::default(),
+            own,
+        }
     }
 
     /// Attach to the daemon's thread at `cwd` (the home thread without one). `answers` says
@@ -305,8 +316,8 @@ pub async fn peers_changed_at(socket: &Path) -> anyhow::Result<Option<u64>> {
     let Ok(stream) = UnixStream::connect(socket).await else { return Ok(None) };
     let (read, mut write) = stream.into_split();
     write.write_all(format!("{}\n", serde_json::to_string(&ToHub::PeersChanged)?).as_bytes()).await?;
-    let mut lines = BufReader::new(read).lines();
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await;
+    let mut read = BufReader::new(read);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), read_line(&mut read, MAX_RECORD)).await;
     let Ok(Ok(Some(line))) = answer else { anyhow::bail!("the hub did not answer") };
     match serde_json::from_str::<HubRecord>(&line)?.body {
         FromHub::PeersChecked { closed } => Ok(Some(closed)),

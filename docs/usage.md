@@ -244,9 +244,10 @@ type yourself (`!command`) are not restricted. If the sandbox gets in the way of
 `~/.nypi/settings.json` turns it off.
 
 Commands the agent runs also start without your keys: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN`,
-`AWS_SECRET_ACCESS_KEY`, and anything named `*_API_KEY`, `*_SECRET_KEY`, or `NYPI_*_TOKEN` are taken out of their
-environment, so `env` in a command shows none of them. Everything else (`PATH`, `SSH_AUTH_SOCK`, your toolchains'
-variables) is passed on as usual. To let one through, name it:
+`AWS_SECRET_ACCESS_KEY`, anything named `*_API_KEY`, `*_SECRET_KEY`, `*_TOKEN`, or `*_SECRET` (`NPM_TOKEN`,
+`CARGO_REGISTRY_TOKEN`), and the variables your `models.json` names as `apiKeyEnv` are taken out of their environment,
+so `env` in a command shows none of them. Everything else (`PATH`, `SSH_AUTH_SOCK`, your toolchains' variables) is
+passed on as usual. To let one through, name it:
 
 ```json
 { "sandbox": { "allowEnv": ["GITHUB_TOKEN"] } }
@@ -935,7 +936,8 @@ readable by you alone. Neither file can be read by the agent's tools.
 
 Lucia refers to a secret as `cred://github/lucia-bot`. When she makes an HTTP request with it (`http_request`), the
 harness puts the value into the request and removes it from everything that comes back, so it never reaches the
-model, the session file, or the audit log. You are asked before each use. To let a secret be used for a host
+model, the session file, or the audit log. You are asked before each use, and only you: the approval reviewer never
+answers this one. To let a secret be used for a host
 without asking:
 
 ```json
@@ -1371,7 +1373,10 @@ minutes (`hub.standbyMinutes`) and soon after Lucia decides something; through t
 rate. An exec-only machine never gets one. `nypi hub here` on a personal node moves the hub there: the hub lets its
 current step finish (up to `hub.handoverWaitSeconds`), stops what runs (the new hub takes it up again), sends what is
 new, and steps down; if anything goes wrong before the end, nothing changes. Env files that were outside the old
-hub's NyPi home arrive as `~/.nypi/env/<name>`, and nothing outside the NyPi home is written.
+hub's NyPi home arrive as `~/.nypi/env/<name>`, and nothing outside the NyPi home is written. Your settings come along,
+except what is about a computer rather than about you, which stays as it is on the machine that takes over: `sandbox`,
+`relay`, `update`, `tasks.agy`, `tasks.acpAgents`, and `hub.publicAddress`, and `entry`, `hub.cwd`, and `hub.listen`
+where it has its own.
 
 If the hub is gone (the machine died, or is far away and off), `nypi hub here --force` on a personal node takes over
 from its copy once the hub has not answered for two minutes (`hub.forceAfterSeconds`). It says how old the copy is and
@@ -1443,7 +1448,7 @@ and System Settings lists NyPi with its icon among the items allowed in the back
 | `nypi update --check` | says whether a newer release exists, with its page |
 | `nypi update [--version vX.Y.Z] [--yes]` | puts the latest (or that) release in place on this machine and restarts the supervisor; it asks first at a terminal |
 | `nypi update rollback` | puts the previous binary back |
-| `nypi update --node <name> [--version vX.Y.Z]` | (hub or personal node) the named node updates itself |
+| `nypi update --node <name> [--version vX.Y.Z]` | (hub or personal node) the named node updates itself; one still busy after a minute says so and is left as it is |
 | `nypi update --all [--version vX.Y.Z] [--include-relay]` | (hub or personal node) every node in turn, each back on the new version before the next, then the hub; it stops at the first that fails; a machine that runs the relay only with `--include-relay` |
 | `nypi update keygen [--out <file>]`, `nypi update sign <manifest.json> [--key <file>]` | for whoever publishes releases: the signing key, and a manifest's signature |
 

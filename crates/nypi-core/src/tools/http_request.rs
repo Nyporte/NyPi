@@ -22,11 +22,12 @@ use nypi_ai::ToolDefinition;
 use nypi_vault::secrets::{Handle, Secret, SecretScrubber, SecretStore};
 use serde_json::{Value, json};
 
+use super::body::read_limited;
 use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_head};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 30.0;
 const MAX_TIMEOUT_SECONDS: f64 = 300.0;
-/// The most of a response's body that is read at all.
+/// The most of a response's body that is read at all; the rest is never asked for.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct HttpRequestTool {
@@ -262,19 +263,31 @@ impl Tool for HttpRequestTool {
         for (name, value) in response.headers() {
             head.push_str(&format!("\n{name}: {}", String::from_utf8_lossy(value.as_bytes())));
         }
-        let bytes = tokio::select! {
+        let length = response.content_length();
+        let read = tokio::select! {
             _ = ctx.cancel.cancelled() => return Ok(ToolOutput::error("Operation aborted")),
-            bytes = response.bytes() => bytes.unwrap_or_default(),
+            read = read_limited(response, MAX_BODY_BYTES) => read,
         };
-        let total = bytes.len();
-        let kept = &bytes[..total.min(MAX_BODY_BYTES)];
-        let body = if kept.iter().take(8192).any(|byte| *byte == 0) {
-            format!("(binary body, {total} bytes)")
+        let (kept, more) = match &read {
+            Ok((kept, more)) => (kept.as_slice(), *more),
+            Err(_) => (&[][..], false),
+        };
+        let whole = match (more, length) {
+            (false, _) => format!("{} bytes", kept.len()),
+            (true, Some(length)) => format!("{length} bytes"),
+            (true, None) => format!("more than {MAX_BODY_BYTES} bytes"),
+        };
+        let body = if let Err(error) = &read {
+            format!("(the body could not be read: {error})")
+        } else if kept.iter().take(8192).any(|byte| *byte == 0) {
+            format!("(binary body, {whole})")
         } else {
-            let truncation = truncate_head(&String::from_utf8_lossy(kept), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+            // Scrubbed before it is cut: half a secret at the cut would no longer be found.
+            let text = scrubber.scrub(&String::from_utf8_lossy(kept));
+            let truncation = truncate_head(&text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
             let mut body = truncation.text;
-            if truncation.truncated || total > kept.len() {
-                body.push_str(&format!("\n\n[Body truncated; {total} bytes in all]"));
+            if truncation.truncated || more {
+                body.push_str(&format!("\n\n[Body truncated; {whole} in all]"));
             }
             body
         };
@@ -283,7 +296,7 @@ impl Tool for HttpRequestTool {
             "method": method.as_str(),
             "url": scrubber.scrub(&url),
             "status": status.as_u16(),
-            "bytes": total,
+            "bytes": kept.len(),
             "cred": auth.as_ref().map(|auth| auth.handle().to_string()),
         }));
         output.is_error = status.is_client_error() || status.is_server_error();
@@ -334,5 +347,37 @@ mod tests {
         ] {
             assert!(Auth::read(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A body without end is read to the limit and no further: the answer comes although the
+    /// server never stops sending, and the server sees the connection go.
+    #[tokio::test]
+    async fn a_body_is_read_only_to_the_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await.unwrap();
+            let line = [b'x'; 1023].iter().chain(b"\n").copied().collect::<Vec<u8>>();
+            let mut sent = 0;
+            while socket.write_all(&line).await.is_ok() {
+                sent += line.len();
+            }
+            sent
+        });
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(SecretStore::with_master_key(home.path().join("secrets.enc"), [7; 32]));
+        let tool = HttpRequestTool::new(home.path().to_path_buf(), Some(store));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolContext::new("c".into(), "http_request".into(), Default::default(), tx);
+        let call = tool.execute(json!({ "url": url, "timeout": 60 }), ctx);
+        let output = tokio::time::timeout(Duration::from_secs(20), call).await.expect("it ends").unwrap();
+        let text = nypi_ai::text_of(&output.content);
+        assert!(text.contains("more than 2097152 bytes in all"), "{}", &text[text.len() - 200..]);
+        assert_eq!(output.details.unwrap()["bytes"], MAX_BODY_BYTES);
+        let sent = tokio::time::timeout(Duration::from_secs(20), server).await.expect("the connection goes").unwrap();
+        assert!(sent < 64 << 20, "{sent} bytes went out, held by the sockets' buffers alone");
     }
 }
