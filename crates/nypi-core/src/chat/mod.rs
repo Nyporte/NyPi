@@ -70,10 +70,13 @@ use turn::{Conveyed, LookupRequest};
 /// The module name on pulses chat publishes.
 pub const CHAT_MODULE: &str = "chat";
 
+/// What the conversation's planes do, as it happens. What is of one piece of work carries its
+/// trace (decisions D121, D136): the user's turn it came of, or whatever else began it.
 #[derive(Debug)]
 pub enum ModuleEvent {
     Chat {
         event: AgentEvent,
+        trace_id: Option<String>,
     },
     /// Chat finished its turn.
     Replied {
@@ -86,6 +89,9 @@ pub enum ModuleEvent {
         /// The turn told the user what the Principal asked (decision D84): a message for them
         /// whatever else is running.
         stimulus: bool,
+        /// Chat has still to tell the user something of the same trace (decision D136).
+        words: bool,
+        trace_id: Option<String>,
     },
     /// A reply that had begun to show was stopped because the user spoke (decision D101):
     /// interfaces drop what they showed of it. It is phrased again after the user is answered.
@@ -94,24 +100,32 @@ pub enum ModuleEvent {
     ChatFailed {
         error: String,
         delegated: bool,
+        trace_id: Option<String>,
     },
     /// The Principal reviewed a task's settlement (decisions D78 and D84). `accepted`: the task
     /// is through, and `said` tells whether chat was asked to tell the user of it (otherwise
     /// the worker's report is the answer, as before). Not accepted: it was sent back for round
-    /// `round`, which the user is not interrupted for.
+    /// `round`, which the user is not interrupted for. `words`: as in `Replied`; a review that
+    /// was concluded without a word is `said` and has none to come.
     Reviewed {
         task: String,
         accepted: bool,
         said: bool,
         round: u32,
+        words: bool,
+        trace_id: Option<String>,
     },
     /// One of the Principal's activations finished (or never ran: `seq` 0), with its decision.
+    /// `working`: the tasks it touched that work now, also one whose start is yet to be told.
     ActivationFinished {
         decision: crate::principal::Decision,
+        working: Vec<crate::task_pool::Working>,
+        words: bool,
     },
     /// Chat's reply failed with a transient error and is retried, or the retries are over.
     Retry {
         notice: RetryNotice,
+        trace_id: Option<String>,
     },
     Worker(WorkerEvent),
 }
@@ -154,24 +168,26 @@ pub struct ChatHandle {
 
 impl ChatHandle {
     /// Queue a user message; turns run one at a time, in order.
-    pub fn say(&self, text: impl Into<String>) {
-        self.say_from(text, None);
+    pub fn say(&self, text: impl Into<String>) -> String {
+        self.say_from(text, None)
     }
 
     /// The same, from an interface whose ambient focus is `focus`: the device and folder the
     /// user is at (decision D79). While chat is answering, the message joins that answer
-    /// instead of waiting for a turn of its own.
-    pub fn say_from(&self, text: impl Into<String>, focus: Option<crate::place::Focus>) {
-        let text = text.into();
-        if let Err(said) = self.live.join(&text, focus) {
+    /// instead of waiting for a turn of its own. Returns the trace of the turn it is part of,
+    /// which everything that comes of it carries (decision D136).
+    pub fn say_from(&self, text: impl Into<String>, focus: Option<crate::place::Focus>) -> String {
+        self.live.say(&text.into(), focus, |said| {
             let _ = self.inputs.send(ChatInput::Say(said));
-        }
+        })
     }
 
     /// Add `message` to chat's context without a turn: what the user's own shell command printed,
     /// so the next message is answered with it in view.
     pub fn add_context(&self, message: Message) {
-        let _ = self.inputs.send(ChatInput::Context(Box::new(message)));
+        self.live.context(|| {
+            let _ = self.inputs.send(ChatInput::Context(Box::new(message)));
+        });
     }
 
     /// The worker's conversation is now `session`: chat goes on with what it said in that one
@@ -200,6 +216,12 @@ impl ChatHandle {
     /// Whether chat is answering the user now (a stimulus being phrased is not counted).
     pub fn is_answering(&self) -> bool {
         self.live.is_answering()
+    }
+
+    /// Whether chat has anything to do: an answer, a lookup promised or running, a stimulus being
+    /// phrased, or anything the user said or the Principal asked to tell that still waits.
+    pub fn is_busy(&self) -> bool {
+        self.live.is_busy()
     }
 
     /// The conversation's tasks.
@@ -357,6 +379,9 @@ pub fn start(
     let stimuli = Stimuli::new(&paths, scrubber.clone());
     // What an earlier run of chat was asked to tell and did not get to (decision D133).
     let left = stimuli.left();
+    for waiting in &left {
+        live.to_tell(waiting.stimulus.trace_id.clone());
+    }
     let principal = crate::principal::start(crate::principal::PrincipalParts {
         config: principal_config,
         live: Some(principal_live),
@@ -364,7 +389,9 @@ pub fn start(
         pool: pool.clone(),
         stimulate: {
             let (inputs, stimuli, inspector) = (inputs.clone(), stimuli.clone(), inspector.clone());
-            Arc::new(move |stimulus| {
+            let live = live.clone();
+            Arc::new(move |stimulus: Stimulus| {
+                live.to_tell(stimulus.trace_id.clone());
                 // On disk before it is handed on, so a stop right after loses nothing.
                 let (waiting, kept) = stimuli.keep(stimulus);
                 if let Err(error) = kept {
@@ -374,15 +401,23 @@ pub fn start(
             })
         },
         reviewed: {
-            let out = out.clone();
-            Arc::new(move |task, accepted, said, round| {
-                let _ = out.send(ModuleEvent::Reviewed { task, accepted, said, round });
+            let (out, live) = (out.clone(), live.clone());
+            Arc::new(move |settled: &crate::principal::Settled, accepted, said, round| {
+                let (task, trace_id) = (settled.task.clone(), settled.brief.trace_id.clone());
+                live.with_words(trace_id.clone().as_deref(), |words| {
+                    let _ = out.send(ModuleEvent::Reviewed { task, accepted, said, round, words, trace_id });
+                });
             })
         },
         finished: {
-            let out = out.clone();
-            Arc::new(move |decision| {
-                let _ = out.send(ModuleEvent::ActivationFinished { decision });
+            let (out, live, pool) = (out.clone(), live.clone(), pool.clone());
+            Arc::new(move |decision: crate::principal::Decision| {
+                // A task the pool holds as working has not told of its end yet, so whoever follows
+                // it by the events, in their order, hears that after this.
+                let working = pool.working_now(&decision.tasks_touched);
+                live.with_words(decision.trace_id.clone().as_deref(), |words| {
+                    let _ = out.send(ModuleEvent::ActivationFinished { decision, working, words });
+                });
             })
         },
         paths: paths.clone(),
@@ -433,9 +468,15 @@ pub fn start(
     let forward = out.clone();
     tokio::spawn({
         let (pool, principal, inputs) = (pool.clone(), principal.clone(), inputs.clone());
+        let live = live.clone();
         async move {
+            let note = |message| {
+                live.context(|| {
+                    let _ = inputs.send(ChatInput::Context(Box::new(message)));
+                });
+            };
             while let Some(event) = worker_events.recv().await {
-                let (review, note) = match &event {
+                let (review, result) = match &event {
                     WorkerEvent::Settled { task: Some(task), outcome, .. } => (pool.settled(task, outcome), None),
                     WorkerEvent::Settled { task: None, outcome: Ok(outcome), .. } => {
                         (None, Some(settled_note(&outcome.status, &outcome.answer)))
@@ -452,14 +493,13 @@ pub fn start(
                     Some(review) => {
                         // A task settles on a bus thread of its own, out of chat's hearing: its
                         // result reaches chat's context from here.
-                        let note = settled_note(&review.settlement.status, &review.settlement.answer);
-                        let _ = inputs.send(ChatInput::Context(Box::new(note)));
+                        note(settled_note(&review.settlement.status, &review.settlement.answer));
                         pool.release(&review.task.0)
                     }
                     None => {}
                 }
-                if let Some(note) = note {
-                    let _ = inputs.send(ChatInput::Context(Box::new(note)));
+                if let Some(result) = result {
+                    note(result);
                 }
             }
         }
@@ -510,17 +550,26 @@ pub fn start(
             if let Some(at) = says {
                 let input = pending.remove(at).expect("found");
                 match input {
-                    ChatInput::Say(Said { text, mut focus, aborts }) => {
-                        // Several messages that arrived together are one turn, unless the user
-                        // aborted between them.
+                    ChatInput::Say(Said { text, mut focus, aborts, trace }) => {
+                        // Everything said before chat took this up is one turn, its trace's
+                        // (decision D136), unless the user aborted, or something joined the
+                        // history, between them (`Live::say`). It is all queued by now; a
+                        // stimulus that arrived between two of them waits behind.
+                        module.live.take_up(&trace);
+                        while let Ok(input) = inbox.try_recv() {
+                            pending.push_back(input);
+                        }
                         let mut texts = vec![text];
-                        while matches!(pending.get(at), Some(ChatInput::Say(more)) if more.aborts == aborts) {
-                            let Some(ChatInput::Say(more)) = pending.remove(at) else { break };
+                        while let Some(more) = pending
+                            .iter()
+                            .position(|input| matches!(input, ChatInput::Say(more) if more.trace == trace))
+                        {
+                            let Some(ChatInput::Say(more)) = pending.remove(more) else { break };
                             texts.push(more.text);
                             focus = more.focus.or(focus);
                         }
                         module.live.set_focus(focus);
-                        let left = module.turn(&mut agent, &texts.join("\n\n"), aborts).await;
+                        let left = module.turn(&mut agent, &texts.join("\n\n"), aborts, &trace).await;
                         // What joined the answer too late for it is the next turn, from where
                         // it was said.
                         for said in left.into_iter().rev() {
@@ -539,13 +588,7 @@ pub fn start(
                                 // Nothing else of chat's answers the promise: it settles without
                                 // words.
                                 if !said {
-                                    let _ = module.out.send(ModuleEvent::Replied {
-                                        text: String::new(),
-                                        pulse: request.pulse,
-                                        signalled: false,
-                                        lookup: false,
-                                        stimulus: false,
-                                    });
+                                    module.settle(request.pulse, request.parent_turn_id);
                                 }
                             } else {
                                 investigate_unseen(
@@ -559,6 +602,7 @@ pub fn start(
                                 .await;
                             }
                         }
+                        module.live.answered(texts.len());
                     }
                     ChatInput::Reset(session) => {
                         // The history and the session it is of change together, so nothing said
@@ -592,16 +636,25 @@ pub fn start(
                     Conveyed::Again => deferred.push_front(waiting),
                     Conveyed::Left => break,
                     Conveyed::Told => module.told(&waiting),
-                    Conveyed::Quiet(cause) => {
+                    // Nothing was said: it settles all the same, with no words, so what follows
+                    // its trace (`nypi send`, Telegram) does not wait for a reply that never comes
+                    // (decision D133), unless more of the trace is to be told.
+                    Conveyed::Quiet(pulse) => {
                         module.told(&waiting);
-                        while let Ok(input) = inbox.try_recv() {
-                            pending.push_back(input);
-                        }
-                        // What waits settles the conversation itself when it is through.
-                        let more = pending.iter().any(|i| matches!(i, ChatInput::Say(..) | ChatInput::Stimulus(_)));
-                        if deferred.is_empty() && !more {
-                            module.settle_quietly(cause);
-                        }
+                        let trace_id = waiting.stimulus.trace_id.clone();
+                        module.live.told(trace_id.clone().as_deref(), |words| {
+                            if !words {
+                                let _ = module.out.send(ModuleEvent::Replied {
+                                    text: String::new(),
+                                    pulse,
+                                    signalled: false,
+                                    lookup: false,
+                                    stimulus: true,
+                                    words,
+                                    trace_id,
+                                });
+                            }
+                        });
                     }
                 }
                 continue;

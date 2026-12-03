@@ -4,9 +4,9 @@
 //! two, and has chat tell the user) is counted plane by plane; and each of the four new
 //! scenarios can be passed, and is not passed by doing nothing.
 
-use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
+use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
 use nypi_ai::{Context, Message, text_of};
-use nypi_eval::{EvalOptions, Metrics, PlaneCounts, ScenarioResult, Suite, catalog, run_scenario};
+use nypi_eval::{EvalOptions, Metrics, PlaneCounts, Scenario, ScenarioResult, Suite, Verdict, catalog, run_scenario};
 use serde_json::json;
 
 fn said(message: &Message) -> Option<String> {
@@ -367,4 +367,54 @@ async fn the_audit_is_judged_by_the_workers_citations_on_three_planes() {
     assert!(!unknown.passed && unknown.note.contains("matches no result"), "{unknown:?}");
     let none = run("").await;
     assert!(!none.passed && none.note.contains("cites nothing"), "{none:?}");
+}
+
+/// A `direct` task's answer goes to chat with no activation to say so; the run is not over while
+/// chat still phrases it, however long that takes (decision D136).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_tasks_answer_is_waited_for_while_chat_phrases_it() {
+    let chat = FauxProvider::answering(|ctx| {
+        if !last_said(ctx).starts_with("[The Principal asks you to tell the user") {
+            return Some(FauxResponse::text("I'll find out.\n[[PRINCIPAL]]"));
+        }
+        // Far longer than the looks that must find every plane quiet.
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                gate.notify_one();
+            }
+        });
+        Some(FauxResponse {
+            steps: vec![FauxStep::Hold(gate), FauxStep::Text("It is 42.".into())],
+            stop_reason: nypi_ai::StopReason::Stop,
+            error: None,
+        })
+    });
+    let principal = FauxProvider::answering(|ctx| {
+        Some(match after_a_tool(ctx) {
+            true => FauxResponse::text("Started."),
+            false => FauxResponse::tool_call(
+                "p1",
+                "start_task",
+                json!({ "instruction": "Find the number.", "workspace": false, "review_policy": "direct" }),
+            ),
+        })
+    });
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("The number is 42.\n\nDone: 42.")));
+    let scenario = Scenario {
+        id: "direct_answer",
+        hurdle: "the answer is phrased slowly",
+        setup: |_| Ok(()),
+        prompt: |_| "What is the number?".into(),
+        respond: catalog(Suite::All)[0].respond,
+        check: |_, run| match run.answer.as_str() {
+            "It is 42." => Verdict::pass("told"),
+            other => Verdict::fail(format!("ended with: {other}")),
+        },
+        small_context: false,
+    };
+    let result = run_scenario(&scenario, &planes(&chat, &principal, &worker)).await.unwrap();
+    assert!(result.passed, "{result:?}");
 }

@@ -489,29 +489,14 @@ pub async fn run_scenario(scenario: &Scenario, options: &EvalOptions) -> anyhow:
     let outcome = runtime.run_job(&job, request, &sink).await?;
     let seconds = started.elapsed().as_secs_f64();
 
-    let mut calls: Vec<Call> = Vec::new();
-    for message in &outcome.new_messages {
-        match message {
-            Message::Assistant(reply) => {
-                for block in &reply.content {
-                    if let ContentBlock::ToolCall { name, arguments, .. } = block {
-                        calls.push(Call { tool: name.clone(), arguments: arguments.to_string(), failed: false });
-                    }
-                }
+    if std::env::var_os("NYPI_EVAL_DEBUG").is_some() {
+        for message in &outcome.new_messages {
+            if let Message::ToolResult(result) = message {
+                eprintln!("[{}] {} -> {}", scenario.id, result.tool_name, nypi_ai::text_of(&result.content));
             }
-            Message::ToolResult(result) => {
-                if std::env::var_os("NYPI_EVAL_DEBUG").is_some() {
-                    eprintln!("[{}] {} -> {}", scenario.id, result.tool_name, nypi_ai::text_of(&result.content));
-                }
-                if result.is_error
-                    && let Some(call) = calls.iter_mut().rev().find(|call| call.tool == result.tool_name)
-                {
-                    call.failed = true;
-                }
-            }
-            _ => {}
         }
     }
+    let calls = worker_calls(&outcome.new_messages);
     let record = RunRecord {
         status: outcome.status.kind,
         answer: outcome.answer.clone(),
@@ -525,6 +510,27 @@ pub async fn run_scenario(scenario: &Scenario, options: &EvalOptions) -> anyhow:
 }
 
 /// The scenario's check on what a run left behind, and how the run fell short when it did.
+/// The tool calls in a worker's messages, each with whether it failed: the result with its own id
+/// says so, since calls of one tool run side by side and their results come in any order.
+fn worker_calls(messages: &[Message]) -> Vec<Call> {
+    let failed = |id: &str| {
+        messages.iter().any(|message| matches!(message, Message::ToolResult(r) if r.is_error && r.tool_call_id == id))
+    };
+    let blocks = messages.iter().filter_map(|message| match message {
+        Message::Assistant(reply) => Some(&reply.content),
+        _ => None,
+    });
+    blocks
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall { id, name, arguments, .. } => {
+                Some(Call { tool: name.clone(), arguments: arguments.to_string(), failed: failed(id) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn judge(scenario: &Scenario, fixture: &Fixture, record: &RunRecord, seconds: f64) -> ScenarioResult {
     let verdict = (scenario.check)(fixture, record);
     let stopped = matches!(record.status, StatusKind::Blocked | StatusKind::Failed);
@@ -716,12 +722,13 @@ async fn run_through_planes(
     Ok(result)
 }
 
-/// Whether every plane is quiet: chat is not answering, each signal it fired became an
+/// Whether every plane is quiet: chat owes nothing (an answer, a lookup, or anything it is to tell
+/// the user, as a `direct` task's result that no activation gives it, decision D136), each signal it fired became an
 /// activation that ended, the Principal has nothing active, set aside, or waiting, no task
 /// works or waits for review, and each message the Principal gave chat was phrased.
 fn planes_quiet(chat: &nypi_core::chat::ChatHandle, paths: &Paths) -> bool {
     let status = chat.principal().status();
-    if chat.is_answering()
+    if chat.is_busy()
         || status.active.is_some()
         || !status.suspended.is_empty()
         || !status.queued.is_empty()
@@ -871,6 +878,31 @@ mod tests {
         };
         let ended = LedgerEvent::State { task, at: at.into(), state, note: String::new() };
         ledger.append_all(&[created, ended]).unwrap();
+    }
+
+    /// Two calls of one tool, side by side, whose results come back in the other order: the one
+    /// that failed is the one whose result says so.
+    #[test]
+    fn a_failure_is_the_calls_whose_result_it_is() {
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        for (id, command) in [("c1", "false"), ("c2", "true")] {
+            let call = serde_json::json!({ "type": "toolCall", "id": id, "name": "bash",
+                                           "arguments": { "command": command } });
+            reply.content.push(serde_json::from_value(call).unwrap());
+        }
+        let result = |id: &str, is_error: bool| {
+            Message::ToolResult(nypi_ai::ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "bash".into(),
+                content: vec![],
+                details: None,
+                is_error,
+                timestamp: 0,
+                duration_ms: None,
+            })
+        };
+        let calls = worker_calls(&[Message::Assistant(reply), result("c2", false), result("c1", true)]);
+        assert_eq!(calls.iter().map(|call| call.failed).collect::<Vec<_>>(), [true, false], "{calls:?}");
     }
 
     /// A sibling that settled Done after another Failed does not hide the failure.

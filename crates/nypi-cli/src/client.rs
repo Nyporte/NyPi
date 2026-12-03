@@ -18,7 +18,8 @@ use nypi_core::config::{Paths, Settings};
 use nypi_core::inspector::{Alert, AlertLevel, call_summary};
 use nypi_core::runtime::RuntimeEvent;
 use nypi_hub::link::MAX_RECORD;
-use nypi_hub::records::{FromHub, Hello, HubRecord, RunEvent};
+use nypi_hub::records::{Disposition, FromHub, Hello, HubRecord, Response, RunEvent, Settled};
+use nypi_hub_proto::ExchangeTracker;
 use nypi_node::lines::read_line;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -128,94 +129,23 @@ pub async fn send(mut link: Link, text: &str, wait: bool) -> anyhow::Result<i32>
 }
 
 async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i32> {
-    use nypi_hub::records::Disposition;
-    // With the chat module in front, chat answers first and a task may follow.
-    let chat = link.chat();
     let local = link.is_local();
+    let mut answer = Answer::new(&link.hello);
     let id = new_id();
+    answer.exchange.sent(id.clone(), ());
     link.send(message(&id, text)).await?;
-    let mut taken = false;
-    // Pool tasks that started once this message was taken: with the Principal's reviews off
-    // (`chat.review: "off"`), such a task's own settlement is the result, since nothing follows it.
-    let mut lanes = std::collections::HashSet::new();
     while let Some(record) = link.next().await? {
-        if let FromHub::Response(response) = &record.body
-            && response.answers(&id)
-        {
-            if !response.success {
-                eprintln!("Not taken: {}", response.error.as_deref().unwrap_or("no reason was given"));
-                return Ok(1);
+        for said in answer.take(&record, wait || local) {
+            match said {
+                Said::Result(text) => println!("{text}"),
+                Said::Note(text) => eprintln!("{text}"),
             }
-            match response.disposition() {
-                // A slash command: answered at once, no run.
-                Some(Disposition::Handled) => {
-                    println!("{}", response.output().unwrap_or_default());
-                    return Ok(0);
-                }
-                Some(Disposition::Queued) => eprintln!("[Lucia is working; your message goes into the task she is on]"),
-                _ => {}
-            }
-            taken = true;
-            if !wait && !local {
-                eprintln!("[taken; the result will reach you as a notice, or watch with: nypi attach]");
-                return Ok(0);
-            }
-            continue;
         }
-        if !taken {
-            continue;
+        if matches!(record.body, FromHub::ApprovalRequest(_)) && !local {
+            eprintln!("[nobody can answer from here; answer it in a terminal attached to this folder, or on Telegram]");
         }
-        // What a task beside this one does is not this message's result, unless it is a task
-        // this message started that nobody reviews.
-        if record.lane.is_some() {
-            if let Some(settled) = unreviewed_lane_result(&mut lanes, &record) {
-                return Ok(print_settled(settled));
-            }
-            continue;
-        }
-        match &record.body {
-            FromHub::ChatSettled(settled) if chat => {
-                let said = settled.reply.trim();
-                if settled.working {
-                    // Work was handed over; its report is the result.
-                    if !said.is_empty() {
-                        eprintln!("{said}");
-                    }
-                    continue;
-                }
-                // Nothing said: stopped, or told already (decision D133).
-                if !said.is_empty() {
-                    println!("{said}");
-                }
-                return Ok(0);
-            }
-            FromHub::ChatFailed(failed) if chat => {
-                eprintln!("The chat model did not answer: {}", failed.error);
-                if !failed.working {
-                    return Ok(1);
-                }
-            }
-            // Chat's own tool calls only hand work over; the worker's are the work.
-            _ if record.is_chat() => {}
-            // The principal reviews this settlement first: its words, or the report it lets
-            // stand, are the result; a task sent back goes on.
-            FromHub::AgentSettled(settled) if settled.under_review() => {}
-            FromHub::TaskReviewed(reviewed) => {
-                if !reviewed.accepted {
-                    eprintln!("[the report fell short; sent back to the worker (round {})]", reviewed.round);
-                }
-            }
-            FromHub::AgentSettled(settled) | FromHub::TaskReport(settled) => return Ok(print_settled(settled)),
-            _ => {
-                if let Some(line) = show(&record, false) {
-                    eprintln!("{line}");
-                    if matches!(record.body, FromHub::ApprovalRequest(_)) && !local {
-                        eprintln!(
-                            "[nobody can answer from here; answer it in a terminal attached to this folder, or on Telegram]"
-                        );
-                    }
-                }
-            }
+        if let Some(code) = answer.code {
+            return Ok(code);
         }
     }
     match local {
@@ -225,37 +155,119 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
     Ok(1)
 }
 
-/// A record of a pool task beside the conversation's run, as `nypi send` follows it once its
-/// message was taken: the tasks that start are noted in `lanes`, and the settlement of one of
-/// them that nobody reviews (`chat.review: "off"`) is returned, since no review's verdict or
-/// report follows it. One under review is not: its verdict comes without a lane.
-fn unreviewed_lane_result<'a>(
-    lanes: &mut std::collections::HashSet<String>,
-    record: &'a HubRecord,
-) -> Option<&'a nypi_hub::records::Settled> {
-    let lane = record.lane.as_ref()?;
-    match &record.body {
-        FromHub::TaskStarted { .. } => {
-            lanes.insert(lane.clone());
-            None
+/// What `nypi send` says of a record: the result on stdout, what happens on the way on stderr.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Result(String),
+    Note(String),
+}
+
+/// One message of `nypi send`, followed until it is over (decision D136): what other messages,
+/// schedules, and tasks do meanwhile is neither printed nor taken for its end.
+struct Answer {
+    exchange: ExchangeTracker<()>,
+    /// The exit code, once it is over.
+    code: Option<i32>,
+    /// What it comes to so far: whether the last result of its own failed.
+    failed: bool,
+}
+
+impl Answer {
+    fn new(hello: &Hello) -> Answer {
+        let mut exchange = ExchangeTracker::new(false);
+        exchange.greeted(hello);
+        Answer { exchange, code: None, failed: false }
+    }
+
+    /// Take one record of the thread. Without `wait`, it is over once the hub took the message.
+    fn take(&mut self, record: &HubRecord, wait: bool) -> Vec<Said> {
+        let observed = self.exchange.observe(record);
+        let over = !observed.ended.is_empty();
+        let mut said = Vec::new();
+        match &record.body {
+            // Not of any one exchange: shown to whoever is there once the message was taken.
+            FromHub::ApprovalRequest(_) | FromHub::Alert(_) if self.exchange.following() => {
+                said.extend(show(record, false).map(Said::Note));
+            }
+            FromHub::DaemonLagged { .. } if !self.exchange.following() => {
+                said.extend(show(record, false).map(Said::Note));
+                said.push(Said::Note("The result may be among them. Check: nypi tasks".into()));
+                self.code = Some(1);
+                return said;
+            }
+            _ if observed.of.is_empty() => return said,
+            FromHub::Response(response) => {
+                self.taken(response, wait, &mut said);
+                return said;
+            }
+            FromHub::ChatSettled(settled) => {
+                // Nothing said: stopped, or told already (decision D133).
+                let text = settled.reply.trim().to_string();
+                if !text.is_empty() {
+                    // A reply before work that follows is said on the way; what chat tells of the
+                    // work is the result.
+                    let result = over || settled.stimulus;
+                    said.push(if result { Said::Result(text) } else { Said::Note(text) });
+                }
+            }
+            FromHub::ChatFailed(failed) => {
+                said.push(Said::Note(format!("The chat model did not answer: {}", failed.error)));
+                self.failed = true;
+            }
+            FromHub::TaskReviewed(reviewed) if !reviewed.accepted => {
+                let round = reviewed.round;
+                said.push(Said::Note(format!("[the report fell short; sent back to the worker (round {round})]")));
+            }
+            // The Principal reviews this settlement first: its words, or the report it lets
+            // stand, are the result.
+            FromHub::AgentSettled(settled) if settled.under_review() => {}
+            FromHub::AgentSettled(settled) | FromHub::TaskReport(settled) => {
+                said.extend(settled_lines(settled));
+                self.failed = settled.failed();
+            }
+            // Chat's own steps only answer, or hand work on; the worker's are the work.
+            _ if record.is_chat() => {}
+            _ => said.extend(show(record, false).map(Said::Note)),
         }
-        FromHub::AgentSettled(settled) if !settled.under_review() && lanes.contains(lane) => Some(settled),
-        _ => None,
+        if over {
+            self.code = Some(i32::from(self.failed));
+        }
+        said
+    }
+
+    fn taken(&mut self, response: &Response, wait: bool, said: &mut Vec<Said>) {
+        if !response.success {
+            let why = response.error.as_deref().unwrap_or("no reason was given");
+            said.push(Said::Note(format!("Not taken: {why}")));
+            self.code = Some(1);
+            return;
+        }
+        match response.disposition() {
+            // A slash command: answered at once, no run.
+            Some(Disposition::Handled) => {
+                said.push(Said::Result(response.output().unwrap_or_default().to_string()));
+                self.code = Some(0);
+                return;
+            }
+            Some(Disposition::Queued) => {
+                said.push(Said::Note("[Lucia is working; your message goes into the task she is on]".into()));
+            }
+            _ => {}
+        }
+        // Nothing of it is to come here (it was put on the schedule), or nobody waits for it.
+        if !wait || !self.exchange.following() {
+            said.push(Said::Note("[taken; the result will reach you as a notice, or watch with: nypi attach]".into()));
+            self.code = Some(0);
+        }
     }
 }
 
-/// A run's result as `nypi send` prints it; its exit code.
-fn print_settled(settled: &nypi_hub::records::Settled) -> i32 {
-    if let Some(answer) = settled.answer() {
-        println!("{}", answer.trim_end());
-    }
-    if let Some(sources) = &settled.sources {
-        println!("\n{sources}");
-    }
-    if let Some(note) = settled_note(settled) {
-        eprintln!("{note}");
-    }
-    i32::from(settled.failed())
+/// A run's result as `nypi send` prints it.
+fn settled_lines(settled: &Settled) -> Vec<Said> {
+    let answer = settled.answer().map(|answer| Said::Result(answer.trim_end().to_string()));
+    let sources = settled.sources.as_ref().map(|sources| Said::Result(format!("\n{sources}")));
+    let note = settled_note(settled).map(Said::Note);
+    answer.into_iter().chain(sources).chain(note).collect()
 }
 
 pub(crate) fn excerpt(text: &str, limit: usize) -> String {
@@ -347,18 +359,18 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
         .unwrap_or(Duration::from_secs(120));
     // With the chat module in front, chat's replies are drawn as she writes them and the
     // worker's task as compact lines and a report.
-    let chat = link.chat();
     let local = link.is_local();
-    let mut conversation = Conversation::new(chat, link.hello.busy);
+    let mut conversation = Conversation::new(&link.hello);
     let mut input = spawn_stdin_reader();
     let prompt = |renderer: &Renderer| {
         print!("{} ", renderer.paint("1;32", "›"));
         let _ = std::io::Write::flush(&mut std::io::stdout());
     };
     if let Some(text) = first.filter(|text| !text.trim().is_empty()) {
-        conversation.sent(&text);
-        link.send(message(&new_id(), &text)).await?;
-    } else if conversation.idle() {
+        let command = message(&new_id(), &text);
+        conversation.sending(&command);
+        link.send(command).await?;
+    } else if conversation.ready() {
         prompt(&renderer);
     }
     let code = loop {
@@ -373,7 +385,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     break 1;
                 };
                 let observed = conversation.observe(&record);
-                if draw(&mut renderer, &record, &observed, &conversation, worth_rating) && conversation.idle() {
+                if draw(&mut renderer, &record, &observed, &conversation, worth_rating) && conversation.ready() {
                     prompt(&renderer);
                 }
             }
@@ -381,7 +393,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                 let Some(line) = line else { break 0 };
                 let line = line.trim();
                 if line.is_empty() {
-                    if conversation.idle() {
+                    if conversation.ready() {
                         prompt(&renderer);
                     }
                     continue;
@@ -397,12 +409,12 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                // Ctrl-C stops a run, and leaves when nothing runs. The questions waiting go by
+                // Ctrl-C stops what runs, a task of the pool's too, and leaves when nothing does. The questions waiting go by
                 // their own close, which the hub sends as the run stops.
                 if conversation.idle() {
                     break 0;
                 }
-                renderer.note("33", "[stopping the run; Ctrl-C again when idle leaves]");
+                renderer.note("33", "[stopping what runs; Ctrl-C again when idle leaves]");
                 link.send(json!({ "id": new_id(), "type": "abort" })).await?;
             }
         }
@@ -422,12 +434,12 @@ fn draw(
     conversation: &Conversation,
     worth_rating: Duration,
 ) -> bool {
-    // A task working beside the main one: its start and its end are said; what it does on the
-    // way would only interleave with the main task's.
+    // A task of the pool: its start and its end are said; what several do on the way would only
+    // interleave. True at its end, as below.
     if let Some(lane) = &record.lane {
         match &record.body {
             FromHub::TaskStarted { task, .. } => {
-                renderer.note("2", &format!("[task {lane} started beside] {}", excerpt(task, 120)));
+                renderer.note("2", &format!("[task {lane} started] {}", excerpt(task, 120)));
             }
             FromHub::AgentSettled(settled) => {
                 let review = if settled.under_review() { " · under review" } else { "" };
@@ -435,6 +447,7 @@ fn draw(
                 if let Some(answer) = settled.answer().filter(|_| review.is_empty()) {
                     println!("{}", answer.trim_end());
                 }
+                return true;
             }
             _ => {}
         }
@@ -711,24 +724,107 @@ mod tests {
         assert!(runtime_event(&own).is_none(), "the protocol's own");
     }
 
-    /// With reviews off, a pool task this message started ends `nypi send` with its own
-    /// settlement; one under review, or one that started before, does not (decision D132).
+    /// `nypi send` as it follows the message `c-1`, whose work carries the trace `a`.
+    struct Sent(Answer);
+
+    impl Sent {
+        fn taken(hello: &Hello) -> Sent {
+            let mut sent = Sent(Answer::new(hello));
+            sent.0.exchange.sent("c-1", ());
+            let taken = sent.take(json!({ "type": "response", "id": "c-1", "command": "prompt", "success": true,
+                                          "data": { "disposition": "started" }, "trace_id": "a" }));
+            assert!(taken.is_empty() && sent.0.code.is_none());
+            sent
+        }
+
+        fn take(&mut self, line: serde_json::Value) -> Vec<Said> {
+            self.0.take(&serde_json::from_value(line).unwrap(), true)
+        }
+    }
+
+    fn chat_in_front() -> Hello {
+        Hello { chat: Some("fast".into()), ..Default::default() }
+    }
+
+    /// With `chat.review: "off"`, the task this message led to is its result; those of a schedule
+    /// or of another message, whenever they began, are not (decisions D132, D136).
     #[test]
-    fn an_unreviewed_pool_task_is_the_result() {
-        let read = |line: serde_json::Value| -> HubRecord { serde_json::from_value(line).unwrap() };
-        let mut lanes = std::collections::HashSet::new();
-        let earlier = read(json!({ "type": "agent_settled", "lane": "t-0", "answer": "old" }));
-        assert!(unreviewed_lane_result(&mut lanes, &earlier).is_none(), "not started by this message");
-        assert!(
-            unreviewed_lane_result(&mut lanes, &read(json!({ "type": "task_started", "task": "x", "lane": "t-1" })))
-                .is_none()
-        );
-        let reviewed = read(json!({ "type": "agent_settled", "lane": "t-1", "review": "pending", "key": "t-1" }));
-        assert!(unreviewed_lane_result(&mut lanes, &reviewed).is_none(), "its verdict follows");
-        let settled = read(json!({ "type": "agent_settled", "lane": "t-1", "answer": "42 files" }));
-        assert_eq!(unreviewed_lane_result(&mut lanes, &settled).and_then(|s| s.answer()), Some("42 files"));
-        let main = read(json!({ "type": "agent_settled", "answer": "main" }));
-        assert!(unreviewed_lane_result(&mut lanes, &main).is_none(), "the main run is not a lane");
+    fn only_its_own_task_is_the_result() {
+        let mut sent = Sent::taken(&chat_in_front());
+        let on_it = sent.take(json!({ "type": "chat_settled", "reply": "On it.", "working": true, "trace_id": "a" }));
+        assert_eq!(on_it, [Said::Note("On it.".into())], "what is said on the way is no result");
+        for (lane, trace) in [("t-0", "nightly"), ("t-1", "a")] {
+            let started = json!({ "type": "task_started", "task": "x", "lane": lane, "trace_id": trace });
+            assert!(sent.take(started).is_empty());
+        }
+        sent.take(json!({ "type": "activation_finished", "activationId": "x", "trace_id": "a" }));
+        let other = sent.take(json!({ "type": "agent_settled", "lane": "t-0", "task": "t-0", "answer": "old",
+                                      "trace_id": "nightly" }));
+        assert!(other.is_empty() && sent.0.code.is_none(), "{other:?}");
+        let own = sent.take(json!({ "type": "agent_settled", "lane": "t-1", "task": "t-1", "answer": "42 files",
+                                    "trace_id": "a" }));
+        assert_eq!((own, sent.0.code), (vec![Said::Result("42 files".into())], Some(0)));
+    }
+
+    /// A reviewed task ends `nypi send` with what chat tells of it, not with another's report.
+    #[test]
+    fn a_reviewed_task_ends_with_what_is_told_of_it() {
+        let mut sent = Sent::taken(&chat_in_front());
+        sent.take(json!({ "type": "chat_settled", "reply": "On it.", "working": true, "trace_id": "a" }));
+        sent.take(json!({ "type": "task_started", "task": "x", "lane": "t-1", "trace_id": "a" }));
+        sent.take(json!({ "type": "activation_finished", "activationId": "x", "trace_id": "a" }));
+        sent.take(json!({ "type": "agent_settled", "lane": "t-1", "task": "t-1", "key": "t-1", "review": "pending",
+                          "answer": "draft", "trace_id": "a" }));
+        let told = json!({ "type": "chat_settled", "reply": "Nightly is done.", "working": false, "stimulus": true,
+                           "trace_id": "nightly" });
+        assert!(sent.take(told).is_empty(), "another's");
+        let verdict = json!({ "type": "task_reviewed", "key": "t-1", "task": "t-1", "accepted": true, "said": true,
+                              "words": true, "trace_id": "a" });
+        sent.take(verdict);
+        assert_eq!(sent.0.code, None);
+        let told = sent.take(json!({ "type": "chat_settled", "reply": "There are 42.", "working": false,
+                                     "stimulus": true, "trace_id": "a" }));
+        assert_eq!((told, sent.0.code), (vec![Said::Result("There are 42.".into())], Some(0)));
+    }
+
+    /// A chat reply that hands nothing on is the result at once, whatever else the pool does; a
+    /// failure is one; and records that were missed end the wait rather than hang it.
+    #[test]
+    fn a_reply_a_failure_and_a_gap_each_end_it() {
+        let lanes = vec![nypi_hub::records::LaneSummary { id: "t-0".into(), ..Default::default() }];
+        let hello = Hello { busy: true, lanes, ..chat_in_front() };
+        let mut sent = Sent::taken(&hello);
+        let reply = sent.take(json!({ "type": "chat_settled", "reply": "Hi.", "working": false, "trace_id": "a" }));
+        assert_eq!((reply, sent.0.code), (vec![Said::Result("Hi.".into())], Some(0)));
+
+        let mut sent = Sent::taken(&hello);
+        sent.take(json!({ "type": "chat_failed", "error": "no key", "working": false, "trace_id": "a" }));
+        assert_eq!(sent.0.code, Some(1));
+
+        let mut sent = Sent::taken(&hello);
+        sent.take(json!({ "type": "daemon_lagged", "missed": 900 }));
+        assert_eq!(sent.0.code, Some(1));
+    }
+
+    /// The worker alone, whose records carry no trace, and a hub of before decision D136.
+    #[test]
+    fn without_traces_the_order_tells() {
+        let taken = json!({ "type": "response", "id": "c-1", "command": "prompt", "success": true,
+                            "data": { "disposition": "started" } });
+        let mut alone = Sent(Answer::new(&Hello::default()));
+        alone.0.exchange.sent("c-1", ());
+        alone.take(taken.clone());
+        alone.take(json!({ "type": "agent_start" }));
+        let settled = alone.take(json!({ "type": "agent_settled", "answer": "done", "error": "boom" }));
+        assert_eq!((settled.first(), alone.0.code), (Some(&Said::Result("done".into())), Some(1)));
+
+        let mut older = Sent(Answer::new(&chat_in_front()));
+        older.0.exchange.sent("c-1", ());
+        older.take(taken);
+        older.take(json!({ "type": "chat_settled", "reply": "On it.", "working": true }));
+        older.take(json!({ "type": "task_started", "task": "x", "lane": "t-1" }));
+        older.take(json!({ "type": "agent_settled", "lane": "t-1", "task": "t-1", "answer": "42 files" }));
+        assert_eq!(older.0.code, Some(0));
     }
 
     /// A runtime on a scripted model, for a hub of this process.

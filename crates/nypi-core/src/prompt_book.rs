@@ -295,6 +295,14 @@ pub const PROMPTS: &[PromptInfo] = &[
         placeholders: &["{{schedule}}", "{{goal_note}}", "{{text}}"],
     },
     PromptInfo {
+        name: "scheduled-task",
+        title: "Scheduled task",
+        reads: "What a fired schedule's prompt is handed over in: when it was set, by whom, and its text. Read at every \
+                firing.",
+        builtin: include_str!("../prompts/scheduled-task.md"),
+        placeholders: &["{{trigger}}", "{{by}}", "{{set}}", "{{text}}"],
+    },
+    PromptInfo {
         name: "principal-idle",
         title: "Principal: idle activation",
         reads: "Opening message of a Principal P2 idle activation.",
@@ -354,7 +362,8 @@ pub const PROMPTS: &[PromptInfo] = &[
     PromptInfo {
         name: "idle",
         title: "Idle time",
-        reads: "What Lucia does with time nobody asked her for: goals, schedules, and memory.",
+        reads: "Worker-only mode (no conversation model set): what Lucia does with time nobody asked her for. With \
+                one, `principal-idle` is used instead.",
         builtin: include_str!("../prompts/idle.md"),
         placeholders: &[],
     },
@@ -782,6 +791,21 @@ mod tests {
         // A blank file left by hand counts as none.
         std::fs::write(home.path().join("idle.md"), "\n").unwrap();
         assert_eq!(book.get("idle"), info("idle").unwrap().builtin_text());
+    }
+
+    /// Decision D136: the idle prompt says which mode reads it, and a fired schedule's envelope is a
+    /// prompt of the user's like the others, never text in code.
+    #[test]
+    fn the_idle_and_schedule_prompts_say_who_reads_them() {
+        assert!(info("idle").unwrap().reads.contains("Worker-only"));
+        let home = tempfile::tempdir().unwrap();
+        let book = PromptBook::at(home.path());
+        let vars =
+            [("trigger", "every 60 min"), ("by", "Lucia"), ("set", "2026-12-01 09:00"), ("text", "check {{by}}")];
+        let fired = book.render("scheduled-task", &vars);
+        assert!(fired.starts_with("This task was scheduled (every 60 min), set by Lucia on 2026-12-01 09:00 UTC."));
+        assert!(fired.ends_with("\n\ncheck {{by}}"), "{fired}");
+        assert!(book.save("scheduled-task", "Do {{text}}.").unwrap_err().contains("{{trigger}}"));
     }
 
     #[test]

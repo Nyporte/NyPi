@@ -92,7 +92,10 @@ async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
         shutdown.clone(),
         None,
         Some(nodes),
-        nypi_hub::daemon::Network { admin: crate::admin(), ..nypi_hub::daemon::Network::direct_only(Some(listener)) },
+        nypi_hub::daemon::Network {
+            admin: crate::admin::for_hub(),
+            ..nypi_hub::daemon::Network::direct_only(Some(listener))
+        },
     ));
     let (_laptop_home, laptop) = machine(&hub, &address, "laptop", Trust::Personal).await;
     let (_vps_home, vps) = machine(&hub, &address, "vps", Trust::ExecOnly).await;
@@ -193,13 +196,86 @@ fn the_allowlist_names_the_hubs_commands() {
     assert!(allowed(&words("update --check"), false).is_err());
 }
 
+/// Every command this program has is in exactly one place of the hub's table, and the table names
+/// nothing this program has not: a new command cannot be forgotten there.
+#[test]
+fn every_command_is_carried_or_not() {
+    use clap::CommandFactory as _;
+    use nypi_hub::protocol::{ADMIN_COMMANDS, NOT_CARRIED};
+    let program = crate::cli::Cli::command();
+    let mut known = std::collections::BTreeSet::new();
+    for command in program.get_subcommands() {
+        let name = command.get_name();
+        let carried = ADMIN_COMMANDS.iter().filter(|entry| **entry == name).count();
+        let not = NOT_CARRIED.iter().filter(|entry| **entry == (name, "")).count();
+        assert_eq!(carried + not, 1, "nypi {name}: in ADMIN_COMMANDS or NOT_CARRIED, once");
+        known.insert((name, ""));
+        known.extend(command.get_subcommands().map(|sub| (name, sub.get_name())));
+    }
+    for name in ADMIN_COMMANDS {
+        assert!(known.contains(&(*name, "")), "ADMIN_COMMANDS names nypi {name}, which is not a command");
+    }
+    for (index, entry) in NOT_CARRIED.iter().enumerate() {
+        let (name, sub) = entry;
+        assert!(known.contains(entry), "NOT_CARRIED names nypi {name} {sub}, which is not a command");
+        assert!(!NOT_CARRIED[..index].contains(entry), "NOT_CARRIED names nypi {name} {sub} twice");
+        assert!(sub.is_empty() || ADMIN_COMMANDS.contains(name), "nypi {name} is not carried, nor any part of it");
+    }
+}
+
+/// The table and the judgement on the parsed command (`hub_use`) say the same of every command
+/// and subcommand. Each is tried with what it needs at least; a new one needs a line here.
+#[test]
+fn the_table_and_the_parsed_judgement_agree() {
+    use clap::{CommandFactory as _, Parser as _};
+    use nypi_hub::protocol::{ADMIN_COMMANDS, NOT_CARRIED};
+    // What a line needs to parse, or to be the form of the command that is carried.
+    let needs = |name: &str, sub: &str| match (name, sub) {
+        ("eval", _) => "--list",
+        ("update", "") => "--all",
+        ("update", "sign") => "manifest.json --key key",
+        ("schedule", "add") => "--every 60 --prompt x",
+        ("goals", "add") => "x --term medium",
+        ("mcp-bridge", _) => "http://127.0.0.1:9",
+        ("devices", "admit" | "refuse") => "123456",
+        ("devices", "remove" | "invite")
+        | ("goals", "done" | "reopen")
+        | ("memory", "add" | "search" | "forget")
+        | ("portrait", "show" | "forget")
+        | ("schedule", "cancel")
+        | ("secrets", "set" | "rm")
+        | ("send", _)
+        | ("specialists", "show" | "new" | "run")
+        | ("tasks", "show" | "resume" | "cancel") => "a/b",
+        _ => "",
+    };
+    let mut tried = 0;
+    for command in crate::cli::Cli::command().get_subcommands() {
+        let name = command.get_name();
+        let alone = (!command.is_subcommand_required_set()).then_some("");
+        for sub in alone.into_iter().chain(command.get_subcommands().map(|sub| sub.get_name())) {
+            let line = format!("nypi {name} {sub} {}", needs(name, sub));
+            let Ok(cli) = crate::cli::Cli::try_parse_from(line.split_whitespace()) else {
+                // Nothing of a command that is not carried is: its own subcommands need no line.
+                assert!(!ADMIN_COMMANDS.contains(&name), "{line} does not parse: say what it needs");
+                continue;
+            };
+            let table = ADMIN_COMMANDS.contains(&name) && !NOT_CARRIED.contains(&(name, sub));
+            let parsed = crate::admin::hub_use(&cli) == crate::admin::HubUse::Carried;
+            assert_eq!(table, parsed, "{line}: the table says carried={table}, hub_use {parsed}");
+            tried += 1;
+        }
+    }
+    assert!(tried > 50, "only {tried} lines were tried");
+}
+
 /// The command line `words` as this program parses it, judged as the hub judges a carried
 /// command; a line it cannot parse is refused too.
 fn judged(words: &[&str], input: bool) -> Result<(), String> {
     use clap::Parser as _;
-    let cli = crate::Cli::try_parse_from(std::iter::once("nypi").chain(words.iter().copied()))
+    let cli = crate::cli::Cli::try_parse_from(std::iter::once("nypi").chain(words.iter().copied()))
         .map_err(|error| format!("unparsed: {error}"))?;
-    crate::carried(&cli, input)
+    crate::admin::carried(&cli, input)
 }
 
 /// Decision D96: what the hub runs for another machine is judged on the parsed command, so a
@@ -294,7 +370,7 @@ async fn the_hubs_runner_refuses_a_smuggled_command_before_it_runs() {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
     std::fs::write(paths.settings(), r#"{ "envFiles": [] }"#).unwrap();
-    let runner = crate::admin_runner();
+    let runner = crate::admin::admin_runner();
     let words = |text: &str| text.split_whitespace().map(str::to_string).collect::<Vec<_>>();
     for line in [
         "secrets --no-session set a/b",

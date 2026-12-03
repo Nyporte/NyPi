@@ -281,11 +281,9 @@ impl Access {
         std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
+    /// Written whole, for the user alone: a chat in it is one Lucia answers.
     pub(crate) fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        nypi_vault::atomic::write_private(path, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
 }
@@ -295,6 +293,22 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Decision D136: the paired chats are the user's alone to read, also where an older version
+    /// left the file open to others.
+    #[test]
+    fn the_paired_chats_are_written_for_the_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("run/telegram.json");
+        let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        Access { allowed_chat_ids: [7].into() }.save(&file).unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Access { allowed_chat_ids: [7, 8].into() }.save(&file).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(Access::load(&file).allowed_chat_ids, [7, 8].into());
+    }
 
     /// Mock Bot API: serves queued updates once and records sent messages. An update with a
     /// trigger is held back until a sent message contains the trigger.

@@ -312,7 +312,7 @@ impl Runner {
             trace_id: Some(trace_id.clone()),
             direct: Some(id.to_string()),
         });
-        (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
+        (self.parts.reviewed)(settled, true, true, settled.round);
         let decision = Decision {
             seq: 0,
             activation_id: id.to_string(),
@@ -971,6 +971,19 @@ impl Runner {
             },
         );
         self.logs.event(&wake.id, &ActivationEvent::finished_unspent(format!("joined activation {}", activation.id)));
+        // Whoever waits for what comes of it follows the activation that takes it up from here
+        // (decision D136): nothing more carries its own trace.
+        (self.parts.finished)(Decision {
+            activation_id: wake.id.clone(),
+            at: now(),
+            priority: Priority::P0.label().into(),
+            trigger_kind: "userSignal".into(),
+            topic: topic.clone(),
+            summary: format!("joined activation {}", activation.id),
+            trace_id: Some(trace_id.clone()),
+            joined_trace: Some(activation.trace_id.clone()),
+            ..Default::default()
+        });
         self.logs.line(ActivationLine {
             id: wake.id,
             at: now(),
@@ -1051,6 +1064,7 @@ impl Runner {
             cache_write_tokens: activation.spent.cache_write,
             output_tokens: activation.spent.output,
             trace_id: Some(activation.trace_id.clone()),
+            joined_trace: None,
         };
         let seq = self.journal.append(decision.clone()).unwrap_or_default();
         (self.parts.finished)(Decision { seq, ..decision });
@@ -1080,7 +1094,7 @@ impl Runner {
         let settled = match failed.as_deref() {
             Some(error) if !unhandled.is_empty() && !stimulated => {
                 for settled in &sent_back {
-                    (self.parts.reviewed)(settled.task.clone(), false, said, settled.round + 1);
+                    (self.parts.reviewed)(settled, false, said, settled.round + 1);
                 }
                 return self.review_failed(&activation, unhandled, error);
             }
@@ -1095,7 +1109,7 @@ impl Runner {
                 self.parts.pool.release(&settled.task);
             }
             let round = if sent_back { settled.round + 1 } else { settled.round };
-            (self.parts.reviewed)(settled.task.clone(), !sent_back, said, round);
+            (self.parts.reviewed)(&settled, !sent_back, said, round);
         }
     }
 
@@ -1171,7 +1185,7 @@ impl Runner {
         });
         for settled in tasks {
             self.parts.pool.release(&settled.task);
-            (self.parts.reviewed)(settled.task.clone(), true, true, settled.round);
+            (self.parts.reviewed)(&settled, true, true, settled.round);
         }
     }
 }

@@ -3,8 +3,10 @@
 //! what does not depend on how many planes there are: parsing a line and its response envelope,
 //! the approvals waiting on the user (shown under the Inspector's id, answered from any
 //! interface, closed everywhere), alerts and memory hints, the user's drafts (`typing`), join
-//! answers and the slash and `!` commands' outcome, what reflections said, and the queue of
-//! prompts that are not the user's words. What does depend on it sits behind `Planes`: the worker
+//! answers, what reflections said, and the queue of prompts that are not the user's words. The
+//! slash commands that act at once whatever runs (`/abort`, `/stop`, `/task`, `/quit`, a join
+//! answer) are answered here (decision D136); the rest run on the runtime, and their outcome comes
+//! back here (`Shell::command_ran`), off the loop or on it. What does depend on it sits behind `Planes`: the worker
 //! alone (`worker_only`, the RPC mode of decision D16, a job, a conversation without a chat
 //! model), or chat, the Principal, and the task pool's workers (`three_planes`, decision D84).
 //! A command or a record is handled here once, so the two can no longer drift apart.
@@ -51,11 +53,23 @@ impl Records {
     /// The response to `command`: `data` only when there is some, `error` when it failed (Pi's
     /// RPC response records).
     pub(crate) fn respond(&self, id: &CommandId, command: &str, result: Result<Option<Value>, String>) {
+        self.respond_in(id, command, result, None);
+    }
+
+    /// `respond`, naming the trace of what the command began or joined (decision D136), which
+    /// every record of that work carries.
+    pub(crate) fn respond_in(
+        &self,
+        id: &CommandId,
+        command: &str,
+        result: Result<Option<Value>, String>,
+        trace: Option<String>,
+    ) {
         let response = match result {
             Ok(data) => Response::ok(id.clone(), command, data),
             Err(error) => Response::failed(id.clone(), command, error),
         };
-        self.emit(FromHub::Response(response));
+        self.emit(FromHub::Response(response).record().in_trace(trace));
     }
 
     pub(crate) fn success(&self, id: &CommandId, command: &str, data: Option<Value>) {
@@ -71,8 +85,8 @@ impl Records {
         self.success(id, "prompt", Some(json!({ "disposition": "handled", "output": output.into() })));
     }
 
-    pub(crate) fn started(&self, id: &CommandId, command: &str) {
-        self.success(id, command, Some(json!({ "disposition": "started" })));
+    pub(crate) fn started(&self, id: &CommandId, command: &str, trace: Option<String>) {
+        self.respond_in(id, command, Ok(Some(json!({ "disposition": "started" }))), trace);
     }
 }
 
@@ -113,8 +127,8 @@ pub(crate) trait Planes: Send {
     /// The user's words, to answer.
     fn say(&mut self, shell: &mut Shell, id: CommandId, text: String, focus: Option<Focus>);
 
-    /// A slash or `!` command. Its outcome comes back through `Shell::command_ran`, at once or
-    /// once the planes have run it.
+    /// A slash or `!` command that needs the runtime. Its outcome comes back through
+    /// `Shell::command_ran`, at once, or through `Shell::ran` when the planes ran it off the loop.
     fn command_line(
         &mut self,
         shell: &mut Shell,
@@ -123,9 +137,10 @@ pub(crate) trait Planes: Send {
         focus: Option<Focus>,
     ) -> impl Future<Output = ()> + Send;
 
-    /// A prompt a command expanded into (`/skill:name`, `/mcp:...`); its response is sent. It
-    /// works at `focus`, where the command's sender is, as the words it stands for would.
-    fn expanded(&mut self, shell: &mut Shell, text: String, focus: Option<Focus>);
+    /// A prompt a command expanded into (`/skill:name`, `/mcp:...`). It works at `focus`, where the
+    /// command's sender is, as the words it stands for would. Returns its trace, when it has one,
+    /// for the response.
+    fn expanded(&mut self, shell: &mut Shell, text: String, focus: Option<Focus>) -> Option<String>;
 
     /// What a `!` command added to the model's context, for planes that must see it too.
     fn ran(&mut self, _context: Option<Box<Message>>) {}
@@ -135,8 +150,8 @@ pub(crate) trait Planes: Send {
         false
     }
 
-    /// Hand such a prompt to the Principal as an activation; the response's data.
-    fn wake(&mut self, _shell: &mut Shell, _sourced: Sourced) -> Result<Value, String> {
+    /// Hand such a prompt to the Principal as an activation; the response's data, and the trace.
+    fn wake(&mut self, _shell: &mut Shell, _sourced: Sourced) -> Result<(Value, String), String> {
         Err("nothing here decides a sourced prompt".into())
     }
 
@@ -158,8 +173,12 @@ pub(crate) trait Planes: Send {
     /// `abort`: stop what runs; the planes say when.
     fn abort(&mut self, shell: &mut Shell, id: CommandId);
 
-    /// Stop the run under way, if any (`abort_retry` while a retry waits).
-    fn stop(&mut self);
+    /// Stop what works (`/abort`, `/stop`, `abort_retry` while a retry waits): the runs, the
+    /// pool's tasks, the user's shell command. Whether anything did.
+    fn stop(&mut self) -> bool;
+
+    /// What works now, for the user (`/task`).
+    fn describe(&self) -> String;
 
     /// Stop the user's shell command, if one runs.
     fn abort_bash(&mut self);
@@ -204,6 +223,18 @@ pub(crate) struct Shell {
     pub(crate) later: VecDeque<Sourced>,
     /// Between a retry's start and the retried run: `abort_retry` ends only this wait.
     pub(crate) retry_waiting: bool,
+    /// Where a command run off the loop hands its outcome, and where the loop takes it.
+    ran: mpsc::UnboundedSender<Ran>,
+    came: mpsc::UnboundedReceiver<Ran>,
+}
+
+/// A slash or `!` command's outcome: whose it was, its text, what to do next, and where it was
+/// sent from.
+pub(crate) struct Ran {
+    pub(crate) id: CommandId,
+    pub(crate) output: String,
+    pub(crate) result: CommandResult,
+    pub(crate) focus: Option<Focus>,
 }
 
 impl Shell {
@@ -214,6 +245,7 @@ impl Shell {
         if let Some(valve) = runtime.valve() {
             nypi_core::valve::spawn_typing_recall(&bus, valve);
         }
+        let (ran, came) = mpsc::unbounded_channel();
         Shell {
             records: Records(out),
             channel: channel.to_string(),
@@ -225,7 +257,14 @@ impl Shell {
             pending: HashMap::new(),
             later: VecDeque::new(),
             retry_waiting: false,
+            ran,
+            came,
         }
+    }
+
+    /// Where a command run off the loop hands its outcome.
+    pub(crate) fn ran(&self) -> mpsc::UnboundedSender<Ran> {
+        self.ran.clone()
     }
 
     /// Note a record of a run that starts or ends a retry's wait.
@@ -310,6 +349,12 @@ impl Shell {
         let Some((id, command)) = self.parse(line) else { return };
         let kind = command["type"].as_str().unwrap_or_default().to_string();
         let parsed = protocol::parse(&command);
+        // Before the planes may refuse or queue it: these act whatever runs.
+        if let HubCommand::Prompt { text, .. } = &parsed
+            && let Some(output) = self.at_once(planes, text.trim())
+        {
+            return self.records.handled(&id, output);
+        }
         if let Some(refusal) = planes.refusal(&parsed, &kind) {
             return self.records.error(&id, &kind, refusal);
         }
@@ -318,8 +363,11 @@ impl Shell {
             HubCommand::Typing(draft) => self.typing(&id, draft),
             HubCommand::Sourced(Err(error)) => self.records.error(&id, "prompt", error),
             HubCommand::Sourced(Ok(sourced)) if planes.decides(&sourced) => {
-                let woken = planes.wake(self, sourced);
-                self.records.respond(&id, "prompt", woken.map(Some));
+                let (woken, trace) = match planes.wake(self, sourced) {
+                    Ok((data, trace)) => (Ok(Some(data)), Some(trace)),
+                    Err(error) => (Err(error), None),
+                };
+                self.records.respond_in(&id, "prompt", woken, trace);
             }
             // Not the user's words: it waits its turn and never steers their run.
             HubCommand::Sourced(Ok(sourced)) if planes.working() => {
@@ -327,12 +375,8 @@ impl Shell {
                 self.records.success(&id, "prompt", Some(json!({ "disposition": "scheduled" })));
             }
             HubCommand::Sourced(Ok(sourced)) => planes.start_sourced(self, Some(id), sourced).await,
-            // A join request's answer acts at once, whatever runs (decision D93): never steered.
             HubCommand::Prompt { text, behavior: Some(behavior), .. } if planes.occupied() => {
-                match commands::join_command(&self.paths, &text) {
-                    Some(output) => self.records.handled(&id, output),
-                    None => planes.instruct(self, id, "prompt", behavior, text),
-                }
+                planes.instruct(self, id, "prompt", behavior, text)
             }
             HubCommand::Prompt { text, focus, .. } => self.prompt(planes, id, text, focus).await,
             HubCommand::Steer(text) => planes.instruct(self, id, &kind, Behavior::Steer, text),
@@ -376,16 +420,29 @@ impl Shell {
         }
     }
 
-    /// The user's words, a slash or `!` command, or a join answer.
+    /// The slash commands that act at once, whatever runs and whatever is behind the shell: never
+    /// steered into a run, never waiting for one. None for any other line.
+    fn at_once<P: Planes>(&mut self, planes: &mut P, text: &str) -> Option<String> {
+        // A join request's answer (decision D93).
+        if let Some(output) = commands::join_command(&self.paths, text) {
+            return Some(output);
+        }
+        match text.split_whitespace().next()? {
+            "/abort" | "/stop" if text.split_whitespace().count() == 1 => {
+                Some(if planes.stop() { "Stopping what runs." } else { "Nothing is running." }.into())
+            }
+            "/task" => Some(planes.describe()),
+            "/quit" | "/exit" => Some("This conversation goes on; /detach leaves it.".into()),
+            _ => None,
+        }
+    }
+
+    /// The user's words, or a slash or `!` command.
     async fn prompt<P: Planes>(&mut self, planes: &mut P, id: CommandId, text: String, focus: Option<Focus>) {
         let text = match planes.words(text) {
             Ok(text) => text,
             Err(error) => return self.records.error(&id, "prompt", error),
         };
-        // A join request's answer acts at once, whatever runs (decision D93).
-        if let Some(output) = commands::join_command(&self.paths, &text) {
-            return self.records.handled(&id, output);
-        }
         if text.starts_with('/') || text.starts_with('!') {
             planes.command_line(self, id, text, focus).await;
         } else {
@@ -395,18 +452,12 @@ impl Shell {
 
     /// What a slash or `!` command came to, answered the same way behind any planes. `focus` is
     /// where the command was sent from.
-    pub(crate) fn command_ran<P: Planes>(
-        &mut self,
-        planes: &mut P,
-        id: CommandId,
-        output: String,
-        result: CommandResult,
-        focus: Option<Focus>,
-    ) {
+    pub(crate) fn command_ran<P: Planes>(&mut self, planes: &mut P, ran: Ran) {
+        let Ran { id, output, result, focus } = ran;
         match result {
             CommandResult::Prompt(expanded) => {
-                self.records.started(&id, "prompt");
-                planes.expanded(self, expanded, focus);
+                let trace = planes.expanded(self, expanded, focus);
+                self.records.started(&id, "prompt", trace);
             }
             CommandResult::Ran(context) => {
                 planes.ran(context);
@@ -470,6 +521,7 @@ pub(crate) async fn serve<P: Planes>(
                     break;
                 }
             }
+            Some(ran) = shell.came.recv() => shell.command_ran(&mut planes, ran),
             // A specialist working in the background may ask while nothing of the
             // conversation's own runs.
             Some(approval) = shell.approvals.recv() => shell.approval(approval),
@@ -505,6 +557,11 @@ mod tests {
             json!({ "id": 10, "type": "set_session_name", "name": "  " }),
             json!({ "id": 11, "type": "abort" }),
             json!({ "id": 12, "type": "approval_response", "id": "a-gone", "approved": true }),
+            json!({ "id": 13, "type": "prompt", "message": " /abort " }),
+            json!({ "id": 14, "type": "prompt", "message": "/stop", "streamingBehavior": "steer" }),
+            json!({ "id": 15, "type": "prompt", "message": "/task" }),
+            json!({ "id": 16, "type": "prompt", "message": "/quit" }),
+            json!({ "id": 17, "type": "prompt", "message": "/reset" }),
         ];
         let mut lines: Vec<String> = commands.iter().map(Value::to_string).collect();
         lines.insert(0, "not json".into());
@@ -581,6 +638,51 @@ mod tests {
         assert_eq!(alone["9"]["error"], "a sourced prompt cannot claim to be the user's");
         assert_eq!(alone["10"]["error"], "Session name cannot be empty");
         assert_eq!((alone["11"]["command"].clone(), alone["11"].get("data")), (json!("abort"), None));
+        let output = |id: &str| alone[id]["data"]["output"].as_str().unwrap().to_string();
+        assert_eq!((output("13"), output("14")), ("Nothing is running.".into(), "Nothing is running.".into()));
+        assert_eq!((output("15"), output("17")), ("Idle.".into(), "Started a new session.".into()));
+        assert!(output("16").contains("/detach"));
+    }
+
+    /// The commands that act at once do so while something runs, behind either kind of planes
+    /// (decision D136): never refused, steered into the run, or left waiting for it.
+    #[tokio::test]
+    async fn stopping_and_asking_what_works_never_wait() {
+        for three in [false, true] {
+            let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let faux = FauxProvider::new(vec![]);
+            let runtime = runtime(home.path(), work.path(), &faux);
+            let (commands, input) = mpsc::unbounded_channel();
+            let (out, mut records) = wire();
+            let server = match three {
+                false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
+                true => {
+                    let options = ChatOptions { stream_fn: Some(faux.stream_fn()), ..Default::default() };
+                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                }
+            };
+            let started = work.path().join("started");
+            let command = format!("touch {}; sleep 60", started.display());
+            commands.send(json!({ "id": "b", "type": "bash", "command": command }).to_string()).unwrap();
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            commands.send(json!({ "id": "t", "type": "prompt", "message": "/task" }).to_string()).unwrap();
+            commands.send(json!({ "id": "s", "type": "prompt", "message": "/stop" }).to_string()).unwrap();
+            let mut answered = BTreeMap::new();
+            while answered.len() < 3 {
+                let wait = std::time::Duration::from_secs(20);
+                let record = tokio::time::timeout(wait, records.recv()).await.expect("in time").unwrap();
+                if record["type"] == "response" {
+                    answered.insert(record["id"].as_str().unwrap().to_string(), record);
+                }
+            }
+            assert_eq!(answered["t"]["success"], true, "three planes: {three}: {answered:?}");
+            assert_eq!(answered["s"]["data"]["output"], "Stopping what runs.", "three planes: {three}");
+            assert_eq!(answered["b"]["data"]["cancelled"], true, "three planes: {three}: {answered:?}");
+            drop(commands);
+            server.await.unwrap();
+        }
     }
 
     /// A prompt a command expands into (`/skill:name`) works where the command's sender is, as

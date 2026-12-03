@@ -164,7 +164,7 @@ async fn a_failing_chat_model_hands_the_message_to_the_principal() {
     let mut failed = false;
     loop {
         match next(&mut events).await {
-            ModuleEvent::ChatFailed { error, delegated } => {
+            ModuleEvent::ChatFailed { error, delegated, .. } => {
                 assert!(error.contains("unavailable") && delegated);
                 failed = true;
             }

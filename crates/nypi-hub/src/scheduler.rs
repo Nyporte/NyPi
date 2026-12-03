@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use nypi_core::config::Paths;
+use nypi_core::config::{Paths, Settings};
 use nypi_core::dmn::DmnSettings;
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
+use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::{PulseBus, PulsePayload, PulseSource};
 use nypi_core::schedule::{Action, CommandWhen, Firing, ScheduleEvent, ScheduleStore, Trigger};
 
@@ -44,14 +45,62 @@ pub fn spawn(
     shown_in: Option<&'static str>,
     jobs: Jobs,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_with(paths, dmn, inspector, notifier, bus, shown_in, jobs, None, None)
+    spawn_in(Taker::Other, paths, dmn, inspector, notifier, bus, shown_in, jobs, None, None)
 }
 
-/// `spawn`, for a hub that reaches other devices: a command condition set at a folder on one
-/// of them is checked there (decision D80). `goal_reviews` is how often the hub reviews the
+/// `spawn`, for the daemon, a hub that reaches other devices: a command condition set at a folder
+/// on one of them is checked there (decision D80). `goal_reviews` is how often the hub reviews the
 /// goals (principle B4), when it does; the first comes one interval after the start.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_with(
+    paths: Paths,
+    dmn: DmnSettings,
+    inspector: Arc<Inspector>,
+    notifier: Option<Notifier>,
+    bus: Option<PulseBus>,
+    shown_in: Option<&'static str>,
+    jobs: Jobs,
+    devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
+    goal_reviews: Option<Duration>,
+) -> tokio::task::JoinHandle<()> {
+    // Read once: whether a conversation has chat in front is settled when the hub starts.
+    let taker = Taker::Daemon { chat: names_chat(&load_settings(&paths)) };
+    spawn_in(taker, paths, dmn, inspector, notifier, bus, shown_in, jobs, devices, goal_reviews)
+}
+
+/// Whose conversation a fired prompt goes to, as the process doing the round knows it.
+#[derive(Clone, Copy, Debug)]
+enum Taker {
+    /// The daemon's own, in this process.
+    Daemon { chat: bool },
+    /// The daemon's when one runs beside this process, else a job here, which has no chat.
+    Other,
+}
+
+impl Taker {
+    /// Whether chat is in front of what takes the prompt: it is then the Principal's activation
+    /// and chat says what comes of it, so nothing is posted beside them (decision D85).
+    fn has_chat(self, paths: &Paths, settings: &Settings) -> bool {
+        match self {
+            Taker::Daemon { chat } => chat,
+            Taker::Other => names_chat(settings) && crate::daemon::alive(paths, Utc::now()),
+        }
+    }
+}
+
+/// Whether the settings put chat in front of the hub's conversation.
+fn names_chat(settings: &Settings) -> bool {
+    settings.chat.model.is_some()
+}
+
+/// The user's own settings (never a project's).
+fn load_settings(paths: &Paths) -> Settings {
+    Settings::load(paths, &paths.home).unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_in(
+    taker: Taker,
     paths: Paths,
     dmn: DmnSettings,
     inspector: Arc<Inspector>,
@@ -78,7 +127,7 @@ pub fn spawn_with(
                     continue;
                 }
             }
-            let round = run_once_with(&paths, &dmn, &mut checked, bus.as_ref(), devices.clone());
+            let round = run_for(taker, &paths, &dmn, &mut checked, bus.as_ref(), devices.clone());
             let round = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, round).await.unwrap_or_default();
             for (level, message) in round.reports {
                 inspector.alert(Alert::new(level, message.clone()));
@@ -118,13 +167,24 @@ pub async fn run_once_with(
     bus: Option<&PulseBus>,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> Round {
+    run_for(Taker::Other, paths, dmn, checked, bus, devices).await
+}
+
+async fn run_for(
+    taker: Taker,
+    paths: &Paths,
+    dmn: &DmnSettings,
+    checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
+    bus: Option<&PulseBus>,
+    devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
+) -> Round {
     let lock_path = paths.home.join("run").join("scheduler.lock");
     let Some(lock) = nypi_vault::round_lock::RoundLock::try_take(&lock_path) else {
         return Round::default();
     };
     // A command condition was written by the agent and runs here unattended: under the tool
     // sandbox, built from the user's own settings (never a project's).
-    let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
+    let settings = load_settings(paths);
     let protected = nypi_core::protected::Protected::new(paths, &settings.env_files);
     let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&settings.sandbox, &protected);
     let store = ScheduleStore::new(paths.schedules()).sandboxed(sandbox).with_devices(devices);
@@ -146,17 +206,20 @@ pub async fn run_once_with(
                 },
             )
         });
-        reports.push(match &firing.schedule.action {
-            Action::Notify { text } => (AlertLevel::Notice, format!("⏰ {text}")),
+        match &firing.schedule.action {
+            Action::Notify { text } => reports.push((AlertLevel::Notice, format!("⏰ {text}"))),
             Action::Prompt { text } => {
-                let (cwd, prompt) = prompt_of(&firing.schedule);
+                let (cwd, prompt) = prompt_of(paths, &firing.schedule);
                 let schedule = firing.schedule.id.clone();
                 let remote = firing.schedule.remote.clone();
                 let source = source(&firing);
                 orders.push(Order::Prompt { schedule, cwd, remote, text: prompt, source, cause: fired });
-                (AlertLevel::Notice, format!("⏰ Started scheduled task {}: {text}", firing.schedule.id))
+                if !taker.has_chat(paths, &settings) {
+                    let started = format!("⏰ Started scheduled task {}: {text}", firing.schedule.id);
+                    reports.push((AlertLevel::Notice, started));
+                }
             }
-        });
+        }
     }
     if let Ok(why) = nypi_core::dmn::due(dmn, paths, Utc::now()) {
         orders.push(Order::IdlePass(why));
@@ -173,15 +236,18 @@ pub fn source(firing: &Firing) -> PulseSource {
     }
 }
 
-/// The prompt a fired schedule runs, saying where it came from, and the folder it runs in.
-fn prompt_of(schedule: &nypi_core::schedule::Schedule) -> (std::path::PathBuf, String) {
-    let text = schedule.action.text();
+/// The prompt a fired schedule runs, saying where it came from (`scheduled-task`, the user's own
+/// version when they saved one), and the folder it runs in.
+fn prompt_of(paths: &Paths, schedule: &nypi_core::schedule::Schedule) -> (std::path::PathBuf, String) {
     let set = schedule.created.get(..16).unwrap_or_default().replace('T', " ");
-    let prompt = format!(
-        "This task was scheduled ({}), set by {} on {set} UTC. Nobody is watching this run: do the work, then report \
-         the result in a few lines; it is sent to the user as a notification.\n\n{text}",
-        schedule.trigger.describe(),
-        schedule.by
+    let prompt = PromptBook::new(paths).render(
+        "scheduled-task",
+        &[
+            ("trigger", schedule.trigger.describe().as_str()),
+            ("by", &schedule.by),
+            ("set", &set),
+            ("text", schedule.action.text()),
+        ],
     );
     (schedule.cwd.clone(), prompt)
 }
@@ -347,6 +413,65 @@ mod tests {
         assert!(text.starts_with("This task was scheduled") && text.ends_with("run the backup"), "{text}");
         assert_eq!(*source, PulseSource::Timer { schedule: id.clone() });
         assert!(!home.path().join("run").join("schedules").exists(), "no log of a helper process");
+    }
+
+    /// Decision D136: with chat in front a fired prompt is the Principal's, so no notice says it
+    /// started (D85); a schedule's own notice is still told, and without chat the start is.
+    #[tokio::test]
+    async fn no_notice_says_a_prompt_started_when_chat_is_in_front() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let store = ScheduleStore::new(paths.schedules());
+        let off = DmnSettings::default();
+        let set = |action: Action| {
+            let past = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+            store.add(Trigger::At { at: past }, action, "user", home.path(), false).unwrap();
+        };
+        let prompt = || Action::Prompt { text: "run the backup".into() };
+
+        set(prompt());
+        set(Action::Notify { text: "Call the dentist".into() });
+        let round = run_for(Taker::Daemon { chat: true }, &paths, &off, &mut BTreeMap::new(), None, None).await;
+        assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
+        assert!(matches!(round.orders.as_slice(), [Order::Prompt { .. }]), "still carried out: {:?}", round.orders);
+
+        set(prompt());
+        let round = run_for(Taker::Daemon { chat: false }, &paths, &off, &mut BTreeMap::new(), None, None).await;
+        assert!(round.reports[0].1.contains("Started scheduled task"), "{:?}", round.reports);
+
+        // Chat is named in the settings, but no daemon has it in front: the prompt is a job here.
+        std::fs::write(paths.settings(), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
+        set(prompt());
+        let round = run_once(&paths, &off, &mut BTreeMap::new(), None).await;
+        assert_eq!((round.reports.len(), round.orders.len()), (1, 1));
+        // One runs beside this process: its Principal gets the prompt.
+        let now = Utc::now().to_rfc3339();
+        let beat = serde_json::json!({
+            "pid": std::process::id(), "started": now, "beat": now, "clients": 0, "busy": false, "cwd": "/",
+        });
+        std::fs::write(paths.hub_status(), beat.to_string()).unwrap();
+        assert!(crate::daemon::alive(&paths, Utc::now()));
+        set(prompt());
+        let round = run_once(&paths, &off, &mut BTreeMap::new(), None).await;
+        assert_eq!((round.reports.len(), round.orders.len()), (0, 1), "{:?}", round.reports);
+    }
+
+    /// Decision D136: the words around a fired prompt are the user's to change, from the next
+    /// firing on.
+    #[tokio::test]
+    async fn a_fired_prompt_is_worded_by_the_users_own_version() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let own = "Fired: {{trigger}}; {{by}}; {{set}}.\n\n{{text}}";
+        PromptBook::new(&paths).save("scheduled-task", own).unwrap();
+        let past = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let action = Action::Prompt { text: "run the backup, {{by}}".into() };
+        let store = ScheduleStore::new(paths.schedules());
+        store.add(Trigger::At { at: past }, action, "Lucia", home.path(), false).unwrap();
+        let round = run_once(&paths, &DmnSettings::default(), &mut BTreeMap::new(), None).await;
+        let [Order::Prompt { text, .. }] = round.orders.as_slice() else { panic!("{:?}", round.orders) };
+        assert!(text.starts_with("Fired: ") && text.contains("; Lucia; "), "{text}");
+        assert!(text.ends_with("\n\nrun the backup, {{by}}"), "the schedule's own text is put in as it is: {text}");
     }
 
     /// A command condition set at a folder on another device is run by that device's node, in

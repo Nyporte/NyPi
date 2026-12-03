@@ -69,14 +69,15 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    fn new(origin: impl Into<String>, kind: crate::flight::FlightOrigin, gate: Option<Arc<AtomicBool>>) -> Shown {
+    /// A turn with an id of its own, shown as it happens.
+    fn new(origin: impl Into<String>, kind: crate::flight::FlightOrigin) -> Shown {
         Shown {
             origin: origin.into(),
             kind,
             turn_id: new_turn_id(),
             activation: None,
             trace: None,
-            gate,
+            gate: None,
             first_text: Arc::default(),
         }
     }
@@ -166,13 +167,13 @@ impl Module {
             let live = shown.open();
             let notify = |notice| {
                 if live {
-                    self.retry_notice(notice, cause);
+                    self.retry_notice(notice, cause, shown);
                 }
             };
             let Next::Retry { delay_ms } = retry.after_run(&self.retry, &added[batch..], notify) else { break };
             if !nypi_ai::retry::back_off(delay_ms, &scope.cancel).await {
                 if let Some(notice) = retry.cancelled().filter(|_| shown.open()) {
-                    self.retry_notice(notice, cause);
+                    self.retry_notice(notice, cause, shown);
                 }
                 break;
             }
@@ -216,7 +217,7 @@ impl Module {
                 }
                 inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
                 plane.observe(&event);
-                let _ = out.send(ModuleEvent::Chat { event });
+                let _ = out.send(ModuleEvent::Chat { event, trace_id: shown.trace.clone() });
             };
             while let Some(raw) = rx.recv().await {
                 for event in markers.filter(raw) {
@@ -256,9 +257,9 @@ impl Module {
         added
     }
 
-    fn retry_notice(&self, notice: RetryNotice, cause: &PulseId) {
+    fn retry_notice(&self, notice: RetryNotice, cause: &PulseId, shown: &Shown) {
         self.inspector.record(CHAT_MODULE, json!({ "retry": &notice, "cause": cause }));
-        let _ = self.out.send(ModuleEvent::Retry { notice });
+        let _ = self.out.send(ModuleEvent::Retry { notice, trace_id: shown.trace.clone() });
     }
 
     /// Before a turn: the system prompt as it reads now, and the model and thinking level the
@@ -387,13 +388,14 @@ impl Module {
         Agent::new(config, Vec::new())
     }
 
-    /// A turn the user sees, for `text`, said when they had aborted `aborts` times. Messages that
-    /// arrive meanwhile join it; what arrived too late for it is returned, to be the next turn.
-    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str, aborts: u64) -> Vec<Said> {
+    /// A turn the user sees, for `text`, said when they had aborted `aborts` times, in the trace
+    /// `trace`. Messages that arrive meanwhile join it; what arrived too late for it is returned,
+    /// to be the next turn.
+    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str, aborts: u64, trace: &str) -> Vec<Said> {
         let mut conversation = agent.messages.clone();
         conversation.push(Message::user_text(text));
-        let cancel = self.live.begin_answer(conversation, aborts);
-        self.answer(agent, text, nypi_agent::RunScope { cancel, focus: None }).await;
+        let cancel = self.live.begin_answer(conversation, aborts, trace);
+        self.answer(agent, text, trace, nypi_agent::RunScope { cancel, focus: None }).await;
         // What joined after the answer's last request is taken here, once nothing joins any more.
         self.live.end_answer();
         self.live.left_over(agent.handle().steering.take_all())
@@ -402,7 +404,7 @@ impl Module {
     /// The first reply to the user's message (decision D114): at once, with no tools and
     /// memories by words only. Its marker says what follows: nothing, a lookup, or the
     /// Principal. `scope` is the answer's from its preparation on.
-    async fn answer(&mut self, agent: &mut Agent, text: &str, scope: nypi_agent::RunScope) {
+    async fn answer(&mut self, agent: &mut Agent, text: &str, trace: &str, scope: nypi_agent::RunScope) {
         let began = Instant::now();
         let pulse = self.bus.publish(
             PulseSource::user(&self.channel),
@@ -428,10 +430,14 @@ impl Module {
         prompts.push(message);
 
         // The user's turn begins a causal trace under its own id (decision D121): whatever it
-        // hands up, and whatever that starts, carries it. Minted now, so the board's flight and
-        // the turn's record name the same turn (decision D127).
-        let shown = Shown::new("the user", crate::flight::FlightOrigin::UserSay, None);
-        let shown = shown.clone().of(None, Some(shown.turn_id.clone()));
+        // hands up, and whatever that starts, carries it. Minted as they spoke (`Live::say`,
+        // decision D136), so whoever sent the message, the board's flight, and the turn's record
+        // name the same turn (decision D127).
+        let shown = Shown {
+            turn_id: trace.to_string(),
+            trace: Some(trace.to_string()),
+            ..Shown::new("the user", crate::flight::FlightOrigin::UserSay)
+        };
         let (mut added, seen) = self.run_turn(agent, prompts, scope, &pulse, &shown).await;
         let ttft_ms = shown.ttft_ms(began);
         if self.live.answer_aborted() || ended_aborted(&added) {
@@ -452,6 +458,7 @@ impl Module {
             Message::Assistant(a) => Some(a),
             _ => None,
         });
+        self.live.settle_answer();
         let focus = self.live.focus();
         let turn_id = shown.turn_id.clone();
         if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
@@ -470,7 +477,7 @@ impl Module {
             self.log_turn(
                 TurnRecord {
                     trace_id: Some(turn_id.clone()),
-                    turn_id,
+                    turn_id: turn_id.clone(),
                     origin: "userSay".into(),
                     focus,
                     user_text: Some(text.to_string()),
@@ -483,7 +490,7 @@ impl Module {
                 &added,
                 &seen,
             );
-            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true });
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true, trace_id: Some(turn_id) });
             return;
         }
         if let Some(portrait) = &self.portrait {
@@ -530,13 +537,7 @@ impl Module {
             HandoffAction::Principal { interrupt: false } => Some("normal"),
             _ => None,
         };
-        let _ = self.out.send(ModuleEvent::Replied {
-            text: reply.clone(),
-            pulse: pulse.clone(),
-            signalled: urgency.is_some(),
-            lookup,
-            stimulus: false,
-        });
+        self.replied(reply.clone(), pulse.clone(), (urgency.is_some(), lookup), turn_id.clone());
         // The reply is out: now the Principal gets the request, with everything the user was
         // told, chat's reply included. Its topic is the user's own words (decision D114).
         let mut fired = Vec::new();
@@ -589,13 +590,7 @@ impl Module {
         if shown.showed_text() {
             let _ = self.out.send(ModuleEvent::ChatCancelled);
         }
-        let _ = self.out.send(ModuleEvent::Replied {
-            text: String::new(),
-            pulse: pulse.clone(),
-            signalled: false,
-            lookup: false,
-            stimulus: false,
-        });
+        self.settle(pulse.clone(), shown.turn_id.clone());
         self.log_turn(
             TurnRecord {
                 trace_id: Some(shown.turn_id.clone()),
@@ -646,7 +641,6 @@ impl Module {
         let shown = Shown::new(
             format!("a lookup for the user: {}", clip(&request.user_text, 80)),
             crate::flight::FlightOrigin::ChatLookup,
-            None,
         )
         // A lookup is of the trace its turn began.
         .of(None, Some(request.parent_turn_id.clone()));
@@ -676,13 +670,7 @@ impl Module {
             if shown.showed_text() {
                 let _ = self.out.send(ModuleEvent::ChatCancelled);
             }
-            let _ = self.out.send(ModuleEvent::Replied {
-                text: String::new(),
-                pulse: request.pulse.clone(),
-                signalled: false,
-                lookup: false,
-                stimulus: false,
-            });
+            self.settle(request.pulse.clone(), request.parent_turn_id.clone());
             return;
         }
         let record = |reply_text: String, signals_fired: Vec<SignalFired>| TurnRecord {
@@ -711,7 +699,8 @@ impl Module {
             );
             let fired = self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse);
             self.log_turn(record(format!("(the lookup failed: {error})"), vec![fired]), &added, &seen);
-            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true });
+            let trace_id = Some(request.parent_turn_id.clone());
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true, trace_id });
             return;
         }
         let reply = last.map(|a| a.text()).unwrap_or_default();
@@ -737,13 +726,8 @@ impl Module {
             HandoffAction::Principal { interrupt: false } => Some("normal"),
             _ => None,
         };
-        let _ = self.out.send(ModuleEvent::Replied {
-            text: reply.clone(),
-            pulse: request.pulse.clone(),
-            signalled: urgency.is_some(),
-            lookup: false,
-            stimulus: false,
-        });
+        let trace = request.parent_turn_id.clone();
+        self.replied(reply.clone(), request.pulse.clone(), (urgency.is_some(), false), trace);
         // What the lookup read goes up with the request, so the Principal never reads it again.
         let mut fired = Vec::new();
         if let Some(urgency) = urgency {
@@ -776,11 +760,13 @@ impl Module {
         let mut note =
             Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
         attach_status(&mut note, self.runtime_status());
-        let shown = Shown::new(
-            format!("the Principal: {}", stimulus.headline),
-            crate::flight::FlightOrigin::PrincipalStimulus,
-            Some(Arc::default()),
-        )
+        let shown = Shown {
+            gate: Some(Arc::default()),
+            ..Shown::new(
+                format!("the Principal: {}", stimulus.headline),
+                crate::flight::FlightOrigin::PrincipalStimulus,
+            )
+        }
         .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
         let scope = nypi_agent::RunScope { cancel, focus: None };
         let (mut added, seen) = self.run_turn(agent, vec![note.clone()], scope, &cause, &shown).await;
@@ -856,32 +842,46 @@ impl Module {
         }
         for event in events {
             self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
-            let _ = self.out.send(ModuleEvent::Chat { event });
+            let _ = self.out.send(ModuleEvent::Chat { event, trace_id: stimulus.trace_id.clone() });
         }
         let pulse = self.bus.publish(
             PulseSource::module(CHAT_MODULE),
             Some(cause),
             PulsePayload::Reply { text: reply.clone() },
         );
-        let replied = ModuleEvent::Replied { text: reply, pulse, signalled: false, lookup: false, stimulus: true };
+        let trace_id = stimulus.trace_id.clone();
+        let sent = self.live.told(stimulus.trace_id.as_deref(), |words| {
+            let said = ModuleEvent::Replied {
+                text: reply,
+                pulse,
+                signalled: false,
+                lookup: false,
+                stimulus: true,
+                words,
+                trace_id,
+            };
+            self.out.send(said).is_ok()
+        });
         // Nobody takes what chat says any more: it was not told, and waits for the next start.
-        match self.out.send(replied) {
-            Ok(()) => Conveyed::Told,
-            Err(_) => Conveyed::Left,
-        }
+        if sent { Conveyed::Told } else { Conveyed::Left }
     }
 
-    /// A stimulus ended with nothing said to the user, and nothing more of chat's is waiting:
-    /// its turn is settled all the same, with no words, so what follows the conversation
-    /// (`nypi send`, Telegram) does not wait for a reply that never comes (decision D133).
-    pub(super) fn settle_quietly(&self, cause: PulseId) {
-        let _ = self.out.send(ModuleEvent::Replied {
-            text: String::new(),
-            pulse: cause,
-            signalled: false,
-            lookup: false,
-            stimulus: true,
+    /// The reply `text` to the user's own turn of `trace` is out: whether it handed something up,
+    /// and whether a lookup follows.
+    fn replied(&self, text: String, pulse: PulseId, (signalled, lookup): (bool, bool), trace: String) {
+        self.live.with_words(Some(&trace), |words| {
+            let trace_id = Some(trace.clone());
+            let stimulus = false;
+            let replied = ModuleEvent::Replied { text, pulse, signalled, lookup, stimulus, words, trace_id };
+            let _ = self.out.send(replied);
         });
+    }
+
+    /// The user's turn of `trace` ended with nothing said, and nothing more is to come of it: it
+    /// is settled all the same, so what follows it (`nypi send`, Telegram) does not wait for a
+    /// reply that never comes (decision D133).
+    pub(super) fn settle(&self, pulse: PulseId, trace: String) {
+        self.replied(String::new(), pulse, (false, false), trace);
     }
 
     /// Append a turn's record to `chat/turns.jsonl`, its steps read from `seen`, scrubbed.

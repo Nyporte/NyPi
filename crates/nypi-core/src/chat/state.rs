@@ -6,6 +6,10 @@
 //! The abort scope of a turn is begun here, under the same lock that says the turn is under way
 //! (decision D134): from that moment a stop reaches it, however much of its preparation is still
 //! to come, and no later step begins another scope over a stop that came first.
+//!
+//! The trace of what the user says is settled here too, as they say it (decision D136), under the
+//! lock that says which turn it will be: so whoever sent a message knows at once which replies,
+//! tasks, and reports are its own.
 
 use std::sync::Mutex;
 
@@ -13,6 +17,7 @@ use nypi_agent::AgentHandle;
 use nypi_ai::Message;
 use tokio_util::sync::CancellationToken;
 
+use super::log::new_turn_id;
 use crate::place::Focus;
 use crate::pulse::{Delivery, PulseBus, PulsePayload, PulseSource};
 
@@ -23,8 +28,9 @@ enum Phase {
     #[default]
     Idle,
     /// Chat answers the user: a message that arrives joins the answer. `conversation` is the
-    /// conversation up to now, with what joined; `aborted` says the user stopped the answer.
-    Answering { conversation: Vec<Message>, aborted: bool },
+    /// conversation up to now, with what joined; `aborted` says the user stopped the answer, and
+    /// `settled` that its reply is out: nothing joins it from either on. `trace` is the turn's.
+    Answering { conversation: Vec<Message>, aborted: bool, settled: bool, trace: String },
     /// The lookup the reply promised waits to run, or runs on `agent` (decision D114): chat is
     /// still answering, but a message or an abort stops it.
     LookingUp { agent: Option<AgentHandle>, stopped: Option<Stop> },
@@ -57,6 +63,9 @@ pub(super) struct Said {
     /// How often they had aborted by then: an abort stops what was said before it, also when chat
     /// had not taken it up yet (decision D134).
     pub(super) aborts: u64,
+    /// The trace of the turn it is part of: what is said before chat takes it up is one turn, and
+    /// shares one (decision D136).
+    pub(super) trace: String,
 }
 
 /// Chat's state, and where the user was when they said what it answers.
@@ -73,6 +82,14 @@ struct ChatState {
     /// Moves to another session chat has not made yet: what the user says from then on belongs to
     /// that session, so it joins no answer of this one (decision D134).
     resets: usize,
+    /// The turn chat has not taken up yet, which what the user says next is part of: its trace,
+    /// and how often they had aborted when it began.
+    next: Option<(u64, String)>,
+    /// Messages of the user's whose turn is not over, those that wait among them (decision D136).
+    said: usize,
+    /// The traces of the stimuli chat has still to tell: those that wait, are put off, or are being
+    /// phrased (decision D136).
+    telling: Vec<Option<String>>,
     /// The conversation is closing: no stimulus is begun any more.
     closing: bool,
 }
@@ -113,12 +130,49 @@ impl Live {
         matches!(self.state.lock().unwrap().phase, Phase::Answering { .. } | Phase::LookingUp { .. })
     }
 
+    /// Whether chat has anything to do: an answer, a lookup promised or running, a stimulus being
+    /// phrased, or anything said or handed to it that still waits (decision D136).
+    pub(super) fn is_busy(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.said > 0 || !state.telling.is_empty() || !matches!(state.phase, Phase::Idle)
+    }
+
+    /// The turn of `count` messages of the user's is over.
+    pub(super) fn answered(&self, count: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.said = state.said.saturating_sub(count);
+    }
+
+    /// A stimulus of the trace `trace` is chat's to tell from now on.
+    pub(super) fn to_tell(&self, trace: Option<String>) {
+        self.state.lock().unwrap().telling.push(trace);
+    }
+
+    /// A stimulus of `trace` is over. `send` says so, with whether chat has more to tell of the
+    /// trace.
+    pub(super) fn told<R>(&self, trace: Option<&str>, send: impl FnOnce(bool) -> R) -> R {
+        let mut state = self.state.lock().unwrap();
+        if let Some(at) = state.telling.iter().position(|of| of.as_deref() == trace) {
+            state.telling.remove(at);
+        }
+        send(state.telling.iter().any(|of| of.as_deref() == trace))
+    }
+
+    /// `send` something of `trace`, with whether chat has still to tell the user something of it.
+    /// Under the one lock, as in `told`, so whoever reads the events in order never takes a trace
+    /// for over whose words are still to come, nor waits for words that came already.
+    pub(super) fn with_words<R>(&self, trace: Option<&str>, send: impl FnOnce(bool) -> R) -> R {
+        let state = self.state.lock().unwrap();
+        send(state.telling.iter().any(|of| of.as_deref() == trace))
+    }
+
     /// Chat begins answering what was said when the user had aborted `aborts` times, with
-    /// `conversation` as it stands. The answer's scope, cancelled already when they aborted since.
-    pub(super) fn begin_answer(&self, conversation: Vec<Message>, aborts: u64) -> CancellationToken {
+    /// `conversation` as it stands, in the trace `trace`. The answer's scope, cancelled already
+    /// when they aborted since.
+    pub(super) fn begin_answer(&self, conversation: Vec<Message>, aborts: u64, trace: &str) -> CancellationToken {
         let mut state = self.state.lock().unwrap();
         let aborted = state.aborts > aborts;
-        state.phase = Phase::Answering { conversation, aborted };
+        state.phase = Phase::Answering { conversation, aborted, settled: false, trace: trace.to_string() };
         state.joined.clear();
         let scope = self.agent.begin_scope();
         if aborted {
@@ -134,19 +188,33 @@ impl Live {
 
     /// The user said `text` from `focus`: it joins the answer under way, steering it. When chat is
     /// not answering, or the conversation is moving to another session, it is a turn of its own,
-    /// handed back.
-    pub(super) fn join(&self, text: &str, focus: Option<Focus>) -> Result<(), Said> {
+    /// with whatever else chat has not taken up yet, and `send` queues it, under the lock, so that
+    /// turn is queued whole when chat takes it up. The trace of the turn it is part of.
+    pub(super) fn say(&self, text: &str, focus: Option<Focus>, send: impl FnOnce(Said)) -> String {
         let mut state = self.state.lock().unwrap();
         let aborts = state.aborts;
-        let ChatState { phase: Phase::Answering { conversation, .. }, focus: held, joined, resets: 0, .. } =
-            &mut *state
+        let ChatState {
+            phase: Phase::Answering { conversation, aborted: false, settled: false, trace },
+            focus: held,
+            joined,
+            resets: 0,
+            ..
+        } = &mut *state
         else {
-            return Err(Said { text: text.to_string(), focus, aborts });
+            let trace = match &state.next {
+                Some((at, trace)) if *at == aborts => trace.clone(),
+                _ => new_turn_id(),
+            };
+            state.next = Some((aborts, trace.clone()));
+            state.said += 1;
+            send(Said { text: text.to_string(), focus, aborts, trace: trace.clone() });
+            return trace;
         };
+        let trace = trace.clone();
         if focus.is_some() {
             *held = focus;
         }
-        joined.push(Said { text: text.to_string(), focus: held.clone(), aborts });
+        joined.push(Said { text: text.to_string(), focus: held.clone(), aborts, trace: trace.clone() });
         let message = Message::user_text(text);
         conversation.push(message.clone());
         self.bus.publish(
@@ -156,7 +224,13 @@ impl Live {
         );
         // Under the lock: a turn that is ending takes what was steered after it lets go.
         self.agent.steer(message);
-        Ok(())
+        trace
+    }
+
+    /// Chat takes up the turn of `trace`: what the user says from now on is another one. What was
+    /// said before is queued by now.
+    pub(super) fn take_up(&self, trace: &str) {
+        self.state.lock().unwrap().next.take_if(|(_, next)| next == trace);
     }
 
     /// The conversation moves to another session. `send` queues the move under the lock, so what
@@ -164,6 +238,16 @@ impl Live {
     pub(super) fn reset(&self, send: impl FnOnce()) {
         let mut state = self.state.lock().unwrap();
         state.resets += 1;
+        state.next = None;
+        send();
+    }
+
+    /// Something joins chat's history without a turn. `send` queues it under the lock: what the
+    /// user says after it is answered with it in view, so it is another turn than what they said
+    /// before.
+    pub(super) fn context(&self, send: impl FnOnce()) {
+        let mut state = self.state.lock().unwrap();
+        state.next = None;
         send();
     }
 
@@ -177,6 +261,13 @@ impl Live {
         self.state.lock().unwrap().phase = Phase::LookingUp { agent: None, stopped: None };
     }
 
+    /// The answer's reply goes out: what the user says from now on answers it, rather than joins.
+    pub(super) fn settle_answer(&self) {
+        if let Phase::Answering { settled, .. } = &mut self.state.lock().unwrap().phase {
+            *settled = true;
+        }
+    }
+
     /// The answer is over; a lookup it promised stays promised.
     pub(super) fn end_answer(&self) {
         let mut state = self.state.lock().unwrap();
@@ -186,12 +277,15 @@ impl Live {
     }
 
     /// What was steered into the answer but came too late for it (`left`, the steering's
-    /// leftovers), each with where it was said: they are the next turn.
+    /// leftovers), each with where it was said: they are the next turn, in a trace of its own,
+    /// since the one they joined is settled.
     pub(super) fn left_over(&self, left: Vec<Message>) -> Vec<Said> {
         let mut state = self.state.lock().unwrap();
+        let trace = new_turn_id();
         let (fallback, aborts) = (state.focus.clone(), state.aborts);
         let mut joined: Vec<Option<Said>> = std::mem::take(&mut state.joined).into_iter().map(Some).collect();
-        left.iter()
+        let left: Vec<Said> = left
+            .iter()
             .filter_map(|message| match message {
                 Message::User(user) => Some(nypi_ai::text_of(&user.content)),
                 _ => None,
@@ -201,9 +295,12 @@ impl Live {
                     .iter_mut()
                     .find(|entry| entry.as_ref().is_some_and(|said| said.text == text))
                     .and_then(Option::take)
-                    .unwrap_or_else(|| Said { text, focus: fallback.clone(), aborts })
+                    .unwrap_or_else(|| Said { text, focus: fallback.clone(), aborts, trace: String::new() })
             })
-            .collect()
+            .map(|said| Said { trace: trace.clone(), ..said })
+            .collect();
+        state.said += left.len();
+        left
     }
 
     /// The lookup runs on `agent`. Its scope, cancelled already when it was stopped while it was
@@ -321,23 +418,35 @@ mod tests {
         Live::new(AgentHandle::default(), PulseBus::new().scoped("chat"), "cli".into())
     }
 
+    /// The user says `text`: the trace of its turn, and what was queued as a turn of its own.
+    fn say(live: &Live, text: &str, focus: Option<Focus>) -> (String, Option<Said>) {
+        let mut own = None;
+        let trace = live.say(text, focus, |said| own = Some(said));
+        (trace, own)
+    }
+
+    fn joins(live: &Live, text: &str) -> bool {
+        say(live, text, None).1.is_none()
+    }
+
     /// A message joins an answer, and stops a lookup or a stimulus once; an abort stops a lookup
     /// promised before it runs; and a finished turn leaves chat idle.
     #[test]
     fn one_state_says_what_a_message_and_an_abort_do() {
         let live = live();
-        assert!(live.join("hello", None).is_err() && !live.is_answering());
+        assert!(!joins(&live, "hello") && !live.is_answering());
 
-        live.begin_answer(vec![Message::user_text("first")], 0);
+        live.begin_answer(vec![Message::user_text("first")], 0, "c-1");
         let there = Focus { device: None, folder: "/code/site".into() };
-        assert!(live.join("and this", Some(there.clone())).is_ok());
+        let (trace, own) = say(&live, "and this", Some(there.clone()));
+        assert_eq!((trace.as_str(), own), ("c-1", None));
         assert_eq!((live.conversation().len(), live.focus()), (2, Some(there)));
         assert_eq!(live.agent.steering.len(), 1, "it steers the answer");
 
         live.promise_lookup();
         live.end_answer();
         assert!(live.is_answering(), "a promised lookup is still chat answering");
-        assert!(live.join("more", None).is_err(), "a message stops a lookup rather than join it");
+        assert!(!joins(&live, "more"), "a message stops a lookup rather than join it");
         live.abort();
         assert_eq!(live.stopped(), Some(Stop::Abort));
         let lookup = AgentHandle::default();
@@ -362,11 +471,12 @@ mod tests {
         let site = Focus { device: None, folder: "/code/site".into() };
         let laptop = Focus { device: Some("laptop".into()), folder: "/notes".into() };
         live.set_focus(Some(site.clone()));
-        live.begin_answer(vec![Message::user_text("first")], 0);
-        assert!(live.join("from the laptop", Some(laptop.clone())).is_ok());
-        assert!(live.join("and this", None).is_ok());
+        live.begin_answer(vec![Message::user_text("first")], 0, "c-1");
+        assert!(say(&live, "from the laptop", Some(laptop.clone())).1.is_none());
+        assert!(joins(&live, "and this"));
         live.end_answer();
         let left = live.left_over(live.agent.steering.take_all());
+        assert!(left[0].trace == left[1].trace && left[0].trace != "c-1", "one turn, of a trace of its own");
         let left: Vec<_> = left.into_iter().map(|said| (said.text, said.focus)).collect();
         assert_eq!(
             left,
@@ -381,7 +491,7 @@ mod tests {
     #[test]
     fn an_abort_stops_an_answer_and_a_stimulus_being_phrased() {
         let live = live();
-        live.begin_answer(vec![Message::user_text("first")], 0);
+        live.begin_answer(vec![Message::user_text("first")], 0, "c-1");
         assert!(!live.answer_aborted());
         live.abort();
         assert!(live.answer_aborted());
@@ -400,7 +510,7 @@ mod tests {
     #[test]
     fn a_stop_reaches_a_turn_from_the_moment_it_is_under_way() {
         let live = live();
-        let scope = live.begin_answer(Vec::new(), 0);
+        let scope = live.begin_answer(Vec::new(), 0, "c-1");
         assert!(!scope.is_cancelled());
         live.abort();
         assert!(scope.is_cancelled() && live.answer_aborted(), "while the answer is prepared");
@@ -425,18 +535,84 @@ mod tests {
     #[test]
     fn an_abort_stops_what_was_said_before_it() {
         let live = live();
-        let before = live.join("do it", None).unwrap_err();
+        let before = say(&live, "do it", None).1.unwrap();
         live.abort();
-        let after = live.join("do something else", None).unwrap_err();
-        assert!(live.begin_answer(Vec::new(), before.aborts).is_cancelled() && live.answer_aborted());
+        let after = say(&live, "do something else", None).1.unwrap();
+        assert_ne!(before.trace, after.trace, "what was aborted is another turn");
+        assert!(live.begin_answer(Vec::new(), before.aborts, &before.trace).is_cancelled() && live.answer_aborted());
         live.end_answer();
-        assert!(!live.begin_answer(Vec::new(), after.aborts).is_cancelled() && !live.answer_aborted());
-        live.join("and this", None).unwrap();
+        assert!(!live.begin_answer(Vec::new(), after.aborts, &after.trace).is_cancelled() && !live.answer_aborted());
+        assert!(joins(&live, "and this"));
         live.abort();
-        live.join("no, this", None).unwrap();
+        assert_eq!(
+            say(&live, "no, this", None).1.map(|said| said.aborts),
+            Some(2),
+            "a stopped answer takes nothing in"
+        );
         live.end_answer();
         let left = live.left_over(live.agent.steering.take_all());
-        assert_eq!(left.iter().map(|said| said.aborts).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(left.iter().map(|said| said.aborts).collect::<Vec<_>>(), [1]);
+    }
+
+    /// What is said before chat takes it up is one turn, of one trace (decision D136): an abort, a
+    /// move to another session, and something joining the history each begin another, and so does
+    /// chat taking it up, or its reply going out.
+    #[test]
+    fn what_is_said_together_is_one_trace() {
+        let live = live();
+        let own = |text: &str| say(&live, text, None).1.expect("a turn of its own").trace;
+        let first = own("one");
+        assert_eq!(own("two"), first);
+        live.context(|| {});
+        let second = own("after the shell command");
+        live.abort();
+        let third = own("after the abort");
+        live.reset(|| {});
+        let fourth = own("in the new session");
+        live.reset_done();
+        assert_eq!(std::collections::HashSet::from([&first, &second, &third, &fourth]).len(), 4);
+
+        live.take_up(&first);
+        assert_eq!(own("more"), fourth, "another turn's going does not end this one's");
+        live.take_up(&fourth);
+        live.begin_answer(Vec::new(), 1, &fourth);
+        assert_eq!(say(&live, "this joins", None), (fourth.clone(), None));
+        live.settle_answer();
+        let next = own("this answers the reply");
+        assert_ne!(next, fourth);
+    }
+
+    /// Chat is busy from the moment something is handed to it until it is over, also while that
+    /// waits behind something else (decision D136).
+    #[test]
+    fn chat_is_busy_until_nothing_is_owed() {
+        let live = live();
+        assert!(!live.is_busy());
+        say(&live, "hello", None);
+        live.to_tell(Some("a-1".into()));
+        assert!(live.is_busy() && !live.is_answering(), "both wait");
+        live.begin_answer(Vec::new(), 0, "c-1");
+        live.end_answer();
+        live.answered(1);
+        assert!(live.is_busy(), "a stimulus waits");
+        live.begin_convey();
+        live.told(Some("a-1"), |more| assert!(!more));
+        assert!(live.is_busy(), "it is being phrased");
+        live.finish();
+        assert!(!live.is_busy());
+    }
+
+    /// Whether more words of a trace are to come is that trace's alone.
+    #[test]
+    fn what_chat_has_still_to_tell_is_known_by_trace() {
+        let live = live();
+        for trace in [Some("c-1"), Some("c-1"), None] {
+            live.to_tell(trace.map(str::to_string));
+        }
+        assert!(live.with_words(Some("c-1"), |words| words) && !live.with_words(Some("c-2"), |words| words));
+        assert!(live.told(Some("c-1"), |more| more), "its second one waits");
+        assert!(!live.told(Some("c-1"), |more| more));
+        assert!(live.with_words(None, |words| words) && live.is_busy());
     }
 
     /// From a move to another session on, nothing joins an answer of this one, also an answer
@@ -444,16 +620,16 @@ mod tests {
     #[test]
     fn nothing_joins_an_answer_of_a_session_being_left() {
         let live = live();
-        live.begin_answer(Vec::new(), 0);
+        live.begin_answer(Vec::new(), 0, "c-1");
         let mut sent = false;
         live.reset(|| sent = true);
-        assert!(sent && live.join("in the new one", None).is_err());
+        assert!(sent && !joins(&live, "in the new one"));
         live.end_answer();
-        live.begin_answer(Vec::new(), 0);
-        assert!(live.join("in the new one", None).is_err());
+        live.begin_answer(Vec::new(), 0, "c-1");
+        assert!(!joins(&live, "in the new one"));
         live.end_answer();
         live.reset_done();
-        live.begin_answer(Vec::new(), 0);
-        assert!(live.join("and this", None).is_ok());
+        live.begin_answer(Vec::new(), 0, "c-1");
+        assert!(joins(&live, "and this"));
     }
 }

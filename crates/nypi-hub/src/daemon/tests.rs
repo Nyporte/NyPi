@@ -605,15 +605,13 @@ async fn a_run_gone_quiet_and_a_question_nobody_answers_reach_the_owner() {
 
     // A run that has shown nothing for longer than the limit: the interfaces attached are
     // shown, and with nobody attached it goes to the outbox.
-    let mut run =
-        Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)), relayed: false };
+    let mut run = Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)) };
     let started = json!({ "type": "tool_execution_start", "call_id": "c", "tool_name": "bash",
                           "arguments": { "command": "sleep 900" } });
     run.progress.observe_record(&typed(started).record);
     watch(&hub, &teller, Some(&mut run)).await;
     assert!(watching.try_recv().is_err(), "it moved a moment ago");
-    let mut run =
-        Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)), relayed: false };
+    let mut run = Run { started: Instant::now(), progress: Progress::quiet_for(Duration::from_secs(601)) };
     watch(&hub, &teller, Some(&mut run)).await;
     let shown: Value = serde_json::from_str(&watching.try_recv().unwrap().line()).unwrap();
     assert_eq!((shown["type"].clone(), shown["level"].clone()), (json!("alert"), json!("warning")));

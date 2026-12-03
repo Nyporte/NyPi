@@ -34,8 +34,9 @@ never edit that tree.
   what it uses, in one place (`nypi_hub::mesh`: `MeshSettings`, `RelayConfig`). `nypi-eval` (the offline benchmark,
   decision D78) sits beside `nypi-hub`: it depends on `nypi-core`
   and below, and only `nypi-cli` depends on it. `nypi-hub-proto` (what an interface and the hub exchange: the
-  ambient focus, roles, task summaries, and every record the hub sends, typed; serde only, decisions D79, D128) is
-  used by `nypi-hub`, `nypi-board`, and `nypi-cli` and depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
+  ambient focus, roles, task summaries, and every record the hub sends, typed, with `ExchangeTracker`, which follows what
+  was asked through them; serde only, decisions D79, D128, D136) is used by `nypi-hub` and `nypi-cli` (the board
+  reaches the hub's records through `nypi-hub`) and depends on nothing of NyPi. `nypi-vault` is what NyPi keeps (episodic memory, the Markdown vault and its index, the asset
   registry, the secret store, and the append-only logs, locks, and whole-file writes they are built on) and what every
   process stands on (decision D130: NyPi's home and its files, `home::Paths` with `real_path`; the run files,
   `process_status`; the round lock), which `nypi-core` re-exports; it knows nothing of the runtime and depends on no
@@ -191,16 +192,18 @@ never edit that tree.
   included, goes to the user. It never runs on chat's reads (`allowed_unasked`), and never on an `Ask::User` (decision
   D134: a credential for a host not trusted with it). What a shell command would run is read by `inspector/shell.rs`
   alone. A question unanswered within `approval.timeoutSeconds` is denied and closed everywhere. A trusted folder's
-  `.nypi/settings.json` sets only what `PROJECT_SETTINGS` (an allowlist in `config.rs`, decision D125) names; a new
+  `.nypi/settings.json` sets only what `PROJECT_SETTINGS` (an allowlist in `config/project.rs`, decision D125) names; a new
   setting is the user's own until it is put there, and `USER_ONLY_SETTINGS` (approvals, the reviewer, trusted
   credentials, the sandbox, env files, the task runner and coding agents, the hub, relay, board, channels, updates)
   lists what must never be. An approval is shown and closed by its own id (`Approval::Asked`, `Approval::Closed`): never
   clear an interface's or the shell's open approvals in bulk when a run settles, since a task beside it may still be
   asking.
 - A trusted folder on another device may set only what shapes a run there and cannot weaken the hub (decision D91,
-  `Runtime::apply_trusted_settings`): the thinking level, compaction, retries, and tools added to the approval list.
-  Never read the approval mode, env files, MCP servers, the sandbox, channels, the hub, the board, or command tools
-  from a device, and put the hub's own values back when the run works elsewhere.
+  `Runtime::apply_trusted_settings`): what `REMOTE_TRUSTED_SETTINGS` names (`config/project.rs`, a part of
+  `PROJECT_SETTINGS`; decision D136), read through `RemoteTrusted::read` alone: the thinking level, compaction, retries,
+  and tools added to the approval list. Never pick a field out of a device's file by hand, or read the approval mode,
+  env files, MCP servers, the sandbox, channels, the hub, the board, or command tools from a device, and put the hub's
+  own values back when the run works elsewhere.
 - Every thread of the hub speaks the protocol through one shell (`nypi-hub/src/shell/`, decision D123): parsing,
   response envelopes, approvals, alerts and hints, drafts, join answers, slash commands' outcome, reflections, and
   the queue of sourced prompts are handled in `shell/mod.rs` once. What depends on the planes goes behind the
@@ -212,6 +215,15 @@ never edit that tree.
   What the Principal decides of a prompt that is not the user's words is `principal::handed`, never the shell's.
   `nypi-cli` reads records once at the link and follows them through one `Conversation` for the terminal and the
   full-screen UI; never give an interface its own copy of that state, and reach the hub through `Link::reach`.
+- Whose a record is, is told by its trace (decision D136). A record of a piece of work carries `trace_id`, beside
+  `module` and `lane` (`Record::in_trace`), from the response that begins it to the last word of it; a new lifecycle
+  record does too. What an interface or a channel asked is followed by `nypi_hub_proto::ExchangeTracker` alone (the
+  pump, Telegram, `Conversation`, `nypi send`): never count running tasks, guess by order, or keep a `following` flag
+  beside it, and give it every record, lanes and `DaemonLagged` included. `ChatSettled::working` says whether *this*
+  reply handed something on or promised a lookup, never whether the pool works. Whether chat has still to tell of a
+  trace (`words`) is worked out in `nypi-core` under chat's one lock as the record is sent. The pool's tasks are lanes:
+  what shows or stops work counts them (`Hello::lanes`, `ExchangeTracker::lanes`), and only the prompt does not wait for
+  them.
 - The hub holds one conversation (`PrimaryStream`, nypi-hub/src/daemon/primary.rs, decision D79). Do not key
   conversations by folder again: where work is done is the focus of the message (`Focus`), and a call that goes to
   another folder or device is judged for where it goes (`Place::judged`, the Inspector's router) and carried out
@@ -282,8 +294,9 @@ never edit that tree.
   answer and never reaches the conversation or the Principal; `probe` gets the hub's epoch and nothing else. A `talk`
   link whose first line is an admin command (`HubCommand::Admin`, decision D96) runs one of the hub's commands for a
   personal machine, only when `protocol::admin_allowed` names it and the parsed command passes `carried` in
-  `nypi-cli` (decision D125: `hub_use`, an exhaustive match over every command and subcommand, and none of a run's
-  flags), and never reaches the conversation; a new command that may be carried goes on both, prints through
+  `nypi-cli/src/admin.rs` (decision D125: `hub_use`, an exhaustive match over every command and subcommand, and none of
+  a run's flags), and never reaches the conversation; a new command goes in exactly one of `ADMIN_COMMANDS` and
+  `NOT_CARRIED` (`nypi_hub::protocol`, the one table, decision D136) and in `hub_use`; one that is carried prints through
   `outln!` and `errln!`, reads no input of the hub's, and starts no run. Never judge a carried command by its argv's
   positions.
 - Nothing of one user goes into a tracked file (decision D97): no personal domain, gateway name, address, home path,
@@ -337,6 +350,14 @@ never edit that tree.
   stopped or handed over (decision D130): a task spawned for a connection or beside a link is held by the task or
   `JoinSet` that owns it (or an `AbortOnDropHandle`), never left detached, and the channels stop on the service's own
   token, since a move does not cancel `shutdown`; only machines' links stay open, for `LivePeers` to close.
+- A schedule's time is read through `Schedule::due_at` and `instant_of` alone (decision D136): what fires is what is
+  shown, and a local time the clock skips is the first instant after the gap.
+- A desktop notice is delivered once NyPi.app took its file, never because `run/app.json` is there; a webhook follows no
+  redirect; and only `Outbox::compact` rewrites the outbox (decision D136).
+- The full-screen UI measures and edits text by grapheme cluster (`tui::input::columns`), never by `char`, and ends
+  through its loop on SIGTERM and SIGHUP too, so the terminal is always put back (decision D136).
+- The supervisor's services are `supervisor::Managed`, one loop for all of them; they are stopped side by side, since
+  launchd kills a supervisor 20 seconds after it is asked to end (decision D136).
 - Logs and stored files go through `nypi-vault` (decision D126). Append with `jsonl::append`/`append_all`, which take
   the file's one write lock for the process; never give a store a write lock of its own. A change decided from what a
   log holds (a next number, an upsert) is `Folded::append_with`. A fold's reducer is its state's `LogFold`; a log
@@ -395,5 +416,5 @@ cargo clippy --workspace --all-targets
 - Commit only when asked. Stage explicit paths.
 - The pre-commit hook (`scripts/githooks/pre-commit`) runs fmt, clippy with `-D warnings`, and the tests when Rust
   files are staged (the board's contract tests among them); the page's type check and tests when the page or a wire
-  type is; NyPi.app's compile when `apps/macos` is; and its contract check when either of the last two is. CI runs them
-  too. Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript checks no longer run.
+  type is; NyPi.app's compile when `apps/macos` is; and its contract check when a wire type (`nypi-board-proto`),
+  `apps/macos`, or the check itself is. CI runs them too. Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript checks no longer run.

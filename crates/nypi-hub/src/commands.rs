@@ -21,7 +21,7 @@ pub const HELP: &str = "Commands:
   /model [provider/id]   show or switch the model
   /models [filter]       list models
   /thinking [level]      show or set thinking (off minimal low medium high xhigh max)
-  /new                   start a new session
+  /new, /reset           start a new session
   /compact               summarize older context now
   /session               show session info
   /sessions              list recent sessions here
@@ -35,11 +35,11 @@ pub const HELP: &str = "Commands:
   /prompts               list MCP prompt templates
   /mcp:<server>:<prompt> [args]  run an MCP prompt (args as key=value)
   /reload                reload prompt, context files and skills
+  /task                  what works now
+  /abort, /stop          stop it: the run, the Principal's tasks, and a reply being written
   /quit                  exit
 While a run is active: type to steer, /followup <text> to queue, /abort to stop.";
 
-/// Run a slash command, or a `!` shell command, and return text for the user plus what to do
-/// next.
 /// `/admit <code> [exec-only]` and `/refuse <code>` (decision D93): the user's answer to a join
 /// request, from any place that shows one. None for any other line. It acts at once, whatever
 /// runs: a request waits on a link, not on the conversation.
@@ -70,7 +70,9 @@ pub fn join_command(paths: &Paths, line: &str) -> Option<String> {
     })
 }
 
-/// Run a slash command or the user's own `!` command, from an interface at `focus`.
+/// Run a slash command or the user's own `!` command, from an interface at `focus`: the text for
+/// the user, and what to do next. Those that act whatever runs (`/abort`, `/stop`, `/task`,
+/// `/quit`) never come here from a thread: the shell answers them (`Shell::at_once`).
 pub async fn run_command(
     runtime: &mut Runtime,
     line: &str,
@@ -87,7 +89,7 @@ pub async fn run_command(
     let text = match name {
         "/help" => HELP.to_string(),
         "/quit" | "/exit" => return (String::new(), CommandResult::Quit),
-        "/new" => match runtime.new_session() {
+        "/new" | "/reset" => match runtime.new_session() {
             Ok(()) => "Started a new session.".into(),
             Err(e) => format!("error: {e:#}"),
         },

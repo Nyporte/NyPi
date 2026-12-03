@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::records::{event_record, settled_record, sourced_record};
-use super::{CommandId, Planes, Shell, bash_result};
+use super::{CommandId, Planes, Ran, Shell, bash_result};
 use crate::commands;
 use crate::protocol::{Behavior, HubCommand, RuntimeCommand, Sourced};
 use crate::records::Outgoing;
@@ -66,6 +66,8 @@ enum State {
 struct Run {
     work: Owning<anyhow::Result<RunOutcome>>,
     events: mpsc::UnboundedReceiver<RuntimeEvent>,
+    /// What the run was asked, for `/task`.
+    asked: String,
     handle: AgentHandle,
     input: InputHandle,
     /// `get_state` while it runs, as it was when it began.
@@ -93,12 +95,16 @@ impl WorkerOnly {
         let State::Idle(mut runtime) = std::mem::replace(&mut self.state, State::Moving) else { return };
         let (handle, input, state) = (runtime.handle(), runtime.input(), state(&runtime, true));
         let (sink, events) = mpsc::unbounded_channel::<RuntimeEvent>();
+        let asked = match &job {
+            Job::Prompt(text) | Job::Sourced { text, .. } => text.clone(),
+            Job::Resume(id) => format!("(resumed) {id}"),
+        };
         shell.retry_waiting = false;
         let work: Owning<_> = Box::pin(async move {
             let result = runtime.run_job(&job, request, &sink).await;
             (runtime, result)
         });
-        self.state = State::Running(Box::new(Run { work, events, handle, input, state, aborts: Vec::new() }));
+        self.state = State::Running(Box::new(Run { work, events, asked, handle, input, state, aborts: Vec::new() }));
     }
 
     fn handle(&self) -> Option<AgentHandle> {
@@ -205,7 +211,7 @@ impl Planes for WorkerOnly {
             return shell.records.error(&id, "prompt", "Agent is already running");
         }
         // The run works where its sender is; nothing changes for a runtime with one place.
-        shell.records.started(&id, "prompt");
+        shell.records.started(&id, "prompt", None);
         self.start(shell, Job::Prompt(text), RunRequest { focus, ..Default::default() });
     }
 
@@ -214,11 +220,12 @@ impl Planes for WorkerOnly {
             return shell.records.error(&id, "prompt", "Agent is already running");
         };
         let (output, result) = commands::run_command(runtime, &line, focus.clone()).await;
-        shell.command_ran(self, id, output, result, focus);
+        shell.command_ran(self, Ran { id, output, result, focus });
     }
 
-    fn expanded(&mut self, shell: &mut Shell, text: String, focus: Option<Focus>) {
+    fn expanded(&mut self, shell: &mut Shell, text: String, focus: Option<Focus>) -> Option<String> {
         self.start(shell, Job::Prompt(text), RunRequest { focus, ..Default::default() });
+        None
     }
 
     async fn start_sourced(&mut self, shell: &mut Shell, asked: Option<CommandId>, sourced: Sourced) {
@@ -229,7 +236,7 @@ impl Planes for WorkerOnly {
             return shell.later.push_back(sourced);
         }
         if let Some(id) = &asked {
-            shell.records.started(id, "prompt");
+            shell.records.started(id, "prompt", None);
         }
         // Said before the run: interfaces show where it came from instead of its text, which is
         // nobody's words.
@@ -268,9 +275,20 @@ impl Planes for WorkerOnly {
         }
     }
 
-    fn stop(&mut self) {
-        if let State::Running(run) = &self.state {
-            run.handle.abort();
+    fn stop(&mut self) -> bool {
+        match &self.state {
+            State::Running(run) => run.handle.abort(),
+            State::Bash { cancel, .. } => cancel.cancel(),
+            State::Idle(_) | State::Moving => return false,
+        }
+        true
+    }
+
+    fn describe(&self) -> String {
+        match &self.state {
+            State::Running(run) => format!("Running: {}", run.asked),
+            State::Bash { .. } => "Running your shell command.".into(),
+            State::Idle(_) | State::Moving => "Idle.".into(),
         }
     }
 
@@ -311,11 +329,7 @@ impl Planes for WorkerOnly {
     }
 
     fn input_closed(&mut self) {
-        match &self.state {
-            State::Running(run) => run.handle.abort(),
-            State::Bash { cancel, .. } => cancel.cancel(),
-            State::Idle(_) | State::Moving => {}
-        }
+        self.stop();
     }
 
     async fn finish(self) -> Vec<String> {

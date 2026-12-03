@@ -301,7 +301,7 @@ async fn the_chat_module_retries_its_reply() {
     let reply = loop {
         let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
         match event {
-            ModuleEvent::Retry { notice } => notices.push(short(notice)),
+            ModuleEvent::Retry { notice, .. } => notices.push(short(notice)),
             ModuleEvent::Replied { text, .. } => break text,
             ModuleEvent::ChatFailed { error, .. } => panic!("chat failed: {error}"),
             _ => {}

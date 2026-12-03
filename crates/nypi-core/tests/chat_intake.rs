@@ -319,7 +319,7 @@ async fn chat_looks_up_side_by_side_changes_nothing_and_hands_up_what_it_found()
     while replies.len() < 2 {
         match next(&mut events).await {
             ModuleEvent::Replied { text, lookup, signalled, .. } => replies.push((text, lookup, signalled)),
-            ModuleEvent::Chat { event } => match event {
+            ModuleEvent::Chat { event, .. } => match event {
                 nypi_agent::AgentEvent::ToolExecutionStart { .. } => steps.push("start"),
                 nypi_agent::AgentEvent::ToolExecutionEnd { .. } => steps.push("end"),
                 nypi_agent::AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } } => {
@@ -672,6 +672,7 @@ fn piece(event: &ModuleEvent) -> Option<String> {
     match event {
         ModuleEvent::Chat {
             event: nypi_agent::AgentEvent::MessageUpdate { event: nypi_ai::StreamEvent::TextDelta { delta, .. } },
+            ..
         } => Some(delta.clone()),
         _ => None,
     }
@@ -1018,7 +1019,7 @@ async fn a_lookup_read_is_scrubbed_before_its_model_the_stream_and_the_principal
     while replies < 2 {
         match next(&mut events).await {
             ModuleEvent::Replied { .. } => replies += 1,
-            ModuleEvent::Chat { event: nypi_agent::AgentEvent::ToolExecutionEnd { output, .. } } => {
+            ModuleEvent::Chat { event: nypi_agent::AgentEvent::ToolExecutionEnd { output, .. }, .. } => {
                 streamed.push(text_of(&output.content));
             }
             _ => {}

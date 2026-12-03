@@ -27,12 +27,27 @@ const TAIL_LINES: usize = 3;
 const TAIL_CHARS: usize = 400;
 
 /// What a worker reports. `task` names the pool's task the worker carries out (decision D129):
-/// None for the conversation's own worker, which runs what the pool did not start.
+/// None for the conversation's own worker, which runs what the pool did not start. A run begins
+/// and ends in the trace it was started in (decision D136).
 #[derive(Debug)]
 pub enum WorkerEvent {
-    Runtime { task: Option<TaskId>, event: RuntimeEvent },
-    Started { task: Option<TaskId>, text: String, pulse: PulseId },
-    Settled { task: Option<TaskId>, text: String, pulse: PulseId, outcome: Result<RunOutcome, String> },
+    Runtime {
+        task: Option<TaskId>,
+        event: RuntimeEvent,
+    },
+    Started {
+        task: Option<TaskId>,
+        text: String,
+        pulse: PulseId,
+        trace_id: Option<String>,
+    },
+    Settled {
+        task: Option<TaskId>,
+        text: String,
+        pulse: PulseId,
+        outcome: Result<RunOutcome, String>,
+        trace_id: Option<String>,
+    },
 }
 
 impl WorkerEvent {
@@ -55,6 +70,8 @@ pub struct TaskInfo {
     pub id: Option<crate::ledger::TaskId>,
     pub task: String,
     pub pulse: PulseId,
+    /// The trace the run is of.
+    pub trace_id: Option<String>,
     pub started: Instant,
     /// The run's reply and tool calls, as one tracker works them out for every plane (D127).
     pub flight: crate::flight::FlightTracker,
@@ -65,7 +82,7 @@ pub struct TaskInfo {
 }
 
 impl TaskInfo {
-    fn new(id: Option<crate::ledger::TaskId>, task: String, pulse: PulseId) -> TaskInfo {
+    fn new(id: Option<TaskId>, task: String, pulse: PulseId, trace_id: Option<String>) -> TaskInfo {
         let now = Instant::now();
         let flight = crate::flight::FlightTracker::new(
             crate::flight::FlightMeta::new(
@@ -74,7 +91,7 @@ impl TaskInfo {
             ),
             crate::flight::Keeping::CurrentReply,
         );
-        TaskInfo { id, task, pulse, started: now, flight, tails: Default::default(), last_progress: now }
+        TaskInfo { id, task, pulse, trace_id, started: now, flight, tails: Default::default(), last_progress: now }
     }
 
     /// Its newest tool calls, oldest first.
@@ -110,7 +127,7 @@ type WorkerJob = Box<dyn for<'a> FnOnce(&'a mut Runtime) -> BoxFuture<'a, ()> + 
 
 enum Command {
     Run { text: String, pulse: PulseId, request: RunRequest },
-    Resume { text: String, pulse: PulseId, id: TaskId },
+    Resume { text: String, pulse: PulseId, id: TaskId, trace_id: Option<String> },
     With(WorkerJob),
 }
 
@@ -243,7 +260,7 @@ impl WorkerHandle {
             return Err(format!("The worker is busy: {}", current.describe()));
         }
         let pulse = self.bus.publish(source.clone(), cause, instruction(&source, Delivery::Prompt, text));
-        *state = Some(TaskInfo::new(request.task.clone(), text.to_string(), pulse.clone()));
+        *state = Some(TaskInfo::new(request.task.clone(), text.to_string(), pulse.clone(), request.trace_id.clone()));
         drop(state);
         if self.commands.send(Command::Run { text: text.to_string(), pulse: pulse.clone(), request }).is_err() {
             *self.state.lock().unwrap() = None;
@@ -262,9 +279,10 @@ impl WorkerHandle {
         // The resumed run traces back to the pulse that started the task.
         let pulse = record.pulse.clone().unwrap_or_else(|| PulseId(record.id.0.clone()));
         let text = format!("(resumed) {}", record.goal);
-        *state = Some(TaskInfo::new(Some(record.id.clone()), text.clone(), pulse.clone()));
+        let (id, trace_id) = (record.id.clone(), record.trace_id.clone());
+        *state = Some(TaskInfo::new(Some(id.clone()), text.clone(), pulse.clone(), trace_id.clone()));
         drop(state);
-        if self.commands.send(Command::Resume { text, pulse, id: record.id.clone() }).is_err() {
+        if self.commands.send(Command::Resume { text, pulse, id, trace_id }).is_err() {
             *self.state.lock().unwrap() = None;
             return Err("The worker has stopped".into());
         }
@@ -423,19 +441,29 @@ pub fn spawn_then(
         let inspector = runtime.inspector();
         apart(&mut runtime, Box::new(first), &job_running, &inspector).await;
         while let Some(command) = inbox.recv().await {
-            let (text, pulse, work) = match command {
-                Command::Run { text, pulse, request } => (text, pulse, Work::Task(Box::new(request))),
-                Command::Resume { text, pulse, id } => (text, pulse, Work::Resume(id)),
+            let (text, pulse, trace_id, work) = match command {
+                Command::Run { text, pulse, request } => {
+                    (text, pulse, request.trace_id.clone(), Work::Task(Box::new(request)))
+                }
+                Command::Resume { text, pulse, id, trace_id } => (text, pulse, trace_id, Work::Resume(id)),
                 Command::With(job) => {
                     apart(&mut runtime, job, &job_running, &inspector).await;
                     *session.lock().unwrap() = runtime.session_id();
                     continue;
                 }
             };
-            let mut reporting =
-                Reporting { state: &state, events: &events, lane: &lane, text, pulse: pulse.clone(), outcome: None };
+            let mut reporting = Reporting {
+                state: &state,
+                events: &events,
+                lane: &lane,
+                text,
+                pulse: pulse.clone(),
+                trace_id: trace_id.clone(),
+                outcome: None,
+            };
             let text = reporting.text.clone();
-            let _ = events.send(WorkerEvent::Started { task: lane.clone(), text: text.clone(), pulse: pulse.clone() });
+            let (task, pulse_id) = (lane.clone(), pulse.clone());
+            let _ = events.send(WorkerEvent::Started { task, text: text.clone(), pulse: pulse_id, trace_id });
             // A panic is this run's end, told like any other, and not the worker's: those waiting
             // for the task hear of it, its slot in the pool is free, and the next command is taken.
             let ran = run(&mut runtime, work, (&text, pulse), &state, &lane, &events, &scrubber);
@@ -458,6 +486,7 @@ struct Reporting<'a> {
     lane: &'a Option<TaskId>,
     text: String,
     pulse: PulseId,
+    trace_id: Option<String>,
     outcome: Option<Result<RunOutcome, String>>,
 }
 
@@ -466,7 +495,8 @@ impl Drop for Reporting<'_> {
         *self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let outcome = self.outcome.take().unwrap_or_else(|| Err("the worker stopped before the run ended".into()));
         let (text, pulse) = (std::mem::take(&mut self.text), self.pulse.clone());
-        let _ = self.events.send(WorkerEvent::Settled { task: self.lane.clone(), text, pulse, outcome });
+        let (task, trace_id) = (self.lane.clone(), self.trace_id.take());
+        let _ = self.events.send(WorkerEvent::Settled { task, text, pulse, outcome, trace_id });
     }
 }
 
@@ -587,7 +617,7 @@ mod tests {
 
     #[test]
     fn a_running_tool_shows_its_time_and_its_latest_lines() {
-        let state = Mutex::new(Some(TaskInfo::new(None, "transcribe the talk".into(), PulseId("p-1".into()))));
+        let state = Mutex::new(Some(TaskInfo::new(None, "transcribe the talk".into(), PulseId("p-1".into()), None)));
         let scrubber = nypi_vault::secrets::LiveScrubber::fixed(nypi_vault::secrets::SecretScrubber::default());
         let start = AgentEvent::ToolExecutionStart {
             call_id: "c1".into(),

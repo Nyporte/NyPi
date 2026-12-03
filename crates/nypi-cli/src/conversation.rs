@@ -1,16 +1,16 @@
 //! What an interface knows of the conversation (decision D128), worked out once from the hub's
 //! typed records for the line-based terminal (`client.rs`) and the full-screen UI (`tui/`) alike:
-//! whether chat is replying and a task is working or under review, the questions and join
-//! requests waiting here, whose words a record carries (one's own are on screen already, a prompt nobody typed is
+//! what this interface asked and what works in the pool (an `ExchangeTracker`, decision D136), the
+//! conversation's own run, the questions and join requests waiting here, whose words a record carries (one's own are on screen already, a prompt nobody typed is
 //! announced by a note), and what a typed line asks of the hub. Each interface draws what it
 //! likes of a record; what the record means is decided here, so the two cannot drift apart.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use nypi_agent::AgentEvent;
 use nypi_hub::records::{HubRecord, RunEvent, said};
-use nypi_hub_proto::{ApprovalAsked, FromHub, JoinAsked};
+use nypi_hub_proto::{ApprovalAsked, ExchangeTracker, FromHub, Hello, JoinAsked, LaneSummary};
 use serde_json::{Value, json};
 
 use crate::client::{message, new_id};
@@ -74,18 +74,16 @@ pub enum Typed {
 #[derive(Debug)]
 pub struct Conversation {
     chat: bool,
-    /// The worker's run under way (not a task beside it).
+    /// The conversation's own run is under way (not a task of the pool).
     busy: bool,
-    /// Chat is answering a message.
-    replying: bool,
     started: Option<Instant>,
-    /// Settled tasks the Principal is reviewing, by key: their result is still to come.
-    reviewing: BTreeSet<String>,
+    /// What was asked here and is not over, and the pool's tasks.
+    exchanges: ExchangeTracker<()>,
     /// Questions waiting, oldest first.
     asked: VecDeque<ApprovalAsked>,
-    /// What this interface said and has not seen come back: the command's id when it is known,
-    /// and the words as the hub takes them (trimmed).
-    mine: VecDeque<(Option<String>, String)>,
+    /// What this interface said and has not seen come back: the command's id, and the words as
+    /// the hub takes them (trimmed).
+    mine: VecDeque<(String, String)>,
     /// Join requests waiting, oldest first (decision D93).
     joins: VecDeque<JoinAsked>,
     /// Prompts that are nobody's words, announced by a note.
@@ -95,14 +93,16 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// The conversation as the greeting found it: chat in front or not, and whether work runs.
-    pub fn new(chat: bool, busy: bool) -> Conversation {
+    /// The conversation as the greeting found it.
+    pub fn new(hello: &Hello) -> Conversation {
+        let mut exchanges = ExchangeTracker::new(false);
+        exchanges.greeted(hello);
+        let busy = hello.own_run();
         Conversation {
-            chat,
+            chat: hello.chat.is_some(),
             busy,
-            replying: false,
             started: busy.then(Instant::now),
-            reviewing: BTreeSet::new(),
+            exchanges,
             asked: VecDeque::new(),
             mine: VecDeque::new(),
             joins: VecDeque::new(),
@@ -115,18 +115,30 @@ impl Conversation {
         self.chat
     }
 
+    /// Something sent from here has not been answered.
     pub fn replying(&self) -> bool {
-        self.replying
+        self.exchanges.replying()
     }
 
-    /// A task's result is still to come: it runs, or the Principal reviews it.
-    pub fn awaiting_result(&self) -> bool {
-        self.busy || !self.reviewing.is_empty()
+    /// What was asked here is not over, whether or not it was answered yet.
+    pub fn following(&self) -> bool {
+        self.exchanges.following()
     }
 
-    /// Nothing runs and nothing is still to be said.
+    /// The pool's tasks at work, whoever started them.
+    pub fn lanes(&self) -> impl Iterator<Item = LaneSummary> + '_ {
+        self.exchanges.lanes()
+    }
+
+    /// The prompt may be shown: what is typed next is not in the way of a reply, or of a run
+    /// drawn as it goes. A task of the pool is neither, and may work for hours.
+    pub fn ready(&self) -> bool {
+        !self.busy && !self.replying()
+    }
+
+    /// Nothing runs and nothing is still to be said: there is nothing to stop.
     pub fn idle(&self) -> bool {
-        !self.awaiting_result() && !self.replying
+        self.ready() && !self.following() && !self.exchanges.lanes_work() && !self.exchanges.reviewing()
     }
 
     pub fn busy(&self) -> Busy {
@@ -152,25 +164,20 @@ impl Conversation {
         self.asked.front().map(|asked| (asked, self.asked.len()))
     }
 
-    /// A message this interface is sending: not shown again when it comes back. A command's
-    /// text never comes back as somebody's words.
-    pub fn sent(&mut self, text: &str) {
-        self.sent_as(None, text);
-    }
-
-    /// A message sent under the command's `id`, so a refusal of it takes it off `mine`. The hub
-    /// trims what it takes, so the words are kept trimmed, or they would never match their echo.
-    fn sent_as(&mut self, id: Option<String>, text: &str) {
+    /// A message sent under the command's `id`: not shown again when it comes back, and let go
+    /// when the hub refuses it. The hub trims what it takes, so the words are kept trimmed, or
+    /// they would never match their echo. A command's text never comes back as somebody's words.
+    fn sent_as(&mut self, id: &str, text: &str) {
+        self.exchanges.sent(id, ());
         let text = text.trim();
         if text.is_empty() || text.starts_with(['/', '!']) {
             return;
         }
-        self.mine.push_back((id, text.to_string()));
+        self.mine.push_back((id.to_string(), text.to_string()));
         // An echo that never comes (a hub that dropped it) must not keep the queue growing.
         while self.mine.len() > MINE_LIMIT {
             self.mine.pop_front();
         }
-        self.replying |= self.chat;
     }
 
     /// A command this interface sends: an answer takes its question off here at once.
@@ -181,7 +188,7 @@ impl Conversation {
                 self.answered(&id);
             }
             Some("prompt") => {
-                let id = command["id"].as_str().map(str::to_string);
+                let id = command["id"].as_str().unwrap_or_default();
                 self.sent_as(id, command["message"].as_str().unwrap_or_default());
             }
             _ => {}
@@ -198,6 +205,7 @@ impl Conversation {
     /// Take one record of the thread.
     pub fn observe(&mut self, record: &HubRecord) -> Observed {
         let mut observed = Observed::default();
+        self.exchanges.observe(record);
         // A task beside the conversation's own run: its records move nothing of the main one's.
         if record.lane.is_some() {
             return observed;
@@ -225,18 +233,10 @@ impl Conversation {
                 self.busy = true;
                 self.started = Some(Instant::now());
             }
-            // A first reply whose lookup's reply follows (decision D114): chat is still answering.
-            FromHub::ChatSettled(settled) => self.replying = settled.lookup,
-            FromHub::ChatCancelled | FromHub::ChatFailed(_) => self.replying = false,
             // A prompt the hub refused never comes back as somebody's words.
             FromHub::Response(response) if !response.success && response.command == "prompt" => {
                 if let Some(id) = response.id.as_ref().and_then(Value::as_str) {
-                    // Chat answers nothing for it; when it was the last message, nothing is left
-                    // to answer (an earlier one's reply already came, or comes before it).
-                    if self.mine.back().is_some_and(|(sent, _)| sent.as_deref() == Some(id)) {
-                        self.replying = false;
-                    }
-                    self.mine.retain(|(sent, _)| sent.as_deref() != Some(id));
+                    self.mine.retain(|(sent, _)| sent != id);
                 }
             }
             FromHub::JoinRequest(asked) if !self.joins.iter().any(|known| known.id == asked.id) => {
@@ -254,15 +254,9 @@ impl Conversation {
             FromHub::ApprovalResolved { id, approved } if self.answered(id) => observed.elsewhere = Some(*approved),
             // The questions still waiting stay: a task beside this run may have asked them, and
             // each goes by its own `approval_resolved`.
-            FromHub::AgentSettled(settled) => {
+            FromHub::AgentSettled(_) => {
                 self.busy = false;
                 observed.took = self.started.take().map(|at| at.elapsed());
-                if let Some(key) = settled.key.clone().filter(|_| settled.under_review()) {
-                    self.reviewing.insert(key);
-                }
-            }
-            FromHub::TaskReviewed(reviewed) => {
-                self.reviewing.remove(&reviewed.key);
             }
             FromHub::SourcedPrompt(sourced) => self.sourced.push(sourced.text.clone()),
             _ => {}
@@ -337,8 +331,9 @@ pub fn typed(line: &str, waiting: &[String], busy: Busy, answering: Answering) -
                 None => Typed::Local("No approval is waiting.".into()),
             }
         }
-        // A join request's answer acts at once in the hub, whatever runs (decision D93).
-        "/admit" | "/refuse" => Typed::Command(message(&new_id(), line)),
+        // A join request's answer acts at once in the hub, whatever runs (decision D93), and what
+        // works is said at once too.
+        "/admit" | "/refuse" | "/task" => Typed::Command(message(&new_id(), line)),
         _ if word.starts_with(['/', '!']) && busy == Busy::Working => {
             Typed::Local("Commands wait until the run ends; /abort stops it, plain text steers it.".into())
         }
@@ -352,6 +347,20 @@ mod tests {
 
     fn record(line: Value) -> HubRecord {
         serde_json::from_value(line).unwrap()
+    }
+
+    fn conversation(chat: bool) -> Conversation {
+        Conversation::new(&Hello { chat: chat.then(|| "fast".to_string()), ..Default::default() })
+    }
+
+    fn say(conversation: &mut Conversation, id: &str, text: &str) {
+        conversation.sending(&message(id, text));
+    }
+
+    /// The hub took the message `id`, whose work carries `trace`.
+    fn taken(conversation: &mut Conversation, id: &str, trace: &str) {
+        conversation.observe(&record(json!({ "type": "response", "id": id, "command": "prompt", "success": true,
+                                             "data": { "disposition": "started" }, "trace_id": trace })));
     }
 
     #[test]
@@ -406,15 +415,20 @@ mod tests {
     /// answered elsewhere is said to be.
     #[test]
     fn the_conversation_follows_its_records_once() {
-        let mut conversation = Conversation::new(true, false);
-        conversation.sent("count the files");
+        let mut conversation = conversation(true);
+        say(&mut conversation, "c-1", "count the files");
         assert!(conversation.replying());
+        taken(&mut conversation, "c-1", "a");
         assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "count the files" }))).said, None);
         let other = conversation.observe(&record(json!({ "type": "user_said", "text": "from the phone" })));
         assert_eq!(other.said.as_deref(), Some("from the phone"));
-        conversation.observe(&record(json!({ "type": "chat_settled", "reply": "On it.", "working": true })));
-        conversation.observe(&record(json!({ "type": "task_started", "task": "count" })));
-        assert!(conversation.awaiting_result() && !conversation.replying());
+        conversation
+            .observe(&record(json!({ "type": "chat_settled", "reply": "On it.", "working": true, "trace_id": "a" })));
+        let started = json!({ "type": "task_started", "task": "count", "lane": "t-1", "trace_id": "a" });
+        conversation.observe(&record(started));
+        conversation.observe(&record(json!({ "type": "activation_finished", "activationId": "x", "trace_id": "a" })));
+        assert!(conversation.ready() && !conversation.idle(), "the prompt is back while a task of the pool works");
+        assert_eq!(conversation.lanes().map(|lane| lane.id).collect::<Vec<_>>(), ["t-1"]);
 
         conversation.observe(&record(json!({ "type": "approval_request", "id": "a1", "tool": "bash" })));
         let answered =
@@ -429,15 +443,23 @@ mod tests {
             None
         );
 
-        let settled = record(json!({ "type": "agent_settled", "review": "pending", "key": "t1", "task": "t-1" }));
-        assert!(conversation.observe(&settled).took.is_some());
+        let settled = json!({ "type": "agent_settled", "review": "pending", "key": "t-1", "task": "t-1",
+                              "lane": "t-1", "trace_id": "a" });
+        conversation.observe(&record(settled));
+        assert!(conversation.lanes().next().is_none());
         assert!(!conversation.idle(), "the Principal reviews it: the result is still to come");
-        conversation.observe(&record(json!({ "type": "task_reviewed", "key": "t1", "accepted": true })));
+        let verdict = json!({ "type": "task_reviewed", "key": "t-1", "task": "t-1", "accepted": true, "said": true,
+                              "words": true, "trace_id": "a" });
+        conversation.observe(&record(verdict));
+        assert!(conversation.following(), "chat has still to tell of it");
+        let told = json!({ "type": "chat_settled", "reply": "42.", "working": false, "stimulus": true,
+                           "words": false, "trace_id": "a" });
+        conversation.observe(&record(told));
         assert!(conversation.idle());
 
-        // A task beside the main one moves nothing of the main run's.
+        // A task of the pool moves nothing of the conversation's own run.
         conversation.observe(&record(json!({ "type": "agent_start", "module": "worker", "lane": "t-9" })));
-        assert!(!conversation.awaiting_result());
+        assert_eq!(conversation.busy(), Busy::Idle);
         conversation.observe(&record(json!({ "type": "sourced_prompt", "origin": "timer", "text": "check" })));
         let echoed = record(json!({ "type": "message_end", "message": nypi_ai::Message::user_text("check") }));
         assert_eq!(conversation.observe(&echoed).said, None, "announced, not shown again");
@@ -447,8 +469,8 @@ mod tests {
     /// lost) holds up no later echo (decision D132).
     #[test]
     fn an_echo_that_never_comes_back_stalls_nothing() {
-        let mut conversation = Conversation::new(false, false);
-        conversation.sent("  padded words \n");
+        let mut conversation = conversation(false);
+        say(&mut conversation, "c-0", "  padded words \n");
         assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "padded words" }))).said, None);
 
         conversation.sending(&json!({ "id": "c-1", "type": "prompt", "message": "refused one" }));
@@ -459,15 +481,15 @@ mod tests {
         assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "taken one" }))).said, None);
 
         // One lost without a word: the next echo of one's own lets it go too.
-        conversation.sent("lost");
-        conversation.sent("arrives");
+        say(&mut conversation, "c-3", "lost");
+        say(&mut conversation, "c-4", "arrives");
         assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "arrives" }))).said, None);
         let later = conversation.observe(&record(json!({ "type": "user_said", "text": "lost" })));
         assert_eq!(later.said.as_deref(), Some("lost"), "somebody else saying it later is shown");
         assert!(conversation.mine.is_empty());
 
         for n in 0..100 {
-            conversation.sent(&format!("never echoed {n}"));
+            say(&mut conversation, &format!("n-{n}"), "never echoed");
         }
         assert_eq!(conversation.mine.len(), MINE_LIMIT, "bounded");
     }
@@ -475,8 +497,11 @@ mod tests {
     /// A first reply whose lookup follows keeps chat answering; the lookup's reply ends it.
     #[test]
     fn chat_is_still_replying_while_its_lookup_runs() {
-        let mut conversation = Conversation::new(true, false);
-        conversation.sent("is anything running?");
+        let mut conversation = conversation(true);
+        say(&mut conversation, "c-1", "is anything running?");
+        // A hub of before decision D136 names no trace: what comes is taken in order.
+        conversation.observe(&record(json!({ "type": "response", "id": "c-1", "command": "prompt", "success": true,
+                                             "data": { "disposition": "started" } })));
         let first = json!({ "type": "chat_settled", "reply": "Let me look.", "working": true, "lookup": true });
         conversation.observe(&record(first));
         assert!(conversation.replying() && !conversation.idle());
@@ -495,7 +520,7 @@ mod tests {
     /// A join request waits here until it is answered, wherever that happens.
     #[test]
     fn join_requests_wait_until_resolved() {
-        let mut conversation = Conversation::new(true, false);
+        let mut conversation = conversation(true);
         let asked = json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini", "code": "123456" });
         conversation.observe(&record(asked.clone()));
         conversation.observe(&record(asked));
@@ -513,5 +538,27 @@ mod tests {
         assert_eq!(admit["message"], "/admit 654321 exec-only");
         let Typed::Command(named) = conversation.typed("/refuse 111111", Answering::Bare) else { panic!() };
         assert_eq!(named["message"], "/refuse 111111", "a code given is kept");
+    }
+
+    /// What others started neither withholds the prompt nor ends what was asked here, yet there is
+    /// something to stop; and a conversation joined while the worker alone runs knows that run.
+    #[test]
+    fn what_others_started_is_seen_and_kept_apart() {
+        let lanes = vec![LaneSummary { id: "t-0".into(), task: "nightly".into(), trace_id: Some("s".into()) }];
+        let hello = Hello { chat: Some("fast".into()), busy: true, lanes, ..Default::default() };
+        let mut conversation = Conversation::new(&hello);
+        assert!(conversation.ready() && !conversation.idle());
+        assert_eq!(conversation.busy(), Busy::Idle, "a message goes to chat, and /followup is one");
+        say(&mut conversation, "c-1", "hello");
+        taken(&mut conversation, "c-1", "a");
+        let ended = json!({ "type": "agent_settled", "lane": "t-0", "task": "t-0", "trace_id": "s" });
+        conversation.observe(&record(ended));
+        assert!(conversation.replying(), "another's task ended, not the reply due here");
+        conversation
+            .observe(&record(json!({ "type": "chat_settled", "reply": "Hi.", "working": false, "trace_id": "a" })));
+        assert!(conversation.idle());
+
+        let alone = Conversation::new(&Hello { busy: true, ..Default::default() });
+        assert_eq!((alone.busy(), alone.ready()), (Busy::Working, false));
     }
 }

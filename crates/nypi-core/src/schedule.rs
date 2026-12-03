@@ -212,16 +212,20 @@ impl Schedule {
         if self.finished {
             return None;
         }
+        self.due_at(now).map(|at| at.max(now))
+    }
+
+    /// When its time came or comes, counted from its last firing (or from when it was set),
+    /// however long ago that is: what `ScheduleStore::due` fires by and `next_fire` shows, so a
+    /// view never puts an overdue schedule on another day. None for a condition.
+    fn due_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let since = parse_time(self.last_fired.as_deref().unwrap_or(&self.created)).unwrap_or(now);
-        let next = match &self.trigger {
+        match &self.trigger {
             Trigger::At { at } => parse_time(at),
-            Trigger::Every { minutes } => Some(since + chrono::Duration::minutes(*minutes as i64)),
-            Trigger::Daily { time, weekdays } => {
-                next_daily(since.max(now - chrono::Duration::minutes(1)), time, weekdays)
-            }
+            Trigger::Every { minutes } => after(since, *minutes),
+            Trigger::Daily { time, weekdays } => next_daily(since, time, weekdays),
             Trigger::FileChanged { .. } | Trigger::Command { .. } => None,
-        };
-        next.map(|at| at.max(now))
+        }
     }
 }
 
@@ -428,21 +432,9 @@ impl ScheduleStore {
     pub async fn due(&self, now: DateTime<Utc>, checked: &mut BTreeMap<String, DateTime<Utc>>) -> Vec<Firing> {
         let mut firings = Vec::new();
         for schedule in self.active() {
-            let since = schedule.last_fired.as_deref().unwrap_or(&schedule.created);
-            let since = parse_time(since).unwrap_or(now);
             match &schedule.trigger {
-                Trigger::At { at } => {
-                    if parse_time(at).is_some_and(|at| now >= at) {
-                        firings.push(Firing { schedule, observed: None, at: now });
-                    }
-                }
-                Trigger::Every { minutes } => {
-                    if after(since, *minutes).is_some_and(|due| now >= due) {
-                        firings.push(Firing { schedule, observed: None, at: now });
-                    }
-                }
-                Trigger::Daily { time, weekdays } => {
-                    if next_daily(since, time, weekdays).is_some_and(|next| now >= next) {
+                Trigger::At { .. } | Trigger::Every { .. } | Trigger::Daily { .. } => {
+                    if schedule.due_at(now).is_some_and(|due| now >= due) {
                         firings.push(Firing { schedule, observed: None, at: now });
                     }
                 }
@@ -490,8 +482,6 @@ impl ScheduleStore {
     }
 }
 
-/// A condition's current state, as a short fingerprint: the file's size and modification time,
-/// or the command's outcome and a hash of its output.
 /// `start` plus `minutes`, or None when no date can hold it. The numbers come from the model and
 /// from a file on disk, so a schedule the checks at `add` never saw must still not panic the
 /// scheduler every round.
@@ -545,6 +535,8 @@ async fn observe_on_device(
     })
 }
 
+/// A condition's current state, as a short fingerprint: the file's size and modification time,
+/// or the command's outcome and a hash of its output.
 async fn observe(
     schedule: &Schedule,
     sandbox: &crate::sandbox::Sandbox,
@@ -584,13 +576,31 @@ async fn observe(
     })
 }
 
+/// How far past a local time that never was the first one that is may lie: a clock change skips an
+/// hour, and a place that moves across the date line a whole day.
+const LONGEST_GAP_MINUTES: i64 = 26 * 60;
+
+/// The instant a wall clock in `tz` reads `local`: the first of two when the clock is set back,
+/// and when it is set forward past `local` (02:30 on the night that has no 02:30), the first
+/// instant after the gap, so what was set for then is late by less than the gap and never dropped.
+fn instant_of<Tz: TimeZone>(tz: &Tz, local: chrono::NaiveDateTime) -> Option<DateTime<Utc>> {
+    (0..=LONGEST_GAP_MINUTES).find_map(|minutes| {
+        let local = local.checked_add_signed(chrono::Duration::minutes(minutes))?;
+        tz.from_local_datetime(&local).earliest().map(|at| at.with_timezone(&Utc))
+    })
+}
+
 /// RFC 3339, or a local `YYYY-MM-DD HH:MM` as people write it.
 pub fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+    parse_time_in(&Local, text)
+}
+
+fn parse_time_in<Tz: TimeZone>(tz: &Tz, text: &str) -> Option<DateTime<Utc>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(text.trim()) {
         return Some(t.with_timezone(&Utc));
     }
     let naive = chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M").ok()?;
-    Local.from_local_datetime(&naive).earliest().map(|t| t.with_timezone(&Utc))
+    instant_of(tz, naive)
 }
 
 fn weekday(text: &str) -> Option<chrono::Weekday> {
@@ -600,16 +610,24 @@ fn weekday(text: &str) -> Option<chrono::Weekday> {
 /// The first `HH:MM` (local) on an allowed weekday strictly after `after`. Missed occurrences
 /// while nothing ran collapse into one: the next is counted from the last firing.
 pub fn next_daily(after: DateTime<Utc>, time: &str, weekdays: &[String]) -> Option<DateTime<Utc>> {
+    next_daily_in(&Local, after, time, weekdays)
+}
+
+fn next_daily_in<Tz: TimeZone>(
+    tz: &Tz,
+    after: DateTime<Utc>,
+    time: &str,
+    weekdays: &[String],
+) -> Option<DateTime<Utc>> {
     let time = NaiveTime::parse_from_str(time, "%H:%M").ok()?;
     let allowed: Vec<chrono::Weekday> = weekdays.iter().filter_map(|d| weekday(d)).collect();
-    let local = after.with_timezone(&Local);
+    let local = after.with_timezone(tz);
     for offset in 0..=8 {
         let day = local.date_naive() + chrono::Duration::days(offset);
         if !allowed.is_empty() && !allowed.contains(&day.weekday()) {
             continue;
         }
-        let Some(candidate) = Local.from_local_datetime(&day.and_time(time)).earliest() else { continue };
-        let candidate = candidate.with_timezone(&Utc);
+        let Some(candidate) = instant_of(tz, day.and_time(time)) else { continue };
         if candidate > after {
             return Some(candidate);
         }
@@ -675,6 +693,106 @@ mod tests {
         assert_eq!(store.get(&file).unwrap().next_fire(now), None, "a condition has no time");
         let done = Schedule { finished: true, ..every };
         assert_eq!(done.next_fire(now), None);
+    }
+
+    /// Five hours behind UTC, four from 2027-03-14 02:00 on: the clock goes from 02:00 to 03:00,
+    /// and no other change is ever made. A zone of the test's own, so none of the process's is set.
+    #[derive(Clone, Debug)]
+    struct SpringForward;
+
+    impl SpringForward {
+        fn offset(summer: bool) -> chrono::FixedOffset {
+            chrono::FixedOffset::west_opt(if summer { 4 } else { 5 } * 3600).unwrap()
+        }
+
+        /// The local time the gap begins at.
+        fn gap() -> chrono::NaiveDateTime {
+            chrono::NaiveDate::from_ymd_opt(2027, 3, 14).unwrap().and_hms_opt(2, 0, 0).unwrap()
+        }
+    }
+
+    impl TimeZone for SpringForward {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(_: &chrono::FixedOffset) -> Self {
+            SpringForward
+        }
+
+        fn offset_from_local_date(&self, date: &chrono::NaiveDate) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            self.offset_from_local_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            match *local - Self::gap() {
+                before if before < chrono::Duration::zero() => chrono::MappedLocalTime::Single(Self::offset(false)),
+                within if within < chrono::Duration::hours(1) => chrono::MappedLocalTime::None,
+                _ => chrono::MappedLocalTime::Single(Self::offset(true)),
+            }
+        }
+
+        fn offset_from_utc_date(&self, date: &chrono::NaiveDate) -> chrono::FixedOffset {
+            self.offset_from_utc_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
+            Self::offset(*utc >= Self::gap() + chrono::Duration::hours(5))
+        }
+    }
+
+    /// Decision D136: a time the clock skips is the first instant after the gap, so a schedule set
+    /// for it fires that day instead of being passed over (a weekly one, for a week).
+    #[test]
+    fn a_time_the_clock_skips_is_the_first_one_after_the_gap() {
+        let utc = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc);
+        let after_the_gap = utc("2027-03-14T07:00:00Z");
+        assert_eq!(parse_time_in(&SpringForward, "2027-03-14 02:00"), Some(after_the_gap));
+        assert_eq!(parse_time_in(&SpringForward, "2027-03-14 02:30"), Some(after_the_gap));
+        assert_eq!(parse_time_in(&SpringForward, "2027-03-14 01:59"), Some(utc("2027-03-14T06:59:00Z")));
+        assert_eq!(parse_time_in(&SpringForward, "2027-03-14 03:00"), Some(after_the_gap));
+
+        let next = |after: &str, weekdays: &[String]| next_daily_in(&SpringForward, utc(after), "02:30", weekdays);
+        assert_eq!(next("2027-03-13T12:00:00Z", &[]), Some(after_the_gap));
+        // 2027-03-14 is a Sunday: the one day in the week it is set for.
+        assert_eq!(next("2027-03-13T12:00:00Z", &["sun".into()]), Some(after_the_gap));
+        // Fired once the gap was over, it is not due again that day.
+        assert_eq!(next("2027-03-14T07:00:00Z", &[]), Some(utc("2027-03-15T06:30:00Z")));
+        assert_eq!(next("2027-03-14T07:00:20Z", &["sun".into()]), Some(utc("2027-03-21T06:30:00Z")));
+    }
+
+    /// Decision D136: what the board says of an overdue schedule is what the scheduler does with it.
+    #[tokio::test]
+    async fn an_overdue_schedule_fires_next_when_the_scheduler_fires_it() {
+        let (dir, store) = store();
+        let now = Utc::now();
+        // Set two days ago for a time of day that came an hour ago: overdue by far more than a minute.
+        let time = (now - chrono::Duration::hours(1)).with_timezone(&Local).format("%H:%M").to_string();
+        let added = |id: &str, trigger: Trigger| ScheduleEvent::Added {
+            id: id.into(),
+            at: (now - chrono::Duration::days(2)).to_rfc3339(),
+            trigger,
+            action: Action::Notify { text: id.into() },
+            by: "user".into(),
+            cwd: dir.path().into(),
+            remote: None,
+            repeat: false,
+        };
+        store.append(&added("s-daily", Trigger::Daily { time, weekdays: vec![] })).unwrap();
+        store.append(&added("s-every", Trigger::Every { minutes: 90 })).unwrap();
+        store.append(&added("s-never", Trigger::Every { minutes: u64::MAX })).unwrap();
+        assert_eq!(store.get("s-daily").unwrap().next_fire(now), Some(now));
+        assert_eq!(store.get("s-every").unwrap().next_fire(now), Some(now));
+        assert_eq!(store.get("s-never").unwrap().next_fire(now), None, "no date can hold it");
+
+        let firings = store.due(now, &mut BTreeMap::new()).await;
+        assert_eq!(firings.iter().map(|f| f.schedule.id.as_str()).collect::<Vec<_>>(), ["s-daily", "s-every"]);
+        for firing in &firings {
+            store.record_fired(firing).unwrap();
+        }
+        assert!(store.get("s-daily").unwrap().next_fire(now).unwrap() > now + chrono::Duration::hours(20));
+        assert!(store.due(now, &mut BTreeMap::new()).await.is_empty());
     }
 
     #[test]

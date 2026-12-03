@@ -6,7 +6,7 @@
 //! decision D57): it is recorded before it is sent, sent again when no channel took it, and shown
 //! by the next front end the user opens. On macOS a desktop notice goes to NyPi.app when it is
 //! installed (decision D103), so it carries the app's name and icon; `osascript` is left for a
-//! machine with no app bundle at all.
+//! machine with no app bundle, and for an app that does not take the notice (decision D136).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -117,9 +117,24 @@ pub struct Notifier {
     client: reqwest::Client,
 }
 
-/// The client a notifier's webhooks share.
+/// A running NyPi.app looks at `run/app-notices/` every second; one that has not taken a notice by
+/// now hangs, or is not there.
+const APP_TAKES: Duration = Duration::from_secs(4);
+/// The same, for an app just started.
+const APP_STARTS: Duration = Duration::from_secs(8);
+/// How long a rewritten outbox's old file is watched: far longer than another process takes
+/// between opening the outbox and having written its line.
+const COMPACTED_WATCH: Duration = Duration::from_secs(1);
+
+/// The client a notifier's webhooks share. It follows no redirect: a notice, with the headers its
+/// webhook was given, goes to the address the user wrote and to no other.
 fn webhook_client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(SEND_TIMEOUT).build().unwrap_or_default()
+    reqwest::Client::builder()
+        .timeout(SEND_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        // A default client follows redirects. It would panic too: this fails only without TLS.
+        .expect("an HTTP client with the built-in TLS")
 }
 
 impl Notifier {
@@ -316,22 +331,9 @@ async fn desktop(home: &Path, title: &str, text: &str) -> anyhow::Result<()> {
     }
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(DESKTOP_CHARS).collect();
     if cfg!(target_os = "macos") {
-        match desktop_route(home, installed_app()) {
-            DesktopRoute::App { launch: None } => {
-                hand_to_app(home, title, &text)?;
-                return Ok(());
-            }
-            DesktopRoute::App { launch: Some(app) } => {
-                let handed = hand_to_app(home, title, &text)?;
-                match launch_app(&app, home).await {
-                    Ok(()) => return Ok(()),
-                    // The app would never read it: it is said the old way instead, once.
-                    Err(_) => {
-                        let _ = std::fs::remove_file(handed);
-                    }
-                }
-            }
-            DesktopRoute::Script => {}
+        let route = desktop_route(home, installed_app());
+        if shown_by_app(home, title, &text, route, (APP_TAKES, APP_STARTS), launch_app).await? {
+            return Ok(());
         }
     }
     // Arguments, not string interpolation: the text needs no AppleScript escaping.
@@ -368,6 +370,53 @@ enum DesktopRoute {
     Script,
 }
 
+/// Give a notice to NyPi.app and say whether it took it. `run/app.json` is written once, at the
+/// app's start, so it says which process the app is, not that it still answers: one that hangs, or
+/// whose record outlived it and names another program by now, would keep the notice forever. Only
+/// the notice's file being gone is the app's word; one not taken within `limits` (a running app's,
+/// a started one's) is taken back, to be said another way, once.
+async fn shown_by_app(
+    home: &Path,
+    title: &str,
+    text: &str,
+    route: DesktopRoute,
+    limits: (Duration, Duration),
+    launch: impl AsyncFnOnce(&Path, &Path) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let DesktopRoute::App { launch: start } = route else { return Ok(false) };
+    let handed = hand_to_app(home, title, text)?;
+    // Taken back however this ends: cut off by the sender's own limit, it would be shown later too.
+    let _taken_back = TakenBack(&handed);
+    let limit = match &start {
+        None => limits.0,
+        Some(app) => {
+            if launch(app, home).await.is_err() {
+                return Ok(false);
+            }
+            limits.1
+        }
+    };
+    let taken = async {
+        while handed.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(limit, taken).await.is_ok() {
+        return Ok(true);
+    }
+    // Removing it fails when the app took it at the last moment.
+    Ok(std::fs::remove_file(&handed).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+}
+
+/// A handed notice's file, removed if it is still there.
+struct TakenBack<'a>(&'a Path);
+
+impl Drop for TakenBack<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 fn desktop_route(home: &Path, installed: Option<PathBuf>) -> DesktopRoute {
     if app_running(home) {
         return DesktopRoute::App { launch: None };
@@ -378,7 +427,8 @@ fn desktop_route(home: &Path, installed: Option<PathBuf>) -> DesktopRoute {
     }
 }
 
-/// Whether NyPi.app runs for this NyPi home: `run/app.json`, which it writes, names a live pid.
+/// Whether NyPi.app runs for this NyPi home: `run/app.json`, which it writes, names a live pid. It
+/// may still hang: `shown_by_app` goes by what it does.
 pub fn app_running(home: &Path) -> bool {
     let paths = Paths { home: home.to_path_buf() };
     paths.app_record().running().is_some_and(|status| status.pid > 0)
@@ -511,8 +561,22 @@ pub fn queue(paths: &Paths, notice: Notice<'_>) -> (Option<String>, String) {
     (id, text)
 }
 
-/// Send the open notices that are due again. Returns how many a channel took this time.
+/// Take what the user heard of long ago out of a large outbox (decision D136). A failure costs
+/// nothing but the room: the next round tries again.
+async fn compact(paths: &Paths) {
+    let (outbox, lock) = (paths.outbox(), paths.home.join("run").join("outbox.lock"));
+    let compacting = tokio::task::spawn_blocking(move || Outbox::new(outbox).compact(chrono::Utc::now(), &lock));
+    if let Ok(Ok(Some(compacted))) = compacting.await {
+        tokio::time::sleep(COMPACTED_WATCH).await;
+        // Dropping it looks at the replaced file once more.
+        let _ = tokio::task::spawn_blocking(move || drop(compacted)).await;
+    }
+}
+
+/// Send the open notices that are due again, and keep the outbox from growing for ever. Returns
+/// how many a channel took this time.
 pub async fn flush(paths: &Paths, notifier: Option<&Notifier>) -> usize {
+    compact(paths).await;
     let Some(notifier) = notifier.filter(|notifier| notifier.reaches_anything()) else { return 0 };
     let outbox = Outbox::new(paths.outbox());
     let now = chrono::Utc::now();
@@ -839,6 +903,72 @@ mod tests {
         assert_eq!(left, 1, "no draft is left behind");
     }
 
+    /// Decision D136: a record of an app that does not answer is no delivery. The notice is taken
+    /// back, so it is said once, another way; one the app takes is delivered.
+    #[tokio::test]
+    async fn a_desktop_notice_is_delivered_only_once_the_app_took_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let home = &paths.home;
+        let limits = (Duration::from_millis(250), Duration::from_secs(10));
+        let waiting = || std::fs::read_dir(paths.app_notices()).map_or(0, |files| files.flatten().count());
+        let none = async |_: &Path, _: &Path| -> anyhow::Result<()> { panic!("nothing is started") };
+
+        // `run/app.json` names a live process of NyPi's that never looks at the notices.
+        std::fs::create_dir_all(home.join("run")).unwrap();
+        std::fs::write(paths.app_status(), json!({ "pid": std::process::id() }).to_string()).unwrap();
+        let route = desktop_route(home, None);
+        assert_eq!(route, DesktopRoute::App { launch: None });
+        assert!(!shown_by_app(home, "t", "x", route, limits, none).await.unwrap());
+        assert_eq!(waiting(), 0, "taken back");
+        assert!(!shown_by_app(home, "t", "x", DesktopRoute::Script, limits, none).await.unwrap());
+
+        // An app that cannot be started, and one that is started and takes it.
+        let app = || DesktopRoute::App { launch: Some("/Applications/NyPi.app".into()) };
+        let fails = async |_: &Path, _: &Path| -> anyhow::Result<()> { anyhow::bail!("no such app") };
+        assert!(!shown_by_app(home, "t", "x", app(), limits, fails).await.unwrap());
+        assert_eq!(waiting(), 0);
+        let folder = paths.app_notices();
+        let starts = async |_: &Path, _: &Path| -> anyhow::Result<()> {
+            for file in std::fs::read_dir(&folder)?.flatten() {
+                std::fs::remove_file(file.path())?;
+            }
+            Ok(())
+        };
+        assert!(shown_by_app(home, "t", "x", app(), limits, starts).await.unwrap());
+
+        // Cut off while it waits (the sender's own limit), it leaves nothing to be shown later.
+        let slow = (Duration::from_secs(60), Duration::from_secs(60));
+        let route = DesktopRoute::App { launch: None };
+        let cut = tokio::time::timeout(Duration::from_millis(50), shown_by_app(home, "t", "x", route, slow, none));
+        assert!(cut.await.is_err());
+        assert_eq!(waiting(), 0);
+    }
+
+    /// Decision D136: the round that sends again also keeps the outbox small, with a channel or none.
+    #[tokio::test]
+    async fn a_round_takes_long_heard_notices_out_of_a_large_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let old = (chrono::Utc::now() - chrono::Duration::days(365)).to_rfc3339();
+        let mut log = String::new();
+        for n in 0..1200 {
+            let id = format!("n-{n}");
+            let text = "x".repeat(1000);
+            let queued = json!({ "event": "queued", "notice": id, "at": old, "level": "notice", "source": "run",
+                "text": text, "task": null });
+            log += &format!("{queued}\n{}\n", json!({ "event": "seen", "notice": id, "at": old, "by": "terminal" }));
+        }
+        std::fs::create_dir_all(paths.outbox().parent().unwrap()).unwrap();
+        std::fs::write(paths.outbox(), log).unwrap();
+        let outbox = Outbox::new(paths.outbox());
+        let open = outbox.queue(AlertLevel::Error, "run", "not heard", None).unwrap();
+        assert_eq!(outbox.load().len(), 1201);
+        assert_eq!(flush(&paths, None).await, 0);
+        assert_eq!(outbox.load().into_iter().map(|notice| notice.id).collect::<Vec<_>>(), [open]);
+        assert!(std::fs::metadata(paths.outbox()).unwrap().len() < 1000);
+    }
+
     #[test]
     fn formats_durations() {
         assert_eq!(format_duration(Duration::from_secs(5)), "5s");
@@ -949,6 +1079,36 @@ mod channel_tests {
         assert!(notifier.send("x").await[0].contains("false exited"));
         broken.notify.channels.clear();
         assert!(Notifier::from_settings(&broken, &paths, Path::new("/"), true).is_none());
+    }
+
+    /// Decision D136: a webhook that answers with a redirect failed; the notice and its headers go
+    /// nowhere the user did not name.
+    #[tokio::test]
+    async fn a_webhook_never_follows_a_redirect() {
+        let (elsewhere, seen) = mock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 8192];
+                let _ = socket.read(&mut request).await;
+                let answer = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}/taken\r\nContent-Length: 0\r\nConnection: \
+                     close\r\n\r\n"
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let mut settings = Settings::default();
+        settings.notify.telegram = false;
+        let headers = BTreeMap::from([("X-Token".to_string(), "for this webhook alone".to_string())]);
+        settings.notify.channels = vec![NotifyChannel::Webhook { url, format: WebhookFormat::Json, headers }];
+        let notifier = Notifier::from_settings(&settings, &paths, Path::new("/"), false).unwrap();
+        let sent = notifier.send_all("Done: the deploy finished.").await;
+        assert!(sent.delivered.is_empty() && sent.failed[0].contains("307"), "{sent:?}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing followed the redirect");
     }
 
     /// Decision D132: a notice leaves the machine scrubbed, through one client for every

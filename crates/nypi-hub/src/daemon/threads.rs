@@ -156,7 +156,7 @@ impl Thread {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.hub.busy.load(Ordering::SeqCst) || self.hub.beside.load(Ordering::SeqCst) > 0
+        self.hub.works()
     }
 
     /// Give the runtime a command line. False when the thread is closed.

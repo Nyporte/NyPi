@@ -36,7 +36,8 @@ NyPi/
     nypi-cli/             the `nypi` binary: command line, terminal and full-screen interfaces, supervisor; it hands
                           the hub its board (`nypi_board::host`) and the board the page's files
     nypi-eval/            the offline benchmark: sixteen scenarios, on a worker alone or through the three planes
-    nypi-hub-proto/       what an interface and the hub say to each other, every record typed (serde only)
+    nypi-hub-proto/       what an interface and the hub say to each other, every record typed, and what was asked
+                          followed through them (`ExchangeTracker`); serde only
     nypi-node/            what carries out a hub's calls on one device; no model, session, or provider code
     nypi-node-proto/      what a hub and a node say to each other (serde only)
     nypi-board-proto/     the board's wire types (serde only)
@@ -60,7 +61,8 @@ only `nypi-cli` depends on it. `nypi-board` (decision D122) depends on `nypi-hub
 what only the program knows (the page's files, embedded by `nypi-cli/build.rs`, and the supervisor's liveness) it is
 handed as a `Host`. The hub serves the board in its own process (decision D127) without depending on it: `nypi-hub`
 names what it needs of a board as a trait (`board_host::HostedBoard`), `nypi-board` implements it (`Hosted`), and
-`nypi-cli` makes one (`nypi_board::host`) and hands it to the hub, so no crate depends rightward. `nypi-hub-proto` is used by `nypi-hub`, `nypi-board`, and `nypi-cli` (which reads the hub's records with its types, decision D128) and depends on nothing of NyPi.
+`nypi-cli` makes one (`nypi_board::host`) and hands it to the hub, so no crate depends rightward. `nypi-hub-proto` is
+used by `nypi-hub` and `nypi-cli` (which reads the hub's records with its types, decision D128; the board reaches them through `nypi-hub`) and depends on nothing of NyPi.
 `nypi-node`'s Tokio is only what it uses (I/O, networking, timers, tasks), named in its own manifest (decision D126).
 `nypi-vault` knows nothing of the runtime and depends on no other NyPi crate (decision D126): it makes no model call,
 names an embedding source by its own `Embed` trait (which `nypi_core::embedding` implements over `nypi-ai`'s
@@ -78,6 +80,7 @@ Notable module folders:
 | Folder | What is in it |
 |---|---|
 | `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, its options, its `Driver`, the run under way and what a run changes for its own sake, the folder's configuration), `active.rs` (the run under way as a guard, decision D134), `assembly.rs` (how one is put together, decision D124: the harness every runtime stands on, then NyPi's own model or an ACP agent fitted on it, `Engine`), `preparation.rs` (the prompt's sources, the transcript's system message, the hook that prepares each turn), `compactor.rs` (compaction), `run.rs` (a prompt and its `RunRequest` become a run), `tasks.rs` (the ledger side, resuming, installing an ACP agent), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
+| `nypi-core/src/config.rs`, `config/` | The settings (decision D136): `config.rs` (`Settings`, its loading, models and keys), `surfaces.rs` (the sections of the parts around a run: notices, channels, the hub, the relay, the board, updates, the scorecard), `project.rs` (what a trusted folder may set, here and on another device), `tests.rs`; how an embedding source is made from its setting is `embedding.rs`'s |
 | `nypi-core/src/inspector/` | The Inspector (§3.5, decision D124): `mod.rs` (the facade and the one gate every call passes), `audit.rs` (the audit log's writer), `alerts.rs` (alerts and the newest kept), `judge.rs` (where a call is judged: the runtime's own place or the target it is routed to), `shell.rs` (what a shell command would run, decision D134), `guard.rs` (what never runs), `policy.rs` (what needs a yes, and whose), `approval.rs` (the reviewer and the user's question) |
 | `nypi-core/src/mcp/` | MCP servers (decision D134): `mod.rs` (the client, its requests and lists), `transport.rs` (stdio, Streamable HTTP, legacy HTTP+SSE), `tools.rs` (a server's tools as NyPi's), `tests.rs` |
 | `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
@@ -96,6 +99,7 @@ Notable module folders:
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
 | `nypi-board/src/` | The board service (decision D122): `lib.rs` (the service, `Host`; `host` and `Hosted`, the board inside the hub on a runtime of its own, decision D127; `run`, the board on its own with no hub), `hub.rs` (the live picture, from the desk's reports), `web.rs` (the API and the live stream), `feed.rs` (the traces that changed), `planes.rs` (chat, the Principal, the vault), `records.rs` (the inbox, the day, raw events, notes), `story.rs` (a task's page), `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `settings.rs`, `failure.rs` (why a read gave nothing, as its status), `topology.rs` (the System map), `public.rs` (browsers through the entry); `fixture.rs` is the tests' |
 | `nypi-core/src/` (board) | `board_link.rs` (the home's `Desk` and each runtime's `BoardLink`, `PlaneReporter`, `RunControl`, `committed`; decision D127), `flight.rs` (`FlightTracker`, the one reading of what a turn, an activation, or a task's run wrote, with its `FlightMeta`) |
+| `nypi-cli/src/` | The program (decision D136): `main.rs` (the process starts and ends), `cli.rs` (what it takes), `dispatch.rs` (where a run goes: the hub, a hub of this process, or a runtime of its own), `admin.rs` (the hub's commands, here and for a personal machine), `supervisor.rs` (the services it keeps, as one `Managed` each) with `supervisor/service_manager.rs` (the LaunchAgent, the systemd unit, the links), `conversation.rs` and `client.rs` (the terminals' side of a thread) |
 | `nypi-cli/src/tui/` | The full-screen interface: `app.rs` (state from records), `view.rs` (drawing), `input.rs` |
 
 ## 3. Kernel and coding layer
@@ -302,7 +306,7 @@ Tools return errors as results the model reads; nothing a model sends can panic 
 - **Project trust** (decision D61, `trust.rs`, from Pi's `trust-manager.ts`). A folder's own configuration
   (`.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can add programs as tools and start
   MCP servers, so it is read only from a folder the user trusts. Even then its `.nypi/settings.json` sets only what
-  `PROJECT_SETTINGS` (`config.rs`, decision D125) names, an allowlist, so a setting added later stays the user's until
+  `PROJECT_SETTINGS` (`config/project.rs`, decision D125) names, an allowlist, so a setting added later stays the user's until
   it is put there: the model and thinking level (`defaultModel`, `defaultThinking`, `enabledModels`), how a run goes
   (`compaction`, `retry`, `steeringMode`, `followUpMode`, `maxContinuations`, `stuckMinutes`, `enforceStatusLine`),
   text for the agent (`skillPaths`, `appendSystemPrompt`), the programs the folder adds (`commandTools`,
@@ -648,7 +652,7 @@ the conversation's pump (§4.8).
   through the board's actions, and a click that opens the page on that item); **Telegram** is a channel, not an
   interface (§4.8).
 
-**What still runs a runtime of its own** (`needs_own_runtime` in `main.rs`): `--standalone`, `--json` and `--mode`
+**What still runs a runtime of its own** (`needs_own_runtime` in `dispatch.rs`): `--standalone`, `--json` and `--mode`
 other than `text`, a model, thinking level, tool set, or session given on the command line (`--session`,
 `--no-session`, `-c`/`--continue`), and `--chat-model` or `--no-chat`. Everything else goes through the hub, here or
 the one this machine is a personal node of. `--on <device> --at <folder>` works through the hub only.
@@ -657,12 +661,14 @@ the one this machine is a personal node of. `--on <device> --at <folder>` works 
 once, where it arrives, and one protocol shell handles it (`nypi-hub/src/shell/`, decision D123), whatever runs
 behind it: parsing a line and the response envelope (`data` only when there is some), the approvals waiting on the
 user (shown and resolved under the Inspector's id), alerts and memory hints, drafts (`typing`, published as the
-thread's front end), join answers (`/admit`, `/refuse`, acted on at once), what a slash or `!` command came to, what
+thread's front end), what is answered at once whatever runs (join answers, `/abort` and `/stop`, `/task`, and `/quit`,
+decision D136), the commands that run beside the loop and what a slash or `!` command came to, what
 reflections said, and the queue of prompts that are not the user's words. What differs is behind a `Planes` trait with
 two kinds: the worker alone (`worker_only.rs`: between runs the runtime is the shell's; a job or the user's `bash`
 owns it while it runs and hands it back, and the commands a run cannot take are refused in the run's words) and chat,
 the Principal, and the workers (`three_planes.rs`: nothing waits, the runtime's commands and `bash` run on the worker
-once it is idle, each where its sender's focus is). Every `alert` record is made by `alert_record` and carries `at` (a
+once it is idle, each where its sender's focus is); each says what stopping means to it, what works, and what a prompt
+woke, and nothing else of those commands. Every `alert` record is made by `alert_record` and carries `at` (a
 reader takes a missing one as empty), and a report held for review is let go at its verdict, whichever it is. One
 test sends both kinds the shell's commands and requires the same answers. The runtime's own commands (models, thinking levels,
 compaction, the session tree, statistics, export, queue modes) are one `RuntimeCommand::run`. What an interface says
@@ -680,27 +686,48 @@ is some, `user_said`, `sourced_prompt`, `approval_request`, `approval_resolved`,
 `chat_settled`, `chat_cancelled`, `chat_failed`, `activation_queued`, `activation_finished`, `join_request`,
 `join_resolved`), a run's own event as the run said it (`Event`, typed by the reader: the hub and the program read
 it as `RunEvent`, the agent's event or a retry notice; a phone may read plain JSON), or one this version does not
-know (`Unknown`, kept, never an error), with `module` and `lane` beside the record's own fields. A reader that does
+know (`Unknown`, kept, never an error), with `module`, `lane`, and `trace_id` beside the record's own fields. A reader that does
 not type a run's events reads them as `PlainEvent`, an object whose `type` is none of the protocol's own, so a
 protocol record it cannot parse is still `Unknown`, never taken for a run's event (decision D132). The JSON on the wire
-is what it always was. The shell builds records typed (`shell/records.rs`), the pump, the jobs, and the Telegram
+is what it always was, a record without a trace included. The shell builds records typed (`shell/records.rs`), the pump, the jobs, and the Telegram
 channel match on them in the process, and each is serialized once, where it leaves for an interface
 (`records::Outgoing`, whose line is made at most once however many read it); a run's end carries its `RunOutcome`
 in the process, so a job and an idle pass read the outcome itself. `link.rs` reads each line once into the same
 types and says NyPi's own lines as `ToHub`. A connection that only speaks is not subscribed to the records at all.
 
+**Whose a record is** (decision D136, `nypi-hub-proto/src/exchange.rs`). Several things go on in one conversation: what
+each interface and channel asked, schedules, reviews, and the pool's tasks. The response to a command names the trace
+its work carries, the one the planes log (§4.12), and so does every record of that work: `chat_settled`, `chat_failed`,
+chat's own steps and retries, `activation_queued`, `activation_finished`, `task_started`, `agent_settled`,
+`task_reviewed`, `task_report`, and a lane's events. One `ExchangeTracker` reads them for everybody who waits: the pump
+(what a channel asked is the channel's to tell), Telegram (which chat a reply goes to, what `/stop` stops), the
+terminals' `Conversation`, and `nypi send`. It says which exchanges a record is of and which are over with it. An
+exchange is over when chat replied and handed nothing on, or when the Principal decided, every task of its trace
+settled (and was reviewed or reported, where it is), and chat has nothing of it left to tell: `words` on
+`chat_settled`, `task_reviewed`, and `activation_finished`, worked out under chat's one lock as the record is sent.
+`activation_finished` also names the tasks at work of its trace (`tasks_working`, since it can come before a new task's
+start does) and the trace a request went on in when it joined another activation (`joined_trace`). A message that joins
+an answer under way shares its trace. Records with no trace (the worker alone, whose one run is whoever asked last; a
+hub of before D136) are taken in order, and never for an exchange that has one. Records missed (`daemon_lagged`) give up
+what was followed rather than wait for what may have come. The pool's tasks at work are its lanes, in the greeting
+(`Hello::lanes`) and from their records; `Hello::busy` is the conversation's own run or any of them.
+
 **One conversation state for both terminals** (decision D128, `nypi-cli/src/conversation.rs`). The line-based
-terminal and the full-screen UI read the records through one `Conversation`: whether chat is replying, a task works,
-or the Principal reviews one (its result is still to come, so neither shows a prompt or takes itself for idle), the
+terminal and the full-screen UI read the records through one `Conversation`: what was asked here and what the pool
+works on (an `ExchangeTracker`), the conversation's own run, the
 questions waiting here, whose words a record carries (one's own and a prompt nobody typed are not shown again), and
 what a typed line asks (`typed`: `/approve [id] [why]`, `/deny`, `/abort`, `/followup`, `/admit`, `/refuse`, and a
 bare `y` or `n`; in the full-screen editor any line that is not a command answers the question that waits). Join
 requests are shown as they come (`join_request`) and their end said (`join_resolved`); `/admit` or `/refuse` with no
 code answers the oldest one waiting (decision D132). One's own prompts are recognised by their trimmed text, at most
 32 kept, an echo dropping every older one and a refused prompt taken off, so a prompt the hub never echoes holds
-nothing up; a first reply whose lookup follows (`chat_settled` with `lookup`) leaves chat replying. A join
-answer is the hub's at once even while a run holds the conversation, and a task beside the main one says its answer
-when nobody reviews it. Every way of reaching the conversation goes the same road (`Link::reach`): the hub's socket
+nothing up. The prompt is shown once nothing sent from here waits for its reply and no run of the conversation's own
+is drawn (`ready`); a task of the pool, which may work for hours, does not withhold it. Ctrl-C and `/abort` stop
+whatever works, the pool's tasks included, and Ctrl-C leaves only when there is nothing to stop (`idle`). The full-screen
+UI's panel and `/task` show every task of the pool with what it does, also those that began before it attached
+(decision D136). A join answer is the hub's at once even while a run holds the conversation, and a task of the pool says
+its answer when nobody reviews it. `nypi send` prints what is of its own message only: what chat says on the way and
+its task's steps on stderr, the reply, what chat tells of the work, or the report on stdout. Every way of reaching the conversation goes the same road (`Link::reach`): the hub's socket
 when it runs here, else the hub this machine is a personal node of; `nypi send`, `nypi attach` (which opens the
 full-screen UI when `--tui` or `"tui": true` asks), and `--on` take it like plain `nypi`. The settings a command
 reads with their env files are `settings_with_keys`, one place.
@@ -767,7 +794,9 @@ struct Pulse { id, thread: Option<String>, source, priority, at, causation: Opti
 `~/.nypi/schedules/schedules.jsonl` (append-only, harness-written). A trigger is a time (`at`, `every`, `daily` with
 optional weekdays, local time) or a condition (`fileChanged`: size and modification time; `command`: exit status and
 a hash of the output, checked every few minutes, firing on success or on change). A condition records its first
-observation without firing and fires once unless `repeat`; times missed while nothing ran fire once, late. The action
+observation without firing and fires once unless `repeat`; times missed while nothing ran fire once, late. A local
+time the clock skips when it is set forward is the first instant after the gap, and when a schedule is due is read in
+one place (`Schedule::due_at`), so what is shown of an overdue one is what the scheduler does (decision D136). The action
 is `notify` (a notice) or `prompt` (work for the conversation, at the folder and device the schedule was set at; a
 command condition set at a device is run on that device and left alone while it is away).
 
@@ -779,7 +808,9 @@ command condition set at a device is run on that device and left alone while it 
   command condition that tests for it, and a prompt on a trigger that can fire often gets a note that each firing is
   a model run. A schedule may carry the `goal` it serves (§4.6).
 - A fired prompt is a sourced prompt, never the user's words: with chat in front it is the Principal's `P1`
-  activation (§4.2.3), otherwise a task of its own under origin `timer`.
+  activation (§4.2.3), otherwise a task of its own under origin `timer`. The words around it are the prompt
+  `scheduled-task`. That one started is a notice only without chat in front: with it, chat says what comes of it
+  (decisions D85, D136).
 
 **Round locks** (decision D83, `nypi_vault::round_lock`). Two hubs can run at once (a terminal with a session of its own beside
 the hub), so the scheduler's and the watchdog's rounds each take a `RoundLock`: a POSIX record lock (`fcntl`), which
@@ -904,9 +935,9 @@ user, live and, when nobody is attached, through the outbox and channels. It run
   harness, decision D114: chat drafts nothing), the conversation as it then stands (the last twelve messages verbatim,
   each cut past 4,000 characters and all past 12,000, oldest first; harness notes and `SKIP` replies left out), a
   digest of what the lookup read (each result cut to 600 characters), and the focus. If the chat model fails, the
-  user's message goes up as a signal of its own. `chat_settled` says `working` when a lookup or the Principal follows,
-  so the TUI, Telegram, `nypi -p`, `nypi send`, and the benchmark wait for the second reply; it says `lookup` too
-  when what follows is a lookup (decision D132).
+  user's message goes up as a signal of its own. `chat_settled` says `working` when this reply promised a lookup or
+  handed something to the Principal, whatever else the pool works on (decision D136), and `chat_failed` when the failed
+  turn handed the message up; it says `lookup` too when what follows is a lookup (decision D132).
 - **Chat phrases, in its own voice.** A stimulus from the Principal is a turn:
   `[The Principal asks you to tell the user something (...)]` with the headline, every fact to keep, the question to
   ask. Chat tells it briefly, outcome first, keeping the decisive facts, or replies `SKIP` when the conversation
@@ -1677,7 +1708,9 @@ process named in `run/board.json`); a board the hub hosts marks that file `hoste
 signalled as a board's, by a hub starting beside it or by a move (decision D132). While no hub is alive it also does the rounds itself: every 30 s the
 scheduler's (and a due idle pass), every watchdog interval the watchdog's, and the outbox's retries; a hub it has just
 started is given its 60 s of startup grace first, so those rounds never run beside a hub that is coming up. A service
-it started and stops gets SIGTERM, then SIGKILL after ten seconds (decision D125); a hung one it kills in a round is
+it started and stops gets SIGTERM, then SIGKILL after ten seconds (decision D125), and when several are stopped they
+are stopped side by side, so the whole takes ten seconds and not forty (launchd kills a supervisor that has not ended in
+twenty; decision D136); a hung one it kills in a round is
 reaped, or waited on for up to five seconds, before its replacement starts, so the new one finds its socket and port
 free (decision D132). It reads the
 settings again every round and writes `run/supervisor.json`, which `nypi status` reads, and NyPi.app too: both take a
@@ -1783,15 +1816,15 @@ settings turn on, and the hub runs them. The hub hands its channels to every not
 decision D128), in place of a table of the process's: a notice of the hub's goes through them first, and one posted
 with no notifier waits in the outbox for a process that has one. A command a channel sends through its `Port` is the
 channel's: what it starts or steers, the channel relays to the user, and the pump does not tell it a second time.
-The pump follows that per exchange (a run of the worker, a chat exchange, a steer into the run under way), so a
-schedule's run that settles while a channel's exchange is open is still told. A channel that follows the
-conversation (Telegram, from its message's answer until chat settles with nothing more to come or a report arrives)
-owns what chat says meanwhile: a lookup's second reply or a stimulus it streamed is not told again as a notice
-(decision D132). Telegram sends notices off its main loop, held by that loop, so a slow Bot API never holds up the
+The pump and the channels follow that per exchange, by its trace (§3.8, decision D136): a schedule's task that settles
+while a channel's exchange is open is still told and ends nothing, what came of two requests at once goes to whoever made
+each, and Telegram sends a reply to the chat that asked. What an exchange of a channel's leads to (a lookup's second
+reply, a stimulus it streamed, its task's end or report) is not told again as a notice. Telegram sends notices off its main loop, held by that loop, so a slow Bot API never holds up the
 conversation's records; a notice counts as delivered only once the Bot API took it, so one it refused stays in the
 outbox. Every notice is scrubbed by the home's `LiveScrubber` before it is kept in the outbox or sent, and the
-notifier's webhooks share one HTTP client. With `chat.review: "off"` a pool task's own settlement is the report a
-following chat and `nypi send` take. The inbound webhook decodes and files material on the blocking pool, and its
+notifier's webhooks share one HTTP client, which follows no redirect (decision D136): a notice and its headers go to
+the address the user wrote and to no other. With `chat.review: "off"` a pool task's own settlement is the report for
+the chat or the `nypi send` whose message led to it, and for no other. The inbound webhook decodes and files material on the blocking pool, and its
 connections end with the channel; Telegram's bridge socket closes when its channel stops.
 
 - **Telegram** (`channels/telegram/`, decision D91). The bot token is `channels.telegram.botTokenSecret`, a handle in
@@ -1799,7 +1832,8 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   from the env files as the fallback; `channels.telegram.enabled` (on) runs it when a token is there. It long-polls the Bot API.
   A paired chat speaks as the user, so pairing is guarded: unknown chats are refused until they send `/pair <code>`;
   the code is in `run/telegram.code` and shown by `nypi telegram`, works once, is replaced after five wrong tries with
-  an alert, and pairing closes after fifteen until the hub restarts. Paired chats are kept in `telegram.json`. A
+  an alert, and pairing closes after fifteen until the hub restarts. Paired chats are kept in `telegram.json`, written like the code
+  whole and for the user alone (0600, decision D136). A
   chat's message becomes a `prompt` (or steers a run under way); a run the chat started or spoke into is relayed in
   full (tool calls in batches of eight, each reply, the ending), and other runs reach it only as notices. Chat's
   reply streams into the chat it follows (decision D101, `telegram/live.rs`): its first words are sent with a cursor
@@ -1809,7 +1843,7 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   set aside (`chat_cancelled`) is deleted. A stimulus told while no chat is followed stays a notice, which the outbox
   delivers and retries. Approval
   questions go to the paired chats, numbered (`/approve 3`, `/deny 3 reason`; a bare `/approve` answers the oldest);
-  `/abort` stops the run. Only one process may poll a bot, so the channel also takes other NyPi processes' approval
+  `/abort` (`/stop`) stops what works, the pool's tasks included. Only one process may poll a bot, so the channel also takes other NyPi processes' approval
   questions on `run/telegram.sock` (`bridge.rs`, user-only, refusing the hub's own children). With no hub, `nypi
   telegram` starts one in the foreground with the channel on.
 - **The inbound webhook** (`channels/webhook.rs`, `channels.webhook`, off by default, listening on
@@ -1841,7 +1875,10 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   which failed; `seen` records an interface showing it. A notice is open until one channel takes it or one interface
   shows it; open notices are sent again with backoff (a minute, doubling to an hour, eight tries, three days) by the
   supervisor and the watchdog rounds, and the next terminal or TUI shows them as "While you were away". `nypi notices`
-  lists them with how each arrived. Chat's replies count as watched while an interface is attached or the board has a
+  lists them with how each arrived. It is append-only but for one thing (`Outbox::compact`, decision D136): once the
+  file is over 1 MiB and at least half its notices were heard of and untouched for 180 days, those are taken out; what is
+  kept stays line for line, the new file is written whole and renamed under the log's write lock and a round lock, and
+  the replaced file is watched for a second for a line another process was writing into it. Chat's replies count as watched while an interface is attached or the board has a
   live stream open (decision D104): the board counts its active `/api/live` streams and tells every linked process
   when that goes from none to some and back (`LinkDown::Viewers`), and the hub's pump treats the conversation as
   attended then, so a reply to a message sent from the board or NyPi.app is not queued as a notice. A stream opened
@@ -1853,7 +1890,9 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   then to the notifier's services: paired Telegram chats (send-only, in a process that runs no Telegram channel of its
   own, the chats read from the paired file at each notice) and
   `notify.channels`: `desktop` (on a Mac, NyPi.app's own notification: handed to the running app as a file in
-  `run/app-notices/`, or to the installed app started with `--notify`, and `osascript` only where there is no app;
+  `run/app-notices/`, or to the installed app started with `--notify`, and delivered only once the app took the file;
+  one not taken in 4 s (8 s for an app just started) is taken back and said by `osascript`, as where there is no app,
+  since `run/app.json` says which process the app is and not that it still answers (decision D136);
   `notify-send` on Linux; the default, so
   being told does not depend on configuration; `[]` turns it off), `webhook` (POST as `slack`, `discord`, `text` for
   ntfy, or `json`; `${NAME}` in the URL and headers resolves through the private lookup, and the URL is never printed),
@@ -2087,11 +2126,12 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   `{"type": "admin", "argv": [...]}` (`HubCommand::Admin`). `daemon/remote.rs` runs it before anything reaches the
   conversation, for a personal peer only, and only when `protocol::admin_allowed` names it (`ADMIN_COMMANDS`; not what
   starts a run, such as `goals review`, `specialists run`, `schedule tick`, `dmn run`, `tasks resume`, or a benchmark
-  run). That list is a first filter on the words; what decides is the parsed command (decision D125): the program
+  run). `ADMIN_COMMANDS` and `NOT_CARRIED` are the one table, naming every command once, and tests in `nypi-cli` hold the
+  command line and `hub_use` to it (decision D136). That list is a first filter on the words; what decides is the parsed command (decision D125): the program
   hands the hub it starts how such a command runs (`protocol::Admin`, decision D128: given to the hub, not set for the
   process), the hub's socket and a personal machine's talk link answer it through the same `Admin::answer`, and its
   runner parses the line as its own command
-  line and runs it only when `carried` (in `nypi-cli`) accepts it: `hub_use`, an exhaustive match over every command
+  line and runs it only when `carried` (in `nypi-cli/src/admin.rs`) accepts it: `hub_use`, an exhaustive match over every command
   and subcommand, names it as carried, the line gives none of a run's flags (`--no-session`, `--all`, `--model`, a
   prompt, …), and a `secrets set` brings its value. Anything else is answered with code 2 before it runs. It is then
   run by the same function a terminal on the hub uses (`hub_command` in `nypi-cli`), with the hub's home;
@@ -2391,7 +2431,7 @@ files and the server's record, never the agent's status.
   it passes only with no activation and no task). `all` runs both.
 - *`--three-planes`* runs each scenario as the hub's conversation would: the task is the user's message to chat at
   the work folder; the run is over when chat has answered and, for three looks 100 ms apart, every plane is quiet
-  (chat idle, every signal an activation that finished or joined another, nothing active, suspended, or waiting in the
+  (chat owing nothing: no answer, lookup, or message of the Principal's or a `direct` task's still to tell, decision D136; every signal an activation that finished or joined another, nothing active, suspended, or waiting in the
   Principal, no task working or awaiting review, every stimulus phrased), or after 180 s, judged as it stands. The
   record is chat's lookups and every worker session the ledger names; the answer is chat's last reply. Its sandbox
   settings set `chat.review`, `tasks.requireReport`, and `principal.enforceDisposition` to `always`. Models:
@@ -2607,3 +2647,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D133 | Wave 5A: what the audit after D132 found in security, keys, process safety, and lost data. *Who may make a hub step down*: only this hub's own key at a higher epoch. An epoch travels with an `EpochProof` (the hub key's signature over its fingerprint and the epoch), `Handover::step_down` takes a `ProvenEpoch`, which only that signature or a pinned link's answer makes, and a higher epoch in an mDNS packet, a relay's refusal, or an unadmitted machine's hello is at most a reason to ask that address over a pinned link, bounded. *One reading of a call*: `Place::resolve` says the device, folder, trimmed tool name, and arguments for the judging and for the carrying out, and `approval.tools` matches the outer and the inner name. *Project programs*: they start only from a folder the user said yes to itself, its `settings.json` pinned by SHA-256; stdio MCP servers run in the tool sandbox; `.nypi` may not be written on any disk, with bubblewrap covering trusted folders by their real paths in a session of its own; `ls` and `find` check what they open and stop when told. *The vault*: only a first secret makes a master key, an unavailable keychain is never taken as an empty one, and a store whose entries do not open never empties the live scrubber; the scrubber is one pass that also knows JSON-escaped and percent-encoded forms; `real_path` follows links after a missing folder; NyPi's files are 0600 and its folders 0700. *The updater and processes*: a manifest is of the version asked for, a background or carried update is always newer, names, redirects, sizes, and what an archive unpacks to are bounded, one process at a time changes what is installed, `nypi.prev` stays the last version that held, and a rollback restarts what still runs the version that went; run files record when their process began, and nothing is signalled on a pid alone. *Nodes and tools*: a result that no link could carry becomes an error before it is journaled; the file tools open regular files only, within bounds, and write whole; `bash` keeps a bounded end and file, ends with its command, and takes its group with it when dropped. *The planes*: what the Principal asked chat to tell waits in `chat/stimuli.json` until it is told, a failed phrasing is told in the Principal's words, and every stimulus settles; briefs, the portrait, reflections, specialists' experience, chat's history, and the user's own command output are scrubbed and written whole and private; the board takes `?token=` off the address also when the cookie is there already | Principles A1, A3, A5, and B6: one forged mDNS packet or a relay's word could stop the only hub and set its state aside; `" bash "` through `on_device` was judged as an unknown tool and run as `bash`; a `git pull` in a trusted folder, or a repository cloned below one, could start a program outside the sandbox; a locked keychain at the wrong moment made a new master key and orphaned every secret, and left the scrubber empty; an older signed manifest could be replayed as the newest; a reused pid could be killed as the hub; one result over the line limit dropped its node's link for good; a background process held a `bash` call for ever; and a chat model's failure, or a stop at the wrong moment, lost what the user was to be told | mDNS carrying the proof itself (asking the hub it names over the pinned link suffices, with no larger packet); hashing only the program sections, or a pin file of its own (what the user looked at is the file); an empty `.nypi` mounted in every folder, and `--unshare-pid`; a new key when `secrets.enc` has no entries that open, failing the whole read for one damaged entry (the rest and the old forms are still scrubbed), and matching on decoded text; `flock` per service, or comparing wall-clock start times (the clock changes; the system's own start value does not); draining a left-over pipe in a detached task, sending output straight to a file, and always renaming on write (hard links, owners, and attributes would go); a log of stimuli, or `turns.jsonl` as the commit (a small whole file is read once at start); a settlement record of its own (an empty reply settles the turn) |
 | D134 | Wave 5B: protocol framing, MCP and ACP taken apart, the model transport, what a run holds, the approval tiers, and the mesh. *Lines and programs*: `nypi_node::lines` is the one bounded async line reader (cancel-safe `Lines`, `read_line`, a `Tail` for stderr) for links, harnesses, MCP servers, interfaces, and `nypi mcp-bridge` (RPC's blocking stdin holds the same limit itself); a harness's line is held to what an `AcpRecv` always fits; `accept::accepted` takes connections past a passing error; a Fabric endpoint serves 64 connections, the hub 128 not yet recognized and 16 of one address (`daemon/door.rs`), the webhook 32 with a timed head; `child::GroupChild` stops an MCP server or a harness with all it started; `AcpClient` speaks over the node session's own line channels, with no pipe between; a node updates once at a time and never over work. *MCP* (`mcp/`): an `endpoint` and redirects of the same origin only, bounded bodies, events, and lists, a bounded `retry:`, and a given-up request removed and cancelled at the server; `http_request` streams to its limit (`tools/body.rs`). *ACP* (`acp_worker/`): a refusal read after the answer counts, completed or failed, judged by the arguments as last streamed, and a dropped run leaves nothing under way. *Models*: `post_bytes` with the idle limit on the headers, bounded error bodies and SSE events, Bedrock's bytes serialized once and its full window an overflow, orphaned and repeated tool results dropped, tool ids that cannot collide, two `Usage` constructors, one `Stamp`; a stop while a turn is prepared or tools run ends the run as aborted; `web_fetch` on one client whose only DNS is `PublicOnlyResolver`. *Approvals*: `Ask::Reviewer` or `Ask::User`, a credential for an untrusted host being the user's alone by every road; a command read as the programs it runs (`inspector/shell.rs`); `*_TOKEN`, `*_SECRET`, and named `apiKeyEnv` variables kept from subprocesses; a folder's compaction and retry numbers bounded. *Runs*: sessions written and read through `nypi_vault::jsonl`, a compaction keeping its own time; `ActiveRun` and the worker's `Reporting` as guards; a workspace only for a task that has a worker; pool tasks' reflections harvested; chat's abort scope begun with the turn, and `Reset` carrying the session. *The mesh*: the relay pings, gives up, and drains the ends it joins, counts guesses at `/_nypi/data/`, and bounds waiting connections; fragments, pongs, standby files, and kept addresses are bounded; a promoted machine keeps the settings that are its own | Principles A1, A3, A5, and B6: a line without a newline, a body without an end, or a connection that says nothing could take the hub's memory or its descriptors; an MCP server could send the user's headers to another host; a reviewer's model could let a secret go to a host the user never named; a call the guard refuses went unseen when it was read after the answer or its arguments came late; a session torn inside a character kept the hub's conversation from opening; a dropped or panicked run left a task alive in the ledger, a pool slot taken, or the runtime changed for the next; an abort before chat's first poll was lost, and `/new` wrote the old session into the new one's file; a moved hub took over another computer's sandbox and relay settings | A codec of `tokio-util`'s for lines (it drops an overlong line whole, where a tail keeps its start, and a reader here is handed on after its first line); a plain semaphore before the hub's handshake (one address could hold every place); counting the hub's own data connections (they all come from one address); never showing the reviewer any command that uses the network (the user would be asked for everything); a new session format with checksums (Pi reads these files); marking every dropped run Failed (a hub that stops or moves resumes them); displacing an admitted machine's key when another claims its name (`Peers::add` refuses, and the user removes it); carrying or keeping every user-only setting on a move (approvals and channels are the user's wherever the hub is, a sandbox is a computer's) |
 | D135 | Wave 5C: audit records that name their task, rounds kept apart, one reading of the planes for the board, and the board, its page, NyPi.app, and the scripts hardened. *Records*: a run's own audit records carry `taskId`, `round`, and `traceId` as written (`Inspector::set_work`); which of the records written through the conversation's Inspector are the run's is told by who wrote them, and a delivered message by who delivers it (`Inspector::delivering`), since chat's pulses look the same. The session-and-time guess is for older records alone. *Rounds*: `TaskRecord` keeps `pulses`, `review_policy`, and `resumes`; `resumed` names its pulse; `reopened` counts attempts and dispatches afresh. The report of a round is set aside as `report.round-<r>.md` before the next starts (off the pool's lock, put back if it cannot), and when an ACP round ends with an empty answer. `standing` is what every reader says of a task. *Portrait*: `<portrait>` is ordered by category, first seen, and id, and a full one lets in the same traits after a settled one is seen again. *Read model*: the worker's story and the Principal's activations are read in `nypi-core::read_model` (`story.rs`, `activations.rs`) and only drawn in `nypi-board`; a trace's detail scans its window once; the Principal's spending is by its model calls, with the journal for older logs; `ReadCache` stamps files by device and inode too, keeps what a reader made of a file rather than its messages, joins small appends, and lets go of what is idle or deleted. *Vault*: reading never makes one (`Vault::open_existing`), one listing (`note_files`), and every workspace note is read through `Vault::read`. *Board*: reads are fallible (`ReadError`: 500, 400, 404), limits clamped, actions held to the board's own origin, `acknowledged.json` written privately and whole, connections held and bounded, the outbox off the async threads, the System map read from the board's own home. *Page*: older addresses keep their query, a deep link is not scrolled away from, emptied and fragment links are what they are, and `[tN]` inside a wikilink's label stays text. *NyPi.app and scripts*: a hot key that leaks no handler and answers only its own id, `app.json` written by an exclusive private draft and a rename, no `sync` onto the main queue, no file panel, `about:blank` alone beside http(s); a pre-commit hook safe for any file name and any Mac, and an install script that matches its own paths exactly | The audit after D132 found the board telling tasks apart by a minute's window, counting an activation as one call, reviewing a round by the report of the one before, and answering a broken `settings.json` with defaults a Save would keep; two parsers of one log had already drifted. What a record is of is known when it is written and only guessed at later | Records can no longer hold the stamps (another writer than the Inspector), or rounds get sessions of their own |
+| D136 | Wave 5D: what a record is of told by its trace, one reading of it for everybody who waits, the pool's tasks visible and stoppable everywhere, and the program, the supervisor, and the settings in modules of their own. *Records*: `Record` carries `trace_id` beside `module` and `lane`, one field of the envelope rather than one of each body, on every record of a piece of work; absent, the line is what it was. `ChatSettled.working` is this reply's hand-over or lookup and `ChatFailed.working` this turn's, never whether the pool works. `words`, `tasks_working`, and `joined_trace` say what is still to come of a trace, worked out where it is known (`nypi-core`, under chat's one lock). *Exchanges*: `ExchangeTracker` (`nypi-hub-proto`, pure) replaces the pump's count, Telegram's `following`, the terminals' flags, and `nypi send`'s. *Lanes*: `Hello.lanes`, and `busy` counts them; `/abort`, `/stop`, `/task`, Ctrl-C, and the full-screen UI's panel see what the Principal started. *Shell*: `/abort`, `/stop`, `/task`, `/quit`, and the commands that run beside the loop are `shell/mod.rs`'s. *Modules*: `nypi-cli` as `main.rs`, `cli.rs`, `admin.rs`, `dispatch.rs`; one table of carried commands; the supervisor's services one `Managed` each, stopped side by side, with `supervisor/service_manager.rs`; `config.rs` with `config/`, and a device folder's settings through `REMOTE_TRUSTED_SETTINGS`. *Faults*: a skipped local time, an overdue schedule's next firing, a started notice beside chat, the schedule's words in code, the benchmark ending a `direct` task early and blaming the wrong call, panics on `30分` and on a terminal of five rows, a terminal left raw by a signal, characters cut in half, webhooks that followed redirects, desktop notices counted as shown by a hung app, an outbox that only grew, and Telegram's files open to others | With schedules, tasks, and several interfaces in one conversation, four readers each guessed by order and by how much ran whose a record was, and guessed differently: `nypi send` ended on another's report, Telegram followed a nightly task, and "working" was said of small talk. The planes already knew the trace; it only had to be said | A trace comes to have more than one asker whose ends differ, or a phone needs to follow exchanges without holding the link |

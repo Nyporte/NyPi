@@ -12,7 +12,7 @@ use nypi_core::flight::{FlightMeta, FlightTool, FlightTracker, Keeping, Plane, T
 use nypi_core::inspector::Alert;
 use nypi_core::retry::RetryNotice;
 use nypi_core::runtime::RuntimeEvent;
-use nypi_hub::records::{Disposition, HubRecord, Settled};
+use nypi_hub::records::{Disposition, Hello, HubRecord, RunEvent, Settled};
 use nypi_hub_proto::FromHub;
 use serde_json::Value;
 
@@ -60,19 +60,21 @@ pub struct ApprovalView {
     pub waiting: usize,
 }
 
-/// The task under way, as the panel shows it: its tool calls as the one tracker every plane uses
+/// A task under way, as the panel shows it: its tool calls as the one tracker every plane uses
 /// works them out (decision D127).
 #[derive(Clone, Debug)]
 pub struct TaskView {
+    /// The pool's task it is, by its id in the ledger; None for the conversation's own run.
+    pub lane: Option<String>,
     pub task: String,
     pub started: Instant,
     flight: FlightTracker,
 }
 
 impl TaskView {
-    fn new(task: &str) -> Self {
+    fn new(lane: Option<&str>, task: &str) -> Self {
         let flight = FlightTracker::new(FlightMeta::new(Plane::Worker, ""), Keeping::CurrentReply);
-        TaskView { task: task.to_string(), started: Instant::now(), flight }
+        TaskView { lane: lane.map(str::to_string), task: task.to_string(), started: Instant::now(), flight }
     }
 
     /// Its newest tool calls, oldest first.
@@ -83,7 +85,8 @@ impl TaskView {
 
     /// A few lines for `/task`.
     pub fn describe(&self) -> String {
-        let mut text = format!("Running for {} s: {}", self.started.elapsed().as_secs(), self.task);
+        let id = self.lane.as_ref().map(|lane| format!("{lane} · ")).unwrap_or_default();
+        let mut text = format!("{id}running for {} s: {}", self.started.elapsed().as_secs(), self.task);
         for tool in self.tools() {
             text.push_str(&format!("\n- {} {} ({})", tool.name, tool.summary, tool.state.as_str()));
         }
@@ -102,7 +105,10 @@ pub struct App {
     pub input: Input,
     /// Lines scrolled up from the bottom of the conversation; 0 follows new output.
     pub scroll: usize,
+    /// The conversation's own run.
     pub task: Option<TaskView>,
+    /// The pool's tasks at work, whoever started them, in the order they began (decision D136).
+    pub lanes: Vec<TaskView>,
     pub activity: VecDeque<String>,
     /// The oldest question waiting.
     pub approval: Option<ApprovalView>,
@@ -118,27 +124,58 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(agent_name: &str, chat_model: Option<String>, worker_model: &str, show_thinking: bool) -> Self {
-        let chat_mode = chat_model.is_some();
-        App {
-            agent_name: agent_name.to_string(),
-            chat_model,
-            worker_model: worker_model.to_string(),
-            focus: None,
+    /// The screen of a thread as the hub greeted: its models, and what works already.
+    pub fn new(hello: &Hello, show_thinking: bool) -> Self {
+        let mut app = App {
+            agent_name: hello.agent().to_string(),
+            chat_model: hello.chat.clone(),
+            worker_model: hello.model().to_string(),
+            focus: crate::client::focus_label(hello),
             show_thinking,
             entries: Vec::new(),
             input: Input::default(),
             scroll: 0,
             task: None,
+            lanes: Vec::new(),
             activity: VecDeque::new(),
             hint: None,
             approval: None,
             quit: false,
             out: Vec::new(),
-            conversation: Conversation::new(chat_mode, false),
+            conversation: Conversation::new(hello),
             open_chat: None,
             open_worker: None,
+        };
+        app.show_lanes();
+        if hello.own_run() {
+            let name = hello.tasks.iter().find(|task| !task.beside && task.state == "running");
+            app.task = Some(TaskView::new(None, name.map_or("", |task| &task.goal)));
         }
+        app
+    }
+
+    /// The tasks under way: the conversation's own run, then the pool's.
+    pub fn tasks(&self) -> impl Iterator<Item = &TaskView> {
+        self.task.iter().chain(&self.lanes)
+    }
+
+    /// The pool's tasks shown are those the conversation knows to work.
+    fn show_lanes(&mut self) {
+        let mut shown = std::mem::take(&mut self.lanes);
+        self.lanes = self
+            .conversation
+            .lanes()
+            .map(|lane| match shown.iter().position(|view| view.lane.as_ref() == Some(&lane.id)) {
+                Some(at) => shown.remove(at),
+                None => TaskView::new(Some(&lane.id), &lane.task),
+            })
+            .collect();
+    }
+
+    /// What works, for `/task`.
+    pub fn describe(&self) -> String {
+        let tasks: Vec<String> = self.tasks().map(TaskView::describe).collect();
+        if tasks.is_empty() { "No task is running.".into() } else { tasks.join("\n") }
     }
 
     pub fn chat_mode(&self) -> bool {
@@ -150,7 +187,7 @@ impl App {
         !self.conversation.idle() || self.task.is_some()
     }
 
-    /// Chat is answering.
+    /// Something sent from here has not been answered.
     pub fn replying(&self) -> bool {
         self.conversation.replying()
     }
@@ -164,8 +201,8 @@ impl App {
     #[cfg(test)]
     pub fn sent(&mut self, text: &str) {
         self.user(text);
-        self.conversation.sent(text);
-        self.hint = None;
+        self.send(crate::client::message(&crate::client::new_id(), text));
+        self.out.clear();
     }
 
     /// A command on its way to the thread: an answer takes its question off the screen at once.
@@ -227,13 +264,20 @@ impl App {
     pub fn on_record(&mut self, record: &HubRecord) {
         let observed = self.conversation.observe(record);
         self.show_oldest();
-        // A task working beside the main one: said when it starts and when it ends, with its
-        // answer when nobody reviews it first; its steps would only interleave with the main
-        // task's in the one conversation drawn here.
+        self.show_lanes();
+        // A task of the pool: said when it starts and when it ends, with its answer when nobody
+        // reviews it first. Its steps are the task panel's; in the one conversation drawn here
+        // those of several would only interleave.
         if let Some(lane) = &record.lane {
             match &record.body {
                 FromHub::TaskStarted { task, .. } => {
-                    self.notice(Level::Info, format!("Task {lane} started beside: {}", one_line(task, 160)));
+                    self.notice(Level::Info, format!("Task {lane} started: {}", one_line(task, 160)));
+                }
+                FromHub::Event(RunEvent::Agent(event)) => {
+                    if let Some(view) = self.lanes.iter_mut().find(|view| view.lane.as_ref() == Some(lane)) {
+                        view.flight.observe(event);
+                    }
+                    self.act_of(event, &format!("{lane} "));
                 }
                 FromHub::AgentSettled(settled) => {
                     let review = if settled.under_review() { ", under review" } else { "" };
@@ -267,14 +311,14 @@ impl App {
                     self.notice(Level::Success, answer.trim().to_string());
                 }
             }
-            FromHub::Event(nypi_hub::records::RunEvent::Agent(AgentEvent::AgentStart)) if !record.is_chat() => {
+            FromHub::Event(RunEvent::Agent(AgentEvent::AgentStart)) if !record.is_chat() => {
                 if self.task.is_none() {
-                    self.task = Some(TaskView::new(self.conversation.last_said()));
+                    self.task = Some(TaskView::new(None, self.conversation.last_said()));
                 }
                 self.on_event(record);
             }
             FromHub::TaskStarted { task, .. } => {
-                self.task = Some(TaskView::new(task));
+                self.task = Some(TaskView::new(None, task));
                 self.notice(Level::Info, format!("Task started: {}", one_line(task, 200)));
                 self.act(format!("→ worker: {}", one_line(task, 60)));
             }
@@ -396,12 +440,17 @@ impl App {
         if let Some(task) = &mut self.task {
             task.flight.observe(event);
         }
+        self.act_of(event, "");
+    }
+
+    /// A tool call in the activity panel, after whose it is.
+    fn act_of(&mut self, event: &AgentEvent, whose: &str) {
         match event {
-            AgentEvent::ToolExecutionStart { tool_name, .. } => self.act(format!("{tool_name} started")),
+            AgentEvent::ToolExecutionStart { tool_name, .. } => self.act(format!("{whose}{tool_name} started")),
             AgentEvent::ToolExecutionEnd { tool_name, output, duration_ms, .. } => {
                 let result = if output.is_error { "failed" } else { "ok" };
                 let took = duration_ms.map(|ms| format!(" {ms} ms")).unwrap_or_default();
-                self.act(format!("{tool_name} {result}{took}"));
+                self.act(format!("{whose}{tool_name} {result}{took}"));
             }
             _ => {}
         }
@@ -538,6 +587,10 @@ mod tests {
         }
     }
 
+    fn app(chat: Option<&str>) -> App {
+        App::new(&Hello { chat: chat.map(str::to_string), ..Hello::default() }, false)
+    }
+
     fn delta(text: &str, module: Option<&str>) -> Value {
         json!({ "type": "message_update", "module": module, "event": { "type": "text_delta", "index": 0, "delta": text } })
     }
@@ -550,7 +603,7 @@ mod tests {
     /// A join request is shown with how to answer it, and its end is said (decision D132).
     #[test]
     fn join_requests_are_shown_and_their_end_said() {
-        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
+        let mut app = app(Some("fast"));
         app.take(&json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini",
                           "code": "123456", "text": "mini asks to join" }));
         assert!(
@@ -565,7 +618,7 @@ mod tests {
 
     #[test]
     fn chat_and_worker_stream_into_separate_entries() {
-        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
+        let mut app = app(Some("fast"));
         app.sent("count the files");
         app.take(&json!({ "type": "user_said", "text": "count the files" }));
         app.take(&delta("On ", Some("chat")));
@@ -603,7 +656,7 @@ mod tests {
     /// set aside for the user's message leaves no half-written bubble (decision D101).
     #[test]
     fn a_streamed_background_reply_shows_once_and_a_cancelled_one_goes() {
-        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
+        let mut app = app(Some("fast"));
         app.take(&delta("The backup ", Some("chat")));
         app.take(&delta("ran.", Some("chat")));
         app.take(&end(Some("chat")));
@@ -622,7 +675,7 @@ mod tests {
 
     #[test]
     fn without_chat_the_worker_speaks_as_lucia_and_others_words_are_shown() {
-        let mut app = App::new("Lucia", None, "strong", false);
+        let mut app = app(None);
         let from_the_phone = Message::user_text("from the phone");
         app.take(&json!({ "type": "message_end", "message": from_the_phone }));
         app.take(&json!({ "type": "agent_start" }));
@@ -634,7 +687,7 @@ mod tests {
 
     #[test]
     fn questions_wait_in_order_and_go_when_anybody_answers() {
-        let mut app = App::new("Lucia", None, "strong", false);
+        let mut app = app(None);
         for id in ["approval-1", "approval-2"] {
             app.take(&json!({ "type": "approval_request", "id": id, "tool": "bash", "summary": "git push", "reason": "remote" }));
         }
@@ -656,7 +709,7 @@ mod tests {
     /// and only the question's own close takes it away.
     #[test]
     fn a_run_settling_leaves_a_question_another_task_asked() {
-        let mut app = App::new("Lucia", None, "strong", true);
+        let mut app = app(None);
         app.take(&json!({ "type": "approval_request", "id": "beside-1", "tool": "bash", "summary": "git push", "reason": "remote" }));
         app.take(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "main run done" } }));
         assert_eq!(
@@ -672,14 +725,14 @@ mod tests {
     /// reviews it.
     #[test]
     fn a_report_under_review_is_awaited_and_a_beside_answer_is_shown() {
-        let mut app = App::new("Lucia", Some("fast".into()), "strong", false);
-        app.take(&json!({ "type": "task_started", "task": "count the files" }));
-        app.take(&json!({ "type": "agent_settled", "review": "pending", "key": "t1", "task": "t-1",
+        let mut app = app(Some("fast"));
+        app.take(&json!({ "type": "task_started", "task": "count the files", "lane": "t-1" }));
+        app.take(&json!({ "type": "agent_settled", "lane": "t-1", "review": "pending", "key": "t-1", "task": "t-1",
                          "status": { "kind": "done", "text": "counted" }, "answer": "42 files" }));
         assert!(app.busy(), "the result is still to come");
         assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text.contains("under review")));
         assert!(!app.entries.iter().any(|entry| matches!(entry, Entry::Notice { text, .. } if text == "42 files")));
-        app.take(&json!({ "type": "task_reviewed", "key": "t1", "task": "t-1", "accepted": true, "said": false }));
+        app.take(&json!({ "type": "task_reviewed", "key": "t-1", "task": "t-1", "accepted": true, "said": false }));
         app.take(&json!({ "type": "task_report", "answer": "42 files", "task": "t-1" }));
         assert!(!app.busy());
         assert!(

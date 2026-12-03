@@ -459,7 +459,7 @@ async fn a_review_that_fails_is_held_and_run_again() {
     let (mut failed, mut reviewed, mut told) = (None, None, None);
     while reviewed.is_none() || told.is_none() {
         match next(&mut events).await {
-            ModuleEvent::ActivationFinished { decision } if decision.disposition == "error" => {
+            ModuleEvent::ActivationFinished { decision, .. } if decision.disposition == "error" => {
                 assert!(reviewed.is_none(), "no verdict before the review ran again");
                 assert!(decision.summary.contains("unknown field in the schema"), "{}", decision.summary);
                 assert_eq!(chat.pool().views().len(), 1, "the task is still the pool's");
@@ -1085,6 +1085,50 @@ async fn an_urgent_user_signal_interrupts_a_running_user_activation_and_runs_fir
     assert!(story.iter().any(|e| matches!(e, ActivationEvent::Resumed { delta_summary, .. } if delta_summary.contains("stopped per user request"))));
 }
 
+/// A request of the user's that joins the activation under way is told to be over, with the trace
+/// it goes on in (decision D136): whoever asked follows that one from here, and nothing else will
+/// carry the trace they know.
+#[tokio::test]
+async fn a_request_that_joins_names_the_trace_it_goes_on_in() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (started, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let principal_model = FauxProvider::answering({
+        let (started, gate) = (started.clone(), gate.clone());
+        move |ctx| {
+            if tool_results(ctx) > 0 || last_said(ctx).contains("And the wind") {
+                return Some(FauxResponse::text("Both noted."));
+            }
+            started.notify_one();
+            Some(FauxResponse {
+                steps: vec![
+                    FauxStep::Hold(gate.clone()),
+                    FauxStep::ToolCall {
+                        id: "g1".into(),
+                        name: "goals".into(),
+                        arguments: json!({ "action": "list" }),
+                    },
+                ],
+                stop_reason: StopReason::ToolUse,
+                error: None,
+            })
+        }
+    });
+    let runtime = runtime(home.path(), work.path());
+    let (chat, mut events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let first = chat.principal().wake(signal("What is the weather?", None).with_trace("turn-1"));
+    tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+    let second = chat.principal().wake(signal("And the wind?", None).with_trace("turn-2"));
+    let mut finished = Vec::new();
+    while finished.len() < 2 {
+        if let ModuleEvent::ActivationFinished { decision, .. } = next(&mut events).await {
+            gate.notify_one();
+            finished.push((decision.activation_id, decision.trace_id, decision.joined_trace));
+        }
+    }
+    let trace = |trace: &str| Some(trace.to_string());
+    assert_eq!(finished, [(second, trace("turn-2"), trace("turn-1")), (first, trace("turn-1"), None)]);
+}
+
 /// A batch review that sent one task back and then failed (decision D131): the task sent back
 /// is the next round's, and the one it had not handled yet is not taken as accepted; it is
 /// reviewed again, and only that review lets it go, with the user told.
@@ -1146,7 +1190,7 @@ async fn a_batch_review_that_fails_after_sending_one_back_reviews_the_rest_again
     });
     let mut verdicts: Vec<(String, bool, bool, u32)> = Vec::new();
     while verdicts.iter().filter(|(_, accepted, _, _)| *accepted).count() < 2 {
-        if let ModuleEvent::Reviewed { task, accepted, said, round } = next(&mut events).await {
+        if let ModuleEvent::Reviewed { task, accepted, said, round, .. } = next(&mut events).await {
             verdicts.push((task, accepted, said, round));
         }
     }
@@ -1193,7 +1237,7 @@ async fn a_settlement_dropped_from_a_full_queue_is_let_go_and_told() {
     let (mut reviewed, mut told) = (None, None);
     while reviewed.is_none() || told.is_none() {
         match next(&mut events).await {
-            ModuleEvent::Reviewed { task, accepted, said, round } => {
+            ModuleEvent::Reviewed { task, accepted, said, round, .. } => {
                 assert_eq!(task, started.task.0);
                 reviewed = Some((accepted, said, round));
             }

@@ -43,6 +43,10 @@ pub struct Decision {
     /// The causal trace the activation was of (decision D121); None in lines written before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
+    /// For a request of the user's that joined an activation under way (decision D136): the trace
+    /// of that activation, which carries it from there. Only told, never journaled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_trace: Option<String>,
 }
 
 /// `stores/decisions.jsonl`: what the Principal decided, in order. Read through a fold shared

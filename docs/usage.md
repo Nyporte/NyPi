@@ -393,7 +393,7 @@ End a line with `\` to continue the message on the next line.
 ### Full-screen UI
 
 `nypi --tui`, or `"tui": true` in settings, opens a full-screen interface: the conversation on the left, a panel on
-the right with the running task (time, instruction, last tool calls), recent activity, and any approval waiting,
+the right with the running tasks (time, instruction, last tool calls), recent activity, and any approval waiting,
 and the message editor at the bottom. It works with or without chat mode and with or without the hub (with it,
 Ctrl-D leaves her running), and falls back to line mode when stdout is not a terminal or stdin is piped. Under the
 editor it shows what Lucia remembers for the message you are typing.
@@ -405,7 +405,7 @@ editor it shows what Lucia remembers for the message you are typing.
 | ↑ / ↓ | previous / next sent message |
 | PgUp / PgDn | scroll the conversation (PgDn back to the bottom follows new output) |
 | Esc, Ctrl-U | clear the editor; Ctrl-W deletes a word |
-| Ctrl-C | abort the running work; quit when idle |
+| Ctrl-C | abort the running work, every task of it; quit when idle |
 | Ctrl-D | quit (empty editor) |
 
 When an approval is waiting, the editor asks: `y` approves, Enter denies, other text denies with that reason.
@@ -444,7 +444,7 @@ chat's answer when she answers herself, and the worker's report when she hands t
   aside, with what it has done so far, handles yours, and goes back to it knowing what it decided for you.
 - While a task runs, keep talking: corrections go into the running task, and "stop" cancels it. A separate request
   starts a task of its own beside it, up to `tasks.maxConcurrent` (4) at once; its lines are marked with its task.
-  `/task` shows what is running; `/abort` or Ctrl-C cancels the conversation's task.
+  `/task` shows what is running; `/abort` or Ctrl-C stops all of it, what the Principal started too.
 - **You hear a checked result, not a raw report.** The Principal gives a task as a brief: what to do, what counts
   as done, and where to stop. When the task settles, it reads the report against that brief first. If it holds,
   chat tells you the result in a few sentences (the full report is in the task's record and on the board). If it
@@ -567,7 +567,7 @@ log. A code pairs one chat and is then replaced. Five wrong codes replace it and
 pairing closes until the hub restarts.
 
 In the chat, send tasks as normal messages. A message while Lucia is working goes into the task she is on, `/abort`
-stops her, and the other commands work once she is idle. What the chat receives:
+(or `/stop`) stops everything she works on, and the other commands work once she is idle. What the chat receives:
 
 - a task the chat started or spoke into: tool activity in compact batches, each reply, and how it ended. With chat in
   front, her reply appears as she writes it: one message, edited at most once a second, with `▍` at its end until it is
@@ -964,7 +964,8 @@ build passes", "every weekday at 8 summarize my inbox") and she sets a schedule.
 
 A notice shows in the open terminal and goes to your notification channels. A task runs in the folder it was set
 from, inside the hub (in that folder's conversation) or inside the terminal that is open, and its result
-reaches you as a notice. Schedules are checked while the hub runs or a terminal is open; anything missed fires
+reaches you as a notice. With chat mode on, the Principal takes it and chat tells you what came of it. A time the
+clock skips when it is set forward is the first minute after the gap. Schedules are checked while the hub runs or a terminal is open; anything missed fires
 once when one starts again. A task a terminal was running for a schedule is cut off when you close that terminal,
 and is taken up again as interrupted; with the hub that does not happen. To check with neither, run
 `nypi schedule tick` from launchd or cron: it carries out what fired and returns when it is done. Conditions fire once unless added with `--repeat`.

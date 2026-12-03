@@ -3,8 +3,11 @@
 //! notice stays open until a channel accepts it or a front end shows it, so a failed send, a
 //! missing channel, or a process that exits early cannot lose it: the supervisor sends it again,
 //! and the next front end the user opens shows what they missed. Only the harness writes the
-//! outbox; the Inspector guard keeps the agent's tools away from it.
+//! outbox; the Inspector guard keeps the agent's tools away from it. Notices the user heard of long
+//! ago are taken out once they make up most of a large file (`compact`, decision D136).
 
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -22,6 +25,11 @@ const RETRY_CAP_SECONDS: i64 = 3600;
 const RETRY_DAYS: i64 = 3;
 /// Failure texts are kept this long; they may quote a server's reply.
 const FAILURE_CHARS: usize = 200;
+/// An outbox smaller than this is never rewritten.
+const COMPACT_ABOVE_BYTES: u64 = 1024 * 1024;
+/// A notice the user heard of is kept this long after the last thing that happened to it: past the
+/// weeks the scorecard is asked for.
+const KEEP_DAYS: i64 = 180;
 
 /// One outbox line. A notice's state is the fold of its events in file order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +48,17 @@ pub enum OutboxEvent {
     Attempt { notice: String, at: String, delivered: Vec<String>, failed: Vec<String> },
     /// A front end showed it to the user.
     Seen { notice: String, at: String, by: String },
+}
+
+impl OutboxEvent {
+    /// The notice it is about, and when it happened.
+    fn of(&self) -> (&str, &str) {
+        match self {
+            OutboxEvent::Queued { notice, at, .. }
+            | OutboxEvent::Attempt { notice, at, .. }
+            | OutboxEvent::Seen { notice, at, .. } => (notice, at),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,11 +123,67 @@ pub struct Outbox {
 
 /// Every notice, oldest first, as the outbox's events leave them.
 #[derive(Default)]
-struct Notices(Vec<Notice>);
+struct Notices {
+    list: Vec<Notice>,
+    /// When the last thing happened to each, in step with `list`.
+    touched: Vec<String>,
+}
 
 impl crate::jsonl::LogFold for Notices {
     fn apply(&mut self, line: &str, _: u64) {
-        take_in(&mut self.0, line);
+        take_in(self, line);
+    }
+}
+
+impl Notices {
+    /// The ids `compact` may take out: heard of, and nothing happened to them for `KEEP_DAYS`. An
+    /// id two notices happen to share goes only when both may.
+    fn long_heard(&self, now: DateTime<Utc>) -> HashSet<String> {
+        let goes = |notice: &Notice, touched: &str| !notice.is_open() && age_seconds(touched, now) > KEEP_DAYS * 86_400;
+        let (go, stay): (Vec<_>, Vec<_>) =
+            self.list.iter().zip(&self.touched).partition(|(notice, touched)| goes(notice, touched));
+        let mut ids: HashSet<String> = go.into_iter().map(|(notice, _)| notice.id.clone()).collect();
+        for (notice, _) in stay {
+            ids.remove(&notice.id);
+        }
+        ids
+    }
+}
+
+/// An outbox just rewritten (`Outbox::compact`). Another process appends by opening the file by its
+/// name, with no lock shared with this one, so one that had it open at the rename writes its line
+/// into the file that was replaced. That file is kept open here, and what arrives in it is put into
+/// the new one: by `catch_up`, and once more when this is dropped. Keep it for a moment first.
+pub struct Compacted {
+    path: PathBuf,
+    replaced: std::fs::File,
+    /// What of the replaced file the new one accounts for.
+    taken_to: u64,
+    /// How many notices were taken out.
+    pub dropped: usize,
+    /// No other process rewrites the outbox until this one is done with it.
+    _round: nypi_vault::round_lock::RoundLock,
+}
+
+impl Compacted {
+    /// Put what was appended to the replaced file since into the outbox. Returns how many lines.
+    pub fn catch_up(&mut self) -> std::io::Result<usize> {
+        let mut late = Vec::new();
+        self.replaced.seek(SeekFrom::Start(self.taken_to))?;
+        self.replaced.read_to_end(&mut late)?;
+        // A line still being written waits for the next look.
+        let whole = late.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+        let events: Vec<serde_json::Value> =
+            late[..whole].split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect();
+        crate::jsonl::append_all(&self.path, &events)?;
+        self.taken_to += whole as u64;
+        Ok(events.len())
+    }
+}
+
+impl Drop for Compacted {
+    fn drop(&mut self) {
+        let _ = self.catch_up();
     }
 }
 
@@ -157,7 +232,7 @@ impl Outbox {
     /// Look at every notice, oldest first, without copying them. Only what was appended to the
     /// log since the last look is read. Unreadable lines (a crash mid-write) are skipped.
     fn read<R>(&self, look: impl FnOnce(&[Notice]) -> R) -> R {
-        self.notices.read(|notices| look(&notices.0))
+        self.notices.read(|notices| look(&notices.list))
     }
 
     /// Every notice, oldest first.
@@ -169,27 +244,80 @@ impl Outbox {
     pub fn open(&self) -> Vec<Notice> {
         self.read(|notices| notices.iter().filter(|notice| notice.is_open()).cloned().collect())
     }
+
+    /// Take out the notices the user heard of long ago, when the file is large and they are at least
+    /// half of it, so what a rewrite costs is paid for by as many notices added since the last one.
+    /// What is kept stays line for line: every open notice, however old, every recent one, and
+    /// lines this version cannot read. The new file is written whole and renamed under the log's
+    /// write lock, so a crash leaves one or the other; `lock` keeps other processes from rewriting
+    /// it at once. None when there was nothing to do, or another process is at it.
+    pub fn compact(&self, now: DateTime<Utc>, lock: &Path) -> std::io::Result<Option<Compacted>> {
+        self.compact_above(COMPACT_ABOVE_BYTES, now, lock)
+    }
+
+    fn compact_above(&self, bytes: u64, now: DateTime<Utc>, lock: &Path) -> std::io::Result<Option<Compacted>> {
+        // One look at its size is all a small outbox costs.
+        if std::fs::metadata(&self.path).map_or(0, |meta| meta.len()) <= bytes {
+            return Ok(None);
+        }
+        let worth_it = |notices: &Notices| {
+            let goes = notices.long_heard(now);
+            (!goes.is_empty() && goes.len() * 2 >= notices.list.len()).then_some(goes)
+        };
+        if self.notices.read(|notices| worth_it(notices).is_none()) {
+            return Ok(None);
+        }
+        let Some(round) = nypi_vault::round_lock::RoundLock::try_take(lock) else { return Ok(None) };
+        let rewritten = nypi_vault::atomic::update(&self.path, true, |before| {
+            // Opened before it is replaced: its late lines are read from this handle.
+            let replaced = std::fs::File::open(&self.path)?;
+            let before = before.unwrap_or_default();
+            let whole = before.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+            let lines = || before[..whole].split_inclusive(|byte| *byte == b'\n');
+            // Judged again from what is in the file now: another process may have rewritten it.
+            let mut notices = Notices::default();
+            lines().for_each(|line| take_in(&mut notices, &String::from_utf8_lossy(line)));
+            let Some(goes) = worth_it(&notices) else { return Ok((None, None)) };
+            let kept = lines().filter(|line| {
+                serde_json::from_slice::<OutboxEvent>(line).map_or(true, |event| !goes.contains(event.of().0))
+            });
+            Ok((Some(kept.flatten().copied().collect()), Some((replaced, whole as u64, goes.len()))))
+        })?;
+        let Some((replaced, taken_to, dropped)) = rewritten else { return Ok(None) };
+        let mut compacted = Compacted { path: self.path.clone(), replaced, taken_to, dropped, _round: round };
+        compacted.catch_up()?;
+        Ok(Some(compacted))
+    }
 }
 
 /// Take one line of the log into the fold.
-fn take_in(notices: &mut Vec<Notice>, line: &str) {
+fn take_in(notices: &mut Notices, line: &str) {
     let Ok(event) = serde_json::from_str::<OutboxEvent>(line) else { return };
+    let (id, at) = event.of();
+    if !matches!(event, OutboxEvent::Queued { .. })
+        && let Some(index) = notices.list.iter().rposition(|notice| notice.id == id)
+    {
+        notices.touched[index] = at.to_string();
+    }
     match event {
-        OutboxEvent::Queued { notice, at, level, source, text, task } => notices.push(Notice {
-            id: notice,
-            at,
-            level,
-            source,
-            text,
-            task,
-            delivered: Vec::new(),
-            failed: Vec::new(),
-            attempts: 0,
-            last_attempt: None,
-            seen_by: None,
-        }),
+        OutboxEvent::Queued { notice, at, level, source, text, task } => {
+            notices.touched.push(at.clone());
+            notices.list.push(Notice {
+                id: notice,
+                at,
+                level,
+                source,
+                text,
+                task,
+                delivered: Vec::new(),
+                failed: Vec::new(),
+                attempts: 0,
+                last_attempt: None,
+                seen_by: None,
+            })
+        }
         OutboxEvent::Attempt { notice, at, delivered, failed } => {
-            if let Some(found) = notices.iter_mut().rev().find(|n| n.id == notice) {
+            if let Some(found) = notices.list.iter_mut().rev().find(|n| n.id == notice) {
                 found.attempts += 1;
                 found.last_attempt = Some(at);
                 for channel in delivered {
@@ -201,7 +329,7 @@ fn take_in(notices: &mut Vec<Notice>, line: &str) {
             }
         }
         OutboxEvent::Seen { notice, by, .. } => {
-            if let Some(found) = notices.iter_mut().rev().find(|n| n.id == notice) {
+            if let Some(found) = notices.list.iter_mut().rev().find(|n| n.id == notice) {
                 found.seen_by.get_or_insert(by);
             }
         }
@@ -262,6 +390,106 @@ mod tests {
         let notice = outbox.open().remove(0);
         assert!(!notice.retry_due(now + chrono::Duration::days(1)), "sending stops after the limit");
         assert!(notice.is_open(), "but it stays open for the next front end to show");
+    }
+
+    /// A queued line, and one that says a channel took it, as of `days` ago.
+    fn lines(id: &str, days: i64, heard: bool) -> String {
+        let at = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let notice = id.to_string();
+        let queued = OutboxEvent::Queued {
+            notice: notice.clone(),
+            at: at.clone(),
+            level: AlertLevel::Notice,
+            source: "run".into(),
+            text: format!("报告 {id}"),
+            task: None,
+        };
+        let sent = OutboxEvent::Attempt { notice, at, delivered: vec!["desktop".into()], failed: vec![] };
+        let mut text = serde_json::to_string(&queued).unwrap() + "\n";
+        if heard {
+            text += &(serde_json::to_string(&sent).unwrap() + "\n");
+        }
+        text
+    }
+
+    fn ids(outbox: &Outbox) -> Vec<String> {
+        outbox.load().into_iter().map(|notice| notice.id).collect()
+    }
+
+    /// Decision D136: what the user heard of long ago goes; an open notice, a recent one, one shown
+    /// to them only lately, and a line of another version stay as they were.
+    #[test]
+    fn compaction_takes_out_only_what_was_heard_of_long_ago() {
+        let (dir, outbox) = outbox();
+        let lock = dir.path().join("run/outbox.lock");
+        let old: String = (0..6).map(|n| lines(&format!("n-old{n}"), 200 + n, true)).collect();
+        let kept = lines("n-open", 400, false) + "{\"event\":\"later\",\"x\":1}\n" + &lines("n-new", 3, true);
+        std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
+        std::fs::write(outbox.path(), format!("{old}{kept}{}", lines("n-late", 300, false))).unwrap();
+        outbox.mark_seen("n-late", "terminal").unwrap();
+        let late_seen = outbox.load().pop().unwrap();
+
+        assert!(outbox.compact(Utc::now(), &lock).unwrap().is_none(), "a small outbox is left alone");
+        assert!(outbox.compact_above(0, Utc::now() - chrono::Duration::days(100), &lock).unwrap().is_none());
+        assert_eq!(ids(&outbox).len(), 9);
+
+        let compacted = outbox.compact_above(0, Utc::now(), &lock).unwrap().expect("most of it is old");
+        assert_eq!(compacted.dropped, 6);
+        assert!(outbox.compact_above(0, Utc::now(), &lock).unwrap().is_none(), "nothing more to take out");
+        drop(compacted);
+        assert_eq!(ids(&outbox), ["n-open", "n-new", "n-late"]);
+        assert_eq!(outbox.open()[0].id, "n-open");
+        assert_eq!(outbox.load()[2].seen_by, late_seen.seen_by);
+        assert!(std::fs::read_to_string(outbox.path()).unwrap().starts_with(&kept), "kept line for line");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(outbox.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(outbox.path().parent().unwrap()).unwrap().count(), 1, "no draft is left");
+        // Ids stay distinct, and the outbox goes on as before.
+        let added = outbox.queue(AlertLevel::Notice, "run", "after", None).unwrap();
+        assert_eq!(ids(&outbox), ["n-open", "n-new", "n-late", added.as_str()]);
+    }
+
+    /// Another process that had the file open when it was replaced loses nothing.
+    #[test]
+    fn a_line_written_to_the_replaced_file_reaches_the_new_one() {
+        use std::io::Write;
+        let (dir, outbox) = outbox();
+        let lock = dir.path().join("run/outbox.lock");
+        std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
+        std::fs::write(outbox.path(), lines("n-old", 300, true)).unwrap();
+        let mut theirs = std::fs::OpenOptions::new().append(true).open(outbox.path()).unwrap();
+
+        let mut compacted = outbox.compact_above(0, Utc::now(), &lock).unwrap().unwrap();
+        assert!(ids(&outbox).is_empty());
+        theirs.write_all(lines("n-first", 0, false).as_bytes()).unwrap();
+        assert_eq!(compacted.catch_up().unwrap(), 1);
+        assert_eq!(compacted.catch_up().unwrap(), 0, "each line once");
+        let half = lines("n-second", 0, false);
+        theirs.write_all(&half.as_bytes()[..20]).unwrap();
+        assert_eq!(compacted.catch_up().unwrap(), 0, "half a line waits");
+        theirs.write_all(&half.as_bytes()[20..]).unwrap();
+        drop(compacted);
+        assert_eq!(ids(&outbox), ["n-first", "n-second"]);
+        assert_eq!(outbox.open().len(), 2);
+    }
+
+    /// Notices queued from other threads while the outbox is rewritten are all there after it.
+    #[test]
+    fn notices_queued_while_it_is_rewritten_are_kept() {
+        let (dir, outbox) = outbox();
+        let lock = dir.path().join("run/outbox.lock");
+        std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
+        let old: String = (0..200).map(|n| lines(&format!("n-old{n}"), 300, true)).collect();
+        std::fs::write(outbox.path(), old).unwrap();
+        let path = outbox.path().to_path_buf();
+        let queued = std::thread::spawn(move || {
+            let outbox = Outbox::new(path);
+            (0..40).map(|_| outbox.queue(AlertLevel::Notice, "run", "x", None).unwrap()).collect::<Vec<_>>()
+        });
+        let compacted = outbox.compact_above(0, Utc::now(), &lock).unwrap();
+        let queued = queued.join().unwrap();
+        assert_eq!(compacted.expect("most of it is old").dropped, 200);
+        assert_eq!(ids(&outbox), queued);
     }
 
     #[test]

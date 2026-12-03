@@ -52,7 +52,7 @@ flowchart LR
     VT --> MESH
     MESH --> HB
     HP --> HB
-    HP --> BD
+    HP --> CLI
     BP --> BD
     BP --> BUI
     BUI -. "build-board.sh 静态内嵌" .-> CLI
@@ -66,11 +66,11 @@ flowchart LR
 | **nypi-node-proto** / **nypi-node** | Hub 与设备节点之间的调用协议（`Call` / `Cancel` / `Output` / `Finished` / `Refused`）及单设备工具表、本地门禁、断网租约续传日志 `journal.rs` | `crates/nypi-node/src/link.rs` |
 | **nypi-mesh** | 零模型的多设备组网与状态复制层（D130），只依赖 `nypi-vault` 与 `nypi-node`，不依赖 `nypi-ai`/`nypi-agent`/`nypi-core`：本机身份 `instance.rs`、双向 TLS 1.3 确认码准入与链路 `pairing.rs`、直连优先选路 `reach.rs`、直连地址与端口映射 `direct.rs`、局域网发现 `mdns.rs`、WebSocket 传输 `ws.rs`、中继 `relay.rs`、Hub 状态差量复制与热备提升 `state.rs` / `standby.rs`、属主专用套接字 `owner_socket.rs`；所需设置由 Hub 以 `MeshSettings` / `RelayConfig` 传入（`nypi_hub::mesh`），自身不读设置文件，也不带 HTTP 客户端库（D131：UPnP 走普通 TCP） | `crates/nypi-mesh/src/lib.rs` |
 | **nypi-core** | 核心智能体引擎：`Chat` / `Principal`（`principal/`） / `TaskPool` 三平面、四层上下文组装 `briefing.rs`、证据核验 `evidence.rs`、长期项目 `campaign.rs`、跨端场所 `place.rs`、安全监管 `inspector/` / `sandbox.rs`、MCP 客户端、专家委派 `specialist.rs`、反思与画像 | `crates/nypi-core/src/lib.rs` |
-| **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes/`（注册表 `mod.rs`、单条节点链路 `link.rs`、经设备当前链路收发的调用/取消/询问/更新 `routing.rs`、ACP 会话与 Fabric 转发 `acp.rs`）、机器与浏览器接入的网络接线 `daemon/network.rs` 及交给 `nypi-mesh` 的设置 `mesh.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度；`nypi-hub-proto` 定义 Hub 发出的全部类型化记录（D128），进程内按类型匹配、出站时只序列化一次 | `crates/nypi-hub/src/lib.rs` |
+| **nypi-hub-proto** / **nypi-hub** | 常驻中枢：全局唯一主对话 `PrimaryStream`、统一协议外壳 `shell/`（同一循环处理命令解析、响应、审批、提醒、草稿、加入应答与斜杠命令；`Planes` 之后为单 worker 的 `worker_only.rs` 或三平面的 `three_planes.rs`，`rpc.rs` 是它的 stdio，D123）、设备注册表 `nodes/`（注册表 `mod.rs`、单条节点链路 `link.rs`、经设备当前链路收发的调用/取消/询问/更新 `routing.rs`、ACP 会话与 Fabric 转发 `acp.rs`）、机器与浏览器接入的网络接线 `daemon/network.rs` 及交给 `nypi-mesh` 的设置 `mesh.rs`、统一渠道 `channels/`（Telegram 与入站 Webhook）、后台定时器与看门狗调度；`nypi-hub-proto` 定义 Hub 发出的全部类型化记录（D128），进程内按类型匹配、出站时只序列化一次，并以 `ExchangeTracker` 按 `trace_id` 跟踪每次请求直到结束（D136）；只被 `nypi-hub` 与 `nypi-cli` 直接使用 | `crates/nypi-hub/src/lib.rs` |
 | **nypi-board** | Web 看板服务（D122 独立库、D127 随 Hub 同进程托管于独立 Tokio Runtime，无 Hub 时仍可独立运行只读/设置恢复模式）：HTTP 接口、实时流（SSE）、增量对话与轨迹推送（`LiveEvent::ChatTurns` / `Traces`）、用户操作；通过 `nypi_hub::board_host::HostedBoard` / `Voice` 直连主对话与公网浏览器，页面静态文件与 supervisor 存活探测由 `nypi-cli` 以 `Host` 注入 | `crates/nypi-board/src/lib.rs` |
 | **nypi-board-proto** / **nypi-board-ui** | Web 看板的前后端通信结构（Rust，仅 serde）与 React + TypeScript 单页应用（Vite 构建，非 Cargo 包，D107；`src/api/generated.ts` 由 `cargo test -p nypi-board-proto` 从 Rust 类型生成并检查漂移，黄金样例 `contract/golden.json` 由 Rust、`tsc`/vitest 与 NyPi.app 的 Swift 检查共同校验，D123） | `crates/nypi-board-ui/src/main.tsx` |
 | **nypi-eval** | 离线沙盒评测框架：内置本地故障注入 HTTP 服务器 `FaultServer`，客观检查磁盘与请求结果，支持单层 Worker 与 `--three-planes` 三层全链路评测 | `crates/nypi-eval/src/lib.rs` |
-| **nypi-cli** | 最终生成单一 `nypi` 二进制文件：包含行终端、Ratatui 全屏 `--tui`、后台守护 `supervisor` 及全部管理子命令；`nypi board` 运行 `nypi-board`，并通过 `build.rs` 内嵌页面文件交给它 | `crates/nypi-cli/src/main.rs` |
+| **nypi-cli** | 最终生成单一 `nypi` 二进制文件：包含行终端、Ratatui 全屏 `--tui`、后台守护 `supervisor`（系统服务安装在 `supervisor/service_manager.rs`）及全部管理子命令（命令行定义 `cli.rs`、去向判定 `dispatch.rs`、Hub 管理命令 `admin.rs`，D136）；`nypi board` 运行 `nypi-board`，并通过 `build.rs` 内嵌页面文件交给它 | `crates/nypi-cli/src/main.rs` |
 
 ---
 
@@ -306,7 +306,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **记忆与 `bash`**：`memory` 的 `remember` / `update` 最多等嵌入 250 毫秒，超时先写入（可按词、标签、时间检索），嵌入稍后在后台补上；`bash` 只在输出增长时才上报进度。
 
 ### 2d. 提示词与模型集中配置、全量外置热更新与占位符校验（D106 / D108）
-- **全部提示词零硬编码、热更新并校验占位符**：模型读到的全部 46 份提示词均作为独立 Markdown 文件存放在 `crates/nypi-core/prompts/<名称>.md`，统一注册于 `prompt_book.rs`（包括 `chat`、`principal`、`worker` 三份主提示词——原 `core.md` 已更名为 `worker.md`——工人通用与工具规则、任务简报/工作区/项目计划/专家/段落导语、三平面间通信与 Principal 各触发开场白及审阅准则、入站 Webhook 归档任务、目标复盘、反思、用户画像、空闲思考及其笔记整理、旁观者、三段摘要提示词及全部宿主提醒）。用户版本存为 `~/.nypi/prompt/<名称>.md`，在每次使用处热读取，下一轮/下一次规划或任务即生效且不影响进行中的运行。保存与磁盘热加载都会严格校验必填 `{{...}}` 占位符是否齐全（缺失则在保存时拒收、磁盘手改缺项时安全回退内置文本并向 Inspector 告警），模板替换采用单遍扫描防止用户输入或工具输出中的字面 `{{...}}` 被二次展开；单份上限 128 KB，与内置一致即恢复默认。
+- **全部提示词零硬编码、热更新并校验占位符**：模型读到的全部 53 份提示词均作为独立 Markdown 文件存放在 `crates/nypi-core/prompts/<名称>.md`，统一注册于 `prompt_book.rs`（包括 `chat`、`principal`、`worker` 三份主提示词——原 `core.md` 已更名为 `worker.md`——工人通用与工具规则、任务简报/工作区/项目计划/专家/段落导语、三平面间通信与 Principal 各触发开场白及审阅准则、入站 Webhook 归档任务、目标复盘、反思、用户画像、空闲思考及其笔记整理、旁观者、三段摘要提示词及全部宿主提醒）。用户版本存为 `~/.nypi/prompt/<名称>.md`，在每次使用处热读取，下一轮/下一次规划或任务即生效且不影响进行中的运行。保存与磁盘热加载都会严格校验必填 `{{...}}` 占位符是否齐全（缺失则在保存时拒收、磁盘手改缺项时安全回退内置文本并向 Inspector 告警），模板替换采用单遍扫描防止用户输入或工具输出中的字面 `{{...}}` 被二次展开；单份上限 128 KB，与内置一致即恢复默认。
 - **全部模型一处可选**：`live_settings.rs` 跟踪 `settings.json` 中各模型槽位（`chat.model`、`principal.model`、`defaultModel`、`reflection.model`、`portrait.model`、`dmn.model`、`thinking.model`、`approval.guardian.model`）与各自的思考等级；文件变化（长度或修改时间）时才重读，写了一半的文件不算数。`Chat` 在下一轮、`Principal` 在下一次规划、工人在下一次运行或新任务、单次调用的旁路（画像等）在下一次调用时换用新模型，无需重启 Hub。进程启动后文件未改动的键不会覆盖 `--model` 等命令行选择；每个平面对同一次修改只采纳一次，之后用户用 `/model` 另选也不会被改回。未知模型会告警并保持原模型；开关 `Chat` 平面仍需重启。
 - **工作台 `Settings` 页（`/settings`）**：列出每个模型槽位（可选已有密钥的模型，也可显示无密钥的模型）与思考等级，以及每段提示词（可编辑、撤销、查看内置文本、恢复默认）。读写经 `/api/settings` 与 `setModel`、`setThinking`、`savePrompt`、`resetPrompt` 四个动作，只能改这些具名的键与文件。
 
@@ -385,7 +385,7 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **进程级表只留在用的条目**：按主目录或路径分的锁与连接改由 `shared::SharedByKey` 持有（弱引用，最后一个持有者释放即清除）：审计目录锁、文件编辑锁、打开的金库、看板连接。最后一个 `BoardLink` 释放时，排队的 `bye` 写出后连接关闭、后台任务退出、socket 移出表；无人持有的 JSONL 折叠在其目录消失时释放，超过 64 个按最近使用淘汰；预热的模型服务器 30 分钟未用即移除。其余 static 均为构建后不变的内容（正则、内置目录、发布公钥、探测结果）。每个主目录也只共用一个 `LiveScrubber`（`shared::live_scrubber(home)`），不再各处自建。
 
 ### 2q. 安全边界加固与在线正确性修复（D125，Wave 0）
-- **远端管理命令按解析后的命令判定**：`protocol::admin_allowed` 只是按词的初筛；真正的关口是 `nypi-cli` 的 `carried`：`hub_use` 对每个命令与子命令穷举分类，命令行不得带任何运行类旗标（`--no-session`、`--all`、`--model`、提示词……），`secrets set` 必须带上在节点上读取的值，绝不读取 Hub 的标准输入；错误经 `errln!` 输出。`specialists --no-session run`、`schedule --all tick` 这类夹带被拒绝（退出码 2）。
+- **远端管理命令按解析后的命令判定**：`protocol::admin_allowed` 只是按词的初筛；真正的关口是 `nypi-cli/src/admin.rs` 的 `carried`：`hub_use` 对每个命令与子命令穷举分类，命令行不得带任何运行类旗标（`--no-session`、`--all`、`--model`、提示词……），`secrets set` 必须带上在节点上读取的值，绝不读取 Hub 的标准输入；错误经 `errln!` 输出。`specialists --no-session run`、`schedule --all tick` 这类夹带被拒绝（退出码 2）。
 - **脱敏收口**：`Inspector::after_tool_call`（D129 起为 Inspector 的观察者 `ToolObserver::finished`）作为每次运行的第一个钩子，对每个工具结果（文本与 `details`）脱敏，`bash`、`read`、`mcp__*`、命令工具一视同仁；`AuditWriter::write` 与 `SessionStore`（`scrub_with`）写盘前脱敏；外部专家的进度、答案与 `runs/<id>.log` 流式脱敏（外部专家已于 D129 退役）；无凭证的 `http_request` 响应同样脱敏。记录在序列化之前按值脱敏（`scrub_value`/`scrub_json`、`Board::scrub`），含换行、引号、反斜杠的机密（如 PEM 私钥）不会因 JSON 转义而漏网，也不会把记录弄坏成 `null`。`memory`、`self_prompt`、`goals` 与 `http_request` 的 URL/请求体拒绝原始机密；`find_secret_hit` 检查每一处 "bearer"；Bedrock 的 AWS 密钥加入提供方凭证表（D126 起为 `auth::provider_env_vars`），不再传给子进程与编码代理。
 - **审批只按自己的 ID 关闭**：主 Worker 结束不再批量清空 Shell、泵、Telegram、终端与 TUI 中的待答审批，`Beside` 任务与后台专家的问题照常可答，只有 `Approval::Closed`（作答、超时或提问方停止）才关闭它。
 - **Principal 状态与迁移、更新**：`supervisor` 与 Hub 迁移都通过 `principal::saved_status` 读取（只认存活进程的活跃/挂起/排队激活）；迁移在目标回复 `Have` 之前不做任何改变；节点把进行中的 ACP 会话计入运行中（`acp:<id>`）；`supervisor` 后台异步检查更新、停止子进程 10 秒后 SIGKILL、`down` 按 PID 文件停掉看板与中继、刚启动的 Hub 宽限期内不跑兜底轮次；`NyPi.app` 在 `run/update-pending.json` 十分钟内不自启服务。
@@ -469,6 +469,15 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **知识库只读访问**：`Vault::open_existing` 绝不创建目录，列表统一用 `note_files`，工作区笔记一律经 `Vault::read`。
 - **看板服务**：读取失败按其本意作答（无法读取 500、不允许 400、不存在 404），损坏的 `settings.json` 绝不返回默认值而被“保存”覆盖，首页沿用上次读到的设置并在收件箱说明原因；`?limit=` 有上限；动作须来自看板自己的页面（`Sec-Fetch-Site` 或 `Origin`，NyPi.app 的原生请求两者皆无）；`acknowledged.json` 私有整写；连接由服务持有并随看板结束，未出示令牌的连接最多 64 个；系统图只读看板自己的主目录。
 - **页面、NyPi.app 与脚本**：旧地址保留查询参数（`/activity` 到原始事件），深链接不再被滚走，空链接显示为文字、`#片段` 留在页内、`[[路径|标签]]` 内的 `[tN]` 不被改写；快捷键不泄漏处理器且只响应自己的 id，`app.json` 以独占私有草稿加改名写入，通知回调不再同步等待主队列，网页视图不打开文件面板、非 http(s) 只允许 `about:blank`；pre-commit 钩子可处理任意文件名并按本机架构编译，安装脚本精确匹配自己的路径。
+
+### 2ab. 按因果链归属的记录、统一的请求跟踪与命令行/守护/设置模块化（D136，Wave 5D）
+- **记录自带 `trace_id`**：从命令的 `response` 到最后一句话，同一件工作的每条记录（`chat_settled`、`chat_failed`、`activation_queued`、`activation_finished`、`task_started`、`agent_settled`、`task_reviewed`、`task_report` 及各任务的事件）在信封上带同一个 `trace_id`，与 `module`、`lane` 并列；没有时报文与从前一致。`ChatSettled.working` 只表示这一条回复是否交给了 `Principal` 或承诺了查询，`ChatFailed.working` 只表示这一轮是否上交，与任务池里其他任务无关。
+- **一个 `ExchangeTracker`**：`nypi-hub-proto` 中的纯状态机取代了泵、Telegram、终端与 `nypi send` 各自的四套判断：一条记录属于哪次请求、哪次请求随之结束，都由它回答。定时或后台任务不再提前结束 `nypi send`、抢占 Telegram 或算错并行请求；旧 Hub 没有 `trace_id` 时按先后顺序处理；漏掉记录时放弃等待而不是永远等下去。
+- **任务池处处可见、可停**：`Hello.lanes` 列出正在工作的任务，`busy` 计入它们；行终端与全屏界面的 Ctrl-C、`/abort`、Telegram 的 `/stop` 都能停掉 `Principal` 启动的任务；全屏界面的任务面板与 `/task` 显示每个任务及其工具调用。提示符不因后台任务而被扣住。
+- **协议外壳**：`/abort`、`/stop`、`/task`、`/quit` 以及异步执行的命令由 `shell/mod.rs` 统一处理，两种 `Planes` 只说明“停什么、在做什么”。
+- **模块化**：`nypi-cli` 拆为 `main.rs`、`cli.rs`、`admin.rs`、`dispatch.rs`；可由个人机器转交的命令只有一张表（`ADMIN_COMMANDS` / `NOT_CARRIED`）；守护进程以 `Managed` 统一管理 Hub、节点与中继，并行停止，总时长不超过一次 10 秒等待；`config.rs` 拆出 `config/{project,surfaces,tests}.rs`，远端受信文件夹的设置按 `REMOTE_TRUSTED_SETTINGS` 白名单读取。
+- **日程与评测**：夏令时跳过的时刻取跳变后的第一个有效时刻；显示的下次触发与实际触发同源（`due_at`）；有 Chat 时不再发“已启动定时任务”的通知；定时任务的包装文字成为提示词 `scheduled-task`；三平面评测等到 Chat 不再欠任何话（`is_busy`），工具失败按 `tool_call_id` 归属。
+- **终端、通知与文件**：`30分` 之类的时长不再崩溃，五行以下的终端可以绘制，SIGTERM/SIGHUP 时恢复终端，表情、旗帜与组合字符整体移动、删除和换行；Webhook 不跟随重定向；桌面通知在 NyPi.app 取走文件后才算送达，否则收回并改用 `osascript`；发件箱过大时压缩早已送达的旧通知；`telegram.code` 与 `telegram.json` 以 0600 整写。
 
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。

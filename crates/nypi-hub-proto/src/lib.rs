@@ -13,7 +13,9 @@
 
 use std::path::PathBuf;
 
+mod exchange;
 mod from_hub;
+pub use exchange::{ExchangeTracker, Observed};
 pub use from_hub::*;
 
 use serde::{Deserialize, Serialize};
@@ -170,6 +172,18 @@ pub struct TaskSummary {
     pub beside: bool,
 }
 
+/// A task of the pool at work beside the conversation's own run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaneSummary {
+    /// Its id in the ledger, which its records carry as their `lane`.
+    pub id: String,
+    /// What it is told to do.
+    #[serde(default)]
+    pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,7 +242,10 @@ mod tests {
         assert_eq!(hello.focus.as_ref().unwrap().cwd, PathBuf::from("/a"));
         assert_eq!((hello.model(), hello.agent(), hello.has_key), ("x/y", "Lucia", true));
         assert_eq!(hello.more["later"], 1, "what a newer hub says is kept");
-        assert!(hello.tasks.is_empty());
+        assert!(hello.tasks.is_empty() && hello.lanes.is_empty());
+        let lanes = json!([{ "id": "t-1", "task": "count", "trace_id": "c-1" }]);
+        let record: Record = serde_json::from_value(json!({ "type": "daemon_hello", "lanes": lanes })).unwrap();
+        assert_eq!(serde_json::to_value(&record).unwrap()["lanes"], lanes);
     }
 
     /// Each record as the wire had it before it was typed: read, and written back the same.
@@ -263,13 +280,31 @@ mod tests {
             json!({ "type": "task_reviewed", "key": "t-1", "task": "t-1", "accepted": true, "said": false, "round": 1 }),
             json!({ "type": "chat_settled", "reply": "Hi.", "pulse": "p-4", "working": false, "stimulus": true }),
             json!({ "type": "chat_settled", "reply": "Let me look.", "working": true, "stimulus": false, "lookup": true }),
+            json!({ "type": "chat_settled", "reply": "One.", "working": false, "stimulus": true, "words": true,
+                    "trace_id": "c-1" }),
             json!({ "type": "chat_cancelled" }),
             json!({ "type": "chat_failed", "error": "429", "delegated": true, "working": false }),
             json!({ "type": "activation_queued", "activation": "a-1", "origin": "timer" }),
-            json!({ "type": "activation_finished", "activationId": "a-1", "summary": "s", "disposition": "d", "seq": 3 }),
+            json!({ "type": "activation_finished", "activationId": "a-1", "summary": "s", "disposition": "d",
+                    "stimulatedChat": false, "seq": 3 }),
             json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini", "system": "macOS",
                     "from": "10.0.0.2", "code": "123456", "expires": "e", "text": "mini asks" }),
             json!({ "type": "join_resolved", "id": "j-1" }),
+            // Of one piece of work (decision D136), beside the record's own fields; the lines above
+            // are those of a record of none, as they always were.
+            json!({ "type": "response", "id": "c", "command": "prompt", "success": true,
+                    "data": { "disposition": "started" }, "trace_id": "c-1" }),
+            json!({ "type": "chat_settled", "reply": "On it.", "working": true, "stimulus": false, "trace_id": "c-1" }),
+            json!({ "type": "chat_failed", "error": "429", "delegated": true, "working": true, "trace_id": "c-1" }),
+            json!({ "type": "activation_queued", "activation": "a-1", "origin": "timer", "trace_id": "a-1" }),
+            json!({ "type": "activation_finished", "activationId": "a-1", "summary": "s", "disposition": "d",
+                    "stimulatedChat": true, "tasksTouched": ["t-1"],
+                    "tasksWorking": [{ "id": "t-1", "task": "count", "trace_id": "c-1" }], "traceId": "c-1", "words": true, "trace_id": "c-1" }),
+            json!({ "type": "task_started", "task": "count", "pulse": "p-3", "lane": "t-2", "trace_id": "c-1" }),
+            json!({ "type": "agent_settled", "aborted": false, "task": "t-2", "lane": "t-2", "trace_id": "c-1" }),
+            json!({ "type": "task_reviewed", "key": "t-2", "task": "t-2", "accepted": true, "said": true, "round": 1,
+                    "words": true, "trace_id": "c-1" }),
+            json!({ "type": "task_report", "aborted": false, "answer": "report", "task": "t-2", "trace_id": "c-1" }),
         ];
         for line in lines {
             assert!(OWN_TYPES.contains(&line["type"].as_str().unwrap()), "named as the protocol's own: {line}");

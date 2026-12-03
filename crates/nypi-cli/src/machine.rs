@@ -615,14 +615,19 @@ pub async fn remove(paths: &Paths, name: &str) -> anyhow::Result<i32> {
 /// `30m`, `1h`, `2d`.
 pub fn duration(text: &str) -> anyhow::Result<chrono::Duration> {
     let text = text.trim();
-    let (number, unit) = text.split_at(text.len().saturating_sub(1));
-    let number: i64 = number.parse().map_err(|_| anyhow::anyhow!("a duration reads 30m, 1h, or 2d"))?;
-    match unit {
-        "m" => Ok(chrono::Duration::minutes(number)),
-        "h" => Ok(chrono::Duration::hours(number)),
-        "d" => Ok(chrono::Duration::days(number)),
+    // The unit is the last character, which need not be one byte (`30分`).
+    let unit = text.chars().next_back();
+    let number: Option<i64> = unit.and_then(|unit| text[..text.len() - unit.len_utf8()].parse().ok());
+    let duration = match (number, unit) {
+        (Some(number), Some('m')) => chrono::Duration::try_minutes(number),
+        (Some(number), Some('h')) => chrono::Duration::try_hours(number),
+        (Some(number), Some('d')) => chrono::Duration::try_days(number),
         _ => anyhow::bail!("a duration reads 30m, 1h, or 2d"),
-    }
+    };
+    // The caller counts from now: what no date can hold is refused here.
+    duration
+        .filter(|duration| chrono::Utc::now().checked_add_signed(*duration).is_some())
+        .ok_or_else(|| anyhow::anyhow!("{text} is too long"))
 }
 
 /// `nypi devices invite <name>`.
@@ -681,6 +686,10 @@ mod tests {
         assert_eq!(duration("1h").unwrap(), chrono::Duration::hours(1));
         assert_eq!(duration("2d").unwrap(), chrono::Duration::days(2));
         assert!(duration("soon").is_err());
+        // Whatever is typed is answered, never a panic: a wide unit, nothing, more than a date holds.
+        for text in ["30分", "分", "", " ", "m", "三十m", "9223372036854775807d", "200000000d"] {
+            assert!(duration(text).is_err(), "{text:?}");
+        }
     }
 
     /// What the supervisor runs (decisions D93, D94): the hub's services on the hub, the node on

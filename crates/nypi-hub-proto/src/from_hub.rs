@@ -6,8 +6,9 @@
 //!
 //! One record is one JSON object per line, tagged by `type`, as it always was on the wire: the
 //! hub serializes it once where it leaves, and an interface reads it once where it arrives.
-//! Records of a module carry `"module"`, and those of a task working beside the conversation's
-//! own run carry `"lane"`, both beside the record's own fields (`Record`). A record this version
+//! Records of a module carry `"module"`, those of a task working beside the conversation's own run
+//! carry `"lane"`, and those of one piece of work carry its causal trace, `"trace_id"` (decision
+//! D136), all beside the record's own fields (`Record`). A record this version
 //! does not know (a newer hub's) is kept as `Unknown`, never an error, and so is one whose known
 //! type is malformed. A reader with no event type of its own reads events as `PlainEvent`, which
 //! takes only an object whose `type` is not one of the protocol's own, so a malformed record of
@@ -16,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{AmbientFocus, TaskSummary};
+use crate::{AmbientFocus, LaneSummary, TaskSummary};
 
 /// Which part of the conversation a record comes from, when it is not the protocol's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,7 +32,8 @@ pub enum Module {
     Other,
 }
 
-/// One line the hub sends: what it is, and which module and lane it came from.
+/// One line the hub sends: what it is, which module and lane it came from, and which piece of
+/// work it is of.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "E: Serialize", deserialize = "E: Deserialize<'de>"))]
 pub struct Record<E = PlainEvent> {
@@ -40,6 +42,11 @@ pub struct Record<E = PlainEvent> {
     /// The task a record belongs to when that task works beside the conversation's own run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
+    /// The causal trace it is of (decisions D121, D136): the user's message, the schedule, or
+    /// whatever else began the work, as every plane's logs name it. A response names the trace of
+    /// what its command began. None for what is of no one piece of work, and from a hub of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     #[serde(flatten)]
     pub body: FromHub<E>,
 }
@@ -61,6 +68,12 @@ impl<E> Record<E> {
         self
     }
 
+    /// Marked as of the trace `trace`, when it is of one.
+    pub fn in_trace(mut self, trace: Option<String>) -> Self {
+        self.trace_id = trace;
+        self
+    }
+
     /// Whether the chat module said it.
     pub fn is_chat(&self) -> bool {
         self.module == Some(Module::Chat)
@@ -69,7 +82,7 @@ impl<E> Record<E> {
 
 impl<E> From<FromHub<E>> for Record<E> {
     fn from(body: FromHub<E>) -> Self {
-        Record { module: None, lane: None, body }
+        Record { module: None, lane: None, trace_id: None, body }
     }
 }
 
@@ -252,6 +265,10 @@ pub struct Hello {
     /// What is being worked on now.
     #[serde(default)]
     pub tasks: Vec<TaskSummary>,
+    /// The pool's tasks at work beside the conversation's own run (decision D136): what an
+    /// interface that just attached can watch and stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<LaneSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// The worker's model.
@@ -280,6 +297,7 @@ pub struct Hello {
     /// The hub is the interface's own (it ends when the interface leaves).
     #[serde(default)]
     pub local: bool,
+    /// Something works: the conversation's own run, or a task of the pool's (`lanes`).
     #[serde(default)]
     pub busy: bool,
     #[serde(default)]
@@ -300,6 +318,12 @@ impl Hello {
 
     pub fn model(&self) -> &str {
         self.model.as_deref().unwrap_or("?")
+    }
+
+    /// Whether the conversation's own run is under way: the worker's alone, which has no pool
+    /// beside it, so a hub that works and names no lane.
+    pub fn own_run(&self) -> bool {
+        self.busy && self.lanes.is_empty()
     }
 }
 
@@ -538,10 +562,15 @@ pub struct Reviewed {
     pub said: bool,
     #[serde(default)]
     pub round: u32,
+    /// Chat has still to tell the user something of the same trace; as in `ChatSettled`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub words: bool,
 }
 
-/// Chat's reply ended. `working`: more is to come (a task runs, the Principal was handed
-/// something, or a lookup's reply follows). `stimulus`: the Principal had chat tell the user.
+/// Chat's reply ended. `working`: more is to come of this very exchange (the Principal was handed
+/// something, or a lookup's reply follows), whatever else runs (decision D136). `stimulus`: the
+/// Principal had chat tell the user. `words`: chat has still to tell them something of the same
+/// trace.
 /// `lookup`: this is a first reply whose lookup's reply follows (decision D114), so chat is
 /// still answering; sent only when true, so the line of every other reply is as it was.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -555,13 +584,16 @@ pub struct ChatSettled {
     pub stimulus: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lookup: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub words: bool,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// The chat model did not answer. `delegated`: the message went straight to the worker.
+/// The chat model did not answer. `delegated`: the message went up to the Principal as it was
+/// said, so more is to come (`working`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatFailed {
     pub error: String,
@@ -581,6 +613,19 @@ pub struct ActivationFinished {
     pub summary: String,
     #[serde(default)]
     pub disposition: String,
+    /// Chat has still to tell the user something of the same trace; as in `ChatSettled`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub words: bool,
+    /// The tasks it started or gave an instruction that work now, also one whose start is yet to
+    /// be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks_working: Vec<LaneSummary>,
+    /// Whether it had chat tell the user something.
+    #[serde(default)]
+    pub stimulated_chat: bool,
+    /// For a request that joined an activation under way: that one's trace, which carries it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_trace: Option<String>,
     /// The rest of the journal's entry.
     #[serde(flatten)]
     pub more: Map<String, Value>,

@@ -123,6 +123,10 @@ impl std::fmt::Debug for Hidden {
 
 /// The hub's commands a personal machine may have run on the hub (decision D96), by the name
 /// after `nypi`. Each runs there with the same code as on the hub, its text sent back.
+///
+/// This and `NOT_CARRIED` are the one table of what is carried. Between them they name every
+/// command `nypi` has, each once: a new one is put in one of the two, or `nypi-cli`'s
+/// `every_command_is_carried_or_not` fails.
 pub const ADMIN_COMMANDS: &[&str] = &[
     "tasks",
     "goals",
@@ -142,16 +146,36 @@ pub const ADMIN_COMMANDS: &[&str] = &[
     "update",
 ];
 
-/// What of those starts a run of its own, or works on this machine rather than the stores: not
-/// carried.
-const NOT_CARRIED: &[(&str, &str)] = &[
-    ("goals", "review"),
-    ("specialists", "run"),
-    ("specialists", "detect"),
-    ("schedule", "tick"),
+/// What is not carried, as (command, subcommand). A whole command (no subcommand) is about the
+/// machine it is typed on, or talks to the hub in another way; a subcommand of one of
+/// `ADMIN_COMMANDS` starts a run of its own, or works on that machine rather than the stores.
+pub const NOT_CARRIED: &[(&str, &str)] = &[
+    ("acp", ""),
+    ("attach", ""),
+    ("board", ""),
+    ("hub", ""),
+    ("mcp-bridge", ""),
+    ("models", ""),
+    ("node", ""),
+    ("notify", ""),
+    ("relay", ""),
+    ("rpc", ""),
+    ("send", ""),
+    ("sessions", ""),
+    ("status", ""),
+    ("supervisor", ""),
+    ("telegram", ""),
+    ("trust", ""),
+    ("watchdog", ""),
     ("dmn", "run"),
-    ("tasks", "resume"),
+    ("goals", "review"),
     ("memory", "model"),
+    ("schedule", "tick"),
+    ("specialists", "run"),
+    ("tasks", "resume"),
+    ("update", "keygen"),
+    ("update", "rollback"),
+    ("update", "sign"),
 ];
 
 /// Whether `argv` (the words after `nypi`) may be a command the hub runs for a personal machine,

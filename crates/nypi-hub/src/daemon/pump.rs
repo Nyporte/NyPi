@@ -7,8 +7,10 @@
 
 use std::collections::HashSet;
 
+use nypi_hub_proto::ExchangeTracker;
+
 use super::*;
-use crate::records::{ApprovalAsked, FromHub, HubRecord, Outgoing, Settled, settled_report};
+use crate::records::{ApprovalAsked, FromHub, HubRecord, LaneSummary, Outgoing, Settled, settled_report};
 
 /// Records a slow client may fall behind by before it is told it missed some.
 pub(super) const BACKLOG: usize = 4096;
@@ -33,8 +35,9 @@ pub(super) struct Hub {
     pub(super) lines: broadcast::Sender<Arc<Outgoing>>,
     pub(super) clients: AtomicUsize,
     pub(super) busy: AtomicBool,
-    /// Tasks working beside the conversation's own run (the task pool, decision D78).
-    pub(super) beside: AtomicUsize,
+    /// The pool's tasks working beside the conversation's own run (decision D78), as the pump
+    /// follows them: an interface that attaches is told of them (decision D136).
+    pub(super) lanes: Mutex<Vec<LaneSummary>>,
     /// Approval requests nobody has answered, replayed to a client that attaches later.
     pub(super) approvals: Mutex<BTreeMap<String, Waiting>>,
     /// What a client is told when it attaches.
@@ -97,7 +100,7 @@ impl Hub {
             lines: broadcast::channel(BACKLOG).0,
             clients: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
-            beside: AtomicUsize::new(0),
+            lanes: Mutex::default(),
             approvals: Mutex::new(BTreeMap::new()),
             about,
             inspector,
@@ -128,9 +131,16 @@ impl Hub {
         self.attached() > 0 || self.board_viewed.get().is_some_and(|viewed| viewed.load(Ordering::Relaxed))
     }
 
+    /// Whether anything works: the conversation's own run, or a task of the pool's.
+    pub(super) fn works(&self) -> bool {
+        self.busy.load(Ordering::SeqCst) || !self.lanes.lock().unwrap().is_empty()
+    }
+
     pub(super) fn hello(&self) -> Hello {
+        let lanes = self.lanes.lock().unwrap().clone();
         Hello {
-            busy: self.busy.load(Ordering::SeqCst),
+            busy: self.busy.load(Ordering::SeqCst) || !lanes.is_empty(),
+            lanes,
             clients: self.attached(),
             channels: self.channels.lock().unwrap().clone(),
             ..self.about.clone()
@@ -146,11 +156,11 @@ impl Hub {
         }
     }
 
-    /// Whether a response answers a command a channel sent, which it relays itself; forgotten
-    /// once answered.
-    fn relayed_by_a_channel(&self, response: &crate::records::Response) -> bool {
-        let id = response.id.as_ref().and_then(Value::as_str);
-        id.is_some_and(|id| self.relayed.lock().unwrap().remove(id))
+    /// The id of a command a channel sent, which it relays itself, when `response` answers one;
+    /// forgotten once answered.
+    fn relayed_by_a_channel<'a>(&self, response: &'a crate::records::Response) -> Option<&'a str> {
+        let id = response.id.as_ref().and_then(Value::as_str)?;
+        self.relayed.lock().unwrap().remove(id).then_some(id)
     }
 }
 
@@ -179,8 +189,14 @@ impl Port {
         self.hub.lines.subscribe()
     }
 
+    /// Whether the conversation's own run is under way.
     pub fn busy(&self) -> bool {
         self.hub.busy.load(Ordering::SeqCst)
+    }
+
+    /// How the thread stands, as an interface that attaches is told.
+    pub fn hello(&self) -> Hello {
+        self.hub.hello()
     }
 
     /// Whether this thread's Lucia has her chat module in front of the worker.
@@ -291,36 +307,12 @@ pub(super) const NOBODY_ANSWERS: &str = "approval is required, but no one can an
 pub(super) struct Run {
     pub(super) started: Instant,
     pub(super) progress: Progress,
-    /// A channel started or steered it, and relays its end to the owner.
-    pub(super) relayed: bool,
 }
 
-/// Which exchanges under way a channel is relaying to the owner, so their ends are not told a
-/// second time. A channel's command is answered (`started`, `queued`) before what it leads to
-/// begins: a run of the worker alone starts next, a chat exchange is answered in turn, and a
-/// steer joins the run under way. Each end takes away only its own exchange's mark, so what
-/// another interface or a schedule started is never taken for the channel's.
-#[derive(Default)]
-pub(super) struct Relays {
-    /// The next run of the worker is the channel's.
-    next_run: bool,
-    /// Chat exchanges a channel started that have not settled, oldest first.
-    chat: usize,
-    /// A relayed chat exchange handed work to the worker: its run is the channel's too.
-    handed: bool,
-    /// The channel follows the conversation, as Telegram's channel does from its message's
-    /// answer until chat says something with nothing more to come or a report reaches it: what
-    /// chat says meanwhile streams to the channel (a D114 lookup's second reply, what the
-    /// Principal had chat tell the user), and the report that ends it is the channel's to show.
-    following: bool,
-}
-
-impl Relays {
-    /// What ends the channel's following, as the channel itself ends it: whether it followed.
-    fn settled(&mut self) -> bool {
-        std::mem::take(&mut self.following)
-    }
-}
+/// What a channel asked for, followed to its end (`ExchangeTracker`, decision D136): the channel
+/// relays each record of it to the user, so none of them is told a second time, and what another
+/// interface, a schedule, or the Principal began meanwhile is never taken for the channel's.
+pub(super) type Relays = ExchangeTracker<()>;
 
 /// Whether a record is the worker moving: the protocol's own records and chat's turns are not.
 pub(super) fn is_progress(record: &HubRecord) -> bool {
@@ -353,7 +345,7 @@ pub(super) async fn pump(
         let _ = gate.await;
     }
     let mut run: Option<Run> = None;
-    let mut relays = Relays::default();
+    let mut relays = Relays::new(hub.about.chat.is_some());
     let mut ticks = tokio::time::interval(STALL_CHECK_INTERVAL);
     loop {
         let out = tokio::select! {
@@ -377,60 +369,53 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
     // taken for idle, but the main run's clock and stall watch are not its to move: its own
     // runtime stops it if it makes no progress.
     let beside = record.lane.is_some();
+    if let FromHub::Response(response) = &record.body
+        && let Some(id) = hub.relayed_by_a_channel(response)
+    {
+        relays.sent(id, ());
+    }
+    // A channel asked for it, and shows it to the user itself.
+    let relayed = !relays.observe(record).of.is_empty();
+    if matches!(
+        record.body,
+        FromHub::TaskStarted { .. }
+            | FromHub::AgentSettled(_)
+            | FromHub::TaskReviewed(_)
+            | FromHub::ActivationFinished(_)
+    ) {
+        *hub.lanes.lock().unwrap() = relays.lanes().collect();
+    }
     if let (Some(run), true, false) = (run.as_mut(), is_progress(record), beside) {
         run.progress.observe_record(record);
     }
     match &record.body {
-        FromHub::TaskStarted { .. } if beside => {
-            hub.beside.fetch_add(1, Ordering::SeqCst);
-        }
-        FromHub::TaskStarted { .. } => {
-            relays.next_run |= std::mem::take(&mut relays.handed);
-        }
         // The principal reviews this settlement before the owner hears of it: its own words
         // (a `chat_settled`), or the report it lets stand (`task_report`), are what is told.
         FromHub::AgentSettled(settled) if settled.under_review() => {
-            if beside {
-                dec_saturating(&hub.beside);
-            } else {
+            if !beside {
                 hub.busy.store(false, Ordering::SeqCst);
                 *run = None;
             }
             log("run settled: under review");
         }
-        // A pool task's end that nobody reviews (`chat.review` off) ends the channel's
-        // following, as a reviewed task's `task_report` does; a report still reaches the user as
-        // before, since the channel shows only what the record holds of an answer.
+        // A pool task's end that nobody reviews (`chat.review` off) is told as a reviewed task's
+        // `task_report` is, unless the channel that asked for it shows it.
         FromHub::AgentSettled(settled) if beside => {
-            dec_saturating(&hub.beside);
-            relays.settled();
-            if !hub.quiet && !hub.attended() {
-                tell_settled(teller, settled).await;
-            }
+            tell_result(hub, teller, settled, relayed).await;
         }
-        FromHub::TaskReport(settled) => {
-            relays.settled();
-            if !hub.quiet && !hub.attended() {
-                tell_settled(teller, settled).await;
-            }
-        }
+        FromHub::TaskReport(settled) => tell_result(hub, teller, settled, relayed).await,
         // A run of the worker began; chat's own turns are not work under way.
         FromHub::Event(crate::records::RunEvent::Agent(nypi_agent::AgentEvent::AgentStart))
             if !record.is_chat() && !beside =>
         {
             hub.busy.store(true, Ordering::SeqCst);
-            let relayed = std::mem::take(&mut relays.next_run);
-            run.get_or_insert_with(|| Run { started: Instant::now(), progress: Progress::default(), relayed });
+            run.get_or_insert_with(|| Run { started: Instant::now(), progress: Progress::default() });
             log("run started");
         }
         // What the Principal had chat tell the owner (decision D84) is for them whatever else
-        // runs: with nobody there to read it, it is a notice, unless a channel that follows the
-        // conversation streamed it already.
+        // runs: with nobody there to read it, it is a notice, unless it came of what a channel
+        // asked, which streamed it already.
         FromHub::ChatSettled(settled) if settled.stimulus => {
-            let relayed = match settled.working {
-                true => relays.following,
-                false => relays.settled(),
-            };
             let text = settled.reply.trim();
             if !hub.quiet && !hub.attended() && !relayed && !text.is_empty() {
                 teller.tell(AlertLevel::Notice, text, None).await;
@@ -450,38 +435,8 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
                 }
                 _ => unreachable!(),
             };
-            // A reply the channel follows is its own, the second reply of a lookup its first
-            // promised among them (decision D114): that one comes after the exchange's own mark
-            // went with the first.
-            let relayed = relays.chat > 0 || relays.following;
-            relays.chat = relays.chat.saturating_sub(1);
-            if working {
-                relays.handed |= relayed;
-            } else {
-                relays.following = false;
-                if !hub.attended() && !relayed && !text.is_empty() {
-                    teller.tell(level, &text, None).await;
-                }
-            }
-        }
-        // A reply set aside (decision D101) is not the end of its exchange: every one the user
-        // stopped is settled next (an empty `chat_settled`), which takes its mark, and one a new
-        // message set aside is answered with that message. Counting the cancel too would take
-        // the next exchange's mark, and its answer would reach the user twice.
-        FromHub::ChatCancelled => {}
-        // A channel's message started or steered the run: the channel relays it from here.
-        FromHub::Response(response) if response.success && hub.relayed_by_a_channel(response) => {
-            // The channel follows from its message's answer on, unless it was handled at once.
-            relays.following |= response.command == "prompt"
-                && !matches!(response.disposition(), Some(crate::records::Disposition::Handled));
-            match response.disposition() {
-                Some(crate::records::Disposition::Started) if hub.about.chat.is_some() => relays.chat += 1,
-                Some(crate::records::Disposition::Started) => relays.next_run = true,
-                Some(crate::records::Disposition::Queued) => match run.as_mut() {
-                    Some(run) => run.relayed = true,
-                    None => relays.next_run = true,
-                },
-                _ => {}
+            if !working && !hub.attended() && !relayed && !text.is_empty() {
+                teller.tell(level, &text, None).await;
             }
         }
         FromHub::ApprovalRequest(asked) => approval_asked(hub, teller, asked).await,
@@ -492,12 +447,9 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
         // goes with its own `approval_resolved`, which the shell sends however its wait ends.
         FromHub::AgentSettled(settled) => {
             hub.busy.store(false, Ordering::SeqCst);
-            relays.settled();
             let (level, text) = settled_report(settled);
             log(&format!("run settled: {}", text.split(':').next().unwrap_or_default()));
-            let ended = run.take();
-            let relayed = ended.as_ref().is_some_and(|run| run.relayed);
-            let took = ended.map(|run| run.started.elapsed()).unwrap_or_default();
+            let took = run.take().map(|run| run.started.elapsed()).unwrap_or_default();
             if hub.quiet {
                 // Whoever started this job reads the record and says what there is to say.
             } else if !hub.attended() && !relayed {
@@ -512,7 +464,12 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
     }
 }
 
-async fn tell_settled(teller: &Teller, settled: &Settled) {
+/// A task's result nobody puts in words: a notice of it, unless it was shown to an interface or is
+/// the channel's that asked for it (`relayed`).
+async fn tell_result(hub: &Hub, teller: &Teller, settled: &Settled, relayed: bool) {
+    if hub.quiet || hub.attended() || relayed {
+        return;
+    }
     let (level, text) = settled_report(settled);
     let task = settled.task.as_ref().map(|id| TaskId(id.clone()));
     teller.tell(level, &text, task.as_ref()).await;
@@ -785,6 +742,44 @@ mod tests {
         assert!(told(&paths).is_empty(), "both exchanges were the channel's: {:?}", told(&paths));
         feed(json!({ "type": "chat_settled", "reply": "Said from elsewhere.", "working": false })).await;
         assert_eq!(told(&paths), ["Said from elsewhere."]);
+        pumping.abort();
+    }
+
+    /// Decision D136: a message from a terminal that left and one from a channel, answered side by
+    /// side, are each their own, whichever is answered first; and a scheduled task's end is told,
+    /// while the channel's own task's is the channel's to show.
+    #[tokio::test]
+    async fn exchanges_side_by_side_are_told_by_their_own_trace() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (hub, out, mut watching, pumping) = chat_pump(&paths, work.path()).await;
+        let mut feed = async |record: Value| {
+            out.send(super::super::tests::typed(record)).unwrap();
+            watching.recv().await.unwrap();
+        };
+        hub.relayed.lock().unwrap().insert("tg".into());
+        for (id, trace) in [("tg", "c-1"), ("cli", "c-2")] {
+            feed(json!({ "type": "response", "command": "prompt", "id": id, "success": true,
+                         "data": { "disposition": "started" }, "trace_id": trace }))
+            .await;
+        }
+        feed(json!({ "type": "chat_settled", "reply": "For the terminal.", "working": false, "trace_id": "c-2" }))
+            .await;
+        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true, "trace_id": "c-1" })).await;
+        for (lane, trace) in [("t-1", "c-1"), ("t-9", "a-9")] {
+            feed(json!({ "type": "task_started", "task": lane, "lane": lane, "trace_id": trace })).await;
+        }
+        feed(json!({ "type": "activation_finished", "activationId": "a", "trace_id": "c-1" })).await;
+        let hello = hub.hello();
+        assert!(hello.busy && hub.works() && !hub.busy.load(Ordering::SeqCst), "the pool works, the run does not");
+        assert_eq!(hello.lanes.iter().map(|lane| lane.id.as_str()).collect::<Vec<_>>(), ["t-1", "t-9"]);
+        for (lane, trace) in [("t-9", "a-9"), ("t-1", "c-1")] {
+            feed(json!({ "type": "agent_settled", "lane": lane, "trace_id": trace,
+                         "status": { "kind": "done", "text": lane } }))
+            .await;
+        }
+        assert_eq!(told(&paths), ["For the terminal.", "Done: t-9"]);
+        assert!(!hub.works() && hub.hello().lanes.is_empty());
         pumping.abort();
     }
 }

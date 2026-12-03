@@ -583,6 +583,9 @@ impl PrincipalLive {
     }
 }
 
+/// Says that a task's review ended: accepted, whether chat was asked to tell the user, the round.
+pub type ReviewEnded = Arc<dyn Fn(&Settled, bool, bool, u32) + Send + Sync>;
+
 pub struct PrincipalParts {
     /// The model, its key, and its stream; the tools and prompt are filled in here.
     pub config: AgentConfig,
@@ -593,9 +596,9 @@ pub struct PrincipalParts {
     pub pool: TaskPool,
     /// Hands a stimulus to the chat module.
     pub stimulate: Arc<dyn Fn(Stimulus) + Send + Sync>,
-    /// Says that a task's review ended (accepted, whether chat was asked to tell the user, round).
-    pub reviewed: Arc<dyn Fn(String, bool, bool, u32) + Send + Sync>,
-    /// Says that an activation finished, with its decision (or why it never ran: `seq` 0).
+    pub reviewed: ReviewEnded,
+    /// Says that an activation finished, with its decision (or why it never ran, or which other
+    /// one it joined: `seq` 0).
     pub finished: Arc<dyn Fn(Decision) + Send + Sync>,
     pub paths: Paths,
     pub agent_name: String,

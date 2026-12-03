@@ -332,6 +332,14 @@ pub struct Started {
     pub runner: WorkerRunner,
 }
 
+/// A task at work, and the trace it is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Working {
+    pub task: String,
+    pub name: String,
+    pub trace_id: Option<String>,
+}
+
 /// A task as the principal sees it in a list.
 #[derive(Clone, Debug)]
 pub struct TaskView {
@@ -878,6 +886,26 @@ impl TaskPool {
                 round: run.round,
                 settled: run.settled.as_ref().map(|settled| settled.status.kind),
                 describe: describe(&id.0, run),
+            })
+            .collect()
+    }
+
+    /// The trace the pool's task `task` is of.
+    pub fn trace(&self, task: &str) -> Option<String> {
+        self.0.runs.lock().unwrap().get(&TaskId(task.to_string())).and_then(|run| run.brief.trace_id.clone())
+    }
+
+    /// Those of `tasks` that work now.
+    pub fn working_now(&self, tasks: &[String]) -> Vec<Working> {
+        let runs = self.0.runs.lock().unwrap();
+        tasks
+            .iter()
+            .filter_map(|task| Some((task, runs.get(&TaskId(task.clone()))?)))
+            .filter(|(_, run)| run.settled.is_none())
+            .map(|(task, run)| Working {
+                task: task.clone(),
+                name: run.brief.name(),
+                trace_id: run.brief.trace_id.clone(),
             })
             .collect()
     }

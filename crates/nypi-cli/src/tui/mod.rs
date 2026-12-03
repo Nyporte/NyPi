@@ -7,6 +7,7 @@ mod app;
 mod input;
 mod view;
 
+use std::io::Write;
 use std::time::Duration;
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -22,7 +23,7 @@ use crate::conversation::{Answering, Typed};
 const HELP: &str = "Keys: Enter send · Alt+Enter newline · ↑/↓ history · PgUp/PgDn scroll · Esc clear · \
 Ctrl-C abort (quit when idle) · Ctrl-D quit.
 While work runs, a message steers it (with chat on, chat decides). /followup <text> queues one for after.
-/abort cancels the task · /task shows it · other commands wait until it is idle.";
+/abort stops what works, the pool's tasks too · /task shows it · other commands wait until it is idle.";
 
 /// Restores the terminal however the UI ends, including a panic.
 struct TerminalGuard;
@@ -30,14 +31,40 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
-        ratatui::restore();
+        // Not `ratatui::restore`, which says why it failed: a terminal that was closed takes no
+        // words, and a panic here would be a second one.
+        let _ = ratatui::try_restore();
+    }
+}
+
+/// The signals that end the UI from outside (decision D136): being told to stop, and its terminal
+/// closing. Left to themselves they would end the process with the terminal as the UI had it, raw
+/// and with no echo.
+struct Ending {
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl Ending {
+    fn new() -> std::io::Result<Ending> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Ending { terminate: signal(SignalKind::terminate())?, hangup: signal(SignalKind::hangup())? })
+    }
+
+    /// Waits for one; the exit code a shell gives a program it ended.
+    async fn came(&mut self) -> i32 {
+        use tokio::signal::unix::SignalKind;
+        let signal = tokio::select! {
+            _ = self.terminate.recv() => SignalKind::terminate(),
+            _ = self.hangup.recv() => SignalKind::hangup(),
+        };
+        128 + signal.as_raw_value()
     }
 }
 
 pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thinking: bool) -> anyhow::Result<i32> {
     let hello = link.hello.clone();
-    let mut app = App::new(hello.agent(), hello.chat.clone(), hello.model(), show_thinking);
-    app.focus = crate::client::focus_label(&hello);
+    let mut app = App::new(&hello, show_thinking);
     if !hello.has_key {
         app.notice(Level::Warn, format!("No API key found for {}.", app.worker_model));
     }
@@ -46,12 +73,12 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
         app.notice(Level::Warn, crate::notify::missed_line(&notice));
     }
     if hello.busy {
-        app.notice(Level::Info, "Lucia is working on a task; what you type steers it.");
-        let started =
-            nypi_hub::records::FromHub::Event(nypi_hub::records::RunEvent::Agent(nypi_agent::AgentEvent::AgentStart));
-        app.on_record(&started.record());
+        let next = if app.chat_mode() { "what you type goes to chat" } else { "what you type steers it" };
+        app.notice(Level::Info, format!("{} is working on a task; {next}. /task shows it.", hello.agent()));
     }
     let mut typing = Typing::default();
+    // Before the terminal is changed, so there is no moment a signal would leave it changed.
+    let mut ending = Ending::new()?;
     let mut terminal = ratatui::init();
     let guard = TerminalGuard;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
@@ -62,6 +89,7 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
     }
 
     let mut code = 0;
+    let mut lost = false;
     while !app.quit {
         for command in app.out.drain(..) {
             link.send(command).await?;
@@ -83,20 +111,26 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
             record = link.next() => match record? {
                 Some(record) => app.on_record(&record),
                 None => {
-                    code = 1;
+                    (code, lost) = (1, true);
                     break;
                 }
             },
+            signal = ending.came() => {
+                code = signal;
+                break;
+            }
             // Redraws the elapsed time while work runs.
             _ = tick.tick() => {}
         }
     }
     drop(guard);
-    if code != 0 {
-        println!("The conversation closed unexpectedly.");
+    // Not `println!`, which panics where there is no terminal any more.
+    let tell = |line: &str| drop(writeln!(std::io::stdout(), "{line}"));
+    if lost {
+        tell("The conversation closed unexpectedly.");
     }
     for line in link.leave().await.lines() {
-        println!("{line}");
+        tell(&line);
     }
     Ok(code)
 }
@@ -148,8 +182,8 @@ fn submit(app: &mut App) {
     match text.as_str() {
         "/help" => return app.notice(Level::Info, format!("{}\n{HELP}", commands::HELP)),
         "/task" => {
-            let task = app.task.as_ref().map(|task| task.describe());
-            return app.notice(Level::Info, task.unwrap_or_else(|| "No task is running.".into()));
+            let works = app.describe();
+            return app.notice(Level::Info, works);
         }
         _ => {}
     }
@@ -164,7 +198,7 @@ fn submit(app: &mut App) {
                     app.notice(Level::Info, if approved { "Approved" } else { "Denied" });
                 }
                 Some("abort") => {
-                    app.notice(Level::Warn, if app.busy() { "Cancelling the task" } else { "No task is running" });
+                    app.notice(Level::Warn, if app.busy() { "Stopping what runs" } else { "Nothing is running" });
                 }
                 Some("follow_up") => {
                     app.user(command["message"].as_str().unwrap_or_default());
@@ -175,7 +209,10 @@ fn submit(app: &mut App) {
                     match said.starts_with(['/', '!']) {
                         // A command's answer comes back as a notice; it is not something said.
                         true => {
-                            if app.task.is_some() && !said.starts_with("/admit") && !said.starts_with("/refuse") {
+                            if app.tasks().next().is_some()
+                                && !said.starts_with("/admit")
+                                && !said.starts_with("/refuse")
+                            {
                                 app.notice(Level::Info, "Runs when the current task ends");
                             }
                         }
@@ -229,5 +266,47 @@ impl Typing {
         }
         self.sent = draft.clone();
         app.out.push(json!({ "type": "typing", "text": draft }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nypi_hub::records::{Hello, LaneSummary};
+
+    /// The terminal closing ends the loop, which puts the terminal back, rather than the process
+    /// (decision D136).
+    #[tokio::test]
+    async fn a_hangup_ends_the_screen_and_not_the_process() {
+        let mut ending = Ending::new().unwrap();
+        // SAFETY: raises a signal this process now handles.
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        let code = tokio::time::timeout(Duration::from_secs(10), ending.came()).await.unwrap();
+        assert_eq!(code, 128 + libc::SIGHUP);
+    }
+
+    /// A task the Principal started, known from the greeting alone, is in `/task`, and Ctrl-C
+    /// stops it rather than leaving (decision D136).
+    #[test]
+    fn a_task_of_the_pool_is_shown_and_stopped() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let lanes = vec![LaneSummary { id: "t-1".into(), task: "count the files".into(), trace_id: None }];
+        let mut app = App::new(&Hello { chat: Some("fast".into()), busy: true, lanes, ..Default::default() }, false);
+        assert!(app.task.is_none(), "it is not the conversation's own run");
+        app.input.insert_str("/task");
+        submit(&mut app);
+        assert!(
+            matches!(app.entries.last(), Some(app::Entry::Notice { text, .. })
+                if text.starts_with("t-1 · running") && text.ends_with("count the files")),
+            "{:?}",
+            app.entries
+        );
+        on_key(&mut app, ctrl_c);
+        assert_eq!((app.out.pop().unwrap()["type"].clone(), app.quit), (json!("abort"), false));
+
+        let settled = json!({ "type": "agent_settled", "lane": "t-1", "task": "t-1", "aborted": true });
+        app.on_record(&serde_json::from_value(settled).unwrap());
+        on_key(&mut app, ctrl_c);
+        assert!(app.quit && app.out.is_empty(), "nothing is left to stop");
     }
 }
