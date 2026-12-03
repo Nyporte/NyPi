@@ -44,9 +44,9 @@ Points 1 to 3 need a single place that decides. Point 4 needs a presence on ever
 | **Node** | one per device | `nypi node`, or the NyPi app on a phone | Carries out the hub's calls on that device, under that device's own Inspector |
 | **Interface** | any number | `nypi`, `nypi attach`, `nypi send`, the phone app, the board's page | Where the user talks, watches, and answers |
 | **Channel** | any number, inside the hub | part of the hub | A message service the user already uses, such as Telegram |
-| **Board** | one | `nypi board` | Watches the hub and every node; stays up when the hub is down |
+| **Board** | one | hosted by `nypi hub run` (decision D127) | Watches the hub and every node; with no hub, `nypi board` reads and repairs |
 | **Relay** | at most one, behind the entry | `nypi relay run` (kept by the supervisor after `nypi relay up`) | Passes relayed links and browsers to the hub; reads neither |
-| **Supervisor** | one per machine that runs a service | `nypi supervisor` | Keeps the local hub, node, relay, and board alive |
+| **Supervisor** | one per machine that runs a service | `nypi supervisor` | Keeps the local hub (with its board), node, and relay alive |
 
 On the machine the hub runs on, the hub has a node of its own, in the same process: one machine needs no second
 process.
@@ -107,7 +107,7 @@ another.
 |---|---|---|---|
 | **Interface** | A terminal or the app on a paired device, a paired Telegram chat, the board's page | Give tasks, steer, stop, answer approvals, rate results | Run anything by itself |
 | **Node** | `nypi node` or the phone app on a paired device | Answer the hub's calls, report job states, offer a trusted folder's configuration | Give tasks, answer approvals, read the hub's state |
-| **Board** | `nypi board` | Read states and stories; pass on the user's answers made on its page | Anything an interface may not |
+| **Board** | Hosted by the hub, or `nypi board` alone | Read states and stories; pass on the user's answers made on its page | Anything an interface may not |
 
 On a Mac, NyPi.app (decision D103) is how the user sees this: it is an interface of the board on that machine (the
 workspace page in its window, and notifications whose buttons are the board's own actions), and it starts the
@@ -137,8 +137,8 @@ tool, and on a node, which serves no board, it shows the node's state and the no
   - A node linked through the relay tries the direct ways every minute and moves to one as soon as it works; calls
     under way go on, and their results reach the hub on the new link.
   - Nodes never talk to each other: "direct" means a node reaches the hub without the relay.
-- **Browsers (built, decision D94).** A phone opens the entry, the relay passes it to the hub, and the hub hands it to
-  the board's public socket, where only a browser session the user admitted is taken: a new browser shows a six-digit
+- **Browsers (built, decision D94).** A phone opens the entry, the relay passes it to the hub, and the hub hands it in
+  process to the board it hosts (decision D127), where only a browser session the user admitted is taken: a new browser shows a six-digit
   code and is asked about like a machine, and `nypi devices remove` ends its session at once. On the local network
   the board's own link (`board.local`) works as before.
 - **Who in the hub reaches a device (decision D84).** Chat only reads there (`read`, `grep`, `find`, `ls` at the
@@ -325,12 +325,15 @@ What follows from this:
 
 ## 11. The board
 
-The board is a service of its own, kept alive by the supervisor on the hub's machine.
+The hub hosts the board in its own process, on a runtime of its own (decision D127); the supervisor keeps the two alive
+together.
 
-- It must outlive the hub, because it is what shows that the hub is down.
-- It listens on the network, so it holds no model keys and no tools.
-- Each process of the hub reports to it on one link, every runtime on a channel of its own (decision D80); the
-  board also reads the hub's heartbeat, its ledger, and its registers itself, so a silent hub shows as one.
+- When the hub is down, its supervisor says so and restarts it, and NyPi.app and a node's notices show it. `nypi board`
+  on its own still opens what is on disk, to read and to repair settings and prompts; it takes no message.
+- It listens on the network and hands out no model key and no tool: it acts only through its actions, which a request
+  must make from the board's own page (decision D135).
+- Every runtime of the hub reports to it in the process, through the home's `Desk`; the board also reads the hub's
+  heartbeat, its ledger, and its registers itself.
 - The home screen shows the whole hub: what needs the user, what runs, the tree of tasks, the devices (connected
   or away, what each offers and is paired as), and what last changed in the vault.
 
@@ -342,7 +345,7 @@ The board is a service of its own, kept alive by the supervisor on the hub's mac
 | It stays away past the grace period | The call is answered as interrupted, as a cut-off call is today; the run ends Blocked, naming the device and the step | A notice: the laptop is away, the task stopped at this step |
 | The node comes back | The hub collects finished results and offers to go on from where it stopped | The thread shows it; a notice if nobody is attached |
 | A task arrives for a device that is not connected | The task waits for the device, for a limited time, then ends Blocked | A notice at once that it is waiting, and why |
-| The hub stops or hangs | Its supervisor restarts it (D64). Nodes finish what they are running and hold the results. Interfaces say at once that the hub is unreachable | The board shows the hub down; the supervisor's notice |
+| The hub stops or hangs | Its supervisor restarts it (D64). Nodes finish what they are running and hold the results. Interfaces say at once that the hub is unreachable | The supervisor's notice; NyPi.app's menu bar; `nypi board` alone, for what is on disk |
 | The hub's machine is gone for good | The user starts the hub on another machine from the latest copy of its state, with the same keys, so devices need no new pairing | This is a manual step |
 | Two interfaces answer the same approval | The first answer counts; the other is told it was already answered | As today |
 | A device is lost | `nypi devices revoke` ends its links; it held no model keys and none of Lucia's state | |
@@ -357,7 +360,7 @@ new is a lease per call on a node, renewed by the node's heartbeat.
 | D22 task liveness | The owning process's pid | The hub's pid for the task, plus a lease for each call on a node |
 | D23, D36 rounds behind file locks in every front end | Any long-lived process may do the watchdog's and scheduler's rounds | Only the hub does them; the locks go once terminals no longer hold runtimes. The supervisor's rounds stay as the fallback while the hub is down |
 | D36 fired prompts as separate processes | `nypi schedule fire` | A message from the scheduler into a thread of the hub (done, D67 part 3) |
-| D56 board link | Every runtime links over a Unix socket | The hub links, and reports for its nodes |
+| D56 board link | Every runtime links over a Unix socket | The hub hosts the board and reports to it in the process, its nodes included (done, D127) |
 | D61 project trust | One store on one machine | One store per device, read by that device's node |
 | D62 what tools may not touch | One `Protected` | One per device, which also covers that device's keys and sockets |
 | D64 the hub's socket | One conversation, local interfaces | One conversation with a focus per message (D79); a network listener for paired devices beside the local socket (D80) |

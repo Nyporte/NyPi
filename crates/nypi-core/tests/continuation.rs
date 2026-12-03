@@ -124,7 +124,7 @@ async fn the_word_is_taken_as_given_when_the_rule_is_off_and_a_resume_then_holds
 
     // Its process dies; the watchdog's background resume opens the session again, rule on.
     let dead_pid = i32::MAX as u32 - 11;
-    first.ledger().append(&LedgerEvent::Resumed { task: id.clone(), at: now(), pid: dead_pid }).unwrap();
+    first.ledger().append(&LedgerEvent::Resumed { task: id.clone(), at: now(), pid: dead_pid, pulse: None }).unwrap();
     drop(first);
     std::fs::remove_file(home.path().join("settings.json")).unwrap();
     let faux = FauxProvider::new(vec![FauxResponse::text("The import finished: 1,204 rows.\n\nDone: imported.")]);

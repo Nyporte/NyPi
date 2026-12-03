@@ -1,28 +1,29 @@
 //! The three planes as the board shows them (decision D86): chat's turns, the Principal's stack
 //! and its activations step by step, the tasks under the goals they serve, and the vault. All
 //! of it is read from what the planes keep on disk (`chat/turns.jsonl`, `principal/`, the
-//! decision journal, the ledger, the goals file, the vault), so the board, a process of its
-//! own, shows it whichever process runs them. The logs are scrubbed of secrets when written;
-//! what is read from the vault here is scrubbed again before it is served.
+//! decision journal, the ledger, the goals file, the vault), so it shows whether or not a hub
+//! runs; the activations are the read model's (`read_model::activations`). The logs are scrubbed of
+//! secrets when written; what is read from the vault here is scrubbed again before it is served.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     ActivationCard, ActivationDetail, ActivationRow, ActivationStep, BriefingItemView, BriefingView, ChatCard,
-    ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, PinnedNote, Planes, PrincipalCard, PrincipalView,
-    SignalPill, StimulusView, StoryStep, TaskDetail, TaskNode, TurnAttachment, VaultFolder, VaultNote, VaultNoteText,
-    VaultView,
+    ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, Planes, PrincipalCard, PrincipalView, SignalPill,
+    StimulusView, TaskNode, TurnAttachment, VaultFolder, VaultNoteText, VaultView,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::goals::{Goal, GoalsFile};
 use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
-use nypi_core::principal::{self, ActivationEvent, Decision, DecisionJournal};
-use nypi_vault::secrets::SecretScrubber;
-
+use nypi_core::principal::{self, ActivationEvent, DecisionJournal};
+use nypi_core::read_model::activations::{self, Act};
 use nypi_core::read_model::traces::Store;
-use nypi_core::read_model::{Inputs, ReadCache};
+use nypi_core::read_model::{Inputs, ReadCache, economics};
+use nypi_vault::secrets::SecretScrubber;
+use nypi_vault::vault::{ATTACHMENTS, LAYOUT, Vault, VaultError};
+
+use super::failure::ReadError;
 
 /// Turns `/api/chat` sends at most.
 pub const CHAT_TURNS: usize = 200;
@@ -42,8 +43,8 @@ fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// Chat and the Principal for the home screen.
-pub fn planes(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Planes {
-    Planes { chat: chat_card(paths, settings, now), principal: principal_card(paths, settings, now) }
+pub fn planes(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Planes {
+    Planes { chat: chat_card(paths, settings, now), principal: principal_card(reads, paths, settings, now) }
 }
 
 fn chat_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> ChatCard {
@@ -85,19 +86,21 @@ fn card_of(view: &principal::ActivationView) -> ActivationCard {
     }
 }
 
-fn principal_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> PrincipalCard {
+/// What it decided today, and what its model calls of today spent, whether or not what they were
+/// for has ended.
+fn principal_card(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> PrincipalCard {
     let start = midnight(now);
     let status = principal::saved_status(paths).map(|saved| saved.status).unwrap_or_default();
-    let today: Vec<Decision> =
-        DecisionJournal::new(paths).load().into_iter().filter(|decision| since_midnight(&decision.at, start)).collect();
+    let decisions = DecisionJournal::new(paths).snapshot();
+    let spends = economics::principal_spends(reads, paths, start.timestamp_millis(), now.timestamp_millis() + 1);
     PrincipalCard {
         on: settings.chat.model.is_some(),
         model: settings.principal.model.clone().or_else(|| settings.default_model.clone()).unwrap_or_default(),
         active: status.active.as_ref().map(card_of),
         suspended: status.suspended.iter().map(card_of).collect(),
         queued: status.queued.iter().map(card_of).collect(),
-        decisions_today: today.len() as u32,
-        cost_today: today.iter().map(|decision| decision.cost).sum(),
+        decisions_today: decisions.iter().filter(|decision| since_midnight(&decision.at, start)).count() as u32,
+        cost_today: spends.iter().map(|spend| spend.usage.cost).sum(),
         live: None,
     }
 }
@@ -124,7 +127,7 @@ fn chat_view_reading(
     let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).load();
     // Read only: a board with no vault yet does not make one.
     inputs.read(paths.vault().join(".index.jsonl"));
-    let vault = paths.vault().is_dir().then(|| nypi_vault::vault::Vault::open(&paths.vault()).ok()).flatten();
+    let vault = Vault::open_existing(&paths.vault()).ok();
     let turns = turns[from..]
         .iter()
         .map(|turn| ChatTurn {
@@ -152,7 +155,7 @@ pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, settings: &Settings, l
                 inputs.read(file);
             }
             let mut view = chat_view_reading(reads, paths, settings, limit, inputs);
-            super::traces::attach(paths, settings, &mut view.turns);
+            super::traces::attach(reads, paths, &mut view.turns);
             Some(view)
         })
         .unwrap_or_default()
@@ -338,84 +341,32 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
     }
 }
 
-/// Every activation, newest first: its course from the index, its decision from the journal.
-/// One the index left running whose process is gone is `stopped`: it went with the process.
-fn activation_rows(paths: &Paths) -> Vec<ActivationRow> {
-    let lines = principal::activation_index(paths);
-    let decisions = DecisionJournal::new(paths).load();
-    let alive = alive_activations(paths);
-    let mut rows: BTreeMap<String, ActivationRow> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for line in lines.iter() {
-        let row = rows.entry(line.id.clone()).or_insert_with(|| {
-            order.push(line.id.clone());
-            ActivationRow { id: line.id.clone(), created: line.at.clone(), ..Default::default() }
-        });
-        take_line(row, line);
+/// An activation's summary (`read_model::activations::Row`), on the wire.
+fn activation_row(row: activations::Row) -> ActivationRow {
+    ActivationRow {
+        id: row.id,
+        priority: row.priority,
+        kind: row.kind,
+        topic: row.topic,
+        state: row.state,
+        created: row.created,
+        finished: row.finished,
+        summary: row.summary,
+        disposition: row.disposition,
+        tasks: row.tasks,
+        goals: row.goals,
+        stimulated_chat: row.stimulated_chat,
+        tokens: row.tokens,
+        cost: row.cost,
     }
-    for decision in decisions {
-        if let Some(row) = rows.get_mut(&decision.activation_id) {
-            take_decision(row, decision);
-        }
-    }
-    order.into_iter().rev().filter_map(|id| rows.remove(&id)).map(|row| stopped_unless_alive(row, &alive)).collect()
-}
-
-/// The activations the Principal's process says it holds now (running, set aside, or queued).
-fn alive_activations(paths: &Paths) -> std::collections::HashSet<String> {
-    principal::saved_status(paths)
-        .map(|saved| {
-            let status = saved.status;
-            status.active.iter().chain(&status.suspended).chain(&status.queued).map(|view| view.id.clone()).collect()
-        })
-        .unwrap_or_default()
-}
-
-/// What one line of the activations' index says of its activation.
-fn take_line(row: &mut ActivationRow, line: &principal::ActivationLine) {
-    if let Some(priority) = line.priority {
-        row.priority = priority.label().into();
-    }
-    if !line.kind.is_empty() {
-        row.kind = line.kind.clone();
-    }
-    if !line.topic.is_empty() {
-        row.topic = line.topic.clone();
-    }
-    row.state = match line.state.as_str() {
-        "created" => "queued",
-        "started" | "resumed" => "active",
-        other => other,
-    }
-    .to_string();
-    if matches!(line.state.as_str(), "finished" | "joined") {
-        row.finished = Some(line.at.clone());
-        row.summary = line.summary.clone();
-    }
-}
-
-/// What the Principal's decision says of its activation.
-fn take_decision(row: &mut ActivationRow, decision: nypi_core::principal::Decision) {
-    row.summary = decision.summary;
-    row.tokens = decision.tokens;
-    row.cost = decision.cost;
-    row.tasks = decision.tasks_touched;
-    row.goals = decision.goals_touched;
-    row.stimulated_chat = decision.stimulated_chat;
-    row.disposition = decision.disposition;
-}
-
-/// An activation the index leaves under way whose process no longer holds it was stopped.
-fn stopped_unless_alive(mut row: ActivationRow, alive: &std::collections::HashSet<String>) -> ActivationRow {
-    if matches!(row.state.as_str(), "queued" | "active" | "suspended") && !alive.contains(&row.id) {
-        row.state = "stopped".into();
-    }
-    row
 }
 
 /// `/api/principal`.
-pub fn principal_view(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> PrincipalView {
-    PrincipalView { card: principal_card(paths, settings, now), activations: activation_rows(paths) }
+pub fn principal_view(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> PrincipalView {
+    PrincipalView {
+        card: principal_card(reads, paths, settings, now),
+        activations: activations::rows(reads, paths).into_iter().map(activation_row).collect(),
+    }
 }
 
 /// The task a Principal's tool call started or acted on, for a link.
@@ -433,31 +384,22 @@ pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, output: &str) -
 }
 
 /// `/api/activation/:id`, read once through the read model (decision D127).
-pub fn activation_detail(paths: &Paths, id: &str) -> Option<ActivationDetail> {
-    let now = chrono::Utc::now().timestamp_millis();
-    let store = Store::open(paths, now, now);
-    activation_detail_in(&store, id)
+pub fn activation_detail(reads: &ReadCache, paths: &Paths, id: &str) -> Option<ActivationDetail> {
+    let act = activations::act(reads, paths, id)?;
+    let (lines, decisions) = (principal::activation_index(paths), DecisionJournal::new(paths).snapshot());
+    Some(activation_detail_of(activations::row_of(&act, &lines, &decisions, &activations::alive(paths)), &act))
 }
 
-/// An activation's detail from what `store` holds: its row from the index's and the journal's
-/// lines of that activation alone, and its story from its log as the store read it once. A
-/// trace's detail asks this of every activation in it without reading the logs again.
+/// An activation's detail from what `store` holds: a trace's detail asks this of every activation
+/// in it without reading the logs again.
 pub fn activation_detail_in(store: &Store, id: &str) -> Option<ActivationDetail> {
     let act = store.act(id)?;
-    let mut row = ActivationRow { id: id.to_string(), ..Default::default() };
-    for line in store.lines.iter().filter(|line| line.id == id) {
-        if row.created.is_empty() {
-            row.created = line.at.clone();
-        }
-        take_line(&mut row, line);
-    }
-    for decision in store.decisions.iter().filter(|decision| decision.activation_id == id) {
-        take_decision(&mut row, decision.clone());
-    }
-    let row = stopped_unless_alive(row, &store.alive);
-    let events = act.events.clone();
-    let mut detail = ActivationDetail { row, ..Default::default() };
-    for event in events {
+    Some(activation_detail_of(activations::row_of(&act, &store.lines, &store.decisions, &store.alive), &act))
+}
+
+fn activation_detail_of(row: activations::Row, act: &Act) -> ActivationDetail {
+    let mut detail = ActivationDetail { row: activation_row(row), ..Default::default() };
+    for event in act.events.clone() {
         let step = match event {
             ActivationEvent::Created { trigger, .. } => {
                 detail.trigger = serde_json::to_string_pretty(&trigger).unwrap_or_default();
@@ -540,7 +482,7 @@ pub fn activation_detail_in(store: &Store, id: &str) -> Option<ActivationDetail>
         };
         detail.steps.push(step);
     }
-    Some(detail)
+    detail
 }
 
 /// A goal as the board shows it, with the tasks that served it.
@@ -591,167 +533,38 @@ pub fn campaigns(paths: &Paths, graph: &[TaskNode], tasks: &BTreeMap<TaskId, Tas
     groups
 }
 
-/// `/api/vault`: every goal (open first), and the notes of each folder of the vault.
-pub fn vault_view(paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>) -> VaultView {
+/// `/api/vault`: every goal (open first), and the notes of each folder of the vault. Before there
+/// is a vault its folders are empty, and looking makes none.
+pub fn vault_view(paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>) -> Result<VaultView, ReadError> {
     let mut goals: Vec<GoalCard> =
         GoalsFile::new(paths.goals()).goals().iter().map(|goal| goal_card(paths, goal, tasks)).collect();
     goals.sort_by_key(|goal| goal.done);
-    let vault = paths.vault();
-    let folders = nypi_vault::vault::LAYOUT
+    let vault = match Vault::open_existing(&paths.vault()) {
+        Ok(vault) => Some(vault),
+        Err(VaultError::NotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let folders = LAYOUT
         .iter()
-        .filter(|folder| **folder != nypi_vault::vault::ATTACHMENTS)
+        .filter(|folder| **folder != ATTACHMENTS)
         .map(|folder| {
-            let mut notes = Vec::new();
-            notes_in(&vault, &vault.join(folder), 0, &mut notes);
-            notes.sort_by(|a: &VaultNote, b| a.path.cmp(&b.path));
-            notes.truncate(NOTES_PER_FOLDER);
+            let notes = vault.as_ref().map(|vault| vault.note_files(folder)).unwrap_or_default();
+            let notes = notes.into_iter().take(NOTES_PER_FOLDER).map(super::records::vault_note).collect();
             VaultFolder { name: folder.to_string(), notes }
         })
         .collect();
-    VaultView { goals, folders }
-}
-
-fn notes_in(vault: &Path, dir: &Path, depth: usize, found: &mut Vec<VaultNote>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        match entry.metadata() {
-            Ok(meta) if meta.is_dir() && depth < 4 => notes_in(vault, &path, depth + 1, found),
-            Ok(meta) if meta.is_file() && path.extension().is_some_and(|ext| ext == "md") => {
-                found.push(VaultNote {
-                    path: path.strip_prefix(vault).unwrap_or(&path).display().to_string(),
-                    modified: meta.modified().map(|at| DateTime::<Utc>::from(at).to_rfc3339()).unwrap_or_default(),
-                });
-            }
-            _ => {}
-        }
-    }
+    Ok(VaultView { goals, folders })
 }
 
 /// `/api/vault?path=…`: one note, as the vault's own checks allow it read.
-pub fn vault_note(paths: &Paths, relative: &str, scrubber: &SecretScrubber) -> Option<VaultNoteText> {
-    let vault = nypi_vault::vault::Vault::open(&paths.vault()).ok()?;
-    let file = vault.resolve(relative).ok()?;
-    let text = vault.read(relative).ok()?;
-    let modified = std::fs::metadata(&file)
+pub fn vault_note(paths: &Paths, relative: &str, scrubber: &SecretScrubber) -> Result<VaultNoteText, ReadError> {
+    let vault = Vault::open_existing(&paths.vault())?;
+    let text = vault.read(relative)?;
+    let modified = std::fs::metadata(vault.resolve(relative)?)
         .and_then(|meta| meta.modified())
         .map(|at| DateTime::<Utc>::from(at).to_rfc3339())
         .unwrap_or_default();
-    Some(VaultNoteText { path: relative.trim().to_string(), modified, text: scrubber.scrub(&text) })
-}
-
-/// What a task's story adds since the planes (decisions D85, D86): the goal and activation it
-/// is for, where it works, the plan and workspace it works under, and the Principal's
-/// verdicts on its reports, each where it fell in the story. Every file it reads is recorded in
-/// `inputs` first, so a story kept for later (`web.rs`) is built again when one changes.
-pub fn task_extras(
-    reads: &ReadCache,
-    paths: &Paths,
-    task: &TaskRecord,
-    detail: &mut TaskDetail,
-    scrubber: &SecretScrubber,
-    inputs: &mut Inputs,
-) {
-    detail.goal_id = task.goal_id.clone();
-    detail.activation = task.spawned_by_activation.clone();
-    let folder = |path: &str| {
-        Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned())
-    };
-    detail.place = match &task.remote {
-        Some(remote) => format!("{} on {}", folder(&remote.folder), remote.device),
-        None => task.cwd.display().to_string(),
-    };
-    inputs.read(paths.goals());
-    if let Some(plan) = task.goal_id.as_deref().and_then(|goal| nypi_core::campaign::plan_path(paths, goal)) {
-        inputs.read(paths.vault().join(plan));
-    }
-    detail.plan = task
-        .goal_id
-        .as_deref()
-        .and_then(|goal| nypi_core::campaign::project_plan(paths, goal))
-        .map(|plan| PinnedNote { path: plan.path, text: scrubber.scrub(&plan.text) });
-    detail.workspace = task.workspace.clone();
-    if let Some(workspace) = &task.workspace {
-        // Read from disk, not through the vault's index: a worker writes these as it goes.
-        let mut read = |name: &str| {
-            let file = paths.vault().join(workspace).join(name);
-            inputs.read(&file);
-            std::fs::read_to_string(file).ok().map(|text| scrubber.scrub(&text))
-        };
-        detail.brief = read("brief.md");
-        detail.findings = read("findings.md");
-        detail.report = read(nypi_core::evidence::REPORT_FILE);
-    }
-    // What the Principal reviews it by: the manifest the harness draws from its session (D87).
-    inputs.read(paths.ledger());
-    if let Some(session) = &task.session_path {
-        inputs.read(session);
-    }
-    if let Some(steps) = nypi_core::evidence::task_steps(reads, paths, &task.id) {
-        let answer = detail
-            .steps
-            .iter()
-            .rev()
-            .find_map(|step| match step {
-                StoryStep::Ended { answer, .. } => Some(answer.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let cited_in = format!("{}\n{answer}", detail.report.as_deref().unwrap_or_default());
-        let manifest = nypi_core::evidence::manifest(&steps, &cited_in);
-        let done = task.state == nypi_core::ledger::TaskState::Done;
-        detail.verified_refs = manifest.cited.iter().map(|step| step.reference.clone()).collect();
-        detail.unknown_refs = manifest.unknown.clone();
-        detail.unchecked_change = done && manifest.unchecked_change();
-        detail.manifest = Some(scrubber.scrub(&manifest.render(done)));
-    }
-    // Reviews: the Principal's activations on this task's settlement, alone or with others.
-    inputs.read(paths.decisions());
-    for decision in DecisionJournal::new(paths).load() {
-        if !matches!(decision.trigger_kind.as_str(), "taskSettled" | "taskSettledBatch")
-            || !decision.tasks_touched.contains(&task.id.0)
-        {
-            continue;
-        }
-        inputs.read(paths.activation_log(&decision.activation_id));
-        // Sent back only when a `continue_task` that went through names this task: a review of a
-        // batch sends back some of its tasks and accepts the rest (as `Act::sent_back` reads it).
-        let sent_back = principal::read_activation(paths, &decision.activation_id).iter().any(|event| {
-            matches!(event, ActivationEvent::ToolResult { tool, arguments, is_error: false, .. }
-                if tool == "continue_task" && arguments["task_id"].as_str().map(str::trim) == Some(task.id.0.as_str()))
-        });
-        detail.rounds += u32::from(sent_back);
-        let step = StoryStep::Review {
-            at: decision.at.clone(),
-            activation: decision.activation_id.clone(),
-            accepted: !sent_back,
-            summary: decision.summary.clone(),
-        };
-        let position = detail.steps.iter().position(|existing| at_of(existing) > decision.at.as_str());
-        detail.steps.insert(position.unwrap_or(detail.steps.len()), step);
-    }
-}
-
-fn at_of(step: &StoryStep) -> &str {
-    match step {
-        StoryStep::Prompt { at, .. }
-        | StoryStep::Said { at, .. }
-        | StoryStep::Tool { at, .. }
-        | StoryStep::Note { at, .. }
-        | StoryStep::Child { at, .. }
-        | StoryStep::Ended { at, .. }
-        | StoryStep::Steer { at, .. }
-        | StoryStep::Review { at, .. } => at,
-    }
-}
-
-/// The observer's steer, as it told the working agent (decisions D78, D129), when it said one.
-pub fn steer_step(at: &str, said: Option<&str>) -> Option<StoryStep> {
-    let text = said.filter(|say| !say.trim().is_empty())?;
-    Some(StoryStep::Steer { at: at.to_string(), text: text.to_string() })
+    Ok(VaultNoteText { path: relative.trim().to_string(), modified, text: scrubber.scrub(&text) })
 }
 
 #[cfg(test)]
@@ -759,7 +572,7 @@ mod tests {
     use nypi_board_proto::TurnAttachment;
     use serde_json::json;
 
-    use super::super::traces::fixture::Home;
+    use super::super::fixture::Home;
     use super::*;
 
     /// A task's session with one command and its check, for the evidence manifest.
@@ -965,7 +778,7 @@ mod tests {
     /// one it named only (`continue_task`'s `task_id`, as `Act::sent_back` reads it).
     #[test]
     fn a_batch_review_sends_back_only_the_task_it_names() {
-        use super::super::traces::fixture::{TaskSpec, created, finished, settled, tool};
+        use super::super::fixture::{TaskSpec, created, finished, settled, tool};
         let home = Home::new();
         for id in ["t-a", "t-b"] {
             home.task(TaskSpec {
@@ -1007,14 +820,12 @@ mod tests {
             json!({ "seq": 1, "activationId": "a-batch", "at": home.ago(190), "triggerKind": "taskSettledBatch",
             "summary": "Sent t-b back.", "tasksTouched": ["t-a", "t-b"], "disposition": "tasks_touched" }),
         );
-        let tasks = nypi_core::ledger::Ledger::new(home.paths.ledger()).load();
         let review = |id: &str| {
-            let task = &tasks[&nypi_core::ledger::TaskId(id.into())];
-            let mut detail = TaskDetail::default();
-            let mut inputs = Inputs::default();
-            task_extras(&ReadCache::new(), &home.paths, task, &mut detail, &SecretScrubber::default(), &mut inputs);
+            let detail =
+                super::super::story::kept(&ReadCache::new(), &home.paths, id, &SecretScrubber::default(), None)
+                    .unwrap();
             let accepted = detail.steps.iter().find_map(|step| match step {
-                StoryStep::Review { accepted, .. } => Some(*accepted),
+                nypi_board_proto::StoryStep::Review { accepted, .. } => Some(*accepted),
                 _ => None,
             });
             (accepted, detail.rounds)

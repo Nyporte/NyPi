@@ -98,7 +98,7 @@ impl Thread {
         // Work this thread's last process left unfinished goes first (principle B6).
         let interrupted = runtime.interrupted_tasks();
         for task in &interrupted {
-            log(&format!("resuming interrupted task {} (attempt {})", task.id, task.attempts + 1));
+            log(&format!("resuming interrupted task {} (attempt {})", task.id, task.attempt() + 1));
         }
         let (out, records) = mpsc::unbounded_channel::<Outgoing>();
         let (release, gate) = oneshot::channel();

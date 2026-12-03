@@ -50,7 +50,7 @@ pub fn show(paths: &Paths, id: &str) -> anyhow::Result<i32> {
         if task.is_interrupted() { format!("{} (interrupted)", task.state.label()) } else { task.state.label().into() };
     nypi_hub::outln!("Task {}  {state}", task.id);
     nypi_hub::outln!("Goal: {}", task.goal);
-    nypi_hub::outln!("Owner: {} · origin {} · attempts {}/{RESTART_LIMIT}", task.owner, task.origin, task.attempts);
+    nypi_hub::outln!("Owner: {} · origin {} · attempts {}/{RESTART_LIMIT}", task.owner, task.origin, task.attempt());
     nypi_hub::outln!("Created {} · last heartbeat {}", local(&task.created), local(&task.heartbeat_at));
     if let Some(parent) = &task.parent {
         nypi_hub::outln!("Part of task {parent}");

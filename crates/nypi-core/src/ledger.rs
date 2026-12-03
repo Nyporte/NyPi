@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::place::DeviceFolder;
 use crate::pulse::PulseId;
 use crate::status::{RunStatus, StatusKind};
+use crate::task_pool::ReviewPolicy;
 
 /// Lost attempts after which a task ends instead of resuming (Pi's `restartLimit` default).
 pub const RESTART_LIMIT: u32 = 5;
@@ -178,6 +179,9 @@ pub enum LedgerEvent {
         task: TaskId,
         at: String,
         pid: u32,
+        /// The pulse the resumed run began with (decision D135); older lines name none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pulse: Option<PulseId>,
     },
     /// The watchdog started a process to resume the task; it is not dispatched again meanwhile.
     Dispatched {
@@ -213,7 +217,8 @@ pub enum LedgerEvent {
         at: String,
         title: String,
     },
-    /// The goal the task serves and the Principal's activation that started it (decision D85).
+    /// The goal the task serves and the Principal's activation that started it (decision D85),
+    /// with what else its brief says of it beside the work itself.
     Campaign {
         task: TaskId,
         at: String,
@@ -225,6 +230,10 @@ pub enum LedgerEvent {
         /// it was of. Lines written before have none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
+        /// When the Principal reviews it (decision D135): as soon as it settles, when a line
+        /// says nothing.
+        #[serde(default, skip_serializing_if = "ReviewPolicy::is_immediate")]
+        review_policy: ReviewPolicy,
     },
     Heartbeat {
         task: TaskId,
@@ -425,15 +434,24 @@ pub struct TaskRecord {
     pub cwd: PathBuf,
     /// The folder on another device the task works at, when it is not on this computer.
     pub remote: Option<DeviceFolder>,
+    /// The pulse that began the task, or the round it was last sent back for.
     pub pulse: Option<PulseId>,
+    /// Every pulse that began a run of it, in order: its start, its resumes, and its rounds
+    /// (decision D135). A resume recorded before then is missing.
+    pub pulses: Vec<PulseId>,
     pub created: String,
     /// Time of the task's latest event: the heartbeat the watchdog checks.
     pub heartbeat_at: String,
     pub state: TaskState,
     pub note: String,
-    /// The process running the task, and how many processes have run it.
+    /// The process running the task.
     pub pid: u32,
+    /// Processes that have run it: 1 from its start, counted again from 0 each time it is sent
+    /// back (decision D135), so the interruptions of one round never end another. `attempt()`
+    /// is the number to judge by and to show.
     pub attempts: u32,
+    /// Times a new process took it over, over all its rounds.
+    pub resumes: u32,
     /// Tool calls that started and never finished.
     pub open_tools: Vec<OpenTool>,
     /// When the watchdog last started a process to resume it.
@@ -461,9 +479,26 @@ pub struct TaskRecord {
     /// Times it was sent back for another round (decision D129); older ledgers recorded each
     /// round as a task of its own, and read 0 here.
     pub round: u32,
+    /// When the Principal reviews it, as its brief says (decisions D87, D135).
+    pub review_policy: ReviewPolicy,
 }
 
 impl TaskRecord {
+    /// Which process of its current round runs it, or last did: 1 for the one that began the
+    /// round. A round's own process is in no event but `Reopened`, which starts the count at 0.
+    pub fn attempt(&self) -> u32 {
+        self.attempts + u32::from(self.round > 0)
+    }
+
+    /// A run of it began with `pulse`.
+    fn began(&mut self, pulse: Option<&PulseId>) {
+        if let Some(pulse) = pulse
+            && !self.pulses.contains(pulse)
+        {
+            self.pulses.push(pulse.clone());
+        }
+    }
+
     /// The task's name in lists: its recorded title, else a few words of its goal (older tasks).
     pub fn title(&self) -> String {
         match &self.title {
@@ -788,6 +823,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 session_path,
                 cwd,
                 remote,
+                pulses: pulse.iter().cloned().collect(),
                 pulse,
                 created: at.clone(),
                 heartbeat_at: at,
@@ -795,6 +831,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 note: String::new(),
                 pid,
                 attempts: 1,
+                resumes: 0,
                 open_tools: Vec::new(),
                 dispatched_at: None,
                 dispatches: 0,
@@ -807,6 +844,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 title: None,
                 trace_id: None,
                 round: 0,
+                review_policy: ReviewPolicy::default(),
             },
         );
         return;
@@ -819,15 +857,22 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.round = round;
             record.prompt = prompt;
             record.pid = pid;
+            record.began(pulse.as_ref());
             record.pulse = pulse.or(record.pulse.take());
+            // What the last round was interrupted by is not held against this one.
+            record.attempts = 0;
+            record.dispatches = 0;
+            record.dispatched_at = None;
             record.open_tools.clear();
             record.wake.clear();
             record.waits = None;
         }
-        LedgerEvent::Resumed { at, pid, .. } => {
+        LedgerEvent::Resumed { at, pid, pulse, .. } => {
+            record.began(pulse.as_ref());
             record.heartbeat_at = at;
             record.pid = pid;
             record.attempts += 1;
+            record.resumes += 1;
             record.dispatches = 0;
             // Their process is gone; the resume answered them as interrupted.
             record.open_tools.clear();
@@ -848,7 +893,8 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
         }
         LedgerEvent::Workspace { workspace, .. } => record.workspace = Some(workspace),
         LedgerEvent::Titled { title, .. } => record.title = Some(title),
-        LedgerEvent::Campaign { goal, activation, trace_id, .. } => {
+        LedgerEvent::Campaign { goal, activation, trace_id, review_policy, .. } => {
+            record.review_policy = review_policy;
             record.goal_id = goal.or(record.goal_id.take());
             record.spawned_by_activation = activation.or(record.spawned_by_activation.take());
             record.trace_id = trace_id.or(record.trace_id.take());
@@ -876,11 +922,127 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
     }
 }
 
+/// A task's record for the tests of whoever reads one.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A running task just begun, of no process: what a test is about, it sets itself.
+    pub(crate) fn record(id: &str) -> TaskRecord {
+        let at = now();
+        TaskRecord {
+            id: TaskId(id.into()),
+            goal: format!("goal of {id}"),
+            prompt: String::new(),
+            owner: "lucia".into(),
+            origin: "cli".into(),
+            parent: None,
+            session_id: "s".into(),
+            session_path: None,
+            cwd: "/".into(),
+            remote: None,
+            pulse: None,
+            pulses: Vec::new(),
+            created: at.clone(),
+            heartbeat_at: at,
+            state: TaskState::Running,
+            note: String::new(),
+            pid: 0,
+            attempts: 1,
+            resumes: 0,
+            open_tools: Vec::new(),
+            dispatched_at: None,
+            dispatches: 0,
+            wake: Vec::new(),
+            rating: None,
+            workspace: None,
+            waits: None,
+            goal_id: None,
+            spawned_by_activation: None,
+            title: None,
+            trace_id: None,
+            round: 0,
+            review_policy: ReviewPolicy::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
     use super::*;
+
+    fn event(line: &str) -> LedgerEvent {
+        serde_json::from_str(line).unwrap()
+    }
+
+    /// A task sent back keeps every pulse that began a run of it, counts its interruptions
+    /// afresh, and stays as its brief said it is reviewed (decision D135).
+    #[test]
+    fn a_task_sent_back_keeps_its_pulses_and_counts_its_attempts_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().join("ledger.jsonl"));
+        let (id, pulse) = (TaskId("t-1".into()), |id: &str| Some(PulseId(id.into())));
+        for line in [
+            r#"{"event":"created","task":"t-1","at":"x","goal":"g","prompt":"g","owner":"o","origin":"cli","parent":null,"sessionId":"s","sessionPath":null,"cwd":"/","pid":1,"pulse":"p-1"}"#,
+            r#"{"event":"campaign","task":"t-1","at":"x","reviewPolicy":"direct"}"#,
+        ] {
+            ledger.append(&event(line)).unwrap();
+        }
+        for n in 2..=RESTART_LIMIT {
+            let (task, pulse) = (id.clone(), pulse(&format!("p-{n}")));
+            ledger.append(&LedgerEvent::Dispatched { task: task.clone(), at: now() }).unwrap();
+            ledger.append(&LedgerEvent::Resumed { task, at: now(), pid: 7, pulse }).unwrap();
+        }
+        ledger.append(&LedgerEvent::Dispatched { task: id.clone(), at: now() }).unwrap();
+        let spent = ledger.get(&id).unwrap();
+        assert_eq!((spent.attempt(), spent.resumes, spent.dispatches), (RESTART_LIMIT, 4, 1));
+        assert_eq!(spent.pulse, pulse("p-1"), "a resume keeps the pulse that began the task");
+
+        let reopened = |pulse| LedgerEvent::Reopened {
+            task: id.clone(),
+            at: now(),
+            round: 1,
+            prompt: "again".into(),
+            pid: 8,
+            pulse,
+        };
+        ledger.append(&reopened(pulse("p-6"))).unwrap();
+        let again = ledger.get(&id).unwrap();
+        assert_eq!((again.attempts, again.attempt(), again.resumes), (0, 1, 4));
+        assert_eq!((again.dispatches, &again.dispatched_at, again.round), (0, &None, 1));
+        assert_eq!((&again.pulse, again.review_policy), (&pulse("p-6"), ReviewPolicy::Direct));
+        // The same pulse, or none, adds nothing.
+        ledger.append(&reopened(pulse("p-6"))).unwrap();
+        ledger.append(&reopened(None)).unwrap();
+        let resumed = LedgerEvent::Resumed { task: id.clone(), at: now(), pid: 9, pulse: pulse("p-7") };
+        ledger.append(&resumed).unwrap();
+        let last = ledger.get(&id).unwrap();
+        let pulses: Vec<&str> = last.pulses.iter().map(|pulse| pulse.0.as_str()).collect();
+        assert_eq!(pulses, ["p-1", "p-2", "p-3", "p-4", "p-5", "p-6", "p-7"]);
+        assert_eq!((last.attempt(), last.pulse), (2, pulse("p-6")));
+    }
+
+    /// Lines written before decision D135 read as they did, and a line that has nothing new to
+    /// say is written as before.
+    #[test]
+    fn ledger_lines_without_the_newer_fields_still_read() {
+        let mut tasks = BTreeMap::new();
+        for line in [
+            r#"{"event":"created","task":"t-1","at":"x","goal":"g","prompt":"g","owner":"o","origin":"cli","parent":null,"sessionId":"s","sessionPath":null,"cwd":"/","pid":1,"pulse":"p-1"}"#,
+            r#"{"event":"campaign","task":"t-1","at":"x","goal":"g-1"}"#,
+            r#"{"event":"resumed","task":"t-1","at":"x","pid":2}"#,
+            r#"{"event":"reopened","task":"t-1","at":"x","round":1,"prompt":"again","pid":2}"#,
+        ] {
+            apply(&mut tasks, event(line));
+            let written = serde_json::to_string(&event(line)).unwrap();
+            assert!(!written.contains("reviewPolicy") && !written.contains(r#""pulse":null"#), "{written}");
+        }
+        let task = &tasks[&TaskId("t-1".into())];
+        assert_eq!((task.pulses.len(), task.review_policy), (1, ReviewPolicy::Immediate));
+        assert_eq!((task.round, task.attempts, task.resumes), (1, 0, 1));
+    }
 
     /// A task's name is one line: its first sentence, cut at a word, CJK counting double.
     #[test]
@@ -996,7 +1158,9 @@ mod tests {
         let task = &interrupted[0];
         assert_eq!(task.id, dead);
         assert_eq!(task.open_tools.iter().map(|t| t.call_id.as_str()).collect::<Vec<_>>(), ["c1", "c2"][1..]);
-        ledger.append(&LedgerEvent::Resumed { task: dead.clone(), at: now(), pid: std::process::id() }).unwrap();
+        ledger
+            .append(&LedgerEvent::Resumed { task: dead.clone(), at: now(), pid: std::process::id(), pulse: None })
+            .unwrap();
         let resumed = ledger.get(&dead).unwrap();
         assert_eq!((resumed.attempts, resumed.open_tools.len()), (2, 0));
         assert!(!resumed.is_interrupted(), "this process owns it now");
@@ -1030,7 +1194,9 @@ mod tests {
             ledger.append(&LedgerEvent::Dispatched { task: lost.clone(), at: now() }).unwrap();
         }
         assert_eq!(ledger.get(&lost).unwrap().dispatches, 2);
-        ledger.append(&LedgerEvent::Resumed { task: lost.clone(), at: now(), pid: std::process::id() }).unwrap();
+        ledger
+            .append(&LedgerEvent::Resumed { task: lost.clone(), at: now(), pid: std::process::id(), pulse: None })
+            .unwrap();
         assert_eq!(ledger.get(&lost).unwrap().dispatches, 0, "a process took it over");
     }
 

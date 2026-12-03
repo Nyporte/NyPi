@@ -195,7 +195,7 @@ pub async fn follow(board: Arc<Board>) {
         // A trace in flight that is no longer: read by its id, which is its turn's once written.
         let vanished: HashSet<String> = shown_live.difference(&live_now).cloned().collect();
         shown_live = live_now;
-        let (paths, reads) = (board.paths.clone(), board.reads.clone());
+        let reader = board.clone();
         let ask = match whole || known.is_none() {
             true => None,
             false => Some(std::mem::take(&mut ids).into_iter().chain(vanished.iter().cloned()).collect()),
@@ -204,14 +204,14 @@ pub async fn follow(board: Arc<Board>) {
         (whole, flying) = (false, false);
         ids.clear();
         let read = tokio::task::spawn_blocking(move || {
-            let seen = stamps(&paths);
-            let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
+            let (paths, reads) = (&reader.paths, &reader.reads);
+            let seen = stamps(paths);
             let fresh = match ask {
                 None => {
                     let ask = super::traces::TraceQuery { hours: HOURS, limit: usize::MAX, ..Default::default() };
-                    super::traces::list(&reads, &paths, &settings, &ask, &live).traces
+                    super::traces::list(reads, paths, &ask, &live).traces
                 }
-                Some(ids) => super::traces::summaries_of(&reads, &paths, HOURS, &ids, &live),
+                Some(ids) => super::traces::summaries_of(reads, paths, HOURS, &ids, &live),
             };
             (seen, fresh)
         })

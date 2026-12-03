@@ -35,8 +35,8 @@ Design rules that follow from these:
    reloading.
 4. **One timeline of cause and effect.** Everything links to what caused it and what it caused (pulse causation),
    across processes and agents.
-5. **Never the bottleneck.** Watching must not slow a run. A process publishes to the board only while a board is
-   connected, never blocks on it, and drops what the board cannot take.
+5. **Never the bottleneck.** Watching must not slow a run. A runtime reports only while its process hosts a board,
+   never waits on it, and drops what the board cannot take.
 6. **Phone first for the inbox and the live view; desk first for evidence.**
 
 ## 2. Mission control (decision D107)
@@ -45,7 +45,7 @@ The board is mission control for the three planes: one page, a React + TypeScrip
 (`crates/nypi-board-ui`), in NyPi.app's window on a Mac (decision D103), in a desktop browser, and on a phone through
 the entry. It names the parts of the system as they are (§2.8), so the question the user asks of it (what is each
 plane doing, why did this cost that, which step failed, did the cache hold) is answered on the screen it is asked on.
-It keeps one live stream (`/api/stream?watch=*`) at its root; every view reads from it and from the API, and acts
+It keeps one live stream (`/api/live?chat=1&watch=*&traces=1`) at its root; every view reads from it and from the API, and acts
 only through the actions in `nypi-board-proto`.
 
 ### 2.1 Shape
@@ -191,7 +191,9 @@ turn, planning step, or task, and that what is under way finishes as it began.
 `/?approval=<id>`, `/?join=<code>`, and `/?turn=<id>` open Live on that card or turn; `/task/<id>`,
 `/activation/<id>`, and `/trace/<id>` (with `?span=<id>`) open those. NyPi.app's notifications and the notices link
 here. Every earlier address still leads on: `/chat` to Live, `/vault` and `/notes` (with `?path=`) to Brain's Vault,
-`/vault?goal=` to the goal under Work, `/principal` and `/activity` to Traces, `/devices` and `/system` to Health.
+`/vault?goal=` to the goal under Work, `/principal` to Traces, `/activity` to the raw events there (`/traces?tab=raw`,
+its `kind`, words, and hours kept; `?view=plans` to the traces), `/devices` and `/system` to Health. What the older address asked for
+(`?turn=`, `?approval=`, `?join=`, `?path=`) goes along; the board's `?token=` never does (decision D135).
 
 ### 2.8 Words
 
@@ -211,12 +213,15 @@ reflections, specialists, the self-prompt history) is read from disk by the boar
 includes the three planes' logs: every chat turn (`chat/turns.jsonl`), every step of each of the Principal's
 activations (`principal/activations/<id>.jsonl`, indexed in `stores/activations.jsonl`), and the Principal's
 decisions (`stores/decisions.jsonl`), each written scrubbed of secrets. The Principal also keeps
-`principal/status.json` (its process id and its stack and queue) current, so the board, in a process of its own,
-shows what it is doing now; when that process is gone, the board shows its activations as stopped. Every answer of
+`principal/status.json` (its process id and its stack and queue) current, so a board in another process (`nypi board`
+beside no hub) shows its activations as stopped when that process is gone, as does the next hub's. Every answer of
 the API and every event of the live stream goes through the secret store's scrubber before it leaves the board:
 what the board shows comes from models and tools, which may have written a secret. Since D125 the scrubber takes the
 value before it is serialized, so a secret that holds a newline, a quote, or a backslash (which JSON would escape) is
-caught too, and a read that fails answers 500 rather than an empty 200. Since D87 that scrubber follows
+caught too. A read that fails is never an empty or a default 200 (decision D135): what could not be read answers 500, a
+path that may not be read 400, what is not there 404. A `settings.json` that does not read answers 500 where settings
+matter, so no Save writes defaults over it; the home screen goes on with the settings it last read, and the inbox says
+why. Since D87 that scrubber follows
 the store (`LiveScrubber`): a secret set while the board runs is taken out of the next answer. Since D85 a task's record and a schedule
 name the goal they serve and the activation that started them (`goalId`, `spawnedByActivation`), and a goal names
 its project folder (`vault`), which is what ties goals to tasks on the board. The screens that show them are D86's.
@@ -225,7 +230,7 @@ its project folder (`vault`), which is what ties goals to tasks on the board. Th
 (`crates/nypi-board/src/topology.rs`): the modules, their regions, and their connections. That structure lives
 in the code, so it is kept honest by a test, not by discovery: every module names a source file that must exist,
 every file of the core crate must be a module or be listed as part of one, and every connection must join two
-modules. The state of each module is read fresh from the linked processes, the supervisor's and the hub's
+modules. The state of each module is read fresh from the runtimes that report, the supervisor's and the hub's
 heartbeats, the settings, the stores, and the last day of the audit log.
 
 **What only exists inside a running process** (the current step, the reply being generated, a pending approval, the
@@ -237,7 +242,7 @@ steering queue, context usage, a retry wait) is published directly in process (d
   hub is running.
 - Every runtime in the hub reports live flights (`FlightTracker` + `FlightMeta` carrying explicit `turn_id`, `task_id`,
   `activation_id`, `trace_id`, `origin_kind`, and `brief`), pending approvals, and log commits directly to the home's
-  in-process `Desk` (`board_link.rs`), with no `board.sock` Unix socket.
+  in-process `Desk` (`board_link.rs`); no socket lies between them.
 - **Non-interference**: reports ride a bounded in-process channel (`try_send`, drops counted); the agent never waits on
   the board.
 - **Actions** run directly in process against the `Desk`'s `RunControl` (approve/deny, stop, steer, `interruptTool`) and
@@ -251,17 +256,17 @@ verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vaul
 are, and every prompt; decision D106, changed by the `setModel`, `setThinking`, `savePrompt`, and `resetPrompt`
 actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
-besides `task=` and `watch=`; the planes' logs are files another process writes, so the stream reads them when the
-writer's board link says it wrote one (`LinkUp::LogCommitted`, decision D122) and looks at them itself every five
-seconds for what came without a word. `traces=1` adds `traces` events, the trace summaries that changed (D122).
+besides `task=` and `watch=`. The planes' logs are files: the stream reads one when its writer says it wrote to it
+(`Report::Committed`, decisions D122, D127), and looks at them itself every 30 seconds inside the hub, or every five on
+its own, for what came without a word. `/api/chat` gives at most the 200 newest turns and `/api/traces` at most 2,000
+traces, whatever `limit=` asks (decision D135). `traces=1` adds `traces` events, the trace summaries that changed (D122).
 Every stream sends its first `chat` (and `activation`) view as it opens, even on a new home with no turn yet, so the
 page shows its welcome instead of waiting. A stream counts as somebody watching (the hub then sends no notice
 elsewhere) unless it is opened with `passive=1` (D125): the same events, never counted. The page turns its streams
 passive after it has been hidden for 20 seconds, and at once for one opened while hidden, and active again when it is
 seen; NyPi.app's menu-bar stream is always passive. The
-`say` action sends the user's words to the hub's conversation as an interface does, over one connection the board
-keeps (D122). Since D88 every
-stream also carries `plane` events (what chat or the Principal is doing, from the hub's board link, `idle` when
+`say` action puts the user's words straight into the hub's conversation, in the process (`Voice`, D127). Since D88 every
+stream also carries `plane` events (what chat or the Principal is doing, as it reports it to the desk, `idle` when
 it ends), `/api/now` and `/api/principal` put the current one on the planes' cards (`live`), `/api/task/:id` adds
 `report`, `manifest`, `verifiedRefs`, `unknownRefs`, and `uncheckedChange`, and `/api/activation/:id` adds
 `briefing`, `disposition` on its row, and `nudged` steps. Since D89 `/api/chat` and the `chat` event carry `live` too, so the Chat
@@ -287,16 +292,19 @@ works in temporary homes of its own and never shows on the board.
   through the entry too, unbuffered. `nypi devices remove <name>` ends a session at once, the live stream included.
   Every answer there goes through `Board::scrub`, as on the LAN.
 - Each device card says the NyPi version the machine runs (decision D98), so a fleet update can be followed there.
-- The board runs where the hub runs (decision D95): a move of the hub stops the old machine's board, and the new hub's
-  supervisor starts its own. Browser sessions are in the register of peers, which moves with the hub, so an admitted
+- The board runs where the hub runs (decision D95): a move of the hub stops the old machine's board with it, and the new
+  hub hosts its own. Browser sessions are in the register of peers, which moves with the hub, so an admitted
   phone needs no new code after a move.
-- Actions additionally require the request to come from the board's own page (same-origin, SameSite=Strict cookie,
-  and a per-session CSRF token), since they change what the agent does.
+- Actions additionally require the request to come from the board's own page (SameSite=Strict cookie, a per-run CSRF
+  value, and, when the request says where it comes from, `Sec-Fetch-Site` or `Origin` naming this board; decision
+  D135), since they change what the agent does. NyPi.app's own requests name neither header.
+- On the LAN at most 64 connections that have not shown the token are open at once, a 401 closes its own, and every
+  connection ends with the board (decision D135).
 - The notifier links to the board: a Telegram or desktop notice about an approval or a stall opens its card.
 
 ## 5. Delivery in phases
 
-1. **Live core**: the board service, the board link in every runtime, Home (inbox with approve/deny/stop, live work
+1. **Live core**: the board service, reports from every runtime, Home (inbox with approve/deny/stop, live work
    with streaming), the task view, and Activity. This is what makes the board worth opening.
 2. **Agents and Health**: per-agent and cost views, retries and tool failures, MCP and watchdog state.
 3. **Knowledge and Plans**: memory, portrait, self-prompt history, lessons, goals, schedules, DMN.
@@ -311,9 +319,10 @@ works in temporary homes of its own and never shows on the board.
 - **Reply streaming**: yes, while a viewer watches; the Now screen watches every process while open, a task view
   watches the process running it.
 
-## 7. What phase 1 left out
+## 7. What phase 1 left out, and what became of it
 
-- Resume and cancel from the inbox, and replying to a blocked task, are phase 4: the inbox links to the task and
-  says where to answer.
-- The Evidence tab (raw records of a task) is not built; the story keeps tool output up to 20,000 characters.
-- The notifier does not link to the board yet.
+- Replying to a blocked task: Answer in Needs You puts it in the message box, for the conversation, and Dismiss clears
+  it (decision D120). Resume and cancel are still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
+- The Evidence tab: a task's page shows its Evidence Manifest beside its report (decision D87), and the raw events are
+  under Traces (`/traces?tab=raw`). The story keeps tool output up to 20,000 characters.
+- Notices link to the board: NyPi.app's notifications and the notices open their card by its deep link (§2.7).

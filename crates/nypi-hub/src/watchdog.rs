@@ -214,7 +214,7 @@ fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<O
                     "Continuing: task {} was interrupted (its process died), so it is being taken up again in the \
                      background (attempt {}/{RESTART_LIMIT}). Goal: {goal}.",
                     task.id,
-                    task.attempts + 1
+                    task.attempt() + 1
                 ),
             )
         }

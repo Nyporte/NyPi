@@ -21,7 +21,7 @@ use nypi_ai::ToolDefinition;
 use serde_json::{Value, json};
 
 use crate::config::Paths;
-use crate::ledger::{Ledger, TaskId, TaskState};
+use crate::ledger::{self, Ledger, Standing, TaskId, TaskState};
 use crate::principal::{ActivationEvent, DecisionJournal, PrincipalHandle};
 use crate::read_model::{Economics, Health, Plane, ReadCache, Tally};
 use crate::task_pool::TaskPool;
@@ -147,7 +147,7 @@ fn overview(sources: &Sources) -> String {
             format!(
                 "- {} {} {}: {}",
                 task.id,
-                task.state.label(),
+                task.standing(ledger::process_alive).label(),
                 task.heartbeat_at.get(..16).unwrap_or_default(),
                 one_line(&task.goal, 120)
             )
@@ -177,6 +177,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
     let Some(record) = ledger.get(&id) else {
         return Err(format!("No task {task} in the ledger: inspect_task without task_id lists them."));
     };
+    let standing = record.standing(ledger::process_alive);
     let done = record.state == TaskState::Done;
     let dossier = || {
         crate::evidence::dossier(
@@ -195,7 +196,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
             match dossier.report {
                 Some(report) => format!("## report.md of {id}\n{report}"),
                 None if !record.note.trim().is_empty() => format!("## Final reply of {id}\n{}", record.note),
-                None => format!("Task {id} has no report yet ({}).", record.state.label()),
+                None => format!("Task {id} has no report yet ({}).", standing.label()),
             }
         }
         "findings" => match dossier().findings {
@@ -210,7 +211,7 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
         _ => {
             let mut text = format!(
                 "## Task {id}\nState: {} (last heard of {})\nWhat it was asked: {}",
-                record.state.label(),
+                standing.label(),
                 record.heartbeat_at.get(..19).unwrap_or_default(),
                 one_line(&record.goal, 400)
             );
@@ -271,7 +272,7 @@ impl Tool for InspectSystem {
                     "view": {
                         "type": "string",
                         "enum": ["activation", "health", "economics", "traces", "config"],
-                        "description": "activation (the Principal's stack, recent activations and decisions, or one activation step by step with id), health (approvals waiting, recent alerts, stalled, blocked, or failed tasks, notices not yet seen, idle-time budget, retries and errors), economics (tokens, cache use, cost, and chat's time to first reply, by plane and model), traces (recent requests through chat, the Principal, and the tasks, or one with id), config (the models and thinking levels in use, prompts the user changed, devices and their coding agents, schedules)"
+                        "description": "activation (the Principal's stack, recent activations and decisions, or one activation step by step with id), health (approvals waiting, recent alerts, interrupted, stalled, blocked, or failed tasks, notices not yet seen, idle-time budget, retries and errors), economics (tokens, cache use, cost, and chat's time to first reply, by plane and model), traces (recent requests through chat, the Principal, and the tasks, or one with id), config (the models and thinking levels in use, prompts the user changed, devices and their coding agents, schedules)"
                     },
                     "id": { "type": "string", "description": "An activation (a-...), a chat turn (c-...), or a task (t-...), for activation or traces" },
                     "hours": { "type": "integer", "description": "How far back health, economics, and traces look, in hours (default 24, at most 168)" }
@@ -451,13 +452,20 @@ fn health(sources: &Sources, hours: i64) -> String {
     let troubled: Vec<String> = Ledger::new(sources.paths.ledger())
         .load()
         .into_values()
-        .filter(|task| matches!(task.state, TaskState::Stalled | TaskState::BlockedOnUser | TaskState::Failed))
         .filter(|task| ms_of(&task.heartbeat_at).is_some_and(|at| at >= since))
-        .map(|task| format!("- {} {}: {}", task.id, task.state.label(), one_line(&task.goal, 120)))
+        .map(|task| (task.standing(ledger::process_alive), task))
+        .filter(|(standing, _)| {
+            matches!(
+                standing,
+                Standing::Interrupted
+                    | Standing::Recorded(TaskState::Stalled | TaskState::BlockedOnUser | TaskState::Failed)
+            )
+        })
+        .map(|(standing, task)| format!("- {} {}: {}", task.id, standing.label(), one_line(&task.goal, 120)))
         .collect();
     let _ = write!(
         text,
-        "\n\nTasks stalled, blocked, or failed: {}",
+        "\n\nTasks interrupted, stalled, blocked, or failed: {}",
         if troubled.is_empty() { "none".into() } else { format!("\n{}", troubled.join("\n")) }
     );
     let unseen = crate::outbox::Outbox::new(sources.paths.outbox()).open().len();

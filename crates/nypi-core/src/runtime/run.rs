@@ -27,6 +27,8 @@ pub struct RunRequest {
     pub activation: Option<String>,
     /// The causal trace the task is of (decision D121).
     pub trace_id: Option<String>,
+    /// When the Principal reviews the task (decision D87), kept in its record (decision D135).
+    pub review_policy: crate::task_pool::ReviewPolicy,
     /// How the run sets its thinking level (decision D113).
     pub thinking: Option<RunThinking>,
     /// Where the run comes from in the ledger (a fired schedule's `timer`), when it is not the
@@ -76,8 +78,8 @@ impl Runtime {
             run.open_valve(&mut message, &text, &pulse).await;
         }
         let task = run.begin_task(&text, &pulse, sink);
-        run.of_task(task);
         run.inspector.set_cause(Some(pulse.clone()));
+        run.of_task(task);
         let outcome = run.run_prompt(Some(message), &pulse, &scope, sink).await;
         let outcome = run.settle(outcome, sink);
         drop(run);

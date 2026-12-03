@@ -11,12 +11,16 @@
 //! user may answer (`Ask::User`, a credential going where it is not trusted) is never the
 //! reviewer's to see (decision D134).
 //!
+//! While a run of a task is under way, what is recorded of it names the task, its round, and its
+//! trace (`Work`, decision D135).
+//!
 //! It is also where every tool result of a run it observes is scrubbed of secrets (`finished`),
 //! before the model, the session, the audit log, or a front end sees it: whatever the tool, a
 //! shell's, a file read's, an MCP server's, a command tool's, or a specialist's.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -40,6 +44,7 @@ mod shell;
 
 pub use alerts::{Alert, AlertLevel};
 pub use approval::{Approval, ApprovalEvent, ApprovalRequest, ExternalDecision, call_summary};
+pub use audit::Work;
 pub use guard::Guard;
 pub use judge::CallRouter;
 pub use policy::{ApprovalMode, ApprovalSettings, Ask, Policy};
@@ -78,6 +83,10 @@ pub struct Inspector {
     gate: ApprovalGate,
     /// The home's, shared with the rest of the process (decision D124).
     scrubber: Arc<LiveScrubber>,
+    /// The threads handing a message to the run under way now (`delivering`). The bus calls its
+    /// taps in the publisher's own call, so a pulse published on another thread meanwhile is
+    /// never taken for the delivery.
+    delivering: Mutex<Vec<ThreadId>>,
 }
 
 impl Inspector {
@@ -96,7 +105,7 @@ impl Inspector {
             trail.alerts.deliver(Alert::new(AlertLevel::Warning, format!("Ignoring invalid approval rule: {pattern}")));
         }
         let gate = ApprovalGate::new(Duration::from_secs(approval.timeout_seconds.max(1)));
-        Inspector { trail, judge, gate, scrubber }
+        Inspector { trail, judge, gate, scrubber, delivering: Mutex::default() }
     }
 
     /// Take every known secret out of a tool's result: its text, and the details a front end
@@ -189,6 +198,20 @@ impl Inspector {
 
     pub fn cause(&self) -> Option<PulseId> {
         self.trail.audit.cause()
+    }
+
+    /// The task the run under way is of (decision D135), until set to None: every record of the
+    /// run's written meanwhile names it. A run the ledger has no task for names none.
+    pub fn set_work(&self, work: Option<Work>) {
+        self.trail.audit.set_work(work);
+    }
+
+    /// Publish a message handed to the run under way (a steer or a follow-up): `publish` puts it
+    /// on the bus, and its record names the run's task. What the user says to chat meanwhile is
+    /// published on the same thread and is not the run's, so who delivers has to say so.
+    pub fn delivering<T>(&self, publish: impl FnOnce() -> T) -> T {
+        let _delivering = Delivering::begin(&self.delivering);
+        publish()
     }
 
     /// Append one agent event. Streaming deltas and a tool's partial output are skipped: the
@@ -424,10 +447,30 @@ impl Inspector {
     }
 }
 
+/// This thread, in `Inspector::delivering`, until it is through.
+struct Delivering<'a>(&'a Mutex<Vec<ThreadId>>);
+
+impl Delivering<'_> {
+    fn begin(threads: &Mutex<Vec<ThreadId>>) -> Delivering<'_> {
+        threads.lock().unwrap().push(std::thread::current().id());
+        Delivering(threads)
+    }
+}
+
+impl Drop for Delivering<'_> {
+    fn drop(&mut self) {
+        let mut threads = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = threads.iter().position(|thread| *thread == std::thread::current().id()) {
+            threads.swap_remove(at);
+        }
+    }
+}
+
 /// The Inspector sees every pulse, synchronously and in publish order (decision D17).
 impl PulseTap for Inspector {
     fn observe(&self, pulse: &Pulse) {
-        self.record("pulse", serde_json::to_value(pulse).unwrap_or(Value::Null));
+        let delivered = self.delivering.lock().unwrap().contains(&std::thread::current().id());
+        self.trail.audit.pulse(pulse, delivered);
     }
 }
 
@@ -654,6 +697,54 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["tool_execution_start", "tool_execution_end"]);
+    }
+
+    /// The pulses of the run under way name its task (decision D135): what its prompt led to, and
+    /// a message delivered to it. What chat publishes on the same thread while the
+    /// conversation's own worker runs does not, its own steer and its replies included.
+    #[test]
+    fn only_the_runs_own_pulses_name_its_task() {
+        use crate::pulse::{Delivery, PulseBus, PulsePayload, PulseSource};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (alerts, _rx) = mpsc::unbounded_channel();
+        let guard = guard_in(home.path(), home.path(), false);
+        let inspector = Arc::new(Inspector::new(&paths, "s", &ApprovalSettings::default(), alerts, guard));
+        let bus = PulseBus::new().scoped("conversation");
+        bus.tap(inspector.clone());
+        let message = |delivery, text: &str| PulsePayload::UserMessage { delivery, text: text.into() };
+        let reply = |text: &str| PulsePayload::Reply { text: text.into() };
+
+        let prompt = bus.publish(PulseSource::user("cli"), None, message(Delivery::Prompt, "before the run"));
+        inspector.set_cause(Some(prompt.clone()));
+        inspector.set_work(Some(Work { task: crate::ledger::TaskId("t-1".into()), round: 1, trace_id: None }));
+        let started = PulsePayload::ToolStarted { call_id: "c1".into(), tool: "bash".into() };
+        bus.publish(PulseSource::module("runtime"), Some(prompt.clone()), started);
+        // Delivered: by a front end's hand (no cause), and by the Principal's (a cause of its own).
+        let principal = crate::pulse::PulseId("a-1".into());
+        inspector.delivering(|| bus.publish(PulseSource::user("cli"), None, message(Delivery::Steer, "to the run")));
+        inspector.delivering(|| {
+            let payload = PulsePayload::Delegated { delivery: Delivery::FollowUp, text: "to the run too".into() };
+            bus.publish(PulseSource::module("principal"), Some(principal), payload)
+        });
+        // Chat's: the user's message, the one that joins it, and the reply.
+        let said = bus.publish(PulseSource::user("cli"), None, message(Delivery::Prompt, "to chat"));
+        bus.publish(PulseSource::user("cli"), None, message(Delivery::Steer, "to chat too"));
+        bus.publish(PulseSource::module("chat"), Some(said), reply("chat's"));
+        inspector.set_work(None);
+        bus.publish(PulseSource::module("runtime"), Some(prompt), reply("after the run"));
+
+        let audit = std::fs::read_dir(paths.audit()).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(audit).unwrap();
+        let named: Vec<bool> = text
+            .lines()
+            .map(|line| {
+                let record: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(record["source"], "pulse");
+                record["taskId"] == "t-1" && record["round"] == 1
+            })
+            .collect();
+        assert_eq!(named, [false, true, true, true, false, false, false, false], "{text}");
     }
 
     /// An alert is a record and a delivery, and the newest are kept for chat's status; a rule

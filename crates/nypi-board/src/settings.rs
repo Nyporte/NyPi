@@ -10,14 +10,37 @@ use nypi_core::config::{Paths, Settings};
 use nypi_core::live_settings::{MODEL_SLOTS, value_at};
 use nypi_core::prompt_book::{PROMPTS, PromptBook};
 
+use super::failure::ReadError;
+
+/// The settings as the file says now (decision D135): the defaults only when there is no file.
+/// One that is there and cannot be read, or holds what is no setting, is an error, never the
+/// defaults, which a page would take for the user's and Save over them. The words name no value
+/// of the file: it may hold one the user would not show.
+pub fn load(paths: &Paths) -> Result<Settings, ReadError> {
+    match std::fs::read(paths.settings()) {
+        Ok(bytes) => {
+            // As a whole value, so text that is not UTF-8 is an error here: `Settings::load` takes a
+            // file it cannot read as text for none.
+            if let Err(error) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let (line, column) = (error.line(), error.column());
+                return Err(ReadError::Failed(format!("settings.json is not JSON at line {line}, column {column}")));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(ReadError::io("settings.json", &error)),
+    }
+    Settings::load(paths, &paths.home)
+        .map_err(|_| ReadError::Failed("settings.json holds a value NyPi cannot read as a setting".into()))
+}
+
 fn registry(paths: &Paths) -> nypi_ai::models::ModelRegistry {
     nypi_ai::models::ModelRegistry::load(&paths.models()).unwrap_or_else(|_| nypi_ai::models::ModelRegistry::builtin())
 }
 
 /// What the page shows. Whether a model is ready is whether NyPi has a key for it; the key
 /// itself never leaves this function.
-pub fn view(paths: &Paths) -> SettingsView {
-    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
+pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
+    let settings = load(paths)?;
     settings.use_env_files(paths);
     let value = serde_json::to_value(&settings).unwrap_or_default();
     let text = |key: &str| value_at(&value, key).as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
@@ -61,7 +84,7 @@ pub fn view(paths: &Paths) -> SettingsView {
         })
         .collect();
     let levels = nypi_ai::ThinkingLevel::ALL.iter().map(|level| level.as_str().to_string()).collect();
-    SettingsView { models, catalog, levels, prompts }
+    Ok(SettingsView { models, catalog, levels, prompts })
 }
 
 fn done(message: &str) -> ActionResult {
@@ -155,7 +178,7 @@ mod tests {
     #[test]
     fn the_view_lists_every_slot_and_prompt() {
         let (_dir, paths) = home();
-        let view = view(&paths);
+        let view = view(&paths).unwrap();
         assert_eq!(view.models.len(), MODEL_SLOTS.len());
         assert_eq!(view.prompts.len(), PROMPTS.len());
         assert!(view.prompts.iter().all(|prompt| !prompt.edited && prompt.text == prompt.builtin));
@@ -178,13 +201,43 @@ mod tests {
         assert_eq!(file["principal"]["model"], serde_json::json!(known));
         assert_eq!(file["entry"], "nypi.example.com:443", "the rest of the file is kept");
         assert!(set_model(&paths, "principal.model", None).ok);
-        let view = view(&paths);
+        let view = view(&paths).unwrap();
         assert_eq!(view.models.iter().find(|slot| slot.key == "principal.model").unwrap().model, None);
 
         assert!(set_thinking(&paths, "principal.thinking", "low").ok);
         assert!(!set_thinking(&paths, "principal.model", "low").ok);
         assert!(!set_thinking(&paths, "chat.thinking", "loud").ok);
         assert_eq!(Settings::load(&paths, &paths.home).unwrap().principal.thinking, "low");
+    }
+
+    /// Decision D135: only a file that is not there is the defaults. One that is there and does not
+    /// read is an error that names none of its content, and nothing is written over it.
+    #[test]
+    fn settings_that_do_not_read_are_an_error_and_stay_as_they_are() {
+        let (_dir, paths) = home();
+        let known = registry(&paths).all()[0].reference();
+        let broken: [&[u8]; 4] =
+            [b"{ \"chat\": { \"model\": \"sk-cut-off", b"", b"{ \"entry\": \"\xff\xfe\" }", b"[1, 2]"];
+        for text in broken {
+            std::fs::write(paths.settings(), text).unwrap();
+            let Err(ReadError::Failed(why)) = load(&paths) else { panic!("{text:?} was read") };
+            assert!(why.starts_with("settings.json ") && !why.contains("sk-"), "{why}");
+            assert!(view(&paths).is_err());
+            assert!(!set_model(&paths, "principal.model", Some(&known)).ok, "{text:?}");
+            assert!(!set_thinking(&paths, "principal.thinking", "low").ok, "{text:?}");
+            assert_eq!(std::fs::read(paths.settings()).unwrap(), text, "left as it was");
+        }
+        // A setting of the wrong kind: its value stays out of the words too.
+        std::fs::write(paths.settings(), r#"{ "watchdog": { "enabled": "sk-value" } }"#).unwrap();
+        let why = load(&paths).unwrap_err().to_string();
+        assert!(!why.contains("sk-"), "{why}");
+        // There, and not a file to be read.
+        std::fs::remove_file(paths.settings()).unwrap();
+        std::fs::create_dir(paths.settings()).unwrap();
+        assert!(load(&paths).is_err() && !set_thinking(&paths, "principal.thinking", "low").ok);
+        std::fs::remove_dir(paths.settings()).unwrap();
+        assert!(load(&paths).is_ok(), "no file is the defaults");
+        assert!(set_thinking(&paths, "principal.thinking", "low").ok, "and one may be made");
     }
 
     #[test]
@@ -195,12 +248,12 @@ mod tests {
         assert!(!rejected.ok && rejected.message.contains("{{agent_name}}"), "{rejected:?}");
         let custom = "Answer in one line, {{agent_name}}, helping {{user_ref}} work.";
         assert!(save_prompt(&paths, "chat", custom).ok);
-        let chat = view(&paths).prompts.into_iter().find(|prompt| prompt.name == "chat").unwrap();
+        let chat = view(&paths).unwrap().prompts.into_iter().find(|prompt| prompt.name == "chat").unwrap();
         assert!(chat.edited);
         assert_eq!(chat.text, custom);
         assert!(!save_prompt(&paths, "chat", " ").ok);
         assert!(!save_prompt(&paths, "../settings", "x").ok, "only the prompts there are");
         assert!(reset_prompt(&paths, "chat").ok);
-        assert!(!view(&paths).prompts.iter().any(|prompt| prompt.edited));
+        assert!(!view(&paths).unwrap().prompts.iter().any(|prompt| prompt.edited));
     }
 }

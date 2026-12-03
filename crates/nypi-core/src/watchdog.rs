@@ -140,8 +140,8 @@ pub fn check(task: &TaskRecord, now: DateTime<Utc>, settings: &WatchdogSettings)
         return None;
     }
     let give_up = |reason: String| Some(Finding::GiveUp { reason });
-    if task.attempts >= RESTART_LIMIT {
-        return give_up(format!("interrupted {} times (restart limit)", task.attempts));
+    if task.attempt() >= RESTART_LIMIT {
+        return give_up(format!("interrupted {} times (restart limit)", task.attempt()));
     }
     if task.dispatches >= DISPATCH_LIMIT {
         return give_up(format!(
@@ -165,40 +165,17 @@ pub fn check(task: &TaskRecord, now: DateTime<Utc>, settings: &WatchdogSettings)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{OpenTool, TaskId};
 
     fn task(pid: u32, state: TaskState, heartbeat_ago: i64, note: &str, session: Option<&Path>) -> TaskRecord {
         let at = (Utc::now() - chrono::Duration::seconds(heartbeat_ago)).to_rfc3339();
         TaskRecord {
-            id: TaskId("t-1".into()),
-            goal: "g".into(),
-            prompt: "g".into(),
-            owner: "lucia".into(),
-            origin: "cli".into(),
-            parent: None,
-            session_id: "s".into(),
             session_path: session.map(Path::to_path_buf),
-            cwd: "/".into(),
-            remote: None,
-            pulse: None,
             created: at.clone(),
             heartbeat_at: at,
             state,
             note: note.into(),
             pid,
-            attempts: 1,
-            open_tools: Vec::<OpenTool>::new(),
-            dispatched_at: None,
-            dispatches: 0,
-            wake: Vec::new(),
-            rating: None,
-            workspace: None,
-            waits: None,
-            goal_id: None,
-            spawned_by_activation: None,
-            title: None,
-            trace_id: None,
-            round: 0,
+            ..crate::ledger::testing::record("t-1")
         }
     }
 
@@ -238,6 +215,16 @@ mod tests {
             check(&task(dead, TaskState::Running, 90_000, "", session), now, &settings),
             Some(Finding::GiveUp { .. })
         ));
+
+        // Sent back, a task is judged by what interrupted this round alone (decision D135).
+        let mut sent_back = task(dead, TaskState::Running, 200, "", session);
+        (sent_back.round, sent_back.attempts) = (1, RESTART_LIMIT - 2);
+        assert_eq!(check(&sent_back, now, &settings), Some(Finding::Resume));
+        sent_back.attempts += 1;
+        assert!(
+            matches!(check(&sent_back, now, &settings), Some(Finding::GiveUp { reason }) if reason.contains("interrupted 5 times")),
+            "as many processes as a task never sent back"
+        );
 
         let mut unstartable = task(dead, TaskState::Running, 900, "", session);
         unstartable.dispatches = DISPATCH_LIMIT;

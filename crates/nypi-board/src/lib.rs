@@ -12,12 +12,16 @@
 //! (the page's files, the supervisor) it hands in as a `Host`.
 
 mod brain;
+mod failure;
 mod feed;
+#[cfg(test)]
+mod fixture;
 mod hub;
 mod planes;
 mod public;
 mod records;
 mod settings;
+mod story;
 mod telemetry;
 mod topology;
 mod traces;
@@ -30,14 +34,16 @@ use std::time::{Duration, Instant};
 
 use nypi_board_proto::Now;
 use nypi_core::board_link::{Desk, Report};
-use nypi_core::config::Paths;
+use nypi_core::config::{Paths, Settings};
 use nypi_core::ledger::{self, Ledger};
 use nypi_core::schedule::ScheduleStore;
 use nypi_hub::board_host::{Connection, HostedBoard, Voice};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use failure::ReadError;
 use hub::{Change, Hub};
 
 /// How long changes gather before the home screen is sent again.
@@ -94,6 +100,8 @@ pub struct Board {
     /// Every secret's value, to take out of whatever the board sends (decision D86), current
     /// with the store (decision D87): the home's one, shared with the hub it runs in.
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+    /// The settings as they last read (`settings_kept`).
+    settings: Mutex<Arc<Settings>>,
     /// When a draft was last passed to the hub (`typing_due`).
     typing: Mutex<Option<Instant>>,
     /// The hub's way into its conversation (decision D127), once the hub that hosts the board has
@@ -157,6 +165,7 @@ impl Board {
             acknowledged: Mutex::new(acknowledged),
             now: watch::Sender::new(Arc::new(Now::default())),
             scrubber,
+            settings: Mutex::default(),
             typing: Mutex::new(None),
             voice: Mutex::new(None),
             feed: feed::TraceFeed::new(),
@@ -191,6 +200,22 @@ impl Board {
         self.voice.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
+    /// The settings for what must go on whatever the file says (decision D135), the home screen
+    /// and the live streams: as they read now, else as they last did, with why they do not read.
+    /// So a file being edited never shows chat as off. Reads a file: called off the async threads.
+    fn settings_kept(&self) -> (Arc<Settings>, Option<ReadError>) {
+        let read = settings::load(&self.paths);
+        let mut kept = self.settings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let error = match read {
+            Ok(settings) => {
+                *kept = Arc::new(settings);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        (kept.clone(), error)
+    }
+
     /// The home screen as it is now.
     fn compute_now(&self) -> Now {
         let tasks = Ledger::new(self.paths.ledger()).load();
@@ -204,7 +229,10 @@ impl Board {
         let mut processes = self.hub.processes();
         processes.sort_by(|a, b| b.run_started.is_some().cmp(&a.run_started.is_some()).then(a.id.cmp(&b.id)));
         let schedules = ScheduleStore::new(self.paths.schedules()).active();
-        let settings = nypi_core::config::Settings::load(&self.paths, &self.paths.home).unwrap_or_default();
+        let (settings, unread) = self.settings_kept();
+        let unread = unread
+            .map(|error| settings_alert(&self.paths, &error))
+            .filter(|alert| !acknowledged.contains(&alert.key()));
         let graph = records::graph(&tasks, now, ledger::process_alive, |task| self.hub.running(task));
         Now {
             inbox: {
@@ -225,7 +253,7 @@ impl Board {
                         expires: request.expires,
                     }
                 });
-                joins.chain(inbox.drain(..)).collect()
+                joins.chain(unread).chain(inbox.drain(..)).collect()
             },
             processes,
             today: records::today_across(&self.reads, &self.paths, &day, now),
@@ -234,7 +262,7 @@ impl Board {
             // what last changed in the vault, read from where the hub keeps them.
             campaigns: planes::campaigns(&self.paths, &graph, &tasks),
             planes: {
-                let mut planes = planes::planes(&self.paths, &settings, now);
+                let mut planes = planes::planes(&self.reads, &self.paths, &settings, now);
                 // Which flight runs and at what step, not what it wrote (decision D120): the
                 // words go out as the flight's own events, and a snapshot that carried them
                 // changed at every word, so it was sent again (whole) every 200 ms.
@@ -252,7 +280,9 @@ impl Board {
         }
     }
 
-    fn acknowledge(&self, key: String) {
+    /// Take an inbox item out, now and after a restart; an error is that it is out only until
+    /// then. The list is written under its own lock, so of two taken out at once neither is lost.
+    fn acknowledge(&self, key: String) -> std::io::Result<()> {
         let mut acknowledged = self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !acknowledged.contains(&key) {
             acknowledged.push_back(key);
@@ -260,10 +290,27 @@ impl Board {
         while acknowledged.len() > ACKNOWLEDGED_KEPT {
             acknowledged.pop_front();
         }
-        if let Ok(text) = serde_json::to_string(&*acknowledged) {
-            let _ = std::fs::write(acknowledged_file(&self.paths), text);
-        }
+        let written = serde_json::to_vec(&*acknowledged)
+            .map_err(std::io::Error::from)
+            .and_then(|text| nypi_vault::atomic::write_private(&acknowledged_file(&self.paths), &text));
+        drop(acknowledged);
         self.hub.nudge();
+        written
+    }
+}
+
+/// What the inbox says of a `settings.json` that does not read. Known by the file's time of
+/// change: acknowledged, it is back once the file changed and still does not read.
+fn settings_alert(paths: &Paths, error: &ReadError) -> nypi_board_proto::InboxItem {
+    let changed = std::fs::metadata(paths.settings()).and_then(|meta| meta.modified()).ok();
+    let since = changed.map(|at| chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339()).unwrap_or_default();
+    nypi_board_proto::InboxItem::Alert {
+        record: format!("settings@{since}"),
+        level: "error".into(),
+        message: format!(
+            "{error}. Until it is mended, the home screen goes by the settings it last read, or by the defaults if it never could."
+        ),
+        since,
     }
 }
 
@@ -340,6 +387,8 @@ pub struct Hosted {
     /// the hub's conversation, channels, and nodes run on. Shut down without waiting when the
     /// hosted board goes.
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    /// The connections that came through the entry, held so they end with the board (D135).
+    public: Mutex<JoinSet<()>>,
     stop: CancellationToken,
 }
 
@@ -380,7 +429,7 @@ pub fn host(paths: &Paths, host: Host, local: bool, port: u16) -> anyhow::Result
     let serving =
         Serving { pid: std::process::id(), started: nypi_core::process_status::now_stamp(), port, local, hosted: true };
     let _ = status_file(paths).write(&serving);
-    Ok(Arc::new(Hosted { board, runtime: Mutex::new(Some(runtime)), stop }))
+    Ok(Arc::new(Hosted { board, runtime: Mutex::new(Some(runtime)), public: Mutex::default(), stop }))
 }
 
 impl Hosted {
@@ -396,17 +445,21 @@ impl HostedBoard for Hosted {
     }
 
     fn serve_public(&self, connection: Box<dyn Connection>) {
+        let runtime = self.runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut public = self.public.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Asked under the lock `stop` takes, so none is added behind it.
         if self.stop.is_cancelled() {
             return;
         }
-        let runtime = self.runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while public.try_join_next().is_some() {}
         if let Some(runtime) = runtime.as_ref() {
-            runtime.spawn(web::serve_public(self.board.clone(), connection));
+            public.spawn_on(web::serve_public(self.board.clone(), connection), runtime.handle());
         }
     }
 
     fn stop(&self) {
         self.stop.cancel();
+        self.public.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).abort_all();
         status_file(&self.board.paths).remove_own();
     }
 }

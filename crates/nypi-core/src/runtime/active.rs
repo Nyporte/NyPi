@@ -20,8 +20,16 @@ impl<'a> ActiveRun<'a> {
         (ActiveRun { runtime, cancel: scope.cancel.clone(), task: None }, scope)
     }
 
-    /// The task the run is of, as the ledger has it from now on.
+    /// The task the run is of, as the ledger has it from now on, and as the run's records name
+    /// it (decision D135). None when the ledger could not be written: they then name none.
     pub(super) fn of_task(&mut self, task: Option<TaskId>) {
+        let request = self.runtime.run.lock().unwrap().request.clone();
+        let work = |task: &TaskId| crate::inspector::Work {
+            task: task.clone(),
+            round: request.round,
+            trace_id: request.trace_id.clone(),
+        };
+        self.runtime.inspector.set_work(task.as_ref().map(work));
         self.task = task;
     }
 
@@ -58,6 +66,7 @@ impl Drop for ActiveRun<'_> {
             self.runtime.abandoned(task);
         }
         *self.runtime.turn_run.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.runtime.inspector.set_work(None);
         self.runtime.inspector.set_cause(None);
         self.runtime.restore_run();
         self.runtime.end_run();

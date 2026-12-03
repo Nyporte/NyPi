@@ -476,32 +476,39 @@ pub struct Notice<'a> {
 /// comes first, so a process that dies mid-send, a channel that fails, or having no channel at
 /// all leaves the notice open instead of lost. Returns the channels that failed.
 pub async fn post(paths: &Paths, notifier: Option<&Notifier>, notice: Notice<'_>) -> Vec<String> {
-    // Kept as it is sent: the outbox is shown by every front end and sent again later.
-    let text = nypi_core::shared::live_scrubber(&paths.home).scrub(notice.text);
-    let notice = Notice { text: &text, ..notice };
-    let outbox = Outbox::new(paths.outbox());
-    let id = match outbox.queue(notice.level, notice.source, notice.text, notice.task) {
-        Ok(id) => Some(id),
-        Err(error) => {
-            // Still try the channels: an unrecorded notice that arrives beats a silent one.
-            eprintln!("warning: the notice could not be written to the outbox ({error}): {}", notice.text);
-            None
-        }
-    };
-    if let (Some(id), Some(front_end)) = (&id, notice.shown_in) {
-        let _ = outbox.mark_seen(id, front_end);
-    }
+    let (id, text) = queue(paths, notice);
     let sent = match notifier {
-        Some(notifier) => notifier.send_all(notice.text).await,
+        Some(notifier) => notifier.send_all(&text).await,
         // Nowhere to send it from here: it waits in the outbox for a process that has.
         None => Sent::default(),
     };
     if let Some(id) = &id
         && (!sent.delivered.is_empty() || !sent.failed.is_empty())
     {
-        let _ = outbox.record_attempt(id, sent.delivered, sent.failed.clone());
+        let _ = Outbox::new(paths.outbox()).record_attempt(id, sent.delivered, sent.failed.clone());
     }
     sent.failed
+}
+
+/// The outbox's part of `post`: record a notice and send it nowhere, for a process that has no
+/// channel of its own; one that has sends it. Returns its id, when it could be written, and its
+/// text as recorded. Files only: the board calls it off its async threads (decision D135).
+pub fn queue(paths: &Paths, notice: Notice<'_>) -> (Option<String>, String) {
+    // Kept as it is sent: the outbox is shown by every front end and sent again later.
+    let text = nypi_core::shared::live_scrubber(&paths.home).scrub(notice.text);
+    let outbox = Outbox::new(paths.outbox());
+    let id = match outbox.queue(notice.level, notice.source, &text, notice.task) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            // Still try the channels: an unrecorded notice that arrives beats a silent one.
+            eprintln!("warning: the notice could not be written to the outbox ({error}): {text}");
+            None
+        }
+    };
+    if let (Some(id), Some(front_end)) = (&id, notice.shown_in) {
+        let _ = outbox.mark_seen(id, front_end);
+    }
+    (id, text)
 }
 
 /// Send the open notices that are due again. Returns how many a channel took this time.

@@ -26,16 +26,27 @@ pub fn raw_cause(line: &str) -> Option<&str> {
     Some(&rest[..rest.find('"')?])
 }
 
-/// Whether a line is a pulse's: `source` is the field before `ts`.
+/// Whether a line is a pulse's.
 pub fn raw_is_pulse(line: &str) -> bool {
     raw_source(line) == Some("pulse")
 }
 
-/// A line's `source`, read from its raw text: the field before `ts`.
+/// A line's `source`, read from its raw text: after it come only the task and trace a run's own
+/// record names, and `ts`, so it is the last `source` of the line.
 pub fn raw_source(line: &str) -> Option<&str> {
     let at = line.rfind(",\"source\":\"")? + 11;
     let end = line[at..].find('"')?;
     Some(&line[at..at + end])
+}
+
+/// The task a run's own record names (decision D135), read from its raw text: the field after the
+/// line's own `source`, so never one inside its payload. None in records written before, and in
+/// those of no task.
+pub fn raw_task(line: &str) -> Option<&str> {
+    let source = line.rfind(",\"source\":\"")? + 11;
+    let rest = &line[source..];
+    let rest = rest[rest.find('"')?..].strip_prefix("\",\"taskId\":\"")?;
+    Some(&rest[..rest.find('"')?])
 }
 
 /// Every line, parsed: for a reader that wants all of a window.
@@ -77,8 +88,14 @@ pub(super) fn slim(record: Value) -> Option<Value> {
         "alert" => json!({ "level": payload["level"], "message": payload["message"], "at": payload["at"] }),
         _ => return None,
     };
-    Some(json!({ "ts": record["ts"], "session": record["session"], "seq": record["seq"], "cause": record["cause"],
-                 "source": source, "payload": kept }))
+    let mut slim = json!({ "ts": record["ts"], "session": record["session"], "seq": record["seq"],
+                           "cause": record["cause"], "source": source, "payload": kept });
+    for key in ["taskId", "round", "traceId"] {
+        if !record[key].is_null() {
+            slim[key] = record[key].clone();
+        }
+    }
+    Some(slim)
 }
 
 /// A model call or tool result without what no scan reads.
@@ -180,11 +197,35 @@ fn model_name(message: &Value) -> String {
     }
 }
 
+/// What a record hangs from: the run it is of, as it was written to name it (decision D135), and
+/// the pulse and session a record written before is placed by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Origin {
+    pub cause: String,
+    pub session: String,
+    /// The task, its round, and its trace: the record's own words.
+    pub task: Option<String>,
+    pub round: u32,
+    pub trace_id: Option<String>,
+}
+
+impl Origin {
+    fn of(record: &Value) -> Origin {
+        let text = |key: &str| record[key].as_str().map(str::to_string);
+        Origin {
+            cause: text("cause").unwrap_or_default(),
+            session: text("session").unwrap_or_default(),
+            task: text("taskId"),
+            round: u32_of(&record["round"]),
+            trace_id: text("traceId"),
+        }
+    }
+}
+
 /// One model call of a worker's, from its `message_end`.
 pub struct ModelCall {
     pub at: i64,
-    pub cause: String,
-    pub session: String,
+    pub origin: Origin,
     pub model: String,
     pub usage: Usage,
     pub error: bool,
@@ -195,8 +236,7 @@ pub struct ModelCall {
 /// One tool call of a worker's: asked in a model call, finished by its result.
 pub struct ToolUse {
     pub at: i64,
-    pub cause: String,
-    pub session: String,
+    pub origin: Origin,
     pub call_id: String,
     pub name: String,
     pub arguments: Value,
@@ -217,8 +257,7 @@ pub enum Note {
 /// Something the harness did: a retry, a compaction, an approval asked.
 pub struct HarnessNote {
     pub at: i64,
-    pub cause: String,
-    pub session: String,
+    pub origin: Origin,
     /// `worker`, `chat`, or `principal`, by the source that wrote it.
     pub plane: &'static str,
     /// The activation a Principal's retry was of.
@@ -329,8 +368,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             continue;
         }
         audit.records += 1;
-        let cause = record["cause"].as_str().unwrap_or_default().to_string();
-        let session = record["session"].as_str().unwrap_or_default().to_string();
+        let origin = Origin::of(record);
         if source == "approval" && payload["stage"] == "guardian" {
             if payload["autoApproved"] == true {
                 audit.guardian_auto_approved += 1;
@@ -354,8 +392,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                         let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
                         audit.calls.push(ModelCall {
                             at,
-                            cause: cause.clone(),
-                            session: session.clone(),
+                            origin: origin.clone(),
                             model: model_name(message),
                             usage: Usage::of_message(&message["usage"]),
                             error: message["stopReason"] == "error",
@@ -371,8 +408,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                             tool_at.insert(call_id.clone(), audit.tools.len());
                             audit.tools.push(ToolUse {
                                 at,
-                                cause: cause.clone(),
-                                session: session.clone(),
+                                origin: origin.clone(),
                                 call_id,
                                 name: block["name"].as_str().unwrap_or_default().to_string(),
                                 arguments: block["arguments"].clone(),
@@ -421,14 +457,13 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                     _ => "worker",
                 };
                 let activation = payload["activation"].as_str().map(str::to_string);
-                audit.harness.push(HarnessNote { at, cause, session, plane, activation, note });
+                audit.harness.push(HarnessNote { at, origin, plane, activation, note });
             }
             "harness" if payload["compaction"].is_object() => {
                 let compaction = &payload["compaction"];
                 audit.harness.push(HarnessNote {
                     at,
-                    cause,
-                    session,
+                    origin,
                     plane: "worker",
                     activation: None,
                     note: Note::Compaction {
@@ -443,8 +478,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                     approval_at.insert(call, audit.harness.len());
                     audit.harness.push(HarnessNote {
                         at,
-                        cause,
-                        session,
+                        origin,
                         plane: "worker",
                         activation: None,
                         note: Note::Approval {
@@ -529,5 +563,27 @@ mod tests {
         let scanned = scan([&call, &result], 0);
         assert_eq!(scanned.tools.len(), 1);
         assert_eq!(scanned.tools[0].duration_ms, Some(0));
+    }
+
+    /// A run's own record is told by the task it names beside its source, never by one its payload
+    /// quotes; what a scan keeps of it names it still.
+    #[test]
+    fn a_record_names_the_task_it_is_of() {
+        let quoted = json!({ "type": "message_end", "taskId": "t-9", "text": "\",\"source\":\"agent\",\"taskId\":\"t-9\"",
+            "inner": { "source": "agent", "taskId": "t-9" } });
+        let mut record = json!({ "cause": "p-1", "payload": quoted, "seq": 1, "session": "s", "source": "agent",
+            "ts": "2026-11-25T10:00:01+00:00" });
+        assert_eq!(raw_task(&record.to_string()), None);
+        for (key, value) in [("taskId", json!("t-1")), ("round", json!(2)), ("traceId", json!("c-1"))] {
+            record[key] = value;
+        }
+        let line = record.to_string();
+        assert_eq!((raw_task(&line), raw_source(&line), raw_cause(&line)), (Some("t-1"), Some("agent"), Some("p-1")));
+        assert_eq!(raw_ts(&line), Some("2026-11-25T10:00:01+00:00"));
+        record["payload"] = json!({ "type": "message_end", "message": { "role": "assistant", "content": [] } });
+        let kept = slim(record).unwrap();
+        let scanned = scan([&kept], 0);
+        let origin = &scanned.calls[0].origin;
+        assert_eq!((origin.task.as_deref(), origin.round, origin.trace_id.as_deref()), (Some("t-1"), 2, Some("c-1")));
     }
 }

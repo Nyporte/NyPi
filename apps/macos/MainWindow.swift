@@ -273,10 +273,10 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
-        // A `data:` page is never allowed: the board's page makes none, and one put in front of the
-        // window would carry the window's look without being the board.
-        let scheme = url.scheme?.lowercased() ?? ""
-        if isBoard(url) || scheme == "about" || scheme == "blob" {
+        // Beside the board only the empty page: a `data:`, `blob:`, or other `about:` page is none
+        // the board's page makes, and one put in front of the window would carry the window's look
+        // without being the board.
+        if isBoard(url) || url.absoluteString.lowercased() == "about:blank" {
             return decisionHandler(.allow)
         }
         if opensOutside(url) {
@@ -322,13 +322,8 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.canChooseDirectories = parameters.allowsDirectories
-        panel.canChooseFiles = true
-        panel.beginSheetModal(for: window) { answer in
-            completionHandler(answer == .OK ? panel.urls : nil)
-        }
+        // The board's page takes no files, so nothing in the window may ask for one.
+        completionHandler(nil)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,

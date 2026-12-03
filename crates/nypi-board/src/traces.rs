@@ -9,13 +9,17 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{ChatTurn, OriginKind, PlaneLive, SpanPayload, TraceDetail, TraceList, TraceSpan, TraceSummary};
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Standing, TaskRecord, TaskState};
 use nypi_core::principal::ActivationEvent;
+use nypi_core::read_model::activations::Act;
 pub(super) use nypi_core::read_model::audit::ms_of;
 use nypi_core::read_model::audit::{AuditScan, HarnessNote, Note};
-use nypi_core::read_model::traces::{Act, Graph, Node, Store, Work, assign, turn_end, turn_start};
-use nypi_core::read_model::{ReadCache, Usage};
+use nypi_core::read_model::story::LEAD;
+use nypi_core::read_model::traces::{Graph, Node, Store, Work, assign, turn_end, turn_start};
+use nypi_core::read_model::{Inputs, ReadCache, Usage};
+
+use super::story::{self, Known};
 
 /// A trace longer than this from start to end is `slow`.
 const SLOW_MS: i64 = 30_000;
@@ -25,6 +29,10 @@ const LOW_CACHE_PCT: f64 = 50.0;
 const OUTPUT_CHARS: usize = 4000;
 /// How far back `/api/trace/:id` reads, at most.
 const DETAIL_DAYS: i64 = 30;
+
+/// Traces `/api/traces` sends at most, whatever was asked (decision D135): the page asks for 200
+/// more at a time.
+pub const TRACES_SHOWN: usize = 2000;
 
 /// What `/api/traces` was asked for.
 #[derive(Clone, Debug, Default)]
@@ -50,7 +58,7 @@ impl TraceQuery {
             status: get("status"),
             anomaly: get("anomaly"),
             turn: get("turn"),
-            limit: get("limit").and_then(|n| n.parse().ok()).unwrap_or(120),
+            limit: get("limit").and_then(|n| n.parse().ok()).unwrap_or(120).clamp(1, TRACES_SHOWN),
         }
     }
 
@@ -77,10 +85,10 @@ impl TraceQuery {
 }
 
 /// `/api/traces`: the traces with anything in the last `hours`, newest first.
-pub fn list(reads: &ReadCache, paths: &Paths, _settings: &Settings, ask: &TraceQuery, live: &[PlaneLive]) -> TraceList {
+pub fn list(reads: &ReadCache, paths: &Paths, ask: &TraceQuery, live: &[PlaneLive]) -> TraceList {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(ask.hours.clamp(1, 24 * 90)) * 3_600_000;
-    let store = Store::open(paths, now, cutoff);
+    let store = Store::open(reads, paths, now, cutoff);
     let audit = reads.audit_scan(&paths.audit(), now, cutoff);
     let unread = nypi_vault::secrets::SecretScrubber::default();
     let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
@@ -118,7 +126,7 @@ pub fn summaries_of(
 ) -> Vec<TraceSummary> {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(hours.clamp(1, 24 * 90)) * 3_600_000;
-    let store = Store::open(paths, now, cutoff);
+    let store = Store::open(reads, paths, now, cutoff);
     let audit = reads.audit_scan(&paths.audit(), now, cutoff);
     let unread = nypi_vault::secrets::SecretScrubber::default();
     let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
@@ -148,36 +156,36 @@ pub fn summaries_of(
 pub fn detail(
     reads: &ReadCache,
     paths: &Paths,
-    _settings: &Settings,
     id: &str,
     live: &[PlaneLive],
     secrets: &nypi_vault::secrets::SecretScrubber,
 ) -> Option<TraceDetail> {
     let now = Utc::now().timestamp_millis();
     let floor = now - DETAIL_DAYS * 86_400_000;
-    let store = Store::open(paths, now, floor);
-    // Read from a little before the thing named, so the trace it starts is whole; the audit log
-    // once, for the spans and for every task's story.
-    let from = store.time_of(id).map_or(now - 7 * 86_400_000, |at| at - 60_000).max(floor);
+    let store = Store::open(reads, paths, now, floor);
+    // Read from before the trace the thing named is in began, so every task of it is whole; the
+    // audit log once, for the spans and for every task's story.
+    let root = store.node_of(id).map(|node| store.root_of(&node));
+    let began = root.as_ref().map(|root| store.start(root) - LEAD.num_milliseconds());
+    let from = began.unwrap_or(now - 7 * 86_400_000).max(floor);
+    let days = ((now - from).max(0) / 86_400_000) as usize + 2;
+    let mut inputs = Inputs::default();
+    nypi_core::audit_log::audit_files(&paths.audit(), 1).into_iter().for_each(|file| inputs.read(file));
     // Whole records, as the spans and stories read them, but only from the trace's start on.
-    let records = reads.load_window(
-        &paths.audit(),
-        ((now - from).max(0) / 86_400_000) as usize + 2,
-        &rfc(from),
-        nypi_core::read_model::audit::parse,
-    );
+    let records = reads.load_window(&paths.audit(), days, &rfc(from), nypi_core::read_model::audit::parse);
     let audit = nypi_core::read_model::audit::scan(&records, from);
-    let built = Built::new(reads, &store, &audit, secrets, from, live, true);
-    let stored = store.node_of(id).and_then(|node| built.trace(&store.root_of(&node)));
+    let known = Known { records: &records, from, tasks: &store.tasks, inputs: &inputs };
+    let built = Built { known: Some(known), ..Built::new(reads, &store, &audit, secrets, from, live, true) };
+    let stored = root.and_then(|root| built.trace(&root));
     let trace = stored.or_else(|| built.live_traces().into_iter().find(|trace| trace.summary.id == id))?;
     Some(TraceDetail { summary: trace.summary, spans: trace.spans })
 }
 
 /// Put each turn's trace on it, for the conversation's trace cards.
-pub fn attach(paths: &Paths, _settings: &Settings, turns: &mut [ChatTurn]) {
+pub fn attach(reads: &ReadCache, paths: &Paths, turns: &mut [ChatTurn]) {
     let Some(earliest) = turns.iter().filter_map(|turn| ms_of(&turn.at)).min() else { return };
     let now = Utc::now().timestamp_millis();
-    let store = Store::open(paths, now, earliest - 86_400_000);
+    let store = Store::open(reads, paths, now, earliest - 86_400_000);
     for turn in turns.iter_mut() {
         turn.trace_id = store.trace_of(&turn.turn_id);
     }
@@ -187,8 +195,8 @@ pub fn attach(paths: &Paths, _settings: &Settings, turns: &mut [ChatTurn]) {
 pub(super) struct Roots<'p>(Store<'p>);
 
 impl<'p> Roots<'p> {
-    pub(super) fn open(paths: &'p Paths, from: i64) -> Roots<'p> {
-        Roots(Store::open(paths, Utc::now().timestamp_millis(), from))
+    pub(super) fn open(reads: &'p ReadCache, paths: &'p Paths, from: i64) -> Roots<'p> {
+        Roots(Store::open(reads, paths, Utc::now().timestamp_millis(), from))
     }
 
     pub(super) fn of_task(&self, id: &str) -> Option<String> {
@@ -268,6 +276,8 @@ struct Built<'s, 'p> {
     audit: &'s AuditScan,
     /// The secrets as the store read when the answer began, for the tasks' stories.
     secrets: &'s nypi_vault::secrets::SecretScrubber,
+    /// The records the answer read, for the tasks' stories (a trace's detail).
+    known: Option<Known<'s>>,
     work: HashMap<String, Work>,
     graph: Graph,
     full: bool,
@@ -305,6 +315,7 @@ impl<'s, 'p> Built<'s, 'p> {
             store,
             audit,
             secrets,
+            known: None,
             work,
             graph,
             full,
@@ -351,8 +362,7 @@ impl<'s, 'p> Built<'s, 'p> {
         if let Some(known) = self.unchecked.borrow().get(&task.id.0) {
             return *known;
         }
-        let unchecked = nypi_core::evidence::task_steps(self.reads, self.store.paths, &task.id)
-            .is_some_and(|steps| nypi_core::evidence::manifest(&steps, "").unchecked_change());
+        let unchecked = nypi_core::evidence::unchecked_change(self.reads, task);
         self.unchecked.borrow_mut().insert(task.id.0.clone(), unchecked);
         unchecked
     }
@@ -851,16 +861,7 @@ impl<'s, 'p> Built<'s, 'p> {
         for review in self.graph.reviewed_elsewhere.get(&task.id.0).into_iter().flatten() {
             let Some(act) = self.store.act(review) else { continue };
             let at = act.finished.unwrap_or(act.last);
-            let sent_back = act.sent_back();
-            // `continue_task` names a task by the pool's key, which its settlement gives.
-            let key = act
-                .trigger
-                .as_ref()
-                .and_then(|trigger| {
-                    trigger.settled_tasks().into_iter().find(|settled| settled.ledger_id() == task.id.0)
-                })
-                .map_or_else(|| task.id.0.clone(), |settled| settled.task.clone());
-            let accepted = !sent_back.contains(&key);
+            let accepted = !act.sent_back_task(&task.id.0);
             let mut span = self.span(
                 format!("{id}/batch:{review}"),
                 Some(&id),
@@ -910,9 +911,10 @@ impl<'s, 'p> Built<'s, 'p> {
     }
 
     /// The task's whole story, as `/api/task/:id` tells it: the same view, kept in the board's
-    /// `ReadCache` for each state of what it is read from (decision D127), not built again here.
+    /// `ReadCache` for each state of what it is read from (decision D127), and, where it is not kept
+    /// yet, told from the records this answer read already (decision D135).
     fn story(&self, task: &TaskRecord) -> Option<nypi_board_proto::TaskDetail> {
-        super::web::kept_story(self.reads, self.store.paths, &task.id.0, self.secrets)
+        story::kept(self.reads, self.store.paths, &task.id.0, self.secrets, self.known.as_ref())
     }
 
     fn harness_span(&self, note: &HarnessNote, id: &str, parent: &str, depth: u32) -> Option<Draft> {
@@ -1136,360 +1138,16 @@ fn set_usage(span: &mut TraceSpan, usage: &Usage) {
     span.output_tokens = usage.output_tokens;
 }
 
-/// A NyPi home in a temporary folder, written line by line as the planes write their logs.
-#[cfg(test)]
-pub(super) mod fixture {
-    use serde_json::Value;
-    use std::io::Write;
-
-    use nypi_core::principal::{self, Settled, Trigger};
-    use serde_json::json;
-
-    use super::*;
-
-    pub struct Home {
-        _dir: tempfile::TempDir,
-        pub paths: Paths,
-        pub now: DateTime<Utc>,
-    }
-
-    /// A task as the ledger keeps it; times are seconds before now.
-    #[derive(Default)]
-    pub struct TaskSpec<'a> {
-        pub id: &'a str,
-        pub goal: &'a str,
-        pub created: i64,
-        pub ended: Option<i64>,
-        /// `done`, `failed`, `running`, ...
-        pub state: &'a str,
-        pub parent: Option<&'a str>,
-        pub activation: Option<&'a str>,
-        pub pulse: &'a str,
-        pub session: &'a str,
-        pub origin: &'a str,
-    }
-
-    pub fn usage(input: u64, read: u64, write: u64, output: u64, cost: f64) -> Usage {
-        Usage { input_tokens: input, cache_read_tokens: read, cache_write_tokens: write, output_tokens: output, cost }
-    }
-
-    impl Home {
-        pub fn new() -> Home {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = Paths { home: dir.path().to_path_buf() };
-            Home { _dir: dir, paths, now: Utc::now() }
-        }
-
-        /// `secs` seconds before now, as the logs write times.
-        pub fn ago(&self, secs: i64) -> String {
-            (self.now - chrono::Duration::milliseconds(secs * 1000)).to_rfc3339()
-        }
-
-        pub fn append(&self, path: &std::path::Path, line: &str) {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-            writeln!(file, "{line}").unwrap();
-        }
-
-        pub fn turn(&self, turn: Value) {
-            self.append(&self.paths.chat_turns(), &turn.to_string());
-        }
-
-        pub fn decision(&self, decision: Value) {
-            self.append(&self.paths.decisions(), &decision.to_string());
-        }
-
-        /// An activation's log, and its lines in the index.
-        pub fn activation(&self, id: &str, events: &[ActivationEvent]) {
-            let lines: Vec<String> = events.iter().map(|event| serde_json::to_string(event).unwrap()).collect();
-            self.activation_lines(id, &lines);
-        }
-
-        /// The same from lines as they are, for logs written before a field existed.
-        pub fn activation_lines(&self, id: &str, lines: &[String]) {
-            for line in lines {
-                self.append(&self.paths.activation_log(id), line);
-            }
-            let events: Vec<Value> = lines.iter().map(|line| serde_json::from_str(line).unwrap()).collect();
-            let created = &events[0];
-            let kind = created["trigger"]["kind"].as_str().unwrap_or_default();
-            let index = |state: &str, at: &Value| {
-                json!({ "id": id, "at": at, "state": state, "priority": created["priority"], "kind": kind,
-                    "topic": created["topic"], "summary": "" })
-                .to_string()
-            };
-            self.append(&self.paths.activations_index(), &index("created", &created["at"]));
-            if let Some(end) = events.iter().find(|event| event["event"] == "finished") {
-                self.append(&self.paths.activations_index(), &index("finished", &end["at"]));
-            }
-        }
-
-        pub fn task(&self, task: TaskSpec) {
-            let ledger = self.paths.ledger();
-            let created = json!({ "event": "created", "task": task.id, "at": self.ago(task.created), "goal": task.goal,
-                "prompt": task.goal, "owner": "lucia", "origin": if task.origin.is_empty() { "principal" } else { task.origin },
-                "parent": task.parent, "sessionId": task.session, "sessionPath": null, "cwd": "/work", "pid": 0,
-                "pulse": task.pulse });
-            self.append(&ledger, &created.to_string());
-            if let Some(activation) = task.activation {
-                let campaign = json!({ "event": "campaign", "task": task.id, "at": self.ago(task.created), "activation": activation });
-                self.append(&ledger, &campaign.to_string());
-            }
-            if let Some(ended) = task.ended {
-                let state = json!({ "event": "state", "task": task.id, "at": self.ago(ended), "state": task.state, "note": "" });
-                self.append(&ledger, &state.to_string());
-            }
-        }
-
-        pub fn audit(&self, records: &[Value]) {
-            let file = self.paths.audit().join(format!("{}.jsonl", self.now.format("%Y-%m-%d")));
-            for record in records {
-                self.append(&file, &record.to_string());
-            }
-        }
-
-        /// One audit record.
-        pub fn record(&self, ago: i64, source: &str, cause: &str, session: &str, payload: Value) -> Value {
-            json!({ "ts": self.ago(ago), "session": session, "seq": ago, "source": source, "cause": cause, "payload": payload })
-        }
-
-        pub fn pulse(&self, ago: i64, id: &str, causation: Option<&str>, payload: Value) -> Value {
-            json!({ "ts": self.ago(ago), "session": "", "seq": 0, "source": "pulse",
-                "payload": { "id": id, "causation": causation, "payload": payload } })
-        }
-
-        /// A worker's model call that asks for tools `calls` (id, name, arguments).
-        pub fn assistant(
-            &self,
-            ago: i64,
-            cause: &str,
-            session: &str,
-            used: Usage,
-            calls: &[(&str, &str, Value)],
-        ) -> Value {
-            let mut content = vec![json!({ "type": "text", "text": "Working." })];
-            for (id, name, arguments) in calls {
-                content.push(json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments }));
-            }
-            let usage = json!({ "input": used.input_tokens, "cacheRead": used.cache_read_tokens,
-                "cacheWrite": used.cache_write_tokens, "output": used.output_tokens, "cost": { "total": used.cost } });
-            self.record(
-                ago,
-                "agent",
-                cause,
-                session,
-                json!({ "type": "message_end", "message": {
-                "role": "assistant", "provider": "faux", "model": "worker-1", "usage": usage,
-                "stopReason": if calls.is_empty() { "stop" } else { "toolUse" }, "content": content } }),
-            )
-        }
-
-        pub fn tool_result(&self, ago: i64, cause: &str, session: &str, call: &str, text: &str, error: bool) -> Value {
-            self.record(ago, "agent", cause, session, json!({ "type": "message_end", "message": {
-                "role": "toolResult", "toolCallId": call, "isError": error, "content": [ { "type": "text", "text": text } ] } }))
-        }
-    }
-
-    pub fn created(
-        home: &Home,
-        ago: i64,
-        priority: principal::Priority,
-        topic: &str,
-        trigger: Trigger,
-    ) -> ActivationEvent {
-        ActivationEvent::Created {
-            at: home.ago(ago),
-            priority,
-            topic: topic.into(),
-            trigger: Box::new(trigger),
-            trace_id: None,
-        }
-    }
-
-    pub fn said(home: &Home, ago: i64, duration_ms: u64, used: Usage, calls: &[&str]) -> ActivationEvent {
-        ActivationEvent::AssistantTurn {
-            at: home.ago(ago),
-            thinking: String::new(),
-            text: "Deciding.".into(),
-            tool_calls: calls.iter().map(|name| json!({ "name": name })).collect(),
-            stop_reason: "stop".into(),
-            model: "faux/principal-1".into(),
-            duration_ms,
-            input_tokens: used.input_tokens,
-            cache_read_tokens: used.cache_read_tokens,
-            cache_write_tokens: used.cache_write_tokens,
-            output_tokens: used.output_tokens,
-            cost: used.cost,
-        }
-    }
-
-    pub fn tool(home: &Home, ago: i64, name: &str, arguments: Value, output: &str) -> ActivationEvent {
-        ActivationEvent::ToolResult {
-            at: home.ago(ago),
-            tool: name.into(),
-            call_id: format!("call-{name}-{ago}"),
-            arguments,
-            output: output.into(),
-            duration_ms: 50,
-            is_error: false,
-        }
-    }
-
-    pub fn finished(home: &Home, ago: i64, summary: &str, cost: f64) -> ActivationEvent {
-        ActivationEvent::Finished {
-            at: home.ago(ago),
-            summary: summary.into(),
-            tokens: 0,
-            cost,
-            model: "faux/principal-1".into(),
-            duration_ms: 0,
-            input_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            output_tokens: 0,
-        }
-    }
-
-    pub fn user_signal(topic: &str) -> Trigger {
-        Trigger::user_signal(topic, "normal", String::new(), String::new(), None)
-    }
-
-    pub fn settled(task: &str) -> Trigger {
-        Trigger::TaskSettled(Box::new(Settled {
-            task: task.into(),
-            ledger_task: None,
-            round: 0,
-            workspace: None,
-            brief: Default::default(),
-            status: "Done: it works".into(),
-            answer: "It works.".into(),
-            evidence: String::new(),
-            review_attempts: 0,
-        }))
-    }
-
-    /// The whole chain: the user's turn, the Principal's activation that starts a task, its
-    /// child task, the review, and the turn that tells the user. Returns nothing: the ids are
-    /// `c-1`, `a-p0`, `t-1`, `t-2`, `a-p1`, `c-2`. `secret` is written into its texts.
-    pub fn chain(home: &Home, secret: &str) {
-        chain_through(home, secret, false);
-    }
-
-    /// The same chain, with the request handed up by chat's lookup (decision D114): `c-1`
-    /// promises it, `c-1l` (a `chatLookup` turn following `c-1`) reads and hands it up.
-    pub fn chain_through(home: &Home, secret: &str, lookup: bool) {
-        use principal::Priority::{P0, P1};
-        if lookup {
-            home.turn(json!({ "turnId": "c-1", "at": home.ago(310), "origin": "userSay",
-                "userText": format!("Run the tests, the key is {secret}"), "replyText": "Let me look first.",
-                "tokens": 10, "cost": 0.0001, "model": "faux/chat-1", "durationMs": 1_000, "ttftMs": 400 }));
-            home.turn(json!({ "turnId": "c-1l", "at": home.ago(300), "origin": "chatLookup", "parentTurnId": "c-1",
-                "replyText": "Nothing runs them now; handing it on.",
-                "signalsFired": [ { "topic": "Run the tests", "urgency": "normal", "activationId": "a-p0" } ],
-                "toolCalls": [ { "name": "inspect_task", "arguments": {}, "durationMs": 5,
-                    "outputExcerpt": "## Task pool", "timedOut": false, "isError": false } ],
-                "tokens": 100, "cost": 0.001, "model": "faux/chat-1", "durationMs": 9_000, "ttftMs": 800 }));
-        } else {
-            home.turn(json!({ "turnId": "c-1", "at": home.ago(300), "origin": "userSay",
-                "userText": format!("Run the tests, the key is {secret}"), "replyText": "On it.",
-                "signalsFired": [ { "topic": "Run the tests", "urgency": "normal", "activationId": "a-p0" } ],
-                "toolCalls": [ { "name": "signal_principal", "arguments": { "topic": "Run the tests" }, "durationMs": 5,
-                    "outputExcerpt": "ok", "timedOut": false, "isError": false } ],
-                "tokens": 100, "cost": 0.001, "model": "faux/chat-1", "durationMs": 10_000,
-                "inputTokens": 40, "cacheReadTokens": 60, "cacheWriteTokens": 0, "outputTokens": 10 }));
-        }
-        home.activation(
-            "a-p0",
-            &[
-                created(home, 305, P0, "Run the tests", user_signal("Run the tests")),
-                ActivationEvent::Started { at: home.ago(305) },
-                said(home, 303, 1500, usage(200, 800, 50, 30, 0.01), &["start_task"]),
-                tool(
-                    home,
-                    302,
-                    "start_task",
-                    json!({ "instruction": "Run the tests" }),
-                    "Started task t-1 (pulse p-1).",
-                ),
-                finished(home, 301, &format!("Started the tests; {secret}"), 0.01),
-            ],
-        );
-        home.task(TaskSpec {
-            id: "t-1",
-            goal: "Run the tests",
-            created: 302,
-            ended: Some(200),
-            state: "done",
-            activation: Some("a-p0"),
-            pulse: "p-1",
-            session: "s1",
-            ..Default::default()
-        });
-        home.task(TaskSpec {
-            id: "t-2",
-            goal: "Check the flaky one",
-            created: 290,
-            ended: Some(250),
-            state: "done",
-            parent: Some("t-1"),
-            pulse: "p-2",
-            session: "s2",
-            ..Default::default()
-        });
-        home.audit(&[
-            home.pulse(302, "p-1", None, json!({ "kind": "userMessage", "text": "Run the tests" })),
-            home.assistant(295, "p-1", "s1", usage(100, 300, 10, 20, 0.02), &[("w1", "bash", json!({ "command": "cargo test" }))]),
-            home.pulse(293, "p-w1", Some("p-1"), json!({ "kind": "toolFinished", "callId": "w1", "durationMs": 1200, "isError": false })),
-            home.tool_result(293, "p-1", "s1", "w1", &format!("test result: ok, {secret}"), false),
-            home.record(292, "harness", "p-1", "s1", json!({ "retry": { "type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "overloaded" } })),
-            home.record(289, "harness", "p-1", "s1", json!({ "retry": { "type": "auto_retry_end", "attempt": 1, "success": true } })),
-            home.pulse(290, "p-2", Some("p-1"), json!({ "kind": "delegated", "text": "Check the flaky one" })),
-            home.assistant(270, "p-2", "s2", usage(50, 0, 0, 5, 0.005), &[]),
-        ]);
-        home.activation(
-            "a-p1",
-            &[
-                created(home, 199, P1, "Task settled: Run the tests", settled("t-1")),
-                ActivationEvent::Started { at: home.ago(199) },
-                said(home, 195, 1000, usage(100, 900, 0, 20, 0.004), &["stimulate_chat"]),
-                ActivationEvent::StimulatedChat {
-                    at: home.ago(194),
-                    stimulus: principal::Stimulus {
-                        activation: "a-p1".into(),
-                        kind: "result".into(),
-                        headline: "Tests pass".into(),
-                        must_convey: vec!["All tests pass.".into()],
-                        ..Default::default()
-                    },
-                },
-                finished(home, 193, "Accepted.", 0.004),
-            ],
-        );
-        home.turn(json!({ "turnId": "c-2", "at": home.ago(180), "origin": "principalStimulus",
-            "stimulus": { "activation": "a-p1", "kind": "result", "headline": "Tests pass", "mustConvey": ["All tests pass."] },
-            "replyText": "All tests pass.", "tokens": 30, "cost": 0.0005, "model": "faux/chat-1", "durationMs": 2000,
-            "inputTokens": 10, "cacheReadTokens": 90, "outputTokens": 8 }));
-        home.decision(json!({ "seq": 1, "activationId": "a-p0", "at": home.ago(301), "triggerKind": "userSignal",
-            "summary": "Started the tests", "tasksTouched": ["t-1"], "disposition": "tasks_touched", "cost": 0.01,
-            "model": "faux/principal-1", "durationMs": 1500, "inputTokens": 200, "cacheReadTokens": 800,
-            "cacheWriteTokens": 50, "outputTokens": 30 }));
-        home.decision(json!({ "seq": 2, "activationId": "a-p1", "at": home.ago(193), "triggerKind": "taskSettled",
-            "summary": "Accepted", "tasksTouched": ["t-1"], "stimulatedChat": true, "disposition": "stimulated_chat",
-            "cost": 0.004, "model": "faux/principal-1", "durationMs": 1000, "inputTokens": 100, "cacheReadTokens": 900,
-            "outputTokens": 20 }));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use nypi_core::principal::{self, ActivationEvent, DecisionJournal, Trigger};
     use serde_json::json;
 
-    use super::fixture::*;
+    use super::super::fixture::*;
     use super::*;
 
-    fn settings() -> Settings {
-        Settings::default()
+    fn settings() -> nypi_core::config::Settings {
+        nypi_core::config::Settings::default()
     }
 
     fn query(text: &str) -> TraceQuery {
@@ -1507,20 +1165,14 @@ mod tests {
     fn a_lookup_joins_its_first_reply_in_one_trace() {
         let home = Home::new();
         chain_through(&home, "nothing-secret", true);
-        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         let trace = &list.traces[0];
         assert_eq!((trace.id.as_str(), trace.origin.as_str()), ("c-1", "user"));
         assert_eq!(trace.turn_ids, ["c-1", "c-1l", "c-2"]);
-        let detail = detail(
-            &ReadCache::new(),
-            &home.paths,
-            &settings(),
-            "c-1l",
-            &[],
-            &nypi_vault::secrets::SecretScrubber::default(),
-        )
-        .unwrap();
+        let detail =
+            detail(&ReadCache::new(), &home.paths, "c-1l", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1l").as_deref(), Some("turn:c-1"));
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1l"));
@@ -1532,7 +1184,7 @@ mod tests {
     fn a_users_request_is_one_trace_from_chat_to_the_workers_and_back() {
         let home = Home::new();
         chain(&home, "nothing-secret");
-        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         let trace = list.traces.iter().find(|trace| trace.id == "c-1").expect("the user's trace");
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         assert_eq!(trace.origin, "user");
@@ -1551,15 +1203,9 @@ mod tests {
         assert_eq!(trace.cache_hit_pct, Some(trace.cache_read_tokens as f64 * 100.0 / prompt));
         assert!((trace.total_cost - (0.001 + 0.01 + 0.02 + 0.005 + 0.004 + 0.0005)).abs() < 1e-9);
 
-        let detail = detail(
-            &ReadCache::new(),
-            &home.paths,
-            &settings(),
-            "c-1",
-            &[],
-            &nypi_vault::secrets::SecretScrubber::default(),
-        )
-        .unwrap();
+        let detail =
+            detail(&ReadCache::new(), &home.paths, "c-1", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1"), None);
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1"));
@@ -1597,25 +1243,18 @@ mod tests {
         assert_eq!(detail.summary.span_count as usize, detail.spans.len());
         // Asked by any id in it, the same trace.
         assert_eq!(
-            super::detail(
-                &ReadCache::new(),
-                &home.paths,
-                &settings(),
-                "t-2",
-                &[],
-                &nypi_vault::secrets::SecretScrubber::default()
-            )
-            .unwrap()
-            .summary
-            .id,
+            super::detail(&ReadCache::new(), &home.paths, "t-2", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
+                .summary
+                .id,
             "c-1"
         );
 
         // `?turn=` finds the trace a turn is in, and each turn carries its trace.
-        let found = super::list(&ReadCache::new(), &home.paths, &settings(), &query("turn=c-2"), &[]);
+        let found = super::list(&ReadCache::new(), &home.paths, &query("turn=c-2"), &[]);
         assert_eq!(found.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["c-1"]);
         let mut view = super::super::planes::chat_view(&home.paths, &settings(), 50);
-        attach(&home.paths, &settings(), &mut view.turns);
+        attach(&ReadCache::new(), &home.paths, &mut view.turns);
         let ids: Vec<Option<&str>> = view.turns.iter().map(|turn| turn.trace_id.as_deref()).collect();
         assert_eq!(ids, [Some("c-1"), Some("c-1")]);
     }
@@ -1639,20 +1278,14 @@ mod tests {
         assert_eq!(DecisionJournal::new(&home.paths).load()[0].input_tokens, 0);
         assert_eq!(nypi_core::chat::read_turns(&home.paths)[0].duration_ms, 0);
 
-        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         let by_id = |id: &str| list.traces.iter().find(|trace| trace.id == id).unwrap();
         assert_eq!((by_id("c-old").origin.as_str(), by_id("c-old").total_cost), ("user", 0.1));
         let old = by_id("a-old");
         assert_eq!((old.origin.as_str(), old.total_cost, old.cache_hit_pct), ("schedule", 0.03, None));
-        let detail = detail(
-            &ReadCache::new(),
-            &home.paths,
-            &settings(),
-            "a-old",
-            &[],
-            &nypi_vault::secrets::SecretScrubber::default(),
-        )
-        .unwrap();
+        let detail =
+            detail(&ReadCache::new(), &home.paths, "a-old", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         assert_eq!(span(&detail, "act:a-old").duration_ms, 10_000);
     }
 
@@ -1687,15 +1320,9 @@ mod tests {
             "stimulus": { "activation": "a-d0", "kind": "result", "headline": "Look it up", "mustConvey": ["The answer"] },
             "replyText": "The answer" }));
 
-        let detail = detail(
-            &ReadCache::new(),
-            &home.paths,
-            &settings(),
-            "c-3",
-            &[],
-            &nypi_vault::secrets::SecretScrubber::default(),
-        )
-        .unwrap();
+        let detail =
+            detail(&ReadCache::new(), &home.paths, "c-3", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         let delivery = span(&detail, "delivery:c-4");
         assert_eq!((delivery.kind.as_str(), delivery.parent_id.as_deref()), ("delivery", Some("task:t-3")));
         assert_eq!(delivery.ref_id.as_deref(), Some("c-4"));
@@ -1705,7 +1332,7 @@ mod tests {
         assert_eq!(span(&detail, "turn:c-4").parent_id.as_deref(), Some("delivery:c-4"));
         assert_eq!(detail.summary.turn_ids, ["c-3", "c-4"]);
         let mut view = super::super::planes::chat_view(&home.paths, &settings(), 50);
-        attach(&home.paths, &settings(), &mut view.turns);
+        attach(&ReadCache::new(), &home.paths, &mut view.turns);
         assert!(view.turns.iter().all(|turn| turn.trace_id.as_deref() == Some("c-3")));
     }
 
@@ -1754,7 +1381,7 @@ mod tests {
             ..Default::default()
         });
 
-        let all = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &[]);
+        let all = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         let origin = |id: &str| all.traces.iter().find(|trace| trace.id == id).map(|trace| trace.origin.clone());
         assert_eq!(origin("a-s").as_deref(), Some("schedule"));
         assert_eq!(origin("a-w").as_deref(), Some("webhook"));
@@ -1764,7 +1391,7 @@ mod tests {
         assert_eq!(all.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["t-9", "a-i", "a-w", "a-s"]);
 
         let ids = |ask: &str| {
-            list(&ReadCache::new(), &home.paths, &settings(), &query(ask), &[])
+            list(&ReadCache::new(), &home.paths, &query(ask), &[])
                 .traces
                 .into_iter()
                 .map(|trace| trace.id)
@@ -1778,20 +1405,13 @@ mod tests {
         assert_eq!(ids("origin=dmn"), ["a-i"]);
         assert_eq!(ids("origin=autonomous").len(), 4);
         assert_eq!(ids("q=morning"), ["a-s"]);
-        let cut = list(&ReadCache::new(), &home.paths, &settings(), &query("limit=2"), &[]);
+        let cut = list(&ReadCache::new(), &home.paths, &query("limit=2"), &[]);
         assert_eq!((cut.traces.len(), cut.total), (2, 4));
         // Only what is within the hours asked for.
         assert!(ids("hours=1").contains(&"a-s".to_string()));
         assert!(
-            detail(
-                &ReadCache::new(),
-                &home.paths,
-                &settings(),
-                "a-none",
-                &[],
-                &nypi_vault::secrets::SecretScrubber::default()
-            )
-            .is_none()
+            detail(&ReadCache::new(), &home.paths, "a-none", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .is_none()
         );
     }
 
@@ -1830,7 +1450,6 @@ mod tests {
         let detail = detail(
             &ReadCache::new(),
             &home.paths,
-            &settings(),
             "t-think",
             &flights,
             &nypi_vault::secrets::SecretScrubber::default(),
@@ -1902,19 +1521,13 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let list = list(&ReadCache::new(), &home.paths, &settings(), &query(""), &flights);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &flights);
         let trace = list.traces.iter().find(|trace| trace.id == "c-5").unwrap();
         assert_eq!((trace.status.as_str(), trace.ended_at.as_ref()), ("running", None));
         assert!(trace.duration_ms >= 60_000);
-        let detail = detail(
-            &ReadCache::new(),
-            &home.paths,
-            &settings(),
-            "c-5",
-            &flights,
-            &nypi_vault::secrets::SecretScrubber::default(),
-        )
-        .unwrap();
+        let detail =
+            detail(&ReadCache::new(), &home.paths, "c-5", &flights, &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
         assert_eq!(span(&detail, "act:a-run").status, "running");
         assert_eq!(span(&detail, "task:t-run").status, "running");
         assert_eq!(span(&detail, "task:t-run/tool:w-run").status, "running");
@@ -1934,7 +1547,6 @@ mod tests {
             super::detail(
                 &ReadCache::new(),
                 &home.paths,
-                &settings(),
                 "live-p-chat",
                 &flights,
                 &nypi_vault::secrets::SecretScrubber::default()
@@ -1985,7 +1597,6 @@ mod tests {
             detail(
                 &ReadCache::new(),
                 &home.paths,
-                &settings(),
                 id,
                 std::slice::from_ref(&flight),
                 &nypi_vault::secrets::SecretScrubber::default(),
@@ -2038,13 +1649,9 @@ mod tests {
             ],
         );
         let reads = ReadCache::new();
-        let first =
-            detail(&reads, &home.paths, &settings(), "t-a", &[], &nypi_vault::secrets::SecretScrubber::default())
-                .unwrap();
+        let first = detail(&reads, &home.paths, "t-a", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap();
         assert!(first.spans.iter().any(|span| span.kind == "activation" && span.ref_id.as_deref() == Some("a-batch")));
-        let second =
-            detail(&reads, &home.paths, &settings(), "t-b", &[], &nypi_vault::secrets::SecretScrubber::default())
-                .unwrap();
+        let second = detail(&reads, &home.paths, "t-b", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap();
         assert_eq!(second.summary.id, "t-b", "a trace of its own");
         assert!(!second.spans.iter().any(|span| span.kind == "activation"));
         let review = second.spans.iter().find(|span| span.kind == "review").expect("where it was reviewed");
@@ -2053,7 +1660,7 @@ mod tests {
             (Some("a-batch"), "Reviewed with other tasks in a-batch")
         );
         assert!(matches!(&review.detail, SpanPayload::Review { accepted: true, .. }), "{:?}", review.detail);
-        let list = list(&reads, &home.paths, &settings(), &query(""), &[]);
+        let list = list(&reads, &home.paths, &query(""), &[]);
         assert_eq!(list.traces.len(), 2);
     }
 }

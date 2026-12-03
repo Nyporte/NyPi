@@ -5,8 +5,9 @@ use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{AssistantMessage, ContentBlock, Message, StopReason, text_of};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{Ledger, LedgerEvent, RESTART_LIMIT, TaskState, new_task_id, now};
-use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
+use nypi_core::runtime::{Job, RunRequest, Runtime, RuntimeOptions, SessionMode};
 use nypi_core::session::SessionStore;
+use nypi_core::task_pool::ReviewPolicy;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -161,7 +162,7 @@ async fn a_prompt_the_session_never_saw_is_sent_again_and_crash_loops_end() {
     let (path, id) = crashed_session(home.path(), work.path(), "crash me", true);
     let ledger = Ledger::new(Paths { home: home.path().to_path_buf() }.ledger());
     for _ in 1..RESTART_LIMIT {
-        ledger.append(&LedgerEvent::Resumed { task: id.clone(), at: now(), pid: DEAD_PID }).unwrap();
+        ledger.append(&LedgerEvent::Resumed { task: id.clone(), at: now(), pid: DEAD_PID, pulse: None }).unwrap();
     }
     let faux = FauxProvider::new(vec![]);
     let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::Open(path));
@@ -169,6 +170,98 @@ async fn a_prompt_the_session_never_saw_is_sent_again_and_crash_loops_end() {
     assert!(format!("{error}").contains("restart limit"), "{error}");
     assert_eq!(ledger.get(&id).unwrap().state, TaskState::Failed);
     assert!(faux.requests().is_empty(), "a task past the limit makes no request");
+}
+
+fn audit_of(home: &std::path::Path) -> Vec<serde_json::Value> {
+    let files = std::fs::read_dir(Paths { home: home.to_path_buf() }.audit()).unwrap();
+    let mut lines = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        lines.extend(text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()));
+    }
+    lines
+}
+
+/// Every round and every resume of a task leaves its pulse with the task, and each record of a
+/// run names the round it was of (decision D135); between runs nothing is named.
+#[tokio::test]
+async fn each_round_and_resume_is_named_in_the_record_and_the_audit_log() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let reply = |text: &str| FauxResponse::text(text);
+    let faux = FauxProvider::new(vec![reply("Done: counted."), reply("Done: again.")]);
+    let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::New);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let id = new_task_id();
+    for round in 0..2 {
+        let request = RunRequest {
+            task: Some(id.clone()),
+            round,
+            trace_id: Some("c-1".into()),
+            review_policy: ReviewPolicy::Direct,
+            ..Default::default()
+        };
+        runtime.run_job(&Job::Prompt(format!("count, round {round}")), request, &tx).await.unwrap();
+    }
+    runtime.inspector().record("harness", json!({ "between": "runs" }));
+    // The process dies in its second round, and another takes the task up.
+    let ledger = runtime.ledger();
+    let lost = [
+        LedgerEvent::Resumed { task: id.clone(), at: now(), pid: DEAD_PID, pulse: None },
+        LedgerEvent::State { task: id.clone(), at: now(), state: TaskState::Running, note: String::new() },
+    ];
+    ledger.append_all(&lost).unwrap();
+    runtime.resume_task(&id, &tx).await.unwrap();
+
+    let task = runtime.ledger().get(&id).unwrap();
+    assert_eq!((task.state, task.round, task.attempt()), (TaskState::Done, 1, 3));
+    assert_eq!(task.review_policy, ReviewPolicy::Direct, "kept through a round and a resume");
+    assert_eq!(task.pulses.len(), 3, "{:?}", task.pulses);
+    assert_eq!(task.pulse.as_ref(), Some(&task.pulses[1]), "the round's, not the resume's");
+
+    let records = audit_of(home.path());
+    let caused = |n: usize| {
+        let cause = json!(task.pulses[n]);
+        records.iter().filter(|r| r["cause"] == cause).cloned().collect::<Vec<_>>()
+    };
+    for (n, round) in [(0, 0), (1, 1), (2, 1)] {
+        let of_run = caused(n);
+        assert!(of_run.iter().any(|r| r["source"] == "harness"));
+        // The resumed run found its reply complete: it took no turn, and published nothing.
+        assert!(n == 2 || of_run.iter().any(|r| r["source"] == "pulse"));
+        for record in of_run {
+            assert_eq!(
+                (&record["taskId"], &record["round"], &record["traceId"]),
+                (&json!(id), &json!(round), &json!("c-1")),
+                "{record}"
+            );
+        }
+    }
+    let resumed = records.iter().find(|r| r["payload"].get("taskResumed").is_some()).unwrap();
+    assert_eq!((&resumed["taskId"], &resumed["payload"]["attempt"]), (&json!(id), &json!(3)));
+    let between = records.iter().find(|r| r["payload"].get("between").is_some()).unwrap();
+    assert!(between.get("taskId").is_none() && between.get("cause").is_none());
+}
+
+/// A resume whose ledger line cannot be written begins nothing.
+#[tokio::test]
+async fn a_resume_that_cannot_be_recorded_leaves_no_run_half_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, id) = crashed_session(home.path(), work.path(), "deploy the site", true);
+    let faux = FauxProvider::new(vec![]);
+    let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::Open(path));
+    let ledger = Paths { home: home.path().to_path_buf() }.ledger();
+    let mode = |mode| std::fs::set_permissions(&ledger, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o400);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let failed = runtime.resume_task(&id, &tx).await;
+    mode(0o600);
+    assert!(failed.is_err() && faux.requests().is_empty());
+    assert_eq!((runtime.inspector().cause(), runtime.inspector().task_context()), (None, String::new()));
+    let task = runtime.ledger().get(&id).unwrap();
+    assert_eq!((task.attempts, task.pulses.len()), (1, 0));
+    assert!(task.is_interrupted(), "and stays to be resumed");
+    assert!(audit_of(home.path()).iter().all(|record| record.get("taskId").is_none()));
 }
 
 /// A campaign task a dead process left (decisions D78, D85): resumed, it is on its workspace and
@@ -207,6 +300,7 @@ async fn a_resumed_campaign_task_still_sees_its_plan_and_workspace() {
             goal: Some("g-5a0b01".into()),
             activation: Some("a-1".into()),
             trace_id: Some("c-1".into()),
+            review_policy: Default::default(),
         })
         .unwrap();
     let faux = FauxProvider::new(vec![FauxResponse::text("Checked the page.\n\nDone: verified.")]);

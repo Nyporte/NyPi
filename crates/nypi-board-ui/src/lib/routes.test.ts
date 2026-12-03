@@ -1,6 +1,6 @@
 // Old addresses keep working: each goes where it lives now.
 import { describe, expect, it } from "vitest";
-import { isBoardPath, legacyRedirect, pageParams, traceListQuery, withoutKeys } from "./routes";
+import { isBoardPath, legacyRedirect, linkKind, pageParams, traceListQuery, withoutKeys } from "./routes";
 
 describe("legacyRedirect", () => {
   it.each([
@@ -14,8 +14,22 @@ describe("legacyRedirect", () => {
     ["/devices", "", "/health?tab=devices"],
     ["/system", "", "/health?tab=system"],
     ["/chat/", "", "/"],
+    ["/chat", "?turn=c-1", "/?turn=c-1"],
+    ["/chat", "?approval=a-1", "/?approval=a-1"],
+    ["/chat/", "?join=ABCD-1234", "/?join=ABCD-1234"],
+    ["/vault", "?path=20-areas/a%20%26%20b.md", "/brain?tab=vault&path=20-areas%2Fa%20%26%20b.md"],
+    ["/vault", "?goal=g-1&path=x.md", "/work?tab=goals&goal=g-1"],
+    ["/notes", "?goal=g-1&path=x.md", "/brain?tab=vault&path=x.md"],
+    ["/activity", "", "/traces?tab=raw"],
+    ["/activity", "?kind=alert", "/traces?tab=raw&kind=alert"],
+    ["/activity", "?kind=task&q=a%26b%20c&hours=168", "/traces?tab=raw&kind=task&eq=a%26b+c&ehours=168"],
   ])("%s%s → %s", (path, search, to) => {
     expect(legacyRedirect(path, search)).toBe(to);
+  });
+  it("never carries the board's token on", () => {
+    expect(legacyRedirect("/chat", "?token=secret&turn=c-1")).toBe("/?turn=c-1");
+    expect(legacyRedirect("/chat", "?token=secret")).toBe("/");
+    expect(legacyRedirect("/activity", "?token=secret&kind=task")).toBe("/traces?tab=raw&kind=task");
   });
   it("leaves current addresses alone", () => {
     for (const p of ["/", "/traces", "/trace/t-1", "/work", "/task/x", "/activation/a-1", "/brain", "/health", "/settings"]) {
@@ -46,6 +60,17 @@ describe("isBoardPath", () => {
     expect(isBoardPath("relative/path")).toBe(false);
     expect(isBoardPath(undefined)).toBe(false);
     expect(isBoardPath("")).toBe(false);
+  });
+});
+
+describe("linkKind", () => {
+  it("tells a link of the board, within the page, outside, and one emptied by the sanitizer apart", () => {
+    expect(linkKind("/task/t-1")).toBe("board");
+    expect(linkKind("#user-content-fn-1")).toBe("fragment");
+    expect(linkKind("https://example.com/#top")).toBe("outside");
+    expect(linkKind("//example.com/x")).toBe("outside");
+    expect(linkKind("mailto:user@example.com")).toBe("outside");
+    for (const none of ["", " ", null, undefined]) expect(linkKind(none)).toBe("none");
   });
 });
 

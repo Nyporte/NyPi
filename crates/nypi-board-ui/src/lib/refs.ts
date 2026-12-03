@@ -1,6 +1,7 @@
 // The `[tN]` references a worker's report cites, matched to the tool steps of its story: a step is
 // cited by the `[tN]` its output was marked with, else by its place among the task's tool steps.
 import type { StoryStep } from "@/api/types";
+import { linkWikilinks } from "./wikilinks";
 
 export function stepRefs(steps: StoryStep[]): (string | null)[] {
   let count = 0;
@@ -54,6 +55,14 @@ export function linkCitations(markdown: string): string {
       return part;
     })
     .join("");
+}
+
+/** Markdown as it is rendered: its wikilinks made links, then, when `cites`, its citations. In that
+ * order, since a `[tN]` inside `[[path|label]]` is the label's, and a link put there first would
+ * leave no wikilink to find. */
+export function linkReferences(markdown: string, cites: boolean): string {
+  const linked = linkWikilinks(markdown);
+  return cites ? linkCitations(linked) : linked;
 }
 
 /** The tool step a citation names, by `stepRefs`' rule. */

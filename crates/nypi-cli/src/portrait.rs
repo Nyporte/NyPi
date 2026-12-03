@@ -15,7 +15,7 @@ pub fn list(paths: &Paths) -> anyhow::Result<i32> {
         );
         return Ok(0);
     }
-    nypi_hub::outln!("{} traits, most shown first (nypi portrait show <id> for the words behind one):", traits.len());
+    nypi_hub::outln!("{} traits, by category (nypi portrait show <id> for the words behind one):", traits.len());
     for t in traits {
         nypi_hub::outln!("{}  {:<10}  {}  (shown {}×)", t.id, t.category.label(), t.text, t.shown);
     }

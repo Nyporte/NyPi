@@ -236,8 +236,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         // In front: what the window shows needs no banner; a notice `nypi` handed over still shows.
         let handed = notification.request.content.userInfo["handed"] as? Bool ?? false
-        let looking = Thread.isMainThread ? userIsLooking() : DispatchQueue.main.sync { self.userIsLooking() }
-        completionHandler(handed || !looking ? [.banner, .list, .sound] : [.list])
+        // Asked on the main thread, never waited for from this one: it may be what the main thread
+        // waits on.
+        DispatchQueue.main.async {
+            completionHandler(handed || !self.userIsLooking() ? [.banner, .list, .sound] : [.list])
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

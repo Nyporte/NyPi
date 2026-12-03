@@ -230,7 +230,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
     };
     let quiet: Topology = client.json("/api/topology").await;
     assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
-    assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 processes linked".into()));
+    assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 runtimes reporting".into()));
     assert_eq!(state(&quiet, "terminal"), (NodeState::Absent, "not open".into()));
     assert_eq!(state(&quiet, "hub").0, NodeState::Absent);
     assert_eq!(state(&quiet, "ledger"), (NodeState::Ready, "0 tasks, 0 open".into()));
@@ -239,7 +239,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
     let mut runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
     client.now_until("the process", |now| now.processes.len() == 1).await;
     let linked: Topology = client.json("/api/topology").await;
-    assert_eq!(state(&linked, "board"), (NodeState::Ready, "1 process linked".into()));
+    assert_eq!(state(&linked, "board"), (NodeState::Ready, "1 runtime reporting".into()));
     assert_eq!(state(&linked, "terminal"), (NodeState::Ready, "1 open, idle".into()));
     assert_eq!(state(&linked, "watchdog").0, NodeState::Ready, "a long-lived process is checking");
     runtime.set_channel("hub");
@@ -448,7 +448,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let note: VaultNoteText = serde_json::from_str(&fetch("/api/vault?path=10-projects/shop/plan.md").await).unwrap();
     assert!(note.text.contains("price list"));
     let outside = client.get("/api/vault?path=../settings.json").send().await.unwrap();
-    assert_eq!(outside.status(), 404, "only notes of the vault");
+    assert_eq!(outside.status(), 400, "only notes of the vault");
 
     // The system map has the planes on it.
     let map: Topology = serde_json::from_str(&fetch("/api/system").await).unwrap();
@@ -919,7 +919,7 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
         BrainSummary, ChatView, MemoryList, SchedulesView, SelfView, Telemetry, TraceDetail, TraceList,
     };
 
-    use super::traces::fixture::{Home, chain};
+    use super::fixture::{Home, chain};
 
     const SECRET: &str = "sk-board-test-1111-secret";
     let home = Home::new();
@@ -1562,4 +1562,237 @@ async fn a_live_stream_lets_its_viewer_go_at_once() {
     assert!(viewers_become(0).await, "the board stopping ends its streams");
     let ended = tokio::time::timeout(Duration::from_secs(5), async { while open.next().await.is_some() {} }).await;
     assert!(ended.is_ok(), "the stream ends with the board");
+}
+
+/// Decision D135: a `settings.json` that is there and does not read is a 500 wherever settings
+/// have a say, never a view made of the defaults; a Save leaves the file as it was; what no
+/// setting has a say in, and a prompt's repair, still work; and the home screen and its stream go
+/// on with the settings that last read, saying so in the inbox.
+#[tokio::test]
+async fn broken_settings_are_a_500_and_are_never_written_over() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::write(paths.settings(), r#"{ "envFiles": [], "chat": { "model": "faux/faux-1" } }"#).unwrap();
+    std::fs::write(paths.models(), serde_json::to_string(&[faux_model()]).unwrap()).unwrap();
+    let client = start_board(home.path()).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap().to_string();
+    assert!(client.json::<Now>("/api/now").await.planes.chat.on);
+
+    let broken = r#"{ "envFiles": [], "chat": { "model": "faux/faux-1" "#;
+    std::fs::write(paths.settings(), broken).unwrap();
+    for path in
+        ["/api/settings", "/api/chat", "/api/principal", "/api/brain/summary", "/api/brain/self", "/api/topology"]
+    {
+        let response = client.get(path).send().await.unwrap();
+        assert_eq!(response.status(), 500, "{path}");
+        let body: Value = response.json().await.unwrap();
+        let why = body["error"].as_str().unwrap();
+        assert!(why.contains("settings.json") && !why.contains(home.path().to_str().unwrap()), "{path}: {why}");
+    }
+    for path in ["/api/vault", "/api/brain/memories", "/api/brain/portrait", "/api/schedules"] {
+        assert_eq!(client.get(path).send().await.unwrap().status(), 200, "{path}");
+    }
+    let saved = client.act(&csrf, json!({ "action": "setModel", "key": "chat.model", "model": "faux/faux-1" })).await;
+    assert_eq!(saved["ok"], false, "{saved}");
+    let saved = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
+    assert_eq!(saved["ok"], false, "{saved}");
+    assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), broken, "left as it was");
+    let custom = "Be brief, {{agent_name}}, for {{user_ref}} work.";
+    let saved = client.act(&csrf, json!({ "action": "savePrompt", "name": "chat", "text": custom })).await;
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let now: Now = client.json("/api/now").await;
+    assert!(now.planes.chat.on, "chat is not shown as off: {:?}", now.planes.chat);
+    let alert = now.inbox.iter().find(|item| matches!(item, InboxItem::Alert { .. })).expect("the inbox says so");
+    let again: Now = client.json("/api/now").await;
+    assert!(again.inbox.contains(alert), "one alert, the same at every look");
+    let mut live = client.get("/api/live?chat=1").send().await.unwrap().bytes_stream();
+    let mut text = String::new();
+    while !text.contains("event: chat\n") {
+        let piece = tokio::time::timeout(Duration::from_secs(5), live.next()).await.expect("the stream goes on");
+        text.push_str(&String::from_utf8_lossy(&piece.unwrap().unwrap()));
+    }
+    assert!(text.contains("faux/faux-1"), "{text}");
+    let cleared = client.act(&csrf, json!({ "action": "acknowledge", "key": alert.key() })).await;
+    assert_eq!(cleared["ok"], true);
+    drop(live);
+    client.now_until("the alert cleared", |now| now.inbox.is_empty()).await;
+
+    std::fs::write(paths.settings(), r#"{ "envFiles": [] }"#).unwrap();
+    assert_eq!(client.get("/api/settings").send().await.unwrap().status(), 200, "mended");
+    client.now_until("chat off, as the file now says", |now| !now.planes.chat.on).await;
+}
+
+/// Decision D135: a note that may not be read is a 400 and one that is not there a 404.
+#[tokio::test]
+async fn a_note_refused_is_a_400_and_a_missing_one_a_404() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.vault().join("00-inbox")).unwrap();
+    std::fs::write(paths.vault().join("00-inbox/kept.md"), "Kept.\n").unwrap();
+    let client = start_board(home.path()).await;
+    for (path, status) in
+        [("00-inbox/kept.md", 200), ("00-inbox/none.md", 404), ("../settings.json", 400), ("00-inbox", 400)]
+    {
+        let response = client.get(&format!("/api/vault?path={path}")).send().await.unwrap();
+        assert_eq!(response.status(), status, "{path}");
+    }
+}
+
+/// Decision D135: an action comes from the board's own page or from a program that names no
+/// origin (NyPi.app's `BoardClient.swift`); another site's page is refused even with the cookie
+/// and the CSRF value.
+#[tokio::test]
+async fn an_action_from_another_origin_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap().to_string();
+    let own = client.address.clone();
+    for (headers, status) in [
+        (vec![], 200),
+        (vec![("sec-fetch-site", "same-origin")], 200),
+        // The local network's plain HTTP: no `Sec-Fetch-Site`, the page's own `Origin`.
+        (vec![("origin", own.as_str())], 200),
+        // Behind a proxy that rewrote `Host`.
+        (vec![("sec-fetch-site", "same-origin"), ("origin", "https://board.example.com")], 200),
+        (vec![("sec-fetch-site", "cross-site")], 403),
+        (vec![("sec-fetch-site", "same-site"), ("origin", own.as_str())], 403),
+        (vec![("origin", "https://evil.example.com")], 403),
+        (vec![("origin", "null")], 403),
+    ] {
+        let mut request = client.http.post(format!("{own}/api/action"));
+        request = request.header("cookie", format!("nypi_board={TOKEN}")).header("x-board-csrf", &csrf);
+        for (name, value) in &headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.json(&json!({ "action": "acknowledge", "key": "k" })).send().await.unwrap();
+        assert_eq!(response.status(), status, "{headers:?}");
+        let result: nypi_board_proto::ActionResult = response.json().await.unwrap();
+        assert_eq!(result.ok, status == 200, "{headers:?}");
+    }
+}
+
+/// Decision D135: `?limit=` is bounded whatever is asked.
+#[tokio::test]
+async fn the_limits_asked_for_are_clamped() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    for n in 0..planes::CHAT_TURNS + 5 {
+        append_line(&paths.chat_turns(), &user_turn(&format!("c-{n}")));
+    }
+    let client = start_board(home.path()).await;
+    for (limit, turns) in [("0", 1), ("3", 3), ("999999999", planes::CHAT_TURNS), ("many", planes::CHAT_TURNS)] {
+        let view: nypi_board_proto::ChatView = client.json(&format!("/api/chat?limit={limit}")).await;
+        assert_eq!(view.turns.len(), turns, "limit={limit}");
+    }
+    let limit = |query: &str| traces::TraceQuery::from_query(query).limit;
+    assert_eq!((limit("limit=0"), limit("limit=400"), limit("")), (1, 400, 120));
+    assert_eq!(limit("limit=999999999"), traces::TRACES_SHOWN);
+}
+
+/// Decision D135: what was acknowledged is written whole and owner-only, and of many taken out at
+/// once none is lost.
+#[test]
+fn acknowledgements_at_once_are_all_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
+    std::thread::scope(|scope| {
+        for n in 0..16 {
+            let board = &board;
+            scope.spawn(move || board.acknowledge(format!("alert:{n}")).unwrap());
+        }
+    });
+    let file = acknowledged_file(&paths);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let again = Board::new(paths, test_host(), TOKEN.into(), None);
+    let kept: HashSet<String> = again.acknowledged.lock().unwrap().iter().cloned().collect();
+    assert_eq!(kept, (0..16).map(|n| format!("alert:{n}")).collect());
+}
+
+/// Decision D135: a connection a browser keeps open between requests ends with the board, and one
+/// without the token is closed with its answer.
+#[tokio::test]
+async fn a_kept_connection_ends_with_the_board() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let home = tempfile::tempdir().unwrap();
+    let (board, client) = hosted_board(home.path(), LOOK_HOSTED).await;
+    let address = client.address.trim_start_matches("http://").to_string();
+    let ask = |cookie: &str| format!("GET /api/hello HTTP/1.1\r\nHost: {address}\r\n{cookie}\r\n");
+    let wait = Duration::from_secs(5);
+
+    let mut stranger = tokio::net::TcpStream::connect(&address).await.unwrap();
+    stranger.write_all(ask("").as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(wait, stranger.read_to_string(&mut answer)).await.expect("closed with its answer").unwrap();
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+
+    let mut kept = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let mut buffer = vec![0; 4096];
+    for _ in 0..2 {
+        kept.write_all(ask(&format!("Cookie: nypi_board={TOKEN}\r\n")).as_bytes()).await.unwrap();
+        let read = tokio::time::timeout(wait, kept.read(&mut buffer)).await.unwrap().unwrap();
+        assert!(buffer[..read].starts_with(b"HTTP/1.1 200"), "kept open between requests");
+    }
+    board.stop.cancel();
+    let ended = tokio::time::timeout(wait, kept.read(&mut buffer)).await.expect("ended with the board");
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+}
+
+/// Decision D135: connections that never show the token hold a bounded number of places, and a
+/// browser the board knows goes on beside them.
+#[tokio::test]
+async fn silent_connections_take_no_place_of_a_known_browser() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let _: Value = client.json("/api/hello").await;
+    let address = client.address.trim_start_matches("http://").to_string();
+    let mut silent = Vec::new();
+    for _ in 0..web::STRANGERS + 8 {
+        silent.push(tokio::net::TcpStream::connect(&address).await.unwrap());
+    }
+    let hello = tokio::time::timeout(Duration::from_secs(5), client.json::<Value>("/api/hello")).await;
+    assert!(hello.is_ok(), "the connection it kept is not counted among them");
+    drop(silent);
+    let fresh = reqwest::Client::new().get(format!("{}/api/hello", client.address)).send();
+    let fresh = tokio::time::timeout(Duration::from_secs(5), fresh).await.expect("their places are free again");
+    assert_eq!(fresh.unwrap().status(), 401);
+}
+
+/// Decision D135: the same for a connection through the entry, which the hub handed over.
+#[tokio::test]
+async fn an_entry_connection_ends_with_the_hosted_board() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let hosted = super::host(&paths, test_host(), true, 0).unwrap();
+    let (mut browser, hub_side) = tokio::io::duplex(1 << 16);
+    hosted.serve_public(Box::new(hub_side));
+    browser.write_all(b"GET / HTTP/1.1\r\nHost: nypi.example.com\r\n\r\n").await.unwrap();
+    let mut buffer = vec![0; 1 << 14];
+    let wait = Duration::from_secs(5);
+    assert!(tokio::time::timeout(wait, browser.read(&mut buffer)).await.unwrap().unwrap() > 0);
+    HostedBoard::stop(&*hosted);
+    let ended = tokio::time::timeout(wait, async { while browser.read(&mut buffer).await.is_ok_and(|n| n > 0) {} });
+    assert!(ended.await.is_ok(), "ended with the board, not at the head's timeout");
+}
+
+/// Decision D135: the System map reads the settings and the specialists of the home it was given.
+#[tokio::test]
+async fn the_system_map_reads_the_boards_own_home() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::write(paths.settings(), r#"{ "chat": { "model": "faux/of-this-home" } }"#).unwrap();
+    let specialist = home.path().join("specialists/cartographer");
+    std::fs::create_dir_all(&specialist).unwrap();
+    std::fs::write(specialist.join("profile.json"), r#"{ "description": "Draws maps." }"#).unwrap();
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
+    let inputs = topology::gather(&board, chrono::Utc::now()).unwrap();
+    assert_eq!(inputs.settings.chat.model.as_deref(), Some("faux/of-this-home"));
+    assert_eq!(inputs.specialists, ["cartographer"]);
+    std::fs::write(paths.settings(), "{").unwrap();
+    assert!(topology::gather(&board, chrono::Utc::now()).is_err(), "never a map of the defaults");
 }

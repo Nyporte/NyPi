@@ -3,14 +3,15 @@
 //! written out here, by hand, because that structure lives in the code and nowhere a program
 //! could read it; a test holds the list to the source tree, so a module that is renamed or
 //! removed fails the build instead of staying on the map. The state of each module is read
-//! fresh every time: from the processes linked to the board, the heartbeats in the run folder,
-//! the settings, the stores, and the last day of the audit log.
+//! fresh every time: from the runtimes of the hub's process that report to the board it hosts
+//! (decision D127), the heartbeats in the run folder, the settings, the stores, and the last day
+//! of the audit log, all of the board's own home.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{EdgeKind, Fact, NodeState, Process, Step, TopoEdge, TopoGroup, TopoNode, Topology};
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::Settings;
 use nypi_core::ledger::{self, Ledger, Standing};
 use nypi_core::outbox::Outbox;
 use nypi_core::portrait::PortraitMode;
@@ -20,6 +21,11 @@ use nypi_core::schedule::ScheduleStore;
 use serde_json::Value;
 
 use super::Board;
+use super::failure::ReadError;
+
+/// The audit's own record on the board's page, the Raw Events tab (`RawEvents.tsx` reads `kind`
+/// and `ehours`): `/activity`, where it was, leads to the traces and drops what it was asked for.
+const RAW_EVENTS: &str = "/traces?tab=raw";
 
 /// The regions of the map, in reading order.
 const GROUPS: [(&str, &str, &str); 5] = [
@@ -58,7 +64,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "board",
         "you",
         "Board",
-        "This page: watch, approve, stop, and message from a browser.",
+        "This page: watch, approve, stop, and message from a browser. The hub serves it from its own process, on threads of the board's own; with no hub, `nypi board` shows what is kept.",
         "crates/nypi-board/src/lib.rs",
     ),
     (
@@ -487,7 +493,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// A linked process that is not one of the named ways in is a terminal session.
+/// A reporting runtime that is not one of the named ways in is a terminal session.
 fn is_terminal(process: &Process) -> bool {
     !matches!(
         process.front_end.as_str(),
@@ -578,9 +584,9 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
         }
         "board" => (
             NodeState::Ready,
-            format!("{} linked", plural(all.len(), "process", "processes")),
+            format!("{} reporting", plural(all.len(), "runtime", "runtimes")),
             all.iter().map(|p| fact(&p.front_end, format!("pid {}", p.pid))).collect(),
-            Some("/activity".into()),
+            Some(RAW_EVENTS.into()),
         ),
         "supervisor" => {
             if input.supervisor_alive {
@@ -598,7 +604,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                     fact("Works in", beat.cwd.display()),
                     fact("Attached", beat.clients),
                 ];
-                // The heartbeat is a few seconds old; a linked process says so at once.
+                // The heartbeat is a few seconds old; a reporting runtime says so at once.
                 if beat.busy || all.iter().any(|p| is_hub(p) && busy(p)) {
                     (NodeState::Active, "on a task".into(), facts, None)
                 } else {
@@ -729,9 +735,12 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                     let goal: String = task.goal.chars().take(60).collect();
                     (NodeState::Active, format!("{goal}{more}"), facts, Some(format!("/task/{}", task.id)))
                 }
-                None => {
-                    (NodeState::Ready, format!("idle; {done} done today"), facts, Some("/activity?kind=task".into()))
-                }
+                None => (
+                    NodeState::Ready,
+                    format!("idle; {done} done today"),
+                    facts,
+                    Some(format!("{RAW_EVENTS}&kind=task&ehours=24")),
+                ),
             }
         }
         "thinking" => {
@@ -791,7 +800,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                     NodeState::Ready,
                     format!("approvals: {mode}; {} today", plural(day.alerts as usize, "alert", "alerts")),
                     facts,
-                    Some("/activity?kind=alert".into()),
+                    Some(format!("{RAW_EVENTS}&kind=alert&ehours=24")),
                 ),
                 asked => (
                     NodeState::Active,
@@ -894,13 +903,13 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
             NodeState::Ready,
             format!("{}, {} open", plural(input.tasks, "task", "tasks"), input.tasks_open),
             vec![fact("Cut off", input.tasks_interrupted)],
-            Some("/activity?kind=task".into()),
+            Some(format!("{RAW_EVENTS}&kind=task")),
         ),
         "audit" => (
             NodeState::Ready,
             format!("{} in 24 h", plural(day.records as usize, "record", "records")),
             vec![],
-            Some("/activity".into()),
+            Some(format!("{RAW_EVENTS}&ehours=24")),
         ),
         "memory" => (NodeState::Ready, plural(input.memories, "memory", "memories"), vec![], None),
         "vault" => (NodeState::Ready, plural(input.vault_notes, "note", "notes"), vec![], None),
@@ -999,8 +1008,9 @@ pub struct Slow {
     skills: usize,
 }
 
-fn slow(board: &Board, home: &std::path::Path) -> Slow {
+fn slow(board: &Board) -> Slow {
     let paths = &board.paths;
+    let home = &paths.home;
     let skill_dirs = nypi_core::skills::default_skill_dirs(&paths.skills(), None, &[]);
     let specialist_dirs = nypi_core::specialist::specialist_dirs(paths, home);
     let counted = board.reads.view(&paths.home, "topology:stores", "", |inputs| {
@@ -1026,15 +1036,11 @@ fn slow(board: &Board, home: &std::path::Path) -> Slow {
     counted.unwrap_or_default()
 }
 
-fn home_dir() -> std::path::PathBuf {
-    dirs::home_dir().unwrap_or_default()
-}
-
-/// Read everything the map needs. Blocking: files and one socket probe.
-pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
-    let paths: &Paths = &board.paths;
-    let home = home_dir();
-    let settings = Settings::load(paths, &home).unwrap_or_default();
+/// Read everything the map needs, from the board's own home (decision D135): never the folder
+/// the process runs in or the system's idea of a home, which may be another's. Blocking: files.
+pub fn gather(board: &Board, now: DateTime<Utc>) -> Result<Inputs, ReadError> {
+    let paths = &board.paths;
+    let settings = super::settings::load(paths)?;
     let tasks = Ledger::new(paths.ledger()).load();
     let open: Vec<_> = tasks.values().filter(|task| !task.state.is_terminal()).collect();
     let schedules = ScheduleStore::new(paths.schedules()).active();
@@ -1045,12 +1051,12 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
         format!("{at} {}", next.label).trim().to_string()
     });
     let notices = Outbox::new(paths.outbox()).load();
-    let slow = slow(board, &home);
+    let slow = slow(board);
     let current = board.now.borrow().clone();
     // The day as the read model scans it, as the home screen's counts are (decision D127).
     let now_ms = now.timestamp_millis();
     let day = day_counts(&board.reads.audit_scan(&paths.audit(), now_ms, now_ms - 86_400_000));
-    Inputs {
+    Ok(Inputs {
         processes: board.hub.processes(),
         waiting: current.inbox.len(),
         approvals: board.hub.approvals().len(),
@@ -1080,7 +1086,9 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
         dmn_passes_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0,
         sandbox_here: cfg!(target_os = "macos")
             || (cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/bwrap").exists()),
-        vault_notes: nypi_vault::vault::Vault::open(&paths.vault()).map(|vault| vault.notes().len()).unwrap_or(0),
+        vault_notes: nypi_vault::vault::Vault::open_existing(&paths.vault())
+            .map(|vault| vault.notes().len())
+            .unwrap_or(0),
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).list().len(),
         // Counted from the store's own file: its entries' names are not secret, and no key is needed.
         secrets: std::fs::read_to_string(paths.secrets())
@@ -1094,7 +1102,7 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Inputs {
             .collect(),
         settings,
         day,
-    }
+    })
 }
 
 /// The module ids and sources, for the test that holds the map to the tree.
@@ -1317,6 +1325,10 @@ mod tests {
         assert_eq!(state("hub"), (NodeState::Active, "on a task"));
         assert_eq!(state("attach"), (NodeState::Active, "1 attached"));
         assert_eq!(state("terminal"), (NodeState::Ready, "1 open, idle"));
+        // The audit's record is the Raw Events tab, asked for what the module counts (decision D135).
+        assert_eq!(node(&map, "ledger").link.as_deref(), Some("/traces?tab=raw&kind=task"));
+        assert_eq!(node(&map, "audit").link.as_deref(), Some("/traces?tab=raw&ehours=24"));
+        assert!(!map.nodes.iter().any(|node| node.link.as_deref().is_some_and(|link| link.starts_with("/activity"))));
         assert_eq!(state("supervisor"), (NodeState::Ready, "doing its rounds"));
         assert_eq!(state("watchdog"), (NodeState::Active, "1 task to resume"));
         assert_eq!(state("outbox"), (NodeState::Down, "1 notice not delivered"));

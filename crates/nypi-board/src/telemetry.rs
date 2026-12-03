@@ -1,20 +1,19 @@
 //! Economics and health (decision D107): what the three planes spent and how reliably they ran
 //! over the last local days. What was spent is the read model's (decision D121,
 //! `read_model::economics`), the same `inspect_system` and the day's strip count: chat from its
-//! turn log, the Principal from the decision journal, the workers from the audit log. How the
-//! planes ran is read beside it: the Principal's model calls, tools, and nudges from its
-//! activations' logs, the workers' tools and the harness's notes from the audit log, finished
+//! turn log, the Principal from its activations' model calls, the workers from the audit log. How
+//! the planes ran is read beside it: the Principal's tools and nudges from the same activations, the workers' tools and the harness's notes from the audit log, finished
 //! tasks from the ledger. Read-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use nypi_board_proto::{DailyBucket, ModelMetrics, PlaneMetrics, ReliabilityMetrics, Telemetry, ToolMetrics};
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::Paths;
 use nypi_core::ledger::{Ledger, TaskState};
-use nypi_core::principal::{self, ActivationEvent};
+use nypi_core::principal::ActivationEvent;
+use nypi_core::read_model::activations::{self, event_at};
 use nypi_core::read_model::audit::{Note, ms_of};
-use nypi_core::read_model::traces::Act;
 use nypi_core::read_model::{Plane, ReadCache, Usage, economics};
 
 /// Spending and calls, summed.
@@ -114,14 +113,7 @@ fn add_tokens(bucket: &mut DailyBucket, usage: &Usage) {
     bucket.output_tokens += usage.output_tokens;
 }
 
-pub fn build(
-    reads: &ReadCache,
-    paths: &Paths,
-    _settings: &Settings,
-    days: u32,
-    dropped: u64,
-    now: DateTime<Utc>,
-) -> Telemetry {
+pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: DateTime<Utc>) -> Telemetry {
     let window = Days::new(now, days);
     let mut daily: Vec<DailyBucket> = (0..window.count)
         .map(|n| DailyBucket {
@@ -134,37 +126,33 @@ pub fn build(
     let mut tools: BTreeMap<String, ToolTally> = BTreeMap::new();
     let mut reliability = ReliabilityMetrics { dropped, ..Default::default() };
 
-    // What every plane spent, counted as the read model counts it. A Principal's spend is a
-    // whole activation's: its calls and their times are counted from its log below.
+    // What every plane spent, counted as the read model counts it: chat by its turns, the Principal
+    // and the workers by their model calls. An activation is counted on the day of its first.
+    let mut activations: HashSet<String> = HashSet::new();
     for spend in economics::spends(reads, paths, window.start_ms, now.timestamp_millis() + 1) {
         let Some(day) = window.of(spend.at) else { continue };
         let bucket = &mut daily[day];
         add_tokens(bucket, &spend.usage);
-        match spend.plane {
+        let tally = match spend.plane {
             Plane::Chat => {
                 bucket.chat_cost += spend.usage.cost;
                 bucket.turns += 1;
-                chat.call(&spend.usage, spend.latency_ms, false);
-                if !spend.model.is_empty() {
-                    models.entry(spend.model.clone()).or_default().call(&spend.usage, spend.latency_ms, false);
-                }
+                &mut chat
             }
             Plane::Principal => {
                 bucket.principal_cost += spend.usage.cost;
-                bucket.activations += 1;
-                principal_plane.usage.add(&spend.usage);
-                if !spend.model.is_empty() {
-                    models.entry(spend.model.clone()).or_default().usage.add(&spend.usage);
-                }
+                bucket.activations += u32::from(activations.insert(spend.of.clone()));
+                &mut principal_plane
             }
             Plane::Worker => {
                 bucket.worker_cost += spend.usage.cost;
-                bucket.errors += u32::from(spend.error);
-                worker.call(&spend.usage, spend.latency_ms, spend.error);
-                if !spend.model.is_empty() {
-                    models.entry(spend.model.clone()).or_default().call(&spend.usage, spend.latency_ms, spend.error);
-                }
+                &mut worker
             }
+        };
+        bucket.errors += u32::from(spend.error);
+        tally.call(&spend.usage, spend.latency_ms, spend.error);
+        if !spend.model.is_empty() {
+            models.entry(spend.model.clone()).or_default().call(&spend.usage, spend.latency_ms, spend.error);
         }
     }
     // Chat's reads.
@@ -183,30 +171,13 @@ pub fn build(
         }
     }
 
-    // ... and its model calls, tools, nudges, and reviews, from the activations' own logs.
-    let mut read = std::collections::HashSet::new();
-    for line in principal::activation_index(paths).iter() {
-        let recent = ms_of(&line.at).is_some_and(|at| at >= window.start_ms);
-        if line.state != "created" || !recent || !read.insert(line.id.clone()) {
-            continue;
-        }
-        let Some(act) = Act::of(&line.id, principal::read_activation(paths, &line.id)) else { continue };
-        let mut started = false;
+    // The Principal's tools, nudges, and reviews, from the activations' own logs.
+    for act in activations::since(reads, paths, window.start_ms) {
         for event in &act.events {
+            if window.of_text(event_at(event)).is_none() {
+                continue;
+            }
             match event {
-                ActivationEvent::Started { .. } => started = true,
-                ActivationEvent::AssistantTurn { at, stop_reason, model, duration_ms, .. } => {
-                    let error = stop_reason == "error";
-                    // Its spending is the journal's, counted above; here only the call, its time,
-                    // its error.
-                    principal_plane.call(&Usage::default(), Some(*duration_ms), error);
-                    if !model.is_empty() {
-                        models.entry(model.clone()).or_default().call(&Usage::default(), Some(*duration_ms), error);
-                    }
-                    if error && let Some(day) = window.of_text(at) {
-                        daily[day].errors += 1;
-                    }
-                }
                 ActivationEvent::ToolResult { at, tool, output, duration_ms, is_error, .. } => {
                     let timed_out = output.to_lowercase().contains("timed out");
                     tools.entry(tool.clone()).or_default().call("principal", Some(*duration_ms), *is_error, timed_out);
@@ -221,17 +192,9 @@ pub fn build(
             }
         }
         // A review that was joined into another has no run of its own.
-        if started
-            && matches!(
-                act.trigger,
-                Some(principal::Trigger::TaskSettled(_) | principal::Trigger::TaskSettledBatch { .. })
-            )
-        {
+        if act.started() && act.is_review() && window.of(act.created).is_some() {
             reliability.reviews += 1;
-            let sent_back = act.events.iter().any(|event| {
-                matches!(event, ActivationEvent::ToolResult { tool, is_error: false, .. } if tool == "continue_task")
-            });
-            reliability.review_rejections += u32::from(sent_back);
+            reliability.review_rejections += u32::from(!act.sent_back().is_empty());
         }
     }
 
@@ -269,8 +232,7 @@ pub fn build(
         match task.state {
             TaskState::Done => {
                 daily[day].tasks_done += 1;
-                let unchecked = nypi_core::evidence::task_steps(reads, paths, &task.id)
-                    .is_some_and(|steps| nypi_core::evidence::manifest(&steps, "").unchecked_change());
+                let unchecked = nypi_core::evidence::unchecked_change(reads, task);
                 reliability.unchecked_changes += u32::from(unchecked);
             }
             TaskState::Failed => daily[day].tasks_failed += 1,
@@ -340,7 +302,7 @@ mod tests {
     use nypi_core::principal::Priority;
     use serde_json::json;
 
-    use super::super::traces::fixture::{Home, chain, created, finished, said, settled, tool, usage};
+    use super::super::fixture::{Home, chain, created, finished, said, settled, tool, usage};
     use super::*;
 
     /// The chain of `fixture::chain`, a review that sent its task back after a nudge, a
@@ -394,7 +356,7 @@ mod tests {
     #[test]
     fn the_planes_spending_by_day_plane_model_and_tool() {
         let home = home();
-        let telemetry = build(&ReadCache::new(), &home.paths, &Settings::default(), 7, 7, home.now);
+        let telemetry = build(&ReadCache::new(), &home.paths, 7, 7, home.now);
         assert_eq!((telemetry.days, telemetry.daily.len()), (7, 7));
         let today = home.now.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
         assert_eq!(telemetry.daily.last().unwrap().day, today, "oldest first, today last");
@@ -442,7 +404,7 @@ mod tests {
         );
         assert_eq!((reliability.fabric_calls, reliability.fabric_errors), (2, 1));
         // One day only: the same, in one bucket.
-        assert_eq!(build(&ReadCache::new(), &home.paths, &Settings::default(), 1, 0, home.now).daily.len(), 1);
+        assert_eq!(build(&ReadCache::new(), &home.paths, 1, 0, home.now).daily.len(), 1);
     }
 
     #[test]
@@ -509,7 +471,7 @@ mod tests {
         assert!(text.contains(&all), "{all}\n{text}");
 
         // Telemetry's planes, over its own days, which hold all of the fixture's hours.
-        let telemetry = build(&reads, &home.paths, &Settings::default(), 2, 0, home.now);
+        let telemetry = build(&reads, &home.paths, 2, 0, home.now);
         for metrics in &telemetry.by_plane {
             let plane = Plane::ALL.into_iter().find(|plane| plane.name() == metrics.plane).unwrap();
             let usage = spent.plane(plane).usage;
@@ -538,7 +500,7 @@ mod tests {
         let before = reads.stats().audit_bytes_read;
         super::super::records::today_across(&reads, &home.paths, &day, home.now);
         nypi_core::observe::spending(&reads, &home.paths, 24);
-        build(&reads, &home.paths, &Settings::default(), 2, 0, home.now);
+        build(&reads, &home.paths, 2, 0, home.now);
         assert_eq!(reads.stats().audit_bytes_read, before, "the audit log was read again");
     }
 }

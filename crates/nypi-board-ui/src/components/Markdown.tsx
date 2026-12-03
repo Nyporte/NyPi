@@ -8,9 +8,8 @@ import { Link } from "react-router-dom";
 import remarkGfm from "remark-gfm";
 import { withoutFrontMatter } from "@/lib/format";
 import { blocksOf } from "@/lib/pace";
-import { citeOf, linkCitations } from "@/lib/refs";
-import { isBoardPath } from "@/lib/routes";
-import { linkWikilinks } from "@/lib/wikilinks";
+import { citeOf, linkReferences } from "@/lib/refs";
+import { linkKind } from "@/lib/routes";
 import { CopyButton } from "./ui";
 
 function textOf(node: ReactNode): string {
@@ -37,17 +36,28 @@ function Cite({ id }: { id: string }) {
 }
 
 const components: Components = {
-  a({ href, children }) {
+  a({ href, id, children }) {
     const cite = citeOf(href);
     if (cite) return <Cite id={cite} />;
-    if (isBoardPath(href)) {
-      return <Link to={href}>{children}</Link>;
+    switch (linkKind(href)) {
+      case "none":
+        return <span>{children}</span>;
+      case "board":
+        return <Link to={href!}>{children}</Link>;
+      case "fragment":
+        // Within the page: a footnote and its way back, which is found by the mark's own id.
+        return (
+          <a href={href} id={id}>
+            {children}
+          </a>
+        );
+      case "outside":
+        return (
+          <a href={href} target="_blank" rel="noreferrer noopener">
+            {children}
+          </a>
+        );
     }
-    return (
-      <a href={href} target="_blank" rel="noreferrer noopener">
-        {children}
-      </a>
-    );
   },
   pre({ children }) {
     const child = Array.isArray(children) ? children[0] : children;
@@ -88,13 +98,12 @@ export const Markdown = memo(function Markdown({ text, className, variant = "rep
   /** Makes `[tN]` citations marks that call this with `tN`. */
   onCite?: (ref: string) => void;
 }) {
-  const plain = withoutFrontMatter(text);
-  const source = onCite ? linkCitations(plain) : plain;
+  const source = linkReferences(withoutFrontMatter(text), !!onCite);
   return (
     <div className={clsx("prose-lucia", variant === "note" && "prose-note", variant === "ui" && "prose-ui", className)}>
       <CiteContext.Provider value={onCite ?? null}>
         <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={transform} skipHtml>
-          {linkWikilinks(source)}
+          {source}
         </ReactMarkdown>
       </CiteContext.Provider>
     </div>

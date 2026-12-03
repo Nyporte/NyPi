@@ -38,11 +38,14 @@ struct BoardAddress: Equatable {
     var base: String { "http://127.0.0.1:\(port)" }
 
     /// `path` (starting with `/`) with the token, which the board takes once, sets as its
-    /// HttpOnly cookie, and drops from the address by a redirect.
+    /// HttpOnly cookie, and drops from the address by a redirect. The token joins the query, before
+    /// any `#fragment`, which is never sent to the board.
     func link(_ path: String) -> URL? {
-        let separator = path.contains("?") ? "&" : "?"
+        guard var parts = URLComponents(string: "\(base)\(path)") else { return nil }
         let token = self.token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-        return URL(string: "\(base)\(path)\(separator)token=\(token)")
+        let query = parts.percentEncodedQuery ?? ""
+        parts.percentEncodedQuery = "\(query)\(query.isEmpty ? "" : "&")token=\(token)"
+        return parts.url
     }
 
     func url(_ path: String) -> URL? { URL(string: "\(base)\(path)") }
@@ -143,11 +146,38 @@ struct NyPiHome {
         guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return }
         try? FileManager.default.createDirectory(at: run, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
-        let draft = run.appendingPathComponent("app.json.tmp")
-        FileManager.default.createFile(atPath: draft.path, contents: data, attributes: [.posixPermissions: 0o600])
-        _ = try? FileManager.default.replaceItemAt(appStatus, withItemAt: draft)
-        if !FileManager.default.fileExists(atPath: appStatus.path) {
-            try? FileManager.default.moveItem(at: draft, to: appStatus)
+        NyPiHome.writeWhole(data, to: appStatus)
+    }
+
+    /// Write `file` whole, owner-only: a new draft of its own beside it, never one that was there or
+    /// a link, renamed into place once it is on disk. `replaceItemAt` would keep the old file's
+    /// mode. On failure the draft is removed and `file` is as it was.
+    @discardableResult
+    static func writeWhole(_ data: Data, to file: URL) -> Bool {
+        let draft = file.deletingLastPathComponent()
+            .appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp").path
+        let descriptor = open(draft, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return false }
+        let written = writeAll(data, to: descriptor) && fsync(descriptor) == 0
+        close(descriptor)
+        if written, Darwin.rename(draft, file.path) == 0 { return true }
+        unlink(draft)
+        return false
+    }
+
+    /// All of `data`, however many writes it takes.
+    private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let count = Darwin.write(descriptor, bytes.baseAddress! + sent, bytes.count - sent)
+                if count > 0 {
+                    sent += count
+                } else if count == 0 || errno != EINTR {
+                    return false
+                }
+            }
+            return true
         }
     }
 

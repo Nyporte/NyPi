@@ -123,6 +123,7 @@ export function LiveView() {
   const conn = useBoard((s) => s.conn);
   const toast = useBoard((s) => s.toast);
   const inbox = useInbox();
+  const hasNow = useBoard((s) => s.now !== null);
   const [params] = useSearchParams();
   const focusTurn = params.get("turn");
   const deepLink = !!(focusTurn || params.get("approval") || params.get("join"));
@@ -185,6 +186,12 @@ export function LiveView() {
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
   }, []);
 
+  // A link followed while the page is open lets go of the bottom before anything grows or scrolls;
+  // each link, not only the first (`params` changes only with the address's query).
+  useLayoutEffect(() => {
+    if (deepLink) pinned.current = false;
+  }, [deepLink, params]);
+
   // Older turns drawn above a reader who scrolled up keep what they read where it was (WebKit does
   // not anchor the scroll by itself); one at the bottom stays at the bottom.
   const height = useRef(0);
@@ -227,8 +234,10 @@ export function LiveView() {
   }, [focusTurn, !!chat]);
 
   // An approval or join link whose card is gone (already answered): the latest words instead.
+  // Decided once for each link, when both the conversation and what waits (`now`) are here, and
+  // not again as the inbox changes: answering the card must not move the reader.
   useEffect(() => {
-    if (!chat || focusTurn) return;
+    if (!hasChat || !hasNow || focusTurn) return;
     const approval = params.get("approval");
     const join = params.get("join");
     if (!approval && !join) return;
@@ -237,7 +246,7 @@ export function LiveView() {
       pinned.current = true;
       toBottom();
     }
-  }, [!!chat]);
+  }, [hasChat, hasNow, params]);
 
   // Only the reader scrolling up lets go of the bottom: a smooth jump down passes through gaps
   // wider than PIN_PX, and text that grows meanwhile moves the bottom away from where it aimed.

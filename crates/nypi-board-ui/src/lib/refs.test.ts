@@ -1,7 +1,8 @@
 // A worker's citations: tool steps by their [tN] mark or their place.
 import { describe, expect, it } from "vitest";
 import type { StoryStep } from "@/api/types";
-import { citedStep, citeOf, citedRefs, linkCitations, pickCitedTask, splitRefs, stepRefs, taskIdsIn } from "./refs";
+import { citedStep, citeOf, citedRefs, linkCitations, linkReferences, pickCitedTask, splitRefs, stepRefs, taskIdsIn } from "./refs";
+import { wikiHref } from "./wikilinks";
 
 const tool = (output: string | null): StoryStep => ({ kind: "tool", at: "", callId: "", name: "read", summary: "", arguments: "", output, truncated: false, isError: false, durationMs: null, device: null });
 
@@ -26,6 +27,17 @@ describe("refs", () => {
     expect(citeOf("#cite-t12")).toBe("t12");
     expect(citeOf("#cite-x")).toBeNull();
     expect(citeOf("/task/x")).toBeNull();
+  });
+  it("links citations beside wikilinks, never one inside a wikilink's label", () => {
+    const plan = wikiHref("10-projects/site/plan");
+    expect(linkReferences("[[10-projects/site/plan|[t1] report]] says so [t2].", true)).toBe(`[\\[t1\\] report](${plan}) says so [t2](#cite-t2).`);
+    expect(linkReferences("[[10-projects/site/plan|report [t1]]][t3]", true)).toBe(`[report \\[t1\\]](${plan})[t3](#cite-t3)`);
+    expect(linkReferences("[[t5]] and [[10-projects/site/plan|t1]]", true)).toBe(`[t5](${wikiHref("t5")}) and [t1](${plan})`);
+    expect(linkReferences("[[10-projects/site/plan|the plan]] [t1]", false)).toBe(`[the plan](${plan}) [t1]`);
+  });
+  it("leaves code as written when both are linked", () => {
+    const code = "`[[a|[t1]]]` and\n```\n[[b|[t2]]] [t3]\n```";
+    expect(linkReferences(code, true)).toBe(code);
   });
   it("finds the cited step and the task a turn means", () => {
     const a: StoryStep[] = [tool("[t1] a"), tool("[t2] b")];

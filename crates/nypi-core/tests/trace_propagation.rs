@@ -4,9 +4,10 @@
 //! (or, for a `direct` task, its delivery), and the turn that tells the user all carry the
 //! turn's id, and the read model puts them in one trace by those ids alone.
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
+use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
 use nypi_ai::{Context, Message, text_of};
 use nypi_core::chat::{self, ChatOptions, ModuleEvent, TurnRecord};
 use nypi_core::config::Paths;
@@ -156,6 +157,85 @@ fn every_record_names(run: &Run, trace: &str) {
         assert_eq!(decision.trace_id.as_deref(), Some(trace), "{decision:?}");
     }
     assert_eq!(run.task.trace_id.as_deref(), Some(trace), "the ledger keeps the task's trace");
+    // What the audit log keeps of the task names it, its round, and the trace (decision D135),
+    // and what it keeps of the other planes does not.
+    let records = audit_of(&run.paths);
+    assert!(records.iter().any(|record| record["source"] == "agent"));
+    for record in &records {
+        match record["source"].as_str().unwrap() {
+            "agent" => assert_eq!(
+                (&record["taskId"], &record["round"], &record["traceId"]),
+                (&json!(run.task.id), &json!(0), &json!(trace)),
+                "{record}"
+            ),
+            "chat" | "principal" => assert!(record.get("taskId").is_none(), "{record}"),
+            _ => {}
+        }
+    }
+}
+
+fn audit_of(paths: &Paths) -> Vec<serde_json::Value> {
+    let mut lines = Vec::new();
+    for file in std::fs::read_dir(paths.audit()).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        lines.extend(text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()));
+    }
+    lines
+}
+
+/// Chat speaks on the conversation's thread while the conversation's own worker runs a task: what
+/// the user says to chat, the message that joins its answer included, is not recorded as that
+/// task's; what is handed to the worker is (decision D135).
+#[tokio::test]
+async fn what_the_user_says_to_chat_is_not_recorded_as_the_running_tasks() {
+    use nypi_core::pulse::{Delivery, PulseSource};
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let held = FauxResponse { steps: vec![FauxStep::Hold(Arc::default())], ..FauxResponse::text("") };
+    let worker = FauxProvider::new(vec![held]);
+    let handle: Arc<OnceLock<chat::ChatHandle>> = Arc::default();
+    let chat_model = FauxProvider::answering({
+        let handle = handle.clone();
+        move |ctx| {
+            if last_said(ctx).starts_with("hello") {
+                handle.get().unwrap().say("and good morning");
+            }
+            Some(FauxResponse::text("Good morning."))
+        }
+    });
+    let options = ChatOptions {
+        model: Some("faux/faux-1".into()),
+        stream_fn: Some(chat_model.stream_fn()),
+        principal_stream_fn: Some(FauxProvider::new(vec![]).stream_fn()),
+        reads: None,
+    };
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options).unwrap();
+    handle.set(chat.clone()).ok().unwrap();
+    chat.pool().own().start("count the files", PulseSource::module("test"), None).unwrap();
+    until("the worker's request", || !worker.requests().is_empty()).await;
+    chat.say("hello");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("open");
+        if matches!(event, ModuleEvent::Replied { .. }) {
+            break;
+        }
+    }
+    chat.pool().instruct(None, "count the folders too", Delivery::Steer, PulseSource::user("test"), None).unwrap();
+
+    let task = Ledger::new(paths.ledger()).load().into_values().next().unwrap();
+    let records = audit_of(&paths);
+    let said = |text: &str| {
+        let is = |r: &&serde_json::Value| r["source"] == "pulse" && r["payload"]["payload"]["text"] == text;
+        records.iter().find(is).unwrap_or_else(|| panic!("no pulse says {text:?}"))
+    };
+    for text in ["hello", "and good morning", "Good morning."] {
+        assert!(said(text).get("taskId").is_none(), "{}", said(text));
+        assert_eq!(said(text)["cause"], json!(task.pulse), "published while the task runs");
+    }
+    assert_eq!(said("and good morning")["payload"]["payload"]["delivery"], "steer");
+    let steer = said("count the folders too");
+    assert_eq!((&steer["taskId"], &steer["round"]), (&json!(task.id), &json!(0)), "{steer}");
+    chat.pool().own().abort();
 }
 
 /// A reviewed task: userSay → chatLookup → the user's activation → the task → its review →
@@ -179,7 +259,8 @@ async fn a_users_request_carries_its_trace_through_a_review_and_back() {
     assert_ne!(review, user_activation, "the review is an activation of its own");
 
     let now = chrono::Utc::now().timestamp_millis();
-    let store = Store::open(&run.paths, now, now - 3_600_000);
+    let reads = ReadCache::new();
+    let store = Store::open(&reads, &run.paths, now, now - 3_600_000);
     for id in [trace, lookup.turn_id.as_str(), user_activation, &run.task.id.0, review, told.turn_id.as_str()] {
         assert_eq!(store.trace_of(id).as_deref(), Some(trace), "{id}");
     }
@@ -192,7 +273,6 @@ async fn a_users_request_carries_its_trace_through_a_review_and_back() {
     assert_eq!(store.origin(&root), "user");
 
     // `inspect_system` and `nypi trace` say the same, and a second look reads nothing again.
-    let reads = ReadCache::new();
     let text =
         nypi_core::read_model::traces::describe(&reads, &run.paths, Some(&run.task.id.0), now - 3_600_000, 1).unwrap();
     assert!(text.starts_with(&format!("### Trace {trace} (user; chat → principal → worker)")), "{text}");
@@ -202,10 +282,11 @@ async fn a_users_request_carries_its_trace_through_a_review_and_back() {
     let again = nypi_core::read_model::traces::describe(&reads, &run.paths, Some(review), now - 3_600_000, 1).unwrap();
     assert_eq!(again, text, "the trace any member names is the same trace");
     let second = nypi_core::evidence::task_steps(&reads, &run.paths, &run.task.id);
-    assert_eq!(first.map(|s| s.steps), second.map(|s| s.steps));
+    assert_eq!(first.map(|s| s.steps.clone()), second.map(|s| s.steps.clone()));
     let after = reads.stats();
     assert_eq!(after.audit_bytes_read, before.audit_bytes_read, "the audit log was not read again");
-    assert_eq!((after.sessions_parsed, after.sessions_shared), (1, 1), "the task's session was parsed once");
+    assert_eq!(after.files_parsed, before.files_parsed, "nor the task's session, nor any activation");
+    assert!(after.files_shared > before.files_shared);
 }
 
 /// A `direct` task's answer: delivered without a review, the stimulus says it is a delivery and
@@ -225,7 +306,8 @@ async fn a_direct_delivery_is_linked_to_its_task_by_ids() {
     assert_eq!(decisions[line].disposition, "delivered_direct");
 
     let now = chrono::Utc::now().timestamp_millis();
-    let store = Store::open(&run.paths, now, now - 3_600_000);
+    let reads = ReadCache::new();
+    let store = Store::open(&reads, &run.paths, now, now - 3_600_000);
     let index = store.turn_index[&told.turn_id];
     let linked = &store.delivered[&index];
     assert_eq!((linked.task.as_str(), linked.line), (run.task.id.0.as_str(), Some(line)));

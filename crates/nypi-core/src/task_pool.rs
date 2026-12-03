@@ -10,10 +10,12 @@
 //! clean transcript and the conversation's own session never moves under chat; up to
 //! `tasks.maxConcurrent` work at once, besides what the conversation's own worker runs (a
 //! schedule's prompt, a resume). A task that settled stays in the pool until the principal has
-//! reviewed it, so a report that falls short can be sent back to the agent that wrote it, with
-//! its context intact (`continue_task`): the same task, under the same id, round after round
-//! (decision D129). A brief may name a native specialist (principle B2): its runtime is then the
-//! specialist's, with its model, tools, instructions, and experience.
+//! reviewed it, so a report that falls short can be sent back to the agent that wrote it, with its
+//! context intact (`continue_task`): the same task, under the same id, round after round (decision
+//! D129). The report a round left is set aside as `report.round-{r}.md` before the next one starts
+//! (decision D135), so a round that writes none is never reviewed by an older one's. A brief may
+//! name a native specialist (principle B2): its runtime is then the specialist's, with its model,
+//! tools, instructions, and experience.
 //!
 //! A brief may be a topic (decision D82): a one-line anchor, with what the user said in the
 //! conversation attached verbatim by the harness instead of retold by the principal. A worker
@@ -102,7 +104,7 @@ pub enum ReviewPolicy {
 }
 
 impl ReviewPolicy {
-    fn is_immediate(&self) -> bool {
+    pub(crate) fn is_immediate(&self) -> bool {
         *self == ReviewPolicy::Immediate
     }
 }
@@ -144,6 +146,7 @@ impl TaskBrief {
             goal: self.goal.clone(),
             activation: self.spawned_by_activation.clone(),
             trace_id: self.trace_id.clone(),
+            review_policy: self.review_policy,
             thinking: self.run_thinking(),
             origin: None,
         }
@@ -280,7 +283,42 @@ struct Run {
     round: u32,
     /// The pulse that started the round under way or last ended.
     pulse: PulseId,
+    /// How the last round came out; None while one runs, and while one is being sent back
+    /// (`SendingBack`).
     settled: Option<Settlement>,
+    /// The round whose reply the harness kept as `report.md`, while it is still under that name:
+    /// an ACP agent's, which writes nothing in the vault itself.
+    reported: Option<u32>,
+}
+
+/// A settled task on its way back to its worker (decision D135): its settlement is taken from the
+/// pool, so to everyone it works again and nobody else sends it back or lets it go, while its
+/// last report is set aside with the pool let go. Unless the round started, both are put back
+/// when this goes.
+struct SendingBack<'a> {
+    pool: &'a TaskPool,
+    task: TaskId,
+    /// None once the round started.
+    settled: Option<Settlement>,
+    reported: Option<u32>,
+    workspace: Option<String>,
+    /// Where the last report was set aside, when there was one.
+    aside: Option<String>,
+}
+
+impl Drop for SendingBack<'_> {
+    fn drop(&mut self) {
+        let Some(settled) = self.settled.take() else { return };
+        if let (Some(aside), Some(workspace), Some(vault)) = (&self.aside, &self.workspace, &self.pool.0.vault)
+            && let Err(error) = vault.rename(aside, &format!("{workspace}/{}", crate::evidence::REPORT_FILE))
+        {
+            self.pool.warn(format!("Task {}: its report stays at {aside}: {error}", self.task));
+        }
+        let mut runs = self.pool.0.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(run) = runs.get_mut(&self.task) {
+            (run.settled, run.reported) = (Some(settled), self.reported);
+        }
+    }
 }
 
 /// What `start` gives back.
@@ -390,6 +428,36 @@ impl TaskPool {
         let _ = std::fs::remove_dir(&folder);
     }
 
+    fn warn(&self, message: String) {
+        let alert = crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, message);
+        self.0.own.inspector().alert(alert);
+    }
+
+    /// Set the report of round `round` aside (decision D135): `report.md` becomes
+    /// `report.round-{round}.md`, or the next free name after it. Returns where it went; None
+    /// when there is none, or when it cannot be moved, which is told and stops nothing.
+    fn set_report_aside(&self, task: &TaskId, workspace: Option<&str>, round: u32) -> Option<String> {
+        let (workspace, vault) = (workspace?, self.0.vault.as_ref()?);
+        let report = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
+        let there = |path: &str| vault.vault().resolve(path).is_ok_and(|path| path.exists());
+        if !there(&report) {
+            return None;
+        }
+        let mut aside = format!("{workspace}/report.round-{round}.md");
+        let mut number = 1;
+        while there(&aside) {
+            number += 1;
+            aside = format!("{workspace}/report.round-{round}-{number}.md");
+        }
+        match vault.rename(&report, &aside) {
+            Ok(()) => Some(aside),
+            Err(error) => {
+                self.warn(format!("Task {task}: round {round}'s report could not be set aside: {error}"));
+                None
+            }
+        }
+    }
+
     /// Hand a task over, in a runtime of its own beside the conversation's; refused when
     /// `tasks.maxConcurrent` are already working.
     pub async fn start(
@@ -477,6 +545,7 @@ impl TaskPool {
             round: 0,
             pulse: pulse.clone(),
             settled: None,
+            reported: None,
         };
         runs.insert(task.clone(), run);
         drop(runs);
@@ -822,7 +891,7 @@ impl TaskPool {
     /// round, and how it came out. None for a task the pool does not know.
     pub fn settled(&self, task: &TaskId, outcome: &Result<RunOutcome, String>) -> Option<Review> {
         let settlement = Settlement::of(outcome);
-        let (review, runner) = {
+        let (review, runner, reported) = {
             let mut runs = self.0.runs.lock().unwrap();
             let run = runs.get_mut(task)?;
             run.settled = Some(settlement.clone());
@@ -834,18 +903,36 @@ impl TaskPool {
                 pulse: run.pulse.clone(),
                 settlement,
             };
-            (review, run.runner.clone())
+            (review, run.runner.clone(), run.reported)
         };
         // What is written to disk is written with the pool let go: every reader of the pool
         // (chat's status, the Principal's tools) would otherwise wait on the vault and the log.
         // An ACP agent cannot write the vault: its final reply is the workspace's report.
-        if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&runner, &review.workspace, &self.0.vault)
-            && !review.settlement.answer.trim().is_empty()
-        {
-            let scrubber = crate::shared::live_scrubber(&self.0.own.paths().home);
-            let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
-            let _ =
-                vault.write(&path, &scrubber.scrub(&review.settlement.answer), nypi_vault::vault::WriteMode::Replace);
+        if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&runner, &review.workspace, &self.0.vault) {
+            let answer = &review.settlement.answer;
+            let mut kept = false;
+            if !answer.trim().is_empty() {
+                let scrubber = crate::shared::live_scrubber(&self.0.own.paths().home);
+                let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
+                match vault.write(&path, &scrubber.scrub(answer), nypi_vault::vault::WriteMode::Replace) {
+                    Ok(_) => kept = true,
+                    Err(error) => self.warn(format!("Task {task}: its reply was not kept as report.md: {error}")),
+                }
+            }
+            // A round that left no report is not reviewed by an earlier one's: one is there only
+            // when it could not be set aside as the task was sent back.
+            let now = match reported {
+                _ if kept => Some(review.round),
+                Some(earlier) if earlier < review.round => {
+                    self.set_report_aside(task, Some(workspace), earlier).is_none().then_some(earlier)
+                }
+                other => other,
+            };
+            if now != reported
+                && let Some(run) = self.0.runs.lock().unwrap().get_mut(task)
+            {
+                run.reported = now;
+            }
         }
         // A specialist's run adds to its experience log (principle B2).
         if let Some(name) = &review.brief.specialist
@@ -866,8 +953,9 @@ impl TaskPool {
 
     /// Send a settled task back to the agent that reported on it, with what its report lacks.
     /// The run continues in the same runtime, so the agent still has what it learned, and it is
-    /// the same task, under the same id, a round further (decision D129). Returns the round
-    /// this makes, and the pulse that starts it.
+    /// the same task, under the same id, a round further (decision D129). What the last round
+    /// reported is set aside first (decision D135). Returns the round this makes, and the pulse
+    /// that starts it.
     pub fn continue_task(
         &self,
         task: &str,
@@ -876,8 +964,8 @@ impl TaskPool {
         source: PulseSource,
         cause: Option<PulseId>,
     ) -> Result<(u32, PulseId), String> {
-        let mut runs = self.0.runs.lock().unwrap();
         let id = TaskId(task.trim().to_string());
+        let mut runs = self.0.runs.lock().unwrap();
         let Some(run) = runs.get_mut(&id) else { return Err(format!("No task {task} here. {}", list(&runs))) };
         if run.settled.is_none() {
             return Err(format!("Task {task} is still working; steer it instead."));
@@ -893,10 +981,24 @@ impl TaskPool {
             return Err("`critique` must say what the report lacks".into());
         }
         let round = run.round + 1;
+        let mut back = SendingBack {
+            pool: self,
+            task: id.clone(),
+            settled: run.settled.take(),
+            reported: run.reported,
+            workspace: run.workspace.clone(),
+            aside: None,
+        };
+        // An ACP agent's report that is still there may be older than the last round's.
+        let wrote = run.reported.unwrap_or(run.round);
+        let request = self.request(&run.brief, id.clone(), run.workspace.clone(), round);
+        drop(runs);
+        back.aside = self.set_report_aside(&id, back.workspace.as_deref(), wrote);
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
         let round_str = round.to_string();
         let max_str = max_rounds.to_string();
-        let brief_ref = run.workspace.as_deref().map(|w| format!(" ({w}/brief.md)")).unwrap_or_default();
+        let last = back.aside.as_deref().map(|aside| format!("; your last report is now {aside}")).unwrap_or_default();
+        let brief_ref = back.workspace.as_deref().map(|w| format!(" ({w}/brief.md{last})")).unwrap_or_default();
         let text = prompts.render(
             "worker-review-feedback",
             &[
@@ -906,11 +1008,17 @@ impl TaskPool {
                 ("brief_ref", &brief_ref),
             ],
         );
-        let request = self.request(&run.brief, id.clone(), run.workspace.clone(), round);
-        run.pulse = run.worker.start_with(&text, source, cause, request)?;
-        run.round = round;
-        run.settled = None;
-        Ok((round, run.pulse.clone()))
+        // From here the run can settle, which waits for this lock. (It is taken after `back` was
+        // made, so it is let go before `back` puts anything back.)
+        let mut runs = self.0.runs.lock().unwrap();
+        let run = runs.get_mut(&id).ok_or_else(|| format!("No task {task} here."))?;
+        let pulse = run.worker.start_with(&text, source, cause, request)?;
+        (run.pulse, run.round) = (pulse.clone(), round);
+        if back.aside.is_some() {
+            run.reported = None;
+        }
+        back.settled = None;
+        Ok((round, pulse))
     }
 
     /// Whether a task other than `task` that goes with it (serves the same goal, or was started
@@ -1014,5 +1122,55 @@ fn warn_once(agent: &str, warn: impl FnOnce()) {
     static WARNED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
     if WARNED.get_or_init(Mutex::default).lock().unwrap().insert(agent.to_string()) {
         warn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A send-back whose round cannot start leaves the task as it was: settled, with its report
+    /// under its own name (decision D135).
+    #[tokio::test]
+    async fn a_send_back_that_cannot_start_puts_the_report_and_the_settlement_back() {
+        use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let held = FauxResponse { steps: vec![FauxStep::Hold(Arc::default())], ..FauxResponse::text("") };
+        let faux = FauxProvider::new(vec![FauxResponse::text("Done: counted."), held]);
+        let runtime = Runtime::new(crate::runtime::RuntimeOptions {
+            cwd: work.path().to_path_buf(),
+            paths: Some(crate::config::Paths { home: home.path().to_path_buf() }),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(faux_model()),
+            stream_fn: Some(faux.stream_fn()),
+            session: crate::runtime::SessionMode::Ephemeral,
+            ..Default::default()
+        })
+        .unwrap();
+        let vault = runtime.vault().cloned().unwrap();
+        let (own, mut events) = crate::worker::spawn(runtime);
+        let pool = TaskPool::new(own, 2, Some(vault.clone()));
+        let brief = TaskBrief { instruction: "count".into(), workspace: Some(true), ..Default::default() };
+        let source = || PulseSource::module("test");
+        let started = pool.start(brief, source(), None).await.unwrap();
+        let outcome = loop {
+            if let crate::worker::WorkerEvent::Settled { outcome, .. } = events.recv().await.unwrap() {
+                break outcome;
+            }
+        };
+        pool.settled(&started.task, &outcome).unwrap();
+        let folder = started.workspace.unwrap();
+        let report = format!("{folder}/{}", crate::evidence::REPORT_FILE);
+        vault.write(&report, "Three.", nypi_vault::vault::WriteMode::Replace).unwrap();
+
+        let worker = pool.0.runs.lock().unwrap()[&started.task].worker.clone();
+        worker.start("something else", source(), None).unwrap();
+        let refused = pool.continue_task(&started.task.0, "count again", 2, source(), None).unwrap_err();
+        assert!(refused.contains("busy"), "{refused}");
+        assert_eq!(vault.read(&report).unwrap(), "Three.");
+        assert!(vault.read(&format!("{folder}/report.round-0.md")).is_err());
+        let view = pool.views().remove(0);
+        assert_eq!((view.round, view.settled), (0, Some(StatusKind::Done)));
+        worker.abort();
     }
 }

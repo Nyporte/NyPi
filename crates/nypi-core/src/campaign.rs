@@ -40,7 +40,7 @@ pub fn plan_path(paths: &Paths, goal_id: &str) -> Option<String> {
 /// The plan of goal `goal_id`, when the goal names a project folder with a `plan.md` in it.
 pub fn project_plan(paths: &Paths, goal_id: &str) -> Option<ProjectPlan> {
     let path = plan_path(paths, goal_id)?;
-    let vault = nypi_vault::vault::Vault::open(&paths.vault()).ok()?;
+    let vault = nypi_vault::vault::Vault::open_existing(&paths.vault()).ok()?;
     let text = vault.read(&path).ok()?;
     Some(ProjectPlan { goal: goal_id.to_string(), path, text })
 }
@@ -139,7 +139,7 @@ pub struct GoalClock {
 pub fn clocks(paths: &Paths, now: DateTime<Utc>) -> Vec<GoalClock> {
     let today = now.with_timezone(&chrono::Local).date_naive();
     let tasks = Ledger::new(paths.ledger()).load();
-    let vault = nypi_vault::vault::Vault::open(&paths.vault()).ok();
+    let vault = nypi_vault::vault::Vault::open_existing(&paths.vault()).ok();
     GoalsFile::new(paths.goals())
         .goals()
         .into_iter()

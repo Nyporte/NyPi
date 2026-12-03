@@ -1,9 +1,10 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # NyPi pre-commit hook: the checks that fit what is staged.
 #   - Rust (crates/ outside the board's page, Cargo files, rustfmt.toml): fmt, clippy with
 #     -D warnings, and the workspace tests (the board's contract tests among them).
 #   - The board's wire types (crates/nypi-board-proto/): the Rust checks above (whose tests hold
-#     the contract's) and NyPi.app's reading of the golden fixture.
+#     the contract's), NyPi.app's reading of the golden fixture, and the page's checks, since the
+#     page's types are rendered from them.
 #   - The board's page (crates/nypi-board-ui/): its type check and tests.
 #   - NyPi.app (apps/macos/): its compile and its reading of the golden fixture.
 # Enable it once per clone with: git config core.hooksPath scripts/githooks
@@ -14,13 +15,17 @@ set -e
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-STAGED_FILES=$(git diff --cached --name-only)
+# Names end in NUL (`-z`), so none is split or quoted, whatever is in it. Kept in a file rather than
+# piped: the loop sets this shell's variables, and a failing git stops the hook.
+staged=$(mktemp)
+trap 'rm -f "$staged"' EXIT
+git diff --cached --name-only -z > "$staged"
 
 RUST_CHANGED=0
 PROTO_CHANGED=0
 UI_CHANGED=0
 MACOS_CHANGED=0
-for file in $STAGED_FILES; do
+while IFS= read -r -d '' file; do
   case "$file" in
     crates/nypi-board-ui/*)
       UI_CHANGED=1
@@ -28,6 +33,7 @@ for file in $STAGED_FILES; do
     crates/nypi-board-proto/*)
       RUST_CHANGED=1
       PROTO_CHANGED=1
+      UI_CHANGED=1
       ;;
     crates/*|Cargo.toml|Cargo.lock|rustfmt.toml)
       RUST_CHANGED=1
@@ -36,7 +42,7 @@ for file in $STAGED_FILES; do
       MACOS_CHANGED=1
       ;;
   esac
-done
+done < "$staged"
 
 if [ $RUST_CHANGED -eq 1 ]; then
   echo "Running cargo fmt, clippy and tests..."
@@ -57,7 +63,7 @@ if [ $MACOS_CHANGED -eq 1 ]; then
   if [ "$(uname)" = Darwin ] && command -v swiftc >/dev/null 2>&1; then
     echo "Compiling NyPi.app..."
     out=$(mktemp -d)
-    if ! swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -o "$out/NyPiApp" apps/macos/*.swift; then
+    if ! swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -o "$out/NyPiApp" apps/macos/*.swift; then
       rm -rf "$out"
       echo "❌ NyPi.app does not compile."
       exit 1
@@ -74,7 +80,7 @@ if [ $UI_CHANGED -eq 1 ]; then
     (cd crates/nypi-board-ui && npm run --silent typecheck && npm test --silent) \
       || { echo "❌ The board's page failed its type check or tests."; exit 1; }
   else
-    echo "❌ The board's page changed: install its dependencies first (cd crates/nypi-board-ui && npm ci)."
+    echo "❌ The board's page or its wire types changed: install its dependencies first (cd crates/nypi-board-ui && npm ci)."
     exit 1
   fi
 fi

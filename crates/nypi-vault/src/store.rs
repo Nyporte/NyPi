@@ -52,6 +52,26 @@ impl VaultStore {
         self.vault.read(path)
     }
 
+    /// Give the note `from` the name `to`, and let the index follow at once. Refused when `to`
+    /// is taken: no note is ever written over by another.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), VaultError> {
+        let (old, new) = (self.vault.resolve(from)?, self.vault.resolve(to)?);
+        {
+            // An append to the note under way ends first, or it would leave a second note behind.
+            let lock = crate::jsonl::write_lock(&old);
+            let _held = crate::jsonl::hold(&lock);
+            if !old.is_file() {
+                return Err(VaultError::NotFound(format!("no note at {from}")));
+            }
+            if new.exists() {
+                return Err(VaultError::Refused(format!("{to} is already there")));
+            }
+            std::fs::rename(&old, &new).map_err(|error| VaultError::Io(format!("cannot rename {from}: {error}")))?;
+        }
+        self.index.lock().unwrap().refresh(&self.vault);
+        Ok(())
+    }
+
     /// Move a workspace to the archive and let the index follow.
     pub fn archive(&self, workspace: &str, month: &str) -> Result<String, VaultError> {
         let archived = self.vault.archive(workspace, month)?;
@@ -177,6 +197,25 @@ mod tests {
         async fn embed(&self, _: &[String], _: EmbedKind) -> anyhow::Result<(String, Vec<Vec<f32>>)> {
             std::future::pending().await
         }
+    }
+
+    /// A renamed note is found under its new name only, and never takes another's place.
+    #[test]
+    fn a_renamed_note_leaves_nothing_under_its_old_name() {
+        let root = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(root.path(), None).unwrap();
+        store.write("10-workspaces/t/report.md", "The zebra count is nine.", WriteMode::Replace).unwrap();
+        store.rename("10-workspaces/t/report.md", "10-workspaces/t/report.round-0.md").unwrap();
+        let hits = store.search_now("zebra", 5).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|(hit, ..)| hit.path.as_str()).collect();
+        assert_eq!(paths, ["10-workspaces/t/report.round-0.md"]);
+        let missing = store.rename("10-workspaces/t/report.md", "10-workspaces/t/other.md");
+        assert!(matches!(missing, Err(VaultError::NotFound(_))), "{missing:?}");
+        store.write("10-workspaces/t/report.md", "Ten.", WriteMode::Replace).unwrap();
+        let taken = store.rename("10-workspaces/t/report.md", "10-workspaces/t/report.round-0.md");
+        assert!(matches!(taken, Err(VaultError::Refused(_))), "{taken:?}");
+        assert!(store.read("10-workspaces/t/report.round-0.md").unwrap().contains("nine"));
+        assert!(store.rename("10-workspaces/t/report.md", "../report.md").is_err());
     }
 
     /// A search answers by words within the query's few seconds when the embedding source

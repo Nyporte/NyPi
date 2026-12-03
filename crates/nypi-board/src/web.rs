@@ -6,7 +6,7 @@
 
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -19,7 +19,6 @@ use hyper_util::rt::TokioIo;
 use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent};
 use std::collections::{HashMap, HashSet};
 
-use nypi_core::audit_log;
 use nypi_core::board_link::CommittedLog;
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
@@ -28,9 +27,12 @@ use nypi_hub::board_host::{Place, Said};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::Board;
+use super::failure::ReadError;
 use super::hub::{Change, FlightChange, Reach};
 use super::planes;
 use super::public;
@@ -58,6 +60,10 @@ const CHAT_FOLLOWED: usize = planes::CHAT_TURNS;
 /// How long a connection may take to send a request's head: a client that opens a connection
 /// and says nothing does not hold a task of the board's for long.
 const HEAD_WAIT: Duration = Duration::from_secs(20);
+/// Connections that have not shown the token, at most (decision D135). The port is open to the
+/// local network: past these, a new one waits until one of them showed it or went, while the
+/// browsers the board knows are not counted and go on.
+pub(super) const STRANGERS: usize = 64;
 
 /// The server side of one connection, with the head of each request timed.
 fn http1() -> hyper::server::conn::http1::Builder {
@@ -91,12 +97,29 @@ pub async fn serve_public(board: Arc<Board>, connection: Box<dyn nypi_hub::board
     let _ = http1().serve_connection(TokioIo::new(connection), service).await;
 }
 
+/// The place a connection has among `STRANGERS` until it shows the token.
+type StrangersPlace = Mutex<Option<OwnedSemaphorePermit>>;
+
+/// Serve the local network's connections until the board stops. Each is held here (decision
+/// D135), one a browser keeps open between requests too, so none outlives the board.
 pub async fn serve(listener: TcpListener, board: Arc<Board>) {
+    let strangers = Arc::new(Semaphore::new(STRANGERS));
+    let mut connections = JoinSet::new();
     loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+        let next = async {
+            let place = strangers.clone().acquire_owned().await.ok();
+            let (stream, _) = nypi_node::accept::accepted(|| listener.accept()).await;
+            (stream, place)
+        };
+        let (stream, place) = tokio::select! {
+            _ = board.stop.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            next = next => next,
+        };
         let board = board.clone();
-        tokio::spawn(async move {
-            let service = service_fn(move |request| handle(board.clone(), request));
+        connections.spawn(async move {
+            let place: Arc<StrangersPlace> = Arc::new(Mutex::new(place));
+            let service = service_fn(move |request| handle(board.clone(), request, place.clone()));
             let _ = http1().serve_connection(TokioIo::new(stream), service).await;
         });
     }
@@ -295,20 +318,28 @@ pub(super) fn json(board: &Board, status: StatusCode, value: &impl Serialize) ->
     }
 }
 
-/// The answer when the board failed inside (a read that panicked, a value it could not write as
-/// JSON): a 500, never an empty view a page would show as "nothing there".
+const FAILED: &str = "the board failed to answer";
+
+/// The answer when the board failed inside (a value it could not write as JSON): a 500, never an
+/// empty view a page would show as "nothing there".
 fn failed() -> Response<Body> {
-    respond(StatusCode::INTERNAL_SERVER_ERROR, "application/json", r#"{"error":"the board failed to answer"}"#)
+    respond(StatusCode::INTERNAL_SERVER_ERROR, "application/json", format!(r#"{{"error":"{FAILED}"}}"#))
 }
 
 /// A read or a change done off the async threads that panicked: answered with a 500.
 pub(super) struct Failed;
 
-/// `read`'s value as a JSON answer, or a 500 when it failed.
-fn answer(board: &Board, read: Result<impl Serialize, Failed>) -> Response<Body> {
-    match read {
+impl From<Failed> for ReadError {
+    fn from(_: Failed) -> Self {
+        ReadError::Failed(FAILED.into())
+    }
+}
+
+/// `read`'s value as a JSON answer, or why there is none: a 500, a 400, or a 404 (`ReadError`).
+fn answer<E: Into<ReadError>>(board: &Board, read: Result<impl Serialize, E>) -> Response<Body> {
+    match read.map_err(Into::into) {
         Ok(value) => json(board, StatusCode::OK, &value),
-        Err(Failed) => failed(),
+        Err(error) => json(board, error.status(), &serde_json::json!({ "error": error.to_string() })),
     }
 }
 
@@ -396,10 +427,19 @@ const LOCKED: &str = "<!doctype html><meta charset=utf-8><meta name=viewport con
 
 const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>NyPi board</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>The page is not built</h1><p>Run <code>scripts/build-board.sh</code>, then rebuild <code>nypi</code>. The API under <code>/api/</code> works meanwhile.</p>";
 
-async fn handle(board: Arc<Board>, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+async fn handle(
+    board: Arc<Board>,
+    request: Request<Incoming>,
+    place: Arc<StrangersPlace>,
+) -> Result<Response<Body>, Infallible> {
     let path = request.uri().path().to_string();
+    let access = authorize(&board, &request);
+    if !matches!(access, Access::Denied) {
+        // Known from here on: its place is another's.
+        drop(place.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
+    }
     // The page's files hold no data; a locked visitor still needs none of them.
-    match authorize(&board, &request) {
+    match access {
         Access::Granted => {}
         Access::FromLink(rest) => {
             let location = if rest.is_empty() { path.clone() } else { format!("{path}?{rest}") };
@@ -414,11 +454,18 @@ async fn handle(board: Arc<Board>, request: Request<Incoming>) -> Result<Respons
             return Ok(response);
         }
         Access::Denied if path.starts_with("/api/") => {
-            return Ok(json(&board, StatusCode::UNAUTHORIZED, &serde_json::json!({ "error": "locked" })));
+            return Ok(closing(json(&board, StatusCode::UNAUTHORIZED, &serde_json::json!({ "error": "locked" }))));
         }
-        Access::Denied => return Ok(respond(StatusCode::UNAUTHORIZED, "text/html; charset=utf-8", LOCKED)),
+        Access::Denied => return Ok(closing(respond(StatusCode::UNAUTHORIZED, "text/html; charset=utf-8", LOCKED))),
     }
     Ok(routes(board, request, None).await)
+}
+
+/// The last answer of its connection: one without the token does not keep its place by asking
+/// again and again.
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 /// What the board answers a request it let in; `session` is the browser session's key when the
@@ -445,17 +492,20 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, "/api/activity") => activity(&board, &query).await,
         (&Method::GET, "/api/topology" | "/api/system") => topology(&board).await,
         (&Method::GET, "/api/chat") => {
+            // As many as the page follows, whatever was asked: the conversation may be years long.
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
+            let limit = limit.clamp(1, planes::CHAT_TURNS);
             let view = read_through(&board, move |reads, paths, settings| {
-                planes::chat_view_shared(reads, paths, settings, limit)
+                Ok(planes::chat_view_shared(reads, paths, settings, limit))
             })
             .await;
             answer(&board, view.map(|view| ChatView { live: board.hub.plane("chat"), ..view }))
         }
         (&Method::GET, "/api/principal") => {
-            let view =
-                read_planes(&board, |paths, settings| planes::principal_view(paths, settings, chrono::Utc::now()))
-                    .await;
+            let view = read_through(&board, |reads, paths, settings| {
+                Ok(planes::principal_view(reads, paths, settings, chrono::Utc::now()))
+            })
+            .await;
             answer(
                 &board,
                 view.map(|mut view| {
@@ -467,60 +517,51 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, "/api/vault") => match param(&query, "path") {
             Some(path) => {
                 let secrets = board.secrets();
-                let note = read_planes(&board, move |paths, _| planes::vault_note(paths, &path, &secrets)).await;
-                found(&board, note, "no such note")
+                answer(&board, read_planes(&board, move |paths| planes::vault_note(paths, &path, &secrets)).await)
             }
             None => answer(
                 &board,
-                read_planes(&board, |paths, _| planes::vault_view(paths, &Ledger::new(paths.ledger()).load())).await,
+                read_planes(&board, |paths| planes::vault_view(paths, &Ledger::new(paths.ledger()).load())).await,
             ),
         },
         (&Method::GET, _) if path.starts_with("/api/activation/") => {
             let id = decode_path(&path["/api/activation/".len()..]);
-            let detail = read_planes(&board, move |paths, _| planes::activation_detail(paths, &id)).await;
+            let reads = board.reads.clone();
+            let detail = read_planes(&board, move |paths| Ok(planes::activation_detail(&reads, paths, &id))).await;
             found(&board, detail, "no such activation")
         }
         (&Method::GET, "/api/traces") => {
             let ask = super::traces::TraceQuery::from_query(&query);
             let live = flights(&board);
-            answer(
-                &board,
-                read_through(&board, move |reads, paths, settings| {
-                    super::traces::list(reads, paths, settings, &ask, &live)
-                })
-                .await,
-            )
+            let reads = board.reads.clone();
+            let list = read_planes(&board, move |paths| Ok(super::traces::list(&reads, paths, &ask, &live)));
+            answer(&board, list.await)
         }
         (&Method::GET, _) if path.starts_with("/api/trace/") => {
             let id = decode_path(&path["/api/trace/".len()..]);
             let live = flights(&board);
             let secrets = board.secrets();
-            let detail = read_through(&board, move |reads, paths, settings| {
-                super::traces::detail(reads, paths, settings, &id, &live, &secrets)
-            })
-            .await;
+            let reads = board.reads.clone();
+            let detail =
+                read_planes(&board, move |paths| Ok(super::traces::detail(&reads, paths, &id, &live, &secrets))).await;
             found(&board, detail, "no such trace")
         }
         (&Method::GET, "/api/telemetry") => {
             let days = param(&query, "days").and_then(|n| n.parse().ok()).unwrap_or(7u32).clamp(1, 30);
             let dropped = board.hub.dropped();
-            answer(
-                &board,
-                read_through(&board, move |reads, paths, settings| {
-                    super::telemetry::build(reads, paths, settings, days, dropped, chrono::Utc::now())
-                })
-                .await,
-            )
+            let (reads, now) = (board.reads.clone(), chrono::Utc::now());
+            let built =
+                read_planes(&board, move |paths| Ok(super::telemetry::build(&reads, paths, days, dropped, now)));
+            answer(&board, built.await)
         }
         (&Method::GET, "/api/schedules") => {
-            answer(&board, read_planes(&board, |paths, _| super::brain::schedules(paths, chrono::Utc::now())).await)
+            let (reads, now) = (board.reads.clone(), chrono::Utc::now());
+            answer(&board, read_planes(&board, move |paths| Ok(super::brain::schedules(&reads, paths, now))).await)
         }
         (&Method::GET, _) if path.starts_with("/api/brain/") => {
             brain(&board, &path["/api/brain/".len()..], &query).await
         }
-        (&Method::GET, "/api/settings") => {
-            answer(&board, read_planes(&board, |paths, _| super::settings::view(paths)).await)
-        }
+        (&Method::GET, "/api/settings") => answer(&board, read_planes(&board, super::settings::view).await),
         (&Method::GET, "/api/live") => live(&board, &query, session),
         (&Method::POST, "/api/action") => act(&board, request).await,
         (&Method::GET, _) if path.starts_with("/api/task/") => {
@@ -550,13 +591,10 @@ fn page(board: &Board, asked: Option<&str>) -> Response<Body> {
         .unwrap_or_else(|| respond(StatusCode::OK, "text/html; charset=utf-8", NOT_BUILT))
 }
 
-/// What was read, a 404 saying `missing` when there is no such thing, or a 500 when the read failed.
-fn found(board: &Board, read: Result<Option<impl Serialize>, Failed>, missing: &str) -> Response<Body> {
-    match read {
-        Ok(Some(value)) => json(board, StatusCode::OK, &value),
-        Ok(None) => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": missing })),
-        Err(Failed) => failed(),
-    }
+/// What was read, a 404 saying `missing` when there is no such thing, or why the read failed.
+fn found<E: Into<ReadError>>(board: &Board, read: Result<Option<impl Serialize>, E>, missing: &str) -> Response<Body> {
+    let read = read.map_err(Into::into);
+    answer(board, read.and_then(|value| value.ok_or_else(|| ReadError::NotFound(missing.into()))))
 }
 
 async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
@@ -594,62 +632,68 @@ pub(super) fn flights(board: &Board) -> Vec<nypi_board_proto::PlaneLive> {
 async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
     let now = chrono::Utc::now();
     match part {
-        "summary" => {
-            answer(board, read_planes(board, move |paths, settings| super::brain::summary(paths, settings, now)).await)
-        }
+        "summary" => answer(
+            board,
+            read_through(board, move |_, paths, settings| Ok(super::brain::summary(paths, settings, now))).await,
+        ),
         "memories" => {
             let ask = super::brain::MemoryQuery::from_query(query);
-            answer(board, read_planes(board, move |paths, _| super::brain::memories(paths, &ask)).await)
+            answer(board, read_planes(board, move |paths| Ok(super::brain::memories(paths, &ask))).await)
         }
-        "portrait" => answer(board, read_planes(board, |paths, _| super::brain::portrait(paths)).await),
-        "self" => answer(board, read_planes(board, super::brain::self_view).await),
-        "dmn" => {
-            answer(board, read_planes(board, move |paths, settings| super::brain::dmn(paths, settings, now)).await)
+        "portrait" => answer(board, read_planes(board, |paths| Ok(super::brain::portrait(paths))).await),
+        "self" => {
+            answer(board, read_through(board, |_, paths, settings| super::brain::self_view(paths, settings)).await)
         }
-        "assets" => answer(board, read_planes(board, |paths, _| super::brain::assets(paths)).await),
+        "dmn" => answer(
+            board,
+            read_through(board, move |reads, paths, settings| Ok(super::brain::dmn(reads, paths, settings, now))).await,
+        ),
+        "assets" => answer(board, read_planes(board, |paths| Ok(super::brain::assets(paths))).await),
         _ => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" })),
     }
 }
 
-/// Read what the planes keep through the board's read model, off the async threads; `Failed`
-/// when the read panicked.
-async fn read_through<T: Send + 'static>(
+/// `work` done off the async threads: it reads or writes files. `Failed` when it panicked.
+async fn off_thread<T: Send + 'static>(
     board: &Arc<Board>,
-    read: impl FnOnce(&nypi_core::read_model::ReadCache, &Paths, &nypi_core::config::Settings) -> T + Send + 'static,
+    work: impl FnOnce(&Board) -> T + Send + 'static,
 ) -> Result<T, Failed> {
-    let (paths, reads) = (board.paths.clone(), board.reads.clone());
-    tokio::task::spawn_blocking(move || {
-        let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
-        read(&reads, &paths, &settings)
-    })
-    .await
-    .map_err(|_| Failed)
+    let board = board.clone();
+    tokio::task::spawn_blocking(move || work(&board)).await.map_err(|_| Failed)
 }
 
-/// Read what the planes keep, off the async threads: it is files on disk. `Failed` when the
-/// read panicked.
+/// Read what the settings have a say in, through the board's read model. Settings that are there
+/// and cannot be read are the answer's failure (decision D135): a view made from the defaults
+/// would say chat is off, or show a Settings page whose Save undoes the user's own.
+async fn read_through<T: Send + 'static>(
+    board: &Arc<Board>,
+    read: impl FnOnce(&nypi_core::read_model::ReadCache, &Paths, &nypi_core::config::Settings) -> Result<T, ReadError>
+    + Send
+    + 'static,
+) -> Result<T, ReadError> {
+    off_thread(board, |board| {
+        let settings = super::settings::load(&board.paths)?;
+        read(&board.reads, &board.paths, &settings)
+    })
+    .await?
+}
+
+/// Read what no setting has a say in: a note, the memories, an activation's log. It is shown also
+/// while `settings.json` is broken, which is when a board on its own is opened for a repair.
 async fn read_planes<T: Send + 'static>(
     board: &Arc<Board>,
-    read: impl FnOnce(&Paths, &nypi_core::config::Settings) -> T + Send + 'static,
-) -> Result<T, Failed> {
-    let paths = board.paths.clone();
-    tokio::task::spawn_blocking(move || {
-        let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
-        read(&paths, &settings)
-    })
-    .await
-    .map_err(|_| Failed)
+    read: impl FnOnce(&Paths) -> Result<T, ReadError> + Send + 'static,
+) -> Result<T, ReadError> {
+    off_thread(board, |board| read(&board.paths)).await?
 }
 
 /// The program as a map, with every module's state as of now.
 async fn topology(board: &Arc<Board>) -> Response<Body> {
-    let shared = board.clone();
-    let map = tokio::task::spawn_blocking(move || {
-        super::topology::build(&super::topology::gather(&shared, chrono::Utc::now()))
+    let map = off_thread(board, |board| {
+        super::topology::gather(board, chrono::Utc::now()).map(|inputs| super::topology::build(&inputs))
     })
-    .await
-    .map_err(|_| Failed);
-    answer(board, map)
+    .await;
+    answer(board, map.map_err(ReadError::from).and_then(|map| map))
 }
 
 /// A task's story, with the connected process that runs it now.
@@ -657,7 +701,7 @@ async fn story(board: &Arc<Board>, id: String) -> Result<Option<nypi_board_proto
     let (paths, reads) = (board.paths.clone(), board.reads.clone());
     let live = board.hub.running(&id);
     let secrets = board.secrets();
-    let kept = tokio::task::spawn_blocking(move || kept_story(&reads, &paths, &id, &secrets)).await;
+    let kept = tokio::task::spawn_blocking(move || super::story::kept(&reads, &paths, &id, &secrets, None)).await;
     let Some(mut detail) = kept.map_err(|_| Failed)? else { return Ok(None) };
     // Its reply under way, as far as it was written (decision D101).
     detail.flight = live.as_deref().and_then(|process| board.hub.flight(process));
@@ -665,73 +709,16 @@ async fn story(board: &Arc<Board>, id: String) -> Result<Option<nypi_board_proto
     Ok(Some(detail))
 }
 
-/// A task's story, built once for each state of what it is read from and shared by every page
-/// that shows it (decision D120), kept in the board's `ReadCache` (decision D121): each viewer
-/// rebuilt it about once a second. A settled task does not depend on the audit log growing; one
-/// still under way does, and on whether its process lives, which is looked at again every ten
-/// seconds.
-pub(super) fn kept_story(
-    reads: &nypi_core::read_model::ReadCache,
-    paths: &Paths,
-    id: &str,
-    secrets: &nypi_vault::secrets::SecretScrubber,
-) -> Option<nypi_board_proto::TaskDetail> {
-    let running = !Ledger::new(paths.ledger()).get(&ledger::TaskId(id.to_string()))?.state.is_terminal();
-    let salt = if running {
-        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 10);
-        format!("running@{tick}")
-    } else {
-        String::new()
-    };
-    reads.view(&paths.home, &format!("story:{id}"), &salt, |inputs| {
-        build_story(reads, paths, id, running, secrets, inputs)
-    })
-}
-
-/// A task's story as its records, the ledger, and its workspace tell it, recording every file read.
-fn build_story(
-    reads: &nypi_core::read_model::ReadCache,
-    paths: &Paths,
-    id: &str,
-    running: bool,
-    secrets: &nypi_vault::secrets::SecretScrubber,
-    inputs: &mut nypi_core::read_model::Inputs,
-) -> Option<nypi_board_proto::TaskDetail> {
-    inputs.read(paths.ledger());
-    let tasks = Ledger::new(paths.ledger()).load();
-    let task = tasks.get(&ledger::TaskId(id.to_string()))?;
-    if running && let Some(newest) = audit_log::audit_files(&paths.audit(), 1).into_iter().next() {
-        inputs.read(newest);
-    }
-    let created = chrono::DateTime::parse_from_rfc3339(&task.created).ok();
-    let days =
-        created.map_or(2, |t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_days().max(0) as usize + 2);
-    let from = created.map(|t| (t - chrono::Duration::minutes(5)).to_rfc3339()).unwrap_or_default();
-    // Only the records of the task's own chain of pulses are parsed (records::task_detail
-    // follows the same chain): a few hundred lines, not every day since it began.
-    let mut scope: std::collections::HashSet<String> = task.pulse.iter().map(|pulse| pulse.0.clone()).collect();
-    let records = reads.load_window(&paths.audit(), days, &from, |line| {
-        if let Some(cause) = audit::raw_cause(line) {
-            return scope.contains(cause).then(|| audit::parse(line)).flatten();
-        }
-        if !audit::raw_is_pulse(line) {
-            return None;
-        }
-        let record = audit::parse(line)?;
-        let id = record["payload"]["id"].as_str().unwrap_or_default().to_string();
-        let inside =
-            scope.contains(&id) || record["payload"]["causation"].as_str().is_some_and(|cause| scope.contains(cause));
-        inside.then(|| {
-            scope.insert(id);
-            record
-        })
-    });
-    let mut detail = records::task_detail(&tasks, id, &records, ledger::process_alive)?;
-    planes::task_extras(reads, paths, task, &mut detail, secrets, inputs);
-    Some(detail)
-}
-
 async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
+    // Beside the CSRF value (decision D135): a page elsewhere that came by it still cannot act.
+    // NyPi.app's own requests name no origin and pass.
+    if !public::same_origin(&request) {
+        return json(
+            board,
+            StatusCode::FORBIDDEN,
+            &ActionResult { ok: false, message: "Only the board's own page may act.".into() },
+        );
+    }
     let csrf = request.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default();
     if !same(csrf, &board.csrf) {
         return json(
@@ -776,10 +763,16 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         ),
         Action::Acknowledge { key } => {
             // It writes the list it keeps: off the async threads (decision D132).
-            let acknowledging = board.clone();
-            match tokio::task::spawn_blocking(move || acknowledging.acknowledge(key)).await {
-                Ok(()) => ActionResult { ok: true, message: "Cleared.".into() },
-                Err(_) => return acted(board, Err(Failed)),
+            match off_thread(board, |board| board.acknowledge(key)).await {
+                Ok(Ok(())) => ActionResult { ok: true, message: "Cleared.".into() },
+                Ok(Err(error)) => ActionResult {
+                    ok: true,
+                    message: format!(
+                        "Cleared, but it could not be written down ({}): it is back when the board starts again.",
+                        error.kind()
+                    ),
+                },
+                Err(Failed) => return acted(board, Err(Failed)),
             }
         }
         Action::Say { text, .. } if text.trim().is_empty() => {
@@ -809,23 +802,26 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         Action::SetModel { key, model } => {
             return acted(
                 board,
-                read_planes(board, move |paths, _| super::settings::set_model(paths, &key, model.as_deref())).await,
+                off_thread(board, move |board| super::settings::set_model(&board.paths, &key, model.as_deref())).await,
             );
         }
         Action::SetThinking { key, level } => {
             return acted(
                 board,
-                read_planes(board, move |paths, _| super::settings::set_thinking(paths, &key, &level)).await,
+                off_thread(board, move |board| super::settings::set_thinking(&board.paths, &key, &level)).await,
             );
         }
         Action::SavePrompt { name, text } => {
             return acted(
                 board,
-                read_planes(board, move |paths, _| super::settings::save_prompt(paths, &name, &text)).await,
+                off_thread(board, move |board| super::settings::save_prompt(&board.paths, &name, &text)).await,
             );
         }
         Action::ResetPrompt { name } => {
-            return acted(board, read_planes(board, move |paths, _| super::settings::reset_prompt(paths, &name)).await);
+            return acted(
+                board,
+                off_thread(board, move |board| super::settings::reset_prompt(&board.paths, &name)).await,
+            );
         }
     };
     json(board, StatusCode::OK, &outcome)
@@ -991,7 +987,8 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
     let ask = Following::of(query);
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     let board = board.clone();
-    tokio::spawn(async move {
+    // Held by the answer's body: the stream ends with its connection, and so with the board.
+    let following = AbortOnDropHandle::new(tokio::spawn(async move {
         // Counted until the page closes, so the hub sends no notice of what is read here (D104).
         let _viewer = (!ask.passive).then(|| board.hub.viewer());
         // Followed before anything is sent, so a trace that changes while the page reads the
@@ -1244,9 +1241,9 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 break;
             }
         }
-    });
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|bytes| (Ok::<_, Infallible>(Frame::data(bytes)), rx))
+    }));
+    let stream = futures::stream::unfold((rx, following), |(mut rx, following)| async move {
+        rx.recv().await.map(|bytes| (Ok::<_, Infallible>(Frame::data(bytes)), (rx, following)))
     });
     let mut response = Response::new(BodyExt::boxed(StreamBody::new(stream)));
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -1266,7 +1263,8 @@ fn flight_event(change: FlightChange) -> LiveEvent {
 
 /// What changed in the planes a stream follows, as its events: the conversation whole the first
 /// time (`sent` None) and then only the turns added or changed since (decision D127), and the
-/// activation's story; `Failed` when the read did.
+/// activation's story. On settings that do not read now it goes on with those that last did, as
+/// the home screen does (`Board::settings_kept`): the stream lives, and its inbox says why.
 async fn planes_event(
     board: &Arc<Board>,
     chat: bool,
@@ -1275,10 +1273,11 @@ async fn planes_event(
 ) -> Result<Option<Bytes>, Failed> {
     let live = board.hub.plane("principal");
     let chat_live = board.hub.plane("chat");
-    let read = read_through(board, move |reads, paths, settings| {
-        let view = chat.then(|| planes::chat_view_shared(reads, paths, settings, CHAT_FOLLOWED));
-        let detail = activation.and_then(|id| planes::activation_detail(paths, &id)).map(|detail| {
-            let principal = planes::principal_view(paths, settings, chrono::Utc::now()).card;
+    let read = off_thread(board, move |board| {
+        let (paths, settings) = (&board.paths, board.settings_kept().0);
+        let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, &settings, CHAT_FOLLOWED));
+        let detail = activation.and_then(|id| planes::activation_detail(&board.reads, paths, &id)).map(|detail| {
+            let principal = planes::principal_view(&board.reads, paths, &settings, chrono::Utc::now()).card;
             (detail, nypi_board_proto::PrincipalCard { live: live.clone(), ..principal })
         });
         (view, detail)
@@ -1320,7 +1319,8 @@ async fn planes_event(
 mod tests {
     use serde_json::json;
 
-    use super::super::traces::fixture::Home;
+    use super::super::fixture::Home;
+    use super::super::story::kept;
 
     /// A settled task with a workspace, in `home`'s ledger.
     fn settled_task(home: &Home, goal: &str) {
@@ -1346,18 +1346,18 @@ mod tests {
         let secrets = nypi_vault::secrets::SecretScrubber::default();
         // One cache, as a board holds one for every page.
         let reads = nypi_core::read_model::ReadCache::new();
-        let first = super::kept_story(&reads, &one.paths, "t-1", &secrets).unwrap();
+        let first = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap();
         assert_eq!((first.goal.as_str(), first.report.as_deref()), ("Write the report", None));
-        let shared = super::kept_story(&reads, &one.paths, "t-1", &secrets).unwrap();
+        let shared = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap();
         assert_eq!(shared, first);
         assert_eq!((reads.stats().views_built, reads.stats().views_shared), (1, 1), "the second page shares it");
-        let theirs = super::kept_story(&reads, &two.paths, "t-1", &secrets).unwrap();
+        let theirs = kept(&reads, &two.paths, "t-1", &secrets, None).unwrap();
         assert_eq!(theirs.goal, "Another home's task");
         std::fs::create_dir_all(one.paths.vault().join("10-workspaces/t")).unwrap();
         std::fs::write(one.paths.vault().join("10-workspaces/t/report.md"), "It is written.\n").unwrap();
-        let again = super::kept_story(&reads, &one.paths, "t-1", &secrets).unwrap();
+        let again = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap();
         assert_eq!(again.report.as_deref(), Some("It is written.\n"));
-        assert_eq!(super::kept_story(&reads, &two.paths, "t-1", &secrets).unwrap().report, None);
+        assert_eq!(kept(&reads, &two.paths, "t-1", &secrets, None).unwrap().report, None);
         assert_eq!(reads.stats().views_built, 3, "built again only when its workspace changed");
     }
 
@@ -1397,7 +1397,7 @@ mod tests {
         let unwritable: std::collections::HashMap<(u8, u8), u8> = [((1, 2), 3)].into();
         let response = super::json(&board, StatusCode::OK, &unwritable);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let panicked = super::read_planes(&board, |_, _| -> Vec<String> { panic!("a read went wrong") }).await;
+        let panicked = super::read_planes(&board, |_| -> Result<Vec<String>, _> { panic!("a read went wrong") }).await;
         let response = super::answer(&board, panicked);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body_of(response).await.contains("failed"));
@@ -1405,7 +1405,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let result: nypi_board_proto::ActionResult = serde_json::from_str(&body_of(response).await).unwrap();
         assert!(!result.ok, "a change that failed is never reported done");
-        let fine = super::answer(&board, super::read_planes(&board, |_, _| vec!["kept"]).await);
+        let fine = super::answer(&board, super::read_planes(&board, |_| Ok(vec!["kept"])).await);
         assert_eq!((fine.status(), body_of(fine).await.as_str()), (StatusCode::OK, r#"["kept"]"#));
     }
 

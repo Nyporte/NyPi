@@ -276,6 +276,7 @@ pub struct InputHandle {
     handle: AgentHandle,
     bus: PulseBus,
     channel: String,
+    inspector: Arc<Inspector>,
 }
 
 impl InputHandle {
@@ -295,11 +296,8 @@ impl InputHandle {
     }
 
     fn publish(&self, delivery: Delivery, message: &Message) {
-        self.bus.publish(
-            PulseSource::user(&self.channel),
-            None,
-            PulsePayload::UserMessage { delivery, text: message_text(message) },
-        );
+        let payload = PulsePayload::UserMessage { delivery, text: message_text(message) };
+        self.inspector.delivering(|| self.bus.publish(PulseSource::user(&self.channel), None, payload));
     }
 }
 
@@ -622,7 +620,12 @@ impl Runtime {
 
     /// Steering and follow-ups for the current run, published as user pulses.
     pub fn input(&self) -> InputHandle {
-        InputHandle { handle: self.agent.handle(), bus: self.bus.clone(), channel: self.channel.clone() }
+        InputHandle {
+            handle: self.agent.handle(),
+            bus: self.bus.clone(),
+            channel: self.channel.clone(),
+            inspector: self.inspector.clone(),
+        }
     }
 
     /// What a trusted folder on another device offers, for the run working there (decision

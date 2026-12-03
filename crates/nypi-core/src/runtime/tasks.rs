@@ -188,11 +188,12 @@ impl Runtime {
             }
             events
         };
-        // And the goal it serves, with the activation that started it (decision D85) and the
-        // causal trace it is of (decision D121).
-        let RunRequest { goal, activation, trace_id, .. } = request.clone();
-        if goal.is_some() || activation.is_some() || trace_id.is_some() {
-            events.push(LedgerEvent::Campaign { task: id.clone(), at: ledger::now(), goal, activation, trace_id });
+        // And the goal it serves, with the activation that started it (decision D85), the causal
+        // trace it is of (decision D121), and when it is reviewed (decision D135).
+        let RunRequest { goal, activation, trace_id, review_policy, .. } = request.clone();
+        if goal.is_some() || activation.is_some() || trace_id.is_some() || !review_policy.is_immediate() {
+            let (task, at) = (id.clone(), ledger::now());
+            events.push(LedgerEvent::Campaign { task, at, goal, activation, trace_id, review_policy });
         }
         // One write and one sync for the task's start, before its first model call (D120).
         if let Err(error) = self.ledger.append_all(&events) {
@@ -270,8 +271,8 @@ impl Runtime {
         if !record.is_interrupted() {
             return Err(anyhow!("Task {id} is {} and not interrupted", record.state.label()));
         }
-        if record.attempts >= RESTART_LIMIT {
-            let note = format!("interrupted {} times; not resumed again (restart limit)", record.attempts);
+        if record.attempt() >= RESTART_LIMIT {
+            let note = format!("interrupted {} times; not resumed again (restart limit)", record.attempt());
             self.ledger.append(&LedgerEvent::State {
                 task: id.clone(),
                 at: ledger::now(),
@@ -281,7 +282,23 @@ impl Runtime {
             self.raise(sink, Alert::new(AlertLevel::Error, format!("Task {id} failed: {note}")));
             return Err(anyhow!("Task {id} failed: {note}"));
         }
-        self.ledger.append(&LedgerEvent::Resumed { task: id.clone(), at: ledger::now(), pid: std::process::id() })?;
+        // Published first, so the event names it (decision D135); no run is begun until the
+        // event is written.
+        let attempt = record.attempt() + 1;
+        let pulse = self.bus.publish(
+            PulseSource::module("ledger"),
+            record.pulse.clone(),
+            PulsePayload::Delegated {
+                delivery: Delivery::Prompt,
+                text: format!("resume {id} (attempt {attempt}): {}", record.goal),
+            },
+        );
+        self.ledger.append(&LedgerEvent::Resumed {
+            task: id.clone(),
+            at: ledger::now(),
+            pid: std::process::id(),
+            pulse: Some(pulse.clone()),
+        })?;
         // The task goes on where it was: its notes in the vault, and the campaign it serves, are
         // pinned again before the next turn's prompt is built (decisions D78, D85), at the folder
         // it worked at.
@@ -297,20 +314,14 @@ impl Runtime {
             goal: record.goal_id.clone(),
             activation: record.spawned_by_activation.clone(),
             trace_id: record.trace_id.clone(),
+            review_policy: record.review_policy,
             focus,
             ..Default::default()
         };
         let (mut run, scope) = super::active::ActiveRun::begin(self, request, &record.prompt);
+        run.inspector.set_cause(Some(pulse.clone()));
         run.of_task(Some(id.clone()));
-        let pulse = run.bus.publish(
-            PulseSource::module("ledger"),
-            record.pulse.clone(),
-            PulsePayload::Delegated {
-                delivery: Delivery::Prompt,
-                text: format!("resume {id} (attempt {}): {}", record.attempts + 1, record.goal),
-            },
-        );
-        run.inspector.record("harness", json!({ "taskResumed": id, "attempt": record.attempts + 1 }));
+        run.inspector.record("harness", json!({ "taskResumed": id, "attempt": attempt }));
         *run.task.lock().unwrap() = Some(id.clone());
         run.report_task(Some(crate::board_link::LinkTask {
             id: id.0.clone(),
@@ -319,7 +330,6 @@ impl Runtime {
             activation: record.spawned_by_activation.clone(),
             trace_id: record.trace_id.clone(),
         }));
-        run.inspector.set_cause(Some(pulse.clone()));
         let outcome = run.continue_interrupted(&record, &pulse, &scope, sink).await;
         let outcome = run.settle(outcome, sink);
         drop(run);

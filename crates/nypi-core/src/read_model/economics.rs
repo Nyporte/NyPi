@@ -1,8 +1,9 @@
 //! What the three planes spent, and how the harness held up, counted one way for every reader
 //! (decision D121): `inspect_system`'s economics and health, the board's day and week, and its
 //! telemetry all take their numbers from here. Chat's spending is its turn log's, the
-//! Principal's its decision journal's (one line per activation), and the workers' their model
-//! calls in the audit log (source `agent`). Chat's and the Principal's own model calls are in the
+//! Principal's the model calls its activations' logs name (decision D135; `activations::spent`,
+//! which falls back on the decision journal), and the workers' their model calls in the audit log
+//! (source `agent`). Chat's and the Principal's own model calls are in the
 //! audit log too, so counting them from there as well would count them twice.
 
 use std::collections::BTreeMap;
@@ -44,15 +45,17 @@ impl Plane {
     }
 }
 
-/// One spend: a chat turn, a Principal's activation, or a worker's model call.
+/// One spend: a chat turn, or a model call of the Principal's or a worker's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spend {
     pub at: i64,
     pub plane: Plane,
+    /// The turn it is, or the activation it was made in; empty for a worker's.
+    pub of: String,
     /// `provider/model`, or the model alone; empty when the line did not say.
     pub model: String,
     pub usage: Usage,
-    /// The turn's, the activation's runs', or the call's time.
+    /// The turn's, or the call's time.
     pub latency_ms: Option<u64>,
     pub error: bool,
 }
@@ -101,7 +104,7 @@ impl Economics {
     pub fn over(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Economics {
         let turns = crate::chat::turns(paths);
         let mut spends = chat_spends(&turns, since, until);
-        spends.extend(principal_spends(paths, since, until));
+        spends.extend(principal_spends(reads, paths, since, until));
         spends.extend(worker_spends(reads, paths, since, until));
         let mut economics = Economics::of(&spends);
         for turn in turns.iter() {
@@ -127,7 +130,7 @@ impl Economics {
 /// Every spend of the three planes from `since` to before `until`.
 pub fn spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
     let mut spends = chat_spends(&crate::chat::turns(paths), since, until);
-    spends.extend(principal_spends(paths, since, until));
+    spends.extend(principal_spends(reads, paths, since, until));
     spends.extend(worker_spends(reads, paths, since, until));
     spends
 }
@@ -140,6 +143,7 @@ fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec
             Some(Spend {
                 at,
                 plane: Plane::Chat,
+                of: turn.turn_id.clone(),
                 model: turn.model.clone(),
                 usage: Usage {
                     input_tokens: turn.input_tokens,
@@ -155,28 +159,18 @@ fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec
         .collect()
 }
 
-/// An activation that spent nothing (one never run, a direct task's delivery) is no spend.
-fn principal_spends(paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
-    crate::principal::DecisionJournal::new(paths)
-        .snapshot()
-        .iter()
-        .filter(|d| !d.model.is_empty() || d.cost > 0.0 || d.tokens > 0)
-        .filter_map(|d| {
-            let at = ms_of(&d.at).filter(|at| *at >= since && *at < until)?;
-            Some(Spend {
-                at,
-                plane: Plane::Principal,
-                model: d.model.clone(),
-                usage: Usage {
-                    input_tokens: d.input_tokens,
-                    cache_read_tokens: d.cache_read_tokens,
-                    cache_write_tokens: d.cache_write_tokens,
-                    output_tokens: d.output_tokens,
-                    cost: d.cost,
-                },
-                latency_ms: (d.duration_ms > 0).then_some(d.duration_ms),
-                error: d.disposition == "error",
-            })
+/// The Principal's alone, for its card on the board's home screen.
+pub fn principal_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
+    super::activations::spent(reads, paths, since, until)
+        .into_iter()
+        .map(|spent| Spend {
+            at: spent.call.at,
+            plane: Plane::Principal,
+            of: spent.activation,
+            model: spent.call.model,
+            usage: spent.call.usage,
+            latency_ms: spent.call.latency_ms,
+            error: spent.call.error,
         })
         .collect()
 }
@@ -192,6 +186,7 @@ fn worker_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Ve
         .map(|call| Spend {
             at: call.at,
             plane: Plane::Worker,
+            of: String::new(),
             model: call.model.clone(),
             usage: call.usage,
             latency_ms: call.latency_ms,

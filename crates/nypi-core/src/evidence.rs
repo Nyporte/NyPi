@@ -6,13 +6,15 @@
 //! back), and whether a check ran after the task's last change to a file. The Principal reads
 //! any step in full with `inspect_task_evidence`, from the same session file, in process.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use nypi_ai::{Message, text_of};
 use serde_json::Value;
 
 use crate::config::Paths;
-use crate::ledger::{Ledger, TaskId};
+use crate::ledger::{Ledger, TaskId, TaskRecord};
 use crate::read_model::ReadCache;
 
 /// An excerpt of a cited step's output, in the manifest.
@@ -21,6 +23,8 @@ pub const EXCERPT_CHARS: usize = 400;
 pub const INSPECT_CHARS: usize = 8000;
 /// The report the Principal is shown, at most.
 pub const REPORT_CHARS: usize = 6000;
+/// A session larger than this is not read for evidence: the manifest says it could not be.
+const MAX_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 /// The worker's report, in its workspace.
 pub const REPORT_FILE: &str = "report.md";
 /// Tools that change files.
@@ -121,61 +125,93 @@ fn duration(ms: u64) -> String {
     if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
 }
 
-/// Every message of a session file, in the order written, compacted ones included.
-fn parse_session(session: &Path) -> Vec<Message> {
-    let Ok(store) = crate::session::SessionStore::open(session) else { return Vec::new() };
-    store
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            crate::session::Entry::Message { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Every referenced tool call of a session, in order.
+/// Every referenced tool call of a session, in order, whole.
 pub fn session_steps(session: &Path) -> Vec<Step> {
-    steps_of(&parse_session(session))
+    read_steps(session, "", None).map(|read| read.steps).unwrap_or_default()
 }
 
-fn steps_of(messages: &[Message]) -> Vec<Step> {
-    let mut calls: std::collections::HashMap<String, (String, Value)> = Default::default();
-    let mut steps = Vec::new();
-    for (position, message) in messages.iter().enumerate() {
+/// The steps of a session file, taken line by line, so no more of it is in memory than a message
+/// and what its steps keep: each text cut to `keep` characters when given.
+fn read_steps(session: &Path, anchor: &str, keep: Option<usize>) -> Option<TaskSteps> {
+    if std::fs::metadata(session).ok()?.len() > MAX_SESSION_BYTES {
+        return None;
+    }
+    let mut reader = StepReader { keep, ..StepReader::default() };
+    crate::session::read_messages(session, |message| reader.take(&message, anchor)).ok()?;
+    Some(TaskSteps { steps: reader.steps, run_start: reader.run_start })
+}
+
+/// The steps of a session as its messages are read, in the order written, compacted ones included.
+#[derive(Default)]
+struct StepReader {
+    calls: HashMap<String, (String, Value)>,
+    steps: Vec<Step>,
+    run_start: usize,
+    position: usize,
+    /// How much of each text to keep; all of it when None.
+    keep: Option<usize>,
+}
+
+impl StepReader {
+    fn take(&mut self, message: &Message, anchor: &str) {
+        let position = self.position;
+        self.position += 1;
         match message {
+            Message::User(user) if !anchor.is_empty() && text_of(&user.content).contains(anchor) => {
+                self.run_start = position;
+            }
             Message::Assistant(reply) => {
                 for call in reply.tool_calls() {
-                    calls.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
+                    let mut arguments = call.arguments.clone();
+                    self.shorten(&mut arguments);
+                    self.calls.insert(call.id.clone(), (call.name.clone(), arguments));
                 }
             }
             Message::ToolResult(result) => {
                 let text = text_of(&result.content);
-                let Some((reference, output)) = leading_reference(&text) else { continue };
-                let (tool, mut arguments) =
-                    calls.get(&result.tool_call_id).cloned().unwrap_or_else(|| (result.tool_name.clone(), Value::Null));
+                let Some((reference, output)) = leading_reference(&text) else { return };
+                let (tool, mut arguments) = self
+                    .calls
+                    .get(&result.tool_call_id)
+                    .cloned()
+                    .unwrap_or_else(|| (result.tool_name.clone(), Value::Null));
                 // What a coding agent gave only after it announced the call (decision D134).
                 if let Some(refined) = result.details.as_ref().and_then(|d| d.get(crate::acp_worker::ARGUMENTS_DETAIL))
                 {
                     arguments = refined.clone();
+                    self.shorten(&mut arguments);
                 }
-                steps.push(Step {
+                let detail = |key: &str| result.details.as_ref().and_then(|d| d[key].as_str()).map(str::to_string);
+                self.steps.push(Step {
                     reference,
                     tool,
                     arguments,
                     is_error: result.is_error,
                     duration_ms: result.duration_ms,
-                    kind: result.details.as_ref().and_then(|d| d["acpKind"].as_str()).map(str::to_string),
-                    fabric: result.details.as_ref().and_then(|d| d["fabricTool"].as_str()).map(str::to_string),
-                    device: result.details.as_ref().and_then(|d| d["fabricDevice"].as_str()).map(str::to_string),
-                    output: output.to_string(),
+                    kind: detail("acpKind"),
+                    fabric: detail("fabricTool"),
+                    device: detail("fabricDevice"),
+                    output: match self.keep {
+                        Some(keep) => output.chars().take(keep).collect(),
+                        None => output.to_string(),
+                    },
                     position,
                 });
             }
             _ => {}
         }
     }
-    steps
+
+    /// Cut the long texts of a call's arguments (a file `write` carries whole).
+    fn shorten(&self, value: &mut Value) {
+        let Some(keep) = self.keep else { return };
+        match value {
+            Value::String(text) if text.len() > keep => *text = text.chars().take(keep).collect(),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.shorten(item)),
+            Value::Object(fields) => fields.values_mut().for_each(|item| self.shorten(item)),
+            _ => {}
+        }
+    }
 }
 
 fn leading_reference(text: &str) -> Option<(String, &str)> {
@@ -191,20 +227,49 @@ pub struct TaskSteps {
     pub run_start: usize,
 }
 
-/// The steps of ledger task `task`, read from its session. The session is parsed once for each
-/// state of its file and kept in `reads` (decisions D120, D121): the chat view, traces,
-/// telemetry, a task's story, and the Principal's review all ask for the same sessions, some of
-/// them megabytes, and a finished task's never changes.
-pub fn task_steps(reads: &ReadCache, paths: &Paths, task: &TaskId) -> Option<TaskSteps> {
-    let record = Ledger::new(paths.ledger()).get(task)?;
-    let session = record.session_path.as_ref()?;
-    let messages = reads.session(session, parse_session);
-    let anchor: String = record.prompt.chars().take(200).collect();
-    let run_start = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::User(user) if !anchor.is_empty() && text_of(&user.content).contains(&anchor)))
-        .unwrap_or(0);
-    Some(TaskSteps { steps: steps_of(&messages), run_start })
+impl TaskSteps {
+    /// What they weigh in memory, about.
+    fn weight(&self) -> u64 {
+        fn of(value: &Value) -> usize {
+            16 + match value {
+                Value::String(text) => text.len(),
+                Value::Array(items) => items.iter().map(of).sum(),
+                Value::Object(fields) => fields.iter().map(|(key, value)| key.len() + 64 + of(value)).sum(),
+                _ => 0,
+            }
+        }
+        self.steps.iter().map(|step| (256 + step.output.len() + of(&step.arguments)) as u64).sum()
+    }
+}
+
+/// The steps of ledger task `task`, read from its session once for each state of its file and kept
+/// in `reads` (decisions D120, D121): the chat view, traces, a task's story, and the Principal's
+/// review all ask for the same sessions, some of them megabytes, and a finished task's never
+/// changes. Only the steps are kept, each text as far as any of them shows it (decision D135).
+pub fn task_steps(reads: &ReadCache, paths: &Paths, task: &TaskId) -> Option<Arc<TaskSteps>> {
+    let task = Ledger::new(paths.ledger()).get(task)?;
+    let anchor: String = task.prompt.chars().take(200).collect();
+    reads.file(task.session_path.as_ref()?, &anchor, |session| {
+        // One more than is shown, so a text that was cut is still said to be.
+        let steps = read_steps(session, &anchor, Some(INSPECT_CHARS + 1))?;
+        let weight = steps.weight();
+        Some((steps, weight))
+    })
+}
+
+/// Whether a task's latest run changed a file that nothing looked at afterwards (decision D87).
+/// Kept on its own beside the steps: traces and telemetry ask it of every finished task they list,
+/// and the answer is a word where the steps are megabytes (decision D135).
+pub fn unchecked_change(reads: &ReadCache, task: &TaskRecord) -> bool {
+    struct Unchecked(bool);
+    let Some(session) = &task.session_path else { return false };
+    let anchor: String = task.prompt.chars().take(200).collect();
+    reads
+        .file(session, &anchor, |session| {
+            let steps = read_steps(session, &anchor, Some(INSPECT_CHARS + 1))?;
+            Some((Unchecked(manifest(&steps, "").unchecked_change()), 1))
+        })
+        .is_some_and(|unchecked| unchecked.0)
 }
 
 /// What the harness found behind a report.
@@ -423,7 +488,9 @@ mod tests {
     }
 
     fn steps(messages: Vec<Message>) -> TaskSteps {
-        TaskSteps { steps: steps_of(&messages), run_start: 0 }
+        let mut reader = StepReader::default();
+        messages.iter().for_each(|message| reader.take(message, ""));
+        TaskSteps { steps: reader.steps, run_start: reader.run_start }
     }
 
     #[test]
@@ -455,5 +522,51 @@ mod tests {
         let full = inspect(&steps(checked).steps, &["t3".into(), "[t7]".into()]);
         assert!(full.contains("## [t3] bash · ok") && full.contains("test result: ok"), "{full}");
         assert!(full.contains("## [t7]\nNo step"), "{full}");
+    }
+
+    /// A session is read line by line for its steps: the latest run by its prompt, each text as
+    /// far as it is shown (a cut one still says so), and a file too large to read is said to be
+    /// unread rather than read into memory. Asking only whether a change went unchecked keeps no
+    /// steps, so asking it of every task lets go of nothing (decision D135).
+    #[test]
+    fn a_sessions_steps_are_kept_small_and_parsed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let mut store = crate::session::SessionStore::create(&paths.home.join("sessions"), dir.path());
+        for message in [
+            Message::user_text("fix the importer"),
+            call("c1", "write", json!({ "path": "a.rs", "content": "x".repeat(3 * INSPECT_CHARS) })),
+            result("c1", "write", "[t1] wrote a.rs", false),
+            Message::user_text("now the exporter"),
+            call("c2", "bash", json!({ "command": "cat big" })),
+            result("c2", "bash", &format!("[t2] {}", "y".repeat(3 * INSPECT_CHARS)), false),
+            call("c3", "edit", json!({ "path": "b.rs" })),
+            result("c3", "edit", "[t3] edited b.rs", false),
+        ] {
+            store.append_message(message).unwrap();
+        }
+        let session = store.path.clone();
+        let reads = ReadCache::new();
+        let created = json!({ "event": "created", "task": "t-1", "at": "2026-11-25T10:00:00+00:00", "goal": "g",
+            "prompt": "now the exporter", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s",
+            "sessionPath": session, "cwd": "/work", "pid": 0, "pulse": null });
+        crate::jsonl::append(&paths.ledger(), &created).unwrap();
+        let id = TaskId("t-1".into());
+        let task = Ledger::new(paths.ledger()).get(&id).unwrap();
+        for _ in 0..3 {
+            assert!(unchecked_change(&reads, &task));
+        }
+        let stats = reads.stats();
+        assert_eq!((stats.files_parsed, stats.files_shared), (1, 2));
+        assert!(stats.file_bytes <= 1024, "a word, not the steps: {}", stats.file_bytes);
+        let steps = task_steps(&reads, &paths, &id).unwrap();
+        assert_eq!((steps.steps.len(), steps.run_start), (3, 3));
+        assert!(steps.weight() < 3 * INSPECT_CHARS as u64, "{}", steps.weight());
+        assert!(inspect(&steps.steps, &["t2".into()]).contains("[cut"), "a cut output is said to be");
+        assert!(Arc::ptr_eq(&steps, &task_steps(&reads, &paths, &id).unwrap()), "kept");
+        assert_eq!(session_steps(&session)[0].arguments["content"].as_str().unwrap().len(), 3 * INSPECT_CHARS);
+
+        std::fs::File::options().append(true).open(&session).unwrap().set_len(MAX_SESSION_BYTES + 1).unwrap();
+        assert!(task_steps(&reads, &paths, &id).is_none(), "too large to read");
     }
 }

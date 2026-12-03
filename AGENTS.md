@@ -235,6 +235,16 @@ never edit that tree.
 - The device tools open files through `tools/files.rs` (`open_regular`, `write_whole`), hold a bounded amount of
   memory, and stop when their call is cancelled (decision D133). What a node sends or journals goes through
   `nypi_node::frame`, so it always fits a line.
+- What a record is of is written with it, never worked out later (decision D135): a run's own audit records carry its
+  task, round, and trace (`Inspector::set_work`; a message handed to a run is published in `Inspector::delivering`), and
+  the pulse of every run of a task is on its ledger events. A round's `report.md` is set aside before the next starts.
+  What a task's state is said to be is `TaskRecord::standing`. The audit log's and the activations' stories are parsed
+  in `nypi-core/src/read_model/` alone; `nypi-board` draws them. What is kept of a whole file is what was made of it
+  (`ReadCache::file`), never its messages.
+- A read that only looks opens the vault with `Vault::open_existing` and a note through `Vault::read`, and fails as what
+  it is (decision D135): a board read returns `ReadError`, and a file that is there and does not read is never shown as
+  defaults or as nothing.
+- `<portrait>` and whatever else is in a system prompt is ordered by what does not change, never by a count.
 - A stimulus is in `chat/stimuli.json` from before it waits until the user was told (decision D133): every way
   telling one ends is a `Conveyed`, and each settles what follows the conversation.
 - Every file starts with a `//!` comment saying what it is for. Comments explain non-obvious reasons, not what the
@@ -384,6 +394,6 @@ cargo clippy --workspace --all-targets
   cannot hold `NyPi` beside `nypi`. NyPi.app's folders are in `Protected`; nothing the agent can call writes there.
 - Commit only when asked. Stage explicit paths.
 - The pre-commit hook (`scripts/githooks/pre-commit`) runs fmt, clippy with `-D warnings`, and the tests when Rust
-  files are staged (the board's contract tests among them; `npm test` and `scripts/check-macos-contract.sh` are run
-  by hand when the page or NyPi.app changes, and CI runs both, with `npm run typecheck`). Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript
-  checks no longer run.
+  files are staged (the board's contract tests among them); the page's type check and tests when the page or a wire
+  type is; NyPi.app's compile when `apps/macos` is; and its contract check when either of the last two is. CI runs them
+  too. Enable it once per clone with `git config core.hooksPath scripts/githooks`. Pi's TypeScript checks no longer run.

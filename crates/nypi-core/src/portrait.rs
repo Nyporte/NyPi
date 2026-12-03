@@ -180,11 +180,14 @@ impl Portrait {
         crate::jsonl::append(&self.path, event)
     }
 
-    /// Live traits, most shown first. Only what was appended to the log since the last look is
-    /// read, and a line torn by a crash costs only itself.
+    /// Live traits by category, each category's in the order they were first seen. Never by how
+    /// often they were shown: `<portrait>` is in every plane's system prompt, and one more quote
+    /// for a trait must not move it and lose the cached prefix (decision D135). Only what was
+    /// appended to the log since the last look is read, and a line torn by a crash costs only
+    /// itself.
     pub fn load(&self) -> Vec<Trait> {
         let mut traits = self.traits.read(|traits| traits.0.clone());
-        traits.sort_by(|a, b| b.shown.cmp(&a.shown).then(a.created.cmp(&b.created)));
+        traits.sort_by(|a, b| (a.category, &a.created, &a.id).cmp(&(b.category, &b.created, &b.id)));
         traits
     }
 
@@ -192,25 +195,32 @@ impl Portrait {
         self.load().into_iter().find(|t| t.id == id)
     }
 
-    /// The situational prompt section, or None while the portrait is empty.
+    /// The situational prompt section, or None while the portrait is empty. When the traits do
+    /// not all fit, the ones shown more often go first, counted no further than `SETTLED_SHOWN`,
+    /// so more evidence for a settled trait changes nothing; those let in keep `load`'s order.
     pub fn prompt_section(&self) -> Option<String> {
         let traits = self.load();
         if traits.is_empty() {
             return None;
         }
-        let mut lines = Vec::new();
+        // No count of times shown: a pass that only bumps it would change the prompt, and with it
+        // every plane's cached prefix, without changing what the trait says.
+        let lines: Vec<String> = traits.iter().map(|t| format!("- {} ({})", t.text, t.category.label())).collect();
+        let mut ranked: Vec<usize> = (0..traits.len()).collect();
+        ranked.sort_by_key(|&at| {
+            let t = &traits[at];
+            (std::cmp::Reverse(t.shown.min(SETTLED_SHOWN)), &t.created, &t.id)
+        });
         let mut size = 0;
-        for t in &traits {
-            // No count of times shown: a pass that only bumps it would change the prompt, and
-            // with it every plane's cached prefix, without changing what the trait says.
-            let line = format!("- {} ({})", t.text, t.category.label());
-            size += line.len() + 1;
-            if size > PROMPT_CHARS {
-                break;
-            }
-            lines.push(line);
-        }
-        Some(lines.join("\n"))
+        let mut admitted: Vec<usize> = ranked
+            .into_iter()
+            .take_while(|&at| {
+                size += lines[at].len() + 1;
+                size <= PROMPT_CHARS
+            })
+            .collect();
+        admitted.sort_unstable();
+        Some(admitted.into_iter().map(|at| lines[at].as_str()).collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -616,6 +626,60 @@ mod tests {
         assert_eq!((traits.len(), traits[0].shown), (1, 2));
         let section = portrait.prompt_section().unwrap();
         assert_eq!(section, "- Prefers short answers that end with the next step (style)");
+    }
+
+    fn added(id: &str, at: &str, category: Category, text: &str, shown: usize) -> PortraitEvent {
+        let evidence = Evidence { quote: "q".into(), pulse: "p".into(), session: "s".into(), at: at.into() };
+        let evidence = vec![evidence; shown];
+        PortraitEvent::Added { id: id.into(), at: at.into(), category, text: text.into(), evidence }
+    }
+
+    /// More evidence for a trait moves no other and changes no word of the section (D135): the
+    /// order is by category, then first seen, then id.
+    #[test]
+    fn reinforcing_a_trait_leaves_the_section_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait = Portrait::new(dir.path().join("portrait.jsonl"));
+        for event in [
+            added("u-4", "2026-11-04", Category::Dislike, "Dislikes jargon", 1),
+            added("u-3", "2026-11-03", Category::Style, "Wants a next step", 1),
+            added("u-2", "2026-11-02", Category::Style, "Likes short answers", 1),
+            added("u-1", "2026-11-03", Category::Style, "Reads on a phone", 1),
+            added("u-5", "2026-11-05", Category::Identity, "Builds software", 1),
+        ] {
+            portrait.append(&event).unwrap();
+        }
+        let ids = || portrait.load().into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(), ["u-5", "u-2", "u-1", "u-3", "u-4"]);
+        let section = portrait.prompt_section().unwrap();
+        let PortraitEvent::Added { evidence, .. } = added("x", "2026-12-01", Category::Style, "", 5) else { panic!() };
+        portrait
+            .append(&PortraitEvent::Revised { id: "u-4".into(), at: "2026-12-01".into(), text: None, evidence })
+            .unwrap();
+        assert_eq!(portrait.load()[4].shown, 6);
+        assert_eq!(ids(), ["u-5", "u-2", "u-1", "u-3", "u-4"]);
+        assert_eq!(portrait.prompt_section().unwrap(), section);
+    }
+
+    /// When the traits do not all fit, the better shown go first, counted no further than
+    /// `SETTLED_SHOWN`: evidence for a settled one changes nothing (D135).
+    #[test]
+    fn a_full_section_lets_in_the_same_traits_after_a_settled_one_is_reinforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait = Portrait::new(dir.path().join("portrait.jsonl"));
+        let wide = |name: &str| format!("{name} {}", "x".repeat(PROMPT_CHARS / 3 - 40));
+        for (n, name, shown) in [(1, "once", 1), (2, "settled", 3), (3, "also settled", 3), (4, "settled last", 3)] {
+            let (id, at) = (format!("u-{n}"), format!("2026-11-0{n}"));
+            portrait.append(&added(&id, &at, Category::Style, &wide(name), shown)).unwrap();
+        }
+        let section = portrait.prompt_section().unwrap();
+        let names: Vec<&str> = section.lines().map(|line| line.split(" x").next().unwrap()).collect();
+        assert_eq!(names, ["- settled", "- also settled", "- settled last"], "the trait shown once waits");
+        let PortraitEvent::Added { evidence, .. } = added("x", "2026-12-01", Category::Style, "", 4) else { panic!() };
+        portrait
+            .append(&PortraitEvent::Revised { id: "u-4".into(), at: "2026-12-01".into(), text: None, evidence })
+            .unwrap();
+        assert_eq!(portrait.prompt_section().unwrap(), section);
     }
 
     #[test]

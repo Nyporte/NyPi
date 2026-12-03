@@ -11,24 +11,43 @@ export function isBoardPath(href: string | null | undefined): href is string {
   return !!href && href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/\\");
 }
 
-/** Where an old address goes, or null when it is a current one. */
+/** What a link in Markdown is: one to the board's own page, one within the page shown, one that
+ * opens outside, or none (an address Markdown's sanitizer emptied, like `javascript:`), which is
+ * shown as its text: an empty `href` would open this page again. */
+export function linkKind(href: string | null | undefined): "board" | "fragment" | "outside" | "none" {
+  if (!href?.trim()) return "none";
+  if (href.startsWith("#")) return "fragment";
+  return isBoardPath(href) ? "board" : "outside";
+}
+
+/** Where an old address goes, or null when it is a current one. What the old address asked for
+ * goes along: the item a link points at, a note's path, the filters of the events. */
 export function legacyRedirect(pathname: string, search: string): string | null {
   const q = new URLSearchParams(search);
   const path = pathname.replace(/\/+$/, "") || "/";
   switch (path) {
     case "/chat":
-      return "/";
-    case "/vault": {
-      const goal = q.get("goal");
-      return goal ? `/work?tab=goals&goal=${encodeURIComponent(goal)}` : "/brain?tab=vault";
-    }
+      return `/${withoutKeys(search, [])}`;
+    case "/vault":
     case "/notes": {
+      const goal = path === "/vault" ? q.get("goal") : null;
+      if (goal) return `/work?tab=goals&goal=${encodeURIComponent(goal)}`;
       const p = q.get("path");
       return p ? `/brain?tab=vault&path=${encodeURIComponent(p)}` : "/brain?tab=vault";
     }
     case "/principal":
-    case "/activity":
       return "/traces";
+    case "/activity": {
+      // Its plans were the Principal's work, which Traces shows; the rest is Raw Events, whose
+      // words and window have names of their own beside the Traces tab's (`RawEvents.tsx`).
+      if (q.get("view") === "plans") return "/traces";
+      const next = new URLSearchParams({ tab: "raw" });
+      for (const [old, key] of [["kind", "kind"], ["q", "eq"], ["hours", "ehours"]]) {
+        const value = q.get(old);
+        if (value) next.set(key, value);
+      }
+      return `/traces?${next}`;
+    }
     case "/devices":
       return "/health?tab=devices";
     case "/system":

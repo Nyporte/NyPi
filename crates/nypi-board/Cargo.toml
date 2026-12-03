@@ -16,7 +16,6 @@ nypi-board-proto.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-dirs.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -28,7 +27,7 @@ serde_json.workspace = true
 # What the board uses (each crate names its own): its runtime and server, its streams and
 # timers, and the signals a board of its own stops on.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 uuid.workspace = true
 
 [dev-dependencies]

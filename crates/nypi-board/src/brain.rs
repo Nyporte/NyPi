@@ -5,6 +5,7 @@
 //! memory marked sensitive keeps its text off the board. Every answer is scrubbed again as the
 //! board sends it.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -13,8 +14,11 @@ use nypi_board_proto::{
     PortraitTrait, PortraitView, ReflectionItem, ScheduleItem, SchedulesView, SelfView, SpecialistItem,
 };
 use nypi_core::config::{Paths, Settings};
-use nypi_core::schedule::{ScheduleStore, Trigger, next_daily, parse_time};
+use nypi_core::read_model::{ReadCache, activations};
+use nypi_core::schedule::ScheduleStore;
+use nypi_vault::vault::Vault;
 
+use super::failure::ReadError;
 use super::traces::{Roots, ms_of};
 
 /// Memories `/api/brain/memories` sends at most.
@@ -23,9 +27,7 @@ const MEMORIES_SHOWN: usize = 1000;
 const REFLECTIONS_SHOWN: usize = 50;
 const PASSES_SHOWN: usize = 100;
 const NOTICES_SHOWN: usize = 200;
-/// How deep the vault is walked for its count.
-const VAULT_DEPTH: usize = 6;
-/// How far an idle activation may be from the pass it belongs to.
+/// How far an activation may be from the idle pass, or the firing, it belongs to.
 const PASS_SLACK_MS: i64 = 5 * 60_000;
 
 /// What `/api/brain/memories` was asked for.
@@ -59,26 +61,6 @@ fn label<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-fn vault_notes(dir: &Path, depth: usize, count: &mut u32, latest: &mut Option<std::time::SystemTime>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        match entry.metadata() {
-            Ok(meta) if meta.is_dir() && depth < VAULT_DEPTH => vault_notes(&path, depth + 1, count, latest),
-            Ok(meta) if meta.is_file() && path.extension().is_some_and(|ext| ext == "md") => {
-                *count += 1;
-                if let Ok(at) = meta.modified() {
-                    *latest = Some(latest.map_or(at, |known| known.max(at)));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn reflection_files(paths: &Paths) -> Vec<std::path::PathBuf> {
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(nypi_core::reflection::reflections_dir(paths))
         .map(|entries| {
@@ -96,13 +78,12 @@ fn reflection_files(paths: &Paths) -> Vec<std::path::PathBuf> {
 
 fn specialists(paths: &Paths) -> Vec<nypi_core::specialist::Specialist> {
     // The global ones: a project's count only in a folder the user trusts, and the board has none.
-    nypi_core::specialist::load_all(paths, &paths.home.join("specialists")).0
+    nypi_core::specialist::load_all(paths, &paths.home).0
 }
 
 /// `/api/brain/summary`.
 pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainSummary {
-    let (mut vault_count, mut vault_latest) = (0, None);
-    vault_notes(&paths.vault(), 0, &mut vault_count, &mut vault_latest);
+    let notes = Vault::open_existing(&paths.vault()).map(|vault| vault.note_files("")).unwrap_or_default();
     let memories = nypi_vault::episodic::MemoryStore::new(paths.memory()).load();
     let traits = nypi_core::portrait::Portrait::new(paths.portrait()).load();
     let self_path = paths.self_prompt(&settings.agent_name);
@@ -110,8 +91,12 @@ pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainS
     let notices = nypi_core::outbox::Outbox::new(paths.outbox()).load();
     BrainSummary {
         agent: settings.agent_name.clone(),
-        vault_notes: vault_count,
-        vault_updated: vault_latest.map(|at| DateTime::<Utc>::from(at).to_rfc3339()),
+        vault_notes: notes.len() as u32,
+        vault_updated: notes
+            .iter()
+            .filter_map(|note| note.modified)
+            .max()
+            .map(|at| DateTime::<Utc>::from(at).to_rfc3339()),
         memories: memories.len() as u32,
         memory_updated: modified(&paths.memory()),
         portrait_traits: traits.len() as u32,
@@ -221,10 +206,15 @@ fn reflection(path: &Path) -> Option<ReflectionItem> {
 }
 
 /// `/api/brain/self`: the agent's Self prompt, and the newest Reflections.
-pub fn self_view(paths: &Paths, settings: &Settings) -> SelfView {
+pub fn self_view(paths: &Paths, settings: &Settings) -> Result<SelfView, ReadError> {
     let path = paths.self_prompt(&settings.agent_name);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    SelfView {
+    // None written yet is empty; one that is there and cannot be read is not shown as none.
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(ReadError::io("The Self prompt", &error)),
+    };
+    Ok(SelfView {
         agent: settings.agent_name.clone(),
         bytes: text.len() as u64,
         text,
@@ -234,12 +224,12 @@ pub fn self_view(paths: &Paths, settings: &Settings) -> SelfView {
             .take(REFLECTIONS_SHOWN)
             .filter_map(|path| reflection(path))
             .collect(),
-    }
+    })
 }
 
 /// `/api/brain/dmn`: idle time's budget, and its passes with the traces they are in: the task a
 /// pass started, or the idle activation that began near it.
-pub fn dmn(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> DmnView {
+pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> DmnView {
     let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
     let mut passes = log.load();
     let midnight = now.with_timezone(&chrono::Local).date_naive();
@@ -251,11 +241,12 @@ pub fn dmn(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> DmnView {
     passes.reverse();
     passes.truncate(PASSES_SHOWN);
     let oldest = passes.iter().filter_map(|pass| ms_of(&pass.at)).min().unwrap_or(now.timestamp_millis());
-    let roots = Roots::open(paths, oldest);
-    let idle: Vec<(i64, String)> = nypi_core::principal::activation_lines(paths)
-        .into_iter()
+    let roots = Roots::open(reads, paths, oldest);
+    let lines = nypi_core::principal::activation_index(paths);
+    let idle: Vec<(i64, &str)> = lines
+        .iter()
         .filter(|line| line.kind == "idle" && line.state == "created")
-        .filter_map(|line| ms_of(&line.at).map(|at| (at, line.id)))
+        .filter_map(|line| ms_of(&line.at).map(|at| (at, line.id.as_str())))
         .collect();
     let passes = passes
         .into_iter()
@@ -350,47 +341,39 @@ pub fn assets(paths: &Paths) -> AssetsView {
     AssetsView { assets, outbox, specialists }
 }
 
-/// When a schedule fires next, as the scheduler would see it; None for a condition, which has
-/// no time, and for one that is over.
-fn next_fire(schedule: &nypi_core::schedule::Schedule, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    if schedule.finished {
-        return None;
-    }
-    let since = parse_time(schedule.last_fired.as_deref().unwrap_or(&schedule.created)).unwrap_or(now);
-    let next = match &schedule.trigger {
-        Trigger::At { at } => parse_time(at),
-        Trigger::Every { minutes } => Some(since + chrono::Duration::minutes(*minutes as i64)),
-        Trigger::Daily { time, weekdays } => next_daily(since.max(now - chrono::Duration::minutes(1)), time, weekdays),
-        Trigger::FileChanged { .. } | Trigger::Command { .. } => None,
-    };
-    // One that is due fires on the scheduler's next round.
-    next.map(|at| at.max(now))
-}
-
 /// `/api/schedules`: every schedule, the active ones first, with the activation each last
 /// started and its trace.
-pub fn schedules(paths: &Paths, now: DateTime<Utc>) -> SchedulesView {
+pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> SchedulesView {
     let mut all = ScheduleStore::new(paths.schedules()).load_all();
     all.sort_by_key(|schedule| schedule.finished);
-    // The newest activation each schedule's prompt started, from the activations' own triggers.
-    let mut started: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // The newest activation each schedule's prompt started, from the activations' own triggers;
+    // only schedules that fired have one.
+    let mut waiting: HashSet<&str> =
+        all.iter().filter(|schedule| schedule.last_fired.is_some()).map(|schedule| schedule.id.as_str()).collect();
+    let mut started: HashMap<String, String> = HashMap::new();
     let lines = nypi_core::principal::activation_index(paths);
-    for line in lines.iter().rev().filter(|line| line.kind == "schedulePrompt" && line.state == "created") {
-        let events = nypi_core::principal::read_activation(paths, &line.id);
-        let Some(nypi_core::principal::ActivationEvent::Created { trigger, .. }) = events.first() else { continue };
-        if let nypi_core::principal::Trigger::SchedulePrompt { schedule, .. } = trigger.as_ref() {
-            started.entry(schedule.clone()).or_insert_with(|| line.id.clone());
-        }
-        if started.len() >= all.len() {
+    // Back to the oldest of their last firings, not to when the oldest schedule was made: a firing
+    // that only notified has no activation to find, however far back it is looked for.
+    let fired = all.iter().filter_map(|schedule| ms_of(schedule.last_fired.as_deref()?)).min();
+    let floor = fired.unwrap_or(now.timestamp_millis()) - PASS_SLACK_MS;
+    for line in lines.iter().rev().take_while(|line| ms_of(&line.at).is_none_or(|at| at >= floor)) {
+        if waiting.is_empty() {
             break;
         }
+        if line.kind == "schedulePrompt"
+            && line.state == "created"
+            && let Some(act) = activations::act(reads, paths, &line.id)
+            && let Some(schedule) = act.schedule()
+            && waiting.remove(schedule)
+        {
+            started.insert(schedule.to_string(), line.id.clone());
+        }
     }
-    let oldest = all.iter().filter_map(|schedule| ms_of(&schedule.created)).min().unwrap_or(now.timestamp_millis());
-    let roots = Roots::open(paths, oldest);
+    let roots = Roots::open(reads, paths, floor);
     let schedules = all
         .into_iter()
         .map(|schedule| {
-            let next = next_fire(&schedule, now).map(|at| at.to_rfc3339());
+            let next = schedule.next_fire(now).map(|at| at.to_rfc3339());
             let last_activation = started.get(&schedule.id).cloned();
             let last_trace =
                 last_activation.as_deref().and_then(|id| roots.of_activation(id)).or(last_activation.clone());
@@ -432,9 +415,10 @@ pub fn schedules(paths: &Paths, now: DateTime<Utc>) -> SchedulesView {
 
 #[cfg(test)]
 mod tests {
-    use super::super::traces::fixture::{Home, TaskSpec, created, finished};
+    use super::super::fixture::{Home, TaskSpec, created, finished};
     use super::*;
     use nypi_core::principal::Priority;
+    use nypi_core::schedule::Trigger;
     use nypi_vault::episodic::{MemoryEvent, MemoryStore, Provenance};
 
     fn memory(home: &Home, id: &str, ago: i64, text: &str, importance: f64, sensitive: bool) -> MemoryEvent {
@@ -519,7 +503,7 @@ mod tests {
             "# Reflection on task t-1 (Lucia)\n\nGoal: tests\n\n## Lessons (added to the self-prompt)\n- Run the tests first\n\n## Skill proposals (not applied; edit the skill if you agree)\n- **cargo**: use --workspace\n",
         )
         .unwrap();
-        let view = self_view(&home.paths, &settings);
+        let view = self_view(&home.paths, &settings).unwrap();
         assert_eq!((view.agent.as_str(), view.bytes), ("Lucia", 22));
         assert!(view.text.contains("short") && view.modified.is_some());
         let reflection = &view.reflections[0];
@@ -620,7 +604,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.dmn.enabled = true;
         settings.dmn.max_passes_per_day = 4;
-        let view = dmn(&home.paths, &settings, home.now);
+        let view = dmn(&ReadCache::new(), &home.paths, &settings, home.now);
         assert!(view.enabled);
         assert_eq!(view.budget_per_day, Some(4));
         // Both passes are today unless the test runs in the first minutes after midnight.
@@ -665,7 +649,12 @@ mod tests {
             "a-sched",
             &[created(&home, 30, Priority::P1, "Check orders", trigger), finished(&home, 20, "Checked", 0.0)],
         );
-        let view = schedules(&home.paths, home.now);
+        // An older firing's activation is not its last one, and one that only notified started none.
+        for (id, ago) in [(&every, 31), (&file, 4000)] {
+            let fired = nypi_core::schedule::ScheduleEvent::Fired { id: id.clone(), at: home.ago(ago), observed: None };
+            store.append(&fired).unwrap();
+        }
+        let view = schedules(&ReadCache::new(), &home.paths, home.now);
         let by_id = |id: &str| view.schedules.iter().find(|schedule| schedule.id == id).unwrap();
         let timed = by_id(&every);
         assert_eq!(
@@ -674,8 +663,8 @@ mod tests {
         );
         assert_eq!(timed.place, "shop");
         let next = DateTime::parse_from_rfc3339(timed.next_fire.as_deref().unwrap()).unwrap();
-        let created = DateTime::parse_from_rfc3339(&timed.created).unwrap();
-        assert_eq!((next - created).num_minutes(), 30);
+        let fired = DateTime::parse_from_rfc3339(timed.last_fired.as_deref().unwrap()).unwrap();
+        assert_eq!((next - fired).num_minutes(), 30);
         assert_eq!(timed.last_activation.as_deref(), Some("a-sched"));
         assert_eq!(timed.last_trace.as_deref(), Some("a-sched"));
         let condition = by_id(&file);
@@ -683,6 +672,6 @@ mod tests {
             (condition.trigger_kind.as_str(), condition.next_fire.as_ref(), condition.last_activation.as_ref()),
             ("fileChanged", None, None)
         );
-        assert_eq!(summary(&home.paths, &Settings::default(), home.now).schedules, 2);
+        assert_eq!(summary(&home.paths, &Settings::default(), home.now).schedules, 1, "a one-shot that fired is over");
     }
 }

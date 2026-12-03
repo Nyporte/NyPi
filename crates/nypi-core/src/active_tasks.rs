@@ -105,35 +105,15 @@ mod tests {
     fn task(id: &str, session: &str, cwd: &str, state: TaskState, hours_ago: i64, now: DateTime<Utc>) -> TaskRecord {
         let at = (now - chrono::Duration::hours(hours_ago)).to_rfc3339();
         TaskRecord {
-            id: TaskId(id.into()),
-            goal: format!("goal of {id}"),
-            prompt: String::new(),
-            owner: "lucia".into(),
             origin: "hub".into(),
-            parent: None,
             session_id: session.into(),
-            session_path: None,
             cwd: cwd.into(),
-            remote: None,
-            pulse: None,
             created: at.clone(),
             heartbeat_at: at,
             state,
             note: if state == TaskState::Done { "Done: shipped".into() } else { String::new() },
             pid: 7,
-            attempts: 1,
-            open_tools: Vec::new(),
-            dispatched_at: None,
-            dispatches: 0,
-            wake: Vec::new(),
-            rating: None,
-            workspace: None,
-            waits: None,
-            goal_id: None,
-            spawned_by_activation: None,
-            title: None,
-            trace_id: None,
-            round: 0,
+            ..crate::ledger::testing::record(id)
         }
     }
 

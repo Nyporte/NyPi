@@ -1486,7 +1486,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "chrono",
- "dirs",
  "futures",
  "http-body-util",
  "hyper",

@@ -786,3 +786,56 @@ async fn a_task_that_settles_at_once_is_reviewed_and_frees_its_slot() {
         }
     }
 }
+
+/// What a round reported is set aside before the next one starts (decision D135), so a round that
+/// writes no report has none, the index holds no note that is gone, and a file already under the
+/// name is never written over. A send-back that cannot start puts everything back.
+#[tokio::test]
+async fn a_sent_back_tasks_old_report_is_set_aside_before_its_next_round() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seen_there: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+    let vault_dir = home.path().join("vault");
+    let model = FauxProvider::answering({
+        let seen_there = seen_there.clone();
+        move |ctx| {
+            let workspace = workspace_in(&seen(ctx)).expect("a workspace");
+            seen_there.lock().unwrap().push(vault_dir.join(&workspace).join("report.md").exists());
+            Some(FauxResponse::text("Done: counted."))
+        }
+    });
+    let runtime = runtime(home.path(), work.path(), &model);
+    let vault = runtime.vault().cloned().unwrap();
+    let (own, mut events) = nypi_core::worker::spawn(runtime);
+    let pool = TaskPool::new(own, 2, Some(vault.clone()));
+    let mut settle = async |pool: &TaskPool| loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
+        if let WorkerEvent::Settled { task: Some(task), outcome, .. } = event {
+            return pool.settled(&task, &outcome).unwrap();
+        }
+    };
+    let brief = TaskBrief { instruction: "Count the zebras".into(), workspace: Some(true), ..Default::default() };
+    let started = pool.start(brief, PulseSource::module("test"), None).await.unwrap();
+    let (task, workspace) = (started.task.0, started.workspace.unwrap());
+    let note = |name: &str| format!("{workspace}/{name}");
+    let back = |max| pool.continue_task(&task, "Which zebras?", max, PulseSource::module("test"), None);
+    let replace = nypi_vault::vault::WriteMode::Replace;
+    settle(&pool).await;
+
+    // Refused: nothing is moved.
+    vault.write(&note("report.md"), "Zebras of the first round.", replace).unwrap();
+    assert!(back(0).is_err());
+    assert!(vault.read(&note("report.md")).is_ok());
+
+    vault.write(&note("report.round-0.md"), "Someone's own file.", replace).unwrap();
+    assert_eq!(back(2).unwrap().0, 1);
+    assert!(back(2).unwrap_err().contains("still working"));
+    settle(&pool).await;
+    assert_eq!(*seen_there.lock().unwrap(), [false, false], "gone before the round began");
+    assert!(vault.read(&note("report.md")).is_err(), "a round that wrote none has none");
+    assert_eq!(vault.read(&note("report.round-0.md")).unwrap(), "Someone's own file.");
+    assert!(vault.read(&note("report.round-0-2.md")).unwrap().contains("the first round"));
+    let hits = vault.search_now("zebras", 10).unwrap();
+    assert!(hits.iter().all(|(hit, ..)| hit.path != note("report.md")), "{hits:?}");
+    let told = last_said(model.requests().last().unwrap());
+    assert!(told.contains(&format!("your last report is now {}", note("report.round-0-2.md"))), "{told}");
+}

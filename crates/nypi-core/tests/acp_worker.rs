@@ -371,6 +371,65 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     answering.abort();
 }
 
+/// A round of an agent's that ends with no answer is not reviewed by the report of the round
+/// before (decision D135): that one is set aside as the task is sent back, or, when it could not
+/// be moved then, as the empty round settles, under the round that wrote it.
+#[tokio::test]
+async fn an_agents_empty_round_is_not_reviewed_by_an_earlier_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let faux = FauxProvider::new(vec![]);
+    let reported = |text: &str| vec![said(text), Step::End("end_turn")];
+    let empty = || vec![Step::End("end_turn")];
+    let agent = Agent::new(vec![reported("Done: the first report"), empty(), reported("Done: the third report")]);
+    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    let started = s
+        .pool
+        .start(TaskBrief { workspace: Some(true), ..brief("Count") }, PulseSource::module("test"), None)
+        .await
+        .unwrap();
+    let folder = s.home.path().join("vault").join(started.workspace.unwrap());
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+    let back = |pool: &TaskPool| pool.continue_task(&started.task.0, "More.", 3, PulseSource::module("test"), None);
+
+    let (task, outcome) = settled(&mut s.events).await;
+    s.pool.settled(&task, &outcome).unwrap();
+    assert!(read("report.md").unwrap().contains("the first report"));
+
+    // The folder cannot be written as the task is sent back: that is told, and it goes back all
+    // the same.
+    let lock = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    lock(0o500);
+    let sent = back(&s.pool);
+    lock(0o700);
+    assert_eq!(sent.unwrap().0, 1);
+    assert!(read("report.md").is_some());
+    let (_, outcome) = settled(&mut s.events).await;
+    assert!(outcome.as_ref().is_ok_and(|outcome| outcome.answer.trim().is_empty()), "{outcome:?}");
+    s.pool.settled(&task, &outcome).unwrap();
+    assert!(read("report.md").is_none(), "nothing stands for the round that reported nothing");
+    assert!(read("report.round-0.md").unwrap().contains("the first report"));
+    until_alert(&s.alerts, "round 0's report could not be set aside").await;
+
+    // The next round has nothing to set aside, and its own report stays.
+    assert_eq!(back(&s.pool).unwrap().0, 2);
+    let (_, outcome) = settled(&mut s.events).await;
+    s.pool.settled(&task, &outcome).unwrap();
+    assert!(read("report.md").unwrap().contains("the third report"));
+    assert!(read("report.round-1.md").is_none() && read("report.round-2.md").is_none());
+    s.pool.settled(&task, &Err("told twice, without an answer".into())).unwrap();
+    assert!(read("report.md").unwrap().contains("the third report"), "never this round's own");
+}
+
+async fn until_alert(alerts: &Arc<Mutex<Vec<String>>>, said: &str) {
+    for _ in 0..400 {
+        if alerts.lock().unwrap().iter().any(|alert| alert.contains(said)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no alert says {said:?}: {:?}", alerts.lock().unwrap());
+}
+
 #[tokio::test]
 async fn the_guard_refuses_a_protected_path_before_anyone_is_asked() {
     let faux = FauxProvider::new(vec![]);

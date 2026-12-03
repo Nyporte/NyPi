@@ -1,7 +1,8 @@
 // `[[wikilinks]]` in Lucia's notes and replies: turned into ordinary Markdown links to Brain › Vault
 // before rendering, and resolved against the vault's notes by path or by name.
 
-const WIKILINK = /\[\[([^\]\n|]+)(?:\|([^\]\n]+))?\]\]/g;
+/** A label may hold a worker's `[tN]`, the one bracketed thing a wikilink keeps. */
+const WIKILINK = /\[\[([^\]\n|]+)(?:\|((?:\[t\d+\]|[^\]\n])+))?\]\]/g;
 
 /** The href a wikilink to `target` gets. */
 export function wikiHref(target: string): string {
@@ -17,7 +18,8 @@ export function linkWikilinks(markdown: string): string {
       i % 2 === 1
         ? part
         : part.replace(WIKILINK, (_, target: string, label?: string) => {
-            const text = (label ?? target).trim().replace(/[[\]]/g, "");
+            // A `[tN]` is escaped: it reads as written, and `linkCitations` leaves it alone.
+            const text = (label ?? target).trim().replace(/\[(t\d+)\]|[[\]]/g, (_, ref?: string) => (ref ? `\\[${ref}\\]` : ""));
             return `[${text}](${wikiHref(target)})`;
           }),
     )

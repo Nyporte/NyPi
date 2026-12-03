@@ -21,177 +21,20 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::rc::Rc;
+use std::sync::Arc;
 
-use super::audit::{AuditScan, ms_of};
+use super::activations::{self, Act};
+use super::audit::{AuditScan, Origin, ms_of};
 use super::cache::ReadCache;
 use super::usage::Usage;
 use crate::chat::TurnRecord;
 use crate::config::Paths;
-use crate::ledger::{Ledger, TaskId, TaskRecord};
-use crate::principal::{self, ActivationEvent, ActivationLine, Decision, DecisionJournal, Settled, Trigger};
+use crate::ledger::{Ledger, TaskId, TaskRecord, process_alive};
+use crate::principal::{self, ActivationLine, Decision, DecisionJournal, Settled, Trigger};
 
 /// How long before its journal line a direct task's stimulus turn of a log before D121 may have
 /// been logged.
 const LEGACY_DELIVERY_SLACK_MS: i64 = 5_000;
-
-// ---------------------------------------------------------------------------------------------
-// Activations.
-
-/// One activation's story, read from its log once.
-pub struct Act {
-    pub id: String,
-    pub created: i64,
-    pub priority: String,
-    pub kind: String,
-    pub topic: String,
-    pub trigger: Option<Trigger>,
-    /// The trace its log says it is of (decision D121).
-    pub trace_id: Option<String>,
-    pub finished: Option<i64>,
-    pub last: i64,
-    pub usage: Usage,
-    pub model: String,
-    pub error: bool,
-    pub events: Vec<ActivationEvent>,
-}
-
-pub fn event_at(event: &ActivationEvent) -> &str {
-    match event {
-        ActivationEvent::Created { at, .. }
-        | ActivationEvent::Started { at }
-        | ActivationEvent::AssistantTurn { at, .. }
-        | ActivationEvent::ToolResult { at, .. }
-        | ActivationEvent::Joined { at, .. }
-        | ActivationEvent::Suspended { at, .. }
-        | ActivationEvent::Resumed { at, .. }
-        | ActivationEvent::StimulatedChat { at, .. }
-        | ActivationEvent::Nudged { at, .. }
-        | ActivationEvent::Briefed { at, .. }
-        | ActivationEvent::Finished { at, .. } => at,
-    }
-}
-
-pub fn trigger_kind(trigger: &Trigger) -> String {
-    trigger.kind().to_string()
-}
-
-impl Act {
-    pub fn of(id: &str, events: Vec<ActivationEvent>) -> Option<Act> {
-        let first = events.first().and_then(|event| ms_of(event_at(event)))?;
-        let mut act = Act {
-            id: id.to_string(),
-            created: first,
-            priority: String::new(),
-            kind: String::new(),
-            topic: String::new(),
-            trigger: None,
-            trace_id: None,
-            finished: None,
-            last: first,
-            usage: Usage::default(),
-            model: String::new(),
-            error: false,
-            events: Vec::new(),
-        };
-        let mut finished_usage = Usage::default();
-        for event in &events {
-            if let Some(at) = ms_of(event_at(event)) {
-                act.last = act.last.max(at);
-            }
-            match event {
-                ActivationEvent::Created { at, priority, topic, trigger, trace_id } => {
-                    act.created = ms_of(at).unwrap_or(first);
-                    act.priority = priority.label().to_string();
-                    // A fired schedule is named by what it asks: activations logged before named it
-                    // by the scheduler's note in front of it.
-                    act.topic = match &**trigger {
-                        Trigger::SchedulePrompt { .. } => trigger.topic(),
-                        _ => topic.clone(),
-                    };
-                    act.kind = trigger_kind(trigger);
-                    act.trigger = Some((**trigger).clone());
-                    act.trace_id = trace_id.clone();
-                }
-                ActivationEvent::AssistantTurn {
-                    stop_reason,
-                    model,
-                    input_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                    cost,
-                    ..
-                } => {
-                    act.usage.add(&Usage {
-                        input_tokens: *input_tokens,
-                        cache_read_tokens: *cache_read_tokens,
-                        cache_write_tokens: *cache_write_tokens,
-                        output_tokens: *output_tokens,
-                        cost: *cost,
-                    });
-                    act.error = stop_reason == "error";
-                    if !model.is_empty() {
-                        act.model = model.clone();
-                    }
-                }
-                ActivationEvent::Finished {
-                    at,
-                    cost,
-                    model,
-                    input_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                    ..
-                } => {
-                    act.finished = ms_of(at);
-                    finished_usage = Usage {
-                        input_tokens: *input_tokens,
-                        cache_read_tokens: *cache_read_tokens,
-                        cache_write_tokens: *cache_write_tokens,
-                        output_tokens: *output_tokens,
-                        cost: *cost,
-                    };
-                    if act.model.is_empty() {
-                        act.model = model.clone();
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Logs before D107 keep the spending only on the end, and only the cost of it.
-        let tokens = act.usage.input_tokens + act.usage.cache_read_tokens + act.usage.output_tokens;
-        if tokens == 0 {
-            let cost = act.usage.cost;
-            act.usage = finished_usage;
-            if act.usage.cost == 0.0 {
-                act.usage.cost = cost;
-            }
-        } else if act.usage.cost == 0.0 {
-            act.usage.cost = finished_usage.cost;
-        }
-        act.events = events;
-        Some(act)
-    }
-
-    /// The tasks (the pool's names for them) it sent back.
-    pub fn sent_back(&self) -> Vec<String> {
-        self.events
-            .iter()
-            .filter_map(|event| match event {
-                ActivationEvent::ToolResult { tool, arguments, is_error: false, .. } if tool == "continue_task" => {
-                    arguments["task_id"].as_str().map(|task| task.trim().to_string())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn is_review(&self) -> bool {
-        matches!(self.trigger, Some(Trigger::TaskSettled(_) | Trigger::TaskSettledBatch { .. }))
-    }
-}
 
 // ---------------------------------------------------------------------------------------------
 // What links what.
@@ -214,6 +57,7 @@ pub struct Delivery {
 /// Everything the planes keep that links, read once per answer.
 pub struct Store<'p> {
     pub paths: &'p Paths,
+    reads: &'p ReadCache,
     pub now: i64,
     pub turns: std::sync::Arc<Vec<TurnRecord>>,
     pub turn_index: HashMap<String, usize>,
@@ -227,7 +71,8 @@ pub struct Store<'p> {
     pub decisions: std::sync::Arc<Vec<Decision>>,
     /// Stimulus turns that carried a `direct` task's answer.
     pub delivered: HashMap<usize, Delivery>,
-    acts: RefCell<HashMap<String, Option<Rc<Act>>>>,
+    /// The stories asked for so far: one answer sees one state of each.
+    acts: RefCell<HashMap<String, Option<Arc<Act>>>>,
     /// The activations whose process says they run now.
     pub alive: HashSet<String>,
     /// The activation the Principal is on now (not set aside or waiting).
@@ -244,7 +89,7 @@ pub fn turn_start(turn: &TurnRecord) -> i64 {
 
 impl<'p> Store<'p> {
     /// Everything that links; direct deliveries of logs before D121 matched from `from` on.
-    pub fn open(paths: &'p Paths, now: i64, from: i64) -> Store<'p> {
+    pub fn open(reads: &'p ReadCache, paths: &'p Paths, now: i64, from: i64) -> Store<'p> {
         let turns = crate::chat::turns(paths);
         let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
         let mut signalled = HashMap::new();
@@ -261,20 +106,10 @@ impl<'p> Store<'p> {
             .collect();
         let saved = principal::saved_status(paths);
         let active = saved.as_ref().and_then(|saved| saved.status.active.as_ref().map(|view| view.id.clone()));
-        let alive = saved
-            .map(|saved| {
-                let status = saved.status;
-                status
-                    .active
-                    .iter()
-                    .chain(&status.suspended)
-                    .chain(&status.queued)
-                    .map(|view| view.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let alive = saved.map(|saved| activations::held(&saved.status)).unwrap_or_default();
         let mut store = Store {
             paths,
+            reads,
             now,
             turns,
             turn_index,
@@ -347,11 +182,11 @@ impl<'p> Store<'p> {
         }
     }
 
-    pub fn act(&self, id: &str) -> Option<Rc<Act>> {
+    pub fn act(&self, id: &str) -> Option<Arc<Act>> {
         if let Some(known) = self.acts.borrow().get(id) {
             return known.clone();
         }
-        let act = Act::of(id, principal::read_activation(self.paths, id)).map(Rc::new);
+        let act = activations::act(self.reads, self.paths, id);
         self.acts.borrow_mut().insert(id.to_string(), act.clone());
         act
     }
@@ -625,7 +460,7 @@ impl Graph {
 // ---------------------------------------------------------------------------------------------
 // The workers' records, by task.
 
-/// What the workers' records say of each task, by the pulses they hang from.
+/// What the workers' records say of each task.
 #[derive(Default)]
 pub struct Work {
     pub usage: Usage,
@@ -636,21 +471,23 @@ pub struct Work {
     pub harness: Vec<usize>,
 }
 
-/// Which task each record of the audit log is of: by its cause, the pulse its run hangs from
-/// (and every pulse that pulse led to), or by its session when that is a child task's own.
+/// Which task each record of the audit log is of: the one it names (decision D135), else, for the
+/// records written before they named one, by its cause, a pulse a run of the task hangs from (any
+/// of its rounds', and every pulse that pulse led to), or by its session when that is a child
+/// task's own.
 pub fn assign(audit: &AuditScan, tasks: &BTreeMap<TaskId, TaskRecord>) -> HashMap<String, Work> {
-    let mut by_pulse: HashMap<String, String> = HashMap::new();
+    let mut by_pulse: HashMap<&str, &str> = HashMap::new();
     for task in tasks.values() {
-        if let Some(pulse) = &task.pulse {
-            by_pulse.insert(pulse.0.clone(), task.id.0.clone());
+        for pulse in &task.pulses {
+            by_pulse.insert(&pulse.0, &task.id.0);
         }
     }
     for (id, causation) in &audit.pulses {
-        if by_pulse.contains_key(id) {
+        if by_pulse.contains_key(id.as_str()) {
             continue;
         }
-        if let Some(task) = causation.as_ref().and_then(|cause| by_pulse.get(cause)).cloned() {
-            by_pulse.insert(id.clone(), task);
+        if let Some(task) = causation.as_ref().and_then(|cause| by_pulse.get(cause.as_str())).copied() {
+            by_pulse.insert(id, task);
         }
     }
     let mut by_session: HashMap<&str, Vec<&TaskRecord>> = HashMap::new();
@@ -660,21 +497,22 @@ pub fn assign(audit: &AuditScan, tasks: &BTreeMap<TaskId, TaskRecord>) -> HashMa
     for list in by_session.values_mut() {
         list.sort_by(|a, b| a.created.cmp(&b.created));
     }
-    let task_of = |cause: &str, session: &str, at: i64| -> Option<String> {
-        let by_cause = by_pulse.get(cause).cloned();
+    let older = |origin: &Origin, at: i64| -> Option<String> {
+        let by_cause = by_pulse.get(origin.cause.as_str()).map(|task| task.to_string());
         // A delegated child runs in a session of its own, under its parent's pulses.
         let own = by_cause.as_ref().and_then(|id| tasks.get(&TaskId(id.clone()))).map(|task| task.session_id.as_str());
-        if by_cause.is_some() && (own == Some(session) || session.is_empty()) {
+        if by_cause.is_some() && (own == Some(origin.session.as_str()) || origin.session.is_empty()) {
             return by_cause;
         }
-        let in_session = by_session.get(session).and_then(|list| {
+        let in_session = by_session.get(origin.session.as_str()).and_then(|list| {
             list.iter().rev().find(|task| ms_of(&task.created).is_some_and(|created| created <= at + 60_000))
         });
         in_session.map(|task| task.id.0.clone()).or(by_cause)
     };
+    let task_of = |origin: &Origin, at: i64| origin.task.clone().or_else(|| older(origin, at));
     let mut work: HashMap<String, Work> = HashMap::new();
     for call in &audit.calls {
-        if let Some(task) = task_of(&call.cause, &call.session, call.at) {
+        if let Some(task) = task_of(&call.origin, call.at) {
             let entry = work.entry(task).or_default();
             entry.usage.add(&call.usage);
             entry.error |= call.error;
@@ -684,12 +522,12 @@ pub fn assign(audit: &AuditScan, tasks: &BTreeMap<TaskId, TaskRecord>) -> HashMa
         }
     }
     for (index, tool) in audit.tools.iter().enumerate() {
-        if let Some(task) = task_of(&tool.cause, &tool.session, tool.at) {
+        if let Some(task) = task_of(&tool.origin, tool.at) {
             work.entry(task).or_default().tools.push(index);
         }
     }
     for (index, note) in audit.harness.iter().enumerate().filter(|(_, note)| note.plane == "worker") {
-        if let Some(task) = task_of(&note.cause, &note.session, note.at) {
+        if let Some(task) = task_of(&note.origin, note.at) {
             work.entry(task).or_default().harness.push(index);
         }
     }
@@ -831,7 +669,7 @@ impl<'s, 'p> Outline<'s, 'p> {
                 let _ = write!(
                     text,
                     "\n{pad}- task {id} {}: {} ({} tool call(s), ${:.4})",
-                    task.state.label(),
+                    task.standing(process_alive).label(),
                     one_line(&task.title(), 100),
                     work.map_or(0, |work| work.tools.len()),
                     work.map_or(0.0, |work| work.usage.cost)
@@ -862,7 +700,7 @@ pub fn describe(
     let now = chrono::Utc::now().timestamp_millis();
     match id {
         Some(id) => {
-            let store = Store::open(paths, now, now - 30 * 86_400_000);
+            let store = Store::open(reads, paths, now, now - 30 * 86_400_000);
             let node = store.node_of(id).ok_or_else(|| format!("No chat turn, activation, or task {id} is logged."))?;
             let root = store.root_of(&node);
             let from = store.start(&root).min(since);
@@ -870,7 +708,7 @@ pub fn describe(
             Ok(Outline::new(&store, &graph, reads, from).trace(&root, true))
         }
         None => {
-            let store = Store::open(paths, now, since);
+            let store = Store::open(reads, paths, now, since);
             let graph = Graph::new(&store, since);
             let outline = Outline::new(&store, &graph, reads, since);
             let mut roots: Vec<&Node> = graph.roots.iter().collect();
@@ -991,7 +829,8 @@ mod tests {
         home.task("t-9", 300, "a-gone", Some("c-3"));
 
         let now = home.now.timestamp_millis();
-        let store = Store::open(&home.paths, now, now - 3_600_000);
+        let reads = ReadCache::new();
+        let store = Store::open(&reads, &home.paths, now, now - 3_600_000);
         let turn = |id: &str| store.turn_index[id];
         assert_eq!(store.delivered[&turn("c-2")], Delivery { task: "t-1".into(), line: Some(0) }, "matched as before");
         assert_eq!(store.trace_of("c-2").as_deref(), Some("c-1"));
@@ -1008,9 +847,49 @@ mod tests {
         }
         let graph = Graph::new(&store, now - 3_600_000);
         assert_eq!(graph.roots.len(), 2);
-        let reads = ReadCache::new();
         let text = describe(&reads, &home.paths, Some("t-9"), now - 3_600_000, 1).unwrap();
         assert!(text.starts_with("### Trace c-3 (user;"), "{text}");
         assert!(text.contains("[principalStimulus, delivered direct]"), "{text}");
+    }
+
+    /// A record is the task's it names, whatever its cause and session say, which a run of a later
+    /// task in the same session within the minute used to confuse; one written before records named
+    /// a task is placed by any of its rounds' pulses, else by its session (decision D135).
+    #[test]
+    fn a_record_is_of_the_task_it_names() {
+        let home = Home::new();
+        let created = |id: &str, ago: i64, pulse: &str| {
+            json!({ "event": "created", "task": id, "at": home.ago(ago), "goal": id, "prompt": id, "owner": "lucia",
+                "origin": "user", "parent": null, "sessionId": "s", "sessionPath": null, "cwd": "/", "pid": 0, "pulse": pulse })
+        };
+        home.append(&home.paths.ledger(), created("t-1", 100, "p-1"));
+        home.append(&home.paths.ledger(), created("t-2", 70, "p-2"));
+        home.append(
+            &home.paths.ledger(),
+            json!({ "event": "reopened", "task": "t-1", "at": home.ago(40), "round": 1, "prompt": "again", "pid": 0, "pulse": "p-3" }),
+        );
+        let call = |ago: i64, cause: &str, session: &str, task: Option<(&str, u32)>| {
+            let mut record = json!({ "ts": home.ago(ago), "source": "agent", "session": session, "cause": cause,
+                "payload": { "type": "message_end", "message": { "role": "assistant", "content": [],
+                    "usage": { "input": 1 }, "stopReason": "stop" } } });
+            if let Some((task, round)) = task {
+                record["taskId"] = json!(task);
+                record["round"] = json!(round);
+            }
+            record
+        };
+        let records = [
+            call(99, "p-1", "s", None),
+            call(39, "p-3", "s", None),
+            call(95, "p-elsewhere", "s", Some(("t-1", 0))),
+            call(38, "p-2", "s-2", Some(("t-1", 1))),
+            call(60, "p-2", "s", None),
+            // Untagged and of no known pulse: by its session, the newest begun by a minute later.
+            call(50, "p-lost", "s", None),
+        ];
+        let audit = super::super::audit::scan(&records, 0);
+        let tasks = Ledger::new(home.paths.ledger()).load();
+        let work = assign(&audit, &tasks);
+        assert_eq!((work["t-1"].usage.input_tokens, work["t-2"].usage.input_tokens), (4, 2));
     }
 }

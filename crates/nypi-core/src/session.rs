@@ -584,6 +584,31 @@ fn torn_at_birth(path: &Path) -> bool {
     file.take(64 << 10).read_to_end(&mut start).is_ok() && start.len() < (64 << 10) && !start.contains(&b'\n')
 }
 
+/// Every message of the session file at `path`, in the order written, for a reader that keeps no
+/// tree: one line is in memory at a time, and one that does not read is passed over, as `open`
+/// passes over it.
+pub fn read_messages(path: &Path, mut take: impl FnMut(Message)) -> anyhow::Result<()> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
+    let mut header = true;
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        let text = String::from_utf8_lossy(&line);
+        if !text.trim().is_empty() {
+            if std::mem::take(&mut header) {
+                let header: Header = serde_json::from_str(&text)?;
+                if header.kind != "session" {
+                    bail!("{} is not a session file", path.display());
+                }
+            } else if let Some(Entry::Message { message, .. }) = parse_entry(&text) {
+                take(message);
+            }
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
 fn parse_entry(line: &str) -> Option<Entry> {
     // Deserialize directly from `line` first so ordered maps such as `SystemMessage::sections`
     // keep their written order instead of being sorted by `serde_json::Value`'s `BTreeMap`.

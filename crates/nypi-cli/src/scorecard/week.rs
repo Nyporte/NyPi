@@ -226,7 +226,7 @@ pub fn week(tasks: &[TaskRecord], notices: &[Notice], steers: &[Steer], window: 
             TaskState::Cancelled => week.ended.cancelled += 1,
             TaskState::Planned | TaskState::Running | TaskState::Stalled | TaskState::Waiting => week.ended.open += 1,
         }
-        week.recovered += (task.attempts > 1 && task.state == TaskState::Done) as u32;
+        week.recovered += (task.resumes > 0 && task.state == TaskState::Done) as u32;
 
         // The run lasted from the task's creation to its last sign of life.
         let (start, end) = (parse(&task.created), parse(&task.heartbeat_at));
@@ -365,12 +365,14 @@ mod tests {
             cwd: "/".into(),
             remote: None,
             pulse: None,
+            pulses: Vec::new(),
             created: at(10, "12:00"),
             heartbeat_at: at(10, "12:10"),
             state,
             note: String::new(),
             pid: DEAD,
             attempts: 1,
+            resumes: 0,
             open_tools: Vec::new(),
             dispatched_at: None,
             dispatches: 0,
@@ -383,6 +385,7 @@ mod tests {
             title: None,
             trace_id: None,
             round: 0,
+            review_policy: Default::default(),
         }
     }
 
@@ -438,7 +441,7 @@ mod tests {
         earlier.created = at(3, "12:00");
         tasks[8].created = at(11, "12:00");
         tasks[8].heartbeat_at = at(11, "12:10");
-        tasks[8].attempts = 2;
+        (tasks[8].attempts, tasks[8].resumes) = (2, 1);
         tasks.extend([child, earlier]);
         let notices = [notice("n-1", at(10, "12:00"), true), notice("n-0", at(2, "12:00"), false)];
 

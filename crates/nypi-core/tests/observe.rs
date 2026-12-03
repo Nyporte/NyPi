@@ -70,6 +70,28 @@ fn seeded(home: &std::path::Path, work: &std::path::Path) -> Paths {
             note: "Done: the backup ran at 03:00.".into(),
         })
         .unwrap();
+    // A task whose process is gone: nothing wrote that it ended.
+    let cut_off = TaskId("t-0dead0aa".into());
+    ledger
+        .append(&LedgerEvent::Created {
+            task: cut_off.clone(),
+            at: at.clone(),
+            goal: "Move the photos".into(),
+            prompt: "Move the photos".into(),
+            owner: "worker".into(),
+            origin: "principal".into(),
+            parent: None,
+            session_id: "s-2".into(),
+            session_path: None,
+            cwd: work.to_path_buf(),
+            remote: None,
+            pid: i32::MAX as u32 - 9,
+            pulse: None,
+        })
+        .unwrap();
+    ledger
+        .append(&LedgerEvent::State { task: cut_off, at: at.clone(), state: TaskState::Running, note: String::new() })
+        .unwrap();
     let workspace = paths.vault().join("10-workspaces/backup");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("report.md"), format!("The backup ran; it used the key {SECRET}.\n")).unwrap();
@@ -127,6 +149,8 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
         ("o10", "inspect_system", json!({ "view": "economics", "hours": 48 })),
         ("o11", "inspect_system", json!({ "view": "traces" })),
         ("o12", "inspect_system", json!({ "view": "config" })),
+        ("o13", "inspect_task", json!({ "task_id": "t-0dead0aa" })),
+        ("o14", "inspect_task", json!({ "task_id": "t-0dead0aa", "section": "report" })),
     ];
     let steps: Vec<FauxStep> = calls
         .iter()
@@ -164,6 +188,10 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
     assert!(!all.contains(SECRET), "a secret reached chat");
 
     assert!(result_of(read, "o1").contains("## Recent tasks") && result_of(read, "o1").contains("t-0b5e11aa"));
+    // A task is said to be as it stands, not as its last line left it (decision D135).
+    assert!(result_of(read, "o1").contains("- t-0dead0aa interrupted "), "{}", result_of(read, "o1"));
+    assert!(result_of(read, "o13").contains("State: interrupted"), "{}", result_of(read, "o13"));
+    assert!(result_of(read, "o14").contains("has no report yet (interrupted)"), "{}", result_of(read, "o14"));
     let summary = result_of(read, "o2");
     assert!(summary.contains("State: done") || summary.contains("State: Done"), "{summary}");
     assert!(summary.contains("10-workspaces/backup") && summary.contains("the backup ran at 03:00"), "{summary}");
@@ -179,6 +207,10 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
     let health = result_of(read, "o9");
     assert!(health.contains("Approvals waiting: none") && health.contains("A call echoed"), "{health}");
     assert!(health.contains("[REDACTED:cred://ops/key]"), "{health}");
+    assert!(
+        health.contains("Tasks interrupted, stalled, blocked, or failed: \n- t-0dead0aa interrupted: Move the photos"),
+        "{health}"
+    );
     let economics = result_of(read, "o10");
     assert!(economics.contains("## Spending over the last 48 hour(s)"), "{economics}");
     assert!(economics.contains("Chat's time to first reply"), "{economics}");

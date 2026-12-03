@@ -4,24 +4,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{
-    ActivityRow, DeviceCard, InboxItem, StoryStep, TaskDetail, TaskNode, TaskRef, Today, Tone, Upcoming, VaultNote,
-};
+use nypi_board_proto::{ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, Today, Upcoming, VaultNote};
 use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::{AlertNote, AuditScan, Note};
+use nypi_core::read_model::story::{capitalized, compact};
 use nypi_core::schedule::{Schedule, parse_time};
 use serde_json::Value;
 
+use nypi_vault::vault::{INBOX, NoteFile, Vault, WORKSPACES};
+
 use super::hub::Approval;
-use nypi_core::flight::argument_summary;
-
-/// Tool output kept in a story step; the evidence view has the rest.
-const OUTPUT_LIMIT: usize = 20_000;
-
-/// Records at or after `since` (RFC 3339; the log's own format, so text order is time order).
-pub fn since<'a>(records: &'a [Value], since: &str) -> impl Iterator<Item = &'a Value> {
-    records.iter().filter(move |r| r["ts"].as_str().is_some_and(|ts| ts >= since))
-}
 
 fn pulse_kind(record: &Value) -> &str {
     if record["source"] != "pulse" {
@@ -325,39 +317,20 @@ pub fn devices(
     cards
 }
 
-/// The notes of the vault's inbox and of its task workspaces that changed last.
+/// The notes of the vault's inbox and of its task workspaces that changed last; none where there
+/// is no vault yet.
 pub fn vault_activity(vault: &std::path::Path, limit: usize) -> Vec<VaultNote> {
-    fn walk(dir: &std::path::Path, depth: usize, found: &mut Vec<(std::time::SystemTime, std::path::PathBuf)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            match entry.metadata() {
-                Ok(meta) if meta.is_dir() && depth < 3 => walk(&path, depth + 1, found),
-                Ok(meta) if meta.is_file() => {
-                    if let Ok(modified) = meta.modified() {
-                        found.push((modified, path));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut found = Vec::new();
-    for folder in [nypi_vault::vault::INBOX, nypi_vault::vault::WORKSPACES] {
-        walk(&vault.join(folder), 0, &mut found);
-    }
-    found.sort_by_key(|note| std::cmp::Reverse(note.0));
-    found
-        .into_iter()
-        .take(limit)
-        .map(|(modified, path)| VaultNote {
-            path: path.strip_prefix(vault).unwrap_or(&path).display().to_string(),
-            modified: DateTime::<Utc>::from(modified).to_rfc3339(),
-        })
-        .collect()
+    let Ok(vault) = Vault::open_existing(vault) else { return Vec::new() };
+    let mut found: Vec<NoteFile> =
+        [INBOX, WORKSPACES].into_iter().flat_map(|folder| vault.note_files(folder)).collect();
+    found.sort_by_key(|note| std::cmp::Reverse(note.modified));
+    found.into_iter().take(limit).map(vault_note).collect()
+}
+
+/// A note of the vault's as a listing shows it.
+pub fn vault_note(note: NoteFile) -> VaultNote {
+    let modified = note.modified.map(|at| DateTime::<Utc>::from(at).to_rfc3339()).unwrap_or_default();
+    VaultNote { path: note.path, modified }
 }
 
 /// Filters for the activity list.
@@ -419,13 +392,14 @@ pub fn activity(
             origin: task.origin.clone(),
         });
     }
+    // Any of its runs', of whatever round; a record that names its task needs none.
     let by_pulse: HashMap<&str, &TaskRecord> =
-        tasks.values().filter_map(|t| t.pulse.as_ref().map(|p| (p.0.as_str(), t))).collect();
+        tasks.values().flat_map(|t| t.pulses.iter().map(move |pulse| (pulse.0.as_str(), t))).collect();
     for record in records {
         let at = record["ts"].as_str().unwrap_or_default().to_string();
-        let task = record["cause"]
-            .as_str()
-            .and_then(|c| by_pulse.get(c))
+        let named = record["taskId"].as_str().and_then(|id| tasks.get(&TaskId(id.to_string())));
+        let task = named
+            .or_else(|| record["cause"].as_str().and_then(|cause| by_pulse.get(cause).copied()))
             .map(|t| TaskRef { id: t.id.0.clone(), goal: t.title() });
         let row = |kind: &str, title: String, detail: String, origin: &str| ActivityRow {
             at: at.clone(),
@@ -439,7 +413,7 @@ pub fn activity(
         };
         let payload = &record["payload"];
         if let Some((level, message, _)) = alert(record) {
-            rows.push(row("alert", format!("{} alert", capitalize(&level)), message.to_string(), ""));
+            rows.push(row("alert", format!("{} alert", capitalized(&level)), message.to_string(), ""));
             continue;
         }
         match record["source"].as_str().unwrap_or_default() {
@@ -492,384 +466,9 @@ fn task_state(task: &TaskRecord, alive: impl Fn(u32) -> bool) -> String {
     task.standing(alive).label().into()
 }
 
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
-}
-
-fn compact(value: &Value) -> String {
-    let text = match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-    text.chars().take(300).collect()
-}
-
-/// The pulses a task's records hang from: its own, and every pulse they led to. Records come in
-/// log order, so a pulse is seen before what it causes.
-struct Scope(HashSet<String>);
-
-impl Scope {
-    fn admit(&mut self, record: &Value) -> bool {
-        if record["source"] == "pulse" {
-            let id = record["payload"]["id"].as_str().unwrap_or_default();
-            let inside =
-                self.0.contains(id) || record["payload"]["causation"].as_str().is_some_and(|c| self.0.contains(c));
-            if inside {
-                self.0.insert(id.to_string());
-            }
-            return inside;
-        }
-        record["cause"].as_str().is_some_and(|c| self.0.contains(c))
-    }
-}
-
-/// One task as a story, from the records since it was created.
-pub fn task_detail(
-    tasks: &BTreeMap<TaskId, TaskRecord>,
-    id: &str,
-    records: &[Value],
-    alive: impl Fn(u32) -> bool,
-) -> Option<TaskDetail> {
-    let task = tasks.get(&TaskId(id.to_string()))?;
-    let reference = |t: &TaskRecord| TaskRef { id: t.id.0.clone(), goal: t.title() };
-    let children: Vec<&TaskRecord> = tasks.values().filter(|t| t.parent.as_ref() == Some(&task.id)).collect();
-    // A delegated child keeps its own story; its records stay out of this one.
-    let child_sessions: HashSet<&str> =
-        children.iter().map(|c| c.session_id.as_str()).filter(|s| *s != task.session_id).collect();
-    let mut detail = TaskDetail {
-        id: task.id.0.clone(),
-        goal: task.title(),
-        prompt: task.prompt.clone(),
-        state: task_state(task, &alive),
-        note: task.note.clone(),
-        owner: task.owner.clone(),
-        origin: task.origin.clone(),
-        created: task.created.clone(),
-        updated: task.heartbeat_at.clone(),
-        attempts: task.attempts,
-        parent: task.parent.as_ref().and_then(|p| tasks.get(p)).map(reference),
-        children: children.iter().map(|c| reference(c)).collect(),
-        ..TaskDetail::default()
-    };
-    let mut steps = Vec::new();
-    if let Some(pulse) = &task.pulse {
-        let mut scope = Scope(HashSet::from([pulse.0.clone()]));
-        let mut story = Story { steps: Vec::new(), calls: HashMap::new(), early: HashMap::new() };
-        // The prompt's pulse is recorded a moment before the ledger entry it leads to.
-        let from = chrono::DateTime::parse_from_rfc3339(&task.created)
-            .map(|t| (t - chrono::Duration::minutes(5)).to_rfc3339())
-            .unwrap_or_default();
-        for record in since(records, &from) {
-            if !scope.admit(record) || child_sessions.contains(record["session"].as_str().unwrap_or_default()) {
-                continue;
-            }
-            story.step(record, &mut detail);
-        }
-        steps = story.steps;
-        steps.extend(story.early.into_values().flatten());
-    }
-    if steps.is_empty() {
-        steps.push(StoryStep::Prompt {
-            at: task.created.clone(),
-            text: task.prompt.clone(),
-            from: task.origin.clone(),
-        });
-    }
-    for child in children {
-        let at = child.created.clone();
-        let position = steps.iter().position(|s| step_at(s) > at.as_str()).unwrap_or(steps.len());
-        steps.insert(position, StoryStep::Child { at, task: reference(child), state: task_state(child, &alive) });
-    }
-    detail.steps = steps;
-    Some(detail)
-}
-
-fn step_at(step: &StoryStep) -> &str {
-    match step {
-        StoryStep::Prompt { at, .. }
-        | StoryStep::Said { at, .. }
-        | StoryStep::Tool { at, .. }
-        | StoryStep::Note { at, .. }
-        | StoryStep::Child { at, .. }
-        | StoryStep::Ended { at, .. }
-        | StoryStep::Steer { at, .. }
-        | StoryStep::Review { at, .. } => at,
-    }
-}
-
-fn note(at: &str, tone: Tone, title: impl Into<String>, detail: impl Into<String>) -> StoryStep {
-    StoryStep::Note { at: at.to_string(), tone, title: title.into(), detail: detail.into() }
-}
-
-fn texts(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        content => {
-            content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
-        }
-    }
-}
-
-/// A story being told, record by record.
-struct Story {
-    steps: Vec<StoryStep>,
-    /// Where each tool call's step is.
-    calls: HashMap<String, usize>,
-    /// Notes about a tool call recorded before the call itself (an approval asked while the
-    /// call's message was still on its way to the log).
-    early: HashMap<String, Vec<StoryStep>>,
-}
-
-impl Story {
-    /// A note about tool call `call`: after the call when it is known, else once it is.
-    fn about_call(&mut self, call: &str, step: StoryStep) {
-        if call.is_empty() || self.calls.contains_key(call) {
-            self.steps.push(step);
-        } else {
-            self.early.entry(call.to_string()).or_default().push(step);
-        }
-    }
-
-    fn step(&mut self, record: &Value, detail: &mut TaskDetail) {
-        let Story { steps, calls, .. } = self;
-        story_step(record, steps, calls, detail);
-        if record["source"] == "approval" {
-            let payload = &record["payload"];
-            let call =
-                payload["request"]["callId"].as_str().or(payload["decision"]["callId"].as_str()).unwrap_or_default();
-            if let Some(note) = approval_note(record) {
-                self.about_call(call, note);
-            }
-        }
-        if record["payload"]["type"] == "message_end" {
-            let ids: Vec<String> = self.early.keys().filter(|c| self.calls.contains_key(*c)).cloned().collect();
-            for id in ids {
-                let notes = self.early.remove(&id).unwrap_or_default();
-                let at = self.calls[&id] + 1;
-                let inserted = notes.len();
-                self.steps.splice(at..at, notes);
-                // Steps after the insert moved by as many as went in; so did the calls among them.
-                for index in self.calls.values_mut() {
-                    if *index >= at {
-                        *index += inserted;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn approval_note(record: &Value) -> Option<StoryStep> {
-    let at = record["ts"].as_str().unwrap_or_default();
-    let payload = &record["payload"];
-    if let Some(request) = payload.get("request") {
-        let title = format!("Asked you to approve {}", request["tool"].as_str().unwrap_or_default());
-        let detail = format!(
-            "{} — {}",
-            request["summary"].as_str().unwrap_or_default(),
-            request["reason"].as_str().unwrap_or_default()
-        );
-        return Some(note(at, Tone::Warning, title, detail));
-    }
-    let decision = payload.get("decision")?;
-    let (tone, title) = if decision["approved"] == true { (Tone::Good, "Approved") } else { (Tone::Bad, "Denied") };
-    Some(note(at, tone, title, decision["note"].as_str().unwrap_or_default()))
-}
-
-fn story_step(record: &Value, steps: &mut Vec<StoryStep>, calls: &mut HashMap<String, usize>, detail: &mut TaskDetail) {
-    let at = record["ts"].as_str().unwrap_or_default();
-    let payload = &record["payload"];
-    match record["source"].as_str().unwrap_or_default() {
-        "pulse" => {
-            let inner = &payload["payload"];
-            let from =
-                payload["source"]["channel"].as_str().or(payload["source"]["module"].as_str()).unwrap_or_default();
-            let text = inner["text"].as_str().unwrap_or_default();
-            match pulse_kind(record) {
-                "userMessage" | "delegated" if inner["delivery"] == "steer" => {
-                    steps.push(note(at, Tone::Plain, format!("Steered from {from}"), text));
-                }
-                "userMessage" | "delegated" if inner["delivery"] == "followUp" => {
-                    steps.push(note(at, Tone::Plain, format!("Follow-up from {from}"), text));
-                }
-                "userMessage" | "delegated" => {
-                    steps.push(StoryStep::Prompt { at: at.into(), text: text.into(), from: from.into() });
-                }
-                "runSettled" => {
-                    let status = &inner["status"];
-                    steps.push(StoryStep::Ended {
-                        at: at.into(),
-                        status: status["kind"].as_str().unwrap_or_default().into(),
-                        text: status["text"].as_str().unwrap_or_default().into(),
-                        answer: inner["answer"].as_str().unwrap_or_default().into(),
-                    });
-                }
-                "toolFinished" => {
-                    if let Some(&index) = inner["callId"].as_str().and_then(|c| calls.get(c))
-                        && let StoryStep::Tool { duration_ms, .. } = &mut steps[index]
-                    {
-                        *duration_ms = inner["durationMs"].as_u64();
-                    }
-                }
-                // Older logs: the observer's steer as a pulse of its own (before decision D129).
-                "thought" => steps.extend(super::planes::steer_step(at, inner["thought"]["say"].as_str())),
-                "memoryValve" => {
-                    let decision = &inner["decision"];
-                    if decision["attached"].as_array().is_some_and(|a| !a.is_empty()) {
-                        steps.push(note(at, Tone::Plain, "Memories attached", compact(decision)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        // The observer's steer, as its own audit record says it (decision D129).
-        "thinking" => steps.extend(super::planes::steer_step(at, payload["observed"]["steer"].as_str())),
-        "agent" => {
-            if payload["type"] != "message_end" {
-                return;
-            }
-            let message = &payload["message"];
-            match message["role"].as_str().unwrap_or_default() {
-                "assistant" => said(at, message, steps, calls, detail),
-                "toolResult" => {
-                    let call = message["toolCallId"].as_str().unwrap_or_default();
-                    if let Some(&index) = calls.get(call)
-                        && let StoryStep::Tool { output, truncated, is_error, .. } = &mut steps[index]
-                    {
-                        let mut text = texts(&message["content"]);
-                        if text.len() > OUTPUT_LIMIT {
-                            let mut cut = OUTPUT_LIMIT;
-                            while !text.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            text.truncate(cut);
-                            *truncated = true;
-                        }
-                        *output = Some(text);
-                        *is_error = message["isError"] == true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        "harness" => {
-            if let Some(retry) = payload.get("retry") {
-                let attempt = &retry["attempt"];
-                let error = retry["errorMessage"].as_str().or(retry["finalError"].as_str()).unwrap_or_default();
-                match retry["type"].as_str().unwrap_or_default() {
-                    "auto_retry_start" | "summarization_retry_scheduled" => steps.push(note(
-                        at,
-                        Tone::Warning,
-                        format!(
-                            "Retry {attempt}/{} in {:.0} s",
-                            retry["maxAttempts"],
-                            retry["delayMs"].as_f64().unwrap_or_default() / 1000.0
-                        ),
-                        error,
-                    )),
-                    "auto_retry_end" if retry["success"] == true => {
-                        steps.push(note(at, Tone::Good, format!("Came through after {attempt} retries"), ""));
-                    }
-                    "auto_retry_end" => {
-                        steps.push(note(at, Tone::Bad, format!("Gave up after {attempt} retries"), error))
-                    }
-                    _ => {}
-                }
-            } else if let Some(compaction) = payload.get("compaction") {
-                let title = format!("Compacted about {} tokens", compaction["tokensBefore"]);
-                steps.push(note(at, Tone::Plain, title, compaction["reason"].as_str().unwrap_or_default()));
-            } else if let Some(model) = payload["modelChange"].as_str() {
-                steps.push(note(at, Tone::Plain, "Model changed", model));
-            } else if payload.get("taskResumed").is_some() {
-                steps.push(note(at, Tone::Warning, format!("Resumed (attempt {})", payload["attempt"]), ""));
-            } else if payload.get("contextRecovery").is_some() {
-                steps.push(note(
-                    at,
-                    Tone::Warning,
-                    "Recovered from a full context",
-                    compact(&payload["contextRecovery"]),
-                ));
-            }
-        }
-        "alert" => {
-            if let Some((level, message, _)) = alert(record) {
-                let tone = if level == "error" { Tone::Bad } else { Tone::Warning };
-                steps.push(note(at, tone, format!("{} alert", capitalize(&level)), message));
-            }
-        }
-        "board" if payload["stop"] == true => {
-            steps.push(note(at, Tone::Warning, "You stopped the run from the board", ""));
-        }
-        _ => {}
-    }
-}
-
-fn said(
-    at: &str,
-    message: &Value,
-    steps: &mut Vec<StoryStep>,
-    calls: &mut HashMap<String, usize>,
-    detail: &mut TaskDetail,
-) {
-    // Split the way the provider bills it (decision D121): cache writes are prompt tokens too,
-    // and a sum of `input + cacheRead` alone left them out.
-    let spent = nypi_core::read_model::Usage::of_message(&message["usage"]);
-    let usage = nypi_board_proto::Usage {
-        input_tokens: spent.input_tokens,
-        cache_read_tokens: spent.cache_read_tokens,
-        cache_write_tokens: spent.cache_write_tokens,
-        output_tokens: spent.output_tokens,
-        cost: spent.cost,
-    };
-    detail.usage.add(&usage);
-    let (mut text, mut thinking) = (Vec::new(), Vec::new());
-    let mut tools = Vec::new();
-    for block in message["content"].as_array().into_iter().flatten() {
-        match block["type"].as_str().unwrap_or_default() {
-            "text" => text.extend(block["text"].as_str()),
-            "thinking" => thinking.extend(block["thinking"].as_str()),
-            "toolCall" => tools.push(block),
-            _ => {}
-        }
-    }
-    let stop = message["stopReason"].as_str().unwrap_or_default();
-    let error =
-        (stop == "error" || stop == "aborted").then(|| message["errorMessage"].as_str().unwrap_or(stop).to_string());
-    let text = text.join("\n\n");
-    let thinking = thinking.join("\n\n");
-    if !text.trim().is_empty() || !thinking.trim().is_empty() || error.is_some() || tools.is_empty() {
-        steps.push(StoryStep::Said {
-            at: at.into(),
-            model: message["model"].as_str().unwrap_or_default().into(),
-            text,
-            thinking,
-            usage,
-            error,
-        });
-    }
-    for call in tools {
-        let call_id = call["id"].as_str().unwrap_or_default().to_string();
-        calls.insert(call_id.clone(), steps.len());
-        steps.push(StoryStep::Tool {
-            at: at.into(),
-            call_id,
-            name: call["name"].as_str().unwrap_or_default().into(),
-            summary: argument_summary(&call["arguments"]),
-            arguments: serde_json::to_string_pretty(&call["arguments"]).unwrap_or_default(),
-            output: None,
-            truncated: false,
-            is_error: false,
-            duration_ms: None,
-            device: call["arguments"]["device"].as_str().filter(|device| !device.is_empty()).map(str::to_string),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
+    use super::super::fixture::task;
     use super::*;
 
     /// A task is named by what it asks, not by a coding agent's standing first sentence.
@@ -880,229 +479,6 @@ mod tests {
                      task to you.\n\nTopic: Fix the importer\n\nThe rows repeat.";
         assert_eq!(headline(agent), "Fix the importer");
         assert_eq!(headline("Count the files.\n\nDone when: listed"), "Count the files");
-    }
-
-    fn record(seq: u64, ts: &str, source: &str, payload: Value, cause: Option<&str>) -> Value {
-        let mut record = json!({ "ts": ts, "session": "s1", "seq": seq, "source": source, "payload": payload });
-        if let Some(cause) = cause {
-            record["cause"] = json!(cause);
-        }
-        record
-    }
-
-    fn pulse(id: &str, causation: Option<&str>, payload: Value) -> Value {
-        json!({ "id": id, "causation": causation, "source": { "type": "userInput", "channel": "tui" }, "payload": payload })
-    }
-
-    fn task(id: &str, state: TaskState, parent: Option<&str>, session: &str) -> TaskRecord {
-        TaskRecord {
-            id: TaskId(id.into()),
-            goal: format!("goal {id}"),
-            prompt: "fix the build".into(),
-            owner: "lucia".into(),
-            origin: "tui".into(),
-            parent: parent.map(|p| TaskId(p.into())),
-            session_id: session.into(),
-            session_path: None,
-            cwd: "/tmp".into(),
-            remote: None,
-            pulse: Some(nypi_core::pulse::PulseId(format!("pulse-{id}"))),
-            created: "2026-11-05T10:00:00+00:00".into(),
-            heartbeat_at: "2026-11-05T10:05:00+00:00".into(),
-            state,
-            note: "Which branch?".into(),
-            pid: 0,
-            attempts: 1,
-            open_tools: vec![],
-            dispatched_at: None,
-            dispatches: 0,
-            wake: Vec::new(),
-            rating: None,
-            workspace: None,
-            waits: None,
-            goal_id: None,
-            spawned_by_activation: None,
-            title: None,
-            trace_id: None,
-            round: 0,
-        }
-    }
-
-    #[test]
-    fn a_task_reads_as_a_story_with_tool_results_and_its_child() {
-        let mut tasks = BTreeMap::new();
-        tasks.insert(TaskId("t1".into()), task("t1", TaskState::Done, None, "s1"));
-        let mut child = task("t2", TaskState::Done, Some("t1"), "s2");
-        child.created = "2026-11-05T10:00:30+00:00".into();
-        tasks.insert(TaskId("t2".into()), child);
-        let root = "pulse-t1";
-        let usage =
-            json!({ "input": 100, "output": 20, "cacheRead": 300, "cacheWrite": 100, "cost": { "total": 0.01 } });
-        let records = vec![
-            record(
-                0,
-                "2026-11-05T09:00:00+00:00",
-                "pulse",
-                pulse("old", None, json!({ "kind": "userMessage", "text": "earlier" })),
-                None,
-            ),
-            record(
-                1,
-                "2026-11-05T09:59:59+00:00",
-                "pulse",
-                pulse(root, None, json!({ "kind": "userMessage", "delivery": "prompt", "text": "fix the build" })),
-                None,
-            ),
-            record(
-                2,
-                "2026-11-05T10:00:01+00:00",
-                "agent",
-                json!({ "type": "message_end", "message": { "role": "assistant", "model": "m", "usage": usage, "stopReason": "toolUse",
-                "content": [ { "type": "thinking", "thinking": "look first" }, { "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "cargo build" } } ] } }),
-                Some(root),
-            ),
-            record(
-                3,
-                "2026-11-05T10:00:02+00:00",
-                "pulse",
-                pulse(
-                    "p3",
-                    Some(root),
-                    json!({ "kind": "toolFinished", "callId": "c1", "tool": "bash", "isError": true, "durationMs": 1500 }),
-                ),
-                None,
-            ),
-            record(
-                4,
-                "2026-11-05T10:00:02+00:00",
-                "agent",
-                json!({ "type": "message_end", "message": { "role": "toolResult", "toolCallId": "c1", "toolName": "bash", "isError": true, "content": [ { "type": "text", "text": "error[E0425]" } ] } }),
-                Some(root),
-            ),
-            record(
-                5,
-                "2026-11-05T10:00:03+00:00",
-                "harness",
-                json!({ "retry": { "type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "overloaded" } }),
-                Some(root),
-            ),
-            json!({ "ts": "2026-11-05T10:01:00+00:00", "session": "s2", "seq": 1, "source": "agent", "cause": root,
-                "payload": { "type": "message_end", "message": { "role": "assistant", "content": [ { "type": "text", "text": "child work" } ] } } }),
-            record(
-                6,
-                "2026-11-05T10:02:00+00:00",
-                "pulse",
-                pulse(
-                    "p6",
-                    Some(root),
-                    json!({ "kind": "runSettled", "status": { "kind": "done", "text": "built" }, "answer": "Fixed." }),
-                ),
-                None,
-            ),
-        ];
-        let detail = task_detail(&tasks, "t1", &records, |_| true).unwrap();
-        let kinds: Vec<&str> = detail
-            .steps
-            .iter()
-            .map(|s| match s {
-                StoryStep::Prompt { .. } => "prompt",
-                StoryStep::Said { .. } => "said",
-                StoryStep::Tool { .. } => "tool",
-                StoryStep::Note { .. } => "note",
-                StoryStep::Child { .. } => "child",
-                StoryStep::Ended { .. } => "ended",
-                StoryStep::Steer { .. } => "steer",
-                StoryStep::Review { .. } => "review",
-            })
-            .collect();
-        assert_eq!(kinds, ["prompt", "said", "tool", "note", "child", "ended"], "{:#?}", detail.steps);
-        let StoryStep::Tool { summary, output, is_error, duration_ms, .. } = &detail.steps[2] else { unreachable!() };
-        assert_eq!(
-            (summary.as_str(), output.as_deref(), *is_error, *duration_ms),
-            ("cargo build", Some("error[E0425]"), true, Some(1500))
-        );
-        // Split as billed (decision D121): cache writes are counted, not folded into the input.
-        let billed = nypi_board_proto::Usage {
-            input_tokens: 100,
-            cache_read_tokens: 300,
-            cache_write_tokens: 100,
-            output_tokens: 20,
-            cost: 0.01,
-        };
-        assert_eq!(detail.usage, billed);
-        assert_eq!(detail.usage.cache_hit_pct(), Some(60.0), "cache_read / (input + cache_read + cache_write)");
-        assert_eq!(
-            nypi_core::read_model::cache_hit_pct(100, 300, 100),
-            detail.usage.cache_hit_pct(),
-            "the one definition"
-        );
-        assert_eq!(detail.children.len(), 1);
-    }
-
-    /// Two notes about a call recorded before the call (its approval asked and answered while
-    /// the call's message was still on its way to the log) go in after it, and a later call of
-    /// the same message still gets its own result: the calls after the insert move by two.
-    #[test]
-    fn early_notes_about_a_call_move_the_calls_after_it_by_as_many() {
-        let mut tasks = BTreeMap::new();
-        tasks.insert(TaskId("t1".into()), task("t1", TaskState::Done, None, "s1"));
-        let root = "pulse-t1";
-        let at = "2026-11-05T10:00:01+00:00";
-        let call = |id: &str, command: &str| json!({ "type": "toolCall", "id": id, "name": "bash", "arguments": { "command": command } });
-        let result = |id: &str, text: &str| {
-            json!({ "type": "message_end", "message": { "role": "toolResult", "toolCallId": id, "toolName": "bash",
-                "isError": false, "content": [ { "type": "text", "text": text } ] } })
-        };
-        let records = vec![
-            record(
-                1,
-                "2026-11-05T09:59:59+00:00",
-                "pulse",
-                pulse(root, None, json!({ "kind": "userMessage", "delivery": "prompt", "text": "push it" })),
-                None,
-            ),
-            record(
-                2,
-                at,
-                "approval",
-                json!({ "request": { "callId": "c1", "tool": "bash", "summary": "git push", "reason": "pushes" } }),
-                Some(root),
-            ),
-            record(
-                3,
-                at,
-                "approval",
-                json!({ "decision": { "callId": "c1", "approved": true, "note": "" } }),
-                Some(root),
-            ),
-            record(
-                4,
-                at,
-                "agent",
-                json!({ "type": "message_end", "message": { "role": "assistant", "model": "m", "stopReason": "toolUse",
-                    "content": [ call("c1", "git push"), call("c2", "git log") ] } }),
-                Some(root),
-            ),
-            record(5, at, "agent", result("c1", "pushed"), Some(root)),
-            record(6, at, "agent", result("c2", "one commit"), Some(root)),
-        ];
-        let detail = task_detail(&tasks, "t1", &records, |_| true).unwrap();
-        let shown: Vec<String> = detail
-            .steps
-            .iter()
-            .map(|step| match step {
-                StoryStep::Tool { call_id, output, .. } => format!("{call_id}={}", output.as_deref().unwrap_or("-")),
-                StoryStep::Note { title, .. } => title.clone(),
-                StoryStep::Prompt { .. } => "prompt".into(),
-                other => format!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            ["prompt", "c1=pushed", "Asked you to approve bash", "Approved", "c2=one commit"],
-            "{:#?}",
-            detail.steps
-        );
     }
 
     #[test]

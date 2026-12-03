@@ -14,12 +14,18 @@
 //! - A view is kept only while every file it was read from stands as it did, each stamped before
 //!   it was read, so one that changed while the view was built shows changed at the next look
 //!   (D120); a view is never served to another home.
-//! - A session is parsed once for each state of its file, within a budget of source bytes.
+//! - What is read from one whole file (a session's steps, an activation's story) is kept for each
+//!   state of that file, as small as its reader made it, within a budget of bytes (D135): the
+//!   sessions were kept as whole messages, and a list of some hundred finished tasks parsed each
+//!   again at every look, since they never fit together.
+//! - A file's state is its length, its time, and which file it is (`FileStamp`): one written whole
+//!   and renamed into place (`atomic::write`) within the clock's tick, at the same length, is
+//!   another file (D135).
 //!
-//! Everything is bounded: files no reader asked for in `IDLE` and files gone from disk are let
-//! go, and each kind keeps at most a fixed number of entries, the least recently used going
-//! first. Builds and parses run outside the locks, except the audit records', which a second
-//! reader waits for rather than parse the same lines again.
+//! Everything is bounded: what no reader asked for in `IDLE`, and what was read from files or homes
+//! gone from disk, is let go, and each kind keeps at most a fixed number of entries or bytes, the
+//! least recently used going first. Builds and parses run outside the locks, except the audit
+//! records', which a second reader waits for rather than parse the same lines again.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -29,7 +35,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use nypi_ai::Message;
 use serde_json::Value;
 
 use super::audit::{self, AuditScan, LoggedCall};
@@ -42,8 +47,14 @@ const IDLE: Duration = Duration::from_secs(2 * 3600);
 const MOST_FILES: usize = 96;
 /// Views kept at most, across every kind and home.
 const MOST_VIEWS: usize = 64;
-/// How much session source the parsed sessions may stand for.
-const SESSION_BYTES: u64 = 48 * 1024 * 1024;
+/// What the values read from whole files may weigh together, as their readers said.
+const KEPT_BYTES: u64 = 48 * 1024 * 1024;
+/// What a kept value weighs at least: its entry, however little it holds.
+const LEAST_WEIGHT: u64 = 1024;
+/// Records in a chunk before an append begins another.
+const CHUNK: usize = 1024;
+/// How often what is idle or gone is looked for among the files and views.
+const SWEEP: Duration = Duration::from_secs(60);
 
 /// What the read model keeps between reads. Cheap to make; share it behind an `Arc`.
 #[derive(Default)]
@@ -51,8 +62,10 @@ pub struct ReadCache {
     records: Mutex<HashMap<PathBuf, Appended<Value>>>,
     marks: Mutex<HashMap<PathBuf, Marks>>,
     calls: Mutex<HashMap<PathBuf, Appended<LoggedCall>>>,
-    sessions: Mutex<Vec<KeptSession>>,
+    files: Mutex<KeptFiles>,
     views: Mutex<HashMap<ViewKey, ViewEntry>>,
+    /// When `files` and `views` were last looked through for what is idle or gone.
+    swept: Mutex<Option<Instant>>,
     counters: Counters,
 }
 
@@ -63,12 +76,15 @@ pub struct CacheStats {
     pub audit_bytes_read: u64,
     pub views_built: u64,
     pub views_shared: u64,
-    pub sessions_parsed: u64,
-    pub sessions_shared: u64,
-    /// Audit files whose records it holds, views, and sessions, now.
+    /// Whole files parsed (`file`), and values of them shared instead.
+    pub files_parsed: u64,
+    pub files_shared: u64,
+    /// Audit files whose records it holds, views, and values read from whole files, now.
     pub audit_files: usize,
     pub views: usize,
-    pub sessions: usize,
+    pub files: usize,
+    /// What those values weigh together.
+    pub file_bytes: u64,
 }
 
 #[derive(Default)]
@@ -76,8 +92,8 @@ struct Counters {
     audit_bytes_read: AtomicU64,
     views_built: AtomicU64,
     views_shared: AtomicU64,
-    sessions_parsed: AtomicU64,
-    sessions_shared: AtomicU64,
+    files_parsed: AtomicU64,
+    files_shared: AtomicU64,
 }
 
 /// A lock taken as it is when a reader panicked holding it: what it guards is whole or absent,
@@ -99,6 +115,24 @@ struct Appended<T> {
 impl<T> Appended<T> {
     fn new() -> Self {
         Appended { position: Default::default(), chunks: Vec::new(), used: Instant::now() }
+    }
+
+    /// Take in the items of the lines just appended. A log is read a few lines at a time, many
+    /// times a minute: they join the chunk before them until it holds `CHUNK` (decision D135),
+    /// unless a reader holds that chunk, whose items are then left where they are.
+    fn take_in(&mut self, fresh: Vec<T>) {
+        if fresh.is_empty() {
+            return;
+        }
+        self.chunks.push(Arc::new(fresh));
+        while let [.., before, last] = &mut self.chunks[..] {
+            if before.len() + last.len() > CHUNK {
+                break;
+            }
+            let (Some(joined), Some(tail)) = (Arc::get_mut(before), Arc::get_mut(last)) else { break };
+            joined.append(tail);
+            self.chunks.pop();
+        }
     }
 }
 
@@ -168,30 +202,63 @@ impl Marks {
     }
 }
 
-/// A file as it stood: its length and when it last changed, or None while there is none.
-type Stamp = Option<(u64, SystemTime)>;
+/// A file as it stood: its length, when it last changed, and which file it was. The device and
+/// inode tell a file replaced by another of the same length within the clock's tick, which is how
+/// `atomic::write` changes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    length: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
 
-fn stamp(path: &Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+impl FileStamp {
+    /// The file at `path` as it stands, or None while there is none.
+    pub fn of(path: &Path) -> Option<FileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            length: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            file: (std::os::unix::fs::MetadataExt::dev(&meta), std::os::unix::fs::MetadataExt::ino(&meta)),
+        })
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub fn modified(&self) -> SystemTime {
+        self.modified
+    }
 }
 
 /// The files a view was read from, each with its stamp from just before it was read.
 #[derive(Default)]
-pub struct Inputs(Vec<(PathBuf, Stamp)>);
+pub struct Inputs(Vec<(PathBuf, Option<FileStamp>)>);
 
 impl Inputs {
     /// `path` is about to be read (or looked for: a file not there yet is an input too).
     pub fn read(&mut self, path: impl Into<PathBuf>) {
         let path = path.into();
         if !self.0.iter().any(|(known, _)| *known == path) {
-            let stamp = stamp(&path);
+            let stamp = FileStamp::of(&path);
             self.0.push((path, stamp));
         }
     }
 
+    /// What was read before this view was begun, with the stamps of then: records another view
+    /// needed too, read once for both.
+    pub fn read_before(&mut self, earlier: &Inputs) {
+        for (path, stamp) in &earlier.0 {
+            self.0.retain(|(known, _)| known != path);
+            self.0.push((path.clone(), *stamp));
+        }
+    }
+
     fn unchanged(&self) -> bool {
-        self.0.iter().all(|(path, was)| stamp(path) == *was)
+        self.0.iter().all(|(path, was)| FileStamp::of(path) == *was)
     }
 }
 
@@ -206,11 +273,49 @@ struct ViewEntry {
     used: Instant,
 }
 
-struct KeptSession {
-    path: PathBuf,
-    length: u64,
-    modified: Option<SystemTime>,
-    messages: Arc<Vec<Message>>,
+/// A value read from a whole file, by the file, its type, and what else it was made from.
+type FileKey = (PathBuf, TypeId, String);
+
+struct KeptFile {
+    stamp: FileStamp,
+    value: Arc<dyn Any + Send + Sync>,
+    weight: u64,
+    used: Instant,
+}
+
+#[derive(Default)]
+struct KeptFiles {
+    entries: HashMap<FileKey, KeptFile>,
+    weight: u64,
+}
+
+impl KeptFiles {
+    fn remove(&mut self, key: &FileKey) {
+        if let Some(gone) = self.entries.remove(key) {
+            self.weight -= gone.weight;
+        }
+    }
+
+    fn keep(&mut self, key: FileKey, kept: KeptFile) {
+        self.remove(&key);
+        self.weight += kept.weight;
+        self.entries.insert(key, kept);
+        if self.weight <= KEPT_BYTES {
+            return;
+        }
+        // The least recently used go, and some room with them, so a full cache is not sorted again
+        // at every value kept. The newest stays, whatever it weighs.
+        let mut order: Vec<(Instant, FileKey)> =
+            self.entries.iter().map(|(key, kept)| (kept.used, key.clone())).collect();
+        order.sort_by_key(|(used, _)| *used);
+        order.pop();
+        for (_, key) in order {
+            if self.weight <= KEPT_BYTES / 8 * 7 {
+                break;
+            }
+            self.remove(&key);
+        }
+    }
 }
 
 impl ReadCache {
@@ -220,16 +325,46 @@ impl ReadCache {
 
     pub fn stats(&self) -> CacheStats {
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let (files, file_bytes) = {
+            let kept = lock(&self.files);
+            (kept.entries.len(), kept.weight)
+        };
         CacheStats {
             audit_bytes_read: count(&self.counters.audit_bytes_read),
             views_built: count(&self.counters.views_built),
             views_shared: count(&self.counters.views_shared),
-            sessions_parsed: count(&self.counters.sessions_parsed),
-            sessions_shared: count(&self.counters.sessions_shared),
+            files_parsed: count(&self.counters.files_parsed),
+            files_shared: count(&self.counters.files_shared),
             audit_files: lock(&self.records).len(),
             views: lock(&self.views).len(),
-            sessions: lock(&self.sessions).len(),
+            files,
+            file_bytes,
         }
+    }
+
+    /// Let go of the values and views idle for `IDLE` or read from what is gone, at most once in
+    /// `SWEEP`: the audit files are looked through where they are read (`evict`).
+    fn sweep(&self, now: Instant) {
+        {
+            let mut swept = lock(&self.swept);
+            if swept.is_some_and(|at| now.saturating_duration_since(at) < SWEEP) {
+                return;
+            }
+            *swept = Some(now);
+        }
+        let idle = |used: Instant| now.saturating_duration_since(used) >= IDLE;
+        let mut files = lock(&self.files);
+        let gone: Vec<FileKey> = files
+            .entries
+            .iter()
+            .filter(|(key, kept)| idle(kept.used) || !key.0.exists())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in gone {
+            files.remove(&key);
+        }
+        drop(files);
+        lock(&self.views).retain(|key, view| !idle(view.used) && key.0.exists());
     }
 
     /// The audit records of the last `days` files, oldest file first, in the chunks they were read
@@ -257,9 +392,7 @@ impl ReadCache {
                     .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
                     .filter_map(audit::slim)
                     .collect();
-                if !fresh.is_empty() {
-                    entry.chunks.push(Arc::new(fresh));
-                }
+                entry.take_in(fresh);
             }
             entry.used = Instant::now();
             out.extend(entry.chunks.iter().cloned());
@@ -309,9 +442,7 @@ impl ReadCache {
                             entry.chunks.clear();
                         }
                         self.counters.audit_bytes_read.fetch_add(read, Ordering::Relaxed);
-                        if !calls.is_empty() {
-                            entry.chunks.push(Arc::new(calls));
-                        }
+                        entry.take_in(calls);
                     }
                 }
             }
@@ -385,38 +516,37 @@ impl ReadCache {
         kept
     }
 
-    /// Every message of the session file at `path`, parsed by `parse` once for each state of the
-    /// file: the chat view, traces, telemetry, a task's story, and the Principal's review all ask
-    /// for the same sessions, some of them megabytes, and a finished task's never changes.
-    pub fn session(&self, path: &Path, parse: impl FnOnce(&Path) -> Vec<Message>) -> Arc<Vec<Message>> {
-        let Some((length, modified)) = std::fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok()))
-        else {
-            return Arc::default();
+    /// What `parse` makes of the whole file at `path`, once for each state of the file and each
+    /// `name` (what else it was made from), with what it weighs in memory, about. None when there
+    /// is no such file, or it cannot be read as one; that is not kept.
+    pub fn file<V: Send + Sync + 'static>(
+        &self,
+        path: &Path,
+        name: &str,
+        parse: impl FnOnce(&Path) -> Option<(V, u64)>,
+    ) -> Option<Arc<V>> {
+        let now = Instant::now();
+        self.sweep(now);
+        let key: FileKey = (path.to_path_buf(), TypeId::of::<V>(), name.to_string());
+        // Stamped before it is read: one that changes meanwhile shows changed at the next look.
+        let Some(stamp) = FileStamp::of(path) else {
+            lock(&self.files).remove(&key);
+            return None;
         };
+        if let Some(kept) = lock(&self.files).entries.get_mut(&key)
+            && kept.stamp == stamp
+            && let Ok(value) = kept.value.clone().downcast::<V>()
         {
-            let mut kept = lock(&self.sessions);
-            if let Some(at) = kept
-                .iter()
-                .position(|session| session.path == path && session.length == length && session.modified == modified)
-            {
-                let session = kept.remove(at);
-                let messages = session.messages.clone();
-                kept.push(session);
-                self.counters.sessions_shared.fetch_add(1, Ordering::Relaxed);
-                return messages;
-            }
+            kept.used = now;
+            self.counters.files_shared.fetch_add(1, Ordering::Relaxed);
+            return Some(value);
         }
-        let messages = Arc::new(parse(path));
-        self.counters.sessions_parsed.fetch_add(1, Ordering::Relaxed);
-        let mut kept = lock(&self.sessions);
-        kept.retain(|session| session.path != path);
-        kept.push(KeptSession { path: path.to_path_buf(), length, modified, messages: messages.clone() });
-        // The most recently used stay, within a budget of source bytes.
-        let mut total: u64 = kept.iter().map(|session| session.length).sum();
-        while total > SESSION_BYTES && kept.len() > 1 {
-            total -= kept.remove(0).length;
-        }
-        messages
+        self.counters.files_parsed.fetch_add(1, Ordering::Relaxed);
+        let (value, weight) = parse(path)?;
+        let value = Arc::new(value);
+        let kept = KeptFile { stamp, value: value.clone(), weight: weight.max(LEAST_WEIGHT), used: now };
+        lock(&self.files).keep(key, kept);
+        Some(value)
     }
 
     /// The view `name` of type `V` of the NyPi home `home`, as kept while its `salt` and its
@@ -430,6 +560,7 @@ impl ReadCache {
         salt: &str,
         build: impl FnOnce(&mut Inputs) -> Option<V>,
     ) -> Option<V> {
+        self.sweep(Instant::now());
         let key: ViewKey = (home.to_path_buf(), TypeId::of::<V>(), name.to_string());
         {
             let mut views = lock(&self.views);
@@ -709,5 +840,106 @@ mod tests {
         assert_eq!(kept.len(), 640, "every line of the window");
         assert_eq!(kept[0]["payload"]["n"], 260);
         assert_eq!(lock(&cache.marks).get(&file).unwrap().lines, 900);
+    }
+
+    /// A file written whole and renamed into place, at the same length and the same time, is
+    /// another file: the view and the value read from it are made again (decision D135).
+    #[test]
+    fn a_replacement_of_the_same_length_and_time_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let file = dir.path().join("status.json");
+        let at = SystemTime::now() - Duration::from_secs(60);
+        let put = |text: &str| {
+            let draft = dir.path().join("draft");
+            std::fs::write(&draft, text).unwrap();
+            std::fs::File::options().write(true).open(&draft).unwrap().set_modified(at).unwrap();
+            std::fs::rename(&draft, &file).unwrap();
+        };
+        let view = || {
+            let view = cache.view(dir.path(), "view", "", |inputs| {
+                inputs.read(&file);
+                std::fs::read_to_string(&file).ok()
+            });
+            let value = cache.file(&file, "", |path| Some((std::fs::read_to_string(path).ok()?, 1)));
+            (view.unwrap(), value.unwrap().to_string())
+        };
+        put("one");
+        let before = FileStamp::of(&file).unwrap();
+        assert_eq!(view(), ("one".into(), "one".into()));
+        put("two");
+        let after = FileStamp::of(&file).unwrap();
+        assert_eq!((before.length(), before.modified()), (after.length(), after.modified()));
+        assert_eq!(view(), ("two".into(), "two".into()));
+    }
+
+    /// What is kept of whole files weighs no more than its budget, small values stay beside each
+    /// other whatever their files weigh, and what is idle or gone is let go, views with it.
+    #[test]
+    fn kept_values_are_bounded_by_weight_and_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let files: Vec<PathBuf> = (0..200).map(|n| dir.path().join(format!("{n}.jsonl"))).collect();
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        let small = |file: &Path| cache.file(file, "", |_| Some((true, 1)));
+        for _ in 0..3 {
+            files.iter().for_each(|file| assert_eq!(small(file).as_deref(), Some(&true)));
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.files_parsed, stats.files_shared, stats.files), (200, 400, 200), "each parsed once");
+        // The same file read as something else is something else.
+        assert_eq!(cache.file(&files[0], "", |_| Some((7u32, 1))).as_deref(), Some(&7));
+        assert_eq!(cache.file(&files[0], "other", |_| Some((8u32, 1))).as_deref(), Some(&8));
+        for file in files.iter().take(20) {
+            cache.file(file, "", |_| Some(("big".to_string(), KEPT_BYTES / 8)));
+            assert!(cache.stats().file_bytes <= KEPT_BYTES);
+        }
+        assert_eq!(
+            cache.file(&files[19], "", |_| Some((String::new(), 1))).unwrap().as_str(),
+            "big",
+            "the newest stays"
+        );
+        // One over the whole budget is served, and is all that is kept.
+        assert_eq!(cache.file(&files[3], "", |_| Some((1.5f64, KEPT_BYTES * 2))).as_deref(), Some(&1.5));
+        assert_eq!(cache.stats().files, 1);
+
+        cache.view(dir.path(), "view", "", |_| Some(1));
+        small(&files[5]);
+        std::fs::remove_file(&files[3]).unwrap();
+        cache.sweep(Instant::now() + SWEEP);
+        assert_eq!((cache.stats().files, cache.stats().views), (1, 1), "the value of a file gone went");
+        cache.sweep(Instant::now() + IDLE + SWEEP);
+        assert_eq!((cache.stats().files, cache.stats().views, cache.stats().file_bytes), (0, 0, 0), "and the idle");
+        std::fs::remove_file(&files[5]).unwrap();
+        assert!(small(&files[5]).is_none());
+    }
+
+    /// Lines appended one at a time do not leave a chunk each, every record stays in its order,
+    /// and a chunk a reader holds is not touched.
+    #[test]
+    fn appends_join_the_chunk_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let file = dir.path().join("2026-11-25.jsonl");
+        let mut handle = std::fs::File::create(&file).unwrap();
+        let mut held = Vec::new();
+        for i in 0..1500 {
+            let record =
+                json!({ "payload": { "id": format!("p-{i}") }, "source": "pulse", "ts": second(i) }).to_string();
+            writeln!(handle, "{record}").unwrap();
+            let chunks = cache.audit_records(dir.path(), 1);
+            if i == 10 {
+                held = chunks;
+            }
+        }
+        assert_eq!(held.iter().map(|chunk| chunk.len()).sum::<usize>(), 11, "what a reader held is as it was");
+        drop(held);
+        let chunks = cache.audit_records(dir.path(), 1);
+        assert!(chunks.len() <= 4, "{} chunks", chunks.len());
+        let ids: Vec<String> =
+            chunks.iter().flat_map(|chunk| chunk.iter()).map(|r| r["payload"]["id"].as_str().unwrap().into()).collect();
+        assert_eq!(ids, (0..1500).map(|i| format!("p-{i}")).collect::<Vec<_>>());
     }
 }

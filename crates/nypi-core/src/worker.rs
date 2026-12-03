@@ -283,7 +283,8 @@ impl WorkerHandle {
         if self.current().is_none() {
             return Err("No task is running; start one instead".into());
         }
-        let pulse = self.bus.publish(source.clone(), cause, instruction(&source, delivery, text));
+        let payload = instruction(&source, delivery, text);
+        let pulse = self.inspector.delivering(|| self.bus.publish(source.clone(), cause, payload));
         let message = Message::user_text(text);
         match delivery {
             Delivery::FollowUp => self.agent.follow_up(message),
@@ -374,7 +375,7 @@ pub fn resume_interrupted(worker: &WorkerHandle, interrupted: &[TaskRecord]) -> 
     let more = if older > 0 { format!(" ({older} older interrupted task(s): nypi tasks)") } else { String::new() };
     Some(match worker.resume(newest) {
         Ok(()) => {
-            format!("Resuming interrupted task {} (attempt {}): {}{more}", newest.id, newest.attempts + 1, newest.goal)
+            format!("Resuming interrupted task {} (attempt {}): {}{more}", newest.id, newest.attempt() + 1, newest.goal)
         }
         Err(error) => format!("Could not resume interrupted task {}: {error}", newest.id),
     })

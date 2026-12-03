@@ -117,17 +117,19 @@ fn safe_next(asked: &str) -> String {
     if own_target(asked) && ours { asked.to_string() } else { "/".to_string() }
 }
 
-/// Whether a press of the button (`POST /pair`) came from the gate page itself. Another site's
-/// page could post to `/pair` from every browser that opens it and use up the day's join
-/// requests, so that the user's own browser is refused (and the user told of a flood). A
-/// browser says where a request comes from, and a page cannot make it say otherwise:
-/// `Sec-Fetch-Site` (every current browser) must be `same-origin` (or `none`, typed or
-/// bookmarked by the user); it is enough alone, since a reverse proxy in front of the relay
-/// may rewrite `Host`. A browser too old to send it sends `Origin`, which must then be this
-/// board's host. A request with neither is let through: browsers send `Origin` on every
-/// cross-origin `POST`, so only a program sends neither, and a program can ask without any
-/// browser's help; the day's limit (`pairing::open_request`) is what holds it.
-fn same_origin(request: &Request<Incoming>) -> bool {
+/// Whether a `POST` came from the board's own page: a press of the gate page's button
+/// (`POST /pair`), or an action (`POST /api/action`, decision D135). Another site's page could
+/// post to `/pair` from every browser that opens it and use up the day's join requests, so that
+/// the user's own browser is refused (and the user told of a flood). A browser says where a
+/// request comes from, and a page cannot make it say otherwise: `Sec-Fetch-Site` (every current
+/// browser) must be `same-origin` (or `none`, typed or bookmarked by the user); it is enough
+/// alone, since a reverse proxy in front of the relay may rewrite `Host`. A browser that does not
+/// send it (one too old, or any on the local network's plain HTTP, where browsers leave it out)
+/// sends `Origin`, which must then be this board's host. A request with neither is let through:
+/// browsers send `Origin` on every cross-origin `POST`, so only a program sends neither (NyPi.app's
+/// own actions do), and a program can ask without any browser's help; what holds it is the day's
+/// limit (`pairing::open_request`), and for an action the session and the CSRF value.
+pub(super) fn same_origin(request: &Request<Incoming>) -> bool {
     let site = header_text(request, "sec-fetch-site");
     if !site.is_empty() {
         return matches!(site.to_ascii_lowercase().as_str(), "same-origin" | "none");
@@ -236,21 +238,25 @@ async fn admit(board: &std::sync::Arc<Board>, request: &Request<Incoming>, pair:
         from: header_text(request, CLIENT_HEADER),
     };
     let deciding = board.clone();
-    let Ok((response, tell_user)) = tokio::task::spawn_blocking(move || decide(&deciding, asking, pair)).await else {
-        return page(board, StatusCode::INTERNAL_SERVER_ERROR, "Not now", "<p>The board failed; try again.</p>", false);
-    };
-    if tell_user {
-        let notice = nypi_hub::notify::Notice {
-            source: "devices",
-            level: nypi_core::inspector::AlertLevel::Warning,
-            text: "Requests to see the board are being refused until tomorrow: more came today than NyPi \
-                   takes. If you did not ask for them, someone else is trying the entry.",
-            task: None,
-            shown_in: None,
-        };
-        nypi_hub::notify::post(&board.paths, None, notice).await;
-    }
-    response
+    let decided = tokio::task::spawn_blocking(move || {
+        let (response, tell_user) = decide(&deciding, asking, pair);
+        if tell_user {
+            // Into the outbox only, a file: whatever has a channel sends it from there.
+            let notice = nypi_hub::notify::Notice {
+                source: "devices",
+                level: nypi_core::inspector::AlertLevel::Warning,
+                text: "Requests to see the board are being refused until tomorrow: more came today than NyPi \
+                       takes. If you did not ask for them, someone else is trying the entry.",
+                task: None,
+                shown_in: None,
+            };
+            nypi_hub::notify::queue(&deciding.paths, notice);
+        }
+        response
+    });
+    decided.await.unwrap_or_else(|_| {
+        page(board, StatusCode::INTERNAL_SERVER_ERROR, "Not now", "<p>The board failed; try again.</p>", false)
+    })
 }
 
 /// The register's answer to a browser asking (`admit`), and whether the user is told that the

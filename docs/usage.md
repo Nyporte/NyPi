@@ -1049,7 +1049,7 @@ secrets are left out. When you change your mind, the old trait is replaced.
 
 | Command | What it does |
 |---|---|
-| `nypi portrait` | the traits, most shown first |
+| `nypi portrait` | the traits, by category, oldest first |
 | `nypi portrait show u-f4e2288cff4c` | the words of yours behind one, with the session and a trace ID |
 | `nypi portrait forget u-f4e2288cff4c` | remove one |
 
