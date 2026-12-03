@@ -228,10 +228,20 @@ impl Inspector {
     fn seat(&self, tool: &str, arguments: &Value, focus: Option<&Focus>) -> Seat {
         let routed = self.judge.route(focus, tool, arguments);
         let (target, carried) = match routed {
-            Some(judged) => (judged.target, judged.inner),
+            Some(judged) => (judged.target, judged.call),
             None => (None, None),
         };
         Seat { judges: self.judge.at(target.as_ref()), target, carried }
+    }
+
+    /// Why a call of `named`, seated as `tool` with `arguments`, needs the user's yes, or None
+    /// when it may run unasked. A tool is on an approval list, the user's or a folder's, under
+    /// the name it was called by as much as under that of the call it carries: listing
+    /// `on_device` asks about every call made through it, and listing `bash` about one it carries.
+    fn why_asked(&self, seat: &Seat, named: &str, tool: &str, arguments: &Value) -> Option<String> {
+        let policy = &seat.judges.1;
+        let outer = || policy.listed(named).or_else(|| self.judge.added_reason(named)).filter(|_| named != tool);
+        policy.check(tool, arguments).or_else(|| self.judge.added_reason(tool)).or_else(outer)
     }
 
     /// Whether a call of a run at `focus` may run with nobody asked (decision D84): `Err` with a
@@ -240,12 +250,12 @@ impl Inspector {
     /// the call goes and as what it carries, as every other call is.
     pub fn allowed_unasked(&self, tool: &str, arguments: &Value, focus: Option<&Focus>) -> Result<(), String> {
         let seat = self.seat(tool, arguments, focus);
+        let named = tool;
         let (tool, arguments) = seat.call(tool, arguments);
-        let (guard, policy) = (&seat.judges.0, &seat.judges.1);
-        if let Some(reason) = guard.check(tool, arguments) {
+        if let Some(reason) = seat.judges.0.check(tool, arguments) {
             return Err(format!("{tool} is not permitted: {reason}"));
         }
-        if policy.check(tool, arguments).or_else(|| self.judge.added_reason(tool)).is_some() {
+        if self.why_asked(&seat, named, tool, arguments).is_some() {
             return Err("Reading this path requires approval; escalate to the Principal (end your reply with [[PRINCIPAL]]) to inspect it in a task".into());
         }
         Ok(())
@@ -265,7 +275,7 @@ impl Inspector {
         // seated at that folder and that device. `on_device` is judged as the call it carries.
         let seat = self.seat(&call.name, arguments, focus);
         let elsewhere = seat.target.as_ref();
-        let (guard, policy) = (&seat.judges.0, &seat.judges.1);
+        let guard = &seat.judges.0;
         let (tool, judged_arguments) = seat.call(&call.name, arguments);
         let on = elsewhere.and_then(|target| target.device.as_ref()).map(|device| format!(" on {device}"));
         let on = on.unwrap_or_default();
@@ -279,7 +289,7 @@ impl Inspector {
                 terminate: false,
             });
         }
-        let reason = policy.check(tool, judged_arguments).or_else(|| self.judge.added_reason(tool))?;
+        let reason = self.why_asked(&seat, &call.name, tool, judged_arguments)?;
         let summary = format!("{}{on}", call_summary(tool, judged_arguments));
         self.record(
             "approval",
@@ -422,7 +432,8 @@ impl PulseTap for Inspector {
 struct Seat {
     judges: judge::Judges,
     target: Option<crate::place::CallTarget>,
-    /// The tool and arguments `on_device` carries.
+    /// The tool and arguments a node would be sent (`Place::judged`): for `on_device`, the call
+    /// it carries.
     carried: Option<(String, Value)>,
 }
 

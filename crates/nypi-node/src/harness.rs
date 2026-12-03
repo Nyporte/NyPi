@@ -13,13 +13,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use nypi_node_proto::{FabricError, FabricTransport, HarnessDeclaration, McpServerConfig};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::fabric_mcp::FabricEndpoint;
+use crate::link::{MAX_LINE, read_line};
 
 /// Lines of a harness's stderr kept for why it ended.
 const STDERR_LINES: usize = 20;
+/// The most of one stderr line taken as a line of its own.
+const STDERR_LINE: u64 = 4 << 10;
 
 /// What the hub asks a node to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,10 +164,15 @@ pub(crate) async fn host_session(
     if let Some(stderr) = stderr {
         let tail = tail.clone();
         tasks.push(tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut stderr = BufReader::new(stderr);
+            let mut line = Vec::new();
+            // Read to its end whatever it holds (a long line comes in pieces): a harness whose
+            // stderr nobody reads stops at its next write.
+            while matches!((&mut stderr).take(STDERR_LINE).read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+                let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
+                line.clear();
                 let mut tail = tail.lock().unwrap();
-                tail.push_back(line);
+                tail.push_back(text);
                 while tail.len() > STDERR_LINES {
                     tail.pop_front();
                 }
@@ -175,17 +183,24 @@ pub(crate) async fn host_session(
     {
         let tail = tail.clone();
         tasks.push(tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if to_hub.send(AcpIncoming::Line(line)).is_err() {
-                    return;
+            let mut lines = BufReader::new(reader);
+            // A line longer than a link carries ends the session instead of filling memory.
+            let reason = loop {
+                match read_line(&mut lines, MAX_LINE).await {
+                    Ok(Some(line)) => {
+                        if to_hub.send(AcpIncoming::Line(line)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break "the harness ended".to_string(),
+                    Err(error) => break format!("the harness's output could not be read: {error}"),
                 }
-            }
+            };
             // Its stderr may still be arriving: a moment for the last lines.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let text = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
             let stderr_tail = (!text.trim().is_empty()).then_some(text);
-            let _ = to_hub.send(AcpIncoming::Closed { reason: Some("the harness ended".into()), stderr_tail });
+            let _ = to_hub.send(AcpIncoming::Closed { reason: Some(reason), stderr_tail });
         }));
     }
     let (tx_lines, mut outgoing) = mpsc::unbounded_channel::<String>();

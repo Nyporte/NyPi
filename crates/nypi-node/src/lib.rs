@@ -15,6 +15,7 @@
 //! Fabric MCP endpoint on the device's loopback (`fabric_mcp`).
 
 pub mod fabric_mcp;
+mod frame;
 pub mod harness;
 pub mod identity;
 mod journal;
@@ -193,7 +194,8 @@ pub struct Node {
     current: Mutex<Option<mpsc::UnboundedSender<FromNode>>>,
     /// Counts the links served, so a link that ended can tell whether another took its place.
     links: std::sync::atomic::AtomicU64,
-    /// Told what the hub says of itself (`ToNode::Hub`): its epoch and direct addresses.
+    /// Told what the hub says of itself (`ToNode::Hub`): its epoch, its direct addresses, and the
+    /// proof of the epoch.
     hub_news: Mutex<Option<HubNews>>,
     /// How this machine updates itself when the hub asks (`ToNode::Update`, decision D98).
     updater: Mutex<Option<Updater>>,
@@ -214,7 +216,7 @@ pub type Updater = Arc<
 >;
 
 /// What a node does with the hub's news of itself: the program keeps it in `instance.json`.
-pub type HubNews = Arc<dyn Fn(u64, Vec<String>) + Send + Sync>;
+pub type HubNews = Arc<dyn Fn(u64, Vec<String>, Option<nypi_node_proto::EpochProof>) + Send + Sync>;
 
 impl Node {
     pub fn new(identity: Identity) -> Self {
@@ -300,10 +302,10 @@ impl Node {
         updater(version).await
     }
 
-    pub(crate) fn hub_said(&self, epoch: u64, direct: Vec<String>) {
+    pub(crate) fn hub_said(&self, epoch: u64, direct: Vec<String>, proof: Option<nypi_node_proto::EpochProof>) {
         let news = self.hub_news.lock().unwrap().clone();
         if let Some(news) = news {
-            news(epoch, direct);
+            news(epoch, direct, proof);
         }
     }
 
@@ -354,8 +356,11 @@ impl Node {
     /// `finished`; or `refused`, when the id was seen before, the tool is not offered, or the
     /// device's own rules say no. Returns when the call is over.
     pub async fn call(&self, call: Call, events: mpsc::UnboundedSender<FromNode>) {
-        // The last word on a call is journaled before it is said, so it is never lost.
+        // The last word on a call is journaled before it is said, so it is never lost; and it is
+        // kept to what a link carries before that, since a journaled one that did not fit would
+        // drop every link it was handed over on (decision D133).
         let last = |event: FromNode| {
+            let event = frame::fitted(event);
             self.journal.lock().unwrap().ended(&event);
             let _ = events.send(event);
         };
@@ -583,6 +588,64 @@ mod tests {
         let again = all(&node, call("c-1", "echo", json!({}))).await;
         assert!(matches!(&again[..], [FromNode::Refused { .. }]));
         assert!(node.unacknowledged().is_empty());
+    }
+
+    /// A result longer than a link's line (a huge image, a runaway tool) is an error that fits
+    /// before it is journaled, so a link it is handed over on is never dropped for it.
+    #[tokio::test]
+    async fn an_oversized_result_is_a_bounded_error_before_it_is_journaled() {
+        struct Huge;
+        #[async_trait]
+        impl NodeTool for Huge {
+            fn declaration(&self) -> ToolDeclaration {
+                ToolDeclaration {
+                    name: "huge".into(),
+                    description: String::new(),
+                    parameters: json!({}),
+                    sequential: false,
+                }
+            }
+            async fn run(&self, _arguments: Value, _call: CallContext) -> CallResult {
+                let data = "A".repeat(link::MAX_LINE + 1);
+                let image = proto::Block::Image { data, mime_type: "image/png".into() };
+                CallResult { content: vec![image], ..Default::default() }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("nypi-node-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("journal.jsonl");
+        let mut node = Node::this_computer().with_journal(file.clone());
+        node.register(Arc::new(Huge));
+        let heard = all(&node, call("c-1", "huge", json!({}))).await;
+        let [FromNode::Started { .. }, FromNode::Finished { result, .. }] = &heard[..] else {
+            panic!("{}", heard.len())
+        };
+        assert!(result.is_error);
+        assert!(matches!(&result.content[..], [proto::Block::Text { text }] if text.contains("larger than the 32 MB")));
+        assert!(std::fs::metadata(&file).unwrap().len() < 10_000, "only the error is journaled");
+        assert_eq!(node.unacknowledged(), heard[1..]);
+
+        // Served: the hub hears it, acknowledges it, and the link stays up.
+        let node = Arc::new(node);
+        let (hub, device) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(device);
+        tokio::spawn(link::serve(node.clone(), read, write));
+        let (from_node, mut to_node) = tokio::io::split(hub);
+        let mut reader = tokio::io::BufReader::new(from_node);
+        use tokio::io::AsyncWriteExt;
+        let mut kinds = Vec::new();
+        for _ in 0..2 {
+            let line = link::read_line(&mut reader, link::MAX_LINE).await.unwrap().unwrap();
+            kinds.push(serde_json::from_str::<Value>(&line).unwrap()["type"].clone());
+        }
+        assert_eq!(kinds, ["hello", "finished"]);
+        for message in [proto::ToNode::Ack { id: "c-1".into() }, proto::ToNode::Ping] {
+            to_node.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
+        }
+        let pong = link::read_line(&mut reader, link::MAX_LINE).await.unwrap().unwrap();
+        assert!(pong.contains("pong"));
+        assert!(node.unacknowledged().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An ACP session the node hosts is work under way: the report counts it, so the machine is

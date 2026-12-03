@@ -139,6 +139,7 @@ pub(super) fn node_instance(paths: &Paths, joined: &pairing::Joined) {
         name: joined.name.clone(),
         instance_id: nypi_mesh::instance::new_id(),
         epoch: joined.epoch,
+        epoch_proof: None,
         hub_fingerprint: joined.hub_fingerprint.clone(),
         trust: joined.trust,
         direct: joined.direct.clone(),
@@ -327,6 +328,48 @@ async fn a_key_that_is_not_the_hubs_is_refused_and_the_higher_epoch_wins() {
     assert!(Instance::load(&second.paths).unwrap().is_hub(), "the second is the hub still");
 }
 
+/// Decision D133: a packet on the local network is a claim. One that names this hub's key at the
+/// highest epoch there is makes it ask the address named, where no hub with its key answers; it
+/// stays the hub, and still steps down for a real one heard later.
+#[tokio::test]
+async fn a_forged_mdns_packet_moves_no_hub() {
+    let net = SimulatedNetwork::default();
+    let hub = start_hub(1, None, lan_network(&net, "192.168.1.5")).await;
+    let impostor = start_hub(9, None, plain_network).await;
+    let at: std::net::SocketAddr = impostor.address.parse().unwrap();
+    let forged = nypi_mesh::mdns::Announcement {
+        fingerprint: hub.fingerprint.clone(),
+        epoch: u64::MAX,
+        port: at.port(),
+        addresses: vec![at.ip()],
+    };
+    let asked = Arc::new(AtomicBool::new(false));
+    let answered = asked.clone();
+    tokio::spawn(nypi_mesh::mdns::announce(
+        net.member("192.168.1.66".parse().unwrap()),
+        |_| {},
+        move || {
+            answered.store(true, Ordering::SeqCst);
+            Some(forged.clone())
+        },
+    ));
+    // The forged answer goes to everyone, the hub too, each time anyone asks the network.
+    let (tell, _hearing) = tokio::sync::mpsc::unbounded_channel();
+    nypi_mesh::mdns::browse(net.member("192.168.1.9".parse().unwrap()), Duration::from_millis(600), tell).await;
+    assert!(asked.load(Ordering::SeqCst), "the forged packet was sent");
+    assert_eq!(Instance::load(&hub.paths).map(|i| (i.mode, i.epoch)), Some((Mode::Hub, 1)), "still the hub");
+    assert!(!hub.paths.diverged().exists(), "nothing set aside");
+    let probed = pairing::probe(&impostor.paths, &Way::Direct(hub.address.clone()), Some(&hub.fingerprint), 0).await;
+    assert_eq!(probed.unwrap().1, 1, "and still answers as one");
+
+    let real = start_hub(2, Some(&hub.paths.hub_key()), lan_network(&net, "192.168.1.6")).await;
+    let (tell, _hearing) = tokio::sync::mpsc::unbounded_channel();
+    nypi_mesh::mdns::browse(net.member("192.168.1.9".parse().unwrap()), Duration::from_millis(300), tell).await;
+    until("the real one made it step down", || Instance::load(&hub.paths).is_some_and(|i| i.mode == Mode::Node)).await;
+    assert_eq!(Instance::load(&hub.paths).unwrap().epoch, 2);
+    assert!(Instance::load(&real.paths).unwrap().is_hub());
+}
+
 /// Copies what passes between a machine and the relay, both ways.
 async fn tap(to: String) -> (String, Arc<Mutex<Vec<u8>>>) {
     use tokio::io::AsyncReadExt;
@@ -451,6 +494,7 @@ pub(super) async fn register(
         epoch,
         instance_id: instance_id.into(),
         signature: encode(&key.sign(&relay::registration(&nonce, epoch, instance_id))),
+        proof: None,
     };
     writer.send(&Message::Text(serde_json::to_string(&register).unwrap())).await.unwrap();
     let Some(Message::Text(answer)) = reader.next().await.unwrap() else { panic!("no answer") };

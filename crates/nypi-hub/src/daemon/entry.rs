@@ -21,6 +21,13 @@ pub(crate) struct AtEntry {
     pub(crate) remote: Arc<remote::Remote>,
 }
 
+impl AtEntry {
+    /// The entry as the settings write it, for a way through the relay.
+    fn address(&self) -> String {
+        self.entry.url().replacen("ws", "http", 1)
+    }
+}
+
 /// How often a hub that follows its settings looks at the entry they name.
 const ENTRY_LOOK: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(10) };
 
@@ -95,6 +102,7 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
         epoch,
         instance_id: instance.instance_id.clone(),
         signature: encode(&signature),
+        proof: Some(nypi_mesh::epoch::prove(&key, epoch)),
     };
     writer.send(&Message::Text(serde_json::to_string(&register)?)).await?;
     let answer = tokio::time::timeout(Duration::from_secs(10), reader.next()).await??;
@@ -109,9 +117,13 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
             }
             at.remote.relay_kbps.store(max_kbps_per_link, std::sync::atomic::Ordering::SeqCst);
         }
-        Some(Some(Control::Refused { reason, epoch: Some(held) })) if held > epoch => {
-            // Exactly one hub (decision D95): another holds the entry at a higher epoch.
-            at.remote.handover.step_down(held);
+        Some(Some(Control::Refused { reason, epoch: Some(held), proof })) if held > epoch => {
+            // Exactly one hub (decision D95): another holds the entry at a higher epoch. The
+            // relay's word is a claim (decision D133): its hub's proof shows it, or that hub
+            // itself when asked through the relay.
+            if !proof.is_some_and(|proof| at.remote.higher.shown(&proof)) {
+                at.remote.higher.ask(vec![nypi_mesh::pairing::Way::Relayed(at.address())]).await;
+            }
             anyhow::bail!("the relay refused this hub: {reason}")
         }
         Some(Some(Control::Refused { reason, .. })) => anyhow::bail!("the relay refused this hub: {reason}"),

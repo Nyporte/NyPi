@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
+use nypi_vault::secrets::LiveScrubber;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -117,19 +118,23 @@ impl Specialist {
         })
     }
 
-    /// Append one line about a finished run; the next run reads it.
-    pub fn record_experience(&self, task: &TaskId, status: &RunStatus) -> std::io::Result<()> {
-        use std::io::Write;
+    /// Append one line about a finished run; the next run reads it. Scrubbed before it is cut,
+    /// and written whole under the file's lock, so two runs that end together both leave theirs
+    /// (decision D133).
+    pub fn record_experience(&self, task: &TaskId, status: &RunStatus, scrubber: &LiveScrubber) -> std::io::Result<()> {
         let date = chrono::Local::now().format("%Y-%m-%d");
-        let summary: String = status.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+        let text = scrubber.scrub(&status.text);
+        let summary: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
         let derived = if status.synthesized { " (status derived by NyPi)" } else { "" };
-        let path = self.experience_path();
-        let new_file = !path.exists();
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        if new_file {
-            writeln!(file, "# Experience of {}\n", self.name)?;
-        }
-        writeln!(file, "- {date} {}: {summary}{derived} [task {task}]", status.kind.label())
+        let line = format!("- {date} {}: {summary}{derived} [task {task}]\n", status.kind.label());
+        nypi_vault::atomic::update(&self.experience_path(), true, |before| {
+            let mut log = before.unwrap_or_else(|| format!("# Experience of {}\n\n", self.name).into_bytes());
+            if !log.ends_with(b"\n") {
+                log.push(b'\n');
+            }
+            log.extend(line.as_bytes());
+            Ok((Some(log), ()))
+        })
     }
 }
 
@@ -249,8 +254,23 @@ mod tests {
         assert!(analyst.native_options(work.path(), None).is_ok());
         let status =
             RunStatus { kind: crate::status::StatusKind::Done, text: "checked the numbers".into(), synthesized: false };
-        analyst.record_experience(&TaskId("t-1".into()), &status).unwrap();
+        let scrubber = LiveScrubber::fixed(nypi_vault::secrets::SecretScrubber::new([(
+            nypi_vault::secrets::Handle::parse("cred://x/y").unwrap(),
+            nypi_vault::secrets::Secret::new("topsecret-value"),
+        )]));
+        analyst.record_experience(&TaskId("t-1".into()), &status, &scrubber).unwrap();
         assert!(analyst.briefing().contains("checked the numbers [task t-1]"));
+        // Runs that end together each leave their line, with no secret in it (decision D133).
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (analyst, scrubber, mut status) = (&analyst, &scrubber, status.clone());
+                status.text = format!("used topsecret-value {n}");
+                scope.spawn(move || analyst.record_experience(&TaskId(format!("t-a{n}")), &status, scrubber).unwrap());
+            }
+        });
+        let log = std::fs::read_to_string(analyst.experience_path()).unwrap();
+        assert_eq!(log.matches("used [REDACTED:cred://x/y]").count(), 8, "{log}");
+        assert!(!log.contains("topsecret-value") && log.matches("# Experience of").count() == 1, "{log}");
         assert!(create(&paths, "analyst").is_err(), "never overwrites");
         assert!(create(&paths, "bad name").is_err());
 

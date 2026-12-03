@@ -739,6 +739,29 @@ mod tests {
         pumping.abort();
     }
 
+    /// Decision D133: what the Principal asked and chat did not say (already told, or aborted)
+    /// settles with no words: the channel's following ends, and nobody is told anything.
+    #[tokio::test]
+    async fn a_stimulus_settled_without_words_ends_the_following_and_tells_nobody() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (hub, out, mut watching, pumping) = chat_pump(&paths, work.path()).await;
+        let mut feed = async |record: Value| {
+            out.send(super::super::tests::typed(record)).unwrap();
+            watching.recv().await.unwrap();
+        };
+        hub.relayed.lock().unwrap().insert("tg-1".into());
+        feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
+                     "data": { "disposition": "started" } }))
+        .await;
+        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true })).await;
+        feed(json!({ "type": "chat_settled", "reply": "", "working": false, "stimulus": true })).await;
+        assert!(told(&paths).is_empty(), "{:?}", told(&paths));
+        feed(json!({ "type": "chat_settled", "reply": "For later.", "working": false, "stimulus": true })).await;
+        assert_eq!(told(&paths), ["For later."], "the channel follows nothing more, so it is a notice");
+        pumping.abort();
+    }
+
     /// Decision D132: a reply the user stopped is settled next, empty, and that settle takes its
     /// exchange's mark; the cancel takes none, or the next exchange's answer would be told twice.
     #[tokio::test]

@@ -55,6 +55,7 @@ mod log;
 mod marker;
 mod render;
 mod state;
+mod stimuli;
 mod turn;
 
 pub use log::{SignalFired, ToolStep, TurnRecord, read_turns, turns};
@@ -63,7 +64,8 @@ pub(crate) use render::self_section;
 use history::load_history;
 use render::{BasePrompt, settled_note, user_ref};
 use state::{Live, Stop};
-use turn::LookupRequest;
+use stimuli::{Stimuli, Waiting};
+use turn::{Conveyed, LookupRequest};
 
 /// The module name on pulses chat publishes.
 pub const CHAT_MODULE: &str = "chat";
@@ -130,8 +132,8 @@ pub struct ChatOptions {
 enum ChatInput {
     /// The user's words, and where they were when they said them.
     Say(String, Option<crate::place::Focus>),
-    /// The Principal asks chat to tell the user something.
-    Stimulus(Stimulus),
+    /// The Principal asks chat to tell the user something; kept on disk until it is told.
+    Stimulus(Waiting),
     Reset,
     Context(Box<Message>),
 }
@@ -180,6 +182,13 @@ impl ChatHandle {
     pub fn abort(&self) -> bool {
         self.live.abort();
         self.pool.cancel_all()
+    }
+
+    /// The conversation is closing: stop as `abort` does, but leave what the Principal asked chat
+    /// to tell, the one being phrased included, for the next start (decision D133).
+    pub fn close(&self) {
+        self.live.close();
+        self.pool.cancel_all();
     }
 
     /// Whether chat is answering the user now (a stimulus being phrased is not counted).
@@ -345,15 +354,23 @@ pub fn start(
     let (inputs, mut inbox) = mpsc::unbounded_channel();
     let (out, events) = mpsc::unbounded_channel();
     let principal_api = principal_config.model.api;
+    let stimuli = Stimuli::new(&paths, scrubber.clone());
+    // What an earlier run of chat was asked to tell and did not get to (decision D133).
+    let left = stimuli.left();
     let principal = crate::principal::start(crate::principal::PrincipalParts {
         config: principal_config,
         live: Some(principal_live),
         store_tools,
         pool: pool.clone(),
         stimulate: {
-            let inputs = inputs.clone();
+            let (inputs, stimuli, inspector) = (inputs.clone(), stimuli.clone(), inspector.clone());
             Arc::new(move |stimulus| {
-                let _ = inputs.send(ChatInput::Stimulus(stimulus));
+                // On disk before it is handed on, so a stop right after loses nothing.
+                let (waiting, kept) = stimuli.keep(stimulus);
+                if let Err(error) = kept {
+                    inspector.record(CHAT_MODULE, serde_json::json!({ "stimulusNotKept": error.to_string() }));
+                }
+                let _ = inputs.send(ChatInput::Stimulus(waiting));
             })
         },
         reviewed: {
@@ -477,11 +494,12 @@ pub fn start(
         models,
         lookup_tools,
         pending_lookup: None,
+        stimuli,
     };
     tokio::spawn(async move {
         // What the user sent and no turn has taken yet, and stimuli a message stopped.
         let mut pending: VecDeque<ChatInput> = VecDeque::new();
-        let mut deferred: VecDeque<Stimulus> = VecDeque::new();
+        let mut deferred: VecDeque<Waiting> = left.into();
         let mut open = true;
         loop {
             // The user first, whatever else waits.
@@ -515,7 +533,7 @@ pub fn start(
                             }
                             let superseded =
                                 pending.iter().any(|input| matches!(input, ChatInput::Say(..) | ChatInput::Reset));
-                            let aborted = module.live.stopped() == Some(Stop::Abort);
+                            let aborted = matches!(module.live.stopped(), Some(Stop::Abort | Stop::Closed));
                             if superseded || aborted {
                                 module.live.finish();
                                 if aborted && !superseded {
@@ -555,11 +573,28 @@ pub fn start(
                 }
                 None => None,
             });
-            if let Some(stimulus) = stimulus {
-                if let Some(again) =
-                    convey_unseen(&mut module, &mut agent, stimulus, &mut inbox, &mut pending, &mut open).await
-                {
-                    deferred.push_front(again);
+            if let Some(waiting) = stimulus {
+                // Nobody hears it any more: it stays on disk for the next start.
+                if module.live.closing() || module.out.is_closed() {
+                    break;
+                }
+                let stimulus = waiting.stimulus.clone();
+                let ended = convey_unseen(&mut module, &mut agent, stimulus, &mut inbox, &mut pending, &mut open).await;
+                match ended {
+                    Conveyed::Again => deferred.push_front(waiting),
+                    Conveyed::Left => break,
+                    Conveyed::Told => module.told(&waiting),
+                    Conveyed::Quiet(cause) => {
+                        module.told(&waiting);
+                        while let Ok(input) = inbox.try_recv() {
+                            pending.push_back(input);
+                        }
+                        // What waits settles the conversation itself when it is through.
+                        let more = pending.iter().any(|i| matches!(i, ChatInput::Say(..) | ChatInput::Stimulus(_)));
+                        if deferred.is_empty() && !more {
+                            module.settle_quietly(cause);
+                        }
+                    }
                 }
                 continue;
             }
@@ -576,7 +611,8 @@ pub fn start(
 }
 
 /// Phrase a stimulus for the user, watching for them meanwhile. A message from them stops the
-/// turn: the stimulus is handed back (Some) to be phrased after the user has been answered.
+/// turn, to be phrased again after the user has been answered; the hub letting go of the
+/// conversation stops it too, and leaves it for the next start (decision D133).
 async fn convey_unseen(
     module: &mut Module,
     agent: &mut Agent,
@@ -584,17 +620,20 @@ async fn convey_unseen(
     inbox: &mut mpsc::UnboundedReceiver<ChatInput>,
     pending: &mut VecDeque<ChatInput>,
     open: &mut bool,
-) -> Option<Stimulus> {
-    let (live, abort) = (module.live.clone(), agent.handle());
-    live.begin_convey();
+) -> Conveyed {
+    let (live, abort, out) = (module.live.clone(), agent.handle(), module.out.clone());
+    if !live.begin_convey() {
+        return Conveyed::Left;
+    }
     let turn = module.convey(agent, stimulus);
     tokio::pin!(turn);
     loop {
         tokio::select! {
-            again = &mut turn => {
+            ended = &mut turn => {
                 live.finish();
-                return again;
+                return ended;
             }
+            _ = out.closed(), if !live.closing() => live.close(),
             input = inbox.recv(), if *open => match input {
                 Some(input) => {
                     if matches!(input, ChatInput::Say(..)) && live.stop_unseen() {
@@ -679,4 +718,15 @@ struct Module {
     lookup_tools: Vec<Arc<dyn Tool>>,
     /// The lookup the last reply promised, run next.
     pending_lookup: Option<LookupRequest>,
+    /// What chat was asked to tell and has not yet (decision D133).
+    stimuli: Stimuli,
+}
+
+impl Module {
+    /// `waiting` needs no telling any more.
+    fn told(&self, waiting: &Waiting) {
+        if let Err(error) = self.stimuli.told(&waiting.id) {
+            self.inspector.record(CHAT_MODULE, serde_json::json!({ "stimulusNotCleared": error.to_string() }));
+        }
+    }
 }

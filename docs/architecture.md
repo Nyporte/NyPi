@@ -89,7 +89,7 @@ Notable module folders:
 | `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `worker_only.rs` (the worker alone), `three_planes.rs` (chat, the Principal, and the workers); `rpc.rs` is its stdio |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, the hub's service and what stops with it), `network.rs` (how machines and browsers reach the hub: the direct listeners and addresses, mDNS, the entry, browsers' requests; one task the service drops, decision D130), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `entry.rs` (the hub at the relay), `handover.rs` (a move), `peer.rs`, `heartbeat.rs`; the tests in `tests.rs`, `network_tests.rs`, `handover_tests.rs` |
 | `nypi-hub/src/nodes/` | The register of nodes (§4.9, decision D130): `mod.rs` (what is known of each device, which link each is on, `DeviceLookup`), `link.rs` (one node's link from its hello to its end, the node socket), `routing.rs` (calls, cancels, questions, and updates over the device's current link; a device by its name), `acp.rs` (ACP sessions and their Fabric requests), `tests/` |
-| `nypi-mesh/src/` | The mesh (§4.9, decision D130): `instance.rs` (what this machine is), `pairing.rs` (the register of peers, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`), `state.rs` and `standby.rs` (the hub's state, copied and moved), `owner_socket.rs` (the owner-only sockets in `run/`), `settings.rs` (`MeshSettings`); `nypi-hub/src/mesh.rs` hands it what it uses of the settings |
+| `nypi-mesh/src/` | The mesh (§4.9, decision D130): `instance.rs` (what this machine is), `pairing.rs` (the register of peers, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `epoch.rs` (proof of the hub's epoch, decision D133), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`), `state.rs` and `standby.rs` (the hub's state, copied and moved), `owner_socket.rs` (the owner-only sockets in `run/`), `settings.rs` (`MeshSettings`); `nypi-hub/src/mesh.rs` hands it what it uses of the settings |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
 | `nypi-board/src/` | The board service (decision D122): `lib.rs` (the service, `Host`; `host` and `Hosted`, the board inside the hub on a runtime of its own, decision D127; `run`, the board on its own with no hub), `hub.rs` (the live picture, from the desk's reports), `web.rs` (the API and the live stream), `feed.rs` (the traces that changed), `planes.rs`, `records.rs`, `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `topology.rs` (the System map), `public.rs` (browsers through the entry) |
 | `nypi-core/src/` (board) | `board_link.rs` (the home's `Desk` and each runtime's `BoardLink`, `PlaneReporter`, `RunControl`, `committed`; decision D127), `flight.rs` (`FlightTracker`, the one reading of what a turn, an activation, or a task's run wrote, with its `FlightMeta`) |
@@ -231,7 +231,16 @@ Tools return errors as results the model reads; nothing a model sends can panic 
 ### 3.4 Coding layer (`nypi-core`)
 
 - **Device tools**: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, with Pi's limits (2,000 lines or 50 KB;
-  `bash` keeps the tail and spills the full output to a temp file, kills the process group on abort). Paths resolve as
+  `bash` keeps the tail and spills the full output to a temp file, kills the process group on abort). They hold a
+  bounded amount of memory whatever they are pointed at (decision D133, `tools/files.rs`, `tools/output_log.rs`):
+  only regular files are opened, told by the handle that was opened and never waited on (a pipe or a device is an
+  error); `read` streams to the lines it was asked for and takes an image up to 10 MB, `edit` a file up to 10 MB,
+  and `grep` passes over files past 64 MB and says so. `write` and `edit` write a draft beside the file and rename it,
+  keeping its permissions; where a rename would lose the file's other names, owner, or attributes they change it in
+  place. `bash` keeps the last 200 KB in memory and at most 64 MB in the temp file; it ends when its command does, its
+  output read until it has been quiet for 100 ms or a second has passed, so a background process holding the pipe
+  keeps no call waiting (its later writes to that output fail, and the result says to redirect them to a file); a call
+  that is dropped kills its process group. Paths resolve as
   in Pi (decision D51): Unicode space variants become spaces and a leading `@` is dropped; when nothing is at the
   path, `read` also tries the forms macOS stores names in (a narrow no-break space before AM/PM, decomposed accents,
   a curly apostrophe). `edit` accepts its edits sent as a JSON string. These tools belong to a device and are called
@@ -266,23 +275,29 @@ Tools return errors as results the model reads; nothing a model sends can panic 
 - **Project trust** (decision D61, `trust.rs`, from Pi's `trust-manager.ts`). A folder's own configuration
   (`.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can add programs as tools and start
   MCP servers, so it is read only from a folder the user trusts. Even then its `.nypi/settings.json` sets only what
-  `PROJECT_SETTINGS` (`config.rs`, decision D125) names, an allowlist, so a setting added later stays the user's until it
-  is put there: the model and thinking level (`defaultModel`, `defaultThinking`, `enabledModels`), how a run goes
+  `PROJECT_SETTINGS` (`config.rs`, decision D125) names, an allowlist, so a setting added later stays the user's until
+  it is put there: the model and thinking level (`defaultModel`, `defaultThinking`, `enabledModels`), how a run goes
   (`compaction`, `retry`, `steeringMode`, `followUpMode`, `maxContinuations`, `stuckMinutes`, `enforceStatusLine`),
-  text for the agent (`skillPaths`, `appendSystemPrompt`), the programs the folder adds (`commandTools`, `mcpServers`),
-  more approval questions (`approval.tools` and `approval.commands`, added to the user's lists, never in their place),
-  and the task pool's shape (`tasks.maxConcurrent`, `maxReviewRounds`, `requireReport`, `batchHoldSeconds`). A command
-  tool or MCP server with a name the user's settings already define, or one whose `env` or `headers` name `${NAME}`
-  (which would be filled with one of the user's secrets), is left out. Everything else (the sandbox, approvals and the
-  reviewer, trusted credentials, env files, memory and notice endpoints, the hub, the relay, the board, channels,
-  updates, the entry, the task runner and coding agents, the planes) comes from the user's own settings only; what a
-  folder tried to set is named in one warning when the runtime starts (`Settings::ignored_project`).
-  `USER_ONLY_SETTINGS` lists what must never join the allowlist (`approval.mode`, the reviewer's limits, `tasks.agy`,
-  `tasks.acpAgents`, `tasks.fabric`, and the rest), and a test keeps the two apart. `~/.nypi/trust.json` maps
-  canonical paths to true or false; the nearest ancestor with a decision wins. A terminal asks once at startup; every
-  other way of starting leaves the configuration out with a warning naming what was left out. `nypi trust` shows and
-  changes it (`yes`, `parent`, `no`, `forget`). A folder's trust, skills, and specialists are read again before each
-  run of an open conversation; its other settings when the conversation opens again.
+  text for the agent (`skillPaths`, `appendSystemPrompt`), the programs the folder adds (`commandTools`,
+  `mcpServers`), more approval questions (`approval.tools` and `approval.commands`, added to the user's lists, never
+  in their place), and the task pool's shape (`tasks.maxConcurrent`, `maxReviewRounds`, `requireReport`,
+  `batchHoldSeconds`). A command tool or MCP server with a name the user's settings already define, or one whose `env`
+  or `headers` name `${NAME}` (which would be filled with one of the user's secrets), is left out. Everything else
+  (the sandbox, approvals and the reviewer, trusted credentials, env files, memory and notice endpoints, the hub, the
+  relay, the board, channels, updates, the entry, the task runner and coding agents, the planes) comes from the user's
+  own settings only; what a folder tried to set is named in one warning when the runtime starts
+  (`Settings::ignored_project`). `USER_ONLY_SETTINGS` lists what must never join the allowlist (`approval.mode`, the
+  reviewer's limits, `tasks.agy`, `tasks.acpAgents`, `tasks.fabric`, and the rest), and a test keeps the two apart.
+  `~/.nypi/trust.json` maps canonical paths to true, false, or `{trusted, settingsSha256}`; the nearest ancestor with
+  a decision wins. The programs a folder's settings file names (`commandTools`, `mcpServers`) ask for more (decision
+  D133): they start only when the user said yes to exactly that folder while the file was exactly what it is now. A
+  yes pins the file's SHA-256; the file is read once, and the bytes that were shown, compared, and parsed are the same
+  bytes (`ProjectFile`). A folder trusted through one above it, one trusted before D133, and one whose file changed (a
+  `git pull`) keep everything else and leave their programs out, named in a warning that says to run `nypi trust yes`
+  there (`Settings::unpinned_project`). The pin is of `settings.json`, not of the scripts it names. A terminal asks
+  once at startup; every other way of starting leaves the configuration out with a warning naming what was left out.
+  `nypi trust` shows and changes it (`yes`, `parent`, `no`, `forget`). A folder's trust, skills, and specialists are
+  read again before each run of an open conversation; its other settings when the conversation opens again.
 - **Command tools**: `commandTools` declares external programs as tools (`tools/command.rs`): a description, a JSON
   Schema, and an argv template where `{name}` takes argument `name`, with no shell, so an argument cannot start a
   second command. They share `bash`'s process handling and its sandbox, and are this computer's node's (§3.7): made
@@ -331,13 +346,13 @@ without touching it.
 and the sandbox:
 
 - may not be written: NyPi's home (`~/.nypi`: audit log, ledger, outbox, prompts, settings, trust store, vault,
-  specialists, the supervisor's binary, ...), any `.nypi` folder under the user's home (in any letter case), the
-  user's own skill folders (`~/.agents/skills`, `~/.pi/agent/skills`), and the user's service folders on both
-  systems (decision D99): `~/Library/LaunchAgents` and `~/.config/systemd/user`, with the supervisor's own plist and
-  unit in them, so no tool plants a service that would run outside the sandbox at the next login (they may be read; on
-  Linux the unit folder is made when missing, since bubblewrap keeps only what exists read-only); and NyPi.app
-  (decision D103): `/Applications/NyPi.app`, `~/Applications/NyPi.app`, and the bundle the running `nypi` is in,
-  whose `nypi` the supervisor runs outside every sandbox;
+  specialists, the supervisor's binary, ...), any `.nypi` folder on any disk (in any letter case; before decision D133
+  only those under the user's home), the user's own skill folders (`~/.agents/skills`, `~/.pi/agent/skills`), and the
+  user's service folders on both systems (decision D99): `~/Library/LaunchAgents` and `~/.config/systemd/user`, with
+  the supervisor's own plist and unit in them, so no tool plants a service that would run outside the sandbox at the
+  next login (they may be read; on Linux the unit folder is made when missing, since bubblewrap keeps only what exists
+  read-only); and NyPi.app (decision D103): `/Applications/NyPi.app`, `~/Applications/NyPi.app`, and the bundle the
+  running `nypi` is in, whose `nypi` the supervisor runs outside every sandbox;
 - may not be read either: `auth.json`, the env files, `run/` (tokens and sockets), `secrets.enc`, `secrets.key`, the
   machine keys (`hub-id.key`, `device-id.key`, and a D80 `interface-id.key` until it is forgotten), unused invite
   codes, join requests, a standby copy of the hub's state (`standby/`), a hub's state set aside (`diverged/`), and env
@@ -357,21 +372,25 @@ and an `Alert` the user sees (principle A3).
   `cwd` are resolved as the tool resolves them and then followed as the kernel does (`real_path`: component by
   component, symlinks replaced by their targets, `..` applied to the folder reached), so a dangling link, a leading
   space, or a curly apostrophe names the file it reaches. `grep` also passes over key files in a folder it searches.
-- *The file tools check again where they open.* `read`, `write`, and `edit` run in the harness's process, so each
-  holds `Protected` itself, resolves its path once, and opens the resolved path: a link made meanwhile by a parallel
-  `bash` call does not change which file is reached. A node on another device runs the same tools.
+- *The file tools check again where they open.* `read`, `write`, `edit`, `ls`, and `find` (the last two since decision
+  D133, with a stop heard between entries, and `find` never going into a folder of keys) run in the harness's process,
+  so each holds `Protected` itself, resolves its path once, and opens the resolved path: a link made meanwhile by a
+  parallel `bash` call does not change which file is reached. A node on another device runs the same tools.
 
 **Tool sandbox** (`sandbox.rs`). A shell can spell a path endlessly, so every subprocess the agent can start (`bash`,
-command tools, a schedule's command condition) goes through `Sandbox::command`, where the operating system judges the
-file a call really reaches:
+command tools, a schedule's command condition, a stdio MCP server) goes through `Sandbox::command`, where the
+operating system judges the file a call really reaches:
 
 - *macOS*: `sandbox-exec` with a Seatbelt profile that allows everything except the writes and reads `Protected`
   forbids, and connecting to any socket in `run/`.
 - *Linux* (decision D76): `bwrap` (bubblewrap), when installed and the kernel allows unprivileged namespaces (probed
-  once): the system as it is, with NyPi's home, the skill folders, the protected files, and the `.nypi` folders at and
-  above the working folder mounted read-only, and the secrets and run folder masked. Bubblewrap covers only what
-  exists when a command starts, so on Linux the guard also reads a command's text (`Sandbox::judges_every_path` is
-  true for Seatbelt only). Not yet run on a real Linux kernel here.
+  once): the system as it is, with NyPi's home, the skill folders, the protected files, and the `.nypi` folders at,
+  above, and just below the working folder and in every trusted folder mounted read-only (real paths, decision D133),
+  and the secrets and run folder masked. The program has a session of its own (`--new-session`), so it cannot type
+  into NyPi's terminal, and `sandbox::kill_group` ends that session's group too. Bubblewrap covers only what exists
+  when a command starts: a trusted folder with no `.nypi` yet gets an empty read-only one, and on Linux the guard
+  also reads a command's text (`Sandbox::judges_every_path` is true for Seatbelt only). Not yet run on a real
+  Linux kernel here.
 - *Without a sandbox* (another system, or NyPi already inside one) the guard refuses a `bash` command that names
   NyPi's home or a `.nypi` folder beside anything that writes, and a warning says so at startup. `"sandbox": "off"`
   turns it off.
@@ -383,7 +402,9 @@ file a call really reaches:
   Bedrock's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_BEARER_TOKEN_BEDROCK`; the same
   list is what `LocalHarnessHost::own_keys` keeps from a coding agent). Ordinary variables are untouched. What a subprocess should have is named:
   `sandbox.allowEnv`, a coding agent's `passEnv`, an MCP server's or command tool's `env`.
-- Not sandboxed: MCP servers (programs the user configured). They start with the clean environment.
+- *MCP servers* (decision D133). A stdio server runs inside the same sandbox whoever configured it: its network and its
+  own files are untouched, and it writes nothing of NyPi's, reads none of its keys, and reaches none of its sockets.
+  A server that starts a macOS sandbox of its own may fail there; the only way out is `"sandbox": "off"`.
 
 **Approvals.** After the guard, a policy decides which calls need the user's yes. A match is a question, not a
 refusal, so it covers routine but consequential actions: `git push`, history-discarding git commands, `sudo`,
@@ -508,10 +529,13 @@ delegation, the self-prompt, the vault, MCP tools) stay with the runtime.
   gives the node, the folder, and the `CallTarget` a harness for a run's focus runs at, and this computer's node hosts
   harnesses as `nypi node` does elsewhere.
 - **Judged for where it goes.** The Inspector asks the place where a call would be carried out (`Place::judged`) and
-  judges it with a guard and approval policy seated there, made once per target: the target folder for relative
-  paths, and for a device its home and sensitive files, without following paths on this computer's disk. `on_device`
-  is judged as the call it carries. The node then applies its own rules too, and an approval question names the
-  device.
+  judges it with a guard and approval policy seated there, made once per target: the target folder for relative paths,
+  and for a device its home and sensitive files, without following paths on this computer's disk. `on_device` is
+  judged as the call it carries. One function reads where a call goes and what it carries, `Place::resolve` (decision
+  D133): the judging, a routed tool, and `on_device` all take the device, the folder, the tool's trimmed name, and its
+  arguments from it, so no spelling (`" bash "`) is judged as one call and carried out as another, through the fabric
+  too; `approval.tools` matches the outer name and the inner one, the approval modes and the guard the inner. The node
+  then applies its own rules too, and an approval question names the device.
 - **A device's folder speaks for itself.** For a run focused on a device, the hub asks its node
   (`ToNode::ReadPlaceContext`) and gets `PlaceContext { context_files, trusted_settings, skills, specialists }`:
   the context files on the way down to the folder always, and the rest only where the folder is trusted on that
@@ -828,6 +852,13 @@ user, live and, when nobody is attached, through the outbox and channels. It run
   (the TUI removes its bubble, Telegram deletes its message, the board drops the flight) and phrased again after the
   user is answered. A stimulus turn is marked on its `chat_settled` record and is told as a notice to a user who is not
   there.
+- **A stimulus is told, or waits** (decision D133, `chat/stimuli.rs`). It is written to `chat/stimuli.json`, scrubbed
+  and owner-only, before it waits in memory, and taken out once the user was told, chat answered `SKIP`, or the user
+  stopped it; a hub that stops, crashes, or moves in between tells it at its next start: again at worst, never lost. A
+  phrasing that fails or says nothing, and a `SKIP` of what the user has to hear (a question, or an unreviewed task's
+  answer), is told in the Principal's own words, as a reply like any other, with a warning when the model failed. One
+  that ends with no words settles with an empty reply, so `nypi send` and Telegram do not wait for one that never
+  comes. A thread that ends closes chat (`ChatHandle::close`), which leaves what was not told on disk.
 - **History.** Chat's side of the conversation is kept in `~/.nypi/chat/<worker session>.json`, written whole after
   every turn (bounded by `chat.historyMessages`, 80) and read when the conversation opens again (decision D75). Past
   the bound it is cut at once to two thirds of it, at a user message (decision D113): the start then stays the same
@@ -1237,20 +1268,21 @@ fold in memory and at each read takes in only the complete lines appended since 
 folds is its state type's (`LogFold`, decision D126), so two handles on one log cannot fold it two ways, and a log
 whose meaning is its lines folds to `Records<T>`, a snapshot readers share that is copied only when a line comes while
 one is held (chat's turns, the decisions, the activation index, the idle passes; `DecisionJournal::last_seq` copies
-nothing). Lines are cut at newlines before they are decoded, so bytes torn inside a character cost only their own
-line (the hot logs read whole as UTF-8 lost everything before D126; an activation's own story is read the same lossy
-way). A fold follows the file, not the process's own writes, so another process may append too; it starts over when
-the file is not the one it was reading, told by `Position` (the offset, the inode, and the last 64 bytes taken in),
-which the read model's audit caches and the board's audit tail use too. Folds are shared per file within a process,
-keyed by the file's canonical path. Every append to a file takes that file's write lock, one per file for the whole
-process (`write_lock`, through `SharedByKey`, so it goes with its last holder): stores are made where they are used,
-so the locks each instance held excluded nothing. A change decided from what the log holds (the decision journal's
-next number, an asset upsert that must see the record it changes) reads and appends under the lock
-(`Folded::append_with`). Files written whole (settings, trust, the register of devices, chat's history, the
-Principal's status) go through `atomic.rs`: a draft named for the process and the write, synced, then renamed; one read
-and written back (`settings.json`, `trust.json`) does so under the same lock (`atomic::update`). A node, which depends
-on no store, writes its own whole files the same way (`identity::write_private`). Measured: a 16,400-event ledger
-reads in 23 ms the first time and 9 microseconds after.
+nothing). Lines are cut at newlines before they are decoded, so bytes torn inside a character cost only their own line
+(the hot logs read whole as UTF-8 lost everything before D126; an activation's own story is read the same lossy way).
+A fold follows the file, not the process's own writes, so another process may append too; it starts over when the file
+is not the one it was reading, told by `Position` (the offset, the inode, and the last 64 bytes taken in), which the
+read model's audit caches and the board's audit tail use too. Folds are shared per file within a process, keyed by the
+file's canonical path. Every append to a file takes that file's write lock, one per file for the whole process
+(`write_lock`, through `SharedByKey`, so it goes with its last holder): stores are made where they are used, so the
+locks each instance held excluded nothing. A change decided from what the log holds (the decision journal's next
+number, an asset upsert that must see the record it changes) reads and appends under the lock (`Folded::append_with`).
+Files written whole (settings, trust, the register of devices, chat's history, the Principal's status) go through
+`atomic.rs`: a draft named for the process and the write, synced, then renamed; one read and written back
+(`settings.json`, `trust.json`) does so under the same lock (`atomic::update`). Everything the vault makes in NyPi's
+home is the user's alone (decision D133): files 0600, folders 0700, and an older home's own folder set so at start
+(`Paths::secure_home`). A node, which depends on no store, writes its own whole files the same way
+(`identity::write_private`). Measured: a 16,400-event ledger reads in 23 ms the first time and 9 microseconds after.
 
 **Episodic memory** (`episodic.rs`, used as `nypi_core::memory`; decisions D30, D31, D33).
 `~/.nypi/memory/memories.jsonl` holds `added`, `updated`, `recalled`, and `forgotten` events; a memory is `{id, text,
@@ -1363,17 +1395,22 @@ secret and any secret reference that is not a handle.
 each sealed with ChaCha20-Poly1305 (`ring`) under a random 96-bit nonce, the handle bound into the seal, the file
 written whole with mode 0600. The master key is kept apart: in the login keychain on a Mac with the default home
 (`sh.nypi.secrets`, written through `security -i` so it is never an argument), otherwise in the user-only
-`secrets.key`. Neither file is readable by any tool. The user manages it: `nypi secrets set <scope>/<name>` (typed
-unseen or piped), `list` (handles and times), `rm`.
+`secrets.key`. Only storing a first secret makes a master key (decision D133): finding one never does. The keychain's
+answer is found, missing, or unavailable (locked, denied, no answer), and only missing means there is none: an
+unavailable keychain is an error that says how to unlock it, and a store that holds secrets whose key is gone is an
+error too, never given a new key that would orphan them. A move and a standby copy keep to the same rule. Neither file
+is readable by any tool. The user manages it: `nypi secrets set <scope>/<name>` (typed unseen or piped), `list`
+(handles and times), `rm`.
 
 - **Brokered use** (`tools/http_request.rs`). `http_request` takes `auth` as `{type: bearer, cred}`, `{type: header,
   name, cred}`, or `{type: basic, username, passwordCred}`. The Inspector asks before a credential is used unless
   `approval.trustedCredentials` trusts that scope for the host. The harness opens the secret, sets the header, and
-  passes everything that comes back through `SecretScrubber`, which replaces every stored value, raw or base64, and
-  the `user:password` form, with `[REDACTED:cred://scope/name]` before it becomes a tool result, session entry, or
-  audit record. Redirects are not followed; a secret typed into a header by hand is refused, and so is a raw secret
-  in the URL or the body (decision D125): a credential is named by its handle in `auth`. A response to a request
-  without `auth` is scrubbed the same way.
+  passes everything that comes back through `SecretScrubber`, which replaces every stored value, raw, base64,
+  JSON-escaped, or percent-encoded, and the `user:password` form (one pass over the text, the longest match first, its
+  own markers never scrubbed again; decision D133), with `[REDACTED:cred://scope/name]` before it becomes a tool
+  result, session entry, or audit record. Redirects are not followed; a secret typed into a header by hand is refused,
+  and so is a raw secret in the URL or the body (decision D125): a credential is named by its handle in `auth`. A
+  response to a request without `auth` is scrubbed the same way.
 - **Where scrubbing is enforced** (decision D125). Not by each tool alone, but where everything passes: the
   Inspector's observer (`ToolObserver::finished`), the first of every run, scrubs each tool result (its text and its
   `details`) before the model, the session, the audit log, the ledger's or the citations' observer, or a front end
@@ -1389,7 +1426,10 @@ unseen or piped), `list` (handles and times), `rm`.
   there is none), so a secret added to a running hub is scrubbed from the next line written. A process holds one per
   home, taken from `shared::live_scrubber(home)` (keyed by the home's real path) and let go with its last holder
   (decision D124); nothing outside `nypi-vault` makes its own. A store that cannot be opened or read is not taken as
-  empty (decision D131): the scrubber keeps the last good one and tries again after five seconds.
+  empty (decision D131): the scrubber keeps the last good one and tries again after five seconds. Nor is one whose
+  entries do not open (decision D133): when none opens it is an error, and when some do not, what the scrubber knew of
+  them is kept. What is written beside the logs is scrubbed the same way since D133: a task's brief, a portrait pass,
+  a reflection, a specialist's experience, chat's history, and the output of the user's own `!command`.
 - Other credentials: the Telegram bot token can be a handle (§4.8); the webhook's secret is one.
 
 <a id="task-ledger-and-watchdog"></a>
@@ -1514,26 +1554,29 @@ user-only Unix socket, speaking the RPC protocol of §3.8 to any number of clien
 command stream, and every record goes to every client, so a client that leaves stops nothing. A client is greeted with
 `daemon_hello` and shown the approvals still waiting. At start it resumes what its last process left, runs the
 channels (§4.8), the scheduler and watchdog rounds, the register of nodes on `run/nodes.sock`, and machines' links
-directly on `hub.listen` and through the relay at the entry (§4.9), and writes `run/hub.json` (pid, start, beat, clients, busy) every 15 s.
-What the service starts ends with it, whether it is stopped or handed over (decision D130): the channels stop on a
-token of the service's own, since a move does not cancel the hub's shutdown; an interface's connection and a node's on
-`run/nodes.sock` are held by the task that took them; the machines' side (the listeners, the direct addresses, mDNS,
-the registration at the entry) is one task dropped whole, and a link's writer and the registration's pings end with
-what they serve. Only the links machines already have stay the hub's to close (`LivePeers`): a move's own link must
-outlive the service; every other machine link the service took ends with it, so none keeps the conversation alive,
-and `run/links.json` is written whole under its lock. A normal stop halts the conversation's thread and the jobs as
-a handover does, and the thread first stops the user's running shell command, so its end never waits on one
-(decision D132). A command expanded from `/skill:` or `/mcp:` runs at the focus of the message that named it, behind
-either kind of planes; an idle activation the Principal no longer holds is let go after a minute, so idle passes
-never wedge on one that ended abnormally.
-The board the hub hosts is started after the hub's logging is on, so its first lines reach `logs/hub.log`.
-Every long-lived process says what it is in `run/` the same way (`nypi_vault::process_status::ProcessStatus`, decision D126): a
-JSON record with its `pid`, when it `started`, and fields of its own, written whole through a draft of its own and
-renamed, readable by the user alone; a process changes its record in memory and writes it, never reading the file
-back. The hub (`hub.json`, with its `beat`), the supervisor (`supervisor.json`, with its `lastRound`), the board
-(`board.json`), a node (`node.json`), and the relay (`relay.json`) write theirs; NyPi.app writes `app.json`, which the
-hub and the updater read as `AppStatus`. `nypi send <text>`
-gives one message; `nypi attach` is a conversation (`/approve`, `/deny`, `/abort`); neither holds a runtime.
+directly on `hub.listen` and through the relay at the entry (§4.9), and writes `run/hub.json` (pid, start, beat,
+clients, busy) every 15 s. What the service starts ends with it, whether it is stopped or handed over (decision D130):
+the channels stop on a token of the service's own, since a move does not cancel the hub's shutdown; an interface's
+connection and a node's on `run/nodes.sock` are held by the task that took them; the machines' side (the listeners,
+the direct addresses, mDNS, the registration at the entry) is one task dropped whole, and a link's writer and the
+registration's pings end with what they serve. Only the links machines already have stay the hub's to close
+(`LivePeers`): a move's own link must outlive the service; every other machine link the service took ends with it, so
+none keeps the conversation alive, and `run/links.json` is written whole under its lock. A normal stop halts the
+conversation's thread and the jobs as a handover does, and the thread first stops the user's running shell command, so
+its end never waits on one (decision D132). A command expanded from `/skill:` or `/mcp:` runs at the focus of the
+message that named it, behind either kind of planes; an idle activation the Principal no longer holds is let go after
+a minute, so idle passes never wedge on one that ended abnormally. The board the hub hosts is started after the hub's
+logging is on, so its first lines reach `logs/hub.log`. Every long-lived process says what it is in `run/` the same
+way (`nypi_vault::process_status::ProcessStatus`, decision D126): a JSON record with its `pid`, when it `started`, and
+fields of its own, written whole through a draft of its own and renamed, readable by the user alone; a process changes
+its record in memory and writes it, never reading the file back. A pid alone names no process: after a crash or a
+reboot another program may have it. Each record is written with when the system says its process began
+(`processStart`), and a record is of a running process, and is signalled, only while the process with that pid began
+then and is this user's (decision D133, `process_status::Process`); one without it (an older NyPi's, or NyPi.app's)
+only while that pid is a NyPi program's. The hub (`hub.json`, with its `beat`), the supervisor (`supervisor.json`,
+with its `lastRound`), the board (`board.json`), a node (`node.json`), and the relay (`relay.json`) write theirs;
+NyPi.app writes `app.json`, which the hub and the updater read as `AppStatus`. `nypi send <text>` gives one message;
+`nypi attach` is a conversation (`/approve`, `/deny`, `/abort`); neither holds a runtime.
 
 Whoever can connect speaks as the user, so the agent's tools must not: the sandbox denies connecting to any socket in
 `run/`, the guard refuses `nypi send` and `nypi attach`, and the hub traces each peer's process tree and turns
@@ -1575,48 +1618,52 @@ while its run is stuck is not restarted (the stuck-run rule of §3.6 ends such a
 
 **Updates** (decision D98; `nypi-cli/src/release.rs` for the manifest, its signature, and versions, there since
 decision D126 because only the program updates itself; `nypi-cli/src/update.rs` for the rest; the default repository
-is `UpdateSettings::default_repo`, with the setting). Each release of the public repository (`update.repo`, by default the
-`repository` of `Cargo.toml`) carries `nypi-<version>-<target>.tar.gz` per target, `SHA256SUMS`, `manifest.json` (the
-version, its tag, and each archive's file, size, and SHA-256), and `manifest.json.sig`, an Ed25519 signature over the
-manifest's exact bytes. They are fetched from the release download URLs (no API, no token), over HTTPS only. The
+is `UpdateSettings::default_repo`, with the setting). Each release of the public repository (`update.repo`, by default
+the `repository` of `Cargo.toml`) carries `nypi-<version>-<target>.tar.gz` per target, `SHA256SUMS`, `manifest.json`
+(the version, its tag, and each archive's file, size, and SHA-256), and `manifest.json.sig`, an Ed25519 signature over
+the manifest's exact bytes. They are fetched from the release download URLs (no API, no token), over HTTPS only. The
 release key's public half is built in (`release_public_key()`: `NYPI_RELEASE_PUBKEY` at build time, else
 `DEFAULT_RELEASE_PUBLIC_KEY`, where the maintainer pastes it so a build from source checks official releases with no
-environment; a build without either takes a release only by hand, with `--allow-unsigned`, which `--check` takes
-too). `nypi update` checks the signature before anything else,
-compares versions (`major.minor.patch` and a pre-release, ordered as SemVer 2.0.0 §11: `rc.10` after `rc.2`; an
-older one only when `--version` names it), downloads the
-archive for this build's target (`NYPI_TARGET`, from `build.rs`) to `~/.nypi/bin/.staging/` while hashing it, refuses
-it unless its size and SHA-256 are the signed ones, unpacks only its `nypi` (an archive with a path that leaves it or
-a link is refused whole), runs it with `--version` (five seconds, and it must say `nypi <version>`), copies the
-installed binary to `nypi.prev`, writes `run/update-pending.json`, renames the new binary over `~/.nypi/bin/nypi`,
-and restarts the supervisor (`launchctl kickstart -k`, `systemctl --user restart`). Each step that changes the
-installation is a rename, and nothing changes until every check has passed. While an update is pending, the
+environment; a build without either takes a release only by hand, with `--allow-unsigned`, which `--check` takes too).
+`nypi update` checks the signature before anything else, compares versions (`major.minor.patch` and a pre-release,
+ordered as SemVer 2.0.0 §11: `rc.10` after `rc.2`; an older one only when `--version` names it on this machine: a
+background update and one another machine carries here are always newer, and a manifest is of the version that was
+asked for, since an older release's is as validly signed; decision D133), downloads the archive for this build's
+target (`NYPI_TARGET`, from `build.rs`) to `~/.nypi/bin/.staging/` while hashing it, refuses it unless its size and
+SHA-256 are the signed ones, unpacks only its `nypi` (an archive with a path that leaves it or a link is refused
+whole, as is one over 512 MB, over 2 GB unpacked, or with more than 20,000 entries; a manifest and its signature are
+read to 1 MB; a tag or file name is one plain name; a redirect never leaves HTTPS; decision D133), runs it with
+`--version` (five seconds, and it must say `nypi <version>`), copies the installed binary to `nypi.prev`, writes
+`run/update-pending.json`, renames the new binary over `~/.nypi/bin/nypi`, and restarts the supervisor (`launchctl
+kickstart -k`, `systemctl --user restart`). Each step that changes the installation is a rename, and nothing changes
+until every check has passed. One process at a time changes what is installed (`run/update.lock`), and an update over
+one not confirmed yet leaves `nypi.prev` the last version that held (decision D133). While an update is pending, the
 supervisor's first round stops every service of the machine once (its own children and the processes an earlier
 supervisor started, by the pids their files record: a restart of the supervisor alone leaves them on the old binary)
 and starts them again on the new one, the update's clock starting then (`restarted` in the pending file, decision
 D99); every start of the supervisor itself is counted (`supervisorStarts`), and past three, with a previous binary
 there, the supervisor puts it back before anything else, tells the user, and ends, so a binary that fails before the
-rounds is rolled back too. The supervisor keeps an update once every service of the machine has been up for 30
-seconds together (`lastApplied` in
-`run/update-state.json`), and when one keeps stopping or none is up within 90 seconds it stops its services, renames
-`nypi.prev` back, blocks that version for background updates, tells the user (`Failed: update to vX did not stay
-healthy; rolled back to vY.`), and ends, so its service manager starts it again on the old binary. `nypi update
-rollback` does it by hand. In the background (`update.mode`): `notify` (the default) checks every
-`checkIntervalHours` (6), with an offset of each machine's own and the manifest's `ETag`, and tells the user once per
-version; `auto` puts a release in place only when the machine is idle (an automatic update that fails is told once
-for that version, never failed silently at every check) (no activation of the Principal active, suspended, or
-queued, read through `principal::saved_status` from a live process; no task running; no call or ACP session under
-way on its node, which lists its sessions as `acp:<id>` among what it is running) and within `autoApplyWindow`. The
-check runs beside the rounds, one at a time, and a later round takes its result, so a slow network never holds up a
-heartbeat or a stop (decision D125), and a machine that runs the relay is only told
-unless `autoRelay` is set. A fleet: `nypi update --node <name>` asks a connected node (`ToNode::Update`), which lets
-its calls end, checks the release itself against its own key, answers `updated`, and starts again; `--all` updates
-the nodes one by one, each back on the new version before the next (a node that runs the relay only with
+rounds is rolled back too. The supervisor keeps an update once every service of the machine has been up for 30 seconds
+together (`lastApplied` in `run/update-state.json`), and when one keeps stopping or none is up within 90 seconds it
+stops its services, renames `nypi.prev` back, blocks that version for background updates, tells the user (`Failed:
+update to vX did not stay healthy; rolled back to vY.`), and ends, so its service manager starts it again on the old
+binary. `nypi update rollback` does it by hand. After either, what still runs the version that went is stopped once,
+the supervisor, its services, and a running NyPi.app (`run/update-restart`, decision D133). In the background
+(`update.mode`): `notify` (the default) checks every `checkIntervalHours` (6), with an offset of each machine's own
+and the manifest's `ETag`, and tells the user once per version; `auto` puts a release in place only when the machine
+is idle (an automatic update that fails is told once for that version, never failed silently at every check) (no
+activation of the Principal active, suspended, or queued, read through `principal::saved_status` from a live process;
+no task running; no call or ACP session under way on its node, which lists its sessions as `acp:<id>` among what it is
+running) and within `autoApplyWindow`. The check runs beside the rounds, one at a time, and a later round takes its
+result, so a slow network never holds up a heartbeat or a stop (decision D125), and a machine that runs the relay is
+only told unless `autoRelay` is set. A fleet: `nypi update --node <name>` asks a connected node (`ToNode::Update`),
+which lets its calls end, checks the release itself against its own key, answers `updated`, and starts again; `--all`
+updates the nodes one by one, each back on the new version before the next (a node that runs the relay only with
 `--include-relay`), stops at the first that fails, and the hub last. Both run in the hub (a personal node's admin
 command, or the hub's own socket), never for an exec-only machine. `nypi --version` says the version, target, and
 commit (`NYPI_GIT_SHA`, which `build.rs` takes again whenever `HEAD`, the branch it names, or `packed-refs` changes);
-each node's version is in its report, `nypi devices`, and the board. The agent cannot run `nypi update` (the
-guard), and `~/.nypi/bin` is in `Protected`'s home.
+each node's version is in its report, `nypi devices`, and the board. The agent cannot run `nypi update` (the guard),
+and `~/.nypi/bin` is in `Protected`'s home.
 
 **NyPi.app's updates** (decision D103). On a Mac the release archive holds `NyPi.app/` (the Swift app as
 `Contents/MacOS/NyPiApp`, which a case-insensitive disk could not tell from `nypi`, and the Rust binary as
@@ -1760,8 +1807,11 @@ which are the hub's.
   never be touched here is refused here whatever the hub asked. A node whose settings do not read refuses to start.
 - **The call journal** (decision D74, `nypi-node/src/journal.rs`, `~/.nypi/node/journal.jsonl`). The node journals
   every call id it takes and the last word on every call until the hub acknowledges it. When a link drops, calls go on
-  for a lease (120 s) and a new link first hands over every unacknowledged result; a call asked for again under a known
-  id is answered from the journal, never run twice. The hub waits for a result across links up to the same lease,
+  for a lease (120 s) and a new link first hands over every unacknowledged result; a call asked for again under a
+  known id is answered from the journal, never run twice. What a node says is measured as the line it is sent as
+  before it is journaled (decision D133, `frame.rs`): a link drops a line over `MAX_LINE`, so a result that would not
+  fit becomes an error that does, and one an older version journaled is shortened when it is handed over. A torn last
+  line costs neither the ids before it nor the next one. The hub waits for a result across links up to the same lease,
   then answers "went away; whether it was carried out is not known".
 - **The register of nodes** (`nypi-hub/src/nodes/`: the register in `mod.rs`, one node's link in `link.rs`, what goes
   over a device's current link in `routing.rs`, ACP sessions in `acp.rs`). One link per machine name; each node is pinged every 20 s and a
@@ -1799,7 +1849,8 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   the conversation, for a personal machine only; an exec-only one is refused with the reason), `join`, `leave`, or
   `probe` (answered with the hub's epoch and closed, for anyone who completed the handshake; nothing is registered),
   and, for a personal machine only, `standby`, `move`, and `notice` (below). A hello names the epoch the machine
-  knows; one above the hub's own makes the hub step down.
+  knows and, when it has one, the hub key's proof of it (decision D133); both are read only once the machine's key is
+  known to be an admitted one, and a number with no proof moves nothing (the machine is refused, its probe answered).
   `daemon/remote.rs` is the one place this is decided, for a link that came directly or through the relay alike.
   `nypi devices remove` (or a change to the register by hand, checked every five seconds) closes the machine's open
   links at once. The hub records each link up in `run/links.json` (name, purpose, `direct` with the address it came
@@ -1850,31 +1901,31 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   and the calls under way) for `nypi status` and the supervisor, whole (decision D126): a half-written file read as no
   node once made the supervisor start a second.
 - **The relay** (decision D94, `relay.rs`, `nypi relay up|run|down`, settings `relay`, handed to it as a
-  `RelayConfig`). A plain HTTP/1.1 and WebSocket
-  server (default `127.0.0.1:7682`) meant to sit behind a Cloudflare Tunnel, Cloudflare's proxy, or a reverse proxy,
-  which serves the entry's certificate; the machine it runs on needs no public port, and its address can stay hidden.
-  `GET /_nypi/hub` is the hub's control WebSocket: the relay sends a random challenge, the hub signs it with its epoch
-  and instance id with the hub key, and the relay takes only the key `relay.hubKey` names (without one, the first hub
-  to register claims it, and the relay logs its fingerprint), then tells the hub the address it sees it come from.
-  `GET /_nypi/link` is a machine's link: the relay asks the hub over the control connection to open
-  `/_nypi/data/<id>` with a one-time token, and passes binary frames between the two unread. Both ends wrap the frames
-  in a byte stream (`ws::into_stream`) and run the same pinned TLS and purposes as a direct link inside it, so neither
-  Cloudflare nor the relay can read a link or stand in for either end; a relay that answers with a key of its own makes
-  the join codes differ. Every other path is a browser's request for the board: passed to the hub on a data connection
-  of kind `board`, one request per connection, with `Connection: close` and the browser's address in `X-NyPi-Client`,
-  the answer streamed back unbuffered, and the request forwarded in frames of at most 16 KiB (`ws::PIECE`), so a body
-  of the most the relay takes never makes a message larger than a link allows. Its WebSocket reader keeps a message
-  being put together across a ping or pong between its fragments, counts lengths without overflow, and refuses a
-  control frame that is fragmented or longer than 125 bytes (RFC 6455 §5.5). The client's address is the connection's, unless `relay.trustProxy` (default
-  true) and the connection comes from loopback, where the proxy runs (decision D99): then `relay.trustedHeader` when
-  named, else `CF-Connecting-IP`, `X-Real-IP`, or the last address of `X-Forwarded-For` (the one the proxy added, so
-  a client cannot put its own in front). Limits: `perIpPerMinute` connections (default 120),
-  `maxWaiting` connections waiting for the hub (64), a request head of 16 KiB and body of 1 MiB, and `maxKbpsPerLink`
-  each way (2048). With no hub registered it refuses links and answers browsers 503. It keeps `relay/state.json` (the
-  hub key, the epoch, and the instance registered at it; nothing secret) and takes a registration only at a higher
-  epoch, or the same one from the same instance (decision D95); one at a higher epoch closes the control connection
-  before it, and a refusal names the epoch that holds the entry. `Registered` tells the hub the relay's per-link rate. The hub keeps its control connection open
-  whenever an entry is set, reconnecting with backoff (`daemon/entry.rs`).
+  `RelayConfig`). A plain HTTP/1.1 and WebSocket server (default `127.0.0.1:7682`) meant to sit behind a Cloudflare
+  Tunnel, Cloudflare's proxy, or a reverse proxy, which serves the entry's certificate; the machine it runs on needs
+  no public port, and its address can stay hidden. `GET /_nypi/hub` is the hub's control WebSocket: the relay sends a
+  random challenge, the hub signs it with its epoch and instance id with the hub key, and the relay takes only the key
+  `relay.hubKey` names (without one, the first hub to register claims it, and the relay logs its fingerprint), then
+  tells the hub the address it sees it come from. `GET /_nypi/link` is a machine's link: the relay asks the hub over
+  the control connection to open `/_nypi/data/<id>` with a one-time token, and passes binary frames between the two
+  unread. Both ends wrap the frames in a byte stream (`ws::into_stream`) and run the same pinned TLS and purposes as a
+  direct link inside it, so neither Cloudflare nor the relay can read a link or stand in for either end; a relay that
+  answers with a key of its own makes the join codes differ. Every other path is a browser's request for the board:
+  passed to the hub on a data connection of kind `board`, one request per connection, with `Connection: close` and the
+  browser's address in `X-NyPi-Client`, the answer streamed back unbuffered, and the request forwarded in frames of at
+  most 16 KiB (`ws::PIECE`), so a body of the most the relay takes never makes a message larger than a link allows.
+  Its WebSocket reader keeps a message being put together across a ping or pong between its fragments, counts lengths
+  without overflow, and refuses a control frame that is fragmented or longer than 125 bytes (RFC 6455 §5.5). The
+  client's address is the connection's, unless `relay.trustProxy` (default true) and the connection comes from
+  loopback, where the proxy runs (decision D99): then `relay.trustedHeader` when named, else `CF-Connecting-IP`,
+  `X-Real-IP`, or the last address of `X-Forwarded-For` (the one the proxy added, so a client cannot put its own in
+  front). Limits: `perIpPerMinute` connections (default 120), `maxWaiting` connections waiting for the hub (64), a
+  request head of 16 KiB and body of 1 MiB, and `maxKbpsPerLink` each way (2048). With no hub registered it refuses
+  links and answers browsers 503. It keeps `relay/state.json` (the hub key, the epoch with the hub key's proof of it,
+  and the instance registered at it; nothing secret) and takes a registration only at a higher epoch, or the same one
+  from the same instance (decision D95); one at a higher epoch closes the control connection before it, and a refusal
+  names the epoch that holds the entry, with its proof. `Registered` tells the hub the relay's per-link rate. The hub
+  keeps its control connection open whenever an entry is set, reconnecting with backoff (`daemon/entry.rs`).
 - **The hub's state and standby copies** (decision D95, `state.rs`, `standby.rs`, `daemon/handover.rs`). The hub
   state is the NyPi home without what belongs to one machine (`run/`, `logs/`, `bin/`, `models/`, `node/`,
   `standby/`, `diverged/`, `relay/`, `device-id.key`, `instance.json`, and `secrets.key`, whose key is carried as an
@@ -1916,11 +1967,18 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   `nypi hub here --force` is refused unless the machine is personal, has a copy, and its hub has not answered for
   `hub.forceAfterSeconds` (120); it says how old the copy is, asks, and promotes the copy at the epoch after the one it
   knows.
-- **Exactly one hub.** The relay takes the highest epoch; nodes refuse a lower one; a hub that the relay refuses at a
-  lower epoch, or hears of a higher one from a node's hello or from mDNS, stops at once, moves its state to
-  `diverged/<old epoch>-<time>/` (settings, models, and model keys copied, so it runs on), becomes a personal node at
-  the higher epoch, and once linked tells the user through the new hub's outbox where its state is (a `notice` link).
-  Nothing is merged.
+- **Exactly one hub.** The relay takes the highest epoch; nodes refuse a lower one; a hub that is shown a higher epoch
+  by its own key stops at once, moves its state to `diverged/<old epoch>-<time>/` (settings, models, and model keys
+  copied, so it runs on), becomes a personal node at the higher epoch, and once linked tells the user through the new
+  hub's outbox where its state is (a `notice` link). Nothing is merged. What shows it (decision D133,
+  `nypi-mesh/src/epoch.rs`, `daemon/higher.rs`) is one of two things. An `EpochProof` is the epoch signed by the hub
+  key, over the key's fingerprint and the epoch under a first line of its own. A hub gives it to its machines
+  (`Answer::Welcome`, `ToNode::Hub`) and to the relay (`Register`); a node keeps it in `instance.json` and shows it in
+  its hello, and the relay passes it on in a refusal. Or the hub at the higher epoch answers a probe itself, on a link
+  pinned to this hub's key. A claim without a proof (an mDNS packet, a relay's bare refusal, an admitted machine whose
+  hub is older than D133) only makes the hub ask: at the addresses the packet names or at the entry, four at once for
+  5 s at most, and one address again only after 20 s. Nobody else's claim is looked at. `Handover::step_down` takes a
+  `ProvenEpoch`, which only those two checks make.
 - **The hub's commands from a personal machine** (decision D96). The stores are the hub's, so on a personal node
   `tasks`, `goals`, `memory`, `portrait`, `schedule`, `specialists`, `reflections`, `dmn`, `rate`, `scorecard`,
   `notices`, `trace`, `eval --list`, `devices`, and `secrets` go to the hub: a `talk` link whose first line is
@@ -2422,3 +2480,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D130 | Wave 3B: the mesh a crate of its own, and the last large hub modules cut along their seams. How machines find, join, and reach the hub (`instance`, `pairing`, `reach`, `direct`, `mdns`, `ws`), the relay, the hub's state as it is copied and moves (`state`, `standby`), and the owner-only sockets (`owner_socket`) move from `nypi-hub` to `nypi-mesh`, which depends only on `nypi-vault` and `nypi-node`. NyPi's home and its layout (`Paths`, `expand_home`, `real_path`, `lexical_path`), the run files (`process_status`, `process_alive`), and the round lock move to `nypi-vault`, beneath every process, and `nypi-core` re-exports them; the mesh is handed what it uses of the settings by the hub alone (`nypi_hub::mesh`: `MeshSettings`, read again before each link of a node, and `RelayConfig`, every field of `RelaySettings` named), and a machine that ran a pre-D93 hub is told by its `run/hub.json` being there. The register of nodes is four modules (the register, one link, what goes over a device's current link, ACP sessions) and its tests three; the daemon's network wiring is `daemon/network.rs` (one task the service drops), its tests `daemon/tests.rs`. What the hub's service starts ends with it, stopped or handed over: channels on a token of the service's own, interfaces' and the node socket's connections held by the task that took them, a link's writer and pinger and the relay registration's pings dropped with what they serve | Principles A1, A6, and B6: the hub crate mixed the conversation and its planes with a networking and replication layer that needs none of them, so the relay, a node, and a standby copy compiled against the runtime, and the mesh read `Settings` (the runtime's whole configuration) for three values. `nodes.rs` held four concerns in 1,600 lines and `daemon/mod.rs` 1,170 lines of tests inside the wiring. A move does not cancel the hub's shutdown, so the channels it started (the webhook's port, Telegram's poll) outlived a handed-over hub, as did every interface's and local node's connection (keeping the conversation alive) and the relay registration's ping writer (keeping the old registration's socket open) | `nypi-core` depending on `nypi-mesh` for the settings types (the runtime would know the network); `Paths` duplicated in the mesh (two definitions of where the hub key lives would drift from `Protected`'s); a trait for the mesh's settings (three values and a reload are a struct and a closure); `round_lock` in the mesh (the scheduler and the watchdog would depend on the network for a file lock); re-exporting the mesh's modules from `nypi-hub` (the program and the board name them where they are); closing machines' links when the service stops (a move's own link must carry `released` after it) |
 | D131 | Wave 4A: the lower crates, the core, and the three planes hardened where an audit after D130 found faults, without moving a module. Chat's lookup agent has the Inspector as its observer (no gate, so its reads still never wait): a read's result is scrubbed before the lookup's model, the flight, or the Principal's hand-up sees it. The mesh: a `.jsonl` goes to a standby copy as a tail only while it is the same file (inode, the bytes where the copy ends, the copy's prefix), the vault's index always whole; a promoted machine writes `settings.json` whole and saves `instance.json` before its standby copy goes, appends are synced before the manifest names them, and a batch is held to 1,000,000 files and 4 GiB; an answered join request stays until its joiner takes it, only unanswered ones count toward the three waiting; UPnP over a plain TCP stream to a private IPv4 router (no `reqwest`, `hyper`, or `h2` in the mesh); `ws::into_stream`'s reader ends with its writer; the relay writes `relay/state.json` whole, counts `/_nypi/hub` toward the per-address limit with four registrations proven at once, and stops rather than mint a token from a failed random source. The vault and the node: `process_alive` never counts pid 0 or a pid that wraps negative; the secret store, notes, attachments, and the vault index are written through `atomic` under the file's lock, a first master key is published by a hard link so concurrent first uses agree, an installed key replaces the old by rename, and `LiveScrubber` keeps its last good scrubber and retries a store that failed to open; the logs' write locks, round locks, `Devices::of`, the live scrubbers, the desks, the open vaults, and the audit locks are keyed by `real_path` (`nypi-ai`'s key tables by a helper of the same rule, since it sits below the vault); a node takes a dropped call off its running list, refuses a repeated id of a running call without a journal entry, keeps its journal owner-only and synced, sets a link's number and its place as current under one lock and cleans up when serving is dropped, stops a harness whose session id is opened again, and ends a Fabric endpoint's connections with it (120 s idle limit), its nonce never predictable. The agent loop: a required field sent as `null` is missing; a dropped run clears `running` and ends its tool batch. The providers: a 413 with the server's wait is still an overflow, Bedrock frames over 16 MiB are refused and its thinking level clamped as the model allows, Gemini before 3 keeps tool images in the responses' user turn, and whether an OpenAI-compatible server is local is read from the parsed host; `nypi-ai` and `nypi-agent` name only the Tokio features they use. The core: a pool task is in the pool before its run can settle; a batch review that fails after sending a sibling back reviews the others again instead of accepting them, and a settlement the Principal's full queue drops is let go and told; the reviewer's task context is the run's own (set in `begin_run`, cleared in `end_run`); a local coding agent in another folder is judged against that folder; an ACP turn ends with all the results of calls run side by side, its open calls end through the observers, and a refused unasked call cancels the Fabric at once; quotes do not hide a recursive delete's path; the judges kept for other places are at most 32; a message steered too late for an answer keeps its focus, and an aborted first reply or stimulus is not kept or told as a reply; `self.md` is read at every chat turn and activation; a delegation's runtime gets the parent's catalog, live settings, harnesses, and move flag; a pool task's runtime keeps no portrait; an ACP run's transcript is not re-synced; hot locks are let go before disk writes; the benchmark's three-plane status is Failed when any task failed | Principles A1, A3, A6, and B6: a read of chat's lookup reached a model unscrubbed, which every other tool result never does; a log rewritten whole and longer (the vault index) passed as an append and corrupted the standby copy that a move would promote; a settlement could arrive before its task was registered, losing its review and a `tasks.maxConcurrent` slot for good; a review that failed half way accepted what it never looked at; a dropped future left `running` or a stale batch behind for the next run; and two spellings of one path made two locks of one file | One `real_path` in `nypi-ai` by depending on the vault (the layering forbids it); dropping the append fast path for every log (the inode and tail check keep it for logs that really grow); a separate `ModuleEvent` for a stopped reply (interfaces already take a bubble back on `ChatCancelled`); counting answered join requests toward the waiting limit (an answered machine would block the next one until its joiner came back) |
 | D132 | Wave 4B: the hub, the program, the board, its page, NyPi.app, and CI hardened where the audit after D130 found faults, without moving a module. The hub: a machine waiting for its join answer is read into a fixed buffer and dropped past 4 KB or at its link's end, never into a growing line; a move and a step-down are serialized behind one handover mode (no move while stepping down; a higher epoch heard during a move abandons it, checked after the work ends and again before `released`, and the hub steps down once), the move honors its link's stop, and a standby copy that stops answering is given up after ten minutes; a normal stop halts the thread and the jobs, and machine links other than a move's end with the service; `run/links.json` is written whole under its lock; the bridge socket closes with its channel; the register's waits, questions, updates, and ACP opens are let go when their future is dropped, and a link displaced by another is told it is gone; a thread's end stops the user's shell command first, an idle activation the Principal no longer holds is let go after a minute, and `/skill:` and `/mcp:` keep their message's focus. The records and interfaces: an untyped reader reads events as `PlainEvent`, so a malformed protocol record stays `Unknown`; `chat_settled` carries `lookup`; the terminal and the full-screen UI show join requests live and answer the oldest with a bare `/admit` or `/refuse`; one's own prompts are matched trimmed, bounded, and dropped when refused or passed. The channels: a channel following the conversation owns a lookup's second reply and a stimulus it streamed, which are not told again as notices; a Telegram notice is delivered only when the Bot API took it; with `chat.review: "off"` a pool task's own settlement ends `nypi send` and Telegram's following; notices are scrubbed by the home's `LiveScrubber` before the outbox, the notifier keeps one HTTP client, and the webhook files on the blocking pool with its connections held. The program: the hub's logging is on before its board starts, a hosted board marks `run/board.json` `hosted` and is never signalled as a board's own, and the supervisor reaps a service it killed before starting another. The board: a user turn's trace whose flight ended with no record is removed and a lagging feed is sent whole; a stimulus flight is placed by its kind and activation id; a dropped `PlaneReporter` ends its flight as cancelled; the home snapshot is read on its timer only while a stream follows it; live streams end when the board stops or their reader goes, and the reports task with the board; a missing `/assets/` file is 404; blocking file work in admissions, acknowledgements, and join answers is off the async threads; a failed random source refuses a session; `board.token` is owner-only; NyPi.app is found by `NyPiApp`; `nypi-board` drops `nypi-hub-proto` and names its Tokio features. The page and NyPi.app: a stopped reply is dropped at once, root and page streams never leak or double an `EventSource`, a protocol-relative link is external, home snapshots share devices, campaigns, and planes, and going passive while hidden reads no traces; NyPi.app opens only `http`, `https`, and `mailto` outside (new windows too) and no `data:` address, drops a stopped stream's late callbacks, writes what it notified only when it changed, and lets a banner's answer finish before quitting. CI builds the page; the pre-commit hook runs the page's, the contract's, and NyPi.app's checks for what is staged | Principles A1, A3, A5, and B6: an unadmitted machine could fill the hub's memory with one line; a higher epoch arriving mid-move could let both the move and the step-down touch `instance.json` and `diverged/` and still say `released`; a second `nypi hub run` could read a starting hub's pid from `board.json` and stop it; a lookup's second reply and a streamed stimulus reached Telegram twice, a refused notice was dropped as delivered, and with reviews off `nypi send` and Telegram's typing never ended; a stopped hub or board kept streams, links, sockets, and a 2 s disk poll alive; a user turn with no record stayed "running" on the board; and NyPi.app opened any scheme a new-window link named | Decrementing the chat relay on `chat_cancelled` (every cancel of a user's exchange is followed by a `chat_settled` that already takes the mark; a second decrement would take the next exchange's and tell its answer twice); tying an unreviewed pool task to the message that started it by a new causal id on `task_started` (a wire change for an edge: with reviews off, an unrelated task settling first may end `nypi send`); signalling a pre-D132 hosted board's pid (an older hub's file has no `hosted` and is still read as a board's own, which matters only mid-upgrade) |
+| D133 | Wave 5A: what the audit after D132 found in security, keys, process safety, and lost data. *Who may make a hub step down*: only this hub's own key at a higher epoch. An epoch travels with an `EpochProof` (the hub key's signature over its fingerprint and the epoch), `Handover::step_down` takes a `ProvenEpoch`, which only that signature or a pinned link's answer makes, and a higher epoch in an mDNS packet, a relay's refusal, or an unadmitted machine's hello is at most a reason to ask that address over a pinned link, bounded. *One reading of a call*: `Place::resolve` says the device, folder, trimmed tool name, and arguments for the judging and for the carrying out, and `approval.tools` matches the outer and the inner name. *Project programs*: they start only from a folder the user said yes to itself, its `settings.json` pinned by SHA-256; stdio MCP servers run in the tool sandbox; `.nypi` may not be written on any disk, with bubblewrap covering trusted folders by their real paths in a session of its own; `ls` and `find` check what they open and stop when told. *The vault*: only a first secret makes a master key, an unavailable keychain is never taken as an empty one, and a store whose entries do not open never empties the live scrubber; the scrubber is one pass that also knows JSON-escaped and percent-encoded forms; `real_path` follows links after a missing folder; NyPi's files are 0600 and its folders 0700. *The updater and processes*: a manifest is of the version asked for, a background or carried update is always newer, names, redirects, sizes, and what an archive unpacks to are bounded, one process at a time changes what is installed, `nypi.prev` stays the last version that held, and a rollback restarts what still runs the version that went; run files record when their process began, and nothing is signalled on a pid alone. *Nodes and tools*: a result that no link could carry becomes an error before it is journaled; the file tools open regular files only, within bounds, and write whole; `bash` keeps a bounded end and file, ends with its command, and takes its group with it when dropped. *The planes*: what the Principal asked chat to tell waits in `chat/stimuli.json` until it is told, a failed phrasing is told in the Principal's words, and every stimulus settles; briefs, the portrait, reflections, specialists' experience, chat's history, and the user's own command output are scrubbed and written whole and private; the board takes `?token=` off the address also when the cookie is there already | Principles A1, A3, A5, and B6: one forged mDNS packet or a relay's word could stop the only hub and set its state aside; `" bash "` through `on_device` was judged as an unknown tool and run as `bash`; a `git pull` in a trusted folder, or a repository cloned below one, could start a program outside the sandbox; a locked keychain at the wrong moment made a new master key and orphaned every secret, and left the scrubber empty; an older signed manifest could be replayed as the newest; a reused pid could be killed as the hub; one result over the line limit dropped its node's link for good; a background process held a `bash` call for ever; and a chat model's failure, or a stop at the wrong moment, lost what the user was to be told | mDNS carrying the proof itself (asking the hub it names over the pinned link suffices, with no larger packet); hashing only the program sections, or a pin file of its own (what the user looked at is the file); an empty `.nypi` mounted in every folder, and `--unshare-pid`; a new key when `secrets.enc` has no entries that open, failing the whole read for one damaged entry (the rest and the old forms are still scrubbed), and matching on decoded text; `flock` per service, or comparing wall-clock start times (the clock changes; the system's own start value does not); draining a left-over pipe in a detached task, sending output straight to a file, and always renaming on write (hard links, owners, and attributes would go); a log of stimuli, or `turns.jsonl` as the commit (a small whole file is read once at start); a settlement record of its own (an empty reply settles the turn) |

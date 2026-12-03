@@ -6,6 +6,7 @@
 import { Waypoints } from "lucide-react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useWide } from "@/lib/media";
+import { pageParams } from "@/lib/routes";
 import { Empty, PageHead, Tabs, type TabDef } from "@/components/ui";
 import { RawEvents } from "./RawEvents";
 import { TraceDetailPane } from "./TraceDetailPane";
@@ -25,7 +26,7 @@ export function TracesView() {
   const raw = params.get("tab") === "raw";
   // The tab is one key of the address: the path (the chosen trace) and every filter stay.
   const choose = (tab: string) => {
-    const next = new URLSearchParams(location.search);
+    const next = pageParams(location.search);
     if (tab === "raw") next.set("tab", "raw");
     else next.delete("tab");
     const s = next.toString();

@@ -55,8 +55,9 @@ fn status_file(paths: &Paths) -> nypi_core::process_status::ProcessStatus<NodeSt
     nypi_core::process_status::ProcessStatus::at(paths.node_status())
 }
 
-pub fn read_status(paths: &Paths) -> Option<NodeStatus> {
-    status_file(paths).read()
+/// What the node says of itself, while its very process runs.
+pub fn running(paths: &Paths) -> Option<NodeStatus> {
+    status_file(paths).running()
 }
 
 /// Serve this machine's node to its hub until stopped: directly when it can, else through the
@@ -127,6 +128,6 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         _ = count_calls => {}
         _ = stopped() => {}
     }
-    let _ = record.update(|status| status.connected = false);
+    record.remove_own();
     Ok(0)
 }

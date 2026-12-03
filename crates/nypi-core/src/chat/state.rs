@@ -33,6 +33,9 @@ enum Phase {
 pub(super) enum Stop {
     /// The user aborted.
     Abort,
+    /// The conversation is closing (the hub stops, moves, or lets an idle thread go): what chat
+    /// was telling waits on disk for the next start (decision D133).
+    Closed,
     /// The user said something.
     Message,
 }
@@ -46,6 +49,8 @@ struct ChatState {
     /// own focus, else the answer's): a message that joined too late for the answer is the
     /// next turn, from where it was said (decision D131).
     joined: Vec<(String, Option<Focus>)>,
+    /// The conversation is closing: no stimulus is begun any more.
+    closing: bool,
 }
 
 /// What the user's side and chat's turns share.
@@ -100,7 +105,7 @@ impl Live {
     /// false when chat is not answering, and the message is a turn of its own.
     pub(super) fn join(&self, text: &str, focus: Option<Focus>) -> bool {
         let mut state = self.state.lock().unwrap();
-        let ChatState { phase: Phase::Answering { conversation, .. }, focus: held, joined } = &mut *state else {
+        let ChatState { phase: Phase::Answering { conversation, .. }, focus: held, joined, .. } = &mut *state else {
             return false;
         };
         if focus.is_some() {
@@ -162,15 +167,25 @@ impl Live {
         match &mut state.phase {
             Phase::LookingUp { agent: running, stopped } => {
                 *running = Some(agent);
-                *stopped == Some(Stop::Abort)
+                matches!(stopped, Some(Stop::Abort | Stop::Closed))
             }
             _ => false,
         }
     }
 
-    /// Chat begins phrasing a stimulus.
-    pub(super) fn begin_convey(&self) {
-        self.state.lock().unwrap().phase = Phase::Conveying { stopped: None };
+    /// Chat begins phrasing a stimulus. False when the conversation is closing: it is left for
+    /// the next start.
+    pub(super) fn begin_convey(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.closing {
+            state.phase = Phase::Conveying { stopped: None };
+        }
+        !state.closing
+    }
+
+    /// Whether the conversation is closing.
+    pub(super) fn closing(&self) -> bool {
+        self.state.lock().unwrap().closing
     }
 
     /// The user said something while a turn they do not see yet runs (a lookup, a stimulus
@@ -215,17 +230,28 @@ impl Live {
     /// promised or running. What stopped it is recorded, so the turn ends as stopped rather than
     /// as a reply that came to its end (decision D131).
     pub(super) fn abort(&self) {
+        self.stop(Stop::Abort);
+    }
+
+    /// The conversation is closing: what is under way stops as an abort stops it, except that a
+    /// stimulus being phrased is not taken for one the user did not want (decision D133).
+    pub(super) fn close(&self) {
+        self.stop(Stop::Closed);
+    }
+
+    fn stop(&self, why: Stop) {
         let mut state = self.state.lock().unwrap();
+        state.closing |= why == Stop::Closed;
         match &mut state.phase {
             Phase::Answering { aborted, .. } => *aborted = true,
             Phase::LookingUp { agent, stopped } => {
-                stopped.get_or_insert(Stop::Abort);
+                stopped.get_or_insert(why);
                 if let Some(agent) = agent {
                     agent.abort();
                 }
             }
             Phase::Conveying { stopped } => {
-                stopped.get_or_insert(Stop::Abort);
+                stopped.get_or_insert(why);
             }
             Phase::Idle => {}
         }

@@ -8,6 +8,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { ActivityRow } from "@/api/types";
 import { clock, dayLabel } from "@/lib/format";
+import { pageParams } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
 import { Empty, ErrorNote, Skeleton, Spinner, StatusTag } from "@/components/ui";
 
@@ -30,7 +31,7 @@ export function RawEvents() {
   const q = params.get("eq") ?? "";
   const [typed, setTyped] = useState(q);
   const set = (key: string, value: string) => {
-    const next = new URLSearchParams(params);
+    const next = pageParams(params);
     if (value) next.set(key, value);
     else next.delete(key);
     setParams(next, { replace: true });

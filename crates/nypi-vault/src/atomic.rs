@@ -22,18 +22,21 @@ fn draft_of(path: &Path) -> PathBuf {
 
 /// Write `bytes` as the whole of `path`, readable by others as a new file would be.
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
     write_with_mode(path, bytes, 0o644)
 }
 
-/// Write `bytes` as the whole of `path`, readable by the user alone.
+/// Write `bytes` as the whole of `path`, readable by the user alone, as are the folders it makes.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        crate::home::create_private_dir_all(dir)?;
+    }
     write_with_mode(path, bytes, 0o600)
 }
 
 fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
     let draft = draft_of(path);
     let written = (|| {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&draft)?;

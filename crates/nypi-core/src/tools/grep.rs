@@ -1,5 +1,7 @@
-//! `grep`: gitignore-aware content search with optional context lines.
+//! `grep`: gitignore-aware content search with optional context lines. Files too large to hold
+//! are passed over, and said so.
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
@@ -9,11 +11,14 @@ use nypi_ai::ToolDefinition;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
+use super::files::{open_regular, read_up_to};
 use super::resolve_path;
 use super::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_line};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LINE_LENGTH: usize = 500;
+/// The largest file searched.
+const MAX_SEARCHED: usize = 64 << 20;
 
 pub struct GrepTool {
     pub cwd: PathBuf,
@@ -69,6 +74,9 @@ fn search(
     if !root.exists() {
         bail!("Path not found: {}", root.display());
     }
+    if !root.is_dir() {
+        open_regular(&root).with_context(|| format!("Cannot search {}", root.display()))?;
+    }
     let glob = match args["glob"].as_str() {
         Some(glob) => Some(globset::Glob::new(glob)?.compile_matcher()),
         None => None,
@@ -79,6 +87,7 @@ fn search(
     let mut out = String::new();
     let mut matches = 0;
     let mut notices = Vec::new();
+    let mut too_large: Vec<String> = Vec::new();
     let base = if root.is_file() { root.parent().unwrap_or(&root).to_path_buf() } else { root.clone() };
     'files: for entry in ignore::WalkBuilder::new(&root).hidden(false).build().flatten() {
         if ctx.cancel.is_cancelled() {
@@ -97,9 +106,16 @@ fn search(
         if protected.read_denied(entry.path()).is_some() {
             continue;
         }
-        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
-        if bytes.iter().take(8192).any(|b| *b == 0) {
-            continue;
+        // The walk said it is a regular file; the handle says what was opened.
+        let Ok((mut file, _)) = open_regular(entry.path()) else { continue };
+        let Ok(Some(mut bytes)) = read_head(&mut file) else { continue };
+        match read_up_to(&mut file, MAX_SEARCHED) {
+            Ok(Some(rest)) => bytes.extend(rest),
+            Ok(None) => {
+                too_large.push(relative.display().to_string());
+                continue;
+            }
+            Err(_) => continue,
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
@@ -137,12 +153,57 @@ fn search(
             }
         }
     }
-    if matches == 0 {
-        return Ok(ToolOutput::text("No matches found"));
+    if !too_large.is_empty() {
+        let named = too_large.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let more = if too_large.len() > 5 { format!(" and {} more", too_large.len() - 5) } else { String::new() };
+        notices
+            .push(format!("Not searched, larger than {}: {named}{more}. Use bash: grep -n", format_size(MAX_SEARCHED)));
     }
-    let mut text = out.trim_end().to_string();
+    let mut text = if matches == 0 { "No matches found".to_string() } else { out.trim_end().to_string() };
     if !notices.is_empty() {
         text.push_str(&format!("\n\n[{}]", notices.join(". ")));
     }
     Ok(ToolOutput::text(text).with_details(json!({ "matches": matches })))
+}
+
+/// The first bytes of a file, or None when they say it is binary: told before a large one is read.
+fn read_head(file: &mut std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::new();
+    file.take(8192).read_to_end(&mut head)?;
+    Ok((!head.contains(&0)).then_some(head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn searched(dir: &std::path::Path, args: Value) -> anyhow::Result<String> {
+        let home = dir.join(".nypi");
+        let protected = crate::protected::Protected::from_parts(&home, None, Vec::new(), Vec::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolContext::new("c".into(), "grep".into(), tokio_util::sync::CancellationToken::new(), tx);
+        let output = search(dir, &protected, &args, &ctx)?;
+        let Some(nypi_ai::ContentBlock::Text { text, .. }) = output.content.into_iter().next() else { panic!() };
+        Ok(text)
+    }
+
+    /// A file too large to hold and a pipe in the folder are passed over, the first one named;
+    /// the rest is searched.
+    #[test]
+    fn large_and_special_files_are_passed_over_and_said_so() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
+        // Text at its start, so it is not taken for binary, and sparse after.
+        let big = std::fs::File::create(dir.path().join("big.log")).unwrap();
+        std::io::Write::write_all(&mut &big, &[b'x'; 8192]).unwrap();
+        big.set_len(MAX_SEARCHED as u64 + 10_000).unwrap();
+        let pipe = dir.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let text = searched(dir.path(), json!({ "pattern": "needle" })).unwrap();
+        assert!(text.contains("a.txt:1: needle here") && text.contains("larger than 64.0MB: big.log"), "{text}");
+        let text = searched(dir.path(), json!({ "pattern": "absent" })).unwrap();
+        assert!(text.starts_with("No matches found") && text.contains("big.log"), "{text}");
+        let error = searched(dir.path(), json!({ "pattern": "x", "path": "pipe" })).unwrap_err();
+        assert!(format!("{error:#}").contains("not a regular file"), "{error:#}");
+    }
 }

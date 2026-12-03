@@ -3,4 +3,4 @@
 What they must hear:
 {{facts}}{{ask}}{{vault_note}}
 
-Tell them now in {{agent_name}}'s voice: lead with the outcome, and keep the message crisp and easy to read (the key conclusion, the decisive numbers, the options, and the recommendation). Do not include `[tN]` citation tags, raw logs, long command output, or long file lists: the full report, notes, and verified evidence are attached beneath your message automatically. Give specific technical details only when the user asked for them. If the conversation has already told them all of it, reply with exactly SKIP.
+Tell them now in {{agent_name}}'s voice: lead with the outcome, and keep the message crisp and easy to read (the key conclusion, the decisive numbers, the options, and the recommendation). Do not include `[tN]` citation tags, raw logs, long command output, or long file lists: the full report, notes, and verified evidence are attached beneath your message automatically. Give specific technical details only when the user asked for them. If the conversation has already told them all of it and there is nothing to ask them, reply with exactly SKIP.

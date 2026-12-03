@@ -49,10 +49,11 @@ fn retire_board_of_its_own(paths: &nypi_core::config::Paths) {
     let Some(serving) = nypi_board::running(paths).filter(board_of_its_own) else {
         return;
     };
-    // SAFETY: kill only sends a signal to the process the board's own file names.
-    unsafe { libc::kill(serving.pid as libc::pid_t, libc::SIGTERM) };
+    // That very board, however long it takes to end: never a process that gets its pid meanwhile.
+    let Some(board) = nypi_core::process_status::Process::of(serving.pid) else { return };
+    board.signal(libc::SIGTERM);
     let began = std::time::Instant::now();
-    while began.elapsed() < RETIRE_WAIT && nypi_core::ledger::process_alive(serving.pid) {
+    while began.elapsed() < RETIRE_WAIT && board.alive() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

@@ -724,9 +724,14 @@ async fn a_stimulus_streams_as_it_is_phrased_and_a_skip_shows_nothing() {
                 assert!(started.elapsed() < Duration::from_secs(20), "the stimulus never came");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            while let Ok(event) = events.try_recv() {
+            // It settles without words (decision D133), so nobody follows it for ever.
+            loop {
+                let event = next(&mut events).await;
                 assert!(piece(&event).is_none(), "nothing of a SKIP is shown: {event:?}");
-                assert!(!matches!(event, ModuleEvent::Replied { stimulus: true, .. }));
+                if let ModuleEvent::Replied { stimulus: true, text, .. } = event {
+                    assert_eq!(text, "");
+                    break;
+                }
             }
             continue;
         }
@@ -1137,6 +1142,13 @@ async fn abort_stops_a_stimulus_being_phrased() {
             _ => {}
         }
     }
+    // It settles without words (decision D133).
+    loop {
+        if let ModuleEvent::Replied { stimulus: true, text, .. } = next(&mut events).await {
+            assert_eq!(text, "");
+            break;
+        }
+    }
     chat.say("thanks");
     assert_eq!(replied(&mut events).await, "Okay.");
     let last = chat_model.requests().pop().unwrap();
@@ -1145,4 +1157,176 @@ async fn abort_stops_a_stimulus_being_phrased() {
     let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
     let stimulus = turns.iter().rev().find(|turn| turn.origin == "principalStimulus").unwrap();
     assert_eq!(stimulus.reply_text, "(stopped by the user)");
+}
+
+/// A Principal that answers the user's signal by having chat tell them `stimulus`.
+fn principal_that_tells(stimulus: serde_json::Value) -> FauxProvider {
+    FauxProvider::answering(move |ctx| {
+        Some(match after_a_tool(ctx) {
+            true => FauxResponse::text("Handled."),
+            false => FauxResponse::tool_call("p1", "stimulate_chat", stimulus.clone()),
+        })
+    })
+}
+
+fn waiting_stimuli(home: &std::path::Path) -> usize {
+    let bytes = std::fs::read(home.join("chat/stimuli.json")).unwrap_or_else(|_| b"[]".to_vec());
+    serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap().len()
+}
+
+async fn until_none_waits(home: &std::path::Path) {
+    let started = Instant::now();
+    while waiting_stimuli(home) > 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "a stimulus told is still kept");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A phrasing that fails half way (decision D133): what had begun to show is taken back, and the
+/// user is told in the Principal's words, scrubbed and without `[tN]`, as one reply like any
+/// other, which chat remembers; nothing of the failed one is kept.
+#[tokio::test]
+async fn a_phrasing_that_fails_is_told_in_the_principals_words() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://shop/key").unwrap(), "tok-4f9a-very-secret").unwrap();
+    let chat_model = FauxProvider::answering(|ctx| {
+        Some(if last_said(ctx).starts_with("[The Principal asks you") {
+            FauxResponse {
+                steps: vec![FauxStep::Text("The shop ".into())],
+                stop_reason: StopReason::Error,
+                error: Some("the request was rejected: invalid thought signature".into()),
+            }
+        } else if last_said(ctx) == "yes" {
+            FauxResponse::text("Ordering.")
+        } else {
+            FauxResponse::text("On it.\n[[PRINCIPAL]]")
+        })
+    });
+    let principal_model = principal_that_tells(json!({
+        "kind": "question",
+        "headline": "The shop has it",
+        "must_convey": ["It costs 12 EUR [t3]", "The key is tok-4f9a-very-secret"],
+        "ask_user": "Order it?",
+    }));
+    let worker_model = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
+    chat.say("find it");
+    assert_eq!(replied(&mut events).await, "On it.");
+    let (mut cancelled, mut pieces) = (false, String::new());
+    let told = loop {
+        match next(&mut events).await {
+            ModuleEvent::ChatCancelled => {
+                cancelled = true;
+                pieces.clear();
+            }
+            ModuleEvent::ChatFailed { error, .. } => panic!("told once, as a reply: {error}"),
+            ModuleEvent::Replied { text, stimulus, .. } => {
+                assert!(stimulus, "{text}");
+                break text;
+            }
+            event => pieces.extend(piece(&event)),
+        }
+    };
+    assert!(cancelled, "the half that showed is taken back");
+    assert_eq!(told, "The shop has it\n\n- It costs 12 EUR\n- The key is [REDACTED:cred://shop/key]\n\nOrder it?");
+    assert_eq!(pieces, told, "interfaces that draw what streams show it too");
+    until_none_waits(home.path()).await;
+    chat.say("yes");
+    assert_eq!(replied(&mut events).await, "Ordering.");
+    let seen = format!("{:?}", chat_model.requests().pop().unwrap().messages);
+    assert!(seen.contains("Order it?") && !seen.contains("The shop \""), "{seen}");
+    assert!(!seen.contains("stop_reason: Error") && !seen.contains("tok-4f9a-very-secret"), "{seen}");
+}
+
+/// `SKIP` is not an answer to what the user has to hear (decision D133): a question only they can
+/// answer is put to them all the same.
+#[tokio::test]
+async fn a_question_for_the_user_is_never_skipped() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let chat_model = FauxProvider::answering(|ctx| {
+        Some(match last_said(ctx).starts_with("[The Principal asks you") {
+            true => FauxResponse::text("SKIP"),
+            false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
+        })
+    });
+    let principal_model = principal_that_tells(json!({
+        "kind": "question", "headline": "Two flights fit", "must_convey": [], "ask_user": "Which one?",
+    }));
+    let worker_model = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
+    chat.say("book a flight");
+    assert_eq!(replied(&mut events).await, "On it.");
+    assert_eq!(replied(&mut events).await, "Two flights fit\n\nWhich one?");
+}
+
+/// What the Principal asked chat to tell outlives a clean stop (decision D133): the one being
+/// phrased and the one behind it are told at the next start, once each, and no more after that.
+#[tokio::test]
+async fn stimuli_not_told_before_a_stop_are_told_at_the_next_start() {
+    for handed_over in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        settings(home.path(), json!({ "sandbox": "off" }));
+        let held = Arc::new(tokio::sync::Notify::new());
+        let stuck = FauxProvider::answering({
+            let held = held.clone();
+            move |ctx| {
+                Some(match last_said(ctx).starts_with("[The Principal asks you") {
+                    true => FauxResponse {
+                        steps: vec![FauxStep::Text("Half of ".into()), FauxStep::Hold(held.clone())],
+                        stop_reason: StopReason::Stop,
+                        error: None,
+                    },
+                    false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
+                })
+            }
+        });
+        let principal_model = FauxProvider::answering(|ctx| {
+            let tell = |id: &str, headline: &str| {
+                (id.to_string(), json!({ "kind": "update", "headline": headline, "must_convey": [headline] }))
+            };
+            let (first, second) = (tell("p1", "the first"), tell("p2", "the second"));
+            Some(match after_a_tool(ctx) {
+                true => FauxResponse::text("Handled."),
+                false => calls(vec![
+                    (&first.0, "stimulate_chat", first.1.clone()),
+                    (&second.0, "stimulate_chat", second.1.clone()),
+                ]),
+            })
+        });
+        let worker_model = FauxProvider::new(vec![]);
+        let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &stuck, &principal_model);
+        chat.say("go on");
+        while piece(&next(&mut events).await).as_deref() != Some("Half of ") {}
+        let started = Instant::now();
+        while waiting_stimuli(home.path()) < 2 {
+            assert!(started.elapsed() < Duration::from_secs(20), "both are kept before they are told");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A thread that closes says so; a hub that stops or moves only drops what reads chat.
+        match handed_over {
+            true => drop(events),
+            false => {
+                chat.close();
+                while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+                    assert!(!matches!(event, ModuleEvent::Replied { .. }), "nothing is told while closing: {event:?}");
+                }
+            }
+        }
+        drop(chat);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(waiting_stimuli(home.path()), 2, "neither is taken for told");
+
+        let phrasing = FauxProvider::answering(|ctx| {
+            let headline = last_said(ctx).lines().nth(1).unwrap_or_default().to_string();
+            Some(FauxResponse::text(&format!("Told: {headline}")))
+        });
+        let (_chat, mut events) =
+            chat_with(runtime(home.path(), work.path(), &worker_model), &phrasing, &principal_model);
+        assert_eq!(replied(&mut events).await, "Told: the first");
+        assert_eq!(replied(&mut events).await, "Told: the second");
+        until_none_waits(home.path()).await;
+    }
 }

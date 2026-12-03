@@ -493,3 +493,122 @@ async fn a_trusted_device_folder_sets_safe_settings_for_runs_there_only() {
         (hub_retries, hub_keep)
     );
 }
+
+/// What `on_device` carries meets the guard and the approval policy exactly as the same call made
+/// directly does, however the tool and the device are spelled (decision D133); and what decides
+/// where a call is judged decides where it runs: a blank `device` names none, so its `folder`
+/// is not one to work in.
+#[tokio::test]
+async fn on_device_is_judged_as_the_call_it_carries_however_it_is_spelled() {
+    let (home, own, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mini_home = tempfile::tempdir().unwrap();
+    write(home.path(), "settings.json", r#"{ "sandbox": "off", "approval": { "tools": ["edit"] } }"#);
+    write(mini_home.path(), "settings.json", r#"{ "sandbox": "off" }"#);
+    write(own.path(), "notes.txt", "from the own folder");
+    write(other.path(), "notes.txt", "from the other folder");
+    let mini = nypi_core::device::this_computer(&Paths { home: mini_home.path().to_path_buf() }, Some("mini")).unwrap();
+    let devices = Arc::new(Devices { nodes: vec![Arc::new(mini)], away: Mutex::default() });
+
+    let push = json!({ "command": "git push origin main" });
+    let format = json!({ "command": "mkfs.ext4 /dev/nypi-no-such-disk" });
+    let keys = json!({ "path": "~/.ssh/nypi-test-never-written", "content": "x" });
+    let edit = json!({ "path": "/nypi-no-such-file", "oldText": "a", "newText": "b" });
+    let direct = |id: &str, tool: &str, arguments: &Value| {
+        let mut arguments = arguments.clone();
+        arguments["device"] = json!("mini");
+        FauxResponse::tool_call(id, tool, arguments)
+    };
+    let carried = |id: &str, tool: &str, arguments: &Value| {
+        FauxResponse::tool_call(id, "on_device", json!({ "device": " mini ", "tool": tool, "arguments": arguments }))
+    };
+    let faux = FauxProvider::new(vec![
+        direct("a1", "bash", &push),
+        carried("a2", " bash ", &push),
+        direct("b1", "bash", &format),
+        carried("b2", "\tbash\n", &format),
+        direct("c1", "write", &keys),
+        carried("c2", " write ", &keys),
+        direct("d1", "edit", &edit),
+        carried("d2", "edit ", &edit),
+        FauxResponse::tool_call(
+            "e1",
+            "read",
+            json!({ "path": "notes.txt", "device": " ", "folder": other.path().display().to_string() }),
+        ),
+        FauxResponse::text("Done: tried."),
+    ]);
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: own.path().to_path_buf(),
+        paths: Some(Paths { home: home.path().to_path_buf() }),
+        model: Some("faux/faux-1".into()),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(faux.stream_fn()),
+        session: SessionMode::Ephemeral,
+        tools: Some(["read", "bash", "write", "edit"].map(String::from).to_vec()),
+        devices: Some(devices),
+        ..Default::default()
+    })
+    .unwrap();
+    let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let (approver, mut approvals) = mpsc::unbounded_channel();
+    runtime.inspector().set_approver(approver);
+    let heard = asked.clone();
+    tokio::spawn(async move {
+        while let Some(approval) = approvals.recv().await {
+            if let nypi_core::inspector::Approval::Asked(request) = approval {
+                heard.lock().unwrap().push((request.summary.clone(), request.reason.clone()));
+                request.deny(None);
+            }
+        }
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = runtime.prompt("try it every way", &tx).await.unwrap();
+    let results = results(&outcome);
+    assert_eq!(results.len(), 9, "{results:?}");
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 6, "the push, the key file, and the listed tool, each asked both ways: {asked:?}");
+    for pair in asked.chunks(2) {
+        assert_eq!(pair[0], pair[1], "asked alike");
+    }
+    for (direct, carried) in [(0, 1), (2, 3), (4, 5), (6, 7)] {
+        assert!(results[direct].1 && results[carried].1, "{results:?}");
+    }
+    assert!(results[2].0.contains("Inspector blocked bash call on mini"), "{:?}", results[2]);
+    assert_eq!(results[2], results[3], "the guard says the same of both");
+    assert!(results[8].0.contains("from the own folder"), "{:?}", results[8]);
+}
+
+/// A tool on the user's approval list is asked about by the name it was called by too: listing
+/// `on_device` covers whatever is called through it.
+#[tokio::test]
+async fn listing_on_device_asks_about_every_call_made_through_it() {
+    let (home, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(home.path(), "settings.json", r#"{ "sandbox": "off", "approval": { "tools": ["on_device"] } }"#);
+    let mut pixel = Node::this_computer().named("pixel");
+    pixel.register(Arc::new(Screen));
+    let devices = Arc::new(Devices { nodes: vec![Arc::new(pixel)], away: Mutex::default() });
+    let call = json!({ "device": "pixel", "tool": "screen", "arguments": { "app": "Maps" } });
+    let faux = FauxProvider::new(vec![
+        FauxResponse::tool_call("s1", "on_device", call.clone()),
+        FauxResponse::text("Done: tried."),
+    ]);
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: own.path().to_path_buf(),
+        paths: Some(Paths { home: home.path().to_path_buf() }),
+        model: Some("faux/faux-1".into()),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(faux.stream_fn()),
+        session: SessionMode::Ephemeral,
+        devices: Some(devices),
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = runtime.prompt("look at the phone", &tx).await.unwrap();
+    let results = results(&outcome);
+    assert!(results[0].1 && results[0].0.contains("on_device is on your approval list"), "{results:?}");
+    // A folder's own added list is read the same way, and chat's unasked reads stop at both.
+    let inspector = runtime.inspector();
+    inspector.set_added_approval_tools(&["on_device".into()]);
+    assert!(inspector.allowed_unasked("on_device", &call, None).is_err());
+}

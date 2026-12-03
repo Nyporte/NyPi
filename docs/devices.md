@@ -399,8 +399,9 @@ Each step is useful by itself, and the first two need no networking.
    planned move: the hub stops its work, sends the last difference, becomes a node of the new hub at the next epoch,
    and only then lets it start; a move that fails changes nothing. `nypi hub here --force` takes over from the copy
    when the hub has been gone a while. The hub key moves with the hub, so no machine joins again, and the epoch
-   decides which is the hub: the relay takes only the highest, nodes refuse a lower one, and a hub that hears of a
-   higher one (from the relay, a node, or mDNS) steps down, keeping its state under `diverged/`.
+   decides which is the hub: the relay takes only the highest, nodes refuse a lower one, and a hub that is
+   shown a higher one by its own key (a signed proof a machine or the relay passes on, or the other hub answering on
+   a pinned link, decision D133) steps down, keeping its state under `diverged/`. A bare claim moves nothing.
 
 ## 15. What is not decided
 

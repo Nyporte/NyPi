@@ -650,3 +650,31 @@ async fn an_acp_task_starts_none_of_the_hubs_mcp_servers() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!touched.exists(), "the hub's MCP server was started for an ACP task");
 }
+
+/// An agent's `nypi_on_device` is judged as the call it carries, however the tool is spelled
+/// (decision D133): the push is asked about and the user's no stands, and what the guard never
+/// allows is refused.
+#[tokio::test]
+async fn a_spaced_tool_name_through_the_fabric_meets_the_same_gate() {
+    let faux = FauxProvider::new(vec![]);
+    let mut s = setup(&faux);
+    let carried = |tool: &str, command: &str| {
+        Step::Mcp("nypi_on_device", json!({ "device": "laptop", "tool": tool, "arguments": { "command": command } }))
+    };
+    *s.agent.prompts.lock().unwrap() = VecDeque::from(vec![vec![
+        carried(" bash ", "git push origin feature"),
+        carried(" bash ", "mkfs.ext4 /dev/nypi-no-such-disk"),
+        Step::Mcp("nypi_bash", json!({ "device": "laptop", "command": "git push origin feature" })),
+        Step::End,
+    ]]);
+    s.pool.start(on_vps("Push"), PulseSource::module("test"), None).await.unwrap();
+    let _ = settled(&mut s.events).await;
+    let results = s.agent.seen.lock().unwrap().mcp_results.clone();
+    let text = |n: usize| results[n]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    assert!(results.iter().all(|result| result["isError"] == true), "{results:?}");
+    assert!(text(0).contains("did not approve") && text(0).contains("not that branch"), "{}", text(0));
+    assert!(text(1).contains("Inspector blocked bash call on laptop"), "{}", text(1));
+    let questions = s.questions.lock().unwrap().clone();
+    assert_eq!(questions.len(), 2, "{questions:?}");
+    assert_eq!(questions[0], questions[1], "asked as the direct call is");
+}

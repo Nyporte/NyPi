@@ -42,6 +42,7 @@ async fn machine(hub: &Paths, address: &str, name: &str, trust: Trust) -> (tempf
         name: joined.name,
         instance_id: format!("i-{name}"),
         epoch: joined.epoch,
+        epoch_proof: None,
         hub_fingerprint: joined.hub_fingerprint,
         trust: joined.trust,
         direct: vec![address.to_string()],

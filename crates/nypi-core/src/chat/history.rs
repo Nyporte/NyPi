@@ -4,6 +4,7 @@
 //! lookup as the plain exchange of messages it is, markers, notes, and status left out.
 
 use nypi_ai::{ContentBlock, Message, StopReason};
+use nypi_vault::secrets::LiveScrubber;
 
 use super::marker::strip_trailing_marker;
 use super::render::clip;
@@ -222,10 +223,17 @@ pub(super) fn trim_history(messages: &mut Vec<Message>, limit: usize) {
 }
 
 /// Write chat's history for `session` into `dir`. It is bounded by `historyMessages`, so the
-/// whole file is written each time, through a draft, never half.
-pub(super) fn write_history(dir: &std::path::Path, session: &str, messages: &[Message]) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(messages).map_err(std::io::Error::other)?;
-    nypi_vault::atomic::write(&history_file(dir, session), &bytes)
+/// whole file is written each time, through a draft, never half; scrubbed as a value, and
+/// readable by the user alone (decision D133).
+pub(super) fn write_history(
+    dir: &std::path::Path,
+    session: &str,
+    messages: &[Message],
+    scrubber: &LiveScrubber,
+) -> std::io::Result<()> {
+    let mut clean = serde_json::to_value(messages).map_err(std::io::Error::other)?;
+    scrubber.scrub_value(&mut clean);
+    nypi_vault::atomic::write_private(&history_file(dir, session), &serde_json::to_vec(&clean)?)
 }
 
 #[cfg(test)]
@@ -250,6 +258,31 @@ mod tests {
         reply.content = vec![ContentBlock::text("Yes, at 03:00.")];
         let slice = conversation_slice(&[message, Message::Assistant(reply)]).unwrap();
         assert_eq!(slice, "User: Is the backup done?\n\nYou: Yes, at 03:00.");
+    }
+
+    /// Chat's history on disk holds no secret's value, even one JSON text escapes, still reads
+    /// back, and is the user's alone to read (decision D133).
+    #[test]
+    fn history_is_kept_scrubbed_and_private() {
+        use nypi_vault::secrets::{Handle, Secret, SecretScrubber};
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "Qx7\"Zr8\\Wv5\nKp3";
+        let scrubber =
+            LiveScrubber::fixed(SecretScrubber::new([(Handle::parse("cred://x/y").unwrap(), Secret::new(secret))]));
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text(format!("noted {secret}"))];
+        let messages = [Message::user_text(format!("it is {secret}")), Message::Assistant(reply)];
+        write_history(dir.path(), "s-1", &messages, &scrubber).unwrap();
+        let file = history_file(dir.path(), "s-1");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("Qx7") && !text.contains("Kp3"), "{text}");
+        let back = load_history(dir.path(), "s-1");
+        assert_eq!(
+            conversation_slice(&back).unwrap(),
+            "User: it is [REDACTED:cred://x/y]\n\nYou: noted [REDACTED:cred://x/y]"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     /// Past the limit the history is cut to two thirds of it at once, so its first message stays

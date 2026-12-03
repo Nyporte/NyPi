@@ -367,6 +367,10 @@ impl Harness {
             );
             inspector.alert(Alert::new(AlertLevel::Warning, message));
         }
+        if !settings.unpinned_project.is_empty() {
+            let message = super::unpinned_alert(&cwd, &settings.unpinned_project);
+            inspector.alert(Alert::new(AlertLevel::Warning, message));
+        }
         if !settings.ignored_project.is_empty() {
             let message = format!(
                 "This folder's .nypi/settings.json sets what only your own settings may ({}); that was left out.",
@@ -751,6 +755,7 @@ impl Runtime {
             restored,
             model,
             thinking,
+            sandbox,
             inspector,
             alerts,
             bus,
@@ -836,6 +841,7 @@ impl Runtime {
                         retry: settings.retry.clone(),
                         session: session.header.id.clone(),
                         inspector: inspector.clone(),
+                        scrubber: crate::shared::live_scrubber(&paths.home),
                         prompts: crate::prompt_book::PromptBook::new(&paths),
                         pick: Some(crate::live_settings::picker(
                             live_settings.clone(),
@@ -862,6 +868,7 @@ impl Runtime {
             alerts: Some(alerts),
             tool_names: fitting.tool_names,
             mcp: Vec::new(),
+            sandbox,
             mcp_prompts: Vec::new(),
             thread_end: ThreadEnd(bus.clone()),
             bus,

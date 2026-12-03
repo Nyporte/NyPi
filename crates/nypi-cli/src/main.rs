@@ -674,6 +674,8 @@ pub(crate) fn unattended() -> bool {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     UNATTENDED.store(cli.common.unattended, std::sync::atomic::Ordering::Relaxed);
+    // Best effort: a home that cannot be made or closed is reported by the first write to it.
+    let _ = Paths::discover().secure_home();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = runtime.block_on(run(cli));
     if let (true, Err(error)) = (unattended(), &result) {
@@ -1347,10 +1349,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Some(Command::Update { action: Some(UpdateAction::Rollback), .. }) => {
             let paths = Paths::discover();
-            let back = update::rollback(&paths)?;
+            let back = update::rollback(&paths).await?;
             let back = if back.is_empty() { "the previous version".to_string() } else { format!("v{back}") };
             println!("Rolled back to {back}.");
-            supervisor::restart()?;
+            supervisor::restart_rolled_back(&paths)?;
             return Ok(0);
         }
         Some(Command::Update { node: None, all: false, check, version, yes, allow_unsigned, .. }) => {

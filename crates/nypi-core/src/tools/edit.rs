@@ -1,6 +1,6 @@
 //! `edit`: one or more exact, unique, non-overlapping text replacements in a file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
@@ -9,8 +9,13 @@ use nypi_agent::{Tool, ToolContext, ToolOutput};
 use nypi_ai::ToolDefinition;
 use serde_json::{Value, json};
 
+use super::files::{open_regular, read_up_to, write_whole};
+use super::truncate::format_size;
 use super::{file_lock, resolve_path, writable};
 use crate::protected::Protected;
+
+/// The largest file edited: matching and the diff hold many times its size in memory.
+const MAX_EDITED: usize = 10 << 20;
 
 pub struct EditTool {
     pub cwd: PathBuf,
@@ -67,39 +72,54 @@ impl Tool for EditTool {
             .unwrap_or_default();
         let real = writable(&self.protected, &path)?;
         let lock = file_lock(&real);
-        let _guard = lock.lock().await;
-        let raw = tokio::fs::read_to_string(&real).await.with_context(|| format!("Cannot read {}", path.display()))?;
-        let (bom, body) = match raw.strip_prefix('\u{feff}') {
-            Some(rest) => ("\u{feff}", rest),
-            None => ("", raw.as_str()),
-        };
-        let crlf = body.contains("\r\n");
-        let original = normalize_lf(body);
-        let updated = apply_edits(&original, &edits, &path.display().to_string())?;
-
-        let mut output = updated.clone();
-        if crlf {
-            output = output.replace('\n', "\r\n");
-        }
-        tokio::fs::write(&real, format!("{bom}{output}"))
-            .await
-            .with_context(|| format!("Cannot write {}", path.display()))?;
-
-        let diff = similar::TextDiff::from_lines(&original, &updated);
-        let first_changed_line = diff
-            .ops()
-            .iter()
-            .find(|op| !matches!(op, similar::DiffOp::Equal { .. }))
-            .map(|op| op.new_range().start + 1);
-        let patch = diff.unified_diff().context_radius(3).header("original", "modified").to_string();
-        let count = edits.len();
-        Ok(ToolOutput::text(format!(
-            "Successfully replaced {count} block{} in {}.",
-            if count == 1 { "" } else { "s" },
-            path.display()
-        ))
-        .with_details(json!({ "path": path, "diff": patch, "firstChangedLine": first_changed_line })))
+        let guard = lock.lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            // Held until the change is over, also when this call is given up on.
+            let _guard = guard;
+            change(&path, &real, &edits)
+        })
+        .await?
     }
+}
+
+/// Read `real` (spelled `path`), apply `edits`, and write it whole.
+fn change(path: &Path, real: &Path, edits: &[(String, String)]) -> anyhow::Result<ToolOutput> {
+    let cannot_read = || format!("Cannot read {}", path.display());
+    let (mut file, _) = open_regular(real).with_context(cannot_read)?;
+    let Some(raw) = read_up_to(&mut file, MAX_EDITED).with_context(cannot_read)? else {
+        bail!(
+            "{} is larger than {}, the most `edit` takes. Use bash (sed, or a script) to change it.",
+            path.display(),
+            format_size(MAX_EDITED)
+        );
+    };
+    let raw = String::from_utf8(raw).context("it is not valid UTF-8").with_context(cannot_read)?;
+    let (bom, body) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", raw.as_str()),
+    };
+    let crlf = body.contains("\r\n");
+    let original = normalize_lf(body);
+    let updated = apply_edits(&original, edits, &path.display().to_string())?;
+
+    let mut output = updated.clone();
+    if crlf {
+        output = output.replace('\n', "\r\n");
+    }
+    write_whole(real, format!("{bom}{output}").as_bytes())
+        .with_context(|| format!("Cannot write {}", path.display()))?;
+
+    let diff = similar::TextDiff::from_lines(&original, &updated);
+    let first_changed_line =
+        diff.ops().iter().find(|op| !matches!(op, similar::DiffOp::Equal { .. })).map(|op| op.new_range().start + 1);
+    let patch = diff.unified_diff().context_radius(3).header("original", "modified").to_string();
+    let count = edits.len();
+    Ok(ToolOutput::text(format!(
+        "Successfully replaced {count} block{} in {}.",
+        if count == 1 { "" } else { "s" },
+        path.display()
+    ))
+    .with_details(json!({ "path": path, "diff": patch, "firstChangedLine": first_changed_line })))
 }
 
 /// Accept the legacy single `oldText`/`newText` shape, a single edit object instead of an
@@ -250,8 +270,6 @@ fn fuzzy_char(c: char) -> char {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     fn edit(old: &str, new: &str) -> (String, String) {
@@ -287,5 +305,34 @@ mod tests {
         let content = "say \u{201C}hi\u{201D}   \nnext";
         let out = apply_edits(content, &[edit("say \"hi\"\nnext", "done")], "f").unwrap();
         assert_eq!(out, "done");
+    }
+    /// A file too large to edit and a pipe are plain errors; a change goes through a symlink to
+    /// the file it names, which keeps its permissions.
+    #[tokio::test]
+    async fn edits_are_bounded_and_keep_the_file_they_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".nypi");
+        let protected = Arc::new(Protected::from_parts(&home, None, Vec::new(), Vec::new()));
+        let tool = EditTool { cwd: dir.path().to_path_buf(), protected };
+        let edit = async |path: &str| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = ToolContext::new("c".into(), "edit".into(), tokio_util::sync::CancellationToken::new(), tx);
+            let args = json!({ "path": path, "edits": [{ "oldText": "old", "newText": "new" }] });
+            tool.execute(args, ctx).await.map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        std::fs::File::create(dir.path().join("big")).unwrap().set_len(MAX_EDITED as u64 + 1).unwrap();
+        assert!(edit("big").await.unwrap_err().contains("larger than 10.0MB"));
+        assert!(std::process::Command::new("mkfifo").arg(dir.path().join("pipe")).status().unwrap().success());
+        assert!(edit("pipe").await.unwrap_err().contains("not a regular file"));
+
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "echo old\r\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("run.sh", dir.path().join("link")).unwrap();
+        edit("link").await.unwrap();
+        assert!(dir.path().join("link").is_symlink());
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "echo new\r\n");
+        assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
     }
 }

@@ -45,10 +45,19 @@ export function cameFromBoard(): boolean {
   return typeof state?.idx === "number" && state.idx > 0;
 }
 
+/** The parameters a page's next address begins from: those of `search`, never the board's `token`
+ * (D133). The board takes it off a link before the page loads; were one ever here, changing a
+ * filter would write it into the history again. */
+export function pageParams(search: string | URLSearchParams): URLSearchParams {
+  const q = new URLSearchParams(search);
+  q.delete("token");
+  return q;
+}
+
 /** The search of an address without the keys that belong to one subject (`span` of a trace), so a
  * list keeps its filters as the subject changes. */
 export function withoutKeys(search: string | URLSearchParams, keys: string[]): string {
-  const q = new URLSearchParams(search);
+  const q = pageParams(search);
   for (const k of keys) q.delete(k);
   const s = q.toString();
   return s ? `?${s}` : "";
@@ -106,7 +115,7 @@ export function useRememberedTab(view: string, ids: string[]): [string, (id: str
   const [params, setParams] = useSearchParams();
   const asked = params.get("tab");
   const current = asked && ids.includes(asked) ? asked : ids[0];
-  const search = params.toString();
+  const search = pageParams(params).toString();
   useEffect(() => remember(`${view}:${current}`, search), [view, current, search]);
   const choose = (id: string) => {
     if (id === current) return;

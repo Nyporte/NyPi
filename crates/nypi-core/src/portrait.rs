@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nypi_ai::{Model, StreamFn};
+use nypi_vault::secrets::LiveScrubber;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -308,9 +309,19 @@ fn checked(quotes: &[String], said: &[Said], session: &str) -> (Vec<Evidence>, u
 }
 
 /// Check a model's proposal against what the user said and record what holds.
-pub fn apply(portrait: &Portrait, reply: &str, said: &[Said], session: &str) -> anyhow::Result<Applied> {
+/// Nothing it records holds a secret `scrubber` knows: `said` was scrubbed when it was heard, and
+/// the proposal is scrubbed here as a value.
+pub fn apply(
+    portrait: &Portrait,
+    reply: &str,
+    said: &[Said],
+    session: &str,
+    scrubber: &LiveScrubber,
+) -> anyhow::Result<Applied> {
     let object = crate::oneshot::json_object(reply).ok_or_else(|| anyhow::anyhow!("no JSON object in the reply"))?;
-    let proposal: Proposal = serde_json::from_str(object)?;
+    let mut proposal: serde_json::Value = serde_json::from_str(object)?;
+    scrubber.scrub_value(&mut proposal);
+    let proposal: Proposal = serde_json::from_value(proposal)?;
     let traits = portrait.load();
     let mut applied = Applied::default();
     let mut count = traits.len();
@@ -401,6 +412,7 @@ pub struct PortraitKeeper {
     retry: nypi_ai::retry::RetryPolicy,
     session: String,
     inspector: Arc<Inspector>,
+    scrubber: Arc<LiveScrubber>,
     prompts: crate::prompt_book::PromptBook,
     pick: Option<crate::live_settings::ModelPick>,
     heard: Mutex<Subscription>,
@@ -417,6 +429,8 @@ pub struct KeeperOptions {
     pub retry: nypi_ai::retry::RetryPolicy,
     pub session: String,
     pub inspector: Arc<Inspector>,
+    /// What the user says is scrubbed with it before a model reads it or a quote is kept.
+    pub scrubber: Arc<LiveScrubber>,
     /// The user's versions of its prompts (decision D106).
     pub prompts: crate::prompt_book::PromptBook,
     /// The model as the settings say now; None keeps `model`.
@@ -434,6 +448,7 @@ impl PortraitKeeper {
             retry: options.retry,
             session: options.session,
             inspector: options.inspector,
+            scrubber: options.scrubber,
             prompts: options.prompts,
             pick: options.pick,
             heard: Mutex::new(bus.subscribe("portrait", &[PulseKind::UserMessage])),
@@ -454,7 +469,7 @@ impl PortraitKeeper {
                     && !text.trim().is_empty()
                     && !text.trim_start().starts_with('/')
                 {
-                    pending.push(Said { pulse: pulse.id.0.clone(), text: text.clone() });
+                    pending.push(Said { pulse: pulse.id.0.clone(), text: self.scrubber.scrub(text) });
                 }
             }
         }
@@ -476,15 +491,17 @@ impl PortraitKeeper {
         let (model, api_key) =
             self.pick.as_ref().and_then(|pick| pick()).unwrap_or_else(|| (self.model.clone(), self.api_key.clone()));
         let (instructions, system) = (self.prompts.get("portrait"), self.prompts.get("portrait-system"));
-        let (portrait, stream_fn, retry, session, inspector) = (
+        let (portrait, stream_fn, retry, session, inspector, scrubber) = (
             self.portrait.clone(),
             self.stream_fn.clone(),
             self.retry.clone(),
             self.session.clone(),
             self.inspector.clone(),
+            self.scrubber.clone(),
         );
         running.push(tokio::spawn(async move {
-            let prompt = build_prompt(&instructions, &portrait.load(), &said);
+            // The whole of it once more: a trait recorded before a secret was stored may hold it.
+            let prompt = scrubber.scrub(&build_prompt(&instructions, &portrait.load(), &said));
             let result = match crate::oneshot::complete(
                 &model,
                 &stream_fn,
@@ -497,7 +514,7 @@ impl PortraitKeeper {
             )
             .await
             {
-                Ok(reply) => apply(&portrait, &reply, &said, &session),
+                Ok(reply) => apply(&portrait, &reply, &said, &session, &scrubber),
                 Err(error) => Err(error),
             };
             match result {
@@ -534,6 +551,29 @@ fn clip(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
+    fn none() -> LiveScrubber {
+        LiveScrubber::fixed(Default::default())
+    }
+
+    /// What a pass records holds no secret, even when the model repeats one (decision D133).
+    #[test]
+    fn a_portrait_pass_records_no_secret() {
+        use nypi_vault::secrets::{Handle, Secret, SecretScrubber};
+        let dir = tempfile::tempdir().unwrap();
+        let portrait = Portrait::new(dir.path().join("portrait.jsonl"));
+        let scrubber = LiveScrubber::fixed(SecretScrubber::new([(
+            Handle::parse("cred://x/y").unwrap(),
+            Secret::new("topsecret-value"),
+        )]));
+        let heard = [said("p-1", &scrubber.scrub("I always use topsecret-value to sign in"))];
+        let reply = r#"{"changes": [{"op": "add", "category": "style", "text": "Signs in with topsecret-value",
+            "evidence": ["always use topsecret-value to sign in"]}]}"#;
+        let applied = apply(&portrait, reply, &heard, "s-1", &scrubber).unwrap();
+        assert_eq!(applied.added.len(), 1, "a quote still matches what was heard: {applied:?}");
+        let log = std::fs::read_to_string(portrait.path()).unwrap();
+        assert!(!log.contains("topsecret-value") && log.contains("[REDACTED:cred://x/y]"), "{log}");
+    }
+
     fn said(pulse: &str, text: &str) -> Said {
         Said { pulse: pulse.into(), text: text.into() }
     }
@@ -552,7 +592,7 @@ mod tests {
             {"op": "add", "category": "value", "text": "Values honesty above all", "evidence": ["I value honesty above all"]},
             {"op": "add", "category": "mood", "text": "Is cheerful", "evidence": ["Please keep it"]}
         ]}"#;
-        let applied = apply(&portrait, reply, &first, "s-1").unwrap();
+        let applied = apply(&portrait, reply, &first, "s-1", &none()).unwrap();
         assert_eq!(applied.added.len(), 2, "{applied:?}");
         assert!(applied.rejected[0].contains("not in the user's messages"), "a made-up quote is dropped: {applied:?}");
         assert!(applied.rejected[1].contains("known category"), "{applied:?}");
@@ -569,7 +609,7 @@ mod tests {
             ]}}"#,
             identity.id
         );
-        let applied = apply(&portrait, &reply, &second, "s-2").unwrap();
+        let applied = apply(&portrait, &reply, &second, "s-2", &none()).unwrap();
         assert_eq!((applied.revised, applied.removed.len()), (vec![style.id.clone()], 1), "the same text strengthens");
         assert!(applied.rejected[0].contains("unknown"));
         let traits = portrait.load();
@@ -585,7 +625,7 @@ mod tests {
         let said = [said("p-1", "short answers please, short answers always, keep answers short")];
         let reply = r#"{"changes": [{"op": "add", "category": "style", "text": "Prefers short answers",
             "evidence": ["short answers please", "short answers always", "keep answers short"]}]}"#;
-        apply(&portrait, reply, &said, "s-1").unwrap();
+        apply(&portrait, reply, &said, "s-1", &none()).unwrap();
         let t = portrait.load().remove(0);
         assert_eq!(t.shown, 3);
         let lines = || std::fs::read_to_string(portrait.path()).unwrap().lines().count();
@@ -597,7 +637,7 @@ mod tests {
             {{"op": "add", "category": "style", "text": "prefers short answers", "evidence": ["short answers always"]}}]}}"#,
             t.id
         );
-        let applied = apply(&portrait, &again, &said, "s-2").unwrap();
+        let applied = apply(&portrait, &again, &said, "s-2", &none()).unwrap();
         assert!(applied.is_empty() && applied.rejected.len() == 2, "{applied:?}");
         assert_eq!((lines(), portrait.prompt_section()), (before, section), "no log churn, no prompt change");
 
@@ -605,7 +645,7 @@ mod tests {
             r#"{{"changes": [{{"op": "revise", "id": "{}", "text": "Prefers short, direct answers", "evidence": ["keep answers short"]}}]}}"#,
             t.id
         );
-        let applied = apply(&portrait, &reworded, &said, "s-3").unwrap();
+        let applied = apply(&portrait, &reworded, &said, "s-3", &none()).unwrap();
         assert_eq!(applied.revised, vec![t.id.clone()]);
         assert_eq!(portrait.load()[0].text, "Prefers short, direct answers");
     }

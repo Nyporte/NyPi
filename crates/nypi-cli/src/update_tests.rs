@@ -129,6 +129,11 @@ fn updater(paths: &Paths, base: &str, key: &str, current: &str) -> Updater {
     Updater::with(paths, source, Some(key.to_string()), TARGET, Version::parse(current).unwrap())
 }
 
+/// The lock on changing what is installed, as the supervisor takes it.
+fn held(paths: &Paths) -> update::Changing {
+    update::changing(paths).expect("no other change is under way")
+}
+
 fn installed(paths: &Paths) -> Vec<u8> {
     std::fs::read(update::binary(paths)).unwrap()
 }
@@ -152,7 +157,7 @@ async fn a_signed_release_is_checked_and_put_in_place_and_can_be_rolled_back() {
     assert_eq!((pending.from_version.as_str(), pending.to_version.as_str()), ("0.4.0", "0.4.1"));
     assert!(!paths.home.join("bin/.staging").exists() && !paths.home.join("bin/nypi.new").exists());
 
-    let back = update::rollback(&paths).unwrap();
+    let back = update::rollback(&paths).await.unwrap();
     assert_eq!(back, "0.4.0");
     assert_eq!(installed(&paths), b"old");
     assert!(update::pending(&paths).is_none());
@@ -206,7 +211,7 @@ async fn a_downgrade_needs_the_version_named() {
     let updater = updater(&paths, &base, &pair.public, "0.5.0");
     assert_eq!(updater.apply(&Options::default(), false).await.unwrap(), Applied::UpToDate { version: "0.5.0".into() });
     assert_eq!(installed(&paths), b"old");
-    let named = Options { version: Some("v0.4.1".into()), allow_unsigned: false };
+    let named = Options { version: Some("v0.4.1".into()), ..Default::default() };
     assert!(matches!(updater.apply(&named, false).await.unwrap(), Applied::Swapped { .. }));
     assert_eq!(installed(&paths), stub("0.4.1"));
 }
@@ -232,7 +237,7 @@ async fn the_supervisor_keeps_an_update_that_stays_up_and_puts_back_one_that_doe
     assert_eq!(update::verdict(&pending, later, None, false), Verdict::RollBack, "never up within 90 seconds");
     assert_eq!(update::verdict(&pending, now, None, false), Verdict::Wait);
 
-    let said = update::roll_back_failed(&paths).unwrap();
+    let said = update::roll_back_failed(&held(&paths), &paths).await.unwrap();
     assert_eq!(said, "Failed: update to v0.4.1 did not stay healthy; rolled back to v0.4.0.");
     assert_eq!(installed(&paths), b"old");
     assert!(update::pending(&paths).is_none());
@@ -260,7 +265,7 @@ async fn the_supervisor_keeps_an_update_that_stays_up_and_puts_back_one_that_doe
     state.blocked_version = None;
     update::save_state(&paths, &state);
     updater.apply(&Options::default(), false).await.unwrap();
-    assert!(update::confirm(&paths).is_some());
+    assert!(update::confirm(&held(&paths), &paths).is_some());
     assert!(update::pending(&paths).is_none());
     assert_eq!(update::state(&paths).last_applied.as_deref(), Some("0.4.1"));
 }
@@ -329,6 +334,7 @@ async fn the_supervisor_rolls_back_an_update_whose_service_stays_down() {
     updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
     let mut pending = update::pending(&paths).unwrap();
     pending.started_at = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+    update::save_pending(&paths, &pending);
     let mut state = crate::supervisor::State::default();
     let wanted = crate::supervisor::Services { node: true, ..Default::default() };
     let raised = crate::supervisor::watch_update(&paths, &Settings::default(), wanted, &mut state, &pending).await;
@@ -376,34 +382,27 @@ async fn a_new_binary_restarts_what_ran_the_old_one_and_a_supervisor_that_cannot
     update::save_pending(&paths, &pending);
 
     // A node an earlier supervisor started, on the old binary.
-    let mut old = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-    let pid = old.id();
-    std::thread::spawn(move || old.wait());
-    let status = serde_json::json!({ "pid": pid, "connected": true, "address": "", "path": "direct", "since": "" });
-    std::fs::create_dir_all(paths.node_status().parent().unwrap()).unwrap();
-    std::fs::write(paths.node_status(), status.to_string()).unwrap();
+    let mut node = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = node.id();
+    std::thread::spawn(move || node.wait());
+    record_node(&paths, pid);
+    let old = nypi_core::process_status::Process::of(pid).unwrap();
     let mut state = crate::supervisor::State::default();
     assert!(crate::supervisor::restart_on_new_binary(&paths, &mut state).await);
-    for _ in 0..50 {
-        if !nypi_core::ledger::process_alive(pid) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(!nypi_core::ledger::process_alive(pid), "the old node was stopped");
+    assert!(!old.alive(), "the old node was stopped");
     let pending = update::pending(&paths).unwrap();
     assert!(pending.restarted && pending.started_at != "2026-01-01T00:00:00Z", "its clock starts again");
     assert!(!crate::supervisor::restart_on_new_binary(&paths, &mut state).await, "once");
 
     for start in 1..=crate::supervisor::PENDING_STARTS {
-        assert_eq!(crate::supervisor::guard_starts(&paths), None, "start {start} is the new binary's to take");
+        assert_eq!(crate::supervisor::guard_starts(&paths).await, None, "start {start} is the new binary's to take");
     }
     assert_eq!(update::pending(&paths).unwrap().supervisor_starts, crate::supervisor::PENDING_STARTS);
-    let said = crate::supervisor::guard_starts(&paths).expect("put back");
+    let said = crate::supervisor::guard_starts(&paths).await.expect("put back");
     assert!(said.contains("rolled back to v0.4.0"), "{said}");
     assert_eq!(installed(&paths), b"old");
     assert!(update::pending(&paths).is_none());
-    assert_eq!(crate::supervisor::guard_starts(&paths), None, "nothing pending: nothing to count");
+    assert_eq!(crate::supervisor::guard_starts(&paths).await, None, "nothing pending: nothing to count");
 }
 
 /// Decision D99: an automatic update that fails is said once per version; a build without a key
@@ -518,7 +517,7 @@ async fn an_app_release_is_put_in_place_whole_and_can_be_rolled_back() {
     assert!(!paths.home.join("bin/.staging").exists());
     let leftovers: Vec<_> = std::fs::read_dir(paths.home.join("Applications")).unwrap().flatten().collect();
     assert_eq!(leftovers.len(), 1, "nothing but the app beside it: {leftovers:?}");
-    update::confirm(&paths);
+    update::confirm(&held(&paths), &paths);
 
     publish(&server, &pair, "0.4.2", &app_tarball("0.4.2"), None);
     updater(&paths, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
@@ -526,7 +525,7 @@ async fn an_app_release_is_put_in_place_whole_and_can_be_rolled_back() {
     let prev = paths.home.join("bin/NyPi.app.prev");
     assert_eq!(std::fs::read_to_string(prev.join("Contents/Info.plist")).unwrap(), "<plist>0.4.1</plist>");
 
-    assert_eq!(update::rollback(&paths).unwrap(), "0.4.1");
+    assert_eq!(update::rollback(&paths).await.unwrap(), "0.4.1");
     assert_eq!(app_says(&paths), "<plist>0.4.1</plist>");
     assert!(!prev.exists() && update::pending(&paths).is_none());
     assert_eq!(std::fs::read_link(update::binary(&paths)).unwrap(), program);
@@ -589,11 +588,11 @@ async fn the_supervisor_puts_back_the_previous_app_or_the_binary_before_it() {
     publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);
     let (_home, paths) = home();
     updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
-    update::confirm(&paths);
+    update::confirm(&held(&paths), &paths);
     publish(&server, &pair, "0.4.2", &app_tarball("0.4.2"), None);
     updater(&paths, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
     assert!(update::can_roll_back(&paths));
-    let said = update::roll_back_failed(&paths).unwrap();
+    let said = update::roll_back_failed(&held(&paths), &paths).await.unwrap();
     assert_eq!(said, "Failed: update to v0.4.2 did not stay healthy; rolled back to v0.4.1.");
     assert_eq!(app_says(&paths), "<plist>0.4.1</plist>");
     assert_eq!(update::state(&paths).blocked_version.as_deref(), Some("0.4.2"));
@@ -606,11 +605,11 @@ async fn the_supervisor_puts_back_the_previous_app_or_the_binary_before_it() {
 
     let (_first_home, first) = home();
     updater(&first, &base, &pair.public, "0.4.0")
-        .apply(&Options { version: Some("0.4.1".into()), allow_unsigned: false }, false)
+        .apply(&Options { version: Some("0.4.1".into()), ..Default::default() }, false)
         .await
         .unwrap();
     assert!(update::can_roll_back(&first));
-    update::roll_back_failed(&first).unwrap();
+    update::roll_back_failed(&held(&first), &first).await.unwrap();
     assert_eq!(installed(&first), b"old", "the single binary is back");
     assert!(!std::fs::symlink_metadata(update::binary(&first)).unwrap().file_type().is_symlink());
     assert!(!app(&first).exists(), "the app that failed is gone");
@@ -646,4 +645,228 @@ fn an_app_packed_by_the_systems_tar_unpacks_whole() {
     assert_eq!(std::fs::read(&program).unwrap(), stub("0.4.1"));
     assert_eq!(std::fs::metadata(&program).unwrap().permissions().mode() & 0o777, 0o755);
     assert!(into.join("NyPi.app/Contents/Resources").is_dir());
+}
+
+/// `run/node.json` as a running node with `pid` keeps it.
+fn record_node(paths: &Paths, pid: u32) {
+    let status = crate::node::NodeStatus { pid, connected: true, ..Default::default() };
+    nypi_core::process_status::ProcessStatus::at(paths.node_status()).write(&status).unwrap();
+}
+
+/// Decision D133: an older release, as validly signed as ever, answered for the version asked
+/// for (or as the latest) puts nothing in place: not in the background, not for the hub, and not
+/// by hand. Going back is the user's, on the machine, by naming the version.
+#[tokio::test]
+async fn an_older_signed_release_is_never_replayed_as_the_one_asked_for() {
+    let pair = crate::release::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
+    // The server answers for 0.6.0 with 0.4.1's manifest and signature.
+    for file in ["manifest.json", "manifest.json.sig"] {
+        let old = server.files.lock().unwrap()[&format!("/download/v0.4.1/{file}")].clone();
+        server.put(&format!("/download/v0.6.0/{file}"), old);
+    }
+    let (_home, paths) = home();
+    let updater = updater(&paths, &base, &pair.public, "0.5.0");
+    let named =
+        |version: &str, newer_only: bool| Options { version: Some(version.into()), newer_only, ..Default::default() };
+    for (newer_only, automatic) in [(false, false), (true, false), (false, true)] {
+        let error = updater.apply(&named("0.6.0", newer_only), automatic).await.unwrap_err();
+        assert!(format!("{error:#}").contains("manifest of 0.4.1, not of 0.6.0"), "{error:#}");
+    }
+
+    // The older version named as itself, by the supervisor or the hub.
+    for (newer_only, automatic) in [(true, false), (false, true)] {
+        let error = updater.apply(&named("0.4.1", newer_only), automatic).await.unwrap_err();
+        assert!(format!("{error:#}").contains("0.4.1 is older than 0.5.0"), "{error:#}");
+    }
+    // In auto mode, whose last check had said 0.6.0: the version it names is replayed too.
+    let mut settings = Settings::default();
+    settings.update.mode = UpdateMode::Auto;
+    let etag =
+        format!("\"{}\"", nypi_mesh::state::sha(&server.files.lock().unwrap()["/latest/download/manifest.json"]));
+    let state = update::State { etag: Some(etag), latest: Some("0.6.0".into()), ..Default::default() };
+    update::save_state(&paths, &state);
+    let told = Mutex::new(None);
+    let tell = async |text: String| *told.lock().unwrap() = Some(text);
+    assert!(!update::background(&paths, &settings, &updater, || true, tell).await);
+    assert!(told.into_inner().unwrap().unwrap().contains("not of 0.6.0"));
+    assert!(!server.asked_for(".tar.gz"), "no archive was even fetched");
+    assert_eq!(installed(&paths), b"old");
+    assert!(update::pending(&paths).is_none());
+
+    // The same version again, carried by the hub, is nothing to do.
+    publish(&server, &pair, "0.5.0", &tarball(&[("nypi", stub("0.5.0"))]), None);
+    let same = updater.apply(&named("0.5.0", true), false).await.unwrap();
+    assert_eq!(same, Applied::UpToDate { version: "0.5.0".into() });
+
+    // A version that is more than one is refused before anything is asked for.
+    server.asked.lock().unwrap().clear();
+    for bad in ["../../evil", "0.4.1-/../../x", "0.4.1-..", "latest"] {
+        assert!(updater.apply(&named(bad, false), false).await.is_err(), "{bad}");
+    }
+    assert!(server.asked.lock().unwrap().is_empty());
+}
+
+/// Decision D133: a manifest that never ends is dropped at its limit, not read into memory, and
+/// an archive signed as larger than any release is not fetched.
+#[tokio::test]
+async fn an_endless_manifest_and_a_huge_archive_are_given_up() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = sent.clone();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = [0u8; 1024];
+        let _ = stream.read(&mut head).await;
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+        // Without an end, until the reader goes.
+        while stream.write_all(&[b' '; 64 * 1024]).await.is_ok() {
+            counting.fetch_add(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let pair = crate::release::generate().unwrap();
+    let (_home, paths) = home();
+    let checking = updater(&paths, &base, &pair.public, "0.4.0");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), checking.check(false)).await.unwrap();
+    assert!(format!("{:#}", error.unwrap_err()).contains("too large"));
+    let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(sent < 64 << 20, "given up near the limit, not after {sent} bytes");
+
+    let server = Server::default();
+    let base = server.start().await;
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "version": "0.4.1", "tag": "v0.4.1",
+        "assets": { TARGET: { "file": "a.tar.gz", "sha256": "ab", "size": 1u64 << 40 } },
+    }))
+    .unwrap();
+    let signature = crate::release::sign(&pair.private_pkcs8, &manifest).unwrap().into_bytes();
+    server.put("/latest/download/manifest.json", manifest);
+    server.put("/latest/download/manifest.json.sig", signature);
+    let refused = updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("more than any release"), "{refused:#}");
+    assert!(!server.asked_for(".tar.gz") && installed(&paths) == b"old");
+}
+
+/// Decision D133: what an archive unpacks to has a limit, whatever it weighs packed, and what is
+/// left out of it counts.
+#[test]
+fn an_archive_that_unpacks_without_end_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("a.tar.gz");
+    let zeros = vec![0u8; 4 << 20];
+    for name in ["nypi", "README"] {
+        let packed = tarball(&[(name, zeros.clone()), ("NyPi.app/x", b"x".to_vec())]);
+        assert!(packed.len() < 100_000, "small packed: {}", packed.len());
+        std::fs::write(&archive, packed).unwrap();
+        let error = update::extract_within(&archive, &dir.path().join(name), 1 << 20).unwrap_err();
+        assert!(error.contains("unpacks to more") || error.contains("does not read"), "{name}: {error}");
+        let whole: u64 = std::fs::metadata(dir.path().join(name).join("nypi")).map_or(0, |meta| meta.len());
+        assert!(whole <= 1 << 20, "{name}: {whole} bytes written");
+    }
+}
+
+/// Decision D133: one change of what is installed at a time, and what a killed update left in
+/// the staging folder does not stay.
+#[tokio::test]
+async fn one_change_of_what_is_installed_at_a_time() {
+    let pair = crate::release::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
+    let (_home, paths) = home();
+    let updater = updater(&paths, &base, &pair.public, "0.4.0");
+    std::fs::create_dir_all(paths.home.join("bin/.staging/left.unpacked")).unwrap();
+    let other = held(&paths);
+    let busy = updater.apply(&Options::default(), false).await.unwrap_err();
+    assert!(format!("{busy:#}").contains("under way on this machine"), "{busy:#}");
+    assert!(update::rollback(&paths).await.is_err(), "nor a rollback");
+    let mut state = crate::supervisor::State::default();
+    let pending = update::Pending::default();
+    update::save_pending(&paths, &pending);
+    assert!(!crate::supervisor::restart_on_new_binary(&paths, &mut state).await, "left to the next round");
+    let wanted = crate::supervisor::Services { node: true, ..Default::default() };
+    let late = update::Pending { started_at: "2026-01-01T00:00:00Z".into(), ..Default::default() };
+    update::save_pending(&paths, &late);
+    let raised = crate::supervisor::watch_update(&paths, &Settings::default(), wanted, &mut state, &late).await;
+    assert!(raised.is_none() && update::pending(&paths) == Some(late), "nor a verdict");
+    drop(other);
+    update::clear_pending(&paths);
+    updater.apply(&Options::default(), false).await.unwrap();
+    assert!(!paths.home.join("bin/.staging").exists());
+}
+
+/// Decision D133: an update over one that is not confirmed yet keeps the version that held, so a
+/// rollback goes back to it and not to the one nobody saw stay up. A binary and an app alike.
+#[tokio::test]
+async fn an_unconfirmed_update_never_becomes_the_version_to_go_back_to() {
+    let pair = crate::release::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
+    let (_home, paths) = home();
+    updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
+    publish(&server, &pair, "0.4.2", &tarball(&[("nypi", stub("0.4.2"))]), None);
+    updater(&paths, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
+    assert_eq!(installed(&paths), stub("0.4.2"));
+    let pending = update::pending(&paths).unwrap();
+    assert_eq!((pending.from_version.as_str(), pending.to_version.as_str()), ("0.4.0", "0.4.2"));
+    assert_eq!(update::rollback(&paths).await.unwrap(), "0.4.0");
+    assert_eq!(installed(&paths), b"old");
+
+    let (_app_home, mac) = home();
+    publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);
+    updater(&mac, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
+    update::confirm(&held(&mac), &mac);
+    for version in ["0.4.2", "0.4.3"] {
+        publish(&server, &pair, version, &app_tarball(version), None);
+        updater(&mac, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
+        assert_eq!(app_says(&mac), format!("<plist>{version}</plist>"));
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(mac.home.join("Applications")).unwrap().flatten().collect();
+    assert_eq!(leftovers.len(), 1, "the unconfirmed app is gone: {leftovers:?}");
+    let said = update::roll_back_failed(&held(&mac), &mac).await.unwrap();
+    assert!(said.contains("rolled back to v0.4.1"), "{said}");
+    assert_eq!(app_says(&mac), "<plist>0.4.1</plist>");
+}
+
+/// Decision D133: after `nypi update rollback` the pending note is gone, and the supervisor
+/// started on the old binary still stops, once, what a killed supervisor left running on the
+/// version that went; the app that was put back (or went) is named for a running NyPi.app.
+#[tokio::test]
+async fn a_rollback_restarts_what_ran_the_version_that_went() {
+    let pair = crate::release::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
+    let (_home, paths) = home();
+    updater(&paths, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
+    let mut state = crate::supervisor::State::default();
+    assert!(crate::supervisor::restart_on_new_binary(&paths, &mut state).await, "onto the new binary");
+    update::rollback(&paths).await.unwrap();
+    assert!(update::pending(&paths).is_none() && update::must_restart(&paths));
+
+    let mut node = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = node.id();
+    std::thread::spawn(move || node.wait());
+    record_node(&paths, pid);
+    let running = nypi_core::process_status::Process::of(pid).unwrap();
+    let mut next = crate::supervisor::State::default();
+    assert!(crate::supervisor::restart_on_new_binary(&paths, &mut next).await);
+    assert!(!running.alive(), "the failed version's node was stopped");
+    assert!(!update::must_restart(&paths));
+    assert!(!crate::supervisor::restart_on_new_binary(&paths, &mut next).await, "once");
+    assert!(update::rollback(&paths).await.is_err(), "nothing more to go back to");
+    assert!(!update::must_restart(&paths), "and nothing to restart for it");
+
+    let (_app_home, mac) = home();
+    publish(&server, &pair, "0.4.1", &app_tarball("0.4.1"), None);
+    updater(&mac, &base, &pair.public, "0.4.0").apply(&Options::default(), false).await.unwrap();
+    update::confirm(&held(&mac), &mac);
+    publish(&server, &pair, "0.4.2", &app_tarball("0.4.2"), None);
+    updater(&mac, &base, &pair.public, "0.4.1").apply(&Options::default(), false).await.unwrap();
+    assert_eq!(update::restore_previous(&held(&mac), &mac).unwrap(), update::App::Restored(app(&mac)));
+    assert_eq!(update::restore_previous(&held(&mac), &mac).unwrap(), update::App::Gone, "the binary before any app");
 }

@@ -74,8 +74,8 @@ where
     // One writer, so two calls' messages never interleave within a line.
     let writing = tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
-            let Ok(mut line) = serde_json::to_vec(&message) else { continue };
-            line.push(b'\n');
+            // Never longer than the other end takes, which would drop the link.
+            let Some(line) = crate::frame::line(message) else { continue };
             if write.write_all(&line).await.is_err() {
                 break;
             }
@@ -114,7 +114,7 @@ where
             ToNode::Ping => {
                 let _ = events.send(FromNode::Pong);
             }
-            ToNode::Hub { epoch, direct } => node.hub_said(epoch, direct),
+            ToNode::Hub { epoch, direct, proof } => node.hub_said(epoch, direct, proof),
             // Answers go to whichever link is up when they are ready, as a call's messages do:
             // the hub keeps the question on its register, so a link that replaced this one
             // (relay to direct) still finds who asked.
@@ -297,7 +297,19 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
     loop {
         tokio::select! {
             line = session.rx_lines.recv() => match line {
-                Some(crate::AcpIncoming::Line(line)) => tell(&node, FromNode::AcpRecv { id: id.clone(), line }),
+                Some(crate::AcpIncoming::Line(line)) => {
+                    let said = FromNode::AcpRecv { id: id.clone(), line };
+                    if !crate::frame::fits(&said) {
+                        // Left out, it would be an answer the hub waits for without end: the
+                        // session ends, saying why.
+                        if forget_acp(&node, &id, serial) {
+                            let reason = Some("the harness sent a message longer than a link carries".into());
+                            tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail: None });
+                        }
+                        break;
+                    }
+                    tell(&node, said)
+                }
                 Some(crate::AcpIncoming::Closed { reason, stderr_tail }) => {
                     if forget_acp(&node, &id, serial) {
                         tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail });

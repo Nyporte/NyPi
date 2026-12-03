@@ -10,7 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { TraceList as TraceListData } from "@/api/types";
 import { ago, cost, duration, pct } from "@/lib/format";
-import { traceListQuery, withoutKeys } from "@/lib/routes";
+import { pageParams, traceListQuery, withoutKeys } from "@/lib/routes";
 import { applyToList, type ListFilter } from "@/lib/traceIndex";
 import { useApi } from "@/lib/useApi";
 import { useBoard } from "@/store";
@@ -57,7 +57,7 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
   const scroller = useRef<HTMLDivElement>(null);
 
   const set = (key: string, value: string) => {
-    const next = new URLSearchParams(params);
+    const next = pageParams(params);
     if (value) next.set(key, value);
     else next.delete(key);
     setParams(next, { replace: true });

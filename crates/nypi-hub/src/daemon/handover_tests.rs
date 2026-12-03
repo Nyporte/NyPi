@@ -14,7 +14,7 @@ use super::*;
 use nypi_mesh::direct::Directions;
 use nypi_mesh::instance::{Instance, Mode};
 use nypi_mesh::pairing::{self, Purpose, Trust, Way};
-use nypi_mesh::reach::Reach;
+use nypi_mesh::reach::{self, Reach};
 use nypi_mesh::standby::{self, Said};
 
 const SECRET: &str = "sk-moved-0123456789abcdef";
@@ -284,14 +284,57 @@ async fn a_forced_takeover_makes_the_old_hub_step_down_when_it_comes_back() {
     assert!(!mini.pending_notice().exists());
 }
 
-/// With the relay out of reach, an old hub learns of the higher epoch from a node that knows it,
-/// and steps down.
+/// A hello naming `epoch` with `proof`, said by the machine whose home is `paths` to the hub at
+/// `address`: what the hub answered.
+async fn say(paths: &Paths, address: &str, fingerprint: &str, hello: &pairing::Hello) -> pairing::Answer {
+    use tokio::io::AsyncWriteExt;
+    let key = nypi_node::identity::Identity::load_or_create(&paths.device_key()).unwrap();
+    let stream = key.dial(address, fingerprint).await.unwrap();
+    let (read, mut write) = tokio::io::split(stream);
+    write.write_all(format!("{}\n", serde_json::to_string(hello).unwrap()).as_bytes()).await.unwrap();
+    let mut read = BufReader::new(read);
+    serde_json::from_str(&nypi_node::link::read_line(&mut read, 1 << 16).await.unwrap().unwrap()).unwrap()
+}
+
+/// With the relay out of reach, an old hub is shown the higher epoch by a node that was given the
+/// hub key's proof of it, and steps down. Nobody else can do that (decision D133): not a stranger,
+/// not an admitted machine with a bare number, a proof of another key, or one it changed, and not a
+/// stranger that has a real proof, whose hello is not read for epochs at all.
 #[tokio::test]
-async fn an_old_hub_learns_of_the_higher_epoch_from_a_node() {
+async fn an_old_hub_steps_down_for_its_own_keys_proof_and_for_no_claim() {
+    use nypi_mesh::epoch;
+    use pairing::{Answer, Hello};
     let (_mini_home, mini) = hub_home("http://127.0.0.1:9");
     let fingerprint = Instance::load(&mini).unwrap().hub_fingerprint;
+    let key = nypi_node::identity::Identity::load_or_create(&mini.hub_key()).unwrap();
+    let other = nypi_node::identity::Identity::generate().unwrap();
     let (old, _stop, _nodes, address, _work) = run_hub(&mini, None).await;
-    let (_node_home, node) = home_with(r#"{ "envFiles": [] }"#);
+    let (_node_home, node) = joined(&mini, &address, "http://127.0.0.1:9", "worker", Trust::ExecOnly).await;
+    let (_stranger_home, stranger) = home_with(r#"{ "envFiles": [] }"#);
+    let claim = |purpose, proof| Hello { purpose, epoch: u64::MAX, proof, ..Default::default() };
+    let changed = epoch::EpochProof { epoch: u64::MAX, ..epoch::prove(&key, 2) };
+    for proof in [None, Some(epoch::prove(&other, u64::MAX)), Some(changed), Some(epoch::prove(&key, 1))] {
+        for purpose in [Purpose::Probe, Purpose::Node, Purpose::Talk] {
+            let answer = say(&node, &address, &fingerprint, &claim(purpose, proof.clone())).await;
+            match purpose {
+                Purpose::Probe => assert!(matches!(answer, Answer::Hub { epoch: 1 }), "{answer:?}"),
+                _ => {
+                    assert!(matches!(&answer, Answer::Refused { reason } if reason.contains("no proof")), "{answer:?}")
+                }
+            }
+            let answer = say(&stranger, &address, &fingerprint, &claim(purpose, proof.clone())).await;
+            assert!(matches!(answer, Answer::Hub { epoch: 1 } | Answer::Refused { .. }), "{answer:?}");
+        }
+    }
+    let real = Some(epoch::prove(&key, 2));
+    let answer = say(&stranger, &address, &fingerprint, &claim(Purpose::Probe, real.clone())).await;
+    assert!(matches!(answer, Answer::Hub { epoch: 1 }), "{answer:?}");
+    assert!(!old.is_finished(), "still running");
+    assert_eq!(Instance::load(&mini).map(|i| (i.mode, i.epoch)), Some((Mode::Hub, 1)));
+    assert!(!mini.diverged().exists(), "nothing set aside");
+
+    // The node was told of the hub's move by the hub that has it now, proof and all.
+    reach::remember_hub(&node, 2, &[], real.as_ref(), None);
     let probed = pairing::probe(&node, &Way::Direct(address), Some(&fingerprint), 2).await;
     assert!(probed.unwrap_err().to_string().contains("replaced by one at epoch 2"));
     let Ended::Handover(handover) = tokio::time::timeout(Duration::from_secs(20), old).await.unwrap().unwrap() else {
@@ -299,6 +342,73 @@ async fn an_old_hub_learns_of_the_higher_epoch_from_a_node() {
     };
     assert!(matches!(handover.outcome().await, Outcome::SteppedDown { epoch: 2, .. }));
     assert_eq!(Instance::load(&mini).unwrap().epoch, 2);
+}
+
+/// A node keeps the proof its hub gives it in the welcome, so it can show it later; one that is
+/// not the hub key's, or not of the epoch it knows, is not kept.
+#[tokio::test]
+async fn a_node_keeps_its_hubs_proof_of_the_epoch() {
+    use nypi_mesh::epoch;
+    let (_mini_home, mini) = hub_home("http://127.0.0.1:9");
+    let fingerprint = Instance::load(&mini).unwrap().hub_fingerprint;
+    let (_old, stop, _nodes, address, _work) = run_hub(&mini, None).await;
+    let (_node_home, node) = joined(&mini, &address, "http://127.0.0.1:9", "worker", Trust::ExecOnly).await;
+    reach::connect(&node, &crate::mesh::read(&node), Purpose::Node, &Reach::on(None)).await.unwrap();
+    let kept = Instance::load(&node).unwrap().epoch_proof.expect("kept from the welcome");
+    assert_eq!(epoch::check(&fingerprint, &kept).map(|proven| proven.get()), Some(1));
+    let other = nypi_node::identity::Identity::generate().unwrap();
+    reach::remember_hub(&node, 1, &[], Some(&epoch::prove(&other, 1)), None);
+    assert_eq!(Instance::load(&node).unwrap().epoch_proof, Some(kept), "a stranger's is not taken");
+    reach::remember_hub(&node, 2, &[], None, None);
+    assert_eq!(Instance::load(&node).unwrap().epoch_proof, None, "nor an old one kept for a newer epoch");
+    stop.cancel();
+}
+
+/// The relay holds no hub key (decision D133): one that refuses the hub for an epoch it made up
+/// moves nothing, with no proof or with a proof of another key; one that passes on the hub key's
+/// own proof does.
+#[tokio::test]
+async fn a_relays_word_moves_no_hub_and_a_proof_it_passes_on_does() {
+    use nypi_mesh::relay::Control;
+    use nypi_mesh::{epoch, ws};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry = format!("http://{}", listener.local_addr().unwrap());
+    let (_mini_home, mini) = hub_home(&entry);
+    let key = nypi_node::identity::Identity::load_or_create(&mini.hub_key()).unwrap();
+    let other = nypi_node::identity::Identity::generate().unwrap();
+    let answers = Arc::new(Mutex::new(vec![
+        (2, Some(epoch::prove(&key, 2))),
+        (u64::MAX, Some(epoch::prove(&other, u64::MAX))),
+        (u64::MAX, None),
+    ]));
+    let refused = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (left, count) = (answers.clone(), refused.clone());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let Ok(Some(head)) = ws::read_head(&mut read, true).await else { continue };
+            // A link of its own through this relay (the hub asking) is answered by nobody.
+            if head.path != nypi_mesh::relay::HUB_PATH {
+                continue;
+            }
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut write, &ws::upgrade_response(&head)).await;
+            let (mut reader, mut writer) = (ws::Reader::new(read), ws::Writer::new(write, false));
+            let text = |control: &Control| ws::Message::Text(serde_json::to_string(control).unwrap());
+            let _ = writer.send(&text(&Control::Challenge { nonce: "n".into() })).await;
+            let _ = reader.next().await;
+            let Some((epoch, proof)) = left.lock().unwrap().pop() else { continue };
+            let _ = writer.send(&text(&Control::Refused { reason: "held".into(), epoch: Some(epoch), proof })).await;
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let (old, _stop, _nodes, _address, _work) = run_hub(&mini, Some(&entry)).await;
+    until("refused twice with a made-up epoch", || refused.load(Ordering::SeqCst) >= 2).await;
+    assert!(!mini.diverged().exists() && !old.is_finished(), "still the hub, nothing set aside");
+    let Ended::Handover(handover) = tokio::time::timeout(Duration::from_secs(20), old).await.unwrap().unwrap() else {
+        panic!("it did not step down for the real proof")
+    };
+    assert!(matches!(handover.outcome().await, Outcome::SteppedDown { epoch: 2, .. }));
 }
 
 /// The relay takes a higher epoch and closes the old control connection; it refuses a lower
@@ -312,7 +422,7 @@ async fn the_relay_holds_one_hub_by_its_epoch() {
     for (epoch, instance) in [(1, "i-b"), (2, "i-b")] {
         let (refused, ..) = register(&entry, &key, epoch, instance, &[]).await;
         assert!(
-            matches!(&refused, nypi_mesh::relay::Control::Refused { epoch: Some(2), reason } if reason.contains("epoch 2")),
+            matches!(&refused, nypi_mesh::relay::Control::Refused { epoch: Some(2), reason, .. } if reason.contains("epoch 2")),
             "{epoch} {instance}: {refused:?}"
         );
     }

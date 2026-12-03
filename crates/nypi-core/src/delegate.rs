@@ -242,7 +242,8 @@ impl Work {
             }
         }?;
         let id = outcome.task.clone().unwrap_or_else(|| TaskId("-".into()));
-        if let Err(error) = specialist.record_experience(&id, &outcome.status) {
+        let scrubber = crate::shared::live_scrubber(&self.paths.home);
+        if let Err(error) = specialist.record_experience(&id, &outcome.status, &scrubber) {
             self.inspector.alert(Alert::new(
                 crate::inspector::AlertLevel::Warning,
                 format!("{}: could not update the experience log: {error}", specialist.name),

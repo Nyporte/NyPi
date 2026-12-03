@@ -4,12 +4,14 @@ pub mod assets;
 pub(crate) mod bash;
 pub mod command;
 mod edit;
+mod files;
 mod find;
 mod goals;
 mod grep;
 pub mod http_request;
 mod ls;
 pub mod memory;
+mod output_log;
 mod read;
 pub mod schedule;
 mod self_prompt;
@@ -89,8 +91,8 @@ pub fn create_device_tools(
                 "edit" => Arc::new(EditTool { cwd, protected: protected.clone() }),
                 "bash" => Arc::new(BashTool { cwd, sandbox: sandbox.clone() }),
                 "grep" => Arc::new(GrepTool { cwd, protected: protected.clone() }),
-                "find" => Arc::new(FindTool { cwd }),
-                "ls" => Arc::new(LsTool { cwd }),
+                "find" => Arc::new(FindTool { cwd, protected: protected.clone() }),
+                "ls" => Arc::new(LsTool { cwd, protected: protected.clone() }),
                 _ => return None,
             })
         })
@@ -227,10 +229,10 @@ pub(crate) fn writable(protected: &crate::protected::Protected, path: &Path) -> 
 static FILE_LOCKS: crate::shared::SharedByKey<PathBuf, tokio::sync::Mutex<()>> = crate::shared::SharedByKey::new();
 
 /// Per-file lock so parallel edit/write calls to the same file cannot interleave. Held for the
-/// change; a file nobody is changing keeps no entry (decision D124).
+/// change; a file nobody is changing keeps no entry (decision D124). One lock however the file is
+/// spelled, whether or not it exists yet.
 pub(crate) fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    FILE_LOCKS.get_or_insert_with(key, tokio::sync::Mutex::default)
+    FILE_LOCKS.get_or_insert_with(nypi_vault::home::real_path(path), tokio::sync::Mutex::default)
 }
 
 /// A refusal the model reads when `text`, which `what` would keep (a memory, a goal, the self
@@ -266,7 +268,7 @@ mod tests {
         assert!(second.try_lock().is_err(), "the second change waits for the first");
         drop(held);
         drop((first, second));
-        let key = std::fs::canonicalize(&path).unwrap();
+        let key = nypi_vault::home::real_path(&path);
         assert!(!FILE_LOCKS.holds(&key), "nobody changes it any more");
         for n in 0..50 {
             let other = dir.path().join(format!("f{n}"));
@@ -274,8 +276,21 @@ mod tests {
         }
         let _last = file_lock(&dir.path().join("last"));
         for n in 0..50 {
-            assert!(!FILE_LOCKS.holds(&dir.path().join(format!("f{n}"))));
+            assert!(!FILE_LOCKS.holds(&nypi_vault::home::real_path(&dir.path().join(format!("f{n}")))));
         }
+    }
+
+    /// A file about to be made has the lock it will have once it exists, by any spelling.
+    #[test]
+    fn a_file_not_made_yet_has_one_lock_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::os::unix::fs::symlink("src", dir.path().join("link")).unwrap();
+        let plain = file_lock(&dir.path().join("src/new.rs"));
+        let linked = file_lock(&dir.path().join("link/new.rs"));
+        assert!(Arc::ptr_eq(&plain, &linked));
+        std::fs::write(dir.path().join("src/new.rs"), "x").unwrap();
+        assert!(Arc::ptr_eq(&plain, &file_lock(&dir.path().join("link/../src/new.rs"))));
     }
 
     #[test]

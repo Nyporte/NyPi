@@ -217,7 +217,8 @@ fn param(query: &str, key: &str) -> Option<String> {
 
 enum Access {
     Granted,
-    /// The token came in the link: set the cookie, and drop the token from the address bar.
+    /// The token came in the link: set the cookie, and drop the token from the address bar. A
+    /// page's link is dropped of it also when the cookie is there already (decision D133).
     FromLink(String),
     Denied,
 }
@@ -231,20 +232,27 @@ fn authorize(board: &Board, request: &Request<Incoming>) -> Access {
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().strip_prefix(&format!("{COOKIE}=")).map(str::to_string))
         .any(|value| same(&value, &board.token));
-    if cookie {
-        return Access::Granted;
-    }
     let query = request.uri().query().unwrap_or_default();
     let mut rest = Vec::new();
-    let mut linked = false;
+    let (mut linked, mut named) = (false, false);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        match pair.strip_prefix("token=") {
-            Some(value) if same(&decode(value), &board.token) => linked = true,
-            Some(_) => {}
-            None => rest.push(pair),
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode(key) == "token" {
+            named = true;
+            linked |= same(&decode(value), &board.token);
+        } else {
+            rest.push(pair);
         }
     }
-    if linked { Access::FromLink(rest.join("&")) } else { Access::Denied }
+    let page = matches!(*request.method(), Method::GET | Method::HEAD) && !request.uri().path().starts_with("/api/");
+    match (cookie, linked) {
+        // Whatever token a page's address names goes, the current one or not: the cookie alone
+        // is what lets the browser in, and it has that one already.
+        (true, _) if page && named => Access::FromLink(rest.join("&")),
+        (true, _) => Access::Granted,
+        (false, true) => Access::FromLink(rest.join("&")),
+        (false, false) => Access::Denied,
+    }
 }
 
 /// Comparison that takes as long whatever the first difference, so timing reveals nothing.

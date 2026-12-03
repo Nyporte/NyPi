@@ -3,8 +3,8 @@
 //! system enforces on subprocesses) protect the same things:
 //! - NyPi's home (`~/.nypi`): the audit log, ledger, outbox, prompts, settings, trust store,
 //!   specialists, and everything else there is written by the harness or the user only;
-//! - any `.nypi` folder under the user's home directory: a project's own NyPi configuration,
-//!   which can add programs as tools;
+//! - any `.nypi` folder, wherever it is (decision D133): a project's own NyPi configuration,
+//!   which can add programs as tools, on an external disk or under `/srv` as much as at home;
 //! - the supervisor's LaunchAgent;
 //! - NyPi.app on macOS (decision D103), whose `nypi` the supervisor runs outside every sandbox;
 //! - secrets, which may not be read either: `auth.json`, the env files, and `run/` (tokens).
@@ -126,8 +126,7 @@ impl Protected {
             };
             return Some(format!("{} is in {}, {why}, so only the user changes it", path.display(), folder.display()));
         }
-        let under_user_home = self.user_home.as_ref().is_none_or(|home| path.starts_with(home));
-        if under_user_home && path.components().any(|c| is_nypi_folder(c.as_os_str())) {
+        if path.components().any(|c| is_nypi_folder(c.as_os_str())) {
             return Some(format!(
                 "{} is a folder's NyPi configuration (.nypi), which only the user changes",
                 path.display()
@@ -220,15 +219,20 @@ mod tests {
     }
 
     #[test]
-    fn a_projects_nypi_folder_is_the_users_but_only_under_their_home() {
+    fn a_projects_nypi_folder_is_the_users_wherever_the_project_is() {
         let (user, protected) = protected();
         let project = user.path().join("code/site/.nypi/settings.json");
         assert!(protected.write_denied(&project).unwrap().contains("only the user changes"));
         assert!(protected.write_denied(&user.path().join("code/site/.nypi/specialists/a/profile.json")).is_some());
-        // Outside the user's home (a scratch or test directory) a `.nypi` folder is just a folder:
-        // it is not trusted, so nothing loads from it.
+        // Outside the user's home too (decision D133): a trusted project may be on another disk.
         let scratch = tempfile::tempdir().unwrap();
-        assert!(protected.write_denied(&scratch.path().join(".nypi/settings.json")).is_none());
+        for outside in [scratch.path(), Path::new("/Volumes/work/site"), Path::new("/srv/site")] {
+            for inside in [".nypi/settings.json", ".nypi", "deep/.NyPi/specialists/a/profile.json"] {
+                assert!(protected.write_denied(&outside.join(inside)).is_some(), "{inside} in {}", outside.display());
+            }
+            assert!(protected.write_denied(&outside.join("nypi/settings.json")).is_none());
+            assert!(protected.read_denied(&outside.join(".nypi/settings.json")).is_none(), "it may be read");
+        }
         let plist = user.path().join("Library/LaunchAgents/dev.nypi.supervisor.plist");
         assert!(protected.write_denied(&plist).unwrap().contains("service definition"));
     }

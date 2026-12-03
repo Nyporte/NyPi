@@ -1,6 +1,6 @@
 //! How other machines and browsers reach the hub (decisions D80, D93, D94), as the hub's service
 //! runs it: the direct listeners (`hub.listen`), the direct addresses nodes are told and kept
-//! current, the hub announced by mDNS (and a hub heard there at a higher epoch stepped down for),
+//! current, the hub announced by mDNS (and one that says it has this hub's key at a higher epoch asked),
 //! the registration at the entry's relay, and the browsers that ask to be admitted. The mesh
 //! (`nypi-mesh`, decision D130) is how; this is the hub's wiring of it, all of it one task that
 //! `serve_hub` stops by dropping.
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use nypi_core::config::{HubSettings, Paths};
 
-use super::{Handover, PrimaryStream, entry, handover, log, remote};
+use super::{Handover, PrimaryStream, entry, handover, higher, log, remote};
 use crate::notify::Notifier;
 use crate::protocol::Admin;
 
@@ -155,14 +155,24 @@ pub(super) async fn serve(parts: Parts) {
         let fingerprint = nypi_node::identity::Identity::load_or_create(&paths.hub_key())
             .map(|key| key.fingerprint())
             .unwrap_or_default();
-        let (paths, held, handover) = (paths.clone(), held.clone(), remote.handover.clone());
+        let (paths, held) = (paths.clone(), held.clone());
+        // Anyone on the network can say anything in a packet: what is heard is a claim, checked
+        // by asking the hub it names. A claim that finds the queue full is let go; a real hub
+        // says it again at the next question.
+        let (claim, mut claims) = tokio::sync::mpsc::channel::<nypi_mesh::mdns::Heard>(4);
+        let higher = remote.higher.clone();
         let (ours, paths_heard) = (fingerprint.clone(), paths.clone());
         let heard = move |hub: nypi_mesh::mdns::Heard| {
-            let epoch = nypi_mesh::instance::Instance::load(&paths_heard).map_or(1, |i| i.epoch.max(1));
-            if hub.fingerprint == ours && hub.epoch > epoch {
-                handover.step_down(hub.epoch);
+            if hub.fingerprint == ours && hub.epoch > higher::own_epoch(&paths_heard) {
+                let _ = claim.try_send(hub);
             }
         };
+        tasks.spawn(async move {
+            while let Some(hub) = claims.recv().await {
+                let ways = hub.addresses.iter().map(|at| nypi_mesh::pairing::Way::Direct(at.to_string()));
+                higher.ask(ways.collect()).await;
+            }
+        });
         tasks.spawn(nypi_mesh::mdns::announce(lan, heard, move || {
             let epoch = nypi_mesh::instance::Instance::load(&paths).map_or(1, |instance| instance.epoch.max(1));
             let sockets: Vec<std::net::SocketAddr> =
@@ -203,7 +213,7 @@ async fn keep_directions(paths: Paths, network: Arc<NetworkHeld>, nodes: Arc<cra
         }
         if network.directions.refresh(network.port, network.public_address.as_deref()) {
             let epoch = nypi_mesh::instance::Instance::load(&paths).map_or(1, |instance| instance.epoch.max(1));
-            nodes.tell_paired(epoch, &network.directions.now());
+            nodes.tell_paired(epoch, &network.directions.now(), nypi_mesh::epoch::prove_here(&paths, epoch));
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }

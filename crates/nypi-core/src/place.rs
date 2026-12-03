@@ -133,6 +133,8 @@ pub struct Place {
     here: Option<Arc<dyn NodeLink>>,
     /// Whether the place's own node is the computer the hub runs on.
     local: bool,
+    /// The tools a routed place's own node declares (see `carries`).
+    carried: HashSet<String>,
 }
 
 /// Where a call goes.
@@ -156,7 +158,19 @@ enum Where {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Judged {
     pub target: Option<CallTarget>,
-    pub inner: Option<(String, Value)>,
+    /// The tool and the arguments a node would be sent; None for a tool no node carries out.
+    pub call: Option<(String, Value)>,
+}
+
+/// One call of a place's tool, read once (`Place::resolve`): where it goes, and exactly what the
+/// node there is sent.
+struct Resolved {
+    at: Where,
+    /// A device was named, and so this folder there, when one was.
+    device: Option<String>,
+    folder: Option<String>,
+    tool: String,
+    arguments: Value,
 }
 
 impl Place {
@@ -171,6 +185,7 @@ impl Place {
             devices: None,
             here: Some(node),
             local: true,
+            carried: HashSet::new(),
         })
     }
 
@@ -195,7 +210,15 @@ impl Place {
         task: Arc<Mutex<Option<TaskId>>>,
     ) -> (Arc<Place>, Vec<Arc<dyn Tool>>) {
         let declared = node.report().tools;
-        let place = Arc::new(Place { node, folder: folder.to_string(), task, devices: None, here: None, local: false });
+        let place = Arc::new(Place {
+            node,
+            folder: folder.to_string(),
+            task,
+            devices: None,
+            here: None,
+            local: false,
+            carried: HashSet::new(),
+        });
         let tools = declared
             .into_iter()
             .map(|declaration| Arc::new(AtPlace { place: place.clone(), declaration }) as Arc<dyn Tool>)
@@ -234,11 +257,11 @@ impl Place {
             devices: Some(devices),
             here: self.here.clone().or(here),
             local: self.local,
+            carried: self.node.report().tools.into_iter().map(|tool| tool.name).collect(),
         });
-        let own: HashSet<String> = place.node.report().tools.into_iter().map(|tool| tool.name).collect();
         for tool in tools.iter_mut() {
             let ToolDefinition { name, description, parameters } = tool.definition();
-            if own.contains(&name) {
+            if place.carried.contains(&name) {
                 let sequential = tool.execution_mode() == ExecutionMode::Sequential;
                 let declaration = ToolDeclaration { name, description, parameters, sequential };
                 *tool = Arc::new(AtPlace { place: place.clone(), declaration });
@@ -281,7 +304,7 @@ impl Place {
         if !on_a_device {
             return None;
         }
-        let route = self.route(focus, None).ok()?;
+        let route = self.route(self.whereabouts(focus, None)).ok()?;
         route.node.place_context(&route.folder).await
     }
 
@@ -347,8 +370,8 @@ impl Place {
         Where::Device(device.to_string(), home.unwrap_or_else(|| "/".to_string()))
     }
 
-    fn route(&self, focus: Option<&Focus>, device: Option<&str>) -> Result<Route, String> {
-        match self.whereabouts(focus, device) {
+    fn route(&self, at: Where) -> Result<Route, String> {
+        match at {
             Where::Own => Ok(Route { node: self.node.clone(), folder: self.folder.clone() }),
             Where::Here(folder) => match &self.here {
                 Some(here) => Ok(Route { node: here.clone(), folder }),
@@ -370,7 +393,7 @@ impl Place {
     /// working directory's), one on another device against that device's home and folder.
     pub fn node_for(&self, focus: Option<&Focus>) -> Result<HarnessSite, String> {
         let device = focus.and_then(|focus| focus.device.as_deref());
-        let route = self.route(focus, device)?;
+        let route = self.route(self.whereabouts(focus, device))?;
         let name = route.node.report().identity.name;
         let here = self.here_name();
         let remote = here.as_deref() != Some(name.as_str()) && !(self.local && Arc::ptr_eq(&route.node, &self.node));
@@ -397,19 +420,66 @@ impl Place {
         }
     }
 
-    /// How the Inspector is to judge a call of `tool` with `arguments` made by a run at `focus`,
-    /// when not simply against the place's own folder: the target the call is carried out at,
-    /// and for `on_device` the tool and arguments it carries. None for a call that stays at the
-    /// place itself.
+    /// Whether a call of `tool` is a node's to carry out: `on_device`, a device tool, or another
+    /// tool the place's own node declares (a command tool).
+    fn carries(&self, tool: &str) -> bool {
+        tool == ON_DEVICE || DEVICE_TOOLS.contains(&tool) || self.carried.contains(tool)
+    }
+
+    /// Read a call of `tool` with `arguments`, made by a run at `focus`: the one place where the
+    /// device, the folder, and the tool and arguments `on_device` carries are taken from what
+    /// the model wrote. What is judged (`judged`) and what is carried out (`AtPlace`, `OnDevice`)
+    /// both come from here, so a spelling one of them reads otherwise (`" bash "`, a blank
+    /// device) cannot pass one and reach the other (decision D133).
+    fn resolve(&self, focus: Option<&Focus>, tool: &str, arguments: &Value) -> Resolved {
+        let text = |key: &str| arguments[key].as_str().map(str::trim).filter(|text| !text.is_empty());
+        // Only a routed place's own tools say where they go: the same words in another tool's
+        // arguments are that tool's, and do not move where it is judged.
+        let routed = self.is_routed() && self.carries(tool);
+        let device = text("device").filter(|_| routed).map(str::to_string);
+        // A folder counts with a device named.
+        let folder = text("folder").filter(|_| device.is_some()).map(str::to_string);
+        let at = self.whereabouts(focus, device.as_deref());
+        let (tool, sent) = if tool == ON_DEVICE {
+            let inner = arguments.get("arguments").filter(|inner| inner.is_object()).cloned();
+            (text("tool").unwrap_or_default(), inner.unwrap_or_else(|| serde_json::json!({})))
+        } else {
+            let mut sent = arguments.clone();
+            if routed && let Some(object) = sent.as_object_mut() {
+                object.remove("device");
+                object.remove("folder");
+            }
+            (tool, sent)
+        };
+        // The fix-ups the node would apply, applied before anyone judges the call: the device
+        // tools' own, and, for a node in this process, its tool's.
+        let sent = crate::tools::prepare_device_arguments(tool, sent);
+        let sent = match self.route(at.clone()) {
+            Ok(route) => route.node.prepare(tool, sent),
+            Err(_) => sent,
+        };
+        Resolved { at, device, folder, tool: tool.to_string(), arguments: sent }
+    }
+
+    /// Where `resolved` is carried out: its route, at the folder it names.
+    fn route_of(&self, resolved: &Resolved) -> Result<Route, String> {
+        let mut route = self.route(resolved.at.clone())?;
+        if let Some(folder) = &resolved.folder {
+            route.folder = folder.clone();
+        }
+        Ok(route)
+    }
+
+    /// How the Inspector is to judge a call of `tool` with `arguments` made by a run at `focus`:
+    /// the target the call is carried out at (None for the place's own folder), and what the
+    /// node there is sent. None for a place that is not routed, and for a tool no node carries
+    /// out in a run at the place itself.
     pub fn judged(&self, focus: Option<&Focus>, tool: &str, arguments: &Value) -> Option<Judged> {
         self.devices.as_ref()?;
-        let inner = (tool == ON_DEVICE)
-            .then(|| (arguments["tool"].as_str().unwrap_or_default().to_string(), arguments["arguments"].clone()));
-        let named_device = arguments["device"].as_str().map(str::trim).filter(|device| !device.is_empty());
-        let named_folder = arguments["folder"].as_str().map(str::trim).filter(|folder| !folder.is_empty());
-        let target = match self.whereabouts(focus, named_device) {
+        let resolved = self.resolve(focus, tool, arguments);
+        let mut target = match resolved.at {
             // A folder named with a device is where the call works, even on the run's own device.
-            Where::Own if named_device.is_some() && named_folder.is_some() => {
+            Where::Own if resolved.folder.is_some() => {
                 let device = (!self.local).then(|| self.own_name());
                 let home = device.as_ref().and_then(|_| self.node.report().identity.home).map(PathBuf::from);
                 Some(CallTarget { device, home, folder: self.folder.clone().into() })
@@ -423,14 +493,11 @@ impl Place {
         };
         // `on_device` may name a folder of its own, and so may a device tool that names its
         // device (decision D111): the call is judged where it works.
-        let target = match (target, named_folder) {
-            (Some(mut target), Some(folder)) if inner.is_some() || named_device.is_some() => {
-                target.folder = PathBuf::from(folder);
-                Some(target)
-            }
-            (target, _) => target,
-        };
-        (target.is_some() || inner.is_some()).then_some(Judged { target, inner })
+        if let (Some(target), Some(folder)) = (&mut target, resolved.folder) {
+            target.folder = PathBuf::from(folder);
+        }
+        let call = self.carries(tool).then_some((resolved.tool, resolved.arguments));
+        (target.is_some() || call.is_some()).then_some(Judged { target, call })
     }
 
     /// Send one call to wherever it goes and wait for its end.
@@ -522,19 +589,6 @@ fn with_device_parameter(mut parameters: Value) -> Value {
     parameters
 }
 
-/// Take `device` out of a call's arguments: it says where the call goes and is not the tool's.
-fn take_device(arguments: &mut Value) -> Option<String> {
-    let device = arguments.as_object_mut()?.remove("device")?;
-    device.as_str().map(str::to_string)
-}
-
-/// Take `folder` out of a call's arguments: with a device, the folder there the call works in
-/// (decision D111); it is not the tool's.
-fn take_folder(arguments: &mut Value) -> Option<String> {
-    let folder = arguments.as_object_mut()?.remove("folder")?;
-    folder.as_str().map(str::trim).filter(|folder| !folder.is_empty()).map(str::to_string)
-}
-
 /// A tool written for this machine, as the node runs it.
 pub(crate) struct OnNode(pub(crate) Arc<dyn Tool>);
 
@@ -600,9 +654,11 @@ impl Tool for AtPlace {
         // A node over a link cannot be asked without a round trip, so the device tools' own
         // fix-ups are applied here too; a node in this process applies its tool's as well.
         let name = &self.declaration.name;
-        let routed = self.place.is_routed();
-        let device = if routed { take_device(&mut arguments) } else { None };
-        let folder = if routed { take_folder(&mut arguments) } else { None };
+        let mut take = |key: &str| {
+            let object = arguments.as_object_mut().filter(|_| self.place.is_routed())?;
+            object.remove(key)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
+        };
+        let (device, folder) = (take("device"), take("folder"));
         let mut prepared = self.place.node.prepare(name, crate::tools::prepare_device_arguments(name, arguments));
         if let Some(object) = prepared.as_object_mut() {
             if let Some(device) = device {
@@ -615,19 +671,12 @@ impl Tool for AtPlace {
         prepared
     }
 
-    async fn execute(&self, mut arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+    async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         let place = &self.place;
-        let device = if place.is_routed() { take_device(&mut arguments) } else { None };
-        let folder = if place.is_routed() { take_folder(&mut arguments) } else { None };
-        Ok(match place.route(ctx.focus.as_ref(), device.as_deref()) {
-            Ok(mut route) => {
-                // A folder counts with a device named: where the call is judged to work.
-                if let (Some(_), Some(folder)) = (&device, folder) {
-                    route.folder = folder;
-                }
-                place.carry_out(route, &self.declaration.name, arguments, &ctx).await
-            }
-            Err(why) => ToolOutput::error(format!("{} was not carried out: {why}", self.declaration.name)),
+        let call = place.resolve(ctx.focus.as_ref(), &self.declaration.name, &arguments);
+        Ok(match place.route_of(&call) {
+            Ok(route) => place.carry_out(route, &call.tool, call.arguments, &ctx).await,
+            Err(why) => ToolOutput::error(format!("{} was not carried out: {why}", call.tool)),
         })
     }
 }
@@ -666,29 +715,23 @@ impl Tool for OnDevice {
     }
 
     async fn execute(&self, arguments: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
-        let text = |key: &str| arguments[key].as_str().map(str::trim).filter(|text| !text.is_empty());
-        let (Some(device), Some(tool)) = (text("device"), text("tool")) else {
+        let call = self.place.resolve(ctx.focus.as_ref(), ON_DEVICE, &arguments);
+        let Some(device) = call.device.clone().filter(|_| !call.tool.is_empty()) else {
             return Ok(ToolOutput::error("on_device needs `device` and `tool`"));
         };
-        let mut route = match self.place.route(ctx.focus.as_ref(), Some(device)) {
+        let tool = call.tool.clone();
+        let route = match self.place.route_of(&call) {
             Ok(route) => route,
             Err(why) => return Ok(ToolOutput::error(format!("{tool} was not carried out: {why}"))),
         };
-        if !route.node.report().tools.iter().any(|declared| declared.name == tool) {
-            let offered: Vec<String> = route.node.report().tools.into_iter().map(|declared| declared.name).collect();
+        let offered: Vec<String> = route.node.report().tools.into_iter().map(|declared| declared.name).collect();
+        if !offered.contains(&tool) {
             return Ok(ToolOutput::error(format!(
                 "{device} offers no tool named {tool}. It offers: {}",
                 offered.join(", ")
             )));
         }
-        if let Some(folder) = text("folder") {
-            route.folder = folder.to_string();
-        }
-        let inner = match arguments.get("arguments") {
-            Some(Value::Object(inner)) => Value::Object(inner.clone()),
-            _ => serde_json::json!({}),
-        };
-        Ok(self.place.carry_out(route, tool, inner, &ctx).await)
+        Ok(self.place.carry_out(route, &tool, call.arguments, &ctx).await)
     }
 }
 

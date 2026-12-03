@@ -1,12 +1,13 @@
 //! `bash`: run a shell command in the working directory with merged stdout/stderr, tail
 //! truncation, a full-output spill file, optional timeout, and process-group kill on abort.
-//! `run_process` is shared with command tools.
+//! `run_process` is shared with command tools. What a command writes is kept within bounds
+//! (`output_log`), and the command is over when it ends: a process it left running in the
+//! background goes on, but its output is read no more (decision D133).
 
-use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -14,7 +15,9 @@ use async_trait::async_trait;
 use nypi_agent::{Tool, ToolContext, ToolOutput};
 use nypi_ai::ToolDefinition;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::output_log::{MAX_SPILL, OutputLog};
 use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, truncate_tail};
 
 pub struct BashTool {
@@ -25,6 +28,12 @@ pub struct BashTool {
 
 /// A year: beyond this a timeout is not a limit, and `Duration` cannot hold what a model may send.
 const MAX_TIMEOUT_SECONDS: f64 = 365.0 * 86_400.0;
+
+/// After the command ended, how long its output may stay quiet before it is taken as whole, and
+/// how long it is read at most (Pi waits for the same quiet, 100 ms). Something it left running
+/// may hold the output open for days.
+const QUIET: Duration = Duration::from_millis(100);
+const DRAIN: Duration = Duration::from_secs(1);
 
 /// How the command ended.
 pub(crate) enum Outcome {
@@ -87,6 +96,10 @@ pub(crate) struct Captured {
     pub truncated: bool,
     /// The whole output, when `output` is only its tail.
     pub full_output_path: Option<PathBuf>,
+    /// The file at `full_output_path` stops at `MAX_SPILL`.
+    full_output_cut: bool,
+    /// A process the command left running still held its output when reading stopped.
+    left_running: bool,
     /// Lines in the whole output, and how many `output` keeps.
     total_lines: usize,
     kept_lines: usize,
@@ -103,9 +116,9 @@ impl Captured {
 }
 
 /// Run a prepared command with stdout and stderr merged, tail truncation with a full-output
-/// spill file, an optional timeout, and a process-group kill on timeout or `cancel`. `stdin`
-/// is written and closed; without it stdin is empty. `progress` sees the output so far, twice
-/// a second. With `clean`, the output is cleaned first (`clean_output`), spill file included.
+/// spill file, an optional timeout, and a process-group kill on timeout or `cancel`, or when the
+/// future is dropped before the command ended. `stdin` is written and closed; without it stdin is
+/// empty. `progress` sees the end of the output so far, twice a second. With `clean`, the output is cleaned first (`clean_output`), spill file included.
 pub(crate) async fn capture(
     mut cmd: std::process::Command,
     stdin: Option<String>,
@@ -115,6 +128,8 @@ pub(crate) async fn capture(
     mut progress: impl FnMut(&str),
 ) -> anyhow::Result<Captured> {
     let (reader, writer) = std::io::pipe().context("Cannot create output pipe")?;
+    // Read without a thread: only this end is non-blocking, the command's own is an ordinary pipe.
+    let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(writer.try_clone()?)
         .stderr(writer)
@@ -125,28 +140,23 @@ pub(crate) async fn capture(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("Cannot start {program}"))?;
-    let pid = child.id();
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
+    // Declared after the child, so it goes first when this future is dropped: the group is killed
+    // while its leader is still there to hold the number.
+    let mut group = Group(child.id());
+    // Fed beside the reading, and no longer than this call: a process left running may never read
+    // what it was given.
+    let pipe = child.stdin.take();
+    let feeding = async move {
+        if let (Some(input), Some(mut pipe)) = (stdin, pipe) {
             let _ = pipe.write_all(input.as_bytes()).await;
-        });
-    }
-
-    let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let reader_task = {
-        let buffer = buffer.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut reader = reader;
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                buffer.lock().unwrap().extend_from_slice(&chunk[..n]);
-            }
-        })
+        }
     };
+    tokio::pin!(feeding);
+    let mut fed = false;
+
+    let mut log = OutputLog::new(clean);
+    let mut piece = vec![0u8; 64 << 10];
+    let mut open = true;
 
     let deadline = async {
         match timeout {
@@ -165,48 +175,77 @@ pub(crate) async fn capture(
             status = child.wait() => break Outcome::Exited(status.ok().and_then(|s| s.code())),
             _ = &mut deadline => break Outcome::TimedOut(timeout.unwrap_or_default() as u64),
             _ = cancel.cancelled() => break Outcome::Aborted,
+            read = reader.read(&mut piece), if open => match read {
+                Ok(0) | Err(_) => open = false,
+                Ok(read) => log.push(&piece[..read]),
+            },
+            _ = &mut feeding, if !fed => fed = true,
             _ = ticker.tick() => {
-                let grown = {
-                    let buf = buffer.lock().unwrap();
-                    (buf.len() != reported_len).then(|| {
-                        reported_len = buf.len();
-                        String::from_utf8_lossy(&buf).into_owned()
-                    })
-                };
-                if let Some(text) = grown {
-                    progress(&text);
+                if log.len() != reported_len {
+                    reported_len = log.len();
+                    progress(log.tail());
                 }
             }
         }
     };
     if !matches!(outcome, Outcome::Exited(_)) {
-        kill_group(pid);
+        group.kill();
         let _ = child.wait().await;
     }
-    // Background processes may keep the pipe open; do not wait on them forever.
-    let _ = tokio::time::timeout(Duration::from_millis(200), reader_task).await;
+    // Ended and waited for: its number may be another's from now on, and what it left running on
+    // purpose goes on.
+    group.let_go();
 
-    let mut raw = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
-    if clean {
-        raw = clean_output(&raw);
+    let end = tokio::time::Instant::now() + DRAIN;
+    while open {
+        let quiet = (tokio::time::Instant::now() + QUIET).min(end);
+        // The read is tried before the clock, so what is already in the pipe is always taken once.
+        match tokio::time::timeout_at(quiet, reader.read(&mut piece)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => open = false,
+            Ok(Ok(read)) => {
+                log.push(&piece[..read]);
+                if tokio::time::Instant::now() >= end {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
     }
-    let full = raw.trim_end_matches('\n');
-    let truncation = truncate_tail(full, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-    let mut full_output_path = None;
-    if truncation.truncated {
-        let file = tempfile::Builder::new().prefix("nypi-bash-").suffix(".log").tempfile()?;
-        let (_, path) = file.keep()?;
-        std::fs::write(&path, full)?;
-        full_output_path = Some(path);
-    }
+    drop(reader);
+    let kept = log.finish();
     Ok(Captured {
-        output: truncation.text,
+        output: kept.text,
         outcome,
-        truncated: truncation.truncated,
-        full_output_path,
-        total_lines: truncation.total_lines,
-        kept_lines: truncation.kept_lines,
+        truncated: kept.truncated,
+        full_output_path: kept.path,
+        full_output_cut: kept.path_cut,
+        left_running: open,
+        total_lines: kept.total_lines,
+        kept_lines: kept.kept_lines,
     })
+}
+
+/// The process group of a running command, killed when it is dropped before `let_go`: whoever
+/// awaited the command gave up on it, and nothing of it may go on unseen.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&self) {
+        if let Some(pid) = self.0 {
+            // The group made by process_group(0), and what bubblewrap gave a session of its own.
+            crate::sandbox::kill_group(pid);
+        }
+    }
+
+    fn let_go(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 /// Run a prepared command (see `capture`), partial output streamed to `ctx`, and format what it
@@ -221,15 +260,29 @@ pub(crate) async fn run_process(
         |text: &str| ctx.update(ToolOutput::text(truncate_tail(text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES).text));
     let captured = capture(cmd, stdin, timeout, &ctx.cancel, false, progress).await?;
     let mut text = if captured.output.is_empty() { "(no output)".to_string() } else { captured.output.clone() };
-    if let Some(path) = &captured.full_output_path {
-        let first = captured.total_lines - captured.kept_lines + 1;
-        text.push_str(&format!(
-            "\n\n[Showing lines {first}-{} of {} ({} limit). Full output: {}]",
-            captured.total_lines,
-            captured.total_lines,
-            format_size(DEFAULT_MAX_BYTES),
-            path.display()
-        ));
+    if captured.truncated {
+        let total = captured.total_lines;
+        // One line longer than the limit shows only its end, as Pi says it.
+        let shown = if captured.kept_lines == 1 && captured.output.len() >= DEFAULT_MAX_BYTES {
+            format!("Showing last {} of line {total}", format_size(captured.output.len()))
+        } else {
+            let first = total - captured.kept_lines + 1;
+            format!("Showing lines {first}-{total} of {total} ({} limit)", format_size(DEFAULT_MAX_BYTES))
+        };
+        let whole = match &captured.full_output_path {
+            Some(path) if captured.full_output_cut => {
+                format!("The first {} of the output: {}", format_size(MAX_SPILL), path.display())
+            }
+            Some(path) => format!("Full output: {}", path.display()),
+            None => "The full output could not be saved".into(),
+        };
+        text.push_str(&format!("\n\n[{shown}. {whole}]"));
+    }
+    if captured.left_running {
+        text.push_str(
+            "\n\n[A process the command left running in the background still held its output, which is read no more: \
+             its next write to it fails. To keep such a process going, send its output to a file: cmd > file 2>&1 &]",
+        );
     }
 
     let (is_error, exit_code) = match captured.outcome {
@@ -271,15 +324,6 @@ pub(crate) fn clean_output(text: &str) -> String {
         .collect()
 }
 
-fn kill_group(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        // SAFETY: plain syscall; a negative pid targets the process group created by process_group(0).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +348,110 @@ mod tests {
         assert!(reports.iter().all(|text| !text.is_empty()), "no empty snapshot: {reports:?}");
         assert!(reports.windows(2).all(|pair| pair[0] != pair[1]), "no repeated snapshot: {reports:?}");
         assert_eq!(reports, ["done\n"], "one report, when the output grew");
+    }
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only asks whether the process is there.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// The pid a command wrote to `file`, once it is there.
+    async fn written_pid(file: &std::path::Path) -> i32 {
+        for _ in 0..200 {
+            if let Ok(pid) = std::fs::read_to_string(file).unwrap_or_default().trim().parse() {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the command wrote no pid")
+    }
+
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..200 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    fn shell(script: &str, pid_file: &std::path::Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["-c", script]).env("PID_FILE", pid_file);
+        cmd
+    }
+
+    /// A process left in the background with the command's output does not hold the call, is not
+    /// killed for it, and is read no more: the pipe is closed, which its next write shows.
+    #[tokio::test]
+    async fn a_background_process_keeps_neither_the_call_nor_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let quiet_file = dir.path().join("quiet");
+        let started = std::time::Instant::now();
+        let quiet = shell("sleep 30 & echo $! > \"$PID_FILE\"; echo started", &quiet_file);
+        let captured = capture(quiet, None, None, &cancel, false, |_| {}).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(captured.output, "started");
+        assert!(captured.left_running);
+        let pid = written_pid(&quiet_file).await;
+        assert!(alive(pid), "what a command leaves running on purpose goes on");
+        // SAFETY: a process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+
+        let writing_file = dir.path().join("writing");
+        let script = "(while :; do echo more || exit; sleep 0.05; done) & echo $! > \"$PID_FILE\"; echo started";
+        let captured = capture(shell(script, &writing_file), None, None, &cancel, false, |_| {}).await.unwrap();
+        assert!(captured.output.starts_with("started") || captured.output.starts_with("more"));
+        assert!(started.elapsed() < Duration::from_secs(15), "even one that writes without end");
+        assert!(gone(written_pid(&writing_file).await).await, "nobody holds the other end of its pipe");
+    }
+
+    /// A call that is given up on leaves nothing of its command running.
+    #[tokio::test]
+    async fn a_dropped_call_kills_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cmd = shell("sleep 60 & echo $! > \"$PID_FILE\"; sleep 60", &file);
+        let running = capture(cmd, None, None, &cancel, false, |_| {});
+        let pid = tokio::select! {
+            _ = running => panic!("it runs for a minute"),
+            pid = written_pid(&file) => pid,
+        };
+        assert!(gone(pid).await, "its children too");
+    }
+
+    /// Far more output than is kept: the end is shown, the rest is in a file, and a reader of the
+    /// progress is given no more than the end.
+    #[tokio::test]
+    async fn a_long_output_is_shown_by_its_end_and_kept_in_a_file() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "i=0; while [ $i -lt 40 ]; do head -c 100000 /dev/zero | tr '\\0' x; echo; i=$((i+1)); done; sleep 1; echo end"]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ctx = ToolContext::new("c".into(), "bash".into(), cancel.clone(), tx);
+        let result = run_process(cmd, None, None, &ctx).await.unwrap();
+        assert!(
+            result.text.contains("end\n\n[Showing lines 41-41 of 41 (50.0KB limit). Full output: "),
+            "{}",
+            result.text
+        );
+        let path = result.full_output_path.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 40 * 100_001 + 4);
+        std::fs::remove_file(path).unwrap();
+
+        let mut cmd = std::process::Command::new("cat");
+        cmd.env_clear();
+        let mut longest = 0;
+        let input = "a line of input\n".repeat(50_000);
+        let captured =
+            capture(cmd, Some(input.clone()), None, &cancel, false, |text| longest = longest.max(text.len()))
+                .await
+                .unwrap();
+        assert!(captured.truncated && longest < 1 << 20);
+        let path = captured.full_output_path.unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap() == input, "all of stdin came through");
+        std::fs::remove_file(path).unwrap();
     }
 }

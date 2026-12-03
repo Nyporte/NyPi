@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::sandbox::Sandbox;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,6 +64,9 @@ enum Transport {
     Stdio {
         stdin: Mutex<ChildStdin>,
         pending: Pending,
+        /// Cancelled when the server's output ended: nothing it was asked is answered any more. A
+        /// program the sandbox cannot start ends so too, since the sandbox itself did start.
+        exited: CancellationToken,
         _child: Mutex<Child>,
     },
     Http(HttpTransport),
@@ -227,10 +233,12 @@ impl McpClient {
     /// Start or reach the server and complete the `initialize` handshake. A URL is tried as
     /// Streamable HTTP first; a server that refuses the POST with 400, 404, or 405 is tried as
     /// a legacy HTTP+SSE server, as the spec's backwards compatibility asks.
-    pub async fn connect(name: &str, config: &McpServerConfig) -> anyhow::Result<Arc<Self>> {
+    /// A stdio server is started inside `sandbox`.
+    pub async fn connect(name: &str, config: &McpServerConfig, sandbox: &Sandbox) -> anyhow::Result<Arc<Self>> {
         let Some(url) = &config.url else {
-            let client = McpClient::spawn(name, config)?;
-            client.handshake().await.with_context(|| format!("MCP server {name} did not initialize"))?;
+            let client = McpClient::spawn(name, config, sandbox)?;
+            let program = &config.command;
+            client.handshake().await.with_context(|| format!("MCP server {name} ({program}) did not initialize"))?;
             return Ok(client);
         };
         if config.transport.as_deref() == Some("sse") {
@@ -323,16 +331,19 @@ impl McpClient {
         self.handshake().await.with_context(|| format!("MCP server {} did not start a new session", self.name))
     }
 
-    fn spawn(name: &str, config: &McpServerConfig) -> anyhow::Result<Arc<Self>> {
+    /// Start a stdio server where every program the agent can start runs (decisions D62, D133):
+    /// inside the tool sandbox, whoever configured it, so it writes nothing of NyPi's, reads none
+    /// of its keys, and reaches none of its sockets. Its network and its own files are untouched.
+    fn spawn(name: &str, config: &McpServerConfig, sandbox: &Sandbox) -> anyhow::Result<Arc<Self>> {
         let mut env = BTreeMap::new();
         for (key, value) in &config.env {
             env.insert(key.clone(), crate::config::expand_secrets(value).with_context(|| format!("env {key}"))?);
         }
         // A server gets the keys its own `env` names, and none of the ones NyPi was started with
-        // (decision D76): a tool server has no business with the model's key.
-        let mut plain = std::process::Command::new(&config.command);
-        crate::sandbox::scrub_env(&mut plain, &[]);
-        let mut command = tokio::process::Command::from(plain);
+        // (decision D76) but those `sandbox.allowEnv` lets every tool's program keep.
+        let cwd = config.cwd.as_deref().map(crate::config::expand_home);
+        let sandbox = cwd.as_deref().map_or_else(|| sandbox.clone(), |cwd| sandbox.in_folder(cwd));
+        let mut command = tokio::process::Command::from(sandbox.command(&config.command));
         command
             .args(&config.args)
             .envs(&env)
@@ -340,18 +351,27 @@ impl McpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(cwd) = &config.cwd {
-            command.current_dir(crate::config::expand_home(cwd));
+        if let Some(cwd) = &cwd {
+            command.current_dir(cwd);
         }
         let mut child =
             command.spawn().with_context(|| format!("cannot start MCP server {name} ({})", config.command))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let pending: Pending = Arc::default();
-        let transport =
-            Transport::Stdio { stdin: Mutex::new(stdin), pending: pending.clone(), _child: Mutex::new(child) };
+        let exited = CancellationToken::new();
+        let transport = Transport::Stdio {
+            stdin: Mutex::new(stdin),
+            pending: pending.clone(),
+            exited: exited.clone(),
+            _child: Mutex::new(child),
+        };
         let client = Arc::new(McpClient::new(name, transport));
-        tokio::spawn(read_loop(stdout, pending, Arc::downgrade(&client)));
+        let reading = read_loop(stdout, pending, Arc::downgrade(&client));
+        tokio::spawn(async move {
+            let _ended = exited.drop_guard();
+            reading.await;
+        });
         Ok(client)
     }
 
@@ -512,12 +532,13 @@ impl McpClient {
         };
         let exchange = async {
             match &self.transport {
-                Transport::Stdio { pending, .. } => {
+                Transport::Stdio { pending, exited, .. } => {
                     let rx = routed(pending);
                     self.send(message).await?;
-                    match rx.await {
-                        Ok(result) => result.map_err(|e| anyhow!(e)),
-                        Err(_) => bail!("MCP server {} exited", self.name),
+                    tokio::select! {
+                        biased;
+                        Ok(result) = rx => result.map_err(|e| anyhow!(e)),
+                        _ = exited.cancelled() => bail!("MCP server {} exited", self.name),
                     }
                 }
                 Transport::Legacy(legacy) => {
@@ -1037,11 +1058,11 @@ pub struct McpConnections {
     pub errors: Vec<String>,
 }
 
-/// Connect every enabled server.
-pub async fn connect_all(servers: &BTreeMap<String, McpServerConfig>) -> McpConnections {
+/// Connect every enabled server, the stdio ones started inside `sandbox`.
+pub async fn connect_all(servers: &BTreeMap<String, McpServerConfig>, sandbox: &Sandbox) -> McpConnections {
     let attempts = servers.iter().filter(|(_, c)| !c.disabled).map(|(name, config)| async move {
         let connected = async {
-            let client = McpClient::connect(name, config).await?;
+            let client = McpClient::connect(name, config, sandbox).await?;
             let tools = server_tools(&client).await?;
             anyhow::Ok((client, tools))
         };
@@ -1211,6 +1232,52 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
 
+    /// A stdio server runs where every program the agent can start runs: it cannot write NyPi's
+    /// files or a project's `.nypi`, nor read its keys, and it keeps the `env` it was given.
+    #[tokio::test]
+    async fn a_stdio_server_runs_inside_the_sandbox() {
+        let user = tempfile::tempdir().unwrap();
+        let user = crate::protected::real_path(user.path());
+        let home = user.join(".nypi");
+        let work = user.join("work");
+        std::fs::create_dir_all(work.join(".nypi")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("auth.json"), "sk-very-secret").unwrap();
+        let protected = crate::protected::Protected::from_parts(&home, None, Vec::new(), vec![home.join("auth.json")]);
+        let (sandbox, problem) = Sandbox::detect(&Default::default(), &protected);
+        if !sandbox.is_active() {
+            eprintln!("skipped: no sandbox here ({problem:?})");
+            return;
+        }
+        let script = "echo \"$GIVEN $(cat ../.nypi/auth.json 2>/dev/null)\" > seen.txt; \
+                      echo x > ../.nypi/settings.json; echo x > .nypi/settings.json; echo done > done.txt";
+        let config = McpServerConfig {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: Some(work.display().to_string()),
+            env: BTreeMap::from([("GIVEN".to_string(), "given".to_string())]),
+            ..Default::default()
+        };
+        // It is no MCP server: it only runs its script, so its handshake is not waited for.
+        let done = async {
+            while !work.join("done.txt").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = McpClient::connect("probe", &config, &sandbox) => {}
+            _ = done => {}
+        }
+        // A program that is not there is an error at once, though the sandbox itself starts.
+        let missing = McpServerConfig { command: "/nonexistent/server".into(), ..Default::default() };
+        let refused = tokio::time::timeout(Duration::from_secs(10), McpClient::connect("gone", &missing, &sandbox));
+        let error = format!("{:#}", refused.await.expect("told at once").err().unwrap());
+        assert!(error.contains("/nonexistent/server"), "{error}");
+        assert_eq!(std::fs::read_to_string(work.join("seen.txt")).unwrap().trim(), "given");
+        assert!(work.join("done.txt").exists(), "its own work goes on");
+        assert!(!home.join("settings.json").exists() && !work.join(".nypi/settings.json").exists());
+    }
+
     #[tokio::test]
     async fn connects_lists_and_calls_tools() {
         if std::process::Command::new("python3").arg("--version").output().is_err() {
@@ -1233,7 +1300,7 @@ for line in sys.stdin:
             "broken".to_string(),
             McpServerConfig { command: "/nonexistent/server".into(), ..Default::default() },
         );
-        let connections = connect_all(&servers).await;
+        let connections = connect_all(&servers, &Sandbox::default()).await;
         let errors = connections.errors;
         let tools: Vec<_> = connections.servers.into_iter().flat_map(|(_, tools)| tools).collect();
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -1368,7 +1435,7 @@ for line in sys.stdin:
         let url = mock_http_server(seen.clone()).await;
         let mut servers = BTreeMap::new();
         servers.insert("remote".to_string(), McpServerConfig { url: Some(url), ..Default::default() });
-        let connections = connect_all(&servers).await;
+        let connections = connect_all(&servers, &Sandbox::default()).await;
         assert!(connections.errors.is_empty(), "{:?}", connections.errors);
         let (client, tools) = connections.servers.into_iter().next().unwrap();
         let names: Vec<String> = tools.iter().map(|t| t.definition().name).collect();
@@ -1521,7 +1588,7 @@ for line in sys.stdin:
         }))
         .await;
         let config = McpServerConfig { url: Some(url), ..Default::default() };
-        let client = McpClient::connect("remote", &config).await.unwrap();
+        let client = McpClient::connect("remote", &config, &Sandbox::default()).await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools[0]["name"], "add");
         let log = log.lock().unwrap().clone();
@@ -1562,7 +1629,7 @@ for line in sys.stdin:
         }))
         .await;
         let config = McpServerConfig { url: Some(url), ..Default::default() };
-        let client = McpClient::connect("remote", &config).await.unwrap();
+        let client = McpClient::connect("remote", &config, &Sandbox::default()).await.unwrap();
         for _ in 0..100 {
             if gets.lock().unwrap().len() >= 2 {
                 break;
@@ -1604,7 +1671,7 @@ for line in sys.stdin:
         }))
         .await;
         let config = McpServerConfig { url: Some(url), ..Default::default() };
-        let client = McpClient::connect("remote", &config).await.unwrap();
+        let client = McpClient::connect("remote", &config, &Sandbox::default()).await.unwrap();
         assert_eq!(client.list_tools().await.unwrap()[0]["name"], "add");
         assert_eq!(resumed.lock().unwrap().as_deref(), Some("3"));
     }
@@ -1642,7 +1709,7 @@ for line in sys.stdin:
         }))
         .await;
         let config = McpServerConfig { url: Some(url), ..Default::default() };
-        let client = McpClient::connect("old", &config).await.unwrap();
+        let client = McpClient::connect("old", &config, &Sandbox::default()).await.unwrap();
         assert_eq!(client.list_tools().await.unwrap()[0]["name"], "add");
 
         streams.lock().unwrap().remove(0);

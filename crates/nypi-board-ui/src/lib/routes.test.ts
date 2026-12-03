@@ -1,6 +1,6 @@
 // Old addresses keep working: each goes where it lives now.
 import { describe, expect, it } from "vitest";
-import { isBoardPath, legacyRedirect, traceListQuery, withoutKeys } from "./routes";
+import { isBoardPath, legacyRedirect, pageParams, traceListQuery, withoutKeys } from "./routes";
 
 describe("legacyRedirect", () => {
   it.each([
@@ -46,5 +46,20 @@ describe("isBoardPath", () => {
     expect(isBoardPath("relative/path")).toBe(false);
     expect(isBoardPath(undefined)).toBe(false);
     expect(isBoardPath("")).toBe(false);
+  });
+});
+
+describe("pageParams", () => {
+  it("never carries the board's token on to the next address", () => {
+    const next = pageParams("?q=tests&token=secret&origin=user");
+    next.set("anomaly", "error");
+    expect(next.toString()).toBe("q=tests&origin=user&anomaly=error");
+    expect(withoutKeys("?token=secret&span=s-1", ["span"])).toBe("");
+    expect(traceListQuery(new URLSearchParams("token=secret&q=a"), 10)).toBe("hours=168&limit=10&q=a");
+  });
+  it("leaves the parameters it was given as they were", () => {
+    const params = new URLSearchParams("token=secret&q=a");
+    pageParams(params).delete("q");
+    expect(params.toString()).toBe("token=secret&q=a");
   });
 });

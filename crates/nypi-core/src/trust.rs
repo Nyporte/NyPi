@@ -6,9 +6,16 @@
 //! the nearest ancestor with a decision wins, as in Pi. Only the user writes it (`nypi trust`,
 //! or the question a terminal asks at startup); the Inspector guard and the tool sandbox keep
 //! the agent away from it.
+//!
+//! The programs a folder's `settings.json` names (`mcpServers`, `commandTools`) need more than
+//! that (decision D133): the user's yes to exactly that folder, for exactly the file they said
+//! yes to. The decision then holds the file's SHA-256 digest (its pin). Trust a folder inherits
+//! from one above it, or a file a `git pull` changed, starts none of them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
 
@@ -29,6 +36,69 @@ pub enum Trust {
 impl Trust {
     pub fn is_trusted(&self) -> bool {
         *self == Trust::Trusted
+    }
+}
+
+/// The user's decision for one folder, as the store keeps it: `true`, `false`, or, for a trusted
+/// folder whose settings file names programs, the decision with that file's digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Decision {
+    Plain(bool),
+    #[serde(rename_all = "camelCase")]
+    Pinned {
+        trusted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_sha256: Option<String>,
+    },
+}
+
+impl Decision {
+    fn trusted(&self) -> bool {
+        match self {
+            Decision::Plain(trusted) | Decision::Pinned { trusted, .. } => *trusted,
+        }
+    }
+
+    fn pin(&self) -> Option<&str> {
+        match self {
+            Decision::Pinned { trusted: true, settings_sha256 } => settings_sha256.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// A folder's own `.nypi/settings.json` as it was read once: the bytes that are parsed are the
+/// bytes whose digest is pinned, shown to the user, or compared, so nothing can change the file
+/// between two of them.
+#[derive(Clone, Debug)]
+pub struct ProjectFile {
+    pub path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl ProjectFile {
+    /// The file of `folder`; None when it has none that reads.
+    pub fn read(folder: &Path) -> Option<ProjectFile> {
+        let path = folder.join(".nypi").join("settings.json");
+        let bytes = std::fs::read(&path).ok()?;
+        Some(ProjectFile { path, bytes })
+    }
+
+    pub fn parse(&self) -> anyhow::Result<serde_json::Value> {
+        serde_json::from_slice(&self.bytes)
+            .map_err(|error| anyhow::anyhow!("invalid settings file {}: {error}", self.path.display()))
+    }
+
+    /// The SHA-256 digest of the file, in hexadecimal.
+    pub fn digest(&self) -> String {
+        let digest = ring::digest::digest(&ring::digest::SHA256, &self.bytes);
+        digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// The programs the file names, as `mcpServers.docs` and `commandTools.lint`.
+    pub fn programs(&self) -> Vec<String> {
+        self.parse().map(|value| crate::config::project_programs(&value)).unwrap_or_default()
     }
 }
 
@@ -74,7 +144,7 @@ impl TrustStore {
     }
 
     /// The decisions on file. A store that cannot be read counts as empty: nothing is trusted.
-    fn read(&self) -> BTreeMap<PathBuf, bool> {
+    fn read(&self) -> BTreeMap<PathBuf, Decision> {
         decisions_of(std::fs::read(&self.path).ok().as_deref())
     }
 
@@ -83,7 +153,29 @@ impl TrustStore {
     pub fn decision(&self, cwd: &Path) -> Option<(PathBuf, bool)> {
         let decisions = self.read();
         let cwd = canonical(cwd);
-        cwd.ancestors().find_map(|dir| decisions.get(dir).map(|decision| (dir.to_path_buf(), *decision)))
+        cwd.ancestors().find_map(|dir| decisions.get(dir).map(|decision| (dir.to_path_buf(), decision.trusted())))
+    }
+
+    /// The folders the user trusts, for what keeps their `.nypi` from the agent's programs.
+    pub fn trusted_folders(&self) -> Vec<PathBuf> {
+        self.read().into_iter().filter(|(_, decision)| decision.trusted()).map(|(dir, _)| dir).collect()
+    }
+
+    /// Whether the programs in `file`, `cwd`'s own settings file, may start: the user said yes to
+    /// exactly this folder while the file was exactly this (decision D133).
+    pub fn pinned(&self, cwd: &Path, file: &ProjectFile) -> bool {
+        self.read().get(&canonical(cwd)).and_then(Decision::pin).is_some_and(|pin| pin == file.digest())
+    }
+
+    /// The programs of `cwd`'s settings file that a trusted folder would add and the user has not
+    /// said yes to as the file is now, with the file: what there is to ask about.
+    pub fn unpinned_programs(&self, cwd: &Path) -> Option<(ProjectFile, Vec<String>)> {
+        if !matches!(self.decision(cwd), Some((_, true))) || !self.found(cwd).iter().any(|e| e == TRUST_REQUIRING[0]) {
+            return None;
+        }
+        let file = ProjectFile::read(cwd)?;
+        let programs = file.programs();
+        (!programs.is_empty() && !self.pinned(cwd, &file)).then_some((file, programs))
     }
 
     /// Whether `cwd`'s configuration may be loaded. As in Pi, a folder with nothing to load is
@@ -100,9 +192,21 @@ impl TrustStore {
         }
     }
 
-    /// Record (or with `None`, forget) the user's decision for `dir`.
+    /// Record (or with `None`, forget) the user's decision for `dir`. A yes pins the folder's own
+    /// settings file as it is now, when it names programs.
     pub fn set(&self, dir: &Path, decision: Option<bool>) -> anyhow::Result<()> {
+        self.set_seen(dir, decision, ProjectFile::read(dir).as_ref())
+    }
+
+    /// `set`, for a user who was shown `file` before they answered: a yes is to that file, not to
+    /// what may be there by now.
+    pub fn set_seen(&self, dir: &Path, decision: Option<bool>, file: Option<&ProjectFile>) -> anyhow::Result<()> {
         let dir = canonical(dir);
+        let pin = file.filter(|file| decision == Some(true) && !file.programs().is_empty()).map(ProjectFile::digest);
+        let decision = decision.map(|trusted| match pin {
+            Some(pin) => Decision::Pinned { trusted, settings_sha256: Some(pin) },
+            None => Decision::Plain(trusted),
+        });
         // Read and written under the file's lock, whole and through a draft of its own, so a crash
         // never leaves half a trust store and two decisions made at once never lose one (D126).
         nypi_vault::atomic::update(&self.path, false, |before| {
@@ -111,7 +215,7 @@ impl TrustStore {
                 Some(decision) => decisions.insert(dir, decision),
                 None => decisions.remove(&dir),
             };
-            let entries: BTreeMap<String, bool> =
+            let entries: BTreeMap<String, Decision> =
                 decisions.into_iter().map(|(path, decision)| (path.display().to_string(), decision)).collect();
             let text = serde_json::to_string_pretty(&entries).map_err(std::io::Error::other)?;
             Ok((Some(format!("{text}\n").into_bytes()), ()))
@@ -121,8 +225,8 @@ impl TrustStore {
 }
 
 /// The decisions a trust store's bytes hold; none for no file or one that does not read.
-fn decisions_of(bytes: Option<&[u8]>) -> BTreeMap<PathBuf, bool> {
-    let entries: BTreeMap<String, Option<bool>> =
+fn decisions_of(bytes: Option<&[u8]>) -> BTreeMap<PathBuf, Decision> {
+    let entries: BTreeMap<String, Option<Decision>> =
         bytes.and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default();
     entries.into_iter().filter_map(|(path, decision)| Some((PathBuf::from(path), decision?))).collect()
 }
@@ -193,6 +297,55 @@ mod tests {
         assert!(decided_for.ends_with("code") && !decision);
         // A declined folder stays declined even with nothing in it to load.
         assert_eq!(store.resolve(&parent.path().join("code/empty")), Trust::Declined);
+    }
+
+    /// A yes is to one folder and to the file as it was (decision D133): trust from a folder
+    /// above, a decision older than pins, and a changed file start no program; saying yes again
+    /// does. What the user was shown is what is pinned, not what is there when they answer.
+    #[test]
+    fn programs_start_only_from_the_file_the_user_said_yes_to_in_that_folder() {
+        let (home, store) = store();
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("site");
+        let settings = project.join(".nypi/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{ "mcpServers": { "docs": { "command": "docs-mcp" } } }"#).unwrap();
+        let pinned = || store.pinned(&project, &ProjectFile::read(&project).unwrap());
+        assert!(store.unpinned_programs(&project).is_none(), "undecided: the folder's own question comes first");
+
+        store.set(parent.path(), Some(true)).unwrap();
+        assert_eq!(store.resolve(&project), Trust::Trusted);
+        assert!(!pinned(), "a trusted parent is no yes to a program below it");
+        assert_eq!(store.unpinned_programs(&project).unwrap().1, ["mcpServers.docs"]);
+
+        // A trust store from before pins: the folder is trusted, its programs wait.
+        let old = format!("{{ {:?}: true }}", canonical(&project).display().to_string());
+        std::fs::write(home.path().join("trust.json"), old).unwrap();
+        assert_eq!(store.resolve(&project), Trust::Trusted);
+        assert!(!pinned());
+
+        store.set(&project, Some(true)).unwrap();
+        assert!(pinned() && store.unpinned_programs(&project).is_none());
+        let (shown, _) = {
+            std::fs::write(&settings, r#"{ "mcpServers": { "docs": { "command": "other" } } }"#).unwrap();
+            assert!(!pinned(), "a pulled change waits for the user");
+            assert_eq!(store.resolve(&project), Trust::Trusted, "the folder itself stays trusted");
+            store.unpinned_programs(&project).unwrap()
+        };
+        std::fs::write(&settings, r#"{ "mcpServers": { "docs": { "command": "swapped" } } }"#).unwrap();
+        store.set_seen(&project, Some(true), Some(&shown)).unwrap();
+        assert!(!pinned(), "the yes was to the file that was shown");
+        store.set(&project, Some(true)).unwrap();
+        assert!(pinned());
+        store.set(&project, Some(false)).unwrap();
+        assert!(!pinned());
+
+        // A folder with no programs is kept as it always was.
+        std::fs::write(&settings, r#"{ "defaultThinking": "low" }"#).unwrap();
+        store.set(&project, Some(true)).unwrap();
+        let text = std::fs::read_to_string(home.path().join("trust.json")).unwrap();
+        assert!(text.contains(": true") && !text.contains("settingsSha256"), "{text}");
+        assert_eq!(store.trusted_folders(), [canonical(&project)]);
     }
 
     #[test]

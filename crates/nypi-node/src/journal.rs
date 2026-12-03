@@ -8,7 +8,7 @@
 //! and rewritten without what is settled once it has grown.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -42,12 +42,28 @@ impl Journal {
     /// The journal kept in `file`, with what an earlier run of the node left there.
     pub(crate) fn open(file: PathBuf) -> Journal {
         let mut journal = Journal::default();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            for line in text.lines() {
-                // A line cut off by a crash is the last one; it is skipped.
-                let Ok(entry) = serde_json::from_str::<Entry>(line) else { continue };
-                journal.apply(entry);
-                journal.written += 1;
+        // A result an earlier version journaled whole, longer than a link carries, would drop
+        // every link it is handed over on: replaced here (decision D133).
+        let mut shortened = false;
+        // Read as bytes, a line at a time: a character torn by a crash costs its line, never the
+        // ids of every call taken before it.
+        let mut torn = false;
+        if let Ok(handle) = std::fs::File::open(&file) {
+            let mut reader = BufReader::new(handle);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
+                torn = line.last() != Some(&b'\n');
+                if let Ok(mut entry) = serde_json::from_str::<Entry>(&String::from_utf8_lossy(&line)) {
+                    if let Entry::Ended { event } = &mut entry
+                        && !crate::frame::fits(event)
+                    {
+                        *event = crate::frame::fitted(event.clone());
+                        shortened = true;
+                    }
+                    journal.apply(entry);
+                    journal.written += 1;
+                }
+                line.clear();
             }
         }
         // A journal an earlier version made readable by others is made the user's alone.
@@ -58,6 +74,11 @@ impl Journal {
             }
         }
         journal.file = Some(file);
+        // Written again whole when its last line was cut off, too: the next entry appended to it
+        // would join the torn one and be lost with it.
+        if torn || shortened {
+            journal.rewrite();
+        }
         journal
     }
 
@@ -181,6 +202,50 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.join("journal.jsonl")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the journal is the user's alone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A crash in the middle of a character costs the line it tore, not what came before it, and
+    /// the next entry does not join the torn line.
+    #[test]
+    fn a_torn_last_line_keeps_the_ids_taken_before_it_and_the_next_one() {
+        let dir = tempfile_dir();
+        let file = dir.join("journal.jsonl");
+        let mut journal = Journal::open(file.clone());
+        assert!(journal.take("c-1"));
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes.extend_from_slice(
+            b"{\"entry\":\"ended\",\"event\":{\"type\":\"refused\",\"id\":\"c-1\",\"reason\":\"\xe4\xbd",
+        );
+        std::fs::write(&file, bytes).unwrap();
+
+        let mut journal = Journal::open(file.clone());
+        assert!(!journal.take("c-1"), "taken before the crash, and never again");
+        assert!(journal.take("c-2"));
+        let mut journal = Journal::open(file);
+        assert!(!journal.take("c-1") && !journal.take("c-2"), "the entry after the torn line is kept");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A journal an earlier version left with a result no link carries hands over an error that
+    /// fits instead, and no longer holds the result.
+    #[test]
+    fn an_oversized_result_of_an_earlier_version_is_shortened() {
+        let dir = tempfile_dir();
+        let file = dir.join("journal.jsonl");
+        let huge = CallResult::text("x".repeat(crate::link::MAX_LINE + 1));
+        let entries = [
+            Entry::Taken { id: "c-1".into() },
+            Entry::Ended { event: FromNode::Finished { id: "c-1".into(), result: huge } },
+        ];
+        let text: String = entries.iter().map(|entry| serde_json::to_string(entry).unwrap() + "\n").collect();
+        std::fs::write(&file, text).unwrap();
+        let mut journal = Journal::open(file.clone());
+        let kept = journal.unacknowledged();
+        assert!(matches!(&kept[..], [FromNode::Finished { result, .. }] if result.is_error));
+        assert!(crate::frame::fits(&kept[0]));
+        assert!(std::fs::metadata(&file).unwrap().len() < 10_000, "the file lets go of it too");
+        assert!(!journal.take("c-1"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1333,6 +1333,34 @@ async fn a_link_with_the_token_never_sends_the_browser_off_the_board() {
     assert_eq!(own.headers()["location"], "/trace/c-1?turn=a", "a deep link of the board's own is kept");
 }
 
+/// Decision D133: a token in a page's address goes also when the browser has the cookie already,
+/// the current token or an old one, with the rest of the address as it was; the API, which no
+/// address bar shows, answers as it did.
+#[tokio::test]
+async fn a_token_leaves_the_address_bar_when_the_cookie_is_there_already() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let cookie = format!("nypi_board={TOKEN}");
+    let get = async |path: &str| {
+        client.http.get(format!("{}{path}", client.address)).header("cookie", &cookie).send().await.unwrap()
+    };
+    let linked = get(&format!("/traces?q=a%20b&token={TOKEN}&origin=chat")).await;
+    assert_eq!(linked.status(), 303);
+    assert_eq!(linked.headers()["location"], "/traces?q=a%20b&origin=chat");
+    let old = get("/?token=an-old-one").await;
+    assert_eq!((old.status().as_u16(), old.headers()["location"].to_str().unwrap()), (303, "/"));
+    let spelled = get(&format!("/?%74oken={TOKEN}")).await;
+    assert_eq!(spelled.headers()["location"], "/");
+    let away = get(&format!("//evil.example.com/x?token={TOKEN}")).await;
+    assert_eq!((away.status().as_u16(), away.headers()["location"].to_str().unwrap()), (303, "/"));
+    assert_eq!(get("/traces?q=a").await.status(), 200, "nothing to take off: no redirect");
+    assert_eq!(get(&format!("/api/hello?token={TOKEN}")).await.status(), 200, "the API is not redirected");
+    // Without the cookie, a token that is not the board's lets nobody in.
+    let stranger = client.http.get(format!("{}/?token=an-old-one", client.address)).send().await.unwrap();
+    assert_eq!(stranger.status(), 401);
+    assert!(stranger.headers().get("set-cookie").is_none());
+}
+
 /// Decision D94: the gate page's button (`POST /pair`) asks only from the gate page itself. A
 /// browser on another site's page says so (`Sec-Fetch-Site`, `Origin`), and is refused before
 /// any request is opened, so such a page cannot use up the day's join requests.

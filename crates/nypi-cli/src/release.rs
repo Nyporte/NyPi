@@ -66,9 +66,32 @@ pub fn verify(bytes: &[u8], signature: &str, public_key: &str) -> Result<Manifes
     read_unsigned(bytes)
 }
 
-/// The manifest in `bytes`, its signature not looked at (a development build, by hand only).
+/// The manifest in `bytes`, its signature not looked at (a development build, by hand only). Its
+/// tag and file names go into addresses, so each is one plain name (decision D133).
 pub fn read_unsigned(bytes: &[u8]) -> Result<Manifest, String> {
-    serde_json::from_slice(bytes).map_err(|error| format!("the release manifest does not read: {error}"))
+    let manifest: Manifest =
+        serde_json::from_slice(bytes).map_err(|error| format!("the release manifest does not read: {error}"))?;
+    let files = manifest.assets.values().map(|asset| &asset.file);
+    match std::iter::once(&manifest.tag).chain(files).find(|name| !plain_name(name)) {
+        Some(name) => Err(format!("the release manifest has a name that is not a plain one: {name:?}")),
+        None => Ok(manifest),
+    }
+}
+
+/// Whether `name` is one step of a path and nothing else: no separator, no `..`, nothing that
+/// would mean something in an address.
+pub fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.contains("..")
+        && name != "."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+/// Whether a redirect from `previous` to `next` may be followed: never from HTTPS to anything
+/// else (a test's loopback server is plain HTTP throughout), and ten at most.
+pub fn may_redirect(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    previous.len() <= 10 && (next.scheme() == "https" || previous.iter().all(|url| url.scheme() != "https"))
 }
 
 /// A release signing key: the private half as PKCS#8 (kept by the maintainer, never committed)
@@ -330,6 +353,42 @@ mod tests {
         assert!(Source::loopback("http://example.com").is_err(), "plain HTTP elsewhere");
         let repo = nypi_core::config::UpdateSettings::default_repo();
         assert!(Source::github(&repo).is_ok(), "the repository in Cargo.toml: {repo}");
+    }
+
+    /// Decision D133: a tag or a file name that is more than one plain name is refused, signed or
+    /// not, and a redirect never leaves HTTPS.
+    #[test]
+    fn names_are_plain_and_redirects_stay_on_https() {
+        let with = |tag: &str, file: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": "0.4.1", "tag": tag, "assets": { "t": { "file": file, "sha256": "ab", "size": 3 } },
+            }))
+            .unwrap()
+        };
+        let pair = generate().unwrap();
+        for (tag, file) in [
+            ("v0.4.1/../v0.1.0", "a.tar.gz"),
+            ("..", "a.tar.gz"),
+            ("", "a.tar.gz"),
+            ("v0.4.1", "../v0.1.0/a.tar.gz"),
+            ("v0.4.1", "a\\b"),
+            ("v0.4.1", "a.tar.gz?x=1"),
+            ("v0.4.1", "%2e%2e"),
+        ] {
+            let bytes = with(tag, file);
+            let signature = sign(&pair.private_pkcs8, &bytes).unwrap();
+            assert!(verify(&bytes, &signature, &pair.public).is_err(), "{tag:?} {file:?}");
+        }
+        assert!(read_unsigned(&with("v0.4.1-rc.1", "nypi-0.4.1-aarch64-apple-darwin.tar.gz")).is_ok());
+
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        let https = [url("https://github.com/a")];
+        assert!(may_redirect(&https, &url("https://objects.example.com/a")));
+        assert!(!may_redirect(&https, &url("http://objects.example.com/a")));
+        let back = [url("https://github.com/a"), url("https://b.example.com/")];
+        assert!(!may_redirect(&back, &url("http://127.0.0.1/a")));
+        assert!(may_redirect(&[url("http://127.0.0.1:1/a")], &url("http://127.0.0.1:1/b")), "a loopback test source");
+        assert!(!may_redirect(&vec![url("https://github.com/a"); 11], &url("https://github.com/b")));
     }
 
     #[test]

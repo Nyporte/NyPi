@@ -9,7 +9,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -102,7 +104,11 @@ impl Default for File {
 
 pub struct SecretStore {
     path: PathBuf,
-    key: [u8; 32],
+    /// The master key, once found or made. Empty only for a home with no store and no key yet.
+    key: OnceLock<[u8; 32]>,
+    /// The home whose master key this is, and the keychain it may be in: where a first secret's
+    /// key is made. None when the key was handed in.
+    home: Option<(PathBuf, Option<Arc<dyn Keychain>>)>,
 }
 
 impl std::fmt::Debug for SecretStore {
@@ -115,18 +121,45 @@ impl SecretStore {
     /// The store in `path`, sealed with `key`: for tests, and for whoever provisions the key
     /// itself. Nothing is read until a secret is asked for.
     pub fn with_master_key(path: PathBuf, key: [u8; 32]) -> SecretStore {
-        SecretStore { path, key }
+        SecretStore { path, key: OnceLock::from(key), home: None }
     }
 
-    /// The store of the NyPi home `home`, with its master key found or made (`master_key`).
+    /// The store of the NyPi home `home`, with its master key found. Opening makes nothing: a
+    /// home with no store yet gets its key with its first secret, and a store whose key cannot
+    /// be read now (a locked keychain) or is gone is an error, never a new key.
     pub fn open(home: &Path) -> anyhow::Result<SecretStore> {
-        Ok(SecretStore { path: home.join("secrets.enc"), key: master_key(home)? })
+        SecretStore::open_with(home, login_keychain(home))
     }
 
-    fn cipher(&self) -> anyhow::Result<LessSafeKey> {
-        let key =
-            UnboundKey::new(&CHACHA20_POLY1305, &self.key).map_err(|_| anyhow!("the master key is not usable"))?;
-        Ok(LessSafeKey::new(key))
+    fn open_with(home: &Path, keychain: Option<Arc<dyn Keychain>>) -> anyhow::Result<SecretStore> {
+        let path = home.join("secrets.enc");
+        let key = match find_key(home, keychain.as_deref())? {
+            Some(key) => OnceLock::from(key),
+            None if exists(&path)? => return Err(lost_key(home)),
+            None => OnceLock::new(),
+        };
+        Ok(SecretStore { path, key, home: Some((home.to_path_buf(), keychain)) })
+    }
+
+    /// The key to seal a secret with, made when this is the home's first.
+    fn sealing_key(&self) -> anyhow::Result<[u8; 32]> {
+        if let Some(key) = self.key.get() {
+            return Ok(*key);
+        }
+        let (home, keychain) = self.home.as_ref().ok_or_else(|| anyhow!("the secret store has no master key"))?;
+        let key = find_or_make_key(home, keychain.as_deref())?;
+        Ok(*self.key.get_or_init(|| key))
+    }
+
+    /// The key to open entries with. One made since this store was opened (another process kept
+    /// the first secret) is found here; none is ever made.
+    fn opening_key(&self) -> anyhow::Result<[u8; 32]> {
+        if let Some(key) = self.key.get() {
+            return Ok(*key);
+        }
+        let (home, keychain) = self.home.as_ref().ok_or_else(|| anyhow!("the secret store has no master key"))?;
+        let key = find_key(home, keychain.as_deref())?.ok_or_else(|| lost_key(home))?;
+        Ok(*self.key.get_or_init(|| key))
     }
 
     fn load(&self) -> anyhow::Result<File> {
@@ -181,7 +214,7 @@ impl SecretStore {
         SystemRandom::new().fill(&mut nonce).map_err(|_| anyhow!("the system gave no random bytes"))?;
         let mut sealed = value.as_bytes().to_vec();
         // The handle is bound into the seal, so an entry moved under another name does not open.
-        self.cipher()?
+        cipher(&self.sealing_key()?)?
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(handle.to_string().into_bytes()),
@@ -202,8 +235,7 @@ impl SecretStore {
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| anyhow!("{handle} is damaged in the store"))?;
         let mut sealed = STANDARD.decode(&entry.sealed).map_err(|_| anyhow!("{handle} is damaged in the store"))?;
-        let opened = self
-            .cipher()?
+        let opened = cipher(&self.opening_key()?)?
             .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(handle.to_string().into_bytes()), &mut sealed)
             .map_err(|_| anyhow!("{handle} does not open with this master key"))?;
         Ok(Secret(String::from_utf8_lossy(opened).into_owned()))
@@ -239,23 +271,40 @@ impl SecretStore {
     /// Every secret that opens, for the scrubber: output is searched for all of them, not only
     /// the one a call used.
     pub fn all(&self) -> Vec<(Handle, Secret)> {
-        self.all_read().unwrap_or_default()
+        self.all_read().map(|read| read.opened).unwrap_or_default()
     }
 
-    /// Every secret that opens, or why the store could not be read at all (so a reader that
-    /// keeps what it knew can tell a store that cannot be read now from one that holds none).
-    fn all_read(&self) -> anyhow::Result<Vec<(Handle, Secret)>> {
+    /// Every secret that opens, with whether any did not. An error when the store cannot be read,
+    /// or holds entries and none of them opens (the wrong key): a reader that keeps what it knew
+    /// must never take that for a store that holds none.
+    fn all_read(&self) -> anyhow::Result<AllRead> {
         let file = self.load()?;
-        Ok(file
-            .entries
-            .iter()
-            .filter_map(|(name, entry)| {
-                let handle = Handle::parse(name).ok()?;
-                let secret = self.open_entry(&handle, entry).ok()?;
-                Some((handle, secret))
-            })
-            .collect())
+        let mut opened = Vec::new();
+        let mut failure = None;
+        for (name, entry) in &file.entries {
+            let handle = Handle::parse(name).map_err(|error| anyhow!(error));
+            match handle.and_then(|handle| Ok((self.open_entry(&handle, entry)?, handle))) {
+                Ok((secret, handle)) => opened.push((handle, secret)),
+                Err(error) => failure = Some(error),
+            }
+        }
+        match failure {
+            Some(error) if opened.is_empty() => Err(error.context("no secret in the store opens")),
+            failure => Ok(AllRead { opened, whole: failure.is_none() }),
+        }
     }
+}
+
+/// What a store gave when all of it was read.
+struct AllRead {
+    opened: Vec<(Handle, Secret)>,
+    /// Whether every entry opened.
+    whole: bool,
+}
+
+fn cipher(key: &[u8; 32]) -> anyhow::Result<LessSafeKey> {
+    let key = UnboundKey::new(&CHACHA20_POLY1305, key).map_err(|_| anyhow!("the master key is not usable"))?;
+    Ok(LessSafeKey::new(key))
 }
 
 fn now() -> String {
@@ -278,38 +327,111 @@ fn hex(key: &[u8; 32]) -> String {
     key.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// What asking a keychain for the master key came to. A key that is not there and one that
+/// cannot be read now are different answers: only the first may ever lead to a new key.
+enum KeychainRead {
+    Found([u8; 32]),
+    Missing,
+    /// Locked, refused, or not a key: why, for the user.
+    Unavailable(String),
+}
+
+/// Where a master key is kept apart from the store's disk: the login keychain, or a test's own.
+trait Keychain: Send + Sync {
+    fn read(&self) -> KeychainRead;
+    /// Keep `key`; a key already there stays unless `replace`. The caller reads it back.
+    fn write(&self, key: &[u8; 32], replace: bool) -> bool;
+}
+
+/// The login keychain, when it is where the home's key belongs: on a Mac, for the default home
+/// by whichever spelling or link it is named, unless `NYPI_SECRETS_KEYCHAIN=off`.
+fn login_keychain(home: &Path) -> Option<Arc<dyn Keychain>> {
+    let default_home = dirs::home_dir().map(|user| crate::home::real_path(&user.join(".nypi")));
+    let wanted = cfg!(target_os = "macos")
+        && default_home == Some(crate::home::real_path(home))
+        && !matches!(std::env::var("NYPI_SECRETS_KEYCHAIN").as_deref(), Ok("off"));
+    wanted.then(|| Arc::new(LoginKeychain) as Arc<dyn Keychain>)
+}
+
+/// Whether `path` is there. A path that cannot be looked at is an error, not an absence.
+fn exists(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot look at {}", path.display())),
+    }
+}
+
+/// The key in `secrets.key`, or None only when there is no such file.
+fn read_key_file(file: &Path) -> anyhow::Result<Option<[u8; 32]>> {
+    match std::fs::read(file) {
+        Ok(bytes) => key_from_hex(&String::from_utf8_lossy(&bytes))
+            .map(Some)
+            .ok_or_else(|| anyhow!("{} does not hold a master key", file.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", file.display())),
+    }
+}
+
+/// The home's master key where it is kept, or None when there certainly is none. Makes nothing.
+fn find_key(home: &Path, keychain: Option<&dyn Keychain>) -> anyhow::Result<Option<[u8; 32]>> {
+    if let Some(key) = read_key_file(&home.join("secrets.key"))? {
+        return Ok(Some(key));
+    }
+    match keychain.map(Keychain::read) {
+        None | Some(KeychainRead::Missing) => Ok(None),
+        Some(KeychainRead::Found(key)) => Ok(Some(key)),
+        Some(KeychainRead::Unavailable(why)) => bail!(
+            "the master key cannot be read from the login keychain now ({why}): unlock it (`security unlock-keychain`) \
+             and try again; to keep a new home's key in an owner-only file instead, set NYPI_SECRETS_KEYCHAIN=off"
+        ),
+    }
+}
+
+/// A store with no key: what happened, and the way out.
+fn lost_key(home: &Path) -> anyhow::Error {
+    anyhow!(
+        "{} is there but its master key is not, so no new key is made: put back {} (or the login keychain's \
+         `{KEYCHAIN_SERVICE}` entry), or move secrets.enc away and set the secrets again",
+        home.join("secrets.enc").display(),
+        home.join("secrets.key").display()
+    )
+}
+
 /// The master key of the NyPi home `home`, made on first use. On a Mac with the default home it
 /// is an entry of the login keychain (`sh.nypi.secrets`), so the key is not on the same disk in
-/// the clear as the store it opens. Anywhere else (Linux, a host with no keychain session, a
-/// home other than the default one, `NYPI_SECRETS_KEYCHAIN=off`), or once `secrets.key` exists,
-/// it is that owner-only file, which `Protected` keeps every tool from reading.
+/// the clear as the store it opens. Anywhere else (Linux, a home other than the default one,
+/// `NYPI_SECRETS_KEYCHAIN=off`), or once `secrets.key` exists, it is that owner-only file, which
+/// `Protected` keeps every tool from reading. A key is made only for a home with no `secrets.enc`
+/// and certainly no key (decision D133): one that cannot be read now is an error, since a new key
+/// would hide the real one for good.
 pub fn master_key(home: &Path) -> anyhow::Result<[u8; 32]> {
+    find_or_make_key(home, login_keychain(home).as_deref())
+}
+
+fn find_or_make_key(home: &Path, keychain: Option<&dyn Keychain>) -> anyhow::Result<[u8; 32]> {
+    if let Some(key) = find_key(home, keychain)? {
+        return Ok(key);
+    }
+    if exists(&home.join("secrets.enc"))? {
+        // Another process may have kept the first secret between the two looks, key first.
+        return find_key(home, keychain)?.ok_or_else(|| lost_key(home));
+    }
     let file = home.join("secrets.key");
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        return key_from_hex(&text).ok_or_else(|| anyhow!("{} does not hold a master key", file.display()));
-    }
-    let default_home = dirs::home_dir().map(|user| user.join(".nypi"));
-    let keychain = cfg!(target_os = "macos")
-        && default_home.as_deref() == Some(home)
-        && !matches!(std::env::var("NYPI_SECRETS_KEYCHAIN").as_deref(), Ok("off"));
-    if keychain {
-        if let Some(key) = keychain_read() {
-            return Ok(key);
-        }
-        let key = new_key()?;
-        if keychain_write(&key) {
-            return Ok(key);
-        }
-    }
     let key = new_key()?;
-    // Two processes (or threads) making the first key at once: one key is published whole, and
-    // the other takes it rather than sealing secrets under a key nobody keeps.
+    if let Some(keychain) = keychain {
+        // Believed only when it reads back. Two processes making the first key at once: the
+        // keychain keeps the first one, and both take that.
+        let _ = keychain.write(&key, false);
+        if let KeychainRead::Found(kept) = keychain.read() {
+            return Ok(kept);
+        }
+    }
+    // The same race for the file: one key is published whole, and the other takes it rather than
+    // sealing secrets under a key nobody keeps.
     match write_key_file(&file, &key) {
         Ok(()) => Ok(key),
-        Err(error) => match std::fs::read_to_string(&file) {
-            Ok(text) => key_from_hex(&text).ok_or_else(|| anyhow!("{} does not hold a master key", file.display())),
-            Err(_) => Err(error),
-        },
+        Err(error) => read_key_file(&file)?.ok_or(error),
     }
 }
 
@@ -317,15 +439,23 @@ pub fn master_key(home: &Path) -> anyhow::Result<[u8; 32]> {
 /// login keychain when `master_key` would use it, else `secrets.key`, replaced (decision D95: the
 /// hub's store moved here with its key). The key is never an argument or a line of a log.
 pub fn install_master_key(home: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+    install_key(home, login_keychain(home).as_deref(), key)
+}
+
+fn install_key(home: &Path, keychain: Option<&dyn Keychain>, key: &[u8; 32]) -> anyhow::Result<()> {
     let file = home.join("secrets.key");
-    let default_home = dirs::home_dir().map(|user| user.join(".nypi"));
-    let keychain = cfg!(target_os = "macos")
-        && default_home.as_deref() == Some(home)
-        && !matches!(std::env::var("NYPI_SECRETS_KEYCHAIN").as_deref(), Ok("off"));
-    if keychain && keychain_write(key) {
-        // The keychain holds the new key durably (it read back), so the file may go now.
-        let _ = std::fs::remove_file(&file);
-        return Ok(());
+    if let Some(keychain) = keychain
+        && keychain.write(key, true)
+        && matches!(keychain.read(), KeychainRead::Found(kept) if kept == *key)
+    {
+        // The keychain holds the new key durably (it read back), so the file may go now. One
+        // that stays would be read first and hide it.
+        return match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("cannot remove the old {}", file.display()))
+            }
+            _ => Ok(()),
+        };
     }
     // Renamed over the old file whole, so the old key stays until the new one is on disk.
     crate::atomic::write_private(&file, hex(key).as_bytes()).with_context(|| format!("cannot write {}", file.display()))
@@ -352,7 +482,7 @@ fn new_key() -> anyhow::Result<[u8; 32]> {
 fn write_key_file(file: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::home::create_private_dir_all(dir)?;
     }
     let mut bytes = [0u8; 8];
     SystemRandom::new().fill(&mut bytes).map_err(|_| anyhow!("the system gave no random bytes"))?;
@@ -369,42 +499,76 @@ fn write_key_file(file: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
     written.with_context(|| format!("cannot write {}", file.display()))
 }
 
-fn keychain_read() -> Option<[u8; 32]> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then(|| key_from_hex(&String::from_utf8_lossy(&output.stdout))).flatten()
+/// The login keychain of the user running NyPi, through `/usr/bin/security`.
+struct LoginKeychain;
+
+/// How `security` exits when the item is not there (errSecItemNotFound, -25300, as one byte).
+const ITEM_NOT_FOUND: i32 = 44;
+
+impl Keychain for LoginKeychain {
+    fn read(&self) -> KeychainRead {
+        let output = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
+            .stdin(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(output) => read_answer(output.status.code(), &output.stdout, &output.stderr),
+            Err(error) => KeychainRead::Unavailable(error.to_string()),
+        }
+    }
+
+    /// Stored through `security -i`, which reads the command from its input, so the key is never
+    /// an argument another process could list.
+    fn write(&self, key: &[u8; 32], replace: bool) -> bool {
+        use std::io::Write;
+        let spawned = std::process::Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = spawned else { return false };
+        // Without `-U` an item that is already there is kept.
+        let update = if replace { "-U " } else { "" };
+        let command =
+            format!("add-generic-password {update}-s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {}\n", hex(key));
+        let wrote = child.stdin.take().is_some_and(|mut input| input.write_all(command.as_bytes()).is_ok());
+        let done = child.wait().is_ok_and(|status| status.success());
+        wrote && done
+    }
 }
 
-/// Store the key through `security -i`, which reads the command from its input, so the key is
-/// never an argument another process could list.
-fn keychain_write(key: &[u8; 32]) -> bool {
-    use std::io::Write;
-    let spawned = std::process::Command::new("/usr/bin/security")
-        .arg("-i")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let Ok(mut child) = spawned else { return false };
-    let command = format!("add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {}\n", hex(key));
-    let wrote = child.stdin.take().is_some_and(|mut input| input.write_all(command.as_bytes()).is_ok());
-    let done = child.wait().is_ok_and(|status| status.success());
-    // Believed only when it reads back: a locked or absent keychain must fall back to the file.
-    wrote && done && keychain_read().as_ref() == Some(key)
+/// What `security find-generic-password -w` answered.
+fn read_answer(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> KeychainRead {
+    match code {
+        Some(0) => match key_from_hex(&String::from_utf8_lossy(stdout)) {
+            Some(key) => KeychainRead::Found(key),
+            None => KeychainRead::Unavailable(format!("its `{KEYCHAIN_SERVICE}` entry does not hold a master key")),
+        },
+        Some(ITEM_NOT_FOUND) => KeychainRead::Missing,
+        code => {
+            let said = String::from_utf8_lossy(stderr).trim().to_string();
+            let code = code.map_or("a signal".to_string(), |code| format!("code {code}"));
+            KeychainRead::Unavailable(if said.is_empty() { format!("`security` ended with {code}") } else { said })
+        }
+    }
 }
 
 /// Takes every secret's value out of text on its way to the model, the session, and the logs,
-/// leaving the handle in its place. It looks for the value as it is and as base64 of it (the
-/// forms a server echoes a credential back in); a caller that sent a derived form (the
-/// `user:password` of Basic auth) adds that form with `also`.
+/// leaving the handle in its place. It looks for the value as it is and in the forms it is echoed
+/// back in: base64, escaped as inside a JSON string, and percent-encoded as in a URL. A caller
+/// that sent a derived form (the `user:password` of Basic auth) adds that form with `also`.
+///
+/// The text is gone through once, leftmost and longest match first, and what was put in is never
+/// looked at again: a short secret that happens to spell a part of another's handle does not
+/// spoil its marker. Markers already in the text are kept whole the same way, so scrubbing what
+/// was scrubbed changes nothing.
 #[derive(Clone, Default)]
 pub struct SecretScrubber {
-    /// What to look for and what to put there, longest first, so a value that contains another
-    /// is replaced whole.
+    /// What to look for and what to put there; a marker stands for itself.
     needles: Vec<(String, String)>,
+    /// Finds the needles, by their place in `needles`. None while there are none.
+    finder: Option<AhoCorasick>,
 }
 
 impl std::fmt::Debug for SecretScrubber {
@@ -417,56 +581,81 @@ impl SecretScrubber {
     pub fn new(secrets: impl IntoIterator<Item = (Handle, Secret)>) -> SecretScrubber {
         let mut scrubber = SecretScrubber::default();
         for (handle, secret) in secrets {
-            scrubber.also(&handle, secret.expose());
+            scrubber.add(&handle, secret.expose());
         }
+        scrubber.rebuild();
         scrubber
     }
 
-    /// Also look for `form`, which gives away the secret `handle` names, and for its base64.
+    /// Also look for `form`, which gives away the secret `handle` names, and for its encodings.
     pub fn also(&mut self, handle: &Handle, form: &str) {
+        self.add(handle, form);
+        self.rebuild();
+    }
+
+    fn add(&mut self, handle: &Handle, form: &str) {
         if form.len() < MIN_SCRUBBED {
             return;
         }
-        let replacement = format!("[REDACTED:{handle}]");
-        let encoded =
-            [STANDARD.encode(form), STANDARD_NO_PAD.encode(form), URL_SAFE.encode(form), URL_SAFE_NO_PAD.encode(form)];
-        for needle in std::iter::once(form.to_string()).chain(encoded) {
-            if !self.needles.iter().any(|(known, _)| *known == needle) {
-                self.needles.push((needle, replacement.clone()));
-            }
-        }
-        self.needles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
+        let marker = format!("[REDACTED:{handle}]");
+        let needles = forms_of(form).into_iter().map(|needle| (needle, marker.clone()));
+        self.needles.extend(needles.chain(std::iter::once((marker.clone(), marker.clone()))));
+    }
+
+    /// Look for `other`'s secrets too, where this one does not know the form already.
+    fn merge(&mut self, other: &SecretScrubber) {
+        self.needles.extend(other.needles.iter().cloned());
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let mut known = std::collections::HashSet::new();
+        self.needles.retain(|(needle, _)| known.insert(needle.clone()));
+        self.finder = (!self.needles.is_empty()).then(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                // Not the DFA it would choose for few needles: with a few long keys in all their
+                // forms that takes tens of megabytes.
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
+                .build(self.needles.iter().map(|(needle, _)| needle.as_bytes()))
+                .expect("secrets are far smaller than what the finder can hold")
+        });
     }
 
     pub fn scrub(&self, text: &str) -> String {
-        let mut clean = text.to_string();
-        for (needle, replacement) in &self.needles {
-            if clean.contains(needle.as_str()) {
-                clean = clean.replace(needle.as_str(), replacement);
-            }
+        self.scrubbed(text).unwrap_or_else(|| text.to_string())
+    }
+
+    /// `text` with every secret replaced, or None when there is none in it.
+    fn scrubbed(&self, text: &str) -> Option<String> {
+        let finder = self.finder.as_ref()?;
+        let mut clean = String::new();
+        let mut from = 0;
+        for found in finder.find_iter(text) {
+            clean.push_str(&text[from..found.start()]);
+            clean.push_str(&self.needles[found.pattern().as_usize()].1);
+            from = found.end();
         }
-        clean
+        (from > 0).then(|| clean + &text[from..])
     }
 
     /// Scrub every string inside a JSON value, object keys included, in place. Structured
     /// records are scrubbed this way, before they are serialized: once a value is JSON text, a
-    /// secret holding a newline, a quote, a backslash, or a tab is escaped (`\n`, `\"`) and no
-    /// longer matches, and a replacement made inside the text could break its syntax.
+    /// secret holding a newline, a quote, a backslash, or a tab is escaped (`\n`, `\"`), in more
+    /// ways than `scrub` knows, and a replacement made inside the text could break its syntax.
     pub fn scrub_value(&self, value: &mut serde_json::Value) {
         if self.needles.is_empty() {
             return;
         }
         match value {
             serde_json::Value::String(text) => {
-                if self.needles.iter().any(|(needle, _)| text.contains(needle.as_str())) {
-                    *text = self.scrub(text);
+                if let Some(clean) = self.scrubbed(text) {
+                    *text = clean;
                 }
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(|item| self.scrub_value(item)),
             serde_json::Value::Object(fields) => {
-                let dirty_keys =
-                    fields.keys().any(|key| self.needles.iter().any(|(needle, _)| key.contains(needle.as_str())));
-                if dirty_keys {
+                if fields.keys().any(|key| self.scrubbed(key).is_some()) {
                     let taken = std::mem::take(fields);
                     for (key, mut field) in taken {
                         self.scrub_value(&mut field);
@@ -496,13 +685,10 @@ impl SecretScrubber {
     /// index; `text.len()` when no end could be). Text streamed in pieces is safe to pass on
     /// only up to there: the rest may become a secret with the next piece (decision D101).
     pub fn unsafe_from(&self, text: &str) -> usize {
+        let Some(finder) = &self.finder else { return text.len() };
         let longest = self.needles.iter().map(|(needle, _)| needle.len()).max().unwrap_or(0);
-        // A whole secret in the text is scrubbed whole: a cut never falls inside one.
-        let whole: Vec<(usize, usize)> = self
-            .needles
-            .iter()
-            .flat_map(|(needle, _)| text.match_indices(needle.as_str()).map(|(at, found)| (at, at + found.len())))
-            .collect();
+        // What `scrub` replaces in the text is replaced whole: a cut never falls inside one.
+        let whole: Vec<(usize, usize)> = finder.find_iter(text).map(|found| (found.start(), found.end())).collect();
         let earliest = text.len().saturating_sub(longest.saturating_sub(1));
         (earliest..text.len())
             .filter(|start| text.is_char_boundary(*start))
@@ -516,6 +702,118 @@ impl SecretScrubber {
             })
             .unwrap_or(text.len())
     }
+}
+
+/// The forms `value` is looked for in, itself first, each once.
+fn forms_of(value: &str) -> Vec<String> {
+    let mut forms = vec![value.to_string()];
+    let encoded = STANDARD.encode(value);
+    for upper in [true, false] {
+        forms.extend(UrlForm::ALL.iter().map(|form| percent_encoded(value, *form, upper)));
+        forms.push(percent_encoded(&encoded, UrlForm::Unreserved, upper));
+    }
+    for (slashes, html, ascii) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(false)),
+        (false, false, Some(true)),
+        (true, false, Some(false)),
+    ] {
+        forms.push(json_escaped(value, slashes, html, ascii));
+    }
+    // Base64 inside a JSON string, from a serializer that escapes `/`.
+    forms.push(encoded.replace('/', "\\/"));
+    forms.extend([encoded, STANDARD_NO_PAD.encode(value), URL_SAFE.encode(value), URL_SAFE_NO_PAD.encode(value)]);
+    let mut known = std::collections::HashSet::new();
+    forms.retain(|form| known.insert(form.clone()));
+    forms
+}
+
+/// Which bytes a writer of URLs leaves as they are (RFC 3986 and the WHATWG URL standard's sets):
+/// each library draws the line elsewhere, so each is a form of its own.
+#[derive(Clone, Copy)]
+enum UrlForm {
+    /// Only RFC 3986's unreserved characters: what most encoders of a value do.
+    Unreserved,
+    /// JavaScript's `encodeURIComponent`: those and `!'()*`.
+    Component,
+    /// A form or query string: those and `*`, with a space as `+` and `~` encoded.
+    Form,
+    /// The password of a URL (`https://user:password@host`).
+    UserInfo,
+    /// A whole query, or a path, put into a URL as it is written.
+    Query,
+    Path,
+    /// Every byte, letters too.
+    Every,
+}
+
+impl UrlForm {
+    const ALL: [UrlForm; 7] = [
+        UrlForm::Unreserved,
+        UrlForm::Component,
+        UrlForm::Form,
+        UrlForm::UserInfo,
+        UrlForm::Query,
+        UrlForm::Path,
+        UrlForm::Every,
+    ];
+
+    fn keeps(self, byte: u8) -> bool {
+        if !byte.is_ascii_graphic() {
+            return false;
+        }
+        let plain = byte.is_ascii_alphanumeric();
+        match self {
+            UrlForm::Unreserved => plain || b"-._~".contains(&byte),
+            UrlForm::Component => plain || b"-._~!'()*".contains(&byte),
+            UrlForm::Form => plain || b"-._*".contains(&byte),
+            UrlForm::UserInfo => !b"\"#<>?^`{}/:;=@[\\]|".contains(&byte),
+            UrlForm::Query => !b"\"#<>'".contains(&byte),
+            UrlForm::Path => !b"\"#<>?^`{}".contains(&byte),
+            UrlForm::Every => false,
+        }
+    }
+}
+
+fn percent_encoded(value: &str, form: UrlForm, upper: bool) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b' ' if matches!(form, UrlForm::Form) => out.push('+'),
+            byte if form.keeps(byte) => out.push(byte as char),
+            byte if upper => out.push_str(&format!("%{byte:02X}")),
+            byte => out.push_str(&format!("%{byte:02x}")),
+        }
+    }
+    out
+}
+
+/// `value` as it stands between the quotes of a JSON string. Serializers differ in what else they
+/// escape: `/`, HTML's `<>&` (Go's), and everything past ASCII as `\uXXXX` (Python's; `ascii` says
+/// whether its digits are upper case).
+fn json_escaped(value: &str, slashes: bool, html: bool, ascii: Option<bool>) -> String {
+    let quoted = serde_json::to_string(value).unwrap_or_default();
+    let body = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or_default();
+    let mut out = String::new();
+    for c in body.chars() {
+        match c {
+            '/' if slashes => out.push_str("\\/"),
+            '<' | '>' | '&' if html => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if !c.is_ascii() && ascii.is_some() => {
+                for unit in c.encode_utf16(&mut [0u16; 2]) {
+                    out.push_str(&if ascii == Some(true) {
+                        format!("\\u{unit:04X}")
+                    } else {
+                        format!("\\u{unit:04x}")
+                    });
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Scrubs text that arrives in pieces, such as a model's reply streamed to a viewer (decision
@@ -555,6 +853,7 @@ impl StreamScrub {
 pub struct LiveScrubber {
     path: PathBuf,
     home: PathBuf,
+    keychain: Option<Arc<dyn Keychain>>,
     held: std::sync::Mutex<Held>,
     /// How long a store that could not be opened waits before it is tried again.
     retry: std::time::Duration,
@@ -587,6 +886,7 @@ impl LiveScrubber {
         LiveScrubber {
             path: home.join("secrets.enc"),
             home: home.to_path_buf(),
+            keychain: login_keychain(home),
             held: Default::default(),
             retry: std::time::Duration::from_secs(5),
         }
@@ -597,6 +897,7 @@ impl LiveScrubber {
         LiveScrubber {
             path: PathBuf::new(),
             home: PathBuf::new(),
+            keychain: None,
             held: std::sync::Mutex::new(Held { scrubber: std::sync::Arc::new(scrubber), ..Held::default() }),
             retry: std::time::Duration::ZERO,
         }
@@ -608,20 +909,34 @@ impl LiveScrubber {
         if self.path.as_os_str().is_empty() {
             return held.scrubber.clone();
         }
-        let seen = std::fs::metadata(&self.path)
-            .ok()
-            .map(|meta| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len()));
+        // Only a store that is certainly gone counts as none; one that cannot be looked at now
+        // keeps what was known.
+        let seen = match std::fs::metadata(&self.path) {
+            Ok(meta) => Some((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return held.scrubber.clone(),
+        };
         let waiting = held.failed.is_some_and(|failed| failed.elapsed() < self.retry);
         if seen != held.seen && !waiting {
             // Gone: nothing is left to scrub. Changed: read it again. A store that cannot be
-            // opened now keeps what was known and is not taken as seen, so it is tried again.
+            // opened now, or of which nothing opens, keeps what was known and is not taken as
+            // seen, so it is tried again.
             let fresh = match seen {
                 None => Ok(SecretScrubber::default()),
-                Some(_) => SecretStore::open(&self.home).and_then(|store| store.all_read()).map(SecretScrubber::new),
+                Some(_) => SecretStore::open_with(&self.home, self.keychain.clone())
+                    .and_then(|store| store.all_read())
+                    .map(|read| {
+                        let mut fresh = SecretScrubber::new(read.opened);
+                        // An entry that is damaged now may have opened before.
+                        if !read.whole {
+                            fresh.merge(&held.scrubber);
+                        }
+                        fresh
+                    }),
             };
             match fresh {
                 Ok(fresh) => {
-                    held.scrubber = std::sync::Arc::new(fresh);
+                    held.scrubber = Arc::new(fresh);
                     held.seen = seen;
                     held.failed = None;
                 }
@@ -839,9 +1154,10 @@ mod tests {
         let pem = "-----BEGIN KEY-----\nabc\"def\\ghi\tjkl\n-----END KEY-----";
         let scrubber = SecretScrubber::new([(Handle::parse("cred://tls/key").unwrap(), Secret::new(pem))]);
         let record = serde_json::json!({"text": format!("key: {pem}"), "nested": [{"note": pem}], pem: 1, "n": 3});
-        // Scrubbing the JSON text misses it: the newline, quote, backslash, and tab are escaped there.
-        let text = serde_json::to_string(&record).unwrap();
-        assert!(!scrubber.scrub(&text).contains("[REDACTED"), "text scrubbing cannot see an escaped value");
+        // As JSON text the newline, quote, backslash, and tab are escaped, which is a known form too.
+        let text = scrubber.scrub(&serde_json::to_string(&record).unwrap());
+        assert!(!text.contains("abc") && !text.contains("jkl"), "{text}");
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok(), "still valid JSON");
         let clean = scrubber.scrub_json(&record).unwrap();
         assert!(!clean.contains("abc") && !clean.contains("jkl"), "{clean}");
         let read: serde_json::Value = serde_json::from_str(&clean).expect("still valid JSON");
@@ -1163,5 +1479,253 @@ mod tests {
         assert_eq!(mode, 0o600);
         let left: Vec<_> = std::fs::read_dir(home.path()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "no draft left: {left:?}");
+    }
+
+    /// A keychain of a test's own: what it holds, and whether it can be read now.
+    #[derive(Default)]
+    struct TestKeychain {
+        held: std::sync::Mutex<Option<[u8; 32]>>,
+        locked: std::sync::atomic::AtomicBool,
+    }
+
+    impl TestKeychain {
+        fn holding(key: [u8; 32]) -> Arc<TestKeychain> {
+            Arc::new(TestKeychain { held: std::sync::Mutex::new(Some(key)), locked: false.into() })
+        }
+
+        fn lock(&self, locked: bool) {
+            self.locked.store(locked, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Keychain for TestKeychain {
+        fn read(&self) -> KeychainRead {
+            if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+                return KeychainRead::Unavailable("User interaction is not allowed.".into());
+            }
+            self.held.lock().unwrap().map_or(KeychainRead::Missing, KeychainRead::Found)
+        }
+
+        fn write(&self, key: &[u8; 32], replace: bool) -> bool {
+            let mut held = self.held.lock().unwrap();
+            let takes = !self.locked.load(std::sync::atomic::Ordering::SeqCst) && (replace || held.is_none());
+            if takes {
+                *held = Some(*key);
+            }
+            takes
+        }
+    }
+
+    /// A locked keychain never leads to a new key: nothing is written, a live scrubber keeps what
+    /// it knew, and everything opens again once the keychain does (decision D133).
+    #[test]
+    fn a_locked_keychain_makes_no_key_and_empties_no_scrubber() {
+        let home = tempfile::tempdir().unwrap();
+        let keychain = TestKeychain::holding([9u8; 32]);
+        let handle = Handle::parse("cred://shop/token").unwrap();
+        let open = || SecretStore::open_with(home.path(), Some(keychain.clone()));
+        open().unwrap().set(&handle, "tok_live_9f8e7d6c5b").unwrap();
+        let mut live = LiveScrubber::new(home.path());
+        live.keychain = Some(keychain.clone());
+        live.retry = std::time::Duration::ZERO;
+        assert_eq!(live.scrub("tok_live_9f8e7d6c5b"), "[REDACTED:cred://shop/token]");
+
+        // Changed on disk while the keychain is locked: the store must be read again, and cannot.
+        open().unwrap().set(&Handle::parse("cred://mail/password").unwrap(), "hunter2-but-longer").unwrap();
+        keychain.lock(true);
+        assert_eq!(live.scrub("tok_live_9f8e7d6c5b"), "[REDACTED:cred://shop/token]", "what was known stays");
+        let error = open().unwrap_err().to_string();
+        assert!(error.contains("login keychain") && error.contains("unlock"), "{error}");
+        assert!(find_or_make_key(home.path(), Some(&*keychain)).is_err());
+        assert!(!home.path().join("secrets.key").exists(), "no key file shadows the keychain's");
+
+        keychain.lock(false);
+        assert_eq!(open().unwrap().get(&handle).unwrap().unwrap().expose(), "tok_live_9f8e7d6c5b");
+        assert!(!live.scrub("hunter2-but-longer").contains("hunter2"), "tried again, and taken in");
+        // Locked before the first secret, no key is made either: one may be there already.
+        let fresh = tempfile::tempdir().unwrap();
+        keychain.lock(true);
+        assert!(find_or_make_key(fresh.path(), Some(&*keychain)).is_err());
+        assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 0);
+    }
+
+    /// A store whose key is gone is an error that names the way out, and is left as it is.
+    #[test]
+    fn a_store_whose_key_is_gone_never_gets_another() {
+        let home = tempfile::tempdir().unwrap();
+        let handle = Handle::parse("cred://a/b").unwrap();
+        SecretStore::open(home.path()).unwrap().set(&handle, "value-123456").unwrap();
+        let sealed = std::fs::read(home.path().join("secrets.enc")).unwrap();
+        let key = std::fs::read(home.path().join("secrets.key")).unwrap();
+        std::fs::remove_file(home.path().join("secrets.key")).unwrap();
+        for error in [SecretStore::open(home.path()).map(drop), master_key(home.path()).map(drop)] {
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("secrets.key") && error.contains("move secrets.enc away"), "{error}");
+        }
+        assert!(!home.path().join("secrets.key").exists());
+        // Nor with an empty keychain, whose `not found` is certain.
+        assert!(find_or_make_key(home.path(), Some(&TestKeychain::default())).is_err());
+        assert_eq!(std::fs::read(home.path().join("secrets.enc")).unwrap(), sealed);
+
+        // A key file that is there and cannot be read is an error, not an absence.
+        std::fs::create_dir(home.path().join("secrets.key")).unwrap();
+        assert!(master_key(home.path()).unwrap_err().to_string().contains("cannot read"));
+        std::fs::remove_dir(home.path().join("secrets.key")).unwrap();
+        std::fs::write(home.path().join("secrets.key"), key).unwrap();
+        assert_eq!(SecretStore::open(home.path()).unwrap().get(&handle).unwrap().unwrap().expose(), "value-123456");
+    }
+
+    /// Opening a home to read makes nothing; its first secret makes the key, in the keychain
+    /// when there is one, and a key already there is kept.
+    #[test]
+    fn only_a_first_secret_makes_a_key() {
+        let home = tempfile::tempdir().unwrap();
+        let handle = Handle::parse("cred://a/b").unwrap();
+        let store = SecretStore::open(home.path()).unwrap();
+        assert!(store.get(&handle).unwrap().is_none() && store.all().is_empty() && store.list().unwrap().is_empty());
+        assert!(!store.remove(&handle).unwrap());
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0, "reading made nothing");
+        // Two stores opened before there was a key agree on one.
+        let other = SecretStore::open(home.path()).unwrap();
+        store.set(&handle, "value-123456").unwrap();
+        other.set(&Handle::parse("cred://c/d").unwrap(), "value-abcdef").unwrap();
+        assert_eq!(SecretStore::open(home.path()).unwrap().all().len(), 2);
+
+        let home = tempfile::tempdir().unwrap();
+        let keychain = TestKeychain::default();
+        let key = find_or_make_key(home.path(), Some(&keychain)).unwrap();
+        assert_eq!(*keychain.held.lock().unwrap(), Some(key));
+        assert!(!home.path().join("secrets.key").exists());
+        assert!(!keychain.write(&[1u8; 32], false), "a first key is never written over");
+        assert_eq!(find_or_make_key(home.path(), Some(&keychain)).unwrap(), key);
+        install_key(home.path(), Some(&keychain), &[2u8; 32]).unwrap();
+        assert_eq!(find_key(home.path(), Some(&keychain)).unwrap(), Some([2u8; 32]));
+    }
+
+    #[test]
+    fn securitys_answers_tell_missing_from_locked() {
+        let key = "07".repeat(32);
+        assert!(
+            matches!(read_answer(Some(0), format!("{key}\n").as_bytes(), b""), KeychainRead::Found(k) if k == [7; 32])
+        );
+        assert!(matches!(read_answer(Some(44), b"", b"could not be found"), KeychainRead::Missing));
+        assert!(matches!(read_answer(Some(0), b"other", b""), KeychainRead::Unavailable(_)));
+        assert!(
+            matches!(read_answer(Some(36), b"", b"not allowed"), KeychainRead::Unavailable(why) if why == "not allowed")
+        );
+        assert!(matches!(read_answer(None, b"", b""), KeychainRead::Unavailable(_)));
+    }
+
+    /// The keychain belongs to the default home by any spelling, and to no other.
+    #[test]
+    fn a_home_is_the_same_home_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(login_keychain(dir.path()).is_none());
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&home, dir.path().join("link")).unwrap();
+        let key = master_key(&dir.path().join("link")).unwrap();
+        assert_eq!(master_key(&home).unwrap(), key);
+        assert_eq!(master_key(&dir.path().join("gone/../link")).unwrap(), key);
+        if cfg!(target_os = "macos") && std::env::var_os("NYPI_SECRETS_KEYCHAIN").is_none() {
+            // Only asked which keychain it would be: nothing is read from it.
+            let user = dirs::home_dir().unwrap();
+            assert!(login_keychain(&user.join(".nypi")).is_some());
+            assert!(login_keychain(&user.join("no-such-folder/../.nypi")).is_some());
+        }
+    }
+
+    /// A store of which nothing opens is an error, so a scrubber keeps what it knew; one damaged
+    /// entry costs neither the others nor what was known of it.
+    #[test]
+    fn entries_that_do_not_open_never_empty_the_live_scrubber() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SecretStore::open(home.path()).unwrap();
+        store.set(&Handle::parse("cred://shop/token").unwrap(), "tok_live_9f8e7d6c5b").unwrap();
+        store.set(&Handle::parse("cred://mail/password").unwrap(), "hunter2-but-longer").unwrap();
+        let mut live = LiveScrubber::new(home.path());
+        live.retry = std::time::Duration::ZERO;
+        let text = "tok_live_9f8e7d6c5b hunter2-but-longer";
+        let clean = "[REDACTED:cred://shop/token] [REDACTED:cred://mail/password]";
+        assert_eq!(live.scrub(text), clean);
+
+        // Sealed again under another key behind its back: nothing opens with this home's.
+        let path = home.path().join("secrets.enc");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let wrong = SecretStore::with_master_key(path.clone(), [8u8; 32]);
+        wrong.set(&Handle::parse("cred://x/y").unwrap(), "value-123456").unwrap();
+        assert!(SecretStore::open(home.path()).unwrap().all_read().is_err());
+        assert_eq!(live.scrub(text), clean, "what was known stays");
+
+        // One entry damaged: the rest is read, and the damaged one is still known from before.
+        let mut file: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        file["entries"]["shop/token"]["sealed"] = "AAAA".into();
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let read = SecretStore::open(home.path()).unwrap().all_read().unwrap();
+        assert_eq!((read.opened.len(), read.whole), (1, false));
+        assert_eq!(live.scrub(text), clean);
+        assert_eq!(LiveScrubber::new(home.path()).scrub("hunter2-but-longer"), "[REDACTED:cred://mail/password]");
+    }
+
+    #[test]
+    fn the_scrubber_finds_json_escaped_and_percent_encoded_secrets() {
+        let value = "p@ss w0rd/\"quoted\"\\&<tag>~é\n+%*!";
+        let scrubber = SecretScrubber::new([(Handle::parse("cred://db/main").unwrap(), Secret::new(value))]);
+        let marker = "[REDACTED:cred://db/main]";
+        let echoed = [
+            // Percent-encoded: strict, lower case, encodeURIComponent, a form's, every byte.
+            "p%40ss%20w0rd%2F%22quoted%22%5C%26%3Ctag%3E~%C3%A9%0A%2B%25%2A%21",
+            "p%40ss%20w0rd%2f%22quoted%22%5c%26%3ctag%3e~%c3%a9%0a%2b%25%2a%21",
+            "p%40ss%20w0rd%2F%22quoted%22%5C%26%3Ctag%3E~%C3%A9%0A%2B%25*!",
+            "p%40ss+w0rd%2F%22quoted%22%5C%26%3Ctag%3E%7E%C3%A9%0A%2B%25*%21",
+            // JSON: plain, with `/` escaped, with HTML's characters escaped, ASCII only.
+            r#"p@ss w0rd/\"quoted\"\\&<tag>~é\n+%*!"#,
+            r#"p@ss w0rd\/\"quoted\"\\&<tag>~é\n+%*!"#,
+            r#"p@ss w0rd/\"quoted\"\\\u0026\u003ctag\u003e~é\n+%*!"#,
+            r#"p@ss w0rd/\"quoted\"\\&<tag>~\u00e9\n+%*!"#,
+            r#"p@ss w0rd/\"quoted\"\\&<tag>~\u00E9\n+%*!"#,
+        ];
+        for form in echoed.iter().map(|form| form.to_string()).chain([
+            value.bytes().map(|byte| format!("%{byte:02X}")).collect(),
+            percent_encoded(&STANDARD.encode(value), UrlForm::Unreserved, true),
+            STANDARD.encode(value),
+        ]) {
+            assert_eq!(scrubber.scrub(&format!("a={form}&b")), format!("a={marker}&b"), "{form}");
+            // Streamed, no part of any form goes out ahead of the rest.
+            for size in [1, 3, 7] {
+                let mut stream = StreamScrub::default();
+                let chars: Vec<char> = format!("a={form}&b").chars().collect();
+                let mut out: String =
+                    chars.chunks(size).map(|piece| stream.push(&scrubber, &piece.iter().collect::<String>())).collect();
+                out.push_str(&stream.finish(&scrubber));
+                assert_eq!(out, format!("a={marker}&b"), "{form} in pieces of {size}");
+            }
+        }
+    }
+
+    /// What was put in is not looked at again: a secret that spells a part of another's handle,
+    /// or of the marker, spoils neither, and scrubbing twice is scrubbing once.
+    #[test]
+    fn markers_are_never_scrubbed_themselves() {
+        let scrubber = SecretScrubber::new([
+            (Handle::parse("cred://github/lucia-bot").unwrap(), Secret::new("ghp_0123456789abcdef")),
+            (Handle::parse("cred://misc/pin").unwrap(), Secret::new("github")),
+            (Handle::parse("cred://misc/word").unwrap(), Secret::new("REDACTED")),
+        ]);
+        let text = "key ghp_0123456789abcdef of github, REDACTED";
+        let clean = "key [REDACTED:cred://github/lucia-bot] of [REDACTED:cred://misc/pin], [REDACTED:cred://misc/word]";
+        assert_eq!(scrubber.scrub(text), clean);
+        assert_eq!(scrubber.scrub(clean), clean, "scrubbed twice");
+        let mut stream = StreamScrub::default();
+        let mut out: String = clean.chars().map(|c| stream.push(&scrubber, &c.to_string())).collect();
+        out.push_str(&stream.finish(&scrubber));
+        assert_eq!(out, clean, "a marker streamed in pieces");
+        // The longest secret wins where several begin, and overlapping ones leave nothing whole.
+        let nested = SecretScrubber::new([
+            (Handle::parse("a/short").unwrap(), Secret::new("abcdef")),
+            (Handle::parse("a/long").unwrap(), Secret::new("abcdefghij")),
+        ]);
+        assert_eq!(nested.scrub("xabcdefghijx"), "x[REDACTED:cred://a/long]x");
     }
 }

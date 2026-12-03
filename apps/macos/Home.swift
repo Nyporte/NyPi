@@ -159,8 +159,11 @@ struct NyPiHome {
     }
 }
 
+/// Whether a process with this pid runs that is this user's: NyPi's always are (EPERM means
+/// another user's process got the pid since).
 func alive(_ pid: Int) -> Bool {
-    pid > 0 && (kill(pid_t(pid), 0) == 0 || errno == EPERM)
+    guard let pid = pid_t(exactly: pid), pid > 0 else { return false }
+    return kill(pid, 0) == 0
 }
 
 /// The app's version, from its Info.plist.

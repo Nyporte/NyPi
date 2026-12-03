@@ -103,6 +103,31 @@ pub(super) fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name
     )
 }
 
+/// What the Principal asked chat to tell, in its own words (decision D133): what the user is told
+/// when the chat model could not phrase it, or would have skipped what they have to hear.
+pub(super) fn stimulus_text(stimulus: &Stimulus) -> String {
+    let facts: Vec<String> = stimulus
+        .must_convey
+        .iter()
+        .map(|fact| without_citations(fact).trim().to_string())
+        .filter(|fact| !fact.is_empty())
+        .collect();
+    let facts = match facts.as_slice() {
+        [one] => one.clone(),
+        several => several.iter().map(|fact| format!("- {fact}")).collect::<Vec<_>>().join("\n"),
+    };
+    let ask = stimulus.ask_user.as_deref().map(without_citations).unwrap_or_default();
+    let parts = [without_citations(&stimulus.headline), facts, ask];
+    let parts: Vec<&str> = parts.iter().map(|part| part.trim()).filter(|part| !part.is_empty()).collect();
+    parts.join("\n\n")
+}
+
+/// Whether the user has to hear it whatever the conversation says already: a question only they
+/// can answer, or the answer of a task nobody reviews, which comes to them nowhere else.
+pub(super) fn must_be_told(stimulus: &Stimulus) -> bool {
+    stimulus.direct.is_some() || stimulus.ask_user.as_deref().is_some_and(|ask| !ask.trim().is_empty())
+}
+
 /// What chat read in a turn, in brief, for the Principal.
 pub(super) fn gathered(seen: &[AgentEvent]) -> String {
     let lines: Vec<String> = seen

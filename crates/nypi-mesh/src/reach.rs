@@ -149,11 +149,19 @@ pub async fn connect(
 /// Keep what a welcome said: the hub's epoch, and its direct addresses with the one that worked
 /// first.
 pub fn remember(paths: &Paths, linked: &Linked) {
-    remember_hub(paths, linked.epoch, &linked.direct, linked.way.is_direct().then(|| linked.way.label()));
+    let worked = linked.way.is_direct().then(|| linked.way.label());
+    remember_hub(paths, linked.epoch, &linked.direct, linked.proof.as_ref(), worked);
 }
 
-/// Keep the hub's news of itself: its epoch and direct addresses, `worked` first.
-pub fn remember_hub(paths: &Paths, epoch: u64, direct: &[String], worked: Option<String>) {
+/// Keep the hub's news of itself: its epoch with the proof of it, and its direct addresses,
+/// `worked` first.
+pub fn remember_hub(
+    paths: &Paths,
+    epoch: u64,
+    direct: &[String],
+    proof: Option<&crate::epoch::EpochProof>,
+    worked: Option<String>,
+) {
     let Some(mut instance) = Instance::load(paths).filter(|instance| !instance.is_hub()) else { return };
     let before = instance.clone();
     let mut list: Vec<String> = worked.into_iter().collect();
@@ -165,6 +173,12 @@ pub fn remember_hub(paths: &Paths, epoch: u64, direct: &[String], worked: Option
     }
     instance.direct = list;
     instance.epoch = instance.epoch.max(epoch);
+    // Kept only when it is the hub key's and of the epoch known now: one that is neither would
+    // only be refused by the hub it is shown to.
+    let held = [proof, instance.epoch_proof.as_ref()].into_iter().flatten().find(|proof| {
+        crate::epoch::check(&instance.hub_fingerprint, proof).is_some_and(|proven| proven.get() == instance.epoch)
+    });
+    instance.epoch_proof = held.cloned();
     if instance != before {
         let _ = instance.save(paths);
     }
@@ -248,7 +262,9 @@ pub async fn serve_node(
 ) {
     // What the hub says of itself between connects goes to `instance.json` too.
     let news_paths = paths.clone();
-    node.on_hub_news(Arc::new(move |epoch, direct| remember_hub(&news_paths, epoch, &direct, None)));
+    node.on_hub_news(Arc::new(move |epoch, direct, proof| {
+        remember_hub(&news_paths, epoch, &direct, proof.as_ref(), None)
+    }));
     // A personal node keeps a standby copy of the hub's state (decision D95), on a link of its own.
     let personal = Instance::load(paths).is_some_and(|instance| instance.trust == crate::pairing::Trust::Personal);
     let _copying = personal.then(|| {

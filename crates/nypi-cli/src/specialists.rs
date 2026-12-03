@@ -55,7 +55,7 @@ pub async fn run(paths: &Paths, cwd: &Path, name: &str, task: &str, json: bool) 
     runtime.set_channel("specialist");
     let (code, outcome) = crate::run_once::print_run(&mut runtime, Job::Prompt(task.to_string()), json).await?;
     if let Some(id) = &outcome.task
-        && let Err(error) = s.record_experience(id, &outcome.status)
+        && let Err(error) = s.record_experience(id, &outcome.status, &nypi_core::shared::live_scrubber(&paths.home))
     {
         nypi_hub::errln!("warning: could not update the experience log: {error}");
     }

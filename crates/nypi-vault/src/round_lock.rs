@@ -34,7 +34,7 @@ impl RoundLock {
     /// process or another, or when it cannot be opened.
     pub fn try_take(path: &Path) -> Option<RoundLock> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            let _ = crate::home::create_private_dir_all(dir);
         }
         // One file named two ways (a symlinked home, `..`) is one lock of this process's.
         let path = &crate::home::real_path(path);

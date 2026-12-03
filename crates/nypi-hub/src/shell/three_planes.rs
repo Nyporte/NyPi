@@ -508,7 +508,8 @@ impl Planes for ThreePlanes {
     fn input_closed(&mut self) {}
 
     async fn finish(mut self) -> Vec<String> {
-        self.chat.abort();
+        // Closed, not aborted: what the Principal asked chat to tell waits for the next start.
+        self.chat.close();
         // A shell command of the user's still running would hold the worker, and the wait
         // below with it, until it ended by itself.
         self.abort_bash();

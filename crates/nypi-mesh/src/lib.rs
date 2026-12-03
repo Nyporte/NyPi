@@ -9,6 +9,8 @@
 //!   the pinned TLS link a machine opens for a purpose.
 //! - `reach`, `direct`, `mdns`, and `ws` are how machines and browsers reach the hub, directly or
 //!   through the relay behind the entry (decision D94); `relay` is `nypi relay run`.
+//! - `epoch` is what shows that a hub holds an epoch (decision D133): its own key, by a signature or
+//!   on a pinned link.
 //! - `state` and `standby` are the hub's state as it is copied to personal machines and moves to
 //!   one of them (decision D95).
 //! - `owner_socket` binds the owner-only sockets in `~/.nypi/run/` that the hub and the bridge
@@ -17,6 +19,7 @@
 //!   the hub hands the mesh only what it uses.
 
 pub mod direct;
+pub mod epoch;
 pub mod instance;
 pub mod mdns;
 pub mod owner_socket;

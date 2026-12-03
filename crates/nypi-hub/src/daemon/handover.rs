@@ -9,9 +9,9 @@
 //! tells every linked node where the hub is now, stops its board, and only then says
 //! `released`. Anything that fails before that leaves the old hub to start again at epoch N.
 //!
-//! Stepping down: a hub that learns of a higher epoch (the relay refused it, a node or mDNS said
-//! so) stops at once, sets its state aside under `diverged/`, becomes a node at that epoch, and
-//! tells the user, through the new hub when it next links, where its state went.
+//! Stepping down: a hub shown a higher epoch by its own key (`higher.rs`, decision D133) stops at
+//! once, sets its state aside under `diverged/`, becomes a node at that epoch, and tells the user,
+//! through the new hub when it next links, where its state went.
 
 use super::*;
 use nypi_mesh::pairing::{Peer, PeerKind, Peers, Trust};
@@ -89,7 +89,10 @@ impl Handover {
 
     /// Another hub holds `epoch`: stop, and step down. During a move, the move steps down at its
     /// next check; once its target has applied the last difference, this is not the hub any more.
-    pub(crate) fn step_down(&self, epoch: u64) {
+    /// It takes a proven epoch and no number (decision D133): stopping the hub and setting its
+    /// state aside for a claim would let anyone who can make one do it.
+    pub(crate) fn step_down(&self, proven: nypi_mesh::epoch::ProvenEpoch) {
+        let epoch = proven.get();
         {
             let mut mode = self.mode.lock().unwrap();
             *mode = match *mode {
@@ -251,18 +254,17 @@ fn stop_board(remote: &remote::Remote) {
         board.stop();
     }
     let paths = &remote.paths;
-    let serving: Value = std::fs::read_to_string(paths.home.join("run").join("board.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let file = paths.home.join("run").join("board.json");
+    let serving: Value =
+        std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     // A hosted board's file names a hub's process, never a board's own (decision D132).
     let hosted = serving["hosted"].as_bool().unwrap_or(false);
     if !hosted
-        && let Some(pid) = serving["pid"].as_u64().map(|pid| pid as i32).filter(|pid| *pid > 1)
-        && pid as u32 != std::process::id()
+        && let Some(board) = nypi_vault::process_status::Process::recorded(&file)
+        && board.pid() != std::process::id()
     {
-        // SAFETY: kill only sends a signal to the process the board's own file names.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        // Only that very board is signalled, never a process that got its pid (decision D133).
+        board.signal(libc::SIGTERM);
     }
 }
 
@@ -326,9 +328,17 @@ where
     let settings = crate::mesh::read(paths);
     let pieces = {
         let (paths, settings) = (paths.clone(), settings.clone());
-        tokio::task::spawn_blocking(move || nypi_mesh::state::difference(&paths, &settings, &manifest))
-            .await
-            .map_err(|error| failed(error.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            // A store must never move without the key that opens it (a locked keychain).
+            if paths.secrets().exists() {
+                nypi_vault::secrets::master_key(&paths.home).map_err(|error| format!("{error:#}"))?;
+            }
+            Ok(nypi_mesh::state::difference(&paths, &settings, &manifest))
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .flatten()
+        .map_err(&failed)?
     };
     let rate = standby::rate(via == remote::Via::Relayed, remote.relay_kbps.load(Ordering::SeqCst));
     let sent = tokio::select! {
@@ -357,13 +367,14 @@ where
     let node = nypi_mesh::instance::Instance {
         mode: nypi_mesh::instance::Mode::Node,
         epoch: next,
+        epoch_proof: None,
         trust: Trust::Personal,
         direct: direct.clone(),
         down: false,
         ..instance
     };
     node.save(paths).map_err(|error| failed(error.to_string()))?;
-    remote.nodes.tell_paired(next, &direct);
+    remote.nodes.tell_paired(next, &direct, nypi_mesh::epoch::prove_here(paths, next));
     // Told where the hub is now, they link to it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     remote.live.close_all();
@@ -486,6 +497,7 @@ pub(super) fn step_down(paths: &Paths, higher: u64) -> Outcome {
     let node = nypi_mesh::instance::Instance {
         mode: nypi_mesh::instance::Mode::Node,
         epoch: higher,
+        epoch_proof: None,
         trust: Trust::Personal,
         direct: Vec::new(),
         down: false,
@@ -510,6 +522,12 @@ pub(super) fn step_down(paths: &Paths, higher: u64) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nypi_mesh::epoch::{self, ProvenEpoch};
+
+    fn proven(epoch: u64) -> ProvenEpoch {
+        let key = nypi_node::identity::Identity::generate().unwrap();
+        epoch::check(&key.fingerprint(), &epoch::prove(&key, epoch)).unwrap()
+    }
 
     /// Decision D132: a move and a step-down never both act. A hub stepping down begins no move;
     /// a higher epoch heard during a move is the move's to settle (abandoned at its next check,
@@ -517,10 +535,10 @@ mod tests {
     #[test]
     fn a_move_and_a_step_down_never_both_act() {
         let handover = Handover::default();
-        handover.step_down(5);
+        handover.step_down(proven(5));
         assert!(handover.stop.is_cancelled());
         assert!(!handover.begin(), "no move begins while the hub steps down");
-        handover.step_down(7);
+        handover.step_down(proven(7));
         assert_eq!(handover.take_step_down(), Some(7), "the highest epoch heard");
         assert_eq!(handover.take_step_down(), None, "taken once");
         assert!(!handover.begin());
@@ -529,7 +547,7 @@ mod tests {
         assert!(handover.begin());
         assert!(!handover.begin(), "one move at a time");
         assert_eq!(handover.may_go_on(), Ok(()));
-        handover.step_down(9);
+        handover.step_down(proven(9));
         assert_eq!(handover.take_step_down(), None, "the service's end leaves it to the move");
         assert_eq!(handover.commit(), Err(9), "the move is abandoned for the higher epoch");
         assert_eq!(handover.mode(), Mode::SteppedDown);
@@ -538,14 +556,14 @@ mod tests {
 
         let handover = Handover::default();
         assert!(handover.begin());
-        handover.step_down(4);
+        handover.step_down(proven(4));
         assert_eq!(handover.may_go_on(), Err(4), "checked once the work has ended");
 
         let handover = Handover::default();
         assert!(handover.begin());
         assert_eq!(handover.commit(), Ok(()));
         let stop = handover.stop.is_cancelled();
-        handover.step_down(12);
+        handover.step_down(proven(12));
         assert_eq!(handover.mode(), Mode::Moved, "a moved hub is not the one to step down");
         assert_eq!(handover.stop.is_cancelled(), stop);
         assert_eq!(handover.take_step_down(), None);

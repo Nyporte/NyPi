@@ -158,7 +158,12 @@ impl Runtime {
         let self_prompt = std::fs::read_to_string(self.paths.self_prompt(&agent_name)).unwrap_or_default();
         // The user's versions of the look back's prompts, when they saved some (decision D106).
         let book = crate::prompt_book::PromptBook::new(&self.paths);
-        let prompt = crate::reflection::build_prompt(&review, &self_prompt, &book.get("reflection"));
+        let prompt = crate::reflection::build_prompt(
+            &review,
+            &self_prompt,
+            &book.get("reflection"),
+            &crate::shared::live_scrubber(&self.paths.home),
+        );
         let system = book.get("reflection-system");
         let (stream_fn, paths, inspector, goal) =
             (self.agent.config.stream_fn.clone(), self.paths.clone(), self.inspector.clone(), goal.to_string());

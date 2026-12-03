@@ -13,6 +13,7 @@ use nypi_node::identity::{Identity, write_private};
 use nypi_vault::home::Paths;
 use serde::{Deserialize, Serialize};
 
+use crate::epoch::EpochProof;
 use crate::pairing::{self, Trust};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,10 @@ pub struct Instance {
     pub instance_id: String,
     /// The hub's term this machine knows of (decision D95).
     pub epoch: u64,
+    /// The hub's own proof of `epoch` (decision D133), shown to a hub that was replaced. A hub
+    /// keeps none: it has the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch_proof: Option<EpochProof>,
     /// The hub key this machine trusts.
     pub hub_fingerprint: String,
     /// As what this machine was admitted; the hub's own is `personal`.
@@ -87,6 +92,7 @@ impl Instance {
             name: name.to_string(),
             instance_id: new_id(),
             epoch: 1,
+            epoch_proof: None,
             hub_fingerprint: key.fingerprint(),
             trust: Trust::Personal,
             direct: Vec::new(),
@@ -149,6 +155,7 @@ fn migrate(paths: &Paths) -> Option<Instance> {
             name: hub["name"].as_str().map(plain_name).unwrap_or_else(machine_name),
             instance_id: new_id(),
             epoch: 1,
+            epoch_proof: None,
             hub_fingerprint: fingerprint,
             trust,
             direct: hub["address"].as_str().map(|address| vec![address.to_string()]).unwrap_or_default(),

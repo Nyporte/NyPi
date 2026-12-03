@@ -215,6 +215,7 @@ pub async fn node_up(
         name: joined.name.clone(),
         instance_id: id,
         epoch: joined.epoch.max(1),
+        epoch_proof: None,
         hub_fingerprint: joined.hub_fingerprint.clone(),
         trust: joined.trust,
         direct: joined.direct.clone(),
@@ -318,7 +319,7 @@ pub async fn update_here(
             return Ok(1);
         }
     }
-    let options = crate::update::Options { version, allow_unsigned };
+    let options = crate::update::Options { version, allow_unsigned, newer_only: false };
     match updater.apply(&options, false).await? {
         crate::update::Applied::UpToDate { version } => nypi_hub::outln!("NyPi {version} is the latest release."),
         crate::update::Applied::Swapped { from, to } => {
@@ -461,7 +462,7 @@ pub async fn status(paths: &Paths) -> anyhow::Result<i32> {
                     pairing::pending(paths).len()
                 );
             } else {
-                match crate::node::read_status(paths).filter(|status| nypi_core::ledger::process_alive(status.pid)) {
+                match crate::node::running(paths) {
                     Some(status) if status.connected => {
                         let path = if status.path == "relayed" {
                             format!("relayed through {}", status.address)

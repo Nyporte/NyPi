@@ -280,7 +280,10 @@ impl App {
             }
             FromHub::ChatSettled(settled) => {
                 self.open_chat = None;
-                self.act(format!("replied: {}", one_line(&settled.reply, 60)));
+                // With no words, the Principal's request ended without a reply (decision D133).
+                if !settled.reply.trim().is_empty() {
+                    self.act(format!("replied: {}", one_line(&settled.reply, 60)));
+                }
             }
             // A reply that had begun was set aside for the user's message (decision D101): its
             // half-written bubble goes, and the reply comes again after the user is answered.

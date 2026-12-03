@@ -58,18 +58,24 @@ pub fn legacy_pid(paths: &Paths) -> Option<u32> {
     process_alive(beat.pid).then_some(beat.pid)
 }
 
+/// The hub's last heartbeat, when its very process still runs, beating or hung: never another
+/// process that got its pid (decision D133).
+pub fn running_heartbeat(paths: &Paths) -> Option<Heartbeat> {
+    status_file(paths).running()
+}
+
 /// The hub's process now: its heartbeat's, or a pre-D100 hub's.
 pub fn running_pid(paths: &Paths) -> Option<u32> {
-    heartbeat(paths).map(|beat| beat.pid).filter(|pid| process_alive(*pid)).or_else(|| legacy_pid(paths))
+    running_heartbeat(paths).map(|beat| beat.pid).or_else(|| legacy_pid(paths))
 }
 
 /// Whether the hub is there and beating.
 pub fn alive(paths: &Paths, now: DateTime<Utc>) -> bool {
-    heartbeat(paths).is_some_and(|beat| {
+    running_heartbeat(paths).is_some_and(|beat| {
         let age = DateTime::parse_from_rfc3339(&beat.beat)
             .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
             .unwrap_or(i64::MAX);
-        process_alive(beat.pid) && age < STALE_SECONDS
+        age < STALE_SECONDS
     })
 }
 

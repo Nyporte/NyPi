@@ -218,13 +218,9 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
             stderr: connection.stderr,
             killer: Some(Box::new(move || {
                 if let Some(child) = child.as_mut() {
-                    #[cfg(unix)]
+                    // The process group the harness leads (`process_group(0)` in `acp::spawn`).
                     if let Some(pid) = child.id() {
-                        // SAFETY: plain syscall; a negative pid names the process group the
-                        // harness leads (`process_group(0)` in `acp::spawn`).
-                        unsafe {
-                            libc::kill(-(pid as i32), libc::SIGKILL);
-                        }
+                        crate::sandbox::kill_group(pid);
                     }
                     let _ = child.start_kill();
                 }

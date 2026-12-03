@@ -361,9 +361,9 @@ impl TaskPool {
             number += 1;
             path = format!("{base}-{number}");
         }
-        vault
-            .write(&format!("{path}/brief.md"), &brief.brief_note(task), nypi_vault::vault::WriteMode::Replace)
-            .ok()?;
+        // The brief carries the conversation as it was said, secrets and all (decision D133).
+        let note = crate::shared::live_scrubber(&self.0.own.paths().home).scrub(&brief.brief_note(task));
+        vault.write(&format!("{path}/brief.md"), &note, nypi_vault::vault::WriteMode::Replace).ok()?;
         vault.write(&format!("{path}/findings.md"), FINDINGS_START, nypi_vault::vault::WriteMode::Replace).ok()?;
         Some(path)
     }
@@ -816,7 +816,11 @@ impl TaskPool {
         // A specialist's run adds to its experience log (principle B2).
         if let Some(name) = &review.brief.specialist
             && let Ok(specialist) = self.specialist(name)
-            && let Err(error) = specialist.record_experience(task, &review.settlement.status)
+            && let Err(error) = specialist.record_experience(
+                task,
+                &review.settlement.status,
+                &crate::shared::live_scrubber(&self.0.own.paths().home),
+            )
         {
             self.0.own.inspector().alert(crate::inspector::Alert::new(
                 crate::inspector::AlertLevel::Warning,

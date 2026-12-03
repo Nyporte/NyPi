@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use nypi_ai::{Message, Model, StreamFn, text_of};
+use nypi_vault::secrets::LiveScrubber;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -107,8 +108,12 @@ pub fn qualifies(settings: &ReflectionSettings, review: &RunReview) -> bool {
     }
 }
 
-/// The reflection request: goal, outcome, corrections, a condensed transcript, and the current self-prompt.
-pub fn build_prompt(review: &RunReview, self_prompt: &str, instructions: &str) -> String {
+/// The reflection request: goal, outcome, corrections, a condensed transcript, and the current
+/// self-prompt. Every piece is scrubbed before it is cut and its spaces collapsed, since either
+/// would leave a part of a secret that no longer matches (decision D133).
+pub fn build_prompt(review: &RunReview, self_prompt: &str, instructions: &str, scrubber: &LiveScrubber) -> String {
+    let scrubber = scrubber.current();
+    let clip = |text: &str, limit: usize| clip(&scrubber.scrub(text), limit);
     let mut steps = Vec::new();
     let mut calls = std::collections::HashMap::new();
     for message in review.messages {
@@ -120,10 +125,9 @@ pub fn build_prompt(review: &RunReview, self_prompt: &str, instructions: &str) -
                     steps.push(format!("You: {}", clip(&text, RESULT_CHARS)));
                 }
                 for call in assistant.tool_calls() {
-                    calls.insert(
-                        call.id.clone(),
-                        format!("{} {}", call.name, call_summary(&call.name, &call.arguments)),
-                    );
+                    let mut arguments = call.arguments.clone();
+                    scrubber.scrub_value(&mut arguments);
+                    calls.insert(call.id.clone(), format!("{} {}", call.name, call_summary(&call.name, &arguments)));
                 }
             }
             Message::ToolResult(result) => {
@@ -147,14 +151,16 @@ pub fn build_prompt(review: &RunReview, self_prompt: &str, instructions: &str) -
     } else {
         steering.iter().map(|s| format!("- {}", clip(s, RESULT_CHARS))).collect::<Vec<_>>().join("\n")
     };
+    let self_prompt = scrubber.scrub(self_prompt);
     let self_prompt = if self_prompt.trim().is_empty() { "(empty)" } else { self_prompt.trim() };
+    let status = scrubber.scrub(&review.status.to_string());
     format!(
         "<task id=\"{}\">\n{}\n</task>\n<outcome>{}</outcome>\n<user_corrections>\n{corrections}\n</user_corrections>\n\
          <steps>\n{transcript}\n</steps>\n<final_report>\n{}\n</final_report>\n<your_self_prompt>\n{self_prompt}\n\
          </your_self_prompt>\n\n{instructions}",
         review.task,
         clip(review.goal, 2000),
-        review.status,
+        status,
         clip(review.answer, 3000),
     )
 }
@@ -230,7 +236,7 @@ impl Applied {
     }
 }
 
-/// Save lessons to the self-prompt and everything to the journal.
+/// Save lessons to the self-prompt and everything to the journal, scrubbed (decision D133).
 pub async fn apply(
     paths: &Paths,
     agent_name: &str,
@@ -242,6 +248,10 @@ pub async fn apply(
     if reflection.lessons.is_empty() && reflection.skill_proposals.is_empty() {
         return Ok(applied);
     }
+    let scrubber = crate::shared::live_scrubber(&paths.home);
+    let mut clean = serde_json::to_value(reflection)?;
+    scrubber.scrub_value(&mut clean);
+    let (reflection, goal) = (&serde_json::from_value::<Reflection>(clean)?, scrubber.scrub(goal));
     let date = chrono::Local::now().format("%Y-%m-%d");
     if !reflection.lessons.is_empty() {
         let path = paths.self_prompt(agent_name);
@@ -261,31 +271,27 @@ pub async fn apply(
             applied.skipped = Some("lessons not saved: the self-prompt is full; condense it with self_prompt".into());
         } else {
             save_version(&path, &current, &format!("reflection on task {task}"))?;
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(&path, updated)?;
+            nypi_vault::atomic::write_private(&path, updated.as_bytes())?;
             applied.lessons_saved = reflection.lessons.len();
         }
     }
     applied.proposals = reflection.skill_proposals.len();
-    applied.journal = Some(write_journal(paths, agent_name, task, goal, reflection, &applied)?);
+    applied.journal = Some(write_journal(paths, agent_name, task, &goal, reflection, &applied).await?);
     Ok(applied)
 }
 
 fn save_version(path: &Path, previous: &str, reason: &str) -> anyhow::Result<()> {
     let dir = path.with_file_name("history");
-    std::fs::create_dir_all(&dir)?;
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let file = dir.join(format!("{}-{suffix}.md", chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")));
-    std::fs::write(
-        file,
-        format!("<!-- replaced at {} | reason: {reason} -->\n{previous}", chrono::Utc::now().to_rfc3339()),
-    )?;
+    let text = format!("<!-- replaced at {} | reason: {reason} -->\n{previous}", chrono::Utc::now().to_rfc3339());
+    nypi_vault::atomic::write_private(&file, text.as_bytes())?;
     Ok(())
 }
 
-fn write_journal(
+/// The look back's page in the journal. A task keeps its id across its rounds, so a later look
+/// back on the same day gets a page of its own rather than the earlier one's place.
+async fn write_journal(
     paths: &Paths,
     agent_name: &str,
     task: &TaskId,
@@ -294,8 +300,15 @@ fn write_journal(
     applied: &Applied,
 ) -> anyhow::Result<PathBuf> {
     let dir = reflections_dir(paths);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}-{task}.md", chrono::Local::now().format("%Y-%m-%d")));
+    let lock = crate::tools::file_lock(&dir);
+    let _guard = lock.lock().await;
+    let name = format!("{}-{task}", chrono::Local::now().format("%Y-%m-%d"));
+    let mut path = dir.join(format!("{name}.md"));
+    let mut page = 1;
+    while path.exists() {
+        page += 1;
+        path = dir.join(format!("{name}-{page}.md"));
+    }
     let mut text = format!("# Reflection on task {task} ({agent_name})\n\nGoal: {}\n", clip(goal, 400));
     if !reflection.lessons.is_empty() {
         let saved = if applied.lessons_saved > 0 { "added to the self-prompt" } else { "not saved" };
@@ -310,7 +323,7 @@ fn write_journal(
             text.push_str(&format!("- **{}**: {}\n", proposal.skill.trim(), proposal.proposal.trim()));
         }
     }
-    std::fs::write(&path, text)?;
+    nypi_vault::atomic::write_private(&path, text.as_bytes())?;
     Ok(path)
 }
 
@@ -341,7 +354,10 @@ mod tests {
         let r = RunReview { task: &task, goal: "g", status: &done, answer: "a", messages: &corrected };
         assert!(qualifies(&settings, &r), "a correction is worth learning from");
         let instructions = crate::prompt_book::info("reflection").expect("registered").builtin_text();
-        assert!(build_prompt(&r, "", instructions).contains("<user_corrections>\n- no, use y"));
+        assert!(
+            build_prompt(&r, "", instructions, &LiveScrubber::fixed(Default::default()))
+                .contains("<user_corrections>\n- no, use y")
+        );
         assert!(!qualifies(&ReflectionSettings { mode: ReflectionMode::Off, ..settings }, &r));
 
         let parsed = parse(
@@ -375,6 +391,10 @@ mod tests {
         assert!(journal.contains("**rust-review**: Add cargo clippy."));
         assert_eq!(std::fs::read_dir(paths.self_prompt("Lucia").with_file_name("history")).unwrap().count(), 1);
         assert!(applied.summary(&task).unwrap().contains("1 lesson(s) added"));
+        // The same task's next round has a page of its own (decision D133).
+        let again = apply(&paths, "Lucia", &task, "fix the build", &reflection).await.unwrap();
+        assert_ne!(again.journal, applied.journal);
+        assert_eq!(std::fs::read_to_string(applied.journal.as_ref().unwrap()).unwrap(), journal);
         let nothing = apply(&paths, "Lucia", &task, "g", &Reflection::default()).await.unwrap();
         assert!(nothing.summary(&task).is_none() && nothing.journal.is_none());
     }

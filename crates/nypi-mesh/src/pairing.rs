@@ -25,6 +25,8 @@ use nypi_node::identity::{Identity, write_private};
 use nypi_vault::home::Paths;
 use serde::{Deserialize, Serialize};
 
+use crate::epoch::EpochProof;
+
 /// How long a join request and an invite code (by default) last.
 pub const REQUEST_MINUTES: i64 = 10;
 /// Join requests waiting at once.
@@ -631,6 +633,10 @@ pub struct Hello {
     /// took its place.
     #[serde(skip_serializing_if = "is_zero")]
     pub epoch: u64,
+    /// The hub key's proof of `epoch` (decision D133): without it the epoch is only a claim, and
+    /// no hub steps down for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<EpochProof>,
 }
 
 fn is_zero(epoch: &u64) -> bool {
@@ -645,6 +651,9 @@ pub enum Answer {
         trust: Trust,
         epoch: u64,
         direct: Vec<String>,
+        /// The hub key's proof of `epoch` (decision D133); an older hub sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<EpochProof>,
     },
     /// A join waits for the user's answer until `expires`.
     Waiting {
@@ -705,6 +714,7 @@ pub struct Linked {
     pub trust: Trust,
     pub epoch: u64,
     pub direct: Vec<String>,
+    pub proof: Option<EpochProof>,
     /// The way it went.
     pub way: Way,
 }
@@ -804,13 +814,14 @@ pub async fn join(
         version: env!("CARGO_PKG_VERSION").to_string(),
         instance_id: instance_id.to_string(),
         epoch: 0,
+        proof: None,
     };
     let (mut read, _write) = say_hello(stream, &hello).await?;
     let mut shown = Some(shown);
     let mut wait = WAIT;
     loop {
         match answer_line(&mut read, wait).await? {
-            Answer::Welcome { name, trust, epoch, direct } => {
+            Answer::Welcome { name, trust, epoch, direct, .. } => {
                 return Ok(Joined { hub_fingerprint: hub, name, trust, epoch, direct, way });
             }
             Answer::Waiting { .. } => {
@@ -823,6 +834,15 @@ pub async fn join(
             Answer::Hub { .. } => anyhow::bail!("the hub answered a question this machine did not ask"),
         }
     }
+}
+
+/// The hello of a machine that knows the hub at epoch `known`, with the hub's proof of it when this
+/// machine was given one.
+fn known_hello(paths: &Paths, purpose: Purpose, known: u64) -> Hello {
+    let proof = crate::instance::Instance::load(paths)
+        .and_then(|instance| instance.epoch_proof)
+        .filter(|proof| proof.epoch == known);
+    Hello { purpose, epoch: known, proof, ..Default::default() }
 }
 
 /// On an admitted machine: link to its hub for `purpose`, trying `ways` in order. Only the hub
@@ -844,13 +864,13 @@ pub async fn link(
                 continue;
             }
         };
-        let (mut read, write) = say_hello(stream, &Hello { purpose, epoch: known, ..Default::default() }).await?;
+        let (mut read, write) = say_hello(stream, &known_hello(paths, purpose, known)).await?;
         match answer_line(&mut read, WAIT).await? {
             Answer::Welcome { epoch, .. } if epoch < known => {
                 last = anyhow::anyhow!("the hub at {} is at epoch {epoch}, older than {known}", way.label());
             }
-            Answer::Welcome { name, trust, epoch, direct } => {
-                return Ok(Linked { read, write, name, trust, epoch, direct, way: way.clone() });
+            Answer::Welcome { name, trust, epoch, direct, proof } => {
+                return Ok(Linked { read, write, name, trust, epoch, direct, proof, way: way.clone() });
             }
             Answer::Refused { reason } => return Err(anyhow::anyhow!("the hub refused this link: {reason}")),
             Answer::Waiting { .. } => return Err(anyhow::anyhow!("the hub does not know this machine")),
@@ -867,8 +887,7 @@ pub async fn probe(paths: &Paths, way: &Way, fingerprint: Option<&str>, known: u
     let identity = Identity::load_or_create(&paths.device_key())?;
     let stream = open(&identity, way, fingerprint).await?;
     let shown = nypi_node::identity::server_fingerprint(&stream).unwrap_or_default();
-    let hello = Hello { purpose: Purpose::Probe, epoch: known, ..Default::default() };
-    let (mut read, _write) = say_hello(stream, &hello).await?;
+    let (mut read, _write) = say_hello(stream, &known_hello(paths, Purpose::Probe, known)).await?;
     match answer_line(&mut read, WAIT).await? {
         Answer::Hub { epoch } => Ok((shown, epoch)),
         Answer::Refused { reason } => Err(anyhow::anyhow!("the hub refused: {reason}")),

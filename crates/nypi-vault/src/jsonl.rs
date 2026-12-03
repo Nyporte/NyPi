@@ -26,7 +26,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -120,9 +120,10 @@ fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::R
         line.push(b'\n');
     }
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::home::create_private_dir_all(dir)?;
     }
-    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // A new log is the user's alone: it holds what they said and what was done for them.
+    let mut file = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(path)?;
     let length = file.metadata()?.len();
     if length > 0 {
         let mut last = [0u8; 1];
@@ -544,5 +545,16 @@ mod tests {
         let after = canonical(&link.join("nested/stores/decisions.jsonl"));
         assert_eq!(before, after);
         assert_eq!(before, canonical(&real.join("nested/stores/decisions.jsonl")));
+    }
+
+    /// A new log, and the folders made for it, are the user's alone.
+    #[test]
+    fn a_new_log_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stores/log.jsonl");
+        append(&path, &"one").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
     }
 }

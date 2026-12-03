@@ -14,7 +14,9 @@
 //! whose first line is an admin command runs one of the hub's own commands for a personal
 //! machine, when the allowlist in `protocol.rs` names it, and never reaches the conversation
 //! (decision D96). A hello that
-//! names an epoch above the hub's own tells it that another hub took its place: it steps down.
+//! names an epoch above the hub's own is a claim that another hub took its place. It is looked at
+//! only when an admitted machine makes it, and the hub steps down only once its own key shows it
+//! (`higher.rs`, decision D133).
 
 use super::*;
 use nypi_mesh::pairing::{self, Answer, Hello, JoinAnswer, Peer, PeerKind, Peers, Purpose, Trust};
@@ -150,6 +152,8 @@ pub(crate) struct Remote {
     pub(crate) directions: Arc<nypi_mesh::direct::Directions>,
     /// A move or a step-down under way (decision D95).
     pub(crate) handover: Arc<super::Handover>,
+    /// Claims that another hub holds a higher epoch, and what shows them (decision D133).
+    pub(crate) higher: Arc<super::higher::Higher>,
     /// The relay's per-link rate, as it said when the hub registered; half of it is what a
     /// standby copy may take over a relayed link.
     pub(crate) relay_kbps: std::sync::atomic::AtomicU64,
@@ -183,7 +187,9 @@ pub(crate) struct Parts {
 impl Remote {
     pub(crate) fn new(parts: Parts) -> std::io::Result<Arc<Remote>> {
         let Parts { paths, primary, nodes, live, directions, handover, board, admin, told, ended } = parts;
-        let acceptor = Identity::load_or_create(&paths.hub_key())?.acceptor()?;
+        let key = Identity::load_or_create(&paths.hub_key())?;
+        let acceptor = key.acceptor()?;
+        let higher = Arc::new(super::higher::Higher::new(&paths, key.fingerprint(), handover.clone()));
         let relay_kbps = std::sync::atomic::AtomicU64::new(0);
         Ok(Arc::new(Remote {
             paths,
@@ -192,6 +198,7 @@ impl Remote {
             live,
             directions,
             handover,
+            higher,
             relay_kbps,
             acceptor,
             board,
@@ -297,17 +304,34 @@ where
 
     let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
     let epoch = instance.epoch.max(1);
-    if hello.epoch > epoch {
-        remote.handover.step_down(hello.epoch);
-        let refused = Answer::Refused { reason: format!("this hub was replaced by one at epoch {}", hello.epoch) };
-        let _ = write_record(&mut write, &serde_json::to_string(&refused).unwrap_or_default()).await;
-        return Err(format!("a machine knows of epoch {}, above this hub's {epoch}", hello.epoch));
-    }
     let peers = {
         let paths = paths.clone();
         pairing::blocking(move || Peers::open(&paths)).await
     };
     let known = peers.get(&fingerprint).filter(|peer| peer.kind == PeerKind::Machine);
+    // What a machine says of epochs is read only now that its key is known to be an admitted
+    // one, and moves the hub only with the hub key's own proof (decision D133).
+    if known.is_some() {
+        let shown = hello.proof.as_ref().is_some_and(|proof| remote.higher.shown(proof));
+        if shown || (hello.epoch > epoch && hello.purpose != Purpose::Probe) {
+            let reason = match shown {
+                true => format!("this hub was replaced by one at epoch {}", hello.epoch),
+                false => format!(
+                    "this machine knows a hub at epoch {}, above this one's {epoch}, and has no proof of it",
+                    hello.epoch
+                ),
+            };
+            let refused = Answer::Refused { reason: reason.clone() };
+            let _ = write_record(&mut write, &serde_json::to_string(&refused).unwrap_or_default()).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut write).await;
+            if !shown {
+                // A hub before D133 gave it no proof: that hub is asked itself, where this one
+                // would meet it.
+                remote.higher.ask_at_entry().await;
+            }
+            return Err(reason);
+        }
+    }
     let outcome: Result<Peer, String> = match (hello.purpose, known) {
         // The epoch is no secret (mDNS says it too), and nothing is registered.
         (Purpose::Probe, _) => {
@@ -369,8 +393,13 @@ where
         since: Utc::now().to_rfc3339(),
     };
     let (link, stop) = live.register(&fingerprint, Some(record));
-    let welcome =
-        Answer::Welcome { name: peer.name.clone(), trust: peer.trust, epoch, direct: remote.directions.now() };
+    let welcome = Answer::Welcome {
+        name: peer.name.clone(),
+        trust: peer.trust,
+        epoch,
+        direct: remote.directions.now(),
+        proof: nypi_mesh::epoch::prove_here(paths, epoch),
+    };
     write_record(&mut write, &serde_json::to_string(&welcome).unwrap_or_default())
         .await
         .map_err(|error| error.to_string())?;

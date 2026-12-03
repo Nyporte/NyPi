@@ -173,6 +173,12 @@ impl Policy {
         (policy, invalid)
     }
 
+    /// Why a tool named `tool` needs approval whatever it is asked to do: it is on the user's list.
+    pub(super) fn listed(&self, tool: &str) -> Option<String> {
+        (self.mode != ApprovalMode::Off && self.tools.is_match(tool))
+            .then(|| format!("{tool} is on your approval list"))
+    }
+
     /// Why this call needs approval, or None when it may run unasked.
     pub fn check(&self, tool: &str, arguments: &Value) -> Option<String> {
         // Using a secret is asked about whatever the mode, unless the owner trusted that secret's
@@ -185,8 +191,8 @@ impl Policy {
         if self.mode == ApprovalMode::Off {
             return None;
         }
-        if self.tools.is_match(tool) {
-            return Some(format!("{tool} is on your approval list"));
+        if let Some(why) = self.listed(tool) {
+            return Some(why);
         }
         if self.mode == ApprovalMode::All && !UNGATED_TOOLS.contains(&tool) {
             return Some("approval mode is `all`".into());

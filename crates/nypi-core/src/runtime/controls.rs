@@ -91,11 +91,17 @@ impl Runtime {
         }
         let mut cmd = std::process::Command::new("bash");
         cmd.arg("-c").arg(command).current_dir(self.folder_at(focus.as_ref()));
+        // The keys NyPi was started with are not the shell's either: what it prints joins the
+        // conversation (decision D133).
+        crate::sandbox::scrub_env(&mut cmd, &[]);
         let captured = crate::tools::bash::capture(cmd, None, None, &cancel, true, |_| {}).await?;
         let exit_code = captured.exit_code();
+        // Scrubbed once, for every place it goes: the model's context, the session, interfaces.
+        let scrubber = crate::shared::live_scrubber(&self.paths.home);
+        let command = &scrubber.scrub(command);
         let run = crate::session::BashExecution {
             command: command.to_string(),
-            output: captured.output,
+            output: scrubber.scrub(&captured.output),
             exit_code,
             cancelled: matches!(captured.outcome, crate::tools::bash::Outcome::Aborted),
             truncated: captured.truncated,

@@ -223,6 +223,18 @@ never edit that tree.
   level from `LiveSettings` at the start of its turn, activation, task, or call, never only when it starts, through
   `LiveSettings::resolve(SlotId, registry)` (decision D126), which walks the slot's fallback chain; never write a loader
   of a plane's own. A new model setting is a `SlotId`, a line in `MODEL_SLOTS`, and an arm of `model_setting`. Settings about safety (approvals, the sandbox, channels, the hub) stay read once.
+- Where a call goes and what it carries is read by `Place::resolve` alone (decision D133): the gate and the execution
+  both take the device, the folder, the trimmed tool name, and the arguments from it. Never read `device`, `folder`, or
+  `on_device`'s `tool` from a call's arguments anywhere else.
+- A trusted folder's programs (`PROJECT_PROGRAMS`) start only from a `.nypi/settings.json` whose digest the user's yes
+  pinned for that very folder (decision D133, `TrustStore::pinned`); read the file once through `trust::ProjectFile`,
+  and never parse, show, or pin another read of it. A stdio MCP server starts through `Sandbox::command`, whoever
+  configured it.
+- The device tools open files through `tools/files.rs` (`open_regular`, `write_whole`), hold a bounded amount of
+  memory, and stop when their call is cancelled (decision D133). What a node sends or journals goes through
+  `nypi_node::frame`, so it always fits a line.
+- A stimulus is in `chat/stimuli.json` from before it waits until the user was told (decision D133): every way
+  telling one ends is a `Conveyed`, and each settles what follows the conversation.
 - Every file starts with a `//!` comment saying what it is for. Comments explain non-obvious reasons, not what the
   next line does.
 - Tagged enums for states and results. Providers never fail out of band: errors are a final message with
@@ -245,6 +257,8 @@ never edit that tree.
   serialized, never by scrubbing its JSON text, where an escaped secret no longer matches. A tool that writes what
   Lucia keeps (`memory`, `self_prompt`, `goals`, the vault, assets) or sends a request (`http_request`'s URL and body)
   refuses a raw secret (`tools::raw_secret_refusal`, `find_secret_hit`).
+  Only storing a first secret makes a master key (decision D133): reading never does, and a keychain that does not
+  answer is an error, never an empty store.
 - A connection to a socket in `~/.nypi/run` speaks as the user (the hub takes tasks and approval answers there).
   Nothing the agent can call may connect to one: the sandbox denies it, and the hub refuses its own children.
 - What a machine's link may do is decided in one place, `daemon/remote.rs` (decisions D80, D93, D94), by the trust the
@@ -276,24 +290,29 @@ never edit that tree.
   Join requests (machines' and browsers') are limited, expire, and never reach the conversation or wake the
   Principal.
 - There is exactly one hub (decision D95): the relay takes only the highest epoch, nodes refuse a lower one, and a hub
-  that hears of a higher one steps down and sets its state aside under `diverged/`; nothing is merged. At no point may
-  two daemons take work: a move stops the old hub's work before its last difference, and the target starts only after
-  `released`. The hub's state (`nypi-mesh`'s `state.rs`), with secrets, the secret store's master key, the hub key, and env files,
-  goes only to `personal` machines and only over the pinned TLS link; it never appears in a log, a prompt, a tool
-  result, an output, or the board, and nothing outside the NyPi home is written on the machine that receives it.
-  `standby/`, `diverged/`, and `env/` are in `Protected`'s secrets. The keys
-  (`hub-id.key`, `device-id.key`), invite codes, and join requests are in `Protected`'s secrets, and the guard refuses
-  `nypi hub`, `nypi node`, `nypi relay`, and `nypi devices` from the agent.
+  shown a higher one by its own key steps down and sets its state aside under `diverged/`; nothing is merged. A number
+  is a claim (decision D133): `Handover::step_down` takes a `ProvenEpoch` (`nypi_mesh::epoch`), made only from the hub
+  key's signature or its own answer on a pinned link; never step down for a hello, an mDNS packet, or the relay's
+  word, and read a hello's epoch only from an admitted machine. At no point may two daemons take work: a move stops
+  the old hub's work before its last difference, and the target starts only after `released`. The hub's state
+  (`nypi-mesh`'s `state.rs`), with secrets, the secret store's master key, the hub key, and env files, goes only to
+  `personal` machines and only over the pinned TLS link; it never appears in a log, a prompt, a tool result, an
+  output, or the board, and nothing outside the NyPi home is written on the machine that receives it. `standby/`,
+  `diverged/`, and `env/` are in `Protected`'s secrets. The keys (`hub-id.key`, `device-id.key`), invite codes, and
+  join requests are in `Protected`'s secrets, and the guard refuses `nypi hub`, `nypi node`, `nypi relay`, and `nypi
+  devices` from the agent.
 - Updates (decision D98): the release manifest, its Ed25519 verification, and versions are `nypi-cli/src/release.rs`
   (decision D126: only the program updates itself; the default repository is `UpdateSettings::default_repo`);
   downloading, unpacking, the pre-flight check, the swap, the commands, and the supervisor's confirmation and rollback
-  are `nypi-cli/src/update.rs` and the supervisor. Nothing replaces `~/.nypi/bin/nypi` until the signature, the archive's size and SHA-256, and the new
-  binary's `--version` have checked out, and every step that changes it is a rename. Releases come over HTTPS only
-  (loopback only in tests, through `Source::loopback`), and the release key is built in (`release_public_key()`:
-  `NYPI_RELEASE_PUBKEY`, else `DEFAULT_RELEASE_PUBLIC_KEY`); tests use a key of their own. An update is not in place
-  until nothing of the old binary runs: the supervisor stops every service once, by the pids their files record, not
-  only its own children (decision D99). The guard refuses `nypi update` from the agent, by any path and after any
-  global flags. The user's service folders (`~/Library/LaunchAgents`, `~/.config/systemd/user`) are in `Protected`.
+  are `nypi-cli/src/update.rs` and the supervisor. Nothing replaces `~/.nypi/bin/nypi` until the signature, the
+  archive's size and SHA-256, and the new binary's `--version` have checked out, and every step that changes it is a
+  rename. Releases come over HTTPS only (loopback only in tests, through `Source::loopback`), and the release key is
+  built in (`release_public_key()`: `NYPI_RELEASE_PUBKEY`, else `DEFAULT_RELEASE_PUBLIC_KEY`); tests use a key of
+  their own. An update is not in place until nothing of the old binary runs: the supervisor stops every service once,
+  by the pids their files record, not only its own children (decision D99). Only the user, on that machine, goes back
+  to an older version (`newer_only` elsewhere), and whatever changes the installation holds `Changing` (decision
+  D133). The guard refuses `nypi update` from the agent, by any path and after any global flags. The user's service
+  folders (`~/Library/LaunchAgents`, `~/.config/systemd/user`) are in `Protected`.
 - What the runtimes of one process share by a home or a path (a lock, an open store, a connection) is held through
   `nypi_core::shared::SharedByKey` and goes with its last holder (decision D124); never add a process-wide table that
   keeps an entry for every home or file it ever saw. A static is for what never changes once made. What one hub owns
@@ -312,6 +331,8 @@ never edit that tree.
   character loses the file). A file written whole goes through `nypi_vault::atomic` (a draft of its own, then a
   rename; `atomic::update` when read and written back), never a fixed `.tmp` name. A process's file in `run/` is a
   `nypi_vault::process_status::ProcessStatus` (`pid`, `started`, its own fields), changed in memory and written whole.
+  Never take a recorded pid for alive, or signal it, by the number alone: use `process_status::Process` (decision D133).
+  What NyPi writes in its home is 0600, its folders 0700.
 - A lock that keeps two processes from doing the same round is a `nypi_vault::round_lock::RoundLock` (decision D83), never
   `flock`: a child forked while an `flock` is held keeps it until it execs.
 - No secrets in logs, prompts, or URLs. Env files are loaded into a private lookup, never exported to tool

@@ -382,7 +382,7 @@ impl VaultIndex {
             lines.push(serde_json::to_string(&Line::Chunk { id: id.clone(), vector: self.vectors[id].clone() })?);
         }
         let path = vault.root().join(INDEX_FILE);
-        crate::atomic::write(&path, (lines.join("\n") + "\n").as_bytes())
+        crate::atomic::write_private(&path, (lines.join("\n") + "\n").as_bytes())
     }
 
     /// The chunks that have no vector from `model` for their present text, at most `limit`:

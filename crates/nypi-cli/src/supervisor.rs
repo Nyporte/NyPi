@@ -21,6 +21,7 @@ use nypi_core::config::{Paths, Settings};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::{self, process_alive};
 use nypi_core::outbox::Outbox;
+use nypi_core::process_status::Process;
 use serde::{Deserialize, Serialize};
 
 use crate::notify::{self, Notice, Notifier};
@@ -67,11 +68,11 @@ pub fn heartbeat(paths: &Paths) -> Option<Heartbeat> {
 
 /// Whether a supervisor is doing its rounds right now.
 pub fn alive(paths: &Paths, now: DateTime<Utc>) -> bool {
-    heartbeat(paths).is_some_and(|beat| {
+    status_file(paths).running().is_some_and(|beat| {
         let age = DateTime::parse_from_rfc3339(&beat.last_round)
             .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
             .unwrap_or(i64::MAX);
-        process_alive(beat.pid) && age < STALE_SECONDS
+        age < STALE_SECONDS
     })
 }
 
@@ -305,9 +306,9 @@ fn daemon_health(paths: &Paths, now: DateTime<Utc>) -> Health {
     if daemon::alive(paths, now) {
         return Health::Alive;
     }
-    match daemon::heartbeat(paths) {
-        Some(beat) if process_alive(beat.pid) => Health::Hung { pid: beat.pid },
-        _ => Health::Down,
+    match daemon::running_heartbeat(paths) {
+        Some(beat) => Health::Hung { pid: beat.pid },
+        None => Health::Down,
     }
 }
 
@@ -326,11 +327,6 @@ fn start_service(arguments: &[String], cwd: &Path, log_file: &Path) -> anyhow::R
         .stderr(out)
         .spawn()
         .with_context(|| format!("cannot start nypi {} in {}", arguments.join(" "), cwd.display()))
-}
-
-fn signal(pid: u32, signal: libc::c_int) {
-    // SAFETY: kill takes any pid and signal and reports failure through its return value.
-    unsafe { libc::kill(pid as libc::pid_t, signal) };
 }
 
 /// Resolves when a service this supervisor started exits; never when it started none.
@@ -360,8 +356,8 @@ const STOP_PATIENCE: Duration = Duration::from_secs(10);
 /// SIGTERM to a child this supervisor started, then SIGKILL when it has not ended within
 /// `patience`. True when it had to be killed.
 async fn stop_child(child: &mut tokio::process::Child, patience: Duration) -> bool {
-    if let Some(pid) = child.id() {
-        signal(pid, libc::SIGTERM);
+    if let Some(process) = child.id().and_then(Process::of) {
+        process.signal(libc::SIGTERM);
     }
     if tokio::time::timeout(patience, child.wait()).await.is_ok() {
         return false;
@@ -372,25 +368,25 @@ async fn stop_child(child: &mut tokio::process::Child, patience: Duration) -> bo
 }
 
 /// Stop a service this mode no longer runs: the child this supervisor started, and one that
-/// another process started (`pid`).
-async fn stop(service: Service, kept: &mut Kept, pid: Option<u32>, why: &str) {
+/// another process started (`recorded`), each signal sent only while it is still that process
+/// (decision D133).
+async fn stop(service: Service, kept: &mut Kept, recorded: Option<Process>, why: &str) {
     if let Some(mut child) = kept.child.take() {
         let killed = stop_child(&mut child, STOP_PATIENCE).await;
         let how = if killed { "killed, as it did not end when asked" } else { "stopped" };
         log(&format!("{} {how}: {why}", service.name));
-    } else if let Some(pid) = pid.filter(|pid| process_alive(*pid) && *pid != std::process::id()) {
-        signal(pid, libc::SIGTERM);
+    } else if let Some(process) = recorded.filter(|process| process.pid() != std::process::id())
+        && process.signal(libc::SIGTERM)
+    {
         // Gone before anything is started in its place: a new daemon must find its socket free.
         for _ in 0..100 {
-            if !process_alive(pid) {
+            if !process.alive() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if process_alive(pid) {
-            signal(pid, libc::SIGKILL);
-        }
-        log(&format!("{} (pid {pid}) stopped: {why}", service.name));
+        process.signal(libc::SIGKILL);
+        log(&format!("{} (pid {}) stopped: {why}", service.name, process.pid()));
     }
     *kept = Kept::default();
 }
@@ -402,33 +398,35 @@ fn board_of_its_own(paths: &Paths) -> Option<u32> {
     (Some(serving.pid) != daemon::running_pid(paths)).then_some(serving.pid)
 }
 
-/// The processes of this machine's services as their own files record them: those this
-/// supervisor started, and those an earlier one did.
-fn recorded_pids(paths: &Paths) -> [Option<u32>; 4] {
+/// The running processes of this machine's services as their own files record them: those this
+/// supervisor started, and those an earlier one did. Each is that process from here on, whatever
+/// gets its pid later.
+fn recorded(paths: &Paths) -> [Option<Process>; 4] {
     [
         // A hub of before decision D100 recorded itself in `run/daemon.json`.
         daemon::running_pid(paths),
         board_of_its_own(paths),
-        crate::node::read_status(paths).map(|status| status.pid).filter(|pid| process_alive(*pid)),
+        crate::node::running(paths).map(|status| status.pid),
         nypi_mesh::relay::running(paths),
     ]
+    .map(|pid| pid.and_then(Process::of))
 }
 
 /// Stop every service of this machine (decision D99): the children this supervisor started, and
 /// the processes an earlier supervisor left running, which its own children are not. An update
 /// is not in place until nothing of the old binary runs.
 async fn stop_everything(paths: &Paths, state: &mut State, why: &str) {
-    let [daemon_pid, board_pid, node_pid, relay_pid] = recorded_pids(paths);
-    stop(DAEMON, &mut state.daemon, daemon_pid, why).await;
-    stop(BOARD, &mut Kept::default(), board_pid, why).await;
-    stop(NODE, &mut state.node, node_pid, why).await;
-    stop(RELAY, &mut state.relay, relay_pid, why).await;
+    let [daemon, board, node, relay] = recorded(paths);
+    stop(DAEMON, &mut state.daemon, daemon, why).await;
+    stop(BOARD, &mut Kept::default(), board, why).await;
+    stop(NODE, &mut state.node, node, why).await;
+    stop(RELAY, &mut state.relay, relay, why).await;
 }
 
 fn node_health(paths: &Paths) -> Health {
-    match crate::node::read_status(paths) {
-        Some(status) if process_alive(status.pid) => Health::Alive,
-        _ => Health::Down,
+    match crate::node::running(paths) {
+        Some(_) => Health::Alive,
+        None => Health::Down,
     }
 }
 
@@ -446,16 +444,18 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// (`hub.sock`, the board's) must be free before its replacement binds them, and a child of this
 /// supervisor must be reaped, since a zombie still counts as alive. True when it is gone.
 async fn kill_and_wait(kept: &mut Kept, pid: u32, patience: Duration) -> bool {
-    signal(pid, libc::SIGKILL);
     if let Some(child) = kept.child.as_mut().filter(|child| child.id() == Some(pid)) {
+        let _ = child.start_kill();
         let reaped = tokio::time::timeout(patience, child.wait()).await.is_ok();
         if reaped {
             kept.child = None;
         }
         return reaped;
     }
+    let Some(process) = Process::of(pid) else { return true };
+    process.signal(libc::SIGKILL);
     let began = Instant::now();
-    while process_alive(pid) {
+    while process.alive() {
         if began.elapsed() >= patience {
             return false;
         }
@@ -508,24 +508,24 @@ const MODE_CHANGED: &str = "this machine's mode changed";
 /// Stop what this machine's mode no longer runs, before anything of the new mode starts.
 async fn stop_others(paths: &Paths, wanted: Services, state: &mut State) {
     if !wanted.hub {
-        let daemon_pid = daemon::running_pid(paths);
-        if state.daemon.child.is_some() || daemon_pid.is_some_and(process_alive) {
-            stop(DAEMON, &mut state.daemon, daemon_pid, MODE_CHANGED).await;
+        let daemon = daemon::running_pid(paths).and_then(Process::of);
+        if state.daemon.child.is_some() || daemon.is_some() {
+            stop(DAEMON, &mut state.daemon, daemon, MODE_CHANGED).await;
         }
-        if let Some(board_pid) = board_of_its_own(paths) {
-            stop(BOARD, &mut Kept::default(), Some(board_pid), MODE_CHANGED).await;
+        if let Some(board) = board_of_its_own(paths).and_then(Process::of) {
+            stop(BOARD, &mut Kept::default(), Some(board), MODE_CHANGED).await;
         }
     }
     if !wanted.node {
-        let node_pid = crate::node::read_status(paths).map(|status| status.pid);
-        if state.node.child.is_some() || node_pid.is_some_and(process_alive) {
-            stop(NODE, &mut state.node, node_pid, MODE_CHANGED).await;
+        let node = crate::node::running(paths).and_then(|status| Process::of(status.pid));
+        if state.node.child.is_some() || node.is_some() {
+            stop(NODE, &mut state.node, node, MODE_CHANGED).await;
         }
     }
     if !wanted.relay {
-        let relay_pid = nypi_mesh::relay::running(paths);
-        if state.relay.child.is_some() || relay_pid.is_some() {
-            stop(RELAY, &mut state.relay, relay_pid, MODE_CHANGED).await;
+        let relay = nypi_mesh::relay::running(paths).and_then(Process::of);
+        if state.relay.child.is_some() || relay.is_some() {
+            stop(RELAY, &mut state.relay, relay, MODE_CHANGED).await;
         }
     }
 }
@@ -599,10 +599,20 @@ pub(crate) async fn watch_update(
     };
     let crashed = [&state.daemon, &state.node, &state.relay].iter().any(|kept| kept.starts.len() >= CRASH_STARTS);
     let up = state.healthy_since.map(|since| now.duration_since(since));
-    match crate::update::verdict(pending, Utc::now(), up, crashed) {
+    let verdict = crate::update::verdict(pending, Utc::now(), up, crashed);
+    if verdict == crate::update::Verdict::Wait {
+        return None;
+    }
+    // Acted on alone, and only on the update that was judged: one put in place since by hand is
+    // judged from its own start.
+    let held = crate::update::changing(paths)?;
+    if crate::update::pending(paths).as_ref() != Some(pending) {
+        return None;
+    }
+    match verdict {
         crate::update::Verdict::Wait => None,
         crate::update::Verdict::Confirm => {
-            crate::update::confirm(paths);
+            crate::update::confirm(&held, paths);
             state.healthy_since = None;
             log(&format!("the update to {} stayed up; it is kept", pending.to_version));
             pending.automatic.then(|| {
@@ -611,7 +621,7 @@ pub(crate) async fn watch_update(
         }
         crate::update::Verdict::RollBack if crate::update::can_roll_back(paths) => {
             stop_everything(paths, state, "an update did not stay up").await;
-            match crate::update::roll_back_failed(paths) {
+            match crate::update::roll_back_failed(&held, paths).await {
                 Ok(said) => {
                     log(&said);
                     state.exit = true;
@@ -654,8 +664,7 @@ fn idle(paths: &Paths) -> bool {
         .load()
         .values()
         .any(|task| task.state == ledger::TaskState::Running && process_alive(task.pid));
-    let calls =
-        crate::node::read_status(paths).filter(|status| process_alive(status.pid)).map_or(0, |status| status.running);
+    let calls = crate::node::running(paths).map_or(0, |status| status.running);
     !principal && !tasks_running && calls == 0
 }
 
@@ -780,8 +789,11 @@ async fn post(
 pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
     // A new binary that keeps the supervisor itself from getting to its rounds (it fails or panics
     // before them) is put back here, before anything else it does (decision D99).
-    if let Some(said) = guard_starts(paths) {
+    if let Some(said) = guard_starts(paths).await {
         log(&said);
+        // Here too, and not only by the note `must_restart` reads: the binary put back may be of
+        // before there was one.
+        stop_everything(paths, &mut State::default(), "an update was rolled back").await;
         let settings = Settings::load(paths, cwd).unwrap_or_default();
         let notifier = Notifier::from_settings(&settings, paths, cwd, true);
         let notice = Notice { source: "update", level: AlertLevel::Error, text: &said, task: None, shown_in: None };
@@ -847,15 +859,27 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// A new binary in place (decision D99): what still runs the old one, started by this supervisor
-/// or an earlier one, is stopped once, so what starts next, and what is judged healthy, is the
-/// new binary; the update's clock starts again from here. True when it stopped them.
+/// A new binary in place (decision D99), or the old one back (decision D133): what still runs the
+/// other, started by this supervisor or an earlier one (which `kickstart -k` kills without its
+/// services), is stopped once, so what starts next, and what is judged healthy, is the binary
+/// installed; an update's clock starts again from here. True when it stopped them.
 pub(crate) async fn restart_on_new_binary(paths: &Paths, state: &mut State) -> bool {
-    let Some(mut pending) = crate::update::pending(paths).filter(|pending| !pending.restarted) else { return false };
-    stop_everything(paths, state, "an update was put in place; it starts again on the new binary").await;
-    pending.restarted = true;
-    pending.started_at = Utc::now().to_rfc3339();
-    crate::update::save_pending(paths, &pending);
+    let unseen = || crate::update::pending(paths).filter(|pending| !pending.restarted);
+    if unseen().is_none() && !crate::update::must_restart(paths) {
+        return false;
+    }
+    let Some(_held) = crate::update::changing(paths) else { return false };
+    let why = match crate::update::must_restart(paths) {
+        true => "an update was rolled back; it starts again on the binary before it",
+        false => "an update was put in place; it starts again on the new binary",
+    };
+    stop_everything(paths, state, why).await;
+    crate::update::restarted(paths);
+    if let Some(mut pending) = unseen() {
+        pending.restarted = true;
+        pending.started_at = Utc::now().to_rfc3339();
+        crate::update::save_pending(paths, &pending);
+    }
     state.healthy_since = None;
     true
 }
@@ -866,14 +890,15 @@ pub const PENDING_STARTS: u32 = 3;
 
 /// Count this start against a pending update; past `PENDING_STARTS` with a previous binary to
 /// go back to, put it back. What to tell the user then.
-pub fn guard_starts(paths: &Paths) -> Option<String> {
+pub async fn guard_starts(paths: &Paths) -> Option<String> {
+    let held = crate::update::changing(paths)?;
     let mut pending = crate::update::pending(paths)?;
     pending.supervisor_starts += 1;
     crate::update::save_pending(paths, &pending);
     if pending.supervisor_starts <= PENDING_STARTS || !crate::update::can_roll_back(paths) {
         return None;
     }
-    crate::update::roll_back_failed(paths).ok()
+    crate::update::roll_back_failed(&held, paths).await.ok()
 }
 
 /// Written whole through a draft of its own and renamed, so a reader never sees half of it.
@@ -1066,6 +1091,8 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
     if !service_wanted() {
         return Ok(());
     }
+    // Held while the binary and the service change, so no update is put in place half way.
+    let _held = crate::update::changing_now(paths)?;
     let binary = paths.home.join("bin").join("nypi");
     let log = paths.home.join("logs").join("supervisor.log");
     let current = std::env::current_exe()?;
@@ -1083,9 +1110,14 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
         None => {
             if current.canonicalize().ok() != binary.canonicalize().ok() {
                 // Replace, never write into, a binary that may be running.
-                let staged = binary.with_extension("new");
-                std::fs::copy(&current, &staged).with_context(|| format!("cannot copy {}", current.display()))?;
-                std::fs::rename(&staged, &binary)?;
+                let staged = binary.with_extension(format!("new-{}", uuid::Uuid::new_v4().simple()));
+                let placed = std::fs::copy(&current, &staged)
+                    .with_context(|| format!("cannot copy {}", current.display()))
+                    .and_then(|_| Ok(std::fs::rename(&staged, &binary)?));
+                if placed.is_err() {
+                    let _ = std::fs::remove_file(&staged);
+                }
+                placed?;
             }
             binary.clone()
         }
@@ -1128,13 +1160,23 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&unit_file, unit(&binary, &working_dir, &path_env, nypi_home.as_deref()))?;
-        systemctl(&["daemon-reload"])?;
-        let started = systemctl(&["enable", "--now", "nypi-supervisor.service"])?;
-        if !started.status.success() {
-            anyhow::bail!("systemctl --user enable failed: {}", String::from_utf8_lossy(&started.stderr).trim());
-        }
+        start_unit(systemctl)?;
         let user = std::env::var("USER").unwrap_or_else(|_| "<user>".into());
         println!("To keep it running while you are logged out: loginctl enable-linger {user}");
+    }
+    Ok(())
+}
+
+/// Load the unit just written, enable it, and start it: `restart` starts one that is not running,
+/// and an active one runs on the binary just put in place, which `enable --now` would leave on
+/// the old one (decision D133). `systemctl` is handed in so tests run none.
+fn start_unit(mut systemctl: impl FnMut(&[&str]) -> anyhow::Result<std::process::Output>) -> anyhow::Result<()> {
+    systemctl(&["daemon-reload"])?;
+    for action in ["enable", "restart"] {
+        let done = systemctl(&[action, "nypi-supervisor.service"])?;
+        if !done.status.success() {
+            anyhow::bail!("systemctl --user {action} failed: {}", String::from_utf8_lossy(&done.stderr).trim());
+        }
     }
     Ok(())
 }
@@ -1163,6 +1205,19 @@ pub fn restart() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `restart`, after `nypi update rollback` put the old binary back. The supervisor then started
+/// stops what still runs the version that went (`restart_on_new_binary`), except when the binary
+/// put back is of before decision D133: those that ran before the restart are told to end here
+/// too, and it starts them again.
+pub fn restart_rolled_back(paths: &Paths) -> anyhow::Result<()> {
+    let before = recorded(paths);
+    restart()?;
+    if service_wanted() && installed() {
+        term(before);
+    }
+    Ok(())
+}
+
 /// Stop the supervisor's service and remove it; what it ran stops with it.
 pub fn uninstall(paths: &Paths) -> anyhow::Result<()> {
     if !service_wanted() {
@@ -1184,9 +1239,12 @@ pub fn uninstall(paths: &Paths) -> anyhow::Result<()> {
 /// SIGTERM to every service of this machine its own file records as running: the daemon, a board
 /// of its own process, the node, and the relay.
 fn term_recorded(paths: &Paths) {
-    let me = std::process::id();
-    for pid in recorded_pids(paths).into_iter().flatten().filter(|pid| *pid != me && process_alive(*pid)) {
-        signal(pid, libc::SIGTERM);
+    term(recorded(paths));
+}
+
+fn term(processes: [Option<Process>; 4]) {
+    for process in processes.into_iter().flatten().filter(|process| process.pid() != std::process::id()) {
+        process.signal(libc::SIGTERM);
     }
 }
 
@@ -1215,6 +1273,7 @@ pub fn report(paths: &Paths) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nypi_core::process_status::ProcessStatus;
 
     /// The Linux service (decision D93): a systemd user unit that runs the supervisor and is
     /// started again whenever it exits.
@@ -1346,7 +1405,7 @@ mod tests {
         let mut kept = Kept { child: Some(child), ..Kept::default() };
         assert!(kill_and_wait(&mut kept, pid, Duration::from_secs(5)).await, "gone in time");
         assert!(kept.child.is_none(), "reaped");
-        assert!(!process_alive(pid), "no zombie left");
+        assert!(Process::of(pid).is_none(), "no zombie left");
 
         // One this supervisor did not start (here: started and reaped elsewhere) is waited for
         // by its pid.
@@ -1387,15 +1446,80 @@ mod tests {
         let mut board = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
         let mut relay = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
         let serving = serde_json::json!({ "pid": board.id().unwrap(), "port": 1, "local": true });
-        std::fs::write(paths.home.join("run").join("board.json"), serving.to_string()).unwrap();
-        std::fs::write(paths.home.join("run").join("relay.pid"), relay.id().unwrap().to_string()).unwrap();
-        assert_eq!(recorded_pids(&paths)[1], board.id());
-        assert_eq!(recorded_pids(&paths)[3], relay.id());
+        ProcessStatus::<nypi_board::Serving>::at(paths.home.join("run").join("board.json"))
+            .write(&serde_json::from_value(serving).unwrap())
+            .unwrap();
+        ProcessStatus::at(paths.home.join("run").join("relay.json"))
+            .write(&nypi_mesh::relay::RelayStatus {
+                pid: relay.id().unwrap(),
+                started: String::new(),
+                listen: String::new(),
+            })
+            .unwrap();
+        let pids = recorded(&paths).map(|process| process.map(|process| process.pid()));
+        assert_eq!((pids[1], pids[3]), (board.id(), relay.id()));
         term_recorded(&paths);
         for child in [&mut board, &mut relay] {
             let ended = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             assert!(ended.is_ok_and(|status| !status.unwrap().success()), "stopped by its signal");
         }
+    }
+
+    /// Decision D133: files left by a crash whose pids unrelated programs have since (here, two
+    /// `sleep`s that no record was written of) name no service: nothing is taken as running,
+    /// nothing is hung, and nothing is signalled, not by an uninstall and not by a full stop.
+    #[tokio::test]
+    async fn a_reused_pid_is_never_taken_for_a_service_or_signalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let run = paths.home.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut other = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = other.id().unwrap();
+        let old = "2026-01-01T00:00:00Z";
+        // A pid alone, as an older NyPi wrote it, and one with another start.
+        let beat = serde_json::json!({ "pid": pid, "started": old, "beat": old, "clients": 0, "busy": false, "cwd": "/",
+            "processStart": "1.000000" });
+        std::fs::write(paths.hub_status(), beat.to_string()).unwrap();
+        let node = serde_json::json!({ "pid": pid, "connected": true, "address": "", "path": "", "since": "" });
+        std::fs::write(paths.node_status(), node.to_string()).unwrap();
+        std::fs::write(run.join("relay.pid"), pid.to_string()).unwrap();
+        std::fs::write(run.join("board.json"), format!(r#"{{"pid":{pid},"port":1,"local":true}}"#)).unwrap();
+        assert!(recorded(&paths).iter().all(Option::is_none));
+        assert_eq!(daemon_health(&paths, Utc::now()), Health::Down, "not a hung hub to kill");
+        assert_eq!((node_health(&paths), relay_health(&paths)), (Health::Down, Health::Down), "each is started again");
+        term_recorded(&paths);
+        stop_everything(&paths, &mut State::default(), "a test").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(other.try_wait().unwrap().is_none(), "the other program goes on");
+        let _ = other.kill().await;
+
+        // Another user's process (EPERM) is none of this machine's services either.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::write(paths.node_status(), node.to_string().replace(&pid.to_string(), "1")).unwrap();
+            assert_eq!(node_health(&paths), Health::Down);
+        }
+    }
+
+    /// Decision D133: installing again restarts a unit that is already active, so it runs the
+    /// binary just put in place; a step that fails is said.
+    #[test]
+    fn installing_again_restarts_an_active_unit() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut ran = Vec::new();
+        let mut systemctl = |args: &[&str], code: i32| {
+            ran.push(args.join(" "));
+            let status = std::process::ExitStatus::from_raw(code << 8);
+            Ok(std::process::Output { status, stdout: Vec::new(), stderr: b"no bus".to_vec() })
+        };
+        start_unit(|args| systemctl(args, 0)).unwrap();
+        let failed = start_unit(|args| systemctl(args, (args[0] == "restart") as i32)).unwrap_err();
+        assert!(failed.to_string().contains("restart failed: no bus"), "{failed}");
+        assert_eq!(
+            ran[..3],
+            ["daemon-reload", "enable nypi-supervisor.service", "restart nypi-supervisor.service"].map(String::from)
+        );
     }
 
     /// One background check at a time, and its result is picked up only once it has ended: a

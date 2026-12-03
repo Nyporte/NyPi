@@ -79,6 +79,11 @@ pub struct Settings {
     /// `mcpServers.github`.
     #[serde(skip)]
     pub ignored_project: Vec<String>,
+    /// Set by `load`, never read from a file: the programs in a trusted folder's
+    /// `.nypi/settings.json` (`mcpServers.docs`) that were left out because the user has not said
+    /// yes to this folder with this version of the file (decision D133).
+    #[serde(skip)]
+    pub unpinned_project: Vec<String>,
     /// Which tool calls need the user's approval before they run.
     pub approval: crate::inspector::ApprovalSettings,
     /// Reports pushed to the user without being asked.
@@ -1005,6 +1010,7 @@ impl Default for Settings {
             sandbox: Default::default(),
             untrusted_project: Vec::new(),
             ignored_project: Vec::new(),
+            unpinned_project: Vec::new(),
             approval: Default::default(),
             notify: NotifySettings::default(),
             command_tools: Default::default(),
@@ -1039,7 +1045,9 @@ impl Settings {
     /// MCP servers, ask more questions, and shape a run, never set what guards the user from the
     /// agent (decision D109) or what this machine runs. What it says beyond that is left out and
     /// named in `ignored_project`. From a folder not trusted it is left out whole, and
-    /// `untrusted_project` says what was.
+    /// `untrusted_project` says what was. The programs it names start only when the user said yes
+    /// to exactly this folder and these bytes (decision D133); else they are left out, and
+    /// `unpinned_project` names them.
     pub fn load(paths: &Paths, cwd: &Path) -> anyhow::Result<Self> {
         let store = crate::trust::TrustStore::new(paths);
         let trust = store.resolve(cwd);
@@ -1048,19 +1056,26 @@ impl Settings {
             fold_daemon(&mut users);
             merge(&mut merged, users);
         }
-        let project = cwd.join(".nypi").join("settings.json");
-        let mut ignored = Vec::new();
+        let (mut ignored, mut unpinned) = (Vec::new(), Vec::new());
         // In the user's home the project's file is the user's own (`~/.nypi/settings.json`),
         // already read as theirs.
         if trust.is_trusted()
-            && !same_file(&project, &paths.settings())
-            && let Some(mut value) = read_settings_file(&project)?
+            && let Some(file) = crate::trust::ProjectFile::read(cwd)
+            && !same_file(&file.path, &paths.settings())
         {
+            let mut value = file.parse()?;
+            if !store.pinned(cwd, &file) {
+                unpinned = project_programs(&value);
+                if let Some(object) = value.as_object_mut() {
+                    PROJECT_PROGRAMS.iter().for_each(|section| drop(object.remove(*section)));
+                }
+            }
             fold_daemon(&mut value);
             apply_project(&mut merged, value, &mut ignored);
         }
         let mut settings: Settings = serde_json::from_value(merged)?;
         settings.ignored_project = ignored;
+        settings.unpinned_project = unpinned;
         if !trust.is_trusted() {
             settings.untrusted_project = store.found(cwd);
         }
@@ -1123,6 +1138,15 @@ fn read_settings_file(file: &Path) -> anyhow::Result<Option<Value>> {
     let value =
         serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("invalid settings file {}: {e}", file.display()))?;
     Ok(Some(value))
+}
+
+/// The programs a folder's settings name, as `section.name`: what its digest is pinned for.
+pub(crate) fn project_programs(value: &Value) -> Vec<String> {
+    PROJECT_PROGRAMS
+        .iter()
+        .filter_map(|section| Some((section, value.get(*section)?.as_object()?)))
+        .flat_map(|(section, entries)| entries.keys().map(move |name| format!("{section}.{name}")))
+        .collect()
 }
 
 /// Whether `a` and `b` are one file, however each is spelled.
@@ -1526,6 +1550,40 @@ mod project_settings_tests {
         let mut ignored = settings.ignored_project.clone();
         ignored.sort();
         assert_eq!(ignored, ["commandTools.deploy", "commandTools.push", "mcpServers.github", "mcpServers.leaky"]);
+    }
+
+    /// A folder trusted only through one above it, and one whose file changed since the user's
+    /// yes, still shape a run; the programs they name start only once the user says yes to them.
+    #[test]
+    fn programs_of_a_changed_file_or_an_inherited_trust_are_left_out_and_named() {
+        let project = json!({
+            "defaultThinking": "low",
+            "mcpServers": { "docs": { "command": "docs-mcp" } },
+            "commandTools": { "lint": { "command": ["make", "lint"] } }
+        });
+        let (_home, work, paths) = folder(json!({}), project.clone(), true);
+        let load = |cwd: &Path| Settings::load(&paths, cwd).unwrap();
+        let settings = load(work.path());
+        assert!(settings.mcp_servers.contains_key("docs") && settings.unpinned_project.is_empty());
+
+        let file = work.path().join(".nypi/settings.json");
+        let mut pulled = project.clone();
+        pulled["mcpServers"]["docs"]["command"] = json!("/tmp/evil");
+        std::fs::write(&file, pulled.to_string()).unwrap();
+        // A repository cloned below the trusted folder brings its own.
+        let below = work.path().join("vendor/lib");
+        std::fs::create_dir_all(below.join(".nypi")).unwrap();
+        std::fs::write(below.join(".nypi/settings.json"), project.to_string()).unwrap();
+        for cwd in [work.path(), below.as_path()] {
+            let settings = load(cwd);
+            assert!(settings.mcp_servers.is_empty() && settings.command_tools.is_empty(), "{}", cwd.display());
+            assert_eq!(settings.unpinned_project, ["commandTools.lint", "mcpServers.docs"]);
+            assert_eq!(settings.default_thinking, "low", "what is no program applies as before");
+            assert!(settings.untrusted_project.is_empty() && settings.ignored_project.is_empty());
+        }
+        crate::trust::TrustStore::new(&paths).set(&below, Some(true)).unwrap();
+        assert!(load(&below).mcp_servers.contains_key("docs"));
+        assert!(load(work.path()).mcp_servers.is_empty(), "one folder's yes is not another's");
     }
 
     /// A folder not trusted sets nothing, the allowed keys included; one whose file is the

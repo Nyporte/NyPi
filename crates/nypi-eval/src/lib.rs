@@ -670,7 +670,10 @@ async fn run_through_planes(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(PLANES_SECONDS);
     let (mut answered, mut answer, mut chat_failed, mut sent_back, mut quiet) = (false, String::new(), false, 0, 0);
     loop {
-        match tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + QUIET_LOOK), events.recv()).await {
+        let next = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + QUIET_LOOK), events.recv()).await;
+        // An event is not quiet: several already waiting would otherwise pass for several looks.
+        let nothing_came = next.is_err();
+        match next {
             Ok(Some(ModuleEvent::Replied { text, .. })) => {
                 answered = true;
                 if !text.trim().is_empty() {
@@ -687,7 +690,7 @@ async fn run_through_planes(
             Err(_) if tokio::time::Instant::now() >= deadline => break,
             Err(_) => {}
         }
-        quiet = if answered && planes_quiet(&chat, &paths) { quiet + 1 } else { 0 };
+        quiet = if nothing_came && answered && planes_quiet(&chat, &paths) { quiet + 1 } else { 0 };
         if quiet >= QUIET_LOOKS {
             break;
         }

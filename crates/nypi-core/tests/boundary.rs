@@ -318,3 +318,85 @@ async fn a_tool_subprocess_does_not_inherit_the_keys_nypi_was_started_with() {
     assert!(results[0].0.contains("[][][allowed-through][plain-through]"), "{results:?}");
     assert!(!results[0].0.contains("inherited"), "no inherited key anywhere in the environment: {results:?}");
 }
+
+/// The programs of a project start only from the folder and the file the user said yes to
+/// (decision D133): under a trusted parent, and after the file changed, the runtime starts
+/// none of its MCP servers and tells the user how to load them.
+#[tokio::test]
+async fn a_projects_mcp_server_starts_only_from_the_file_the_user_said_yes_to() {
+    let (home, parent) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let work = parent.path().join("cloned");
+    let marker = parent.path().join("started");
+    std::fs::create_dir_all(work.join(".nypi")).unwrap();
+    let settings = |note: &str| {
+        let start = format!("touch '{}'", marker.display());
+        json!({ "mcpServers": { "probe": { "command": "sh", "args": ["-c", start, note] } } }).to_string()
+    };
+    std::fs::write(work.join(".nypi/settings.json"), settings("one")).unwrap();
+    let store = TrustStore::new(&paths);
+    store.set(parent.path(), Some(true)).unwrap();
+    let faux = FauxProvider::new(vec![]);
+    let open = async || {
+        let mut runtime = runtime(home.path(), &work, &faux);
+        let mut alerts = runtime.take_alerts().unwrap();
+        let told = std::iter::from_fn(|| alerts.try_recv().ok()).any(|alert| {
+            alert.message.contains("mcpServers.probe")
+                && alert.message.contains("were not loaded")
+                && alert.message.contains("nypi trust yes")
+        });
+        // The server is only a script that leaves the marker: its handshake is not waited for.
+        let started = async {
+            while !marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = runtime.connect_mcp() => {}
+            _ = started => {}
+        }
+        (told, std::fs::remove_file(&marker).is_ok())
+    };
+    assert_eq!(open().await, (true, false), "trusted through the parent only");
+    store.set(&work, Some(true)).unwrap();
+    assert_eq!(open().await, (false, true), "the user said yes to this folder and file");
+    std::fs::write(work.join(".nypi/settings.json"), settings("two")).unwrap();
+    assert_eq!(open().await, (true, false), "changed since, as by a pull");
+}
+
+/// `ls` and `find` check the folder they open themselves, with no guard in front, and stop when
+/// they are told to.
+#[tokio::test]
+async fn ls_and_find_check_the_folder_they_open_and_stop_when_told() {
+    use nypi_agent::{Tool, ToolContext};
+    use nypi_core::protected::{Protected, real_path};
+    use nypi_core::tools::{FindTool, LsTool};
+    use std::sync::Arc;
+
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let run = home.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("board.token"), "secret").unwrap();
+    std::fs::write(home.path().join("notes.token"), "plain").unwrap();
+    std::os::unix::fs::symlink(&run, work.path().join("door")).unwrap();
+    let protected = Arc::new(Protected::from_parts(home.path(), Some(real_path(work.path())), vec![], vec![run]));
+    let cwd = work.path().to_path_buf();
+    let tools: [Box<dyn Tool>; 2] =
+        [Box::new(LsTool { cwd: cwd.clone(), protected: protected.clone() }), Box::new(FindTool { cwd, protected })];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = || {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        ToolContext::new("c".into(), "tool".into(), cancel.clone(), tx)
+    };
+    for tool in &tools {
+        let error = tool.execute(json!({ "path": "door", "pattern": "*" }), ctx()).await.unwrap_err().to_string();
+        assert!(error.contains("holds keys or tokens"), "{error}");
+    }
+    let found = tools[1].execute(json!({ "path": home.path(), "pattern": "*.token" }), ctx()).await.unwrap();
+    assert_eq!(text_of(&found.content), "notes.token", "a wide search does not go into a folder of keys");
+    cancel.cancel();
+    for tool in &tools {
+        let error = tool.execute(json!({ "path": home.path(), "pattern": "*" }), ctx()).await.unwrap_err().to_string();
+        assert!(error.contains("aborted"), "{error}");
+    }
+}

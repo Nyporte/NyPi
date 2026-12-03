@@ -275,7 +275,9 @@ works in temporary homes of its own and never shows on the board.
 ## 4. Access
 
 - Served on the LAN behind a token, as decided for D55 (HttpOnly cookie after a one-time link); `--local` for this
-  Mac only.
+  Mac only. A page opened with `?token=` is sent on to the same address without it, with or without the cookie already
+  there, the rest of the query kept, and never to another host (decision D133); the page drops a `token` from the
+  addresses it keeps and makes, and NyPi.app opens a page with the token only until its cookie is set.
 - Through the entry (decision D94, D127): a phone opens the user's own entry (`https://nypi.example.com` here; without one,
   decision D97, the board is on the LAN only); the relay passes the request to the hub,
   and the hub hands the stream straight in process to the hosted board (`HostedBoard::serve_public`), where the local token is never taken. A browser

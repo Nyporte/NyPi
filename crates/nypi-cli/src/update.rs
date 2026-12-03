@@ -8,6 +8,13 @@
 //! new one over `~/.nypi/bin/nypi`. The supervisor confirms a pending update once its services
 //! stay up, and puts `nypi.prev` back when they do not.
 //!
+//! What a release server or someone between could send is held to what was signed and asked for
+//! (decision D133): a named version is that version, a background or hub-carried update is always
+//! newer, names are plain, redirects stay on HTTPS, and every answer and archive has a limit. One
+//! process at a time changes what is installed (`Changing`), `nypi.prev` stays the last version
+//! that held while an update is not confirmed, and after a rollback what still runs the version
+//! it replaced is stopped once (`must_restart`).
+//!
 //! On macOS a release's archive holds `NyPi.app` instead (decision D103): the whole bundle is
 //! unpacked under the same checks (no path that leaves it, no link), its `nypi` says the version
 //! expected, and it goes where the app is installed (`/Applications`, else `~/Applications`) in
@@ -29,6 +36,14 @@ pub const TARGET: &str = env!("NYPI_TARGET");
 const PREFLIGHT_WAIT: Duration = Duration::from_secs(5);
 /// The largest manifest or signature taken.
 const MAX_SMALL: usize = 1 << 20;
+/// The largest archive taken, whatever size was signed: many times a release's, and far from
+/// filling a disk.
+const MAX_ARCHIVE: u64 = 512 << 20;
+/// How much an archive may unpack to, its headers and what is left out included: a small gzip can
+/// hold a thousand times its size.
+const MAX_UNPACKED: u64 = 2 << 30;
+/// How many entries an archive may have: an app has a few dozen.
+const MAX_ENTRIES: usize = 20_000;
 
 /// The binary the supervisor runs.
 pub fn binary(paths: &Paths) -> PathBuf {
@@ -88,12 +103,39 @@ fn read_json<T: serde::de::DeserializeOwned + Default>(file: &Path) -> T {
 }
 
 fn write_json<T: Serialize>(file: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let draft = file.with_extension("json.tmp");
-    std::fs::write(&draft, serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?)?;
-    std::fs::rename(draft, file)
+    nypi_vault::atomic::write_private(file, &serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?)
+}
+
+/// This process changes what is installed, or what is noted of it, until this is dropped: an
+/// update, a rollback, an install, or the supervisor's verdict, one at a time on this machine.
+pub struct Changing(#[allow(dead_code)] nypi_vault::round_lock::RoundLock);
+
+/// None while another change is under way.
+pub fn changing(paths: &Paths) -> Option<Changing> {
+    nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run").join("update.lock")).map(Changing)
+}
+
+/// `changing`, for what the user asked for by hand.
+pub fn changing_now(paths: &Paths) -> anyhow::Result<Changing> {
+    changing(paths).ok_or_else(|| {
+        anyhow::anyhow!("an update, a rollback, or an install is under way on this machine; try again when it is done")
+    })
+}
+
+fn restart_file(paths: &Paths) -> PathBuf {
+    paths.home.join("run").join("update-restart")
+}
+
+/// Whether what runs is of a binary that was rolled back: the supervisor stops all of it once and
+/// starts it on the binary now installed. A file, since the supervisor that rolled back, or that
+/// `nypi update rollback` restarts, is not the one that finds it.
+pub fn must_restart(paths: &Paths) -> bool {
+    restart_file(paths).exists()
+}
+
+/// Everything that ran the rolled-back binary is stopped.
+pub fn restarted(paths: &Paths) {
+    let _ = std::fs::remove_file(restart_file(paths));
 }
 
 pub fn pending(paths: &Paths) -> Option<Pending> {
@@ -142,6 +184,9 @@ pub struct Options {
     /// Take a manifest with no valid signature: a development build without a release key, by
     /// hand only.
     pub allow_unsigned: bool,
+    /// Never this version again or an older one, even when named: an update another machine
+    /// carries here. Only the user, on this machine, goes back by naming a version.
+    pub newer_only: bool,
 }
 
 /// Where releases come from, and how they are checked.
@@ -165,8 +210,24 @@ fn http() -> reqwest::Client {
         .user_agent(concat!("nypi/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            match crate::release::may_redirect(attempt.previous(), attempt.url()) {
+                true => attempt.follow(),
+                false => attempt.error("a release is never taken over a redirect that leaves HTTPS, or an endless one"),
+            }
+        }))
         .build()
         .unwrap_or_default()
+}
+
+/// The body of `response`, held to `limit` bytes as it comes: never read whole to be measured.
+async fn bounded(mut response: reqwest::Response, limit: usize, what: &str) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(bytes.len() + chunk.len() <= limit, "{what} is too large (more than {limit} bytes)");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 impl Updater {
@@ -226,9 +287,7 @@ impl Updater {
     async fn get(&self, url: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
         let response = self.http.get(url).send().await?;
         anyhow::ensure!(response.status().is_success(), "{url} answered {}", response.status());
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(bytes.len() <= limit, "{url} is larger than a manifest is");
-        Ok(bytes.to_vec())
+        bounded(response, limit, url).await
     }
 
     /// The release manifest (latest, or `tag`), its signature checked. `etag`: what the last
@@ -250,8 +309,7 @@ impl Updater {
         }
         anyhow::ensure!(response.status().is_success(), "no release manifest at {url} ({})", response.status());
         let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let bytes = response.bytes().await?.to_vec();
-        anyhow::ensure!(bytes.len() <= MAX_SMALL, "the release manifest is too large");
+        let bytes = bounded(response, MAX_SMALL, "the release manifest").await?;
         let manifest = match &self.key {
             Some(key) => {
                 let signature = self.get(&signature_url, MAX_SMALL).await?;
@@ -282,32 +340,61 @@ impl Updater {
     /// Put a release in place: see the module's comment. Nothing of the installed binary changes
     /// unless every check passes.
     pub async fn apply(&self, options: &Options, automatic: bool) -> anyhow::Result<Applied> {
+        let held = changing_now(&self.paths)?;
         let tag = options.version.as_deref().map(crate::release::tag_of);
+        let asked = match &tag {
+            Some(tag) => Some(
+                Version::parse(tag)
+                    .filter(|_| crate::release::plain_name(tag))
+                    .ok_or_else(|| anyhow::anyhow!("{tag:?} does not read as a version"))?,
+            ),
+            None => None,
+        };
         let (manifest, _) = self
             .manifest(tag.as_deref(), options.allow_unsigned && !automatic, None)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no manifest"))?;
         let version = Version::parse(&manifest.version)
             .ok_or_else(|| anyhow::anyhow!("the release's version {} does not read", manifest.version))?;
-        if options.version.is_none() && !version.newer_than(&self.current) {
+        // An older release's manifest is as validly signed as the one asked for: it must not pass
+        // for it.
+        if let Some(asked) = &asked {
+            anyhow::ensure!(
+                version == *asked,
+                "the release server answered with the manifest of {version}, not of {asked}; nothing was changed"
+            );
+        }
+        if !version.newer_than(&self.current) && (asked.is_none() || automatic || options.newer_only) {
+            anyhow::ensure!(
+                asked.is_none() || version == self.current,
+                "{version} is older than {}, which runs here; only `nypi update --version {version}` on this machine \
+                 goes back to it",
+                self.current
+            );
             return Ok(Applied::UpToDate { version: self.current.to_string() });
         }
         let asset = manifest
             .assets
             .get(&self.target)
             .ok_or_else(|| anyhow::anyhow!("release {} has no build for {}", manifest.version, self.target))?;
-        let bin = self.paths.home.join("bin");
-        let staging = bin.join(".staging");
+        anyhow::ensure!(
+            asset.size <= MAX_ARCHIVE,
+            "the release's archive is {} bytes, more than any release of NyPi",
+            asset.size
+        );
+        let staging = self.paths.home.join("bin").join(".staging");
+        // What an update that was killed left there; no other one works in it now.
+        let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging)?;
         let archive = staging.join(format!("{}.tar.gz", uuid::Uuid::new_v4().simple()));
-        let outcome = self.put_in_place(&manifest, asset, &archive, &version, automatic).await;
+        let outcome = self.put_in_place(&held, &manifest, asset, &archive, &version, automatic).await;
         let _ = std::fs::remove_dir_all(&staging);
-        let _ = std::fs::remove_file(bin.join("nypi.new"));
         outcome
     }
 
     async fn put_in_place(
         &self,
+        held: &Changing,
         manifest: &Manifest,
         asset: &crate::release::Asset,
         archive: &Path,
@@ -329,9 +416,7 @@ impl Updater {
                     );
                 }
                 preflight(&staged, version).await?;
-                let new = self.paths.home.join("bin").join("nypi.new");
-                std::fs::rename(&staged, &new)?;
-                swap(&self.paths, &new, &from, &to, automatic)?;
+                swap(held, &self.paths, &staged, &from, &to, automatic)?;
             }
             Unpacked::Bundle(staged) => {
                 preflight(&staged.join("Contents").join("MacOS").join("nypi"), version).await?;
@@ -347,9 +432,9 @@ impl Updater {
                 let app_was_running = nypi_hub::notify::app_running(&self.paths.home);
                 let target = self.app_target();
                 let places = Places { target: target.clone(), user_bin: self.user_bin.clone() };
-                swap_bundle(&self.paths, &staged, &places, &from, &to, automatic)?;
+                swap_bundle(held, &self.paths, &staged, &places, &from, &to, automatic)?;
                 if app_was_running {
-                    relaunch_app(&self.paths, &target).await;
+                    relaunch_app(&self.paths, Some(&target)).await;
                 }
             }
         }
@@ -394,13 +479,38 @@ pub enum Unpacked {
 /// a link (or any entry that is not a plain file or a folder in the app), a name twice, or
 /// neither `nypi` nor an app with one is refused whole.
 pub fn extract(archive: &Path, into: &Path) -> Result<Unpacked, String> {
+    extract_within(archive, into, MAX_UNPACKED)
+}
+
+/// Reads at most `left` bytes, and fails at the next one.
+struct Within<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for Within<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.left = self
+            .left
+            .checked_sub(read as u64)
+            .ok_or_else(|| std::io::Error::other("the archive unpacks to more than a release of NyPi is"))?;
+        Ok(read)
+    }
+}
+
+/// `extract`, refusing an archive that holds more than `limit` bytes once decompressed.
+pub fn extract_within(archive: &Path, into: &Path, limit: u64) -> Result<Unpacked, String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut tar = tar::Archive::new(Within { inner: flate2::read::GzDecoder::new(file), left: limit });
     std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
     let mut binary = false;
     let mut bundle = false;
-    for entry in tar.entries().map_err(|e| format!("the archive does not read: {e}"))? {
+    for (n, entry) in tar.entries().map_err(|e| format!("the archive does not read: {e}"))?.enumerate() {
+        if n >= MAX_ENTRIES {
+            return Err(format!("the archive has more than {MAX_ENTRIES} entries"));
+        }
         let mut entry = entry.map_err(|e| format!("the archive does not read: {e}"))?;
         let path = entry.path().map_err(|e| e.to_string())?.into_owned();
         let parts: Vec<Component> = path.components().filter(|part| *part != Component::CurDir).collect();
@@ -536,7 +646,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// rename: the new app first beside the target (copied there when the staging folder is on
 /// another disk), the installed app then kept as the previous one, the update noted as pending,
 /// and the new app renamed into the target. The links and the LaunchAgent's file then name it.
+/// Over an update not confirmed yet, what is installed is not kept: the previous one stays the
+/// last that held.
 fn swap_bundle(
+    _held: &Changing,
     paths: &Paths,
     staged: &Path,
     places: &Places,
@@ -560,26 +673,31 @@ fn swap_bundle(
             return Err(anyhow::Error::new(error).context(format!("cannot copy the new app to {}", new.display())));
         }
     }
+    let unconfirmed = pending(paths);
     // A machine that ran a single binary until now keeps it, for a rollback.
     let installed = binary(paths);
-    if std::fs::symlink_metadata(&installed).is_ok_and(|meta| meta.is_file()) {
+    if unconfirmed.is_none() && std::fs::symlink_metadata(&installed).is_ok_and(|meta| meta.is_file()) {
         let draft = paths.home.join("bin").join("nypi.prev.tmp");
         std::fs::copy(&installed, &draft)?;
         std::fs::rename(&draft, previous(paths))?;
     }
-    let prev = previous_bundle(paths, target);
-    if target.exists() {
-        if prev.exists() {
-            std::fs::remove_dir_all(&prev)?;
+    let aside = match &unconfirmed {
+        Some(_) => beside(target, "unconfirmed"),
+        None => previous_bundle(paths, target),
+    };
+    let replaced = target.exists();
+    if replaced {
+        if aside.exists() {
+            std::fs::remove_dir_all(&aside)?;
         }
-        if let Err(error) = std::fs::rename(target, &prev) {
+        if let Err(error) = std::fs::rename(target, &aside) {
             let _ = std::fs::remove_dir_all(&new);
             return Err(anyhow::Error::new(error).context(format!("cannot set {} aside", target.display())));
         }
     }
     let now = chrono::Utc::now().to_rfc3339();
     let pending = Pending {
-        from_version: from.into(),
+        from_version: unconfirmed.as_ref().map_or_else(|| from.into(), |pending| pending.from_version.clone()),
         to_version: to.into(),
         started_at: now.clone(),
         checked_at: now,
@@ -587,15 +705,18 @@ fn swap_bundle(
         bundle: Some(target.display().to_string()),
         ..Default::default()
     };
-    write_json(&pending_file(paths), &pending)?;
-    if let Err(error) = std::fs::rename(&new, target) {
+    let placed = write_json(&pending_file(paths), &pending).and_then(|()| std::fs::rename(&new, target));
+    if let Err(error) = placed {
         // Nothing is left half done: the installed app goes back where it was.
-        if prev.exists() {
-            let _ = std::fs::rename(&prev, target);
+        if replaced {
+            let _ = std::fs::rename(&aside, target);
         }
         let _ = std::fs::remove_dir_all(&new);
-        clear_pending(paths);
+        put_pending(paths, unconfirmed.as_ref());
         return Err(anyhow::Error::new(error).context(format!("cannot put the new app at {}", target.display())));
+    }
+    if unconfirmed.is_some() && replaced {
+        let _ = std::fs::remove_dir_all(&aside);
     }
     let program = target.join("Contents").join("MacOS").join("nypi");
     crate::supervisor::link_binaries(paths, &program, places.user_bin.as_deref())?;
@@ -625,15 +746,31 @@ fn bundle_to_roll_back(paths: &Paths) -> Option<PathBuf> {
     pending(paths).and_then(|pending| pending.bundle).map(PathBuf::from).or_else(|| installed_bundle(paths))
 }
 
+/// What a rollback did to NyPi.app, and so to one that runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum App {
+    /// Nothing: this machine ran a single binary.
+    Untouched,
+    /// The previous app is at this place again.
+    Restored(PathBuf),
+    /// It went, with the single binary before it back.
+    Gone,
+}
+
 /// Put back what the last update replaced: the previous app when there is one; else the
 /// previous single binary, which a machine that ran one before its first app kept (the app that
-/// replaced it goes, and the LaunchAgent's file names the binary again).
-fn restore_previous(paths: &Paths) -> anyhow::Result<()> {
+/// replaced it goes, and the LaunchAgent's file names the binary again). What runs is then of the
+/// version that went, so the supervisor has to start it again: noted first, since a note left
+/// for nothing costs one restart and a missing one leaves the old services running.
+pub(crate) fn restore_previous(_held: &Changing, paths: &Paths) -> anyhow::Result<App> {
+    anyhow::ensure!(can_roll_back(paths), "there is no previous version to go back to");
+    nypi_vault::atomic::write_private(&restart_file(paths), b"")?;
     let user_bin = crate::supervisor::user_bin();
     let user_bin = if cfg!(test) { None } else { user_bin };
     if let Some(target) = bundle_to_roll_back(paths) {
         if previous_bundle(paths, &target).exists() {
-            return roll_back_bundle(paths, &target, user_bin.as_deref());
+            roll_back_bundle(paths, &target, user_bin.as_deref())?;
+            return Ok(App::Restored(target));
         }
         let prev = previous(paths);
         anyhow::ensure!(prev.exists(), "there is no previous app or binary to go back to");
@@ -646,33 +783,45 @@ fn restore_previous(paths: &Paths) -> anyhow::Result<()> {
             let _ = crate::supervisor::link_to(&binary(paths), &dir.join("nypi"));
         }
         crate::supervisor::refresh_plist(paths, &binary(paths), false)?;
-        return Ok(());
+        return Ok(App::Gone);
     }
     let prev = previous(paths);
     anyhow::ensure!(prev.exists(), "there is no previous binary ({}) to go back to", prev.display());
     std::fs::rename(&prev, binary(paths))?;
-    Ok(())
+    Ok(App::Untouched)
 }
 
-/// NyPi.app was running on the bundle just replaced: it is stopped and started again from the
-/// new one, in the menu bar, as it was.
-async fn relaunch_app(paths: &Paths, target: &Path) {
+/// NyPi.app was running on the bundle just replaced: it is stopped and, when an app is at
+/// `target`, started again from it, in the menu bar, as it was.
+async fn relaunch_app(paths: &Paths, target: Option<&Path>) {
     if cfg!(test) || !cfg!(target_os = "macos") {
         return;
     }
-    if let Some(pid) =
-        paths.app_record().read().and_then(|status| i32::try_from(status.pid).ok()).filter(|pid| *pid > 0)
+    if let Some(app) =
+        paths.app_record().running().and_then(|status| nypi_core::process_status::Process::of(status.pid))
     {
-        // SAFETY: kill takes any pid and signal and reports failure through its return value.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        app.signal(libc::SIGTERM);
         for _ in 0..30 {
-            if !nypi_core::ledger::process_alive(pid as u32) {
+            if !app.alive() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    let _ = tokio::process::Command::new("open").args(["-g", "-a"]).arg(target).output().await;
+    if let Some(target) = target {
+        let _ = tokio::process::Command::new("open").args(["-g", "-a"]).arg(target).output().await;
+    }
+}
+
+/// Restore what the last update replaced, and have a running NyPi.app run what is there now.
+async fn go_back(held: &Changing, paths: &Paths) -> anyhow::Result<()> {
+    let app_was_running = nypi_hub::notify::app_running(&paths.home);
+    match restore_previous(held, paths)? {
+        App::Restored(target) if app_was_running => relaunch_app(paths, Some(&target)).await,
+        App::Gone if app_was_running => relaunch_app(paths, None).await,
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The new binary runs here and says the version expected, within five seconds; else it is
@@ -693,33 +842,48 @@ pub async fn preflight(binary: &Path, version: &Version) -> anyhow::Result<()> {
 }
 
 /// Keep the installed binary as `nypi.prev`, note the update as pending, and rename the new one
-/// over it: each step a rename, so no reader ever sees half a binary.
-fn swap(paths: &Paths, new: &Path, from: &str, to: &str, automatic: bool) -> anyhow::Result<()> {
+/// over it: each step a rename, so no reader ever sees half a binary. Over an update not confirmed
+/// yet, `nypi.prev` stays as it is: the last version that held.
+fn swap(_held: &Changing, paths: &Paths, new: &Path, from: &str, to: &str, automatic: bool) -> anyhow::Result<()> {
     let installed = binary(paths);
-    if installed.exists() {
+    let unconfirmed = pending(paths);
+    if unconfirmed.is_none() && installed.exists() {
         let draft = paths.home.join("bin").join("nypi.prev.tmp");
         std::fs::copy(&installed, &draft)?;
         std::fs::rename(&draft, previous(paths))?;
     }
     let now = chrono::Utc::now().to_rfc3339();
     let pending = Pending {
-        from_version: from.into(),
+        from_version: unconfirmed.as_ref().map_or_else(|| from.into(), |pending| pending.from_version.clone()),
         to_version: to.into(),
         started_at: now.clone(),
         checked_at: now,
         automatic,
         ..Default::default()
     };
-    write_json(&pending_file(paths), &pending)?;
-    std::fs::rename(new, &installed)?;
+    let placed = write_json(&pending_file(paths), &pending).and_then(|()| std::fs::rename(new, &installed));
+    if let Err(error) = placed {
+        put_pending(paths, unconfirmed.as_ref());
+        return Err(error.into());
+    }
     Ok(())
 }
 
+/// The pending note as it was before a swap that failed.
+fn put_pending(paths: &Paths, before: Option<&Pending>) {
+    match before {
+        Some(pending) => save_pending(paths, pending),
+        None => clear_pending(paths),
+    }
+}
+
 /// `nypi update rollback`: put `nypi.prev` back, or `NyPi.app.prev` on a machine that runs the
-/// app. The version restored, from the pending note.
-pub fn rollback(paths: &Paths) -> anyhow::Result<String> {
+/// app. The version restored, from the pending note. What still runs the version that went is
+/// for the supervisor to stop (`must_restart`).
+pub async fn rollback(paths: &Paths) -> anyhow::Result<String> {
+    let held = changing_now(paths)?;
     let from = pending(paths).map(|pending| pending.from_version).unwrap_or_default();
-    restore_previous(paths)?;
+    go_back(&held, paths).await?;
     clear_pending(paths);
     Ok(from)
 }
@@ -804,7 +968,7 @@ pub async fn background(
     });
     if mode == UpdateMode::Auto && window_open && idle() {
         save_state(paths, &state);
-        let options = Options { version: Some(latest.clone()), allow_unsigned: false };
+        let options = Options { version: Some(latest.clone()), newer_only: true, ..Default::default() };
         match updater.apply(&options, true).await {
             Ok(applied) => return matches!(applied, Applied::Swapped { .. }),
             // Said once per version, not failed silently at every check (decision D99).
@@ -872,7 +1036,7 @@ pub fn verdict(
 }
 
 /// The update held: forget the pending note, and remember it as applied.
-pub fn confirm(paths: &Paths) -> Option<Pending> {
+pub fn confirm(_held: &Changing, paths: &Paths) -> Option<Pending> {
     let pending = pending(paths)?;
     clear_pending(paths);
     let mut state = state(paths);
@@ -883,9 +1047,9 @@ pub fn confirm(paths: &Paths) -> Option<Pending> {
 
 /// The update did not hold: put `nypi.prev` back, never try that version again in the
 /// background, and say so. What to tell the user.
-pub fn roll_back_failed(paths: &Paths) -> anyhow::Result<String> {
+pub async fn roll_back_failed(held: &Changing, paths: &Paths) -> anyhow::Result<String> {
     let pending = pending(paths).unwrap_or_default();
-    restore_previous(paths)?;
+    go_back(held, paths).await?;
     let mut state = state(paths);
     state.blocked_version = Some(pending.to_version.clone());
     save_state(paths, &state);
@@ -992,7 +1156,7 @@ pub async fn update_all(
         }
         nypi_hub::outln!("{name}: back, on {target}.");
     }
-    let options = Options { version: Some(target.clone()), allow_unsigned: false };
+    let options = Options { version: Some(target.clone()), newer_only: true, ..Default::default() };
     match updater.apply(&options, false).await? {
         Applied::UpToDate { version } => nypi_hub::outln!("The hub is on {version} already."),
         Applied::Swapped { from, to } => {
@@ -1012,7 +1176,7 @@ pub async fn update_all(
 pub async fn update_for_hub(paths: &Paths, version: Option<String>) -> Result<String, String> {
     let settings = Settings::load(paths, &paths.home).unwrap_or_default();
     let updater = Updater::new(paths, &settings).map_err(|error| format!("{error:#}"))?;
-    let options = Options { version, allow_unsigned: false };
+    let options = Options { version, newer_only: true, ..Default::default() };
     match updater.apply(&options, false).await.map_err(|error| format!("{error:#}"))? {
         Applied::UpToDate { version } => Ok(format!("on {version} already")),
         Applied::Swapped { from, to } => {

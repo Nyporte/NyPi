@@ -329,10 +329,12 @@ pub fn difference_cached(
         }
     }
     let mut small: Vec<(String, Vec<u8>)> = Vec::new();
-    if paths.secrets().exists()
-        && let Ok(key) = nypi_vault::secrets::master_key(&paths.home)
-    {
-        small.push((MASTER_KEY.into(), nypi_vault::secrets::key_to_hex(&key).into_bytes()));
+    if paths.secrets().exists() {
+        match nypi_vault::secrets::master_key(&paths.home) {
+            Ok(key) => small.push((MASTER_KEY.into(), nypi_vault::secrets::key_to_hex(&key).into_bytes())),
+            // It cannot be read now (a locked keychain): the copy keeps the one it has.
+            Err(_) => drop(present.insert(MASTER_KEY.into())),
+        }
     }
     let env_map: Vec<serde_json::Value> = outside_env_files(paths, settings)
         .into_iter()
@@ -539,6 +541,7 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
     let instance = crate::instance::Instance {
         mode: crate::instance::Mode::Hub,
         epoch,
+        epoch_proof: None,
         trust: crate::pairing::Trust::Personal,
         direct: Vec::new(),
         down: false,

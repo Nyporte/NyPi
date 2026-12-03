@@ -21,6 +21,23 @@ impl Paths {
         Paths { home }
     }
 
+    /// Make the home when there is none and close it to everyone else (0700): what is in it is
+    /// the user's own, whatever mode each file has. A home made open by an older version is
+    /// closed too. Left as it is: a folder someone else owns or shares (the sticky bit), and one
+    /// the user's own home folder is or lies in, which a mistaken `NYPI_HOME` could name.
+    pub fn secure_home(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        create_private_dir_all(&self.home)?;
+        let meta = std::fs::metadata(&self.home)?;
+        // SAFETY: `geteuid` takes nothing, touches nothing, and cannot fail.
+        let ours = meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o1000 == 0;
+        let above_user = dirs::home_dir().is_some_and(|user| real_path(&user).starts_with(real_path(&self.home)));
+        if ours && !above_user && meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&self.home, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.home.join("settings.json")
     }
@@ -218,6 +235,13 @@ impl Paths {
     }
 }
 
+/// Make `dir` and the folders above it that are missing, each for the user alone (0700). Folders
+/// that exist keep the mode they have.
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
 /// Expand a leading `~/`.
 pub fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
@@ -233,9 +257,10 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// component is looked up in turn as the kernel does, a symlink replaced by its target (read
 /// relative to the folder it is in), and `..` applied to the folder reached so far, never to
 /// the spelling. So `link/..` is the parent of where `link` points, and a symlink whose target
-/// does not exist yet is its target, which a write would create. A component that does not
-/// exist ends the lookups: what follows is joined as spelled. Last, the deepest existing folder
-/// is canonicalized, which on macOS also gives every name the case it has on disk.
+/// does not exist yet is its target, which a write would create. Below a component that does not
+/// exist nothing is looked up (what follows is joined as spelled) until `..` has climbed back out
+/// of it, so `gone/../link` is where `link` points, as it is without the detour. Last, the deepest
+/// existing folder is canonicalized, which on macOS also gives every name the case it has on disk.
 pub fn real_path(path: &Path) -> PathBuf {
     let absolute;
     let path = if path.is_relative() {
@@ -252,16 +277,22 @@ pub fn real_path(path: &Path) -> PathBuf {
     let mut pending: VecDeque<Part> = parts(path);
     let mut resolved = PathBuf::new();
     let mut hops = 0;
-    let mut missing = false;
+    // How many components at the end of `resolved` do not exist.
+    let mut missing = 0usize;
     while let Some(part) = pending.pop_front() {
         match part {
-            Part::Root(root) => resolved = PathBuf::from(root),
+            Part::Root(root) => {
+                resolved = PathBuf::from(root);
+                missing = 0;
+            }
             Part::Parent => {
                 resolved.pop();
+                missing = missing.saturating_sub(1);
             }
             Part::Name(name) => {
                 let candidate = resolved.join(&name);
-                if missing {
+                if missing > 0 {
+                    missing += 1;
                     resolved = candidate;
                     continue;
                 }
@@ -280,7 +311,7 @@ pub fn real_path(path: &Path) -> PathBuf {
                     }
                     Ok(_) => resolved = candidate,
                     Err(_) => {
-                        missing = true;
+                        missing = 1;
                         resolved = candidate;
                     }
                 }
@@ -347,5 +378,58 @@ fn canonical_prefix(path: &Path) -> PathBuf {
             }
             _ => return path.to_path_buf(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A detour through a folder that does not exist ends at `..`: the links after it are
+    /// followed as they are without the detour (decision D133).
+    #[test]
+    fn parent_of_a_missing_folder_resolves_the_links_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_path(dir.path());
+        std::fs::create_dir_all(root.join("work/sub")).unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("work/link")).unwrap();
+        std::os::unix::fs::symlink("../secret", root.join("work/relative")).unwrap();
+        let expected = root.join("secret/key");
+        for spelled in [
+            "work/link/key",
+            "work/gone/../link/key",
+            "work/gone/deeper/../../link/key",
+            "work/gone/../relative/key",
+            "work/gone/../sub/gone/../../link/key",
+            "gone/../work/gone/a/b/../../../link/key",
+        ] {
+            assert_eq!(real_path(&root.join(spelled)), expected, "{spelled}");
+        }
+        // Still inside the missing folder, names are joined as spelled.
+        assert_eq!(real_path(&root.join("work/gone/a/../link")), root.join("work/gone/link"));
+        // A link to a target that does not exist, then back out of it.
+        std::os::unix::fs::symlink(root.join("secret/new"), root.join("work/dangling")).unwrap();
+        assert_eq!(real_path(&root.join("work/dangling/../../work/link")), root.join("secret"));
+    }
+
+    #[test]
+    fn the_home_is_made_and_kept_for_the_user_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let paths = Paths { home: dir.path().join("made/.nypi") };
+        paths.secure_home().unwrap();
+        assert_eq!(mode(&paths.home), 0o700);
+        // One an older version made open is closed.
+        std::fs::set_permissions(&paths.home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        paths.secure_home().unwrap();
+        assert_eq!(mode(&paths.home), 0o700);
+        // A shared folder is nobody's to close.
+        let shared = Paths { home: dir.path().join("shared") };
+        std::fs::create_dir(&shared.home).unwrap();
+        std::fs::set_permissions(&shared.home, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        shared.secure_home().unwrap();
+        assert_eq!(mode(&shared.home), 0o1777);
     }
 }

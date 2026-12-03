@@ -36,6 +36,19 @@ pub(super) struct LookupRequest {
     pub(super) pulse: PulseId,
 }
 
+/// How telling the user a stimulus ended.
+pub(super) enum Conveyed {
+    /// The user was told.
+    Told,
+    /// Nothing was said: the conversation told them already, or the user aborted it. The pulse
+    /// of the turn.
+    Quiet(PulseId),
+    /// The user spoke first: it is phrased again once they are answered.
+    Again,
+    /// The conversation closed first: it waits on disk for the next start.
+    Left,
+}
+
 /// How a turn's events reach the user.
 #[derive(Clone)]
 pub(super) struct Shown {
@@ -629,7 +642,7 @@ impl Module {
             .run_turn(lookup, vec![Message::user_text(opening)], request.focus.clone(), &request.pulse, &shown)
             .await;
         let stopped = self.live.finish();
-        let user_aborted = stopped == Some(Stop::Abort);
+        let user_aborted = matches!(stopped, Some(Stop::Abort | Stop::Closed));
         if stopped == Some(Stop::Message) {
             // What had begun to show is not the answer: interfaces take it away (decision D101).
             if shown.showed_text() {
@@ -732,8 +745,10 @@ impl Module {
 
     /// Tell the user what the Principal asked (decision D84), in chat's own words. The reply
     /// streams as it is written once it is clearly not `SKIP` (decision D101); a `SKIP` shows
-    /// nothing. Returns the stimulus when a message of the user's stopped the turn.
-    pub(super) async fn convey(&mut self, agent: &mut Agent, stimulus: Stimulus) -> Option<Stimulus> {
+    /// nothing. A phrasing that fails, and a `SKIP` of what the user has to hear
+    /// (`must_be_told`), is told in the Principal's words instead, as a reply like any other
+    /// (decision D133), so it reaches whoever follows the conversation, or the outbox, once.
+    pub(super) async fn convey(&mut self, agent: &mut Agent, stimulus: Stimulus) -> Conveyed {
         let cause = self.bus.publish(
             PulseSource::module(crate::principal::PRINCIPAL_MODULE),
             None,
@@ -750,112 +765,105 @@ impl Module {
             Some(Arc::default()),
         )
         .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
-        let (mut added, seen) = self.run_turn(agent, vec![note], None, &cause, &shown).await;
+        let (mut added, seen) = self.run_turn(agent, vec![note.clone()], None, &cause, &shown).await;
         // A marker means nothing here: what the Principal sent is the Principal's already.
         strip_reply(&mut added);
         strip_reply(&mut agent.messages);
-        if self.live.stopped_by_message() {
-            agent.messages = before;
-            // What had begun to show is not the reply: interfaces take it away (decision D101).
+        let stopped = self.live.stopped();
+        // What had begun to show is not the reply: interfaces take it away (decision D101).
+        let take_back = || {
             if shown.open() {
                 let _ = self.out.send(ModuleEvent::ChatCancelled);
             }
-            return Some(stimulus);
+        };
+        if matches!(stopped, Some(Stop::Message | Stop::Closed)) {
+            agent.messages = before;
+            take_back();
+            return if stopped == Some(Stop::Message) { Conveyed::Again } else { Conveyed::Left };
         }
+        let record = |reply_text: String, skipped: bool| TurnRecord {
+            turn_id: shown.turn_id.clone(),
+            origin: "principalStimulus".into(),
+            trace_id: stimulus.trace_id.clone(),
+            stimulus: Some(stimulus.clone()),
+            reply_text,
+            skipped,
+            ..Default::default()
+        };
         // The user aborted it (decision D131): nothing of it is kept or told, and it is not
         // phrased again; the Principal's record of what it asked stays in the turn log.
-        if self.live.stopped() == Some(Stop::Abort) || ended_aborted(&added) {
+        if stopped == Some(Stop::Abort) || ended_aborted(&added) {
             agent.messages = before;
-            if shown.open() {
-                let _ = self.out.send(ModuleEvent::ChatCancelled);
+            take_back();
+            self.log_turn(record("(stopped by the user)".into(), false), &added, &seen);
+            return Conveyed::Quiet(cause);
+        }
+        let last = added.iter().rev().find_map(|message| match message {
+            Message::Assistant(reply) => Some(reply),
+            _ => None,
+        });
+        let failed = last.filter(|reply| reply.stop_reason == StopReason::Error);
+        let error = failed.map(|reply| reply.error_message.clone().unwrap_or_else(|| "unknown error".into()));
+        let reply = last.filter(|_| failed.is_none()).map(|reply| reply.text()).unwrap_or_default();
+        let skip = reply.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
+        let plainly = reply.trim().is_empty() || (skip && must_be_told(&stimulus));
+        // A phrasing that failed leaves nothing behind (decision D104): what the user is told
+        // in its place is what chat remembers saying, so it knows what they answer to.
+        let (reply, events) = if plainly {
+            agent.messages = before;
+            take_back();
+            if let Some(error) = error {
+                self.inspector.alert(crate::inspector::Alert::new(
+                    crate::inspector::AlertLevel::Warning,
+                    format!("The chat model failed ({error}); what it had to tell you is in the Principal's words"),
+                ));
             }
-            self.log_turn(
-                TurnRecord {
-                    turn_id: shown.turn_id.clone(),
-                    origin: "principalStimulus".into(),
-                    trace_id: stimulus.trace_id.clone(),
-                    stimulus: Some(stimulus),
-                    reply_text: "(stopped by the user)".into(),
-                    ..Default::default()
-                },
-                &added,
-                &seen,
-            );
-            return None;
-        }
-        // A phrasing that failed leaves nothing behind, its note included (decision D104): a
-        // failed reply is never kept or sent again.
-        let failed = drop_failed_turn(&mut agent.messages);
-        if failed {
-            agent.messages = before;
-        }
+            let text = self.scrubber.scrub(&stimulus_text(&stimulus));
+            let told = assistant_note(agent, &text);
+            agent.messages.extend([note, told.clone()]);
+            (text, as_events(&told))
+        } else if skip || shown.open() {
+            (reply, Vec::new())
+        } else {
+            // A short reply the gate held to the end (it might have been `SKIP`) goes out now.
+            (reply, seen.clone())
+        };
         strip_tool_turns(&mut agent.messages);
         trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
-        if failed {
-            let error = added
-                .iter()
-                .rev()
-                .find_map(|m| match m {
-                    Message::Assistant(a) => a.error_message.clone(),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "unknown error".into());
-            self.log_turn(
-                TurnRecord {
-                    turn_id: shown.turn_id.clone(),
-                    origin: "principalStimulus".into(),
-                    trace_id: stimulus.trace_id.clone(),
-                    stimulus: Some(stimulus),
-                    reply_text: format!("(the chat model failed: {error})"),
-                    ..Default::default()
-                },
-                &added,
-                &seen,
-            );
-            return None;
-        }
-        let reply = added
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                Message::Assistant(a) if a.stop_reason != StopReason::Error => Some(a.text()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let skipped = reply.trim().is_empty()
-            || reply.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
-        self.log_turn(
-            TurnRecord {
-                turn_id: shown.turn_id.clone(),
-                origin: "principalStimulus".into(),
-                trace_id: stimulus.trace_id.clone(),
-                stimulus: Some(stimulus.clone()),
-                reply_text: reply.clone(),
-                skipped,
-                ..Default::default()
-            },
-            &added,
-            &seen,
-        );
+        let skipped = skip && !plainly;
+        self.log_turn(record(reply.clone(), skipped), &added, &seen);
         if skipped {
-            return None;
+            return Conveyed::Quiet(cause);
         }
-        // A short reply the gate held to the end (it might have been `SKIP`) goes out now.
-        if !shown.open() {
-            for event in seen {
-                self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
-                let _ = self.out.send(ModuleEvent::Chat { event });
-            }
+        for event in events {
+            self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
+            let _ = self.out.send(ModuleEvent::Chat { event });
         }
         let pulse = self.bus.publish(
             PulseSource::module(CHAT_MODULE),
             Some(cause),
             PulsePayload::Reply { text: reply.clone() },
         );
-        let _ =
-            self.out.send(ModuleEvent::Replied { text: reply, pulse, signalled: false, lookup: false, stimulus: true });
-        None
+        let replied = ModuleEvent::Replied { text: reply, pulse, signalled: false, lookup: false, stimulus: true };
+        // Nobody takes what chat says any more: it was not told, and waits for the next start.
+        match self.out.send(replied) {
+            Ok(()) => Conveyed::Told,
+            Err(_) => Conveyed::Left,
+        }
+    }
+
+    /// A stimulus ended with nothing said to the user, and nothing more of chat's is waiting:
+    /// its turn is settled all the same, with no words, so what follows the conversation
+    /// (`nypi send`, Telegram) does not wait for a reply that never comes (decision D133).
+    pub(super) fn settle_quietly(&self, cause: PulseId) {
+        let _ = self.out.send(ModuleEvent::Replied {
+            text: String::new(),
+            pulse: cause,
+            signalled: false,
+            lookup: false,
+            stimulus: true,
+        });
     }
 
     /// Append a turn's record to `chat/turns.jsonl`, its steps read from `seen`, scrubbed.
@@ -891,6 +899,21 @@ fn assistant_note(agent: &Agent, text: &str) -> Message {
     Message::Assistant(note)
 }
 
+/// The events of a reply made whole rather than streamed, as a run of the model's would send them.
+fn as_events(message: &Message) -> Vec<AgentEvent> {
+    let Message::Assistant(reply) = message else { return Vec::new() };
+    let delta = nypi_ai::StreamEvent::TextDelta { index: 0, delta: reply.text() };
+    vec![
+        AgentEvent::AgentStart,
+        AgentEvent::TurnStart,
+        AgentEvent::MessageStart { message: message.clone() },
+        AgentEvent::MessageUpdate { event: delta },
+        AgentEvent::MessageEnd { message: message.clone() },
+        AgentEvent::TurnEnd { message: reply.clone(), tool_results: Vec::new() },
+        AgentEvent::AgentEnd { new_messages: vec![message.clone()] },
+    ]
+}
+
 /// Approvals and alerts the status shows, at most.
 const STATUS_APPROVALS: usize = 5;
 const STATUS_ALERTS: usize = 3;
@@ -898,7 +921,7 @@ const STATUS_ALERTS: usize = 3;
 impl Module {
     /// Write chat's history for the worker's current session; a failure is recorded, not raised.
     fn keep(&self, messages: &[Message]) {
-        if let Err(error) = write_history(&self.history_dir, &self.worker.session_id(), messages) {
+        if let Err(error) = write_history(&self.history_dir, &self.worker.session_id(), messages, &self.scrubber) {
             self.inspector.record(CHAT_MODULE, json!({ "historyNotKept": error.to_string() }));
         }
     }

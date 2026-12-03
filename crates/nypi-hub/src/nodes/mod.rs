@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use nypi_core::config::Paths;
 use nypi_node::NodeLink;
-use nypi_node::proto::{FromNode, PlaceContext, Report, ToNode};
+use nypi_node::proto::{EpochProof, FromNode, PlaceContext, Report, ToNode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -248,10 +248,10 @@ impl Nodes {
     }
 
     /// Tell every node that came over a machine's link the hub's epoch and direct addresses
-    /// (decision D94).
-    pub fn tell_paired(&self, epoch: u64, direct: &[String]) {
+    /// (decision D94), with the hub key's proof of the epoch (decision D133).
+    pub fn tell_paired(&self, epoch: u64, direct: &[String], proof: Option<EpochProof>) {
         for node in self.connected.lock().unwrap().values().filter(|node| node.paired) {
-            let _ = node.to_node.send(ToNode::Hub { epoch, direct: direct.to_vec() });
+            let _ = node.to_node.send(ToNode::Hub { epoch, direct: direct.to_vec(), proof: proof.clone() });
         }
     }
 }

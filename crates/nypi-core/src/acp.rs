@@ -223,13 +223,8 @@ impl Drop for AcpClient {
         }
         if let Some(mut child) = self.child.lock().unwrap().take() {
             // The program and whatever it started (it leads its own process group).
-            #[cfg(unix)]
             if let Some(pid) = child.id() {
-                // SAFETY: plain syscall; a negative pid names the process group made by
-                // `process_group(0)` when it was spawned.
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+                crate::sandbox::kill_group(pid);
             }
             let _ = child.start_kill();
         }

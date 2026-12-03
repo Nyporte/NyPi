@@ -74,7 +74,7 @@ impl Vault {
     pub fn open(root: &Path) -> Result<Vault, VaultError> {
         for folder in LAYOUT {
             let path = root.join(folder);
-            std::fs::create_dir_all(&path).map_err(|error| io("create", &path, error))?;
+            crate::home::create_private_dir_all(&path).map_err(|error| io("create", &path, error))?;
         }
         let root = std::fs::canonicalize(root).map_err(|error| io("open", root, error))?;
         Ok(Vault { root })
@@ -159,12 +159,12 @@ impl Vault {
             return Err(VaultError::Refused(format!("{} is a folder", self.relative(&path))));
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| io("create", parent, error))?;
+            crate::home::create_private_dir_all(parent).map_err(|error| io("create", parent, error))?;
         }
         // Read, changed, and written whole through a draft of its own under the file's write
         // lock: a crash never leaves half a note, and two appends in one process keep both.
         let mut refused = None;
-        let written = crate::atomic::update(&path, false, |before| {
+        let written = crate::atomic::update(&path, true, |before| {
             let text = match mode {
                 WriteMode::Replace => content.to_string(),
                 WriteMode::Append => {
@@ -239,7 +239,7 @@ impl Vault {
             candidate = format!("{ATTACHMENTS}/{stem}-{number}{extension}");
         }
         let path = self.resolve(&candidate)?;
-        crate::atomic::write(&path, bytes).map_err(|error| io("write", &path, error))?;
+        crate::atomic::write_private(&path, bytes).map_err(|error| io("write", &path, error))?;
         Ok(candidate)
     }
 
@@ -264,7 +264,7 @@ impl Vault {
             return Err(VaultError::Refused(format!("{target} is already in the archive")));
         }
         if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| io("create", parent, error))?;
+            crate::home::create_private_dir_all(parent).map_err(|error| io("create", parent, error))?;
         }
         std::fs::rename(&from, &to).map_err(|error| io("archive", &from, error))?;
         Ok(target)
@@ -413,5 +413,23 @@ mod tests {
         assert!(matches!(vault.archive("../30-entities", "2026-11"), Err(VaultError::Refused(_))));
         assert_eq!(slug("Fix the Atlas deploy (v2)!"), "fix-the-atlas-deploy-v2");
         assert_eq!(slug("   "), "note");
+    }
+
+    /// Notes, attachments, the index, and the folders made for them are the user's alone.
+    #[test]
+    fn what_the_vault_writes_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, vault) = vault();
+        vault.write("10-workspaces/new/note.md", "private", WriteMode::Replace).unwrap();
+        vault.write("10-workspaces/new/note.md", "more", WriteMode::Append).unwrap();
+        vault.attach("shot.png", b"one").unwrap();
+        crate::index::VaultIndex::default().save(&vault).unwrap();
+        let mode = |path: &str| std::fs::metadata(vault.root().join(path)).unwrap().permissions().mode() & 0o777;
+        for file in ["10-workspaces/new/note.md", "attachments/shot.png", crate::index::INDEX_FILE] {
+            assert_eq!(mode(file), 0o600, "{file}");
+        }
+        for folder in ["", "00-inbox", "10-workspaces/new"] {
+            assert_eq!(mode(folder), 0o700, "{folder}");
+        }
     }
 }

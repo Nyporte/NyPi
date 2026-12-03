@@ -10,9 +10,10 @@
 //!   where a message counts as the user's (decision D64).
 //! - Linux: `bwrap` (bubblewrap), when it is installed and the kernel lets an unprivileged user
 //!   make a namespace: the whole system as it is, with what is protected mounted read-only and
-//!   the secrets and the run folder masked. It protects what exists when the command starts; a
-//!   `.nypi` folder made later is the guard's to refuse, so there the guard keeps reading the
-//!   command's text as well.
+//!   the secrets and the run folder masked. It protects what exists when the command starts, so
+//!   a trusted folder with no `.nypi` yet gets an empty read-only one (nothing a command makes
+//!   there can be loaded later); elsewhere a `.nypi` made later is the guard's to refuse, which
+//!   there keeps reading the command's text as well, and loads nothing before the user says so.
 //! - The environment, everywhere: variables that hold keys and tokens are taken out of the
 //!   child's environment unless the owner's settings let one through (`sandbox.allowEnv`).
 //!
@@ -83,15 +84,9 @@ enum Kind {
     None,
     /// macOS: the Seatbelt profile.
     Seatbelt(Arc<str>),
-    /// Linux: bubblewrap's read-only mounts, the masks that must always lie on top of them, NyPi's
-    /// home, and the user's home below which project `.nypi` folders are kept read-only.
-    Bubblewrap {
-        program: Arc<Path>,
-        ro_args: Arc<[OsString]>,
-        mask_args: Arc<[OsString]>,
-        home: Arc<Path>,
-        user_home: Option<Arc<Path>>,
-    },
+    /// Linux: bubblewrap's read-only mounts, the masks that must always lie on top of them, and
+    /// NyPi's home.
+    Bubblewrap { program: Arc<Path>, ro_args: Arc<[OsString]>, mask_args: Arc<[OsString]>, home: Arc<Path> },
 }
 
 /// How to start a tool's subprocess. Cheap to clone; `Sandbox::default()` starts it directly,
@@ -107,29 +102,15 @@ fn literal(path: &Path) -> String {
     format!("\"{}\"", path.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// A path as the start of a Seatbelt regex, every character taken literally.
-fn regex_prefix(path: &Path) -> String {
-    let mut escaped = String::new();
-    for c in path.display().to_string().chars() {
-        if "\\.^$*+?()[]{}|\"".contains(c) {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
-}
-
 /// The Seatbelt profile: allow everything, then deny writes to what is protected and reads of
 /// its secrets. Paths must be real paths (no symlinks), which `Protected` guarantees.
 pub fn profile(protected: &Protected) -> String {
     let mut write = vec![format!("(subpath {})", literal(&protected.home))];
     write.extend(protected.files.iter().map(|file| format!("(literal {})", literal(file))));
     write.extend(protected.folders.iter().map(|folder| format!("(subpath {})", literal(folder))));
-    if let Some(user_home) = &protected.user_home {
-        // A `.nypi` folder at any depth below the user's home, and everything in it, in any case
-        // (a case-insensitive disk finds `.NYPI` when NyPi looks for `.nypi`).
-        write.push(format!("(regex #\"^{}/(.*/)?\\.[nN][yY][pP][iI](/.*)?$\")", regex_prefix(user_home)));
-    }
+    // A `.nypi` folder at any depth on any disk, and everything in it, in any case (a
+    // case-insensitive disk finds `.NYPI` when NyPi looks for `.nypi`).
+    write.push("(regex #\"^/(.*/)?\\.[nN][yY][pP][iI](/.*)?$\")".to_string());
     let read: Vec<String> = protected.secrets.iter().map(|secret| format!("(subpath {})", literal(secret))).collect();
     // The sockets in the run folder take the user's word (the daemon's messages and approval
     // answers, decision D64): a tool that could connect would speak as the user.
@@ -155,7 +136,10 @@ pub fn bubblewrap_args(protected: &Protected) -> Vec<OsString> {
 }
 
 fn bubblewrap_parts(protected: &Protected) -> (Vec<OsString>, Vec<OsString>) {
-    let mut ro: Vec<OsString> = ["--dev-bind", "/", "/", "--die-with-parent"].iter().map(OsString::from).collect();
+    // A session of its own, so a program cannot push keystrokes into the terminal NyPi was
+    // started from (TIOCSTI).
+    let mut ro: Vec<OsString> =
+        ["--dev-bind", "/", "/", "--die-with-parent", "--new-session"].iter().map(OsString::from).collect();
     let read_only = std::iter::once(&protected.home).chain(&protected.folders).chain(&protected.files);
     for path in read_only.filter(|path| path.exists()) {
         ro.extend(["--ro-bind".into(), path.clone().into_os_string(), path.clone().into_os_string()]);
@@ -172,21 +156,59 @@ fn bubblewrap_parts(protected: &Protected) -> (Vec<OsString>, Vec<OsString>) {
     (ro, masks)
 }
 
-/// The `.nypi` folders that exist at `folder`, above it, and in project folders just below it,
-/// under the user's home: a project's own configuration, kept read-only for a subprocess that
-/// works there.
-fn nypi_folders(folder: &Path, user_home: Option<&Path>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = folder
-        .ancestors()
-        .filter(|dir| user_home.is_none_or(|home| dir.starts_with(home)))
-        .map(|dir| dir.join(".nypi"))
-        .filter(|nypi| nypi.is_dir())
-        .collect();
-    if user_home.is_none_or(|home| folder.starts_with(home)) {
-        let mut budget = 512usize;
-        collect_child_nypi(folder, 4, &mut budget, &mut out);
-    }
+/// The `.nypi` folders that exist at `folder`, above it, and in project folders just below it: a
+/// project's own configuration, kept read-only for a subprocess that works there.
+fn nypi_folders(folder: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = folder.ancestors().map(|dir| dir.join(".nypi")).filter(|nypi| nypi.is_dir()).collect();
+    let mut budget = 512usize;
+    collect_child_nypi(folder, 4, &mut budget, &mut out);
     out
+}
+
+/// Bubblewrap's mounts that keep every `.nypi` a program in `folder` (a real path) could reach
+/// from being written: the ones around it and in the folders the user trusts (`trusted`), read
+/// only, and an empty read-only one where the folder itself or a trusted one has none yet. NyPi's
+/// own `home` is mounted already, underneath its masks, and is never mounted again over them.
+fn nypi_mounts(folder: &Path, trusted: &[PathBuf], home: &Path) -> Vec<OsString> {
+    let mut kept = nypi_folders(folder);
+    for root in trusted {
+        let mut budget = 512usize;
+        let own = root.join(".nypi");
+        if own.is_dir() {
+            kept.push(own);
+        }
+        collect_child_nypi(root, 4, &mut budget, &mut kept);
+    }
+    let mut args: Vec<OsString> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for nypi in kept.into_iter().filter(|nypi| !nypi.starts_with(home)) {
+        if seen.insert(nypi.clone()) {
+            args.extend(["--ro-bind".into(), nypi.clone().into_os_string(), nypi.into_os_string()]);
+        }
+    }
+    // Only where trust covers it would a new one be loaded with no question asked; a folder
+    // nobody decided on is left as it is. Bubblewrap makes the mount point, so it must be able to
+    // write the folder: where it cannot, neither can the program.
+    let covered = trusted.iter().any(|root| folder.starts_with(root)).then(|| folder.to_path_buf());
+    for root in trusted.iter().cloned().chain(covered) {
+        let own = root.join(".nypi");
+        if own.starts_with(home) || std::fs::symlink_metadata(&own).is_ok() || !can_write(&root) {
+            continue;
+        }
+        if seen.insert(own.clone()) {
+            args.extend(["--tmpfs".into(), own.clone().into_os_string()]);
+            args.extend(["--remount-ro".into(), own.into_os_string()]);
+        }
+    }
+    args
+}
+
+/// Whether this process may make a file in `folder`.
+fn can_write(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a plain syscall on a string that outlives it.
+    folder.is_dir() && unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0
 }
 
 fn collect_child_nypi(dir: &Path, depth: usize, budget: &mut usize, out: &mut Vec<PathBuf>) {
@@ -217,6 +239,41 @@ fn collect_child_nypi(dir: &Path, depth: usize, budget: &mut usize, out: &mut Ve
         }
         collect_child_nypi(&path, depth - 1, budget, out);
     }
+}
+
+/// Kill the process group `pid` leads (`process_group(0)` when it was started), and, when `pid` is
+/// bubblewrap, the program inside it: `--new-session` gives that program a session and a group of
+/// its own, which a signal to bubblewrap's group does not reach.
+pub fn kill_group(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else { return };
+    if pid <= 1 {
+        return;
+    }
+    let stats = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
+        entry.file_name().to_str()?.parse::<u32>().ok()?;
+        std::fs::read_to_string(entry.path().join("stat")).ok()
+    });
+    for group in groups_below(pid, stats).into_iter().chain([pid]) {
+        // SAFETY: a plain syscall; a negative pid names a process group.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+}
+
+/// The groups led by a direct child of `pid`, from the lines of `/proc/<pid>/stat` (none on a
+/// system without it).
+fn groups_below(pid: i32, stats: impl Iterator<Item = String>) -> Vec<i32> {
+    stats
+        .filter_map(|stat| {
+            // `pid (name) state parent group session ...`; the name may hold spaces and brackets.
+            let own: i32 = stat.split_whitespace().next()?.parse().ok()?;
+            let mut rest = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+            let parent: i32 = rest.next()?.parse().ok()?;
+            let group: i32 = rest.next()?.parse().ok()?;
+            (parent == pid && group == own).then_some(group)
+        })
+        .collect()
 }
 
 /// Whether a variable's name marks a key or a token that a tool's subprocess has no business
@@ -321,7 +378,6 @@ impl Sandbox {
                         ro_args: ro.into(),
                         mask_args: masks.into(),
                         home: protected.home.as_path().into(),
-                        user_home: protected.user_home.as_deref().map(Arc::from),
                     };
                     (Sandbox { kind, allow_env }, None)
                 }
@@ -344,24 +400,24 @@ impl Sandbox {
     }
 
     /// The same sandbox for a subprocess that works in `folder`: where the sandbox mounts over
-    /// what exists (Linux), that folder's `.nypi`, those above it, and those in projects below it
-    /// are kept read-only too, always underneath the secret and run-folder masks.
+    /// what exists (Linux), that folder's `.nypi`, those above it, those in projects below it, and
+    /// the trusted folders' are kept read-only too, always underneath the secret and run-folder
+    /// masks. The folder is followed through its links first: a mount covers a real path.
     pub fn in_folder(&self, folder: &Path) -> Sandbox {
-        let Kind::Bubblewrap { program, ro_args, mask_args, home, user_home } = &self.kind else {
+        let Kind::Bubblewrap { program, ro_args, mask_args, home } = &self.kind else {
             return self.clone();
         };
+        // Read now, not when the sandbox was made: a hub runs for days, and the user decides
+        // meanwhile.
+        let trusted =
+            crate::trust::TrustStore::new(&crate::config::Paths { home: home.to_path_buf() }).trusted_folders();
         let mut ro: Vec<OsString> = ro_args.to_vec();
-        for nypi in nypi_folders(folder, user_home.as_deref()) {
-            if nypi != home.as_ref() {
-                ro.extend(["--ro-bind".into(), nypi.clone().into_os_string(), nypi.into_os_string()]);
-            }
-        }
+        ro.extend(nypi_mounts(&crate::protected::real_path(folder), &trusted, home));
         let kind = Kind::Bubblewrap {
             program: program.clone(),
             ro_args: ro.into(),
             mask_args: mask_args.clone(),
             home: home.clone(),
-            user_home: user_home.clone(),
         };
         Sandbox { kind, allow_env: self.allow_env.clone() }
     }
@@ -430,8 +486,8 @@ mod tests {
         assert!(text.contains("(literal \"/Users/a.b/Library/LaunchAgents/dev.nypi.supervisor.plist\")"));
         assert!(text.contains("(subpath \"/Users/a.b/.agents/skills\")"), "the user's skill folders: {text}");
         assert!(
-            text.contains(r#"(regex #"^/Users/a\.b/(.*/)?\.[nN][yY][pP][iI](/.*)?$")"#),
-            "the dot in the name is literal: {text}"
+            text.contains(r#"(regex #"^/(.*/)?\.[nN][yY][pP][iI](/.*)?$")"#),
+            "on every disk, the dot in the name literal: {text}"
         );
         let reads = text.split("(deny file-read*").nth(1).unwrap();
         assert!(
@@ -589,7 +645,7 @@ mod tests {
         let mut protected = Protected::from_parts(&home, Some(user_home.clone()), Vec::new(), secrets);
         protected.folders = vec![user_home.join(".agents/skills")];
         let args: Vec<String> = bubblewrap_args(&protected).iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args[..4], ["--dev-bind", "/", "/", "--die-with-parent"]);
+        assert_eq!(args[..5], ["--dev-bind", "/", "/", "--die-with-parent", "--new-session"]);
         let place = |needle: &[String]| args.windows(needle.len()).position(|w| w == needle);
         let text = |path: &Path| path.display().to_string();
         let ro = |path: &Path| place(&["--ro-bind".into(), text(path), text(path)]);
@@ -601,9 +657,8 @@ mod tests {
         assert!(run_at > home_at && auth_at > home_at, "masks lie over the read-only home");
         assert!(!args.iter().any(|arg| arg.contains("never-made")), "only what exists is mounted over");
         // A project's own `.nypi`, and those above it below the user's home, for a command there.
-        let found = nypi_folders(&user_home.join("code/site/src"), Some(&user_home));
+        let found = nypi_folders(&user_home.join("code/site/src"));
         assert_eq!(found, [user_home.join("code/site/.nypi"), home.clone()]);
-        assert!(nypi_folders(Path::new("/tmp"), Some(&user_home)).is_empty());
 
         // `in_folder` never mounts NyPi's home a second time over the secret and run-folder masks.
         let (ro, masks) = bubblewrap_parts(&protected);
@@ -613,7 +668,6 @@ mod tests {
                 ro_args: ro.into(),
                 mask_args: masks.into(),
                 home: protected.home.as_path().into(),
-                user_home: Some(user_home.as_path().into()),
             },
             allow_env: Arc::from([]),
         }
@@ -622,6 +676,96 @@ mod tests {
         let last_ro = cmd_args.iter().rposition(|a| a == "--ro-bind" || a == "--tmpfs").unwrap();
         assert_eq!(&cmd_args[last_ro..last_ro + 2], ["--tmpfs", &text(&home.join("run"))], "{cmd_args:?}");
         assert_eq!(cmd_args.windows(3).filter(|w| *w == ["--ro-bind", &text(&home), &text(&home)]).count(), 1);
+    }
+
+    #[test]
+    fn the_program_inside_bubblewrap_is_found_by_its_parent() {
+        let stats = [
+            "100 (bwrap) S 1 100 50 0 -1",
+            "101 (my (odd) name) S 100 101 101 0 -1",
+            "102 (sleep) S 101 101 101 0 -1",
+            "103 (plain) S 100 100 50 0 -1",
+            "garbage",
+        ];
+        assert_eq!(groups_below(100, stats.iter().map(|stat| stat.to_string())), [101]);
+        assert!(groups_below(7, stats.iter().map(|stat| stat.to_string())).is_empty());
+    }
+
+    /// Bubblewrap mounts, for a folder outside the user's home reached through a link: its own
+    /// `.nypi` read-only at its real path, and an empty read-only one where a trusted folder has
+    /// none yet; an undecided folder gets none, and NyPi's own home is never mounted again.
+    #[test]
+    fn bubblewrap_keeps_trusted_folders_from_getting_a_nypi_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let root = real_path(root.path());
+        let home = root.join("user/.nypi");
+        for dir in ["user/.nypi", "disk/site/.nypi", "disk/site/src", "disk/plain/sub", "other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("disk/site"), root.join("user/site")).unwrap();
+        let store = crate::trust::TrustStore::new(&crate::config::Paths { home: home.clone() });
+        store.set(&root.join("disk/plain"), Some(true)).unwrap();
+        store.set(&root.join("user"), Some(true)).unwrap();
+        let kind = Kind::Bubblewrap {
+            program: Path::new("/usr/bin/bwrap").into(),
+            ro_args: Arc::from([]),
+            mask_args: Arc::from([OsString::from("--masks")]),
+            home: home.as_path().into(),
+        };
+        let sandbox = Sandbox { kind, allow_env: Arc::from([]) };
+        let mounts = |folder: &str| -> Vec<String> {
+            let sandbox = sandbox.in_folder(&root.join(folder));
+            sandbox.command("sh").get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+        };
+        let text = |path: &str| root.join(path).display().to_string();
+        let has = |args: &[String], wanted: &[String]| args.windows(wanted.len()).any(|w| w == wanted);
+        let empty = |path: &str| ["--tmpfs".into(), text(path), "--remount-ro".into(), text(path)];
+
+        let args = mounts("user/site/src");
+        assert!(has(&args, &["--ro-bind".into(), text("disk/site/.nypi"), text("disk/site/.nypi")]), "{args:?}");
+        assert!(has(&args, &empty("disk/plain/.nypi")), "a trusted folder elsewhere: {args:?}");
+        assert!(!args.iter().any(|arg| arg.starts_with(&text("user"))), "NyPi's home is not mounted again: {args:?}");
+        assert_eq!(args[args.len() - 3..], ["--masks", "--", "sh"], "the masks lie on top");
+
+        let args = mounts("disk/plain/sub");
+        assert!(has(&args, &empty("disk/plain/sub/.nypi")), "trust covers what is below it: {args:?}");
+        let args = mounts("other");
+        assert!(!args.iter().any(|arg| arg.starts_with(&text("other"))), "nobody decided: left as it is: {args:?}");
+    }
+
+    /// The real thing: under the sandbox no `.nypi` is written or made in a trusted folder
+    /// outside the user's home either.
+    #[test]
+    fn a_sandboxed_shell_writes_no_nypi_folder_outside_the_users_home() {
+        let (user, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (user, disk) = (real_path(user.path()), real_path(disk.path()));
+        let home = user.join(".nypi");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(disk.join("site/.nypi")).unwrap();
+        std::fs::create_dir_all(disk.join("fresh")).unwrap();
+        std::fs::write(disk.join("site/.nypi/settings.json"), "{}").unwrap();
+        crate::trust::TrustStore::new(&crate::config::Paths { home: home.clone() }).set(&disk, Some(true)).unwrap();
+        let protected = Protected::from_parts(&home, Some(user.clone()), Vec::new(), Vec::new());
+        let (sandbox, problem) = Sandbox::detect(&SandboxSettings::default(), &protected);
+        if !sandbox.is_active() {
+            eprintln!("skipped: no sandbox here ({problem:?})");
+            return;
+        }
+        for (folder, attempt) in [
+            ("site", "echo x > .nypi/settings.json"),
+            ("site", "rm -rf .nypi && test ! -e .nypi"),
+            ("site", "mv .nypi gone"),
+            ("fresh", "mkdir .nypi && echo x > .nypi/settings.json"),
+            ("fresh", "mkdir made && echo x > made/settings.json && mv made .nypi && test -e .nypi/settings.json"),
+            ("fresh", "mkdir -p .nypi; echo x > .nypi/settings.json"),
+        ] {
+            let folder = disk.join(folder);
+            let mut command = sandbox.in_folder(&folder).command("bash");
+            let output = command.arg("-c").arg(attempt).current_dir(&folder).output().unwrap();
+            assert!(!output.status.success(), "this must fail under the sandbox: {attempt}");
+        }
+        assert_eq!(std::fs::read_to_string(disk.join("site/.nypi/settings.json")).unwrap(), "{}");
+        assert!(!disk.join("fresh/.nypi/settings.json").exists());
     }
 
     #[test]

@@ -40,6 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::epoch::EpochProof;
 use crate::ws::{self, Head, Message};
 
 pub const HUB_PATH: &str = "/_nypi/hub";
@@ -69,6 +70,9 @@ pub struct State {
     pub hub_key: Option<String>,
     pub epoch: u64,
     pub instance_id: String,
+    /// The hub key's proof of `epoch` (decision D133), shown to a hub refused for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<EpochProof>,
 }
 
 /// The control connection's messages, as JSON in text frames.
@@ -78,7 +82,15 @@ pub enum Control {
     /// Relay to hub, first: sign this.
     Challenge { nonce: String },
     /// Hub to relay: the hub key's public half, and its signature of `registration`.
-    Register { public_key: String, epoch: u64, instance_id: String, signature: String },
+    /// `proof` is the key's proof of the epoch, for the relay to show a hub it refuses later.
+    Register {
+        public_key: String,
+        epoch: u64,
+        instance_id: String,
+        signature: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<EpochProof>,
+    },
     /// Relay to hub: taken; `seen` is the address the hub came from, and `max_kbps_per_link` the
     /// rate one link may take here (a standby copy takes at most half of it).
     Registered {
@@ -86,11 +98,14 @@ pub enum Control {
         #[serde(default)]
         max_kbps_per_link: u64,
     },
-    /// Relay to hub: not taken; `epoch` when another hub holds a higher one (decision D95).
+    /// Relay to hub: not taken; `epoch` when another hub holds a higher one (decision D95), with
+    /// that hub's proof of it when it gave one. The relay's word alone moves no hub (decision D133).
     Refused {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<EpochProof>,
     },
     /// Relay to hub: open `/_nypi/data/<id>` with `token`, for a `link` or a `board` request
     /// from `from`.
@@ -418,15 +433,16 @@ async fn control(
     let said = tokio::time::timeout(Duration::from_secs(10), reader.next()).await;
     let Ok(Ok(Some(Message::Text(text)))) = said else { return };
     let decision = match serde_json::from_str::<Control>(&text) {
-        Ok(Control::Register { public_key, epoch, instance_id, signature }) => {
-            accept(&relay, &nonce, &public_key, epoch, &instance_id, &signature)
+        Ok(Control::Register { public_key, epoch, instance_id, signature, proof }) => {
+            accept(&relay, &nonce, &public_key, epoch, &instance_id, &signature, proof)
         }
         _ => Err(("the first message was not a registration".to_string(), None)),
     };
     drop(proving);
     if let Err((reason, epoch)) = decision {
         log(&format!("refused a hub from {seen}: {reason}"));
-        let refused = serde_json::to_string(&Control::Refused { reason, epoch }).unwrap_or_default();
+        let proof = epoch.and_then(|epoch| relay.state().proof.filter(|proof| proof.epoch == epoch));
+        let refused = serde_json::to_string(&Control::Refused { reason, epoch, proof }).unwrap_or_default();
         let _ = writer.send(&Message::Text(refused)).await;
         let _ = writer.send(&Message::Close).await;
         return;
@@ -496,6 +512,7 @@ fn accept(
     epoch: u64,
     instance_id: &str,
     signature: &str,
+    proof: Option<EpochProof>,
 ) -> Result<(), (String, Option<u64>)> {
     let decode = |text: &str| base64::engine::general_purpose::STANDARD.decode(text).ok();
     let (Some(public_key), Some(signature)) = (decode(public_key), decode(signature)) else {
@@ -520,8 +537,9 @@ fn accept(
     if epoch < held || (epoch == held && other_instance) {
         return Err((format!("a hub at epoch {held} holds this entry"), Some(held)));
     }
-    let next =
-        State { hub_key: Some(fingerprint), epoch: epoch.max(state.epoch), instance_id: instance_id.to_string() };
+    let proof =
+        proof.filter(|proof| crate::epoch::check(&fingerprint, proof).is_some_and(|proven| proven.get() == epoch));
+    let next = State { hub_key: Some(fingerprint), epoch, instance_id: instance_id.to_string(), proof };
     if next != *state {
         relay.save(&next);
         *state = next;
@@ -809,7 +827,7 @@ mod tests {
     #[test]
     fn the_relays_state_is_written_whole() {
         let (home, relay) = relay(config());
-        let state = State { hub_key: Some("ab".into()), epoch: 7, instance_id: "i".into() };
+        let state = State { hub_key: Some("ab".into()), epoch: 7, instance_id: "i".into(), proof: None };
         relay.save(&state);
         let again = Relay::new(&Paths { home: home.path().to_path_buf() }, config());
         assert_eq!(again.state(), state);

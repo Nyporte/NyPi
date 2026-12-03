@@ -10,7 +10,7 @@ impl Runtime {
         if self.settings.mcp_servers.is_empty() {
             return Vec::new();
         }
-        let connections = crate::mcp::connect_all(&self.settings.mcp_servers).await;
+        let connections = crate::mcp::connect_all(&self.settings.mcp_servers, &self.sandbox).await;
         for (client, tools) in connections.servers {
             match client.list_prompts().await {
                 Ok(prompts) => self.mcp_prompts.extend(prompts),

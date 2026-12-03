@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import type { TraceDetail } from "@/api/types";
 import { cost, duration, pct, stamp, tokens } from "@/lib/format";
-import { useBackLink, withoutKeys } from "@/lib/routes";
+import { pageParams, useBackLink, withoutKeys } from "@/lib/routes";
 import { useWide, useWidth } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
 import { SpanDetail } from "@/components/detail/SpanDetail";
@@ -114,7 +114,7 @@ export function TraceDetailPane({ id }: { id: string }) {
             selected={span?.id ?? null}
             labelWidth={Math.round(Math.min(420, Math.max(150, boxWidth * 0.4)))}
             onSelect={(x) => {
-              const next = new URLSearchParams(params);
+              const next = pageParams(params);
               next.set("span", x.id);
               setParams(next, { replace: true });
             }}

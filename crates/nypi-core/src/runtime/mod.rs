@@ -321,6 +321,8 @@ pub struct Runtime {
     tool_names: Vec<String>,
     /// Connected MCP servers and the agent tool names each one provides.
     mcp: Vec<(Arc<McpClient>, Vec<String>)>,
+    /// What the MCP servers it starts run inside.
+    sandbox: crate::sandbox::Sandbox,
     mcp_prompts: Vec<McpPrompt>,
     bus: PulseBus,
     /// Ends this runtime's thread on the bus when the runtime goes.
@@ -839,7 +841,12 @@ impl Runtime {
             *roster.write().unwrap() = specialists.clone();
             self.specialists = specialists;
         }
-        if settings.untrusted_project != self.settings.untrusted_project {
+        if !settings.unpinned_project.is_empty() && settings.unpinned_project != self.settings.unpinned_project {
+            self.raise(sink, Alert::new(AlertLevel::Warning, unpinned_alert(&self.cwd, &settings.unpinned_project)));
+        }
+        let pinned = settings.unpinned_project.is_empty() && !self.settings.unpinned_project.is_empty();
+        self.settings.unpinned_project = settings.unpinned_project;
+        if settings.untrusted_project != self.settings.untrusted_project || pinned {
             self.settings.untrusted_project = settings.untrusted_project;
             self.raise(
                 sink,
@@ -870,6 +877,17 @@ fn message_text(message: &Message) -> String {
         Message::Assistant(assistant) => assistant.text(),
         Message::ToolResult(result) => text_of(&result.content),
     }
+}
+
+/// What the user is told of a trusted folder's programs that were not loaded (decision D133).
+fn unpinned_alert(folder: &std::path::Path, programs: &[String]) -> String {
+    format!(
+        "Programs named in {} ({}) were not loaded: they start only from a folder you said yes to yourself, as its \
+         settings file was then, and you have not seen this one. To load them, look at the file and run in that \
+         folder: nypi trust yes",
+        folder.join(".nypi/settings.json").display(),
+        programs.join(", ")
+    )
 }
 
 /// Publish an alert (the pulse is its audit record) and deliver it to the front end.

@@ -74,6 +74,17 @@ pub struct Call {
     pub folder: String,
 }
 
+/// The hub's epoch, signed by the hub's own key (decision D133): what shows a hub that was replaced
+/// that another holds its key at a higher epoch. Made and checked in `nypi-mesh` (`epoch.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochProof {
+    pub epoch: u64,
+    /// The hub key's public half, and its signature, in base64.
+    pub public_key: String,
+    pub signature: String,
+}
+
 /// From the hub to a node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -100,6 +111,10 @@ pub enum ToNode {
     Hub {
         epoch: u64,
         direct: Vec<String>,
+        /// The hub key's signature of `epoch` (decision D133), which the node keeps to show a hub
+        /// that was replaced. An older hub sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<EpochProof>,
     },
     /// Update this machine's NyPi (decision D98): to `version`, or the latest release. The node
     /// lets its calls finish, checks the release itself against its own release key, answers

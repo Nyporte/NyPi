@@ -176,10 +176,15 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
                 let said = settled.reply.trim();
                 if settled.working {
                     // Work was handed over; its report is the result.
-                    eprintln!("{said}");
+                    if !said.is_empty() {
+                        eprintln!("{said}");
+                    }
                     continue;
                 }
-                println!("{said}");
+                // Nothing said: stopped, or told already (decision D133).
+                if !said.is_empty() {
+                    println!("{said}");
+                }
                 return Ok(0);
             }
             FromHub::ChatFailed(failed) if chat => {
@@ -465,10 +470,11 @@ fn draw(
             renderer.end_block();
             true
         }
-        // A reply that had begun was set aside to answer the user first (D101, D114).
+        // A reply that had begun was set aside: to answer the user first (D101, D114), because
+        // they stopped it, or because it failed half way and is told anew (D133).
         FromHub::ChatCancelled => {
             renderer.end_block();
-            renderer.note("2", "[set aside to answer you first]");
+            renderer.note("2", "[that reply was set aside]");
             false
         }
         FromHub::ChatFailed(failed) => {

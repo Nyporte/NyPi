@@ -41,6 +41,7 @@ nypi-node-proto = { path = "crates/nypi-node-proto" }
 nypi-board = { path = "crates/nypi-board" }
 nypi-board-proto = { path = "crates/nypi-board-proto" }
 
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"

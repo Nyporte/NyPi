@@ -49,6 +49,7 @@ use crate::records::{FromHub, Hello, Outgoing, RunEvent};
 mod entry;
 mod handover;
 mod heartbeat;
+mod higher;
 mod local;
 mod network;
 mod peer;

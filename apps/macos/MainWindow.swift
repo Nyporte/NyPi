@@ -86,6 +86,9 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// Called when the window closes (the app then leaves the Dock).
     var closed: () -> Void = {}
     private(set) var address: BoardAddress?
+    /// The address whose page has loaded, so its cookie is set: from then on this window goes there
+    /// without the token (D133).
+    private var signedIn: BoardAddress?
     private var lastRetry = Date.distantPast
     private var log: NSTextView?
     /// The card's column, where buttons are added after a command.
@@ -182,6 +185,12 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let url = webView.url, isBoard(url) { signedIn = address }
+        loadEnded()
+    }
+
+    /// The load is over, well or not: the page (or what is there of it) shows.
+    private func loadEnded() {
         if !pageLoaded {
             pageLoaded = true
             updatePage()
@@ -189,11 +198,11 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if !Self.superseded(error) { self.webView(webView, didFinish: navigation) }
+        if !Self.superseded(error) { loadEnded() }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if !Self.superseded(error) { self.webView(webView, didFinish: navigation) }
+        if !Self.superseded(error) { loadEnded() }
     }
 
     /// A load that did not fail but gave way: cancelled by the load after it, or stopped by this
@@ -209,21 +218,27 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     // MARK: The board's page
 
-    /// Show the page at `path`. The first load, or a board with a new address, goes through the
-    /// token link; later ones too, so a token made again (`nypi board --new-token`) still works.
+    /// Show the page at `path`. The first load, or a board with a new address or token, goes
+    /// through the token link; later ones by the cookie it set. A cookie the board no longer takes
+    /// is answered with a 401, which goes through the link once more.
     func show(board: BoardAddress, path: String = "/") {
         let changed = address != board
         address = board
         showPage()
-        if changed || path != "/" || web.url == nil, let link = board.link(path) {
+        if changed || path != "/" || web.url == nil, let link = target(board, path) {
             web.load(URLRequest(url: link))
         }
     }
 
     func navigate(_ path: String) {
-        guard let address, let link = address.link(path) else { return }
+        guard let address, let link = target(address, path) else { return }
         showPage()
         web.load(URLRequest(url: link))
+    }
+
+    /// Where `path` is loaded from: the token link until the board's cookie is set.
+    private func target(_ board: BoardAddress, _ path: String) -> URL? {
+        signedIn == board ? board.url(path) : board.link(path)
     }
 
     func reload() {
@@ -285,6 +300,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             // Without a board serving now, the app's next look at `run/` shows the page again.
             guard let fresh = actions?.reloadState() else { return }
             address = fresh
+            signedIn = nil
             if let link = fresh.link(path) { webView.load(URLRequest(url: link)) }
             return
         }
