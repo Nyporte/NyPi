@@ -211,6 +211,7 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
         health.contains("Tasks interrupted, stalled, blocked, or failed: \n- t-0dead0aa interrupted: Move the photos"),
         "{health}"
     );
+    assert!(health.contains("The Principal runs on: agy, no failure"), "{health}");
     let economics = result_of(read, "o10");
     assert!(economics.contains("## Spending over the last 48 hour(s)"), "{economics}");
     assert!(economics.contains("Chat's time to first reply"), "{economics}");
@@ -218,6 +219,10 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
     assert!(traces.contains("did the backup task work?"), "{traces}");
     let config = result_of(read, "o12");
     assert!(config.contains("Looking things up (chat.lookupModel)") && config.contains("## Devices"), "{config}");
+    assert!(
+        config.contains("The Principal runs on: agy (principal.runner agy); when it fails: NyPi's own"),
+        "{config}"
+    );
 }
 
 /// `inspect_system(view: "economics")` keeps Stage 1 first-reply TTFT separate from Stage 2

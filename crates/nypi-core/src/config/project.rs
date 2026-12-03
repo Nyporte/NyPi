@@ -90,6 +90,11 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "tasks.agy",
     "tasks.acpAgents",
     "tasks.fabric",
+    // Who runs the plane that decides: a program, its model, and what happens when it fails.
+    "principal.runner",
+    "principal.fallbackToNative",
+    "principal.fallbackCooldownSeconds",
+    "principal.acpModel",
     "update",
     "hub",
     "relay",

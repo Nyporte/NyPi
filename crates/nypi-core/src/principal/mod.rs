@@ -29,8 +29,11 @@ use crate::pulse::PulseId;
 use crate::schedule::ScheduleStore;
 use crate::task_pool::{Review, TaskBrief, TaskPool};
 
+mod acp;
+mod fallback;
 pub mod handed;
 mod journal;
+mod lockdown;
 mod runner;
 mod tools;
 
@@ -38,6 +41,9 @@ pub use journal::{
     ActivationEvent, ActivationLine, Decision, DecisionJournal, SavedStatus, activation_index, activation_lines,
     read_activation, saved_status,
 };
+
+pub(crate) use acp::on_this_computer;
+pub use fallback::AcpSource;
 
 use journal::Logs;
 use runner::{Runner, Touched, Wake};
@@ -499,9 +505,15 @@ pub struct PrincipalHandle {
     status: Arc<Mutex<PrincipalStatus>>,
     journal: DecisionJournal,
     paths: Paths,
+    standing: Arc<Mutex<fallback::Standing>>,
 }
 
 impl PrincipalHandle {
+    /// What the Principal runs on under `settings`, and how its agent is doing, in a line.
+    pub fn describe_runner(&self, settings: &crate::config::Settings) -> String {
+        fallback::describe(&self.standing, settings)
+    }
+
     /// Wake the Principal with `trigger`, as activation `id`.
     pub fn wake_with(&self, id: String, trigger: Trigger) {
         self.wake_caused(id, trigger, None);
@@ -532,7 +544,6 @@ impl PrincipalHandle {
     }
 }
 
-/// Everything the Principal is made of.
 /// How the Principal follows the model settings (decision D106).
 pub struct PrincipalLive {
     pub settings: Arc<crate::live_settings::LiveSettings>,
@@ -586,11 +597,15 @@ impl PrincipalLive {
 /// Says that a task's review ended: accepted, whether chat was asked to tell the user, the round.
 pub type ReviewEnded = Arc<dyn Fn(&Settled, bool, bool, u32) + Send + Sync>;
 
+/// Everything the Principal is made of.
 pub struct PrincipalParts {
     /// The model, its key, and its stream; the tools and prompt are filled in here.
     pub config: AgentConfig,
     /// The model settings it follows; None keeps the model it was given (tests).
     pub live: Option<PrincipalLive>,
+    /// How its ACP agent is reached; None runs every activation in NyPi's own loop (a scripted
+    /// test model with no connection of its own).
+    pub acp: Option<AcpSource>,
     /// Lucia's own stores, in full: vault, goals, memory, assets, schedules.
     pub store_tools: Vec<Arc<dyn Tool>>,
     pub pool: TaskPool,
@@ -635,8 +650,14 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
     let (inbox, waking) = mpsc::unbounded_channel();
     let status: Arc<Mutex<PrincipalStatus>> = Arc::default();
     let journal = DecisionJournal::new(&parts.paths);
-    let handle =
-        PrincipalHandle { inbox, status: status.clone(), journal: journal.clone(), paths: parts.paths.clone() };
+    let standing: Arc<Mutex<fallback::Standing>> = Arc::default();
+    let handle = PrincipalHandle {
+        inbox,
+        status: status.clone(),
+        journal: journal.clone(),
+        paths: parts.paths.clone(),
+        standing: standing.clone(),
+    };
     let current: CurrentSlot = Arc::default();
     // The stores' tools, with what each change was for: a schedule is set for a goal and by an
     // activation, a goal the Principal changes is one it touched (decision D85), and any change
@@ -663,6 +684,9 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
     let agent = Agent::new(AgentConfig { tools, ..parts.config.clone() }, Vec::new());
     let logs = Logs { paths: parts.paths.clone(), scrubber: parts.scrubber.clone() };
     let executive = Runner {
+        warm: fallback::warm(parts.acp.as_ref(), &parts.scrubber),
+        standing,
+        unmet_said: Default::default(),
         parts,
         agent: Some(agent),
         logs,

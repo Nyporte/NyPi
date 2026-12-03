@@ -155,6 +155,9 @@ pub struct RuntimeOptions {
     /// How a task's ACP agent is reached (decision D109): starting its program when None, a
     /// connection in memory in the tests.
     pub acp: Option<crate::acp::AcpConnector>,
+    /// The same for the Principal's own agent, apart from the tasks': a connection in memory in
+    /// the tests, which a scripted Principal runs on only when given one.
+    pub principal_acp: Option<crate::acp::AcpConnector>,
     /// How this computer's node starts coding harnesses (decision D110): this machine's own
     /// settings when None (`LocalHarnessHost`), a harness played in memory in the tests.
     pub harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,

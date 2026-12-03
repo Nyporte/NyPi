@@ -325,7 +325,21 @@ pub struct ChatSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrincipalSettings {
-    /// `provider/id`; the worker's model without one.
+    /// What its activations run on, as `tasks.defaultRunner` says it for tasks: an ACP agent by
+    /// name (`agy` by default, which spends that agent's own plan), `native` for NyPi's own loop
+    /// on `model`, or `auto` for what `tasks.defaultRunner` names (`runner_for`). A scripted test
+    /// model never starts a real agent, whatever this says.
+    pub runner: WorkerRunner,
+    /// When the ACP agent cannot start, sign in, or finish, NyPi's own loop takes the activation
+    /// over on `model`. Without it the activation fails, and what it was of is told (D104).
+    pub fallback_to_native: bool,
+    /// How long the agent is left alone after it failed, so an outage does not slow every
+    /// activation: doubled with each failure in a row, up to an hour; 0 tries it every time.
+    pub fallback_cooldown_seconds: u64,
+    /// The agent's own model, as it names it; what it chooses itself without one. Never `model`,
+    /// which is NyPi's.
+    pub acp_model: Option<String>,
+    /// `provider/id` of NyPi's own loop, which is the fallback too; the worker's model without one.
     pub model: Option<String>,
     pub thinking: String,
     /// Activations that may wait; past this, the newest idle-time one is dropped.
@@ -340,10 +354,27 @@ pub struct PrincipalSettings {
 impl Default for PrincipalSettings {
     fn default() -> Self {
         PrincipalSettings {
+            runner: WorkerRunner::Acp("agy".into()),
+            fallback_to_native: true,
+            fallback_cooldown_seconds: 300,
+            acp_model: None,
             model: None,
             thinking: "high".into(),
             max_activations_queued: 32,
             enforce_disposition: ReviewMode::Auto,
+        }
+    }
+}
+
+impl PrincipalSettings {
+    /// The ACP agent the Principal runs on, None for NyPi's own loop. `auto` is what tasks run on
+    /// by default, and `agy` when that is left open too.
+    pub fn runner_for(&self, tasks: &TaskSettings) -> Option<String> {
+        let runner = if self.runner.is_auto() { &tasks.default_runner } else { &self.runner };
+        match runner {
+            WorkerRunner::Native => None,
+            WorkerRunner::Acp(agent) => Some(agent.clone()),
+            WorkerRunner::Auto => Some("agy".into()),
         }
     }
 }

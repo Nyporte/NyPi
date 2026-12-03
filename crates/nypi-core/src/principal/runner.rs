@@ -20,6 +20,8 @@ use crate::pulse::PulseId;
 use crate::retry::{Next, RetryNotice, RetryState};
 use crate::schedule::ScheduleStore;
 
+use super::acp::End;
+use super::fallback::{Engine, drop_unfinished};
 use super::*;
 
 /// Something that woke the Principal, not taken up yet.
@@ -51,6 +53,12 @@ pub(super) struct Activation {
     /// How its model calls were spent, for the journal (decision D107).
     pub(super) spent: Spent,
     pub(super) work: Arc<Mutex<Touched>>,
+    /// Its session in the ACP agent, while it has one: kept through a suspension.
+    pub(super) acp: Option<super::acp::AcpSession>,
+    /// NyPi's own loop has it, and keeps it.
+    pub(super) native: bool,
+    /// What joined it just before it was suspended, for when it comes back.
+    pub(super) joined: Vec<Message>,
 }
 
 /// An activation's model calls in sum: the model last used, the time its runs took, and the
@@ -175,7 +183,21 @@ impl Activation {
             cost: 0.0,
             spent: Spent::default(),
             work,
+            acp: None,
+            native: false,
+            joined: Vec::new(),
         }
+    }
+
+    /// What the board shows of its run on `model`.
+    fn flight(&self, model: String) -> crate::flight::FlightMeta {
+        let mut flight = crate::flight::FlightMeta::new(crate::flight::Plane::Principal, self.id.clone());
+        flight.origin = format!("{} · {}", self.priority.label(), self.topic);
+        flight.origin_kind = crate::flight::FlightOrigin::Activation;
+        flight.model = model;
+        flight.activation_id = Some(self.id.clone());
+        flight.trace_id = Some(self.trace_id.clone());
+        flight
     }
 
     pub(super) fn view(&self) -> ActivationView {
@@ -205,6 +227,10 @@ pub(super) struct Runner {
     /// Activations held back: settlements of `batch_unless_failed` tasks waiting for their
     /// siblings, and reviews that failed waiting to run again.
     pub(super) held: Vec<Held>,
+    /// The ACP agent kept running between activations, and how it has been doing.
+    pub(super) warm: Option<super::acp::WarmAgent>,
+    pub(super) standing: Arc<Mutex<super::fallback::Standing>>,
+    pub(super) unmet_said: super::fallback::Said,
 }
 
 impl Runner {
@@ -707,7 +733,9 @@ impl Runner {
             self.logs.event(&activation.id, &ActivationEvent::Resumed { at: now(), delta_summary: delta.clone() });
             self.index(&activation, "resumed", "");
             // The fourth ring goes on, with what changed while it waited (decision D88).
-            vec![Message::user_text(prompts_book.render("principal-resume", &[("delta", &delta)]))]
+            let mut prompts = std::mem::take(&mut activation.joined);
+            prompts.push(Message::user_text(prompts_book.render("principal-resume", &[("delta", &delta)])));
+            prompts
         } else {
             self.logs.event(&activation.id, &ActivationEvent::Started { at: now() });
             self.index(&activation, "started", "");
@@ -723,18 +751,55 @@ impl Runner {
         self.publish(Some(&activation));
         let mut suspended_by: Option<String> = None;
         let mut nudged = false;
-        // One reporter for the whole activation, so the board keeps all it wrote (decision D101).
-        let mut flight = crate::flight::FlightMeta::new(crate::flight::Plane::Principal, activation.id.clone());
-        flight.origin = format!("{} · {}", activation.priority.label(), activation.topic);
-        flight.origin_kind = crate::flight::FlightOrigin::Activation;
-        flight.model = agent.config.model.id.clone();
-        flight.activation_id = Some(activation.id.clone());
-        flight.trace_id = Some(activation.trace_id.clone());
-        let mut plane = crate::board_link::PlaneReporter::new(self.parts.board.as_deref(), flight.clone());
+        let handle = agent.handle();
+        // What it runs on, and what a fallback starts over from: the transcript and the step count
+        // as they are now, and what it is asked from here on (the nudge is not).
+        let mut engine = self.engine(&mut activation, &mut agent);
+        let (kept, kept_steps) = (agent.messages.len(), activation.steps.load(Ordering::SeqCst));
+        let mut asked = prompts.clone();
+        // One reporter for the whole activation, so the board keeps all it wrote (decision D101);
+        // another when NyPi's own loop takes it over, so a failed attempt is off the board.
+        let mut reporter: Option<crate::board_link::PlaneReporter> = None;
         // A reply that failed with a transient error is asked for again, as chat and the worker
         // do (decision D104), instead of ending the activation.
         let retry = RetryState::default();
         loop {
+            if let Engine::Acp(acp) = &engine
+                && activation.acp.is_none()
+            {
+                let opened = self.open_session(&acp.plan, &activation, waking, open, &mut suspended_by, &handle).await;
+                match opened {
+                    Some(Ok(session)) => activation.acp = Some(session),
+                    // Suspended before it began: what it is asked waits with it.
+                    None => {
+                        prompts.extend(handle.steering.take_all());
+                        agent.messages.append(&mut prompts);
+                        break;
+                    }
+                    Some(Err(error)) => {
+                        self.agent_failed(acp, &activation, &agent.config.model.reference(), &error);
+                        if !acp.fallback {
+                            prompts.extend(handle.steering.take_all());
+                            agent.messages.append(&mut prompts);
+                            agent.messages.push(Message::Assistant(failed_reply(&acp.plan.agent, error)));
+                            break;
+                        }
+                        self.go_native(&mut activation, &mut agent);
+                        engine = Engine::Native;
+                    }
+                }
+            }
+            let plane = match reporter.take() {
+                Some(plane) => plane,
+                None => {
+                    let (shown, reference) = match &activation.acp {
+                        Some(session) => (session.reference(), session.reference()),
+                        None => (agent.config.model.id.clone(), agent.config.model.reference()),
+                    };
+                    self.standing.lock().unwrap().on = reference;
+                    crate::board_link::PlaneReporter::new(self.parts.board.as_deref(), activation.flight(shown))
+                }
+            };
             let (tx, events) = mpsc::unbounded_channel::<AgentEvent>();
             let logger = tokio::spawn(log_steps(
                 self.logs.clone(),
@@ -744,15 +809,33 @@ impl Runner {
                 events,
                 plane,
             ));
-            let handle = agent.handle();
             let run_began = std::time::Instant::now();
             let scope = nypi_agent::RunScope { cancel: handle.begin_scope(), focus: None };
-            let added = {
-                let run = agent.prompt(std::mem::take(&mut prompts), &scope, &tx);
+            // Its session is out of it while a turn runs, since a wake looks at the activation.
+            let mut session = activation.acp.take();
+            if session.is_some() {
+                // What joined while the session was opened goes with it. NyPi's own loop takes it
+                // from the queue itself.
+                let joined = handle.steering.take_all();
+                asked.extend(joined.iter().cloned());
+                prompts.extend(joined);
+            }
+            let wire = session.as_ref().map(|session| self.wire(session, &agent, &prompts)).unwrap_or_default();
+            let (added, ended) = {
+                let prompts = std::mem::take(&mut prompts);
+                let run = async {
+                    match session.as_mut() {
+                        Some(session) => {
+                            let ended = session.prompt(&mut agent, prompts, wire, &scope, &tx).await;
+                            (ended.added, Some((ended.end, ended.terminated)))
+                        }
+                        None => (agent.prompt(prompts, &scope, &tx).await, None),
+                    }
+                };
                 tokio::pin!(run);
                 loop {
                     tokio::select! {
-                        added = &mut run => break added,
+                        ran = &mut run => break ran,
                         wake = waking.recv(), if *open => match wake {
                             Some(wake) => self.on_wake(&activation, wake, &mut suspended_by, &handle),
                             None => *open = false,
@@ -760,11 +843,9 @@ impl Runner {
                     }
                 }
             };
+            activation.acp = session;
             drop(tx);
-            plane = match logger.await {
-                Ok(plane) => plane,
-                Err(_) => crate::board_link::PlaneReporter::new(None, flight.clone()),
-            };
+            reporter = logger.await.ok();
             activation.spent.run_ms += u64::try_from(run_began.elapsed().as_millis()).unwrap_or(u64::MAX);
             for message in &added {
                 if let Message::Assistant(reply) = message {
@@ -780,7 +861,73 @@ impl Runner {
                     }
                 }
             }
-            if suspended_by.is_none() {
+            if let (Some((end, terminated)), Engine::Acp(acp)) = (ended, &engine) {
+                // A turn that only fell silent left what woke it undone: the agent did not work.
+                let silent = !added.iter().any(|message| match message {
+                    Message::Assistant(reply) => !reply.tool_calls().is_empty() || !reply.text().trim().is_empty(),
+                    _ => false,
+                });
+                let disposed = activation.work.lock().unwrap().disposed();
+                let failed = match &end {
+                    End::Failed(error) => Some(error.clone()),
+                    End::Done if silent && !disposed && activation.trigger.needs_disposition() => {
+                        Some(format!("{} ended its turn without a word", acp.plan.agent))
+                    }
+                    End::Done | End::Stopped => None,
+                };
+                let joined = !handle.steering.is_empty();
+                if let Some(error) = failed {
+                    activation.acp = None;
+                    self.agent_failed(acp, &activation, &agent.config.model.reference(), &error);
+                    if terminated && !joined {
+                        // Its last call had ended the activation: what failed is only the goodbye.
+                        suspended_by = None;
+                        drop_unfinished(&mut agent.messages);
+                        break;
+                    }
+                    if !acp.fallback {
+                        // Failed for good, a user's signal meanwhile or not: there is no session to
+                        // come back to, and the user's activation is next either way.
+                        suspended_by = None;
+                        agent.messages.extend(handle.steering.take_all());
+                        agent.messages.push(Message::Assistant(failed_reply(&acp.plan.agent, error)));
+                        break;
+                    }
+                    if suspended_by.is_some() {
+                        // It goes on in NyPi's own loop when it comes back.
+                        activation.joined = handle.steering.take_all();
+                        self.go_native(&mut activation, &mut agent);
+                        break;
+                    }
+                    if let Some(mut plane) = reporter.take() {
+                        plane.cancel();
+                    }
+                    if disposed {
+                        // What it did stands: NyPi's own loop goes on from there.
+                        let why = one_line(&error, 300);
+                        let prompts_book = crate::prompt_book::PromptBook::new(&self.parts.paths);
+                        prompts = vec![Message::user_text(prompts_book.render("principal-handover", &[("why", &why)]))];
+                    } else {
+                        // It changed nothing: the activation runs from the start, with all it was asked.
+                        agent.messages.truncate(kept);
+                        activation.steps.store(kept_steps, Ordering::SeqCst);
+                        nudged = false;
+                        prompts = std::mem::take(&mut asked);
+                    }
+                    self.go_native(&mut activation, &mut agent);
+                    engine = Engine::Native;
+                    self.publish(Some(&activation));
+                    continue;
+                }
+                if matches!(end, End::Done) {
+                    self.agent_worked(&acp.plan.agent);
+                }
+                if terminated && suspended_by.is_some() {
+                    // Already disposed of when the user's signal came: it ends, and theirs is next.
+                    suspended_by = None;
+                }
+                drop_unfinished(&mut agent.messages);
+            } else if suspended_by.is_none() {
                 let id = activation.id.clone();
                 let notify = |notice| self.retry_notice(&id, notice);
                 if let Next::Retry { delay_ms } = retry.after_run(&self.parts.retry, &added, notify) {
@@ -798,7 +945,10 @@ impl Runner {
             }
             // What joined too late for the run goes on in the same activation.
             let left = handle.steering.take_all();
-            if suspended_by.is_none() && !left.is_empty() {
+            if suspended_by.is_some() {
+                activation.joined = left;
+            } else if !left.is_empty() {
+                asked.extend(left.iter().cloned());
                 prompts = left;
                 continue;
             }
@@ -830,10 +980,15 @@ impl Runner {
         activation.messages = std::mem::take(&mut agent.messages);
         self.agent = Some(agent);
         *self.current.lock().unwrap() = None;
-        match suspended_by {
+        if suspended_by.is_none() {
+            // Over: its session in the agent is closed.
+            activation.acp = None;
+        }
+        match (&suspended_by, reporter.as_mut()) {
             // Set aside: what it wrote waits with it, and the user's activation takes the board.
-            Some(_) => plane.cancel(),
-            None => plane.finish(),
+            (Some(_), Some(plane)) => plane.cancel(),
+            (None, Some(plane)) => plane.finish(),
+            (_, None) => {}
         }
         match suspended_by {
             Some(by) => self.suspend(activation, by),
@@ -844,7 +999,7 @@ impl Runner {
 
     /// A wake that came while `activation` runs (or waits to retry): the user's suspends it, or
     /// joins it when it is theirs; anything else waits its turn.
-    fn on_wake(
+    pub(super) fn on_wake(
         &mut self,
         activation: &Activation,
         wake: Wake,
@@ -1188,6 +1343,14 @@ impl Runner {
             (self.parts.reviewed)(&settled, true, true, settled.round);
         }
     }
+}
+
+/// The reply of an agent that could not be reached at all, as the failed reply of a model is kept.
+fn failed_reply(agent: &str, error: String) -> nypi_ai::AssistantMessage {
+    let mut reply = nypi_ai::AssistantMessage::empty("acp", agent, agent);
+    reply.stop_reason = StopReason::Error;
+    reply.error_message = Some(error);
+    reply
 }
 
 /// The schedules that fire within `within` of `now`, soonest first, in a line each.

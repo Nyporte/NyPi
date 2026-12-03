@@ -317,6 +317,22 @@ pub const PROMPTS: &[PromptInfo] = &[
         placeholders: &["{{delta}}"],
     },
     PromptInfo {
+        name: "principal-acp-opening",
+        title: "Principal: opening on a coding agent",
+        reads: "The first message of an activation that runs on a coding agent: the charter, how to reach the \
+                Principal's tools and that no other may be used, and the activation itself.",
+        builtin: include_str!("../prompts/principal-acp-opening.md"),
+        placeholders: &["{{charter}}", "{{server}}", "{{request}}"],
+    },
+    PromptInfo {
+        name: "principal-handover",
+        title: "Principal: taking over from a coding agent",
+        reads: "Sent to NyPi's own model when a coding agent failed in the middle of an activation it had already \
+                acted on, with what was done above it.",
+        builtin: include_str!("../prompts/principal-handover.md"),
+        placeholders: &["{{why}}"],
+    },
+    PromptInfo {
         name: "webhook-filing",
         title: "Inbound webhook: filing task",
         reads: "Task prompt created when external material arrives on the inbound webhook channel.",

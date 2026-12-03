@@ -471,6 +471,7 @@ fn health(sources: &Sources, hours: i64) -> String {
     let unseen = crate::outbox::Outbox::new(sources.paths.outbox()).open().len();
     let _ = write!(text, "\n\nNotices not yet seen by the user: {unseen}");
     if let Ok(settings) = crate::config::Settings::load(&sources.paths, &sources.cwd) {
+        let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
         let (passes, tokens) = crate::dmn::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
         let dmn = &settings.dmn;
         let _ = write!(
@@ -619,6 +620,21 @@ fn config(sources: &Sources) -> String {
         text,
         "\n\n## Work\nActive schedules: {schedules}\nTasks go to: {}",
         runner.as_str().map(str::to_string).unwrap_or_else(|| runner.to_string())
+    );
+    let principal = &settings.principal;
+    let goes_to = principal.runner_for(&settings.tasks).unwrap_or_else(|| "NyPi's own loop".into());
+    let _ = write!(
+        text,
+        "\nThe Principal runs on: {goes_to} (principal.runner {}){}; when it fails: {}",
+        principal.runner.name(),
+        principal.acp_model.as_deref().map(|model| format!(", its model {model}")).unwrap_or_default(),
+        match principal.fallback_to_native {
+            true => format!(
+                "NyPi's own loop takes over on principal.model, and the agent is left alone for {} s or longer",
+                principal.fallback_cooldown_seconds
+            ),
+            false => "the activation fails (principal.fallbackToNative is off)".into(),
+        }
     );
     text
 }

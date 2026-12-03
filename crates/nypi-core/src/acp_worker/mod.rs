@@ -45,11 +45,8 @@ mod translate;
 
 pub use check::{CheckLine, check};
 pub use launch::{LaunchInputs, launch, resolve_binary};
-pub(crate) use translate::ARGUMENTS_DETAIL;
-use translate::{
-    AcpTurn, ToolRun, Translate, arguments_of, chunk_text, finish_failed, locations_of, output_text, summary_of,
-    tool_name, usage_of,
-};
+pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, usage_of};
+use translate::{ToolRun, arguments_of, finish_failed, locations_of, output_text, summary_of, tool_name};
 
 /// The protocol version spoken.
 pub const PROTOCOL_VERSION: u64 = 1;

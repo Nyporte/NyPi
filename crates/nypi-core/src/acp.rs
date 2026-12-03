@@ -188,8 +188,18 @@ impl AcpClient {
     /// Begin speaking over `connection`; what the other side sends of its own arrives on the
     /// returned receiver, which closes when the connection ends.
     pub fn start(connection: AcpConnection) -> (AcpClient, mpsc::UnboundedReceiver<Incoming>) {
-        let AcpConnection { incoming: mut lines, outgoing, mcp_servers: _, behind } = connection;
         let (incoming, receiver) = mpsc::unbounded_channel();
+        let client = AcpClient::start_with(connection, move |message| {
+            let _ = incoming.send(message);
+        });
+        (client, receiver)
+    }
+
+    /// The same, with what the other side sends of its own given to `take` as it is read, before
+    /// anything after it: a session's updates are where they belong when its prompt is answered.
+    /// `take` must not wait, and goes with the connection.
+    pub fn start_with(connection: AcpConnection, mut take: impl FnMut(Incoming) + Send + 'static) -> AcpClient {
+        let AcpConnection { incoming: mut lines, outgoing, mcp_servers: _, behind } = connection;
         let shared = Arc::new(Shared {
             waiting: Mutex::default(),
             closed: AtomicBool::new(false),
@@ -202,7 +212,7 @@ impl AcpClient {
                 match lines.recv().await {
                     Some(AcpIncoming::Line(line)) => {
                         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-                        dispatch(message, &reader.waiting, &incoming);
+                        dispatch(message, &reader.waiting, &mut take);
                     }
                     Some(AcpIncoming::Closed { reason, stderr_tail }) => break closed(reason, stderr_tail),
                     None => break closed(None, None),
@@ -216,9 +226,7 @@ impl AcpClient {
             }
             reader.let_go();
         });
-        let client =
-            AcpClient { out: outgoing, next: AtomicU64::new(1), shared, _reading: AbortOnDropHandle::new(reading) };
-        (client, receiver)
+        AcpClient { out: outgoing, next: AtomicU64::new(1), shared, _reading: AbortOnDropHandle::new(reading) }
     }
 
     /// Send a request and wait for its result, or for the error it got.
@@ -233,6 +241,12 @@ impl AcpClient {
             return Err(self.shared.ended());
         }
         answer.await.unwrap_or_else(|_| Err(self.shared.ended()))
+    }
+
+    /// Send a request whose answer nobody needs (`session/close` of a session let go).
+    pub fn request_unheard(&self, method: &str, params: Value) {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let _ = self.out.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string());
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -261,17 +275,17 @@ impl Drop for AcpClient {
     }
 }
 
-fn dispatch(message: Value, waiting: &Waiting, incoming: &mpsc::UnboundedSender<Incoming>) {
+fn dispatch(message: Value, waiting: &Waiting, take: &mut impl FnMut(Incoming)) {
     let method = message.get("method").and_then(Value::as_str).map(str::to_string);
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
     match (method, id) {
         (Some(method), Some(id)) => {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            let _ = incoming.send(Incoming::Request { id, method, params });
+            take(Incoming::Request { id, method, params });
         }
         (Some(method), None) => {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            let _ = incoming.send(Incoming::Notification { method, params });
+            take(Incoming::Notification { method, params });
         }
         (None, Some(id)) => {
             let Some(id) = id.as_u64() else { return };

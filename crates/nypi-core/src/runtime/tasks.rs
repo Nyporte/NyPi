@@ -6,6 +6,22 @@ use super::*;
 use std::sync::Arc;
 
 impl Runtime {
+    /// Whether it was made with a scripted model: it never starts a real agent.
+    pub(crate) fn is_scripted(&self) -> bool {
+        self.made_from.stream_fn.is_some() || self.model().api == nypi_ai::Api::Faux
+    }
+
+    /// The connection given for the Principal's own agent (the tests).
+    pub(crate) fn principal_acp(&self) -> Option<crate::acp::AcpConnector> {
+        self.made_from.principal_acp.clone()
+    }
+
+    /// How this computer starts coding agents: by its own settings, unless another host was given.
+    pub(crate) fn harness_host(&self) -> Arc<dyn nypi_node::HarnessHost> {
+        let given = self.made_from.harness_host.clone();
+        given.unwrap_or_else(|| Arc::new(crate::device::LocalHarnessHost::new(self.paths.clone())))
+    }
+
     /// Run this runtime's turns in the ACP agent `name` from now on (decisions D109, D110), and
     /// return it, not yet started. The agent runs on the node of the device `focus` is on (this
     /// computer's own, or another's), started there by that device's own settings, in the folder

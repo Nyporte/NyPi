@@ -1,0 +1,961 @@
+//! The Principal's activations on an ACP agent, against an agent played in memory, with scripted
+//! models behind it: no program is started, nothing leaves the loopback, no tokens are paid. The
+//! played agent speaks as agy does: one connection with many sessions, MCP calls over HTTP that it
+//! then reports without their output. An activation acts through its own tools alone; the user's
+//! signal runs in a session of its own while the stopped one waits; and an agent that fails at any
+//! point leaves the activation to NyPi's own loop with nothing lost and nothing done twice.
+
+use std::future::Future;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
+use nypi_ai::{Context, Message, text_of};
+use nypi_core::acp::{AcpConnection, AcpConnector, AcpLaunch};
+use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
+use nypi_core::config::{Paths, Settings};
+use nypi_core::inspector::{Alert, AlertLevel, Approval, Inspector};
+use nypi_core::principal::{ActivationEvent, Decision, DecisionJournal, Trigger, read_activation};
+use nypi_core::read_model::{ReadCache, activations};
+use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
+use nypi_node::AcpIncoming;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+type Ends = Result<&'static str, &'static str>;
+
+/// What the played agent was sent.
+#[derive(Default)]
+struct Log {
+    launches: Vec<AcpLaunch>,
+    /// The `session/new` requests answered, refused ones included.
+    opened: usize,
+    prompts: Vec<(String, String)>,
+    cancelled: Vec<String>,
+    closed: Vec<String>,
+    configured: Vec<Value>,
+    answers: Vec<Value>,
+}
+
+#[derive(Clone)]
+struct Agent {
+    log: Arc<Mutex<Log>>,
+    plays: Arc<dyn Fn(Prompt) -> BoxFuture<'static, Ends> + Send + Sync>,
+    /// `session/new` is refused while this is set.
+    signed_out: Arc<AtomicBool>,
+    /// What each connection says; null is the end of its program.
+    connections: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
+    /// The program ends once it has answered this many prompts.
+    ends_after: Option<usize>,
+}
+
+type PendingAnswers = Arc<Mutex<Vec<(String, oneshot::Sender<Value>)>>>;
+
+/// One prompt of the played agent.
+#[derive(Clone)]
+struct Prompt {
+    /// Which session: `s1`, `s2`, in the order they were opened.
+    session: String,
+    text: String,
+    /// The MCP server its session was given.
+    server: Value,
+    out: mpsc::UnboundedSender<Value>,
+    waiting: PendingAnswers,
+    stop: CancellationToken,
+    log: Arc<Mutex<Log>>,
+}
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn fresh(prefix: &str) -> String {
+    format!("{prefix}-{}", NEXT.fetch_add(1, Ordering::SeqCst))
+}
+
+impl Prompt {
+    fn update(&self, update: Value) {
+        let params = json!({ "sessionId": self.session, "update": update });
+        let _ = self.out.send(json!({ "jsonrpc": "2.0", "method": "session/update", "params": params }));
+    }
+
+    fn say(&self, text: &str) {
+        self.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }));
+    }
+
+    fn think(&self, text: &str) {
+        self.update(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": text } }));
+    }
+
+    /// Ask to run `call`; the outcome of the answer.
+    async fn ask(&self, call: Value) -> Value {
+        let key = fresh("q");
+        let (sender, answer) = oneshot::channel();
+        self.waiting.lock().unwrap().push((key.clone(), sender));
+        let options = json!([
+            { "optionId": "always", "kind": "allow_always" },
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "deny", "kind": "reject_once" },
+        ]);
+        let params = json!({ "sessionId": self.session, "toolCall": call, "options": options });
+        let request = json!({ "jsonrpc": "2.0", "id": key, "method": "session/request_permission", "params": params });
+        self.out.send(request).unwrap();
+        let outcome = answer.await.unwrap_or(Value::Null)["outcome"].clone();
+        self.log.lock().unwrap().answers.push(outcome.clone());
+        outcome
+    }
+
+    /// Call one of the session's MCP tools as agy does: announced under a prefixed name, asked
+    /// about, sent over HTTP with a `toolSummary` of its own, and reported without its output.
+    async fn call(&self, tool: &str, arguments: Value) -> (String, bool) {
+        let id = fresh("call");
+        let name = format!("mcp_{}_{tool}", self.server["name"].as_str().unwrap());
+        let call = json!({ "toolCallId": id, "name": name, "kind": "other", "title": tool, "status": "in_progress" });
+        let mut announced = call.clone();
+        announced["sessionUpdate"] = json!("tool_call");
+        self.update(announced);
+        assert_eq!(self.ask(call).await["optionId"], "allow", "{tool}");
+        let mut arguments = arguments;
+        arguments["toolSummary"] = json!("what this call is for");
+        let answer = self.mcp("tools/call", json!({ "name": tool, "arguments": arguments })).await;
+        self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed" }));
+        let result = &answer["result"];
+        (result["content"][0]["text"].as_str().unwrap_or_default().to_string(), result["isError"] == true)
+    }
+
+    async fn mcp(&self, method: &str, params: Value) -> Value {
+        let bearer = self.server["headers"][0]["value"].as_str().unwrap().to_string();
+        post(&self.server, &bearer, json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })).await.1
+    }
+
+    /// Wait to be cancelled.
+    async fn held(&self) -> Ends {
+        tokio::time::timeout(Duration::from_secs(20), self.stop.cancelled()).await.expect("cancelled in time");
+        Ok("cancelled")
+    }
+}
+
+/// One JSON-RPC request to a session's MCP server; the status line and the body.
+async fn post(server: &Value, bearer: &str, body: Value) -> (String, Value) {
+    let address = server["url"].as_str().unwrap().trim_start_matches("http://").split('/').next().unwrap().to_string();
+    let Ok(mut stream) = tokio::net::TcpStream::connect(address).await else { return Default::default() };
+    let body = body.to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {bearer}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer).await;
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or_default();
+    (head.lines().next().unwrap_or_default().into(), serde_json::from_str(body).unwrap_or_default())
+}
+
+impl Agent {
+    fn new<F: Future<Output = Ends> + Send + 'static>(plays: impl Fn(Prompt) -> F + Send + Sync + 'static) -> Agent {
+        Agent {
+            log: Arc::default(),
+            plays: Arc::new(move |prompt| Box::pin(plays(prompt))),
+            signed_out: Arc::default(),
+            connections: Arc::default(),
+            ends_after: None,
+        }
+    }
+
+    fn connector(&self) -> AcpConnector {
+        let agent = self.clone();
+        Arc::new(move |launch: AcpLaunch| {
+            let agent = agent.clone();
+            Box::pin(async move {
+                agent.log.lock().unwrap().launches.push(launch);
+                let (say, incoming) = mpsc::unbounded_channel();
+                let (outgoing, heard) = mpsc::unbounded_channel();
+                tokio::spawn(agent.serve(heard, say));
+                Ok(AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind: Box::new(()) })
+            })
+        })
+    }
+
+    async fn serve(self, mut lines: mpsc::UnboundedReceiver<String>, say: mpsc::UnboundedSender<AcpIncoming>) {
+        let (out, mut said) = mpsc::unbounded_channel::<Value>();
+        self.connections.lock().unwrap().push(out.clone());
+        tokio::spawn(async move {
+            while let Some(line) = said.recv().await {
+                if line.is_null() {
+                    let _ = say.send(AcpIncoming::Closed { reason: Some("it crashed".into()), stderr_tail: None });
+                    return;
+                }
+                let _ = say.send(AcpIncoming::Line(line.to_string()));
+            }
+        });
+        let waiting: PendingAnswers = Arc::default();
+        // By session: its MCP server, and what stops its prompt.
+        let mut sessions: std::collections::HashMap<String, (Value, CancellationToken)> = Default::default();
+        while let Some(line) = lines.recv().await {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            let (id, params) = (message["id"].clone(), &message["params"]);
+            let answer = |result: Value| {
+                let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            };
+            let session = params["sessionId"].as_str().unwrap_or_default().to_string();
+            match message["method"].as_str() {
+                Some("initialize") => answer(json!({ "protocolVersion": 1 })),
+                Some("session/new") => {
+                    let n = {
+                        let mut log = self.log.lock().unwrap();
+                        log.opened += 1;
+                        log.opened
+                    };
+                    if self.signed_out.load(Ordering::SeqCst) {
+                        let error = json!({ "code": -32000, "message": "not signed in" });
+                        out.send(json!({ "jsonrpc": "2.0", "id": id, "error": error })).unwrap();
+                        continue;
+                    }
+                    let name = format!("s{n}");
+                    sessions.insert(name.clone(), (params["mcpServers"][0].clone(), CancellationToken::new()));
+                    answer(json!({
+                        "sessionId": name,
+                        "models": { "currentModelId": "played-pro" },
+                        "configOptions": [
+                            { "id": "model", "category": "model", "currentValue": "played-pro",
+                              "options": [{ "value": "played-pro" }, { "value": "played-flash" }] },
+                            { "id": "effort", "category": "thought_level", "currentValue": "medium",
+                              "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }] },
+                        ],
+                    }));
+                }
+                Some("session/set_config_option") => {
+                    self.log.lock().unwrap().configured.push(params.clone());
+                    answer(json!({}));
+                }
+                Some("session/prompt") => {
+                    let text = params["prompt"][0]["text"].as_str().unwrap().to_string();
+                    let asked = {
+                        let mut log = self.log.lock().unwrap();
+                        log.prompts.push((session.clone(), text.clone()));
+                        log.prompts.len()
+                    };
+                    let ends = self.ends_after == Some(asked);
+                    let entry = sessions.get_mut(&session).expect("an open session");
+                    entry.1 = CancellationToken::new();
+                    let prompt = Prompt {
+                        session,
+                        text,
+                        server: entry.0.clone(),
+                        out: out.clone(),
+                        waiting: waiting.clone(),
+                        stop: entry.1.clone(),
+                        log: self.log.clone(),
+                    };
+                    let (playing, out) = ((self.plays)(prompt), out.clone());
+                    tokio::spawn(async move {
+                        let ended = match playing.await {
+                            Ok(stop) => json!({ "jsonrpc": "2.0", "id": id, "result": {
+                                "stopReason": stop,
+                                "usage": { "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 300 },
+                            }}),
+                            Err(error) => {
+                                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error } })
+                            }
+                        };
+                        let _ = out.send(ended);
+                        if ends {
+                            let _ = out.send(Value::Null);
+                        }
+                    });
+                }
+                Some("session/cancel") => {
+                    self.log.lock().unwrap().cancelled.push(session.clone());
+                    if let Some((_, stop)) = sessions.get(&session) {
+                        stop.cancel();
+                    }
+                }
+                Some("session/close") => {
+                    self.log.lock().unwrap().closed.push(session.clone());
+                    sessions.remove(&session);
+                    answer(json!({}));
+                }
+                Some(other) => panic!("the agent is not asked {other}"),
+                None => {
+                    let mut waiting = waiting.lock().unwrap();
+                    if let Some(at) = waiting.iter().position(|(key, _)| id == key.as_str()) {
+                        let _ = waiting.swap_remove(at).1.send(message["result"].clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn log<T>(&self, read: impl FnOnce(&Log) -> T) -> T {
+        read(&self.log.lock().unwrap())
+    }
+}
+
+/// A conversation whose Principal runs on `agent`, with a scripted model as NyPi's own.
+struct Planes {
+    home: tempfile::TempDir,
+    _work: tempfile::TempDir,
+    chat: ChatHandle,
+    inspector: Arc<Inspector>,
+    _events: mpsc::UnboundedReceiver<ModuleEvent>,
+}
+
+impl Planes {
+    fn start(agent: Option<&Agent>, native: &FauxProvider, principal: Value) -> Planes {
+        Planes::start_with(agent, native, principal, |_| ())
+    }
+
+    fn start_with(
+        agent: Option<&Agent>,
+        native: &FauxProvider,
+        principal: Value,
+        with: impl FnOnce(&Runtime),
+    ) -> Planes {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_settings(home.path(), &principal);
+        let mut runtime = Runtime::new(RuntimeOptions {
+            cwd: work.path().to_path_buf(),
+            paths: Some(Paths { home: home.path().to_path_buf() }),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(faux_model()),
+            stream_fn: Some(FauxProvider::answering(|_| Some(FauxResponse::text("Done: looked."))).stream_fn()),
+            principal_acp: agent.map(Agent::connector),
+            session: SessionMode::Ephemeral,
+            ..Default::default()
+        })
+        .unwrap();
+        runtime.set_channel("test");
+        with(&runtime);
+        let inspector = runtime.inspector();
+        let options = ChatOptions {
+            model: Some("faux/faux-1".into()),
+            stream_fn: Some(FauxProvider::answering(|_| Some(FauxResponse::text("Told."))).stream_fn()),
+            principal_stream_fn: Some(native.stream_fn()),
+            reads: None,
+        };
+        let (chat, events) = chat::start(runtime, options).unwrap();
+        Planes { home, _work: work, chat, inspector, _events: events }
+    }
+
+    fn paths(&self) -> Paths {
+        Paths { home: self.home.path().to_path_buf() }
+    }
+
+    fn asks(&self, topic: &str) -> String {
+        self.chat.principal().wake(signal(topic))
+    }
+
+    fn fires(&self, text: &str) -> String {
+        let trigger = Trigger::SchedulePrompt { schedule: "s-1".into(), text: text.into(), goal: None, focus: None };
+        self.chat.principal().wake(trigger)
+    }
+
+    /// The decision of activation `id`, once it ended.
+    async fn decided(&self, id: &str) -> Decision {
+        let find = || DecisionJournal::new(&self.paths()).load().into_iter().find(|d| d.activation_id == id);
+        until("the decision", || find().is_some()).await;
+        find().unwrap()
+    }
+
+    fn story(&self, id: &str) -> Vec<ActivationEvent> {
+        read_activation(&self.paths(), id)
+    }
+
+    /// The tools an activation's log says were called, in order.
+    fn tools(&self, id: &str) -> Vec<String> {
+        let tool = |event: ActivationEvent| match event {
+            ActivationEvent::ToolResult { tool, .. } => Some(tool),
+            _ => None,
+        };
+        self.story(id).into_iter().filter_map(tool).collect()
+    }
+
+    fn alerts(&self, level: AlertLevel) -> Vec<Alert> {
+        self.inspector.recent_alerts(20).into_iter().filter(|alert| alert.level == level).collect()
+    }
+
+    fn runner(&self) -> String {
+        let settings = Settings::load(&self.paths(), self.home.path()).unwrap();
+        self.chat.principal().describe_runner(&settings)
+    }
+}
+
+fn write_settings(home: &Path, principal: &Value) {
+    let settings = json!({ "sandbox": "off", "principal": principal });
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+}
+
+fn signal(topic: &str) -> Trigger {
+    Trigger::user_signal(topic, "normal", format!("User: {topic}"), String::new(), None)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what} never happened");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A native Principal that must not be asked anything.
+fn never() -> FauxProvider {
+    FauxProvider::answering(|_| Some(FauxResponse::text("The native Principal was asked.")))
+}
+
+fn native() -> FauxProvider {
+    FauxProvider::answering(|ctx| {
+        Some(match ctx.messages.last() {
+            Some(Message::User(_)) => FauxResponse::tool_call("n1", "conclude_activation", noted("the native way")),
+            _ => FauxResponse::text("Concluded."),
+        })
+    })
+}
+
+fn noted(reason: &str) -> Value {
+    json!({ "disposition": "noted_only", "reason": reason })
+}
+
+fn told(headline: &str) -> Value {
+    json!({ "kind": "result", "headline": headline, "must_convey": ["It is fine."], "done": true })
+}
+
+fn a_task() -> Value {
+    json!({ "instruction": "Look at the backup.", "workspace": false, "review_policy": "direct" })
+}
+
+fn users(ctx: &Context) -> Vec<String> {
+    let text = |message: &Message| match message {
+        Message::User(user) => Some(text_of(&user.content)),
+        _ => None,
+    };
+    ctx.messages.iter().filter_map(text).collect()
+}
+
+/// Everything an activation does on the agent is NyPi's: the steps, the stimulus, the attribution,
+/// and the model are recorded under the tools' own names, and the session is closed at its end.
+#[tokio::test]
+async fn an_activation_runs_on_the_agent_through_the_principals_tools() {
+    let listed: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let agent = Agent::new({
+        let listed = listed.clone();
+        move |prompt: Prompt| {
+            let listed = listed.clone();
+            async move {
+                // A caller without the token is refused.
+                let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+                assert!(post(&prompt.server, "Bearer 00", list).await.0.contains("401"));
+                let tools = prompt.mcp("tools/list", json!({})).await["result"]["tools"].clone();
+                *listed.lock().unwrap() = tools.as_array().unwrap().clone();
+                prompt.think("What is asked? ");
+                prompt.say("Let me set that up.");
+                let goal = json!({ "action": "add", "text": "Renew the passport", "term": "short" });
+                let (text, failed) = prompt.call("goals", goal).await;
+                assert!(!failed, "{text}");
+                let (text, failed) = prompt.call("start_task", a_task()).await;
+                assert!(!failed, "{text}");
+                // An error is a result the agent reads.
+                let (text, failed) = prompt.call("conclude_activation", json!({ "disposition": "gone" })).await;
+                assert!(failed, "{text}");
+                let (text, failed) = prompt.call("stimulate_chat", told("The passport is under way")).await;
+                assert!(!failed, "{text}");
+                prompt.say("Told the user.");
+                Ok("end_turn")
+            }
+        }
+    });
+    let native = never();
+    let planes = Planes::start(Some(&agent), &native, json!({ "acpModel": "played-flash", "thinking": "high" }));
+    let id = planes.asks("Renew my passport");
+    let decision = planes.decided(&id).await;
+    assert!(native.requests().is_empty(), "no API call was made");
+
+    let names: Vec<String> =
+        listed.lock().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+    for tool in [
+        "stimulate_chat",
+        "start_task",
+        "steer_task",
+        "cancel_task",
+        "task_status",
+        "continue_task",
+        "inspect_task_evidence",
+        "conclude_activation",
+        "goals",
+        "memory",
+        "asset_manage",
+        "schedule",
+        "vault_read",
+    ] {
+        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
+    }
+    assert!(!names.iter().any(|name| ["bash", "write", "read", "http_request"].contains(&name.as_str())), "{names:?}");
+
+    assert_eq!(planes.tools(&id), ["goals", "start_task", "conclude_activation", "stimulate_chat"]);
+    let story = planes.story(&id);
+    assert!(story.iter().any(|event| matches!(event, ActivationEvent::StimulatedChat { stimulus, .. }
+        if stimulus.headline == "The passport is under way" && stimulus.activation == id)));
+    let arguments = story.iter().find_map(|event| match event {
+        ActivationEvent::ToolResult { tool, arguments, .. } if tool == "start_task" => Some(arguments.clone()),
+        _ => None,
+    });
+    assert_eq!(arguments.unwrap(), a_task(), "without the agent's own toolSummary");
+
+    assert!(std::fs::read_to_string(planes.paths().goals()).unwrap().contains("Renew the passport"));
+    assert_eq!(decision.goals_touched.len(), 1, "attributed to the activation");
+    assert!(decision.stimulated_chat && decision.disposition.contains("tasks_touched"), "{decision:?}");
+    assert_eq!(decision.summary, "Told the user.");
+    assert_eq!((decision.model.as_str(), decision.cost), ("agy/played-flash", 0.0));
+    assert_eq!((decision.input_tokens, decision.output_tokens, decision.cache_read_tokens), (100, 20, 300));
+    let act = activations::act(&ReadCache::default(), &planes.paths(), &id).unwrap();
+    assert!(act.started() && !act.error && act.model == "agy/played-flash", "{}", act.model);
+
+    until("the session closed", || agent.log(|log| log.closed == ["s1"])).await;
+    agent.log(|log| {
+        let prompt = &log.prompts[0].1;
+        // The charter, the rules of the tools, and the activation, once.
+        for part in ["You are the Principal", "<your_tools>", "<situational_radar>", "Renew my passport"] {
+            assert!(prompt.contains(part), "{part}");
+        }
+        let set: Vec<_> = log.configured.iter().map(|set| (set["configId"].clone(), set["value"].clone())).collect();
+        assert_eq!(set, [(json!("model"), json!("played-flash")), (json!("effort"), json!("high"))]);
+        // Where it runs is a folder of its own, not the user's project.
+        assert!(log.launches[0].cwd.file_name().unwrap().to_string_lossy().starts_with("nypi-principal-"));
+        assert_eq!(log.launches[0].program, "agy");
+        assert!(log.cancelled.is_empty());
+    });
+    assert!(planes.runner().starts_with("agy, no failure") && planes.runner().contains("agy/played-flash"));
+}
+
+/// One program serves every activation, each in a session of its own.
+#[tokio::test]
+async fn one_program_is_kept_and_each_activation_has_a_session_of_its_own() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("seen")).await;
+        Ok("end_turn")
+    });
+    let planes = Planes::start(Some(&agent), &never(), json!({}));
+    for topic in ["first", "second"] {
+        let id = planes.asks(topic);
+        assert_eq!(planes.decided(&id).await.disposition, "noted_only: seen");
+    }
+    until("both closed", || agent.log(|log| log.closed == ["s1", "s2"])).await;
+    agent.log(|log| {
+        assert_eq!(log.launches.len(), 1);
+        assert!(!log.prompts[1].1.contains("User: first"), "nothing of the first is in the second's request");
+    });
+    // It ended in between, unnoticed: started again, with no failure to speak of.
+    agent.connections.lock().unwrap()[0].send(Value::Null).unwrap();
+    let id = planes.asks("third");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: seen");
+    assert_eq!(agent.log(|log| log.launches.len()), 2);
+    assert!(planes.alerts(AlertLevel::Warning).is_empty());
+}
+
+/// More from the user while theirs runs is the next prompt of the same session.
+#[tokio::test]
+async fn what_the_user_adds_joins_the_session_that_runs() {
+    let hold = Arc::new(Notify::new());
+    let agent = Agent::new({
+        let hold = hold.clone();
+        move |prompt: Prompt| {
+            let hold = hold.clone();
+            async move {
+                if prompt.text.contains("User: and the hotel") {
+                    prompt.call("conclude_activation", noted("both seen")).await;
+                } else {
+                    hold.notified().await;
+                    prompt.say("The flight.");
+                }
+                Ok("end_turn")
+            }
+        }
+    });
+    let planes = Planes::start(Some(&agent), &never(), json!({}));
+    let id = planes.asks("the flight");
+    until("its prompt", || agent.log(|log| log.prompts.len() == 1)).await;
+    planes.asks("and the hotel");
+    until("it joined", || planes.story(&id).iter().any(|e| matches!(e, ActivationEvent::Joined { .. }))).await;
+    hold.notify_one();
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: both seen");
+    agent.log(|log| {
+        assert_eq!(log.prompts.iter().map(|(session, _)| session.as_str()).collect::<Vec<_>>(), ["s1", "s1"]);
+        assert!(!log.prompts[1].1.contains("You are the Principal"), "the charter is said once");
+    });
+}
+
+/// Decision D84: a question about any tool but the Principal's is answered no at once, nobody
+/// being asked, and the activation goes on.
+#[tokio::test]
+async fn a_tool_of_the_agents_own_is_refused_without_asking_anyone() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        let foreign = json!({ "toolCallId": "x1", "name": "run_command", "kind": "execute", "status": "in_progress" });
+        let mut announced = foreign.clone();
+        announced["sessionUpdate"] = json!("tool_call");
+        prompt.update(announced);
+        assert_eq!(prompt.ask(foreign).await, json!({ "outcome": "selected", "optionId": "deny" }));
+        prompt.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "x1", "status": "failed" }));
+        // Another server's tool of the same name is not the Principal's.
+        let other = json!({ "toolCallId": "x2", "name": "mcp_other_start_task", "kind": "other" });
+        assert_eq!(prompt.ask(other).await["optionId"], "deny");
+        prompt.call("conclude_activation", noted("without them")).await;
+        Ok("end_turn")
+    });
+    let approvals: Arc<Mutex<Option<mpsc::UnboundedReceiver<Approval>>>> = Arc::default();
+    let planes = Planes::start_with(Some(&agent), &never(), json!({}), |runtime| {
+        *approvals.lock().unwrap() = Some(runtime.enable_approvals());
+    });
+    let id = planes.asks("Look around");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: without them");
+    assert!(approvals.lock().unwrap().as_mut().unwrap().try_recv().is_err(), "nobody was asked");
+    assert_eq!(planes.tools(&id), ["conclude_activation"]);
+    assert!(planes.alerts(AlertLevel::Warning).is_empty());
+}
+
+/// Decision D84: a tool of its own that the agent used unasked stops the turn at once, and NyPi's
+/// own loop runs the activation, whether the call was reported as done or only as running.
+#[tokio::test]
+async fn an_unasked_tool_stops_the_turn_and_the_native_principal_takes_over() {
+    for status in ["completed", "in_progress"] {
+        let agent = Agent::new(move |prompt: Prompt| async move {
+            prompt.say("Let me read the folder.");
+            prompt.update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "x1", "name": "view_file", "kind": "read", "status": status,
+            }));
+            prompt.held().await
+        });
+        let native = native();
+        let planes = Planes::start(Some(&agent), &native, json!({}));
+        let id = planes.asks("Look around");
+        assert_eq!(planes.decided(&id).await.disposition, "noted_only: the native way");
+        assert_eq!(agent.log(|log| log.cancelled.first().cloned()).as_deref(), Some("s1"), "{status}");
+        let warned = planes.alerts(AlertLevel::Warning);
+        assert!(warned.len() == 1 && warned[0].message.contains("view_file"), "{warned:?}");
+        // From the start: nothing of the failed attempt is in the request.
+        let request = &native.requests()[0];
+        assert_eq!(request.messages.len(), 1, "{:?}", request.messages);
+    }
+}
+
+/// A Principal's call is judged by the Inspector as NyPi's own loop has it judged, and the
+/// question goes when the user's signal stops the turn.
+#[tokio::test]
+async fn a_call_passes_the_gate_and_its_question_is_withdrawn_with_the_turn() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        if prompt.text.contains("User: stop") {
+            prompt.call("conclude_activation", noted("stopped")).await;
+        } else if prompt.text.contains("<resumption_delta>") {
+            prompt.call("conclude_activation", noted("not set")).await;
+        } else {
+            let schedule = json!({
+                "action": "add", "then": "notify", "text": "It was pushed",
+                "trigger": { "kind": "command", "command": "git push origin main", "when": "succeeds" },
+            });
+            let (text, failed) = prompt.call("schedule", schedule).await;
+            assert!(failed, "{text}");
+            return prompt.held().await;
+        }
+        Ok("end_turn")
+    });
+    let approvals: Arc<Mutex<Option<mpsc::UnboundedReceiver<Approval>>>> = Arc::default();
+    let planes = Planes::start_with(Some(&agent), &never(), json!({}), |runtime| {
+        *approvals.lock().unwrap() = Some(runtime.enable_approvals());
+    });
+    let mut approvals = approvals.lock().unwrap().take().unwrap();
+    let event = planes.fires("Watch the branch.");
+    let asked = tokio::time::timeout(Duration::from_secs(20), approvals.recv()).await.expect("asked").unwrap();
+    let Approval::Asked(request) = asked else { panic!("a question") };
+    assert_eq!(request.tool, "schedule");
+    let user = planes.asks("stop");
+    planes.decided(&user).await;
+    planes.decided(&event).await;
+    assert!(matches!(approvals.recv().await, Some(Approval::Closed { .. })), "withdrawn");
+    assert!(nypi_core::schedule::ScheduleStore::new(planes.paths().schedules()).active().is_empty());
+}
+
+/// The user's signal stops an event's session, runs in one of its own in the same program, and the
+/// stopped session is prompted again with what was decided; what it still says meanwhile, and what
+/// it still calls, reaches nothing.
+#[tokio::test]
+async fn the_users_signal_runs_in_its_own_session_and_the_stopped_one_goes_on() {
+    let late: Arc<Mutex<Option<(String, bool)>>> = Arc::default();
+    let first: Arc<Mutex<Option<Prompt>>> = Arc::default();
+    let agent = Agent::new({
+        let (late, first) = (late.clone(), first.clone());
+        move |prompt: Prompt| {
+            let (late, first) = (late.clone(), first.clone());
+            async move {
+                if prompt.text.contains("<resumption_delta>") {
+                    prompt.say("Reviewed the goals after all.");
+                } else if prompt.session == "s1" {
+                    prompt.call("goals", json!({ "action": "list" })).await;
+                    prompt.say("half a thought");
+                    *first.lock().unwrap() = Some(prompt.clone());
+                    return prompt.held().await;
+                } else {
+                    // The stopped session is not quiet yet.
+                    let stopped = first.lock().unwrap().clone().unwrap();
+                    stopped.say("STALE");
+                    let params = json!({ "name": "conclude_activation", "arguments": noted("stale") });
+                    let answer = stopped.mcp("tools/call", params).await["result"].clone();
+                    let text = answer["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                    *late.lock().unwrap() = Some((text, answer["isError"] == true));
+                    prompt.say("The flight waits for a date.");
+                    prompt.call("conclude_activation", noted("a date is needed")).await;
+                }
+                Ok("end_turn")
+            }
+        }
+    });
+    let planes = Planes::start(Some(&agent), &never(), json!({}));
+    let event = planes.fires("Review the goals.");
+    until("its step", || first.lock().unwrap().is_some()).await;
+    let user = planes.asks("Plan me a flight");
+    let (decided, resumed) = (planes.decided(&user).await, planes.decided(&event).await);
+    assert!(decided.seq < resumed.seq, "the user's first");
+    assert_eq!(resumed.summary, "Reviewed the goals after all.");
+    let (text, refused) = late.lock().unwrap().clone().unwrap();
+    assert!(refused && text.contains("did not run"), "{text}");
+    assert!(!format!("{:?}{:?}", planes.story(&user), planes.story(&event)).contains("STALE"));
+    assert_eq!(planes.tools(&event), ["goals"]);
+    let suspended = planes.story(&event).into_iter().find_map(|event| match event {
+        ActivationEvent::Suspended { by_activation, step_count, .. } => Some((by_activation, step_count)),
+        _ => None,
+    });
+    assert_eq!(suspended, Some((user, 2)), "the call and its result, not the reply that was stopped");
+    until("both closed", || agent.log(|log| log.closed == ["s2", "s1"])).await;
+    agent.log(|log| {
+        assert_eq!((log.launches.len(), log.opened), (1, 2));
+        assert_eq!(log.cancelled, ["s1"]);
+        assert_eq!(log.prompts.iter().map(|(session, _)| session.as_str()).collect::<Vec<_>>(), ["s1", "s2", "s1"]);
+        assert!(log.prompts[2].1.contains("<resumption_delta>") && log.prompts[2].1.contains("Plan me a flight"));
+    });
+}
+
+/// Stage A: no session is opened, so NyPi's own loop takes the activation whole. The agent is
+/// then left alone until its cooldown is over, tried again, and the user told it is back.
+#[tokio::test]
+async fn an_agent_that_opens_no_session_is_left_alone_and_tried_again() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("the agent's way")).await;
+        Ok("end_turn")
+    });
+    agent.signed_out.store(true, Ordering::SeqCst);
+    let native = native();
+    let planes = Planes::start(Some(&agent), &native, json!({ "fallbackCooldownSeconds": 600 }));
+    for topic in ["first", "second"] {
+        let id = planes.asks(topic);
+        let decision = planes.decided(&id).await;
+        assert_eq!(
+            (decision.disposition.as_str(), decision.model.as_str()),
+            ("noted_only: the native way", "faux/faux-1")
+        );
+    }
+    assert_eq!(agent.log(|log| log.opened), 1, "in cooldown it is not tried");
+    let warned = planes.alerts(AlertLevel::Warning);
+    assert!(warned.len() == 1 && warned[0].message.contains("not signed in"), "{warned:?}");
+    let runner = planes.runner();
+    assert!(runner.contains("agy failed 1 time(s)") && runner.contains("in cooldown"), "{runner}");
+    assert!(runner.contains("not signed in") && runner.contains("last on faux/faux-1"), "{runner}");
+
+    // The cooldown is followed live: a shorter one is over now.
+    write_settings(planes.home.path(), &json!({ "fallbackCooldownSeconds": 0 }));
+    let id = planes.asks("still out");
+    assert_eq!(planes.decided(&id).await.model, "faux/faux-1");
+    assert_eq!(agent.log(|log| log.opened), 2);
+    assert_eq!(planes.alerts(AlertLevel::Warning).len(), 1, "said once per outage");
+    agent.signed_out.store(false, Ordering::SeqCst);
+    let id = planes.asks("back");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: the agent's way");
+    let notices = planes.alerts(AlertLevel::Notice);
+    assert!(notices.len() == 1 && notices[0].message.contains("on agy again"), "{notices:?}");
+    assert!(planes.runner().starts_with("agy, no failure"));
+}
+
+/// Stage B: it failed in the middle, having changed nothing: the activation runs from the start
+/// on NyPi's own loop, with all the user asked and none of the failed attempt.
+#[tokio::test]
+async fn an_agent_that_fails_before_it_changed_anything_leaves_a_clean_start() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.think("hm");
+        prompt.call("goals", json!({ "action": "list" })).await;
+        prompt.say("half a reply");
+        // The user adds to it just before it fails.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Err("quota exhausted")
+    });
+    let native = native();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let id = planes.asks("the flight");
+    until("its prompt", || agent.log(|log| log.prompts.len() == 1)).await;
+    planes.asks("and the hotel");
+    let decision = planes.decided(&id).await;
+    assert_eq!(decision.disposition, "noted_only: the native way");
+    let request = &native.requests()[0];
+    assert!(request.messages.iter().all(|message| matches!(message, Message::User(_))), "{:?}", request.messages);
+    let asked = users(request);
+    assert!(asked[0].contains("User: the flight") && !asked.iter().any(|text| text.contains("[NyPi harness]")));
+    assert!(native.requests().iter().any(|ctx| users(ctx).iter().any(|text| text.contains("and the hotel"))));
+    until("the session closed", || agent.log(|log| log.closed == ["s1"])).await;
+    assert!(planes.alerts(AlertLevel::Warning)[0].message.contains("quota exhausted"));
+}
+
+/// Stage C1: the call that ends the activation succeeded, and then the agent failed: the
+/// activation is done, and no model is asked to say so.
+#[tokio::test]
+async fn an_agent_that_fails_after_the_last_call_has_finished() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.call("stimulate_chat", told("The backup is fine")).await;
+        prompt.say("I hav");
+        Err("connection reset")
+    });
+    let native = never();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let id = planes.asks("How is the backup?");
+    let decision = planes.decided(&id).await;
+    assert_eq!(decision.disposition, "stimulated_chat");
+    assert_eq!(decision.summary, "Told the user: The backup is fine.");
+    assert!(native.requests().is_empty());
+    assert_eq!(planes.tools(&id), ["stimulate_chat"]);
+    // The agent did fail: the next activation does not wait on it.
+    assert!(planes.runner().contains("in cooldown"), "{}", planes.runner());
+}
+
+/// Stage C2: it had started a task and then failed: NyPi's own loop goes on from what was done,
+/// told so, and does not start it again.
+#[tokio::test]
+async fn an_agent_that_fails_half_way_leaves_what_it_did() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.think("a task first");
+        let (text, failed) = prompt.call("start_task", a_task()).await;
+        assert!(!failed, "{text}");
+        prompt.think("and now");
+        Err("overloaded")
+    });
+    let native = native();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let id = planes.asks("How is the backup?");
+    let decision = planes.decided(&id).await;
+    assert_eq!(decision.disposition, "noted_only: the native way");
+    assert_eq!(decision.tasks_touched.len(), 1, "one task: {decision:?}");
+    assert_eq!(planes.tools(&id), ["start_task", "conclude_activation"]);
+    let request = &native.requests()[0];
+    let kinds: Vec<&str> = request
+        .messages
+        .iter()
+        .map(|message| match message {
+            Message::User(_) => "user",
+            Message::Assistant(reply) => {
+                assert!(!reply.content.is_empty(), "no empty reply is left");
+                assert_eq!(reply.tool_calls()[0].name, "start_task");
+                "call"
+            }
+            Message::ToolResult(result) => {
+                assert_eq!(result.tool_name, "start_task");
+                "result"
+            }
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["user", "call", "result", "user"]);
+    let handover = users(request).pop().unwrap();
+    assert!(handover.contains("overloaded") && handover.contains("Do not make a call again"), "{handover}");
+}
+
+/// A suspended activation whose session died with the program comes back on NyPi's own loop, with
+/// its steps and what was decided meanwhile.
+#[tokio::test]
+async fn a_suspended_activation_goes_on_natively_when_its_session_is_gone() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        if prompt.session == "s1" {
+            prompt.call("goals", json!({ "action": "list" })).await;
+            prompt.think("which is next?");
+            return prompt.held().await;
+        }
+        prompt.call("conclude_activation", noted("a date is needed")).await;
+        // Gone right after the user's answer was had.
+        Err("crashed")
+    });
+    let native = native();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let event = planes.fires("Review the goals.");
+    until("its step", || planes.tools(&event) == ["goals"]).await;
+    let user = planes.asks("Plan me a flight");
+    assert_eq!(planes.decided(&user).await.disposition, "noted_only: a date is needed");
+    assert_eq!(planes.decided(&event).await.disposition, "noted_only: the native way");
+    let request = &native.requests()[0];
+    assert!(request.messages.iter().any(|message| matches!(message, Message::ToolResult(_))), "its steps are kept");
+    let last = users(request).pop().unwrap();
+    assert!(last.contains("<resumption_delta>") && last.contains("Plan me a flight"), "{last}");
+}
+
+/// The same when the program ends while the activation waits, with nothing else wrong: that it is
+/// gone is found when the activation comes back.
+#[tokio::test]
+async fn a_program_gone_while_an_activation_waited_does_not_lose_it() {
+    let mut agent = Agent::new(|prompt: Prompt| async move {
+        if prompt.session == "s1" {
+            prompt.call("goals", json!({ "action": "list" })).await;
+            return prompt.held().await;
+        }
+        prompt.call("conclude_activation", noted("seen")).await;
+        Ok("end_turn")
+    });
+    agent.ends_after = Some(2);
+    let native = native();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let event = planes.fires("Review the goals.");
+    until("its step", || planes.tools(&event) == ["goals"]).await;
+    let user = planes.asks("Plan me a flight");
+    assert_eq!(planes.decided(&user).await.disposition, "noted_only: seen");
+    assert_eq!(planes.decided(&event).await.disposition, "noted_only: the native way");
+    let request = &native.requests()[0];
+    assert!(request.messages.iter().any(|message| matches!(message, Message::ToolResult(_))), "its steps are kept");
+    assert!(users(request).pop().unwrap().contains("<resumption_delta>"));
+    assert_eq!(agent.log(|log| log.launches.len()), 1);
+}
+
+/// With the fallback off a failed activation ends as one whose model failed (decision D104), and
+/// no cooldown keeps the next one from the agent.
+#[tokio::test]
+async fn without_the_fallback_the_activation_fails_and_says_so() {
+    let agent = Agent::new(|_: Prompt| async move { Err("quota exhausted") });
+    let native = never();
+    let planes = Planes::start(Some(&agent), &native, json!({ "fallbackToNative": false }));
+    let id = planes.asks("How is the backup?");
+    let decision = planes.decided(&id).await;
+    assert!(decision.disposition == "error" && decision.summary.contains("quota exhausted"), "{decision:?}");
+    agent.signed_out.store(true, Ordering::SeqCst);
+    let id = planes.asks("And now?");
+    let decision = planes.decided(&id).await;
+    assert!(decision.disposition == "error" && decision.summary.contains("not signed in"), "{decision:?}");
+    assert_eq!(agent.log(|log| log.opened), 2);
+    assert!(native.requests().is_empty());
+}
+
+/// A scripted Principal given no connection never reaches an agent, though `agy` is the default;
+/// and `native` keeps a connection given unused, read at the start of each activation.
+#[tokio::test]
+async fn a_scripted_principal_starts_no_agent_and_the_runner_is_followed_live() {
+    let native = native();
+    let planes = Planes::start(None, &native, json!({}));
+    let id = planes.asks("Hello");
+    assert_eq!(planes.decided(&id).await.model, "faux/faux-1");
+    assert!(planes.alerts(AlertLevel::Warning).is_empty(), "nothing was tried, so nothing failed");
+
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("the agent's way")).await;
+        Ok("end_turn")
+    });
+    let planes = Planes::start(Some(&agent), &native, json!({ "runner": "native" }));
+    let id = planes.asks("Hello");
+    assert_eq!(planes.decided(&id).await.model, "faux/faux-1");
+    assert!(agent.log(|log| log.launches.is_empty()));
+    assert!(planes.runner().starts_with("NyPi's own loop"));
+    write_settings(planes.home.path(), &json!({ "runner": "auto" }));
+    let id = planes.asks("Hello again");
+    assert_eq!(planes.decided(&id).await.model, "agy/played-pro");
+}

@@ -1,0 +1,1 @@
+[NyPi harness] The agent that was handling this activation stopped before it finished ({{why}}). Go on in its place. The tool calls above really ran, and their results stand: what they started, changed, or told the user is done. Do not make a call again that succeeded. Check what woke this activation against what was done, do only what is still missing, and end the activation.

@@ -14,21 +14,21 @@ use serde_json::{Value, json};
 pub(crate) const ARGUMENTS_DETAIL: &str = "acpArguments";
 
 /// One run of the agent, as the runtime's events and transcript see it.
-pub(super) struct AcpTurn<'a> {
-    pub(super) messages: &'a mut Vec<Message>,
-    pub(super) new_messages: Vec<Message>,
-    pub(super) sink: &'a EventSink,
+pub(crate) struct AcpTurn<'a> {
+    pub(crate) messages: &'a mut Vec<Message>,
+    pub(crate) new_messages: Vec<Message>,
+    pub(crate) sink: &'a EventSink,
     /// A turn was opened (`TurnStart`) and not closed yet: one owner of every turn's bounds.
-    pub(super) turn_open: bool,
+    pub(crate) turn_open: bool,
 }
 
 impl AcpTurn<'_> {
-    pub(super) fn emit(&self, event: AgentEvent) {
+    pub(crate) fn emit(&self, event: AgentEvent) {
         let _ = self.sink.send(event);
     }
 
     /// Open a turn unless one is open.
-    pub(super) fn open_turn(&mut self) {
+    pub(crate) fn open_turn(&mut self) {
         if !self.turn_open {
             self.emit(AgentEvent::TurnStart);
             self.turn_open = true;
@@ -42,7 +42,7 @@ impl AcpTurn<'_> {
     }
 
     /// Add a message to the transcript and the run, as the loop's own messages are added.
-    pub(super) fn append(&mut self, message: Message) {
+    pub(crate) fn append(&mut self, message: Message) {
         self.emit(AgentEvent::MessageStart { message: message.clone() });
         self.emit(AgentEvent::MessageEnd { message: message.clone() });
         self.messages.push(message.clone());
@@ -58,7 +58,7 @@ impl AcpTurn<'_> {
 }
 
 /// A tool call the agent is carrying out.
-pub(super) struct ToolRun {
+pub(crate) struct ToolRun {
     pub(super) name: String,
     pub(super) kind: String,
     title: String,
@@ -71,9 +71,23 @@ pub(super) struct ToolRun {
     started: Instant,
 }
 
+impl ToolRun {
+    fn of(call: &ToolCall) -> ToolRun {
+        ToolRun {
+            name: call.name.clone(),
+            kind: "other".into(),
+            title: String::new(),
+            arguments: call.arguments.clone(),
+            refined: false,
+            locations: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+}
+
 /// Turns the agent's updates into the shape of a NyPi run: an assistant message per step, its
 /// tool call's events, and its result.
-pub(super) struct Translate {
+pub(crate) struct Translate {
     model: String,
     agent: String,
     /// The assistant message being written, shown streaming.
@@ -88,7 +102,7 @@ pub(super) struct Translate {
 }
 
 impl Translate {
-    pub(super) fn new(model: &str, agent: &str) -> Translate {
+    pub(crate) fn new(model: &str, agent: &str) -> Translate {
         Translate {
             model: model.to_string(),
             agent: agent.to_string(),
@@ -122,7 +136,7 @@ impl Translate {
         self.open.as_mut().unwrap()
     }
 
-    pub(super) fn delta(&mut self, turn: &mut AcpTurn<'_>, thinking: bool, text: &str) {
+    pub(crate) fn delta(&mut self, turn: &mut AcpTurn<'_>, thinking: bool, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -161,25 +175,40 @@ impl Translate {
         update: &Value,
         scrubber: &LiveScrubber,
     ) -> ToolCall {
-        let name = tool_name(update);
         let mut arguments = arguments_of(update);
         scrubber.scrub_value(&mut arguments);
+        let call = ToolCall { id: id.to_string(), name: tool_name(update), arguments, arguments_error: None };
         let run = ToolRun {
-            name: name.clone(),
             kind: update["kind"].as_str().unwrap_or("other").to_string(),
             title: update["title"].as_str().unwrap_or_default().to_string(),
-            arguments: arguments.clone(),
-            refined: false,
             locations: locations_of(update),
-            started: Instant::now(),
+            ..ToolRun::of(&call)
         };
+        self.announce(turn, &call, run);
+        call
+    }
+
+    /// Begin a call this side carries out itself (the Principal's, over MCP), so nothing of it is
+    /// read from the agent's updates. `end_own` ends it.
+    pub(crate) fn begin_own(&mut self, turn: &mut AcpTurn<'_>, call: &ToolCall) {
+        self.announce(turn, call, ToolRun::of(call));
+    }
+
+    /// End a call begun with `begin_own`, with what it really gave.
+    pub(crate) fn end_own(&mut self, turn: &mut AcpTurn<'_>, id: &str, output: ToolOutput) {
+        if let Some(run) = self.tools.remove(id) {
+            self.finish_tool(turn, id, run, output);
+        }
+    }
+
+    fn announce(&mut self, turn: &mut AcpTurn<'_>, call: &ToolCall, run: ToolRun) {
         // The step's message ends with its call, as a model's reply does.
         let mut message = self.open(turn).clone();
         self.open = None;
         message.content.push(ContentBlock::ToolCall {
-            id: id.to_string(),
-            name: name.clone(),
-            arguments: arguments.clone(),
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
             arguments_error: None,
             thought_signature: None,
         });
@@ -187,12 +216,11 @@ impl Translate {
         turn.finish(Message::Assistant(message.clone()));
         self.last = Some(message);
         turn.emit(AgentEvent::ToolExecutionStart {
-            call_id: id.to_string(),
-            tool_name: name.clone(),
-            arguments: arguments.clone(),
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            arguments: call.arguments.clone(),
         });
-        self.tools.insert(id.to_string(), run);
-        ToolCall { id: id.to_string(), name, arguments, arguments_error: None }
+        self.tools.insert(call.id.clone(), run);
     }
 
     /// Later updates may fill in what the first left out, or give it whole where the first had
@@ -273,7 +301,7 @@ impl Translate {
 
     /// Add one call's result, as the run's observers left it, to the transcript. When it was the
     /// last call open, the turn ends with every result it had.
-    pub(super) fn finish_tool(&mut self, turn: &mut AcpTurn<'_>, id: &str, run: ToolRun, output: ToolOutput) {
+    pub(crate) fn finish_tool(&mut self, turn: &mut AcpTurn<'_>, id: &str, run: ToolRun, output: ToolOutput) {
         let duration = Some(run.started.elapsed().as_millis() as u64);
         turn.emit(AgentEvent::ToolExecutionEnd {
             call_id: id.to_string(),
@@ -313,7 +341,7 @@ impl Translate {
     }
 
     /// End the prompt's last message.
-    pub(super) fn close(
+    pub(crate) fn close(
         &mut self,
         turn: &mut AcpTurn<'_>,
         reason: StopReason,
@@ -343,13 +371,13 @@ pub(super) fn finish_failed(turn: &mut AcpTurn<'_>, model: &str, error: &str) {
 }
 
 /// The text of an ACP content block (`{ "type": "text", "text": ... }`).
-pub(super) fn chunk_text(content: &Value) -> String {
+pub(crate) fn chunk_text(content: &Value) -> String {
     content["text"].as_str().map(str::to_string).unwrap_or_default()
 }
 
 /// What a tool call is called: the agent's own name for it when it gives one (agy does, beyond
 /// the protocol), else its ACP kind.
-pub(super) fn tool_name(call: &Value) -> String {
+pub(crate) fn tool_name(call: &Value) -> String {
     call["name"]
         .as_str()
         .or_else(|| call["kind"].as_str())
@@ -422,7 +450,7 @@ pub(super) fn output_text(update: &Value) -> Option<String> {
     }
 }
 
-pub(super) fn usage_of(usage: &Value) -> nypi_ai::Usage {
+pub(crate) fn usage_of(usage: &Value) -> nypi_ai::Usage {
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     let (input, output, read, write) =
         (count("inputTokens"), count("outputTokens"), count("cachedReadTokens"), count("cachedWriteTokens"));

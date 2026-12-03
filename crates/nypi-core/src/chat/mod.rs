@@ -259,6 +259,7 @@ pub fn start(
         .ok_or_else(|| anyhow!("No chat model: set chat.model in settings"))?;
     let model = runtime.registry.find(&reference).cloned().ok_or_else(|| anyhow!("Unknown chat model: {reference}"))?;
     let settings = runtime.settings.clone();
+    let scripted_chat = options.stream_fn.is_some() || options.principal_stream_fn.is_some();
     let config = AgentConfig {
         api_key: resolve_model_key(&model, &runtime.paths.auth()),
         model,
@@ -313,6 +314,19 @@ pub fn start(
                 alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning))
             }),
         }
+    };
+    // The Principal's ACP agent, started by this computer's node; a runtime any of whose planes is
+    // scripted never starts one, and runs the Principal on an agent only when given its connection.
+    let scripted = scripted_chat
+        || runtime.is_scripted()
+        || [&principal_config.model, &config.model].iter().any(|model| model.api == nypi_ai::Api::Faux);
+    let principal_acp = match runtime.principal_acp() {
+        Some(connector) => Some(crate::principal::AcpSource { connector, given: true }),
+        None if scripted => None,
+        None => Some(crate::principal::AcpSource {
+            connector: crate::principal::on_this_computer(runtime.harness_host()),
+            given: false,
+        }),
     };
     let channel = runtime.channel().to_string();
     let bus = runtime.pulses().clone();
@@ -385,6 +399,7 @@ pub fn start(
     let principal = crate::principal::start(crate::principal::PrincipalParts {
         config: principal_config,
         live: Some(principal_live),
+        acp: principal_acp,
         store_tools,
         pool: pool.clone(),
         stimulate: {

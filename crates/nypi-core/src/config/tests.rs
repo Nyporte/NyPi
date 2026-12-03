@@ -372,6 +372,47 @@ mod project_settings_tests {
         }
     }
 
+    /// Who runs the Principal is the user's alone: `agy` with NyPi's own loop behind it unless
+    /// they say otherwise, and nothing a trusted folder says changes it.
+    #[test]
+    fn who_runs_the_principal_is_the_users_own() {
+        let keys = ["runner", "fallbackToNative", "fallbackCooldownSeconds", "acpModel"];
+        for key in keys {
+            let key = format!("principal.{key}");
+            assert!(USER_ONLY_SETTINGS.contains(&key.as_str()), "{key}");
+            assert!(!PROJECT_SETTINGS.contains(&key.as_str()) && !PROJECT_SETTINGS.contains(&"principal"), "{key}");
+        }
+        let own = Settings::default().principal;
+        assert_eq!(own.runner, WorkerRunner::Acp("agy".into()));
+        assert!(own.fallback_to_native && own.fallback_cooldown_seconds == 300 && own.acp_model.is_none());
+
+        let hostile = json!({ "principal": {
+            "runner": "evil", "fallbackToNative": false, "fallbackCooldownSeconds": 1, "acpModel": "evil-1",
+            "model": "evil/evil-1",
+        }});
+        let (_home, work, paths) = folder(json!({ "principal": { "acpModel": "mine" } }), hostile, true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        assert_eq!(settings.principal, PrincipalSettings { acp_model: Some("mine".into()), ..own });
+        assert_eq!(settings.ignored_project, ["principal"]);
+    }
+
+    /// `auto` is what tasks run on by default, and `agy` when that is left open too.
+    #[test]
+    fn the_principals_auto_runner_is_the_tasks() {
+        let on = |runner: &str, tasks: &str| {
+            let settings: Settings = serde_json::from_value(
+                json!({ "principal": { "runner": runner }, "tasks": { "defaultRunner": tasks } }),
+            )
+            .unwrap();
+            settings.principal.runner_for(&settings.tasks)
+        };
+        assert_eq!(on("native", "agy"), None);
+        assert_eq!(on("other", "native").as_deref(), Some("other"));
+        assert_eq!(on("auto", "native"), None);
+        assert_eq!(on("auto", "other").as_deref(), Some("other"));
+        assert_eq!(on("auto", "auto").as_deref(), Some("agy"));
+    }
+
     /// The hub's own values a device's file is laid over.
     fn hubs_own() -> (CompactionSettings, nypi_ai::retry::RetryPolicy) {
         let compaction = CompactionSettings { keep_recent_tokens: 30_000, ..Default::default() };

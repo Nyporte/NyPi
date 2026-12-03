@@ -505,12 +505,12 @@ impl Agent {
         let cancel = &batch.cancel;
         let sequential = self.config.tool_execution == ExecutionMode::Sequential
             || calls.iter().any(|call| {
-                self.find_tool(&call.name).is_some_and(|t| t.execution_mode() == ExecutionMode::Sequential)
+                self.config.find_tool(&call.name).is_some_and(|t| t.execution_mode() == ExecutionMode::Sequential)
             });
         let run = |call: &ToolCall| {
             let call = call.clone();
             async move {
-                match self.prepare(&call, batch).await {
+                match self.config.prepare(&call, batch).await {
                     Prepared::Immediate(output) => {
                         emit_end(&call, &output, None, sink);
                         (call, output, None)
@@ -558,9 +558,25 @@ impl Agent {
             .collect();
         (results, terminate)
     }
+}
+
+impl AgentConfig {
+    /// Carry out one call of these tools for a loop run elsewhere (an ACP agent that reaches them
+    /// over MCP): prepared, validated, judged by the gates, and followed by the observers exactly as
+    /// a call of the in-process loop's. The events are the caller's to report.
+    pub async fn carry_out(&self, call: &ToolCall, scope: &RunScope) -> ToolOutput {
+        let (unheard, _) = tokio::sync::mpsc::unbounded_channel();
+        match self.prepare(call, scope).await {
+            Prepared::Immediate(output) => output,
+            Prepared::Ready { tool, arguments } => {
+                let observers = self.observers.clone();
+                run_prepared(tool, arguments, call.clone(), observers, scope.clone(), unheard).await.1
+            }
+        }
+    }
 
     fn find_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.config.tools.iter().find(|t| t.definition().name == name).cloned()
+        self.tools.iter().find(|t| t.definition().name == name).cloned()
     }
 
     /// Resolve the tool, validate arguments, and ask the gates.
@@ -576,7 +592,7 @@ impl Agent {
         if let Err(error) = validate_arguments(&tool.definition().parameters, &mut arguments) {
             return Prepared::Immediate(ToolOutput::error(error));
         }
-        for gate in &self.config.gates {
+        for gate in &self.gates {
             // A gate may wait on a person (approval), so an abort must not wait for it.
             let verdict = tokio::select! {
                 verdict = gate.check(call, &arguments, batch.focus.as_ref()) => verdict,

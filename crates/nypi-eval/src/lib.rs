@@ -357,13 +357,15 @@ fn settings(options: &EvalOptions, reserve: Option<u64>) -> serde_json::Value {
     // A lean, quiet runtime: no modules that call a model beside the run, nothing that needs a
     // download, and approvals as they are for an unattended run (what is risky is denied).
     // Tasks run on NyPi's own worker: the model under test does the work, not a coding agent
-    // (`tasks.defaultRunner` is `agy` otherwise), whose plan and model the benchmark does not measure.
+    // (`tasks.defaultRunner` is `agy` otherwise), whose plan and model the benchmark does not measure,
+    // and the Principal on its own loop for the same reason (`principal.runner`).
     let mut settings = json!({
         "reflection": { "mode": "off" },
         "portrait": { "mode": "off" },
         "memory": { "embeddings": [] },
         "notify": { "telegram": false, "channels": [] },
         "tasks": { "defaultRunner": "native" },
+        "principal": { "runner": "native" },
     });
     if let Some(home) = &options.borrow_from
         && let Ok(text) = std::fs::read_to_string(home.join("settings.json"))
@@ -395,7 +397,7 @@ fn settings(options: &EvalOptions, reserve: Option<u64>) -> serde_json::Value {
                 .or_else(|| theirs["defaultModel"].as_str().map(str::to_string))
         };
         let mut chat = json!({ "review": "always" });
-        let mut principal = json!({ "enforceDisposition": "always" });
+        let mut principal = json!({ "runner": "native", "enforceDisposition": "always" });
         for (section, key, given) in
             [(&mut chat, "chat", &options.chat_model), (&mut principal, "principal", &options.principal_model)]
         {
@@ -903,6 +905,18 @@ mod tests {
         };
         let calls = worker_calls(&[Message::Assistant(reply), result("c2", false), result("c1", true)]);
         assert_eq!(calls.iter().map(|call| call.failed).collect::<Vec<_>>(), [true, false], "{calls:?}");
+    }
+
+    /// The benchmark measures the model asked for: neither a task nor the Principal goes to a
+    /// coding agent, which both do by default.
+    #[test]
+    fn tasks_and_the_principal_run_on_the_model_under_test() {
+        for three_planes in [false, true] {
+            let options = EvalOptions { three_planes, ..Default::default() };
+            let settings: nypi_core::config::Settings = serde_json::from_value(settings(&options, None)).unwrap();
+            assert_eq!(settings.principal.runner, nypi_core::config::WorkerRunner::Native);
+            assert_eq!(settings.tasks.default_runner, nypi_core::config::WorkerRunner::Native);
+        }
     }
 
     /// A sibling that settled Done after another Failed does not hide the failure.
