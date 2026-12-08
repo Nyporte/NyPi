@@ -135,13 +135,27 @@ impl Devices {
     }
 }
 
+/// What a writer holding the devices folder's lock writes through, so waiters are woken only when
+/// something on disk actually changed (never on a read-only pass such as an empty `untold`).
+struct Folder<'a> {
+    wrote: &'a mut bool,
+}
+
+impl Folder<'_> {
+    fn write<T: Serialize>(&mut self, path: &Path, value: &T) -> std::io::Result<()> {
+        write_json(path, value)?;
+        *self.wrote = true;
+        Ok(())
+    }
+}
+
 /// Run `change` with the devices folder's lock held, so the daemon, the board, and a command
-/// answering a request never write the same file at once, and tell this process's waiters it
-/// changed. The writers of this process take turns (a mutex, no spinning); between processes
-/// a record lock is tried until `LOCK_WAIT` (decision D83). Blocking: a caller on the async
-/// runtime runs it through `blocking`. A write that cannot have the lock in time is refused,
-/// never made without it.
-fn locked<T>(paths: &Paths, change: impl FnOnce() -> T) -> Result<T, String> {
+/// answering a request never write the same file at once, and tell this process's waiters when
+/// it wrote something. The writers of this process take turns (a mutex, no spinning); between
+/// processes a record lock is tried until `LOCK_WAIT` (decision D83). Blocking: a caller on the
+/// async runtime runs it through `blocking`. A write that cannot have the lock in time is
+/// refused, never made without it.
+fn locked<T>(paths: &Paths, change: impl FnOnce(&mut Folder<'_>) -> T) -> Result<T, String> {
     let devices = Devices::of(paths);
     let _turn = devices.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file = paths.peers().with_file_name("devices.lock");
@@ -155,10 +169,13 @@ fn locked<T>(paths: &Paths, change: impl FnOnce() -> T) -> Result<T, String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let changed = change();
+    let mut wrote = false;
+    let result = change(&mut Folder { wrote: &mut wrote });
     drop(held);
-    devices.changed.notify_waiters();
-    Ok(changed)
+    if wrote {
+        devices.changed.notify_waiters();
+    }
+    Ok(result)
 }
 
 /// Run a write of the devices folder off the async runtime's workers: it may wait for another
@@ -195,7 +212,7 @@ impl Peers {
     /// Admit the machine or browser whose key (or session hash) is `key`. A key already admitted
     /// keeps what it was admitted as; a name another key holds is refused.
     pub fn add(&self, key: &str, peer: Peer) -> Result<Peer, String> {
-        locked(&self.paths, || -> Result<Peer, String> {
+        locked(&self.paths, |folder| -> Result<Peer, String> {
             let mut all = self.list();
             if let Some(known) = all.get(key) {
                 return Ok(known.clone());
@@ -208,19 +225,19 @@ impl Peers {
             }
             let peer = Peer { paired_at: chrono::Utc::now().to_rfc3339(), ..peer };
             all.insert(key.to_string(), peer.clone());
-            write_json(&self.path, &all).map_err(|error| format!("the register was not written: {error}"))?;
+            folder.write(&self.path, &all).map_err(|error| format!("the register was not written: {error}"))?;
             Ok(peer)
         })?
     }
 
     /// Forget the machine or browser named `name`. Returns how many entries went.
     pub fn remove(&self, name: &str) -> std::io::Result<usize> {
-        locked(&self.paths, || {
+        locked(&self.paths, |folder| {
             let mut all = self.list();
             let before = all.len();
             all.retain(|_, peer| peer.name != name);
             if all.len() != before {
-                write_json(&self.path, &all)?;
+                folder.write(&self.path, &all)?;
             }
             Ok(before - all.len())
         })
@@ -229,11 +246,11 @@ impl Peers {
 
     /// Forget the key `key` (a machine leaving by itself).
     pub fn remove_key(&self, key: &str) -> std::io::Result<bool> {
-        locked(&self.paths, || {
+        locked(&self.paths, |folder| {
             let mut all = self.list();
             let gone = all.remove(key).is_some();
             if gone {
-                write_json(&self.path, &all)?;
+                folder.write(&self.path, &all)?;
             }
             Ok(gone)
         })
@@ -270,7 +287,7 @@ pub fn migrate_peers(paths: &Paths) {
         let paired_at = peer["pairedAt"].as_str().unwrap_or_default().to_string();
         new.insert(key.clone(), Peer { name, trust, paired_at, ..Default::default() });
     }
-    let _ = locked(paths, || write_json(&paths.peers(), &new));
+    let _ = locked(paths, |folder| folder.write(&paths.peers(), &new));
 }
 
 /// An invite the hub gave out and nobody used yet. The code itself is not kept, only its hash.
@@ -308,7 +325,7 @@ pub fn invite(paths: &Paths, name: &str, trust: Trust, expires: chrono::Duration
     let name = crate::instance::plain_name(name);
     anyhow::ensure!(!name.is_empty(), "a machine's name is letters, digits, `-`, `_`, and `.`");
     let code = format!("nypi-{}", random_hex(12)?);
-    locked(paths, || -> anyhow::Result<()> {
+    locked(paths, |folder| -> anyhow::Result<()> {
         let mut invites = live_invites(read_json(&paths.pairing()));
         invites.push(Invite {
             token_sha256: sha256_hex(&code),
@@ -316,7 +333,7 @@ pub fn invite(paths: &Paths, name: &str, trust: Trust, expires: chrono::Duration
             trust,
             expires: (chrono::Utc::now() + expires).to_rfc3339(),
         });
-        write_json(&paths.pairing(), &invites)?;
+        folder.write(&paths.pairing(), &invites)?;
         Ok(())
     })
     .map_err(anyhow::Error::msg)??;
@@ -325,14 +342,14 @@ pub fn invite(paths: &Paths, name: &str, trust: Trust, expires: chrono::Duration
 
 /// Use up the invite `code`: the name and trust it was given out for, once, while it is live.
 pub fn redeem(paths: &Paths, code: &str) -> Option<(String, Trust)> {
-    locked(paths, || {
+    locked(paths, |folder| {
         let invites = live_invites(read_json(&paths.pairing()));
         let hash = sha256_hex(code.trim());
         let at = invites.iter().position(|invite| invite.token_sha256 == hash)?;
         let mut rest = invites;
         let used = rest.remove(at);
         // Struck off before it counts: an invite that could not be struck off is not honoured.
-        write_json(&paths.pairing(), &rest).ok()?;
+        folder.write(&paths.pairing(), &rest).ok()?;
         Some((used.name, used.trust))
     })
     .ok()
@@ -441,15 +458,17 @@ fn address_of(from: &str) -> String {
 /// Record a join request, within the limits.
 pub fn open_request(paths: &Paths, new: NewRequest) -> Result<JoinRequest, Refusal> {
     let now = chrono::Utc::now();
-    locked(paths, || {
+    locked(paths, |folder| {
         let mut file: RequestsFile = read_json(&paths.join_requests());
         let today = now.format("%Y-%m-%d").to_string();
-        if file.day != today {
+        let day_reset = file.day != today;
+        if day_reset {
             file = RequestsFile { requests: file.requests, day: today, ..Default::default() };
         }
         // An answered request stays until its joiner takes the answer (`forget_request`) or it
         // expires: dropping it here would leave a machine or browser waiting on an answer the
         // user gave. Only the unanswered ones are waiting on the user.
+        let before = file.requests.len();
         file.requests.retain(|request| request.live(now));
         let address = address_of(&new.from);
         let from_here = file.per_address.get(&address).copied().unwrap_or(0);
@@ -457,8 +476,11 @@ pub fn open_request(paths: &Paths, new: NewRequest) -> Result<JoinRequest, Refus
         let over = from_here >= MAX_PER_ADDRESS || file.total >= MAX_PER_DAY;
         if full || over {
             let tell_user = over && !file.told;
+            let dirty = tell_user || day_reset || file.requests.len() != before;
             file.told |= over;
-            let _ = write_json(&paths.join_requests(), &file);
+            if dirty {
+                let _ = folder.write(&paths.join_requests(), &file);
+            }
             let reason = if over {
                 "too many join requests today; try again tomorrow".to_string()
             } else {
@@ -482,7 +504,8 @@ pub fn open_request(paths: &Paths, new: NewRequest) -> Result<JoinRequest, Refus
             announced: new.kind == PeerKind::Machine,
         };
         file.requests.push(request.clone());
-        write_json(&paths.join_requests(), &file)
+        folder
+            .write(&paths.join_requests(), &file)
             .map_err(|error| Refusal { reason: format!("the request was not recorded: {error}"), tell_user: false })?;
         Ok(request)
     })
@@ -512,7 +535,7 @@ pub fn request_of(paths: &Paths, key: &str) -> Option<JoinRequest> {
 pub fn answer(paths: &Paths, code: &str, answer: JoinAnswer) -> Result<JoinRequest, String> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let now = chrono::Utc::now();
-    locked(paths, || {
+    locked(paths, |folder| {
         let mut file: RequestsFile = read_json(&paths.join_requests());
         let Some(request) =
             file.requests.iter_mut().find(|request| (request.code == code || request.id == code) && request.live(now))
@@ -527,7 +550,7 @@ pub fn answer(paths: &Paths, code: &str, answer: JoinAnswer) -> Result<JoinReque
         }
         request.answer = Some(answer);
         let answered = request.clone();
-        write_json(&paths.join_requests(), &file).map_err(|error| format!("the answer was not recorded: {error}"))?;
+        folder.write(&paths.join_requests(), &file).map_err(|error| format!("the answer was not recorded: {error}"))?;
         Ok(answered)
     })?
 }
@@ -535,7 +558,7 @@ pub fn answer(paths: &Paths, code: &str, answer: JoinAnswer) -> Result<JoinReque
 /// Browsers' requests nobody was told of yet, now marked as told.
 pub fn untold(paths: &Paths) -> Vec<JoinRequest> {
     let now = chrono::Utc::now();
-    locked(paths, || {
+    locked(paths, |folder| {
         let mut file: RequestsFile = read_json(&paths.join_requests());
         let mut told = Vec::new();
         for request in file.requests.iter_mut().filter(|r| !r.announced && r.answer.is_none() && r.live(now)) {
@@ -543,7 +566,7 @@ pub fn untold(paths: &Paths) -> Vec<JoinRequest> {
             told.push(request.clone());
         }
         if !told.is_empty() {
-            let _ = write_json(&paths.join_requests(), &file);
+            let _ = folder.write(&paths.join_requests(), &file);
         }
         told
     })
@@ -583,10 +606,13 @@ pub fn browser_name(peers: &Peers, user_agent: &str) -> String {
 
 /// Take a request off the file once its link has its answer.
 pub fn forget_request(paths: &Paths, id: &str) {
-    locked(paths, || {
+    locked(paths, |folder| {
         let mut file: RequestsFile = read_json(&paths.join_requests());
+        let before = file.requests.len();
         file.requests.retain(|request| request.id != id);
-        let _ = write_json(&paths.join_requests(), &file);
+        if file.requests.len() != before {
+            let _ = folder.write(&paths.join_requests(), &file);
+        }
     })
     .ok();
 }
@@ -1056,5 +1082,50 @@ mod tests {
             summary,
             [("aa", "laptop", Trust::Personal), ("cc", "vps", Trust::ExecOnly), ("dd", "ipad", Trust::Personal)]
         );
+    }
+
+    /// A pass that wrote nothing to the devices folder (an empty `untold`, removing a name that is
+    /// not there, forgetting a gone request) must not wake `Devices::next_change`, or the hub's
+    /// `tell_of_browsers` and `remote::serve` loops wake each other in a 100% CPU spin.
+    #[tokio::test]
+    async fn a_pass_that_writes_nothing_does_not_wake_waiters() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let devices = Devices::of(&paths);
+        let pause = std::time::Duration::from_millis(20);
+
+        let change = devices.next_change();
+        assert!(untold(&paths).is_empty());
+        assert_eq!(Peers::open(&paths).remove("nobody").unwrap(), 0);
+        assert!(!Peers::open(&paths).remove_key("none").unwrap());
+        forget_request(&paths, "j-missing");
+        assert!(redeem(&paths, "nypi-missing").is_none());
+        assert!(answer(&paths, "000000", JoinAnswer::Refuse).is_err());
+        assert!(tokio::time::timeout(pause, change).await.is_err(), "no-op passes must not wake waiters");
+
+        // A real write wakes waiters immediately.
+        let change = devices.next_change();
+        let mut req = new("203.0.113.9:1", "123456");
+        req.kind = PeerKind::Browser;
+        let opened = open_request(&paths, req).unwrap();
+        assert!(tokio::time::timeout(pause, change).await.is_ok(), "open_request wrote and wakes waiters");
+
+        // Marking the browser request announced writes once; the next empty pass stays quiet.
+        let change = devices.next_change();
+        assert_eq!(untold(&paths).len(), 1);
+        assert!(tokio::time::timeout(pause, change).await.is_ok(), "announcing wrote and wakes waiters");
+
+        let change = devices.next_change();
+        assert!(untold(&paths).is_empty());
+        assert!(tokio::time::timeout(pause, change).await.is_err(), "empty untold stays quiet");
+
+        // Forgetting an existing request wakes waiters; forgetting it again does not.
+        let change = devices.next_change();
+        forget_request(&paths, &opened.id);
+        assert!(tokio::time::timeout(pause, change).await.is_ok());
+
+        let change = devices.next_change();
+        forget_request(&paths, &opened.id);
+        assert!(tokio::time::timeout(pause, change).await.is_err());
     }
 }
