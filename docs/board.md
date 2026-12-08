@@ -100,8 +100,6 @@ The conversation with Chat, what needs the user, and the box to talk to her.
   six-digit code as six large tiles) or a browser (*Let it in*, *Refuse*), a task that asked something (*See the
   task*); alerts are grouped in one card, each with *Dismiss*. The button pressed says what is happening and then
   what was done.
-- **The Principal at work:** one line under the conversation with its priority and what it works on; *Open* goes to
-  its activation.
 - **The box.** Enter sends (not while an input method is composing), Shift+Enter is a new line, `/` or ⌘K puts the
   cursor there. *Anywhere* chooses where the user speaks from: the hub, or a connected device, a folder, or a place of
   their last messages (the `say` action's `device` and `folder`). *Stop* stops what Chat is doing, asked twice.

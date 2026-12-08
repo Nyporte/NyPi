@@ -1511,8 +1511,8 @@ The board is your workspace with Lucia. On a computer a sidebar leads to each pa
 - **Lucia** opens on what needs you: a step to allow or not (with a reason she reads), a computer or browser asking
   to join (compare its six-digit code first), a task that asked you something or stopped, an alert. Then the
   conversation: her reply appears as she writes it, her thinking a quiet pulse you can open, each lookup one line.
-  *How she answered* under a reply shows her thoughts and lookups. What she plans in the background is one line
-  under the conversation; open it to follow. Type below (Enter sends, `/` or ⌘K jumps there); *Anywhere* chooses
+  *How she answered* under a reply shows her thoughts and lookups. What she plans in the background shows across
+  the top, and the panel beside the conversation opens to follow it. Type below (Enter sends, `/` or ⌘K jumps there); *Anywhere* chooses
   where you speak from, a device and a folder, which is where she works. *Stop* stops her.
 - **Work**: what runs now (with *Tell her…* and *Stop*), your goals with their next steps, plans, and tasks, what
   comes next, and the day in numbers. A task opens on its report and the evidence behind it; *Step by step* is the

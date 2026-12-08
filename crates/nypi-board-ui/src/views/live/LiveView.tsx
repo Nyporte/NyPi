@@ -6,19 +6,19 @@
 // What streams re-draws only itself: the conversation's settled turns are one memoized list, and
 // the reply being written subscribes to its own flight, so a piece of text never re-draws the rest.
 import clsx from "clsx";
-import { ArrowDown, ArrowUpRight } from "lucide-react";
+import { ArrowDown } from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 import type { ChatTurn, InboxItem, TraceList, TraceSummary } from "@/api/types";
 import { hoursBack } from "@/lib/traceIndex";
 import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
 import { isFlying } from "@/lib/flight";
-import { dayLabel, priorityCode } from "@/lib/format";
+import { dayLabel } from "@/lib/format";
 import { useApi } from "@/lib/useApi";
 import { useProgressive } from "@/lib/useProgressive";
 import { useBoard } from "@/store";
 import { NeedsYou } from "@/components/needs/NeedsYou";
-import { ErrorNote, Skeleton, Spinner } from "@/components/ui";
+import { ErrorNote, Skeleton } from "@/components/ui";
 import { Composer, type ComposerHandle, type Pending } from "./Composer";
 import { LiveReply } from "./LiveReply";
 import { Turn, UserBubble } from "./Turn";
@@ -28,30 +28,6 @@ const PIN_PX = 60;
 /** A click this recent inside the conversation means the reader opened something: what grows
  * then is theirs to read, not a reason to follow the bottom. */
 const CLICK_HOLD_MS = 900;
-
-function PlanningLine() {
-  const active = useBoard((s) => s.now?.planes?.principal.active ?? null);
-  const flying = useBoard((s) => isFlying(s.principalLive));
-  const liveId = useBoard((s) => (s.principalLive ? (s.principalLive.activationId ?? s.principalLive.id) : null));
-  const liveOrigin = useBoard((s) => s.principalLive?.origin ?? "");
-  const send = useBoard((s) => s.drawerSend);
-  if (!active && !flying) return null;
-  const id = liveId ?? active?.id ?? "";
-  return (
-    <div className="flex items-center gap-3 rounded-lg border border-dashed border-principal/25 px-4 py-2.5 text-sm">
-      <Spinner className="shrink-0 text-principal" />
-      <button type="button" className="min-w-0 flex-1 truncate text-left text-ink-2 hover:text-ink" onClick={() => send({ type: "showFlight" })}>
-        <span className="text-principal">Principal</span>
-        {active && <span className="tag mx-2">{priorityCode(active.priority)}</span>}
-        {liveOrigin || active?.topic}
-      </button>
-      <Link to={`/activation/${encodeURIComponent(id)}`} className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-ink-3 hover:text-ink">
-        Open
-        <ArrowUpRight className="h-3 w-3" />
-      </Link>
-    </div>
-  );
-}
 
 /** The settled conversation: drawn again only when a turn, the traces (`rev`), or the highlight
  * changes, and then each turn only when its own trace's summary is another object. */
@@ -331,8 +307,8 @@ export function LiveView() {
               <Tail pending={pending} />
             </div>
           )}
-          <div className={clsx("space-y-4", !empty && "mt-10")}>
-            <PlanningLine />
+          {/* Hidden while Needs You draws nothing, so its margin leaves no gap below the words. */}
+          <div className={clsx("empty:hidden", !empty && "mt-10")}>
             <NeedsYou items={inbox} onAnswer={(t) => composer.current?.fill(t)} />
           </div>
         </div>
