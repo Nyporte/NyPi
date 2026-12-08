@@ -1,12 +1,13 @@
 // Settings (`/settings`, decision D106): the model and thinking level each part of Lucia runs on,
-// who runs the Principal (decision D137, on the Planning card), and every prompt she reads, editable with ⌘S, the built-in text one click away, and Restore
-// default asked twice. A change applies from the next turn, planning step, or task. An unsaved
+// who runs the Principal (decision D137, on the Planning card), the specialists Lucia can hand work
+// to (read only), and every prompt she reads, editable with ⌘S, the built-in text one click away,
+// and Restore default asked twice. A change applies from the next turn, planning step, or task. An unsaved
 // draft is never overwritten by the board's own text and is not left behind without asking:
 // closing or reloading the page asks (beforeunload), and so does following a link inside the
 // board (the app uses a `BrowserRouter`, which has no navigation blocker; the browser's own Back
 // button is not asked about).
 import clsx from "clsx";
-import { ChevronRight, Cpu, RotateCcw } from "lucide-react";
+import { ChevronRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { act } from "@/api/client";
 import type { Action, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, SettingsView as SettingsData } from "@/api/types";
@@ -15,7 +16,7 @@ import { byProvider, modelLabel, offered } from "@/lib/models";
 import { planningWords, runnerLabel } from "@/lib/principal";
 import { Reveal } from "@/components/detail/parts";
 import { Button, CopyButton, ErrorNote, PageHead, SectionTitle, Skeleton, TwoStepButton } from "@/components/ui";
-import { Link } from "react-router-dom";
+import { Specialists } from "./Specialists";
 
 /** `principal` is given to the Planning card alone: who runs the Principal is chosen there, beside
  * the model that NyPi's own loop plans on or falls back to. */
@@ -277,6 +278,7 @@ export function SettingsView() {
                 ))}
               </div>
             </section>
+            <Specialists className="mt-12" />
             <section className="mt-12">
               <SectionTitle aside={dirty.size > 0 ? <span className="text-warn">{dirty.size} 个未保存</span> : null}>提示词</SectionTitle>
               <p className="-mt-1.5 mb-4 text-xs text-ink-3">每个提示词在使用时读取，修改在下次读取时生效。</p>
@@ -285,13 +287,6 @@ export function SettingsView() {
                   <Prompt key={p.name} prompt={p} open={open === p.name} onToggle={() => setOpen(open === p.name ? null : p.name)} reload={reload} onDirty={onDirty} />
                 ))}
               </ul>
-            </section>
-            <section className="mt-12 flex items-center gap-3 rounded-lg border border-dashed px-5 py-4 text-sm text-ink-2 md:hidden">
-              <Cpu className="h-4 w-4 text-ink-3" />
-              <span className="flex-1">开销、工具、设备和系统图</span>
-              <Link to="/health" className="link text-sm">
-                健康
-              </Link>
             </section>
           </>
         )}

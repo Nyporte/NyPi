@@ -1,8 +1,9 @@
 // Safe Markdown (no raw HTML): code blocks with their language and Copy, links inside the board
 // routed in place, `[[wikilinks]]` leading into Brain › Vault, and, where the reader gives `onCite`,
-// a worker's `[tN]` citations as marks that open the cited tool call.
+// a worker's `[tN]` citations as marks that open the cited tool call, or, where it gives `cite`,
+// marks it draws itself (report.md beside its Evidence Manifest).
 import clsx from "clsx";
-import { createContext, memo, useContext, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, type ComponentType, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { Link } from "react-router-dom";
 import remarkGfm from "remark-gfm";
@@ -19,10 +20,17 @@ function textOf(node: ReactNode): string {
   return "";
 }
 
-const CiteContext = createContext<((ref: string) => void) | null>(null);
+/** How a citation is drawn: by the reader's own mark, else as a button that calls `onCite`. */
+interface CiteWay {
+  onCite: ((ref: string) => void) | null;
+  As: ComponentType<{ id: string }> | null;
+}
+
+const CiteContext = createContext<CiteWay>({ onCite: null, As: null });
 
 function Cite({ id }: { id: string }) {
-  const onCite = useContext(CiteContext);
+  const { onCite, As } = useContext(CiteContext);
+  if (As) return <As id={id} />;
   return (
     <button
       type="button"
@@ -91,17 +99,21 @@ function transform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-export const Markdown = memo(function Markdown({ text, className, variant = "reply", onCite }: {
+export const Markdown = memo(function Markdown({ text, className, variant = "reply", onCite, cite }: {
   text: string;
   className?: string;
   variant?: "reply" | "note" | "ui";
   /** Makes `[tN]` citations marks that call this with `tN`. */
   onCite?: (ref: string) => void;
+  /** Draws each `[tN]` citation (outside code) with this. Keep it one component for the page's
+   * life: a new one would draw the whole text again. It wins over `onCite`. */
+  cite?: ComponentType<{ id: string }>;
 }) {
-  const source = linkReferences(withoutFrontMatter(text), !!onCite);
+  const source = linkReferences(withoutFrontMatter(text), !!(onCite || cite));
+  const way = useMemo<CiteWay>(() => ({ onCite: onCite ?? null, As: cite ?? null }), [onCite, cite]);
   return (
     <div className={clsx("prose-lucia", variant === "note" && "prose-note", variant === "ui" && "prose-ui", className)}>
-      <CiteContext.Provider value={onCite ?? null}>
+      <CiteContext.Provider value={way}>
         <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={transform} skipHtml>
           {source}
         </ReactMarkdown>

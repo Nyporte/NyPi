@@ -1,13 +1,13 @@
 // A task (`/task/:id`): how it stands and what it is for, the citations it makes, report.md beside
 // the Evidence Manifest, the goal's plan, its brief and findings, and the whole story step by step.
-// While it runs, its own stream keeps it current and the bar on top steers or stops it. Each task
-// is its own page (keyed by id): another task opens blank and at the top, never on this one's end.
+// While it runs, its own stream keeps it current and its run card, right under the header, is the one
+// place to steer, interrupt, or stop it. Each task is its own page (keyed by id): another task opens
+// blank and at the top, never on this one's end.
 import { shareList } from "@/lib/share";
 import clsx from "clsx";
-import { ArrowLeft, ArrowUpRight, CircleCheck, MessageSquareText, Square, TriangleAlert, Waypoints } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, CircleCheck, TriangleAlert, Waypoints } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { act } from "@/api/client";
 import { usePageStream } from "@/api/live";
 import type { PlaneLive, TaskDetail } from "@/api/types";
 import { plural, stamp, usageLine } from "@/lib/format";
@@ -18,43 +18,7 @@ import { Evidence } from "@/components/detail/Evidence";
 import { Story } from "@/components/detail/Story";
 import { Markdown } from "@/components/Markdown";
 import { RunCard } from "@/components/run/RunCard";
-import { Button, ErrorNote, SectionTitle, Skeleton, StatusTag, TwoStepButton } from "@/components/ui";
-import { isComposing } from "@/lib/keys";
-
-function SteerBar({ process }: { process: string }) {
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const send = async () => {
-    if (!text.trim() || busy) return;
-    setBusy(true);
-    const r = await act({ action: "message", process, text: text.trim() }, { done: "已发送引导" });
-    setBusy(false);
-    if (r.ok) setText("");
-  };
-  return (
-    <div className="flex items-center gap-2">
-      <div className="flex flex-1 items-center gap-2 rounded-md border bg-raised px-3 shadow-soft focus-within:border-accent/40">
-        <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-ink-3" />
-        <input
-          className="h-8 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-ink-3"
-          placeholder="引导：告诉它要改什么…"
-          value={text}
-          disabled={busy}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !isComposing(e)) {
-              e.preventDefault();
-              void send();
-            } else if (e.key === "Escape") setText("");
-          }}
-        />
-      </div>
-      <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="确认停止？" onConfirm={() => act({ action: "stop", process }, { done: "已停止" })}>
-        停止
-      </TwoStepButton>
-    </div>
-  );
-}
+import { Button, ErrorNote, SectionTitle, Skeleton, StatusTag } from "@/components/ui";
 
 export function TaskView() {
   const { id = "" } = useParams();
@@ -133,11 +97,7 @@ function TaskPage({ id }: { id: string }) {
             查看 Trace
           </Link>
         </div>
-        {data.live && (
-          <div className="mt-6">
-            <SteerBar process={data.live} />
-          </div>
-        )}
+        {data.live && <RunningNow live={data.live} fallback={data.flight ?? null} />}
         {data.prompt && <Brief text={data.prompt} />}
         {(refs.length > 0 || unknown.length > 0) && (
           <div className="mt-6 flex flex-wrap items-center gap-1.5 text-xs">
@@ -181,8 +141,6 @@ function TaskPage({ id }: { id: string }) {
             </div>
           )}
         </section>
-
-        {data.live && <RunningNow live={data.live} fallback={data.flight ?? null} />}
 
         <section className="mt-10">
           <SectionTitle aside={<span className="num">{plural(data.steps.length, "步")}</span>}>逐步过程</SectionTitle>
@@ -232,13 +190,14 @@ function Brief({ text }: { text: string }) {
 }
 
 /** The task's run as it goes: the only part of the page that follows the live stream, so the page
- * around it (the story, the evidence) is not drawn again at each word the worker writes. */
+ * around it (the story, the evidence) is not drawn again at each word the worker writes. The task
+ * can name its run a moment before the board's processes list it: nothing is drawn until they do. */
 function RunningNow({ live, fallback }: { live: string; fallback: PlaneLive | null }) {
   const process = useBoard((s) => s.now?.processes.find((p) => p.id === live) ?? null);
   const flight = useBoard((s) => s.workers[live] ?? null);
   if (!process) return null;
   return (
-    <section className="mt-10">
+    <section className="mt-6">
       <SectionTitle>正在运行</SectionTitle>
       <RunCard process={process} flight={flight ?? fallback} large />
     </section>

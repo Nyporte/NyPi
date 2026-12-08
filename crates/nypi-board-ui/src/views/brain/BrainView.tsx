@@ -1,5 +1,6 @@
 // Brain (`/brain`): what Lucia keeps, read-only: the Vault, Memory, the Portrait, her Self prompt
-// and Reflections, the DMN's idle passes, and Assets with the Outbox and Specialists.
+// and Reflections, the DMN's idle passes, and Assets. The Outbox is Health's, the Specialists are
+// Settings'.
 import type { BrainSummary } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { useRememberedTab } from "@/lib/routes";
@@ -27,16 +28,8 @@ export function BrainView() {
   return (
     <div className={vault ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto"}>
       <PageHead title="大脑" lede={`${sum?.agent || "Lucia"} 对世界、对你的了解与认知。`}>
-        <Tabs tabs={tabs} current={tab} onChange={setTab} className="hidden sm:flex" />
-        {/* Six tabs do not fit a phone's width: there they are one picker. */}
-        <select className="field touch:text-base sm:hidden" value={tab} onChange={(e) => setTab(e.target.value)} aria-label="大脑分区">
-          {tabs.map((t) => (
-            <option key={t.id} value={t.id}>
-              {typeof t.label === "string" ? t.label : t.id}
-              {t.count ? ` (${t.count})` : ""}
-            </option>
-          ))}
-        </select>
+        {/* On a phone the bar scrolls sideways, as Health's does. */}
+        <Tabs tabs={tabs} current={tab} onChange={setTab} />
       </PageHead>
       {vault ? (
         <Vault />

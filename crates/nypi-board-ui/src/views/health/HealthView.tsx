@@ -1,5 +1,5 @@
-// Health (`/health`): Economics & Cache, Tool Health, Reliability, Devices & Nodes, and the System
-// Map. One telemetry read serves the first three.
+// Health (`/health`): Economics & Cache, Tool Health, Reliability, the Outbox's deliveries, Devices &
+// Nodes, and the System Map. One telemetry read serves the first three.
 import clsx from "clsx";
 import { useEffect, useState } from "react";
 import type { Telemetry } from "@/api/types";
@@ -7,6 +7,7 @@ import { useApi } from "@/lib/useApi";
 import { ErrorNote, PageHead, Skeleton, Spinner, Tabs, useTab, type TabDef } from "@/components/ui";
 import { Devices } from "./Devices";
 import { Economics } from "./Economics";
+import { Outbox } from "./Outbox";
 import { Reliability } from "./Reliability";
 import { SystemMap } from "./SystemMap";
 import { ToolHealth } from "./ToolHealth";
@@ -15,6 +16,7 @@ const TABS: TabDef[] = [
   { id: "economics", label: "开销与缓存" },
   { id: "tools", label: "工具状况" },
   { id: "reliability", label: "可靠性" },
+  { id: "outbox", label: "发件箱" },
   { id: "devices", label: "设备与节点" },
   { id: "system", label: "系统图" },
 ];
@@ -44,7 +46,7 @@ export function HealthView() {
   );
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <PageHead title="健康" lede="三个平面的开销与可靠性、运行所在的设备，以及整个系统的全貌。" aside={range}>
+      <PageHead title="健康" lede="三个平面的开销与可靠性、通知的送达、运行所在的设备，以及整个系统的全貌。" aside={range}>
         <Tabs tabs={TABS} current={tab} onChange={setTab} />
       </PageHead>
       <div className="px-6 pb-16 pt-6 md:px-10">
@@ -62,6 +64,7 @@ export function HealthView() {
             {tab === "reliability" && <Reliability t={data} />}
           </div>
         )}
+        {tab === "outbox" && <Outbox />}
         {tab === "devices" && <Devices />}
         {tab === "system" && <SystemMap />}
       </div>

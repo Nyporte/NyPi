@@ -124,7 +124,8 @@ function ActivationPage({ id }: { id: string }) {
 /** The Principal as it works on this activation: the only part of the page that follows the live
  * stream, so the steps around it are not drawn again at each word it writes. */
 function PrincipalNow({ id }: { id: string }) {
-  const live = useBoard((s) => (s.principalLive?.id === id ? s.principalLive : null));
+  // A flight names its activation apart from its own id, as the Principal's card reads it.
+  const live = useBoard((s) => ((s.principalLive?.activationId ?? s.principalLive?.id) === id ? s.principalLive : null));
   const card = useBoard((s) => s.now?.planes?.principal);
   if (!live || !card) return null;
   return (

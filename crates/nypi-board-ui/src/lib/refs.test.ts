@@ -1,7 +1,7 @@
 // A worker's citations: tool steps by their [tN] mark or their place.
 import { describe, expect, it } from "vitest";
 import type { StoryStep } from "@/api/types";
-import { citedStep, citeOf, citedRefs, linkCitations, linkReferences, pickCitedTask, splitRefs, stepRefs, taskIdsIn } from "./refs";
+import { citedStep, citeOf, citedRefs, linkCitations, linkReferences, pickCitedTask, stepRefs, taskIdsIn } from "./refs";
 import { wikiHref } from "./wikilinks";
 
 const tool = (output: string | null): StoryStep => ({ kind: "tool", at: "", callId: "", name: "read", summary: "", arguments: "", output, truncated: false, isError: false, durationMs: null, device: null });
@@ -11,13 +11,8 @@ describe("refs", () => {
     const steps: StoryStep[] = [{ kind: "prompt", at: "", text: "", from: "" }, tool("[t1] fn main() {}"), tool("no mark"), tool("[t7] marked"), tool(null)];
     expect(stepRefs(steps)).toEqual([null, "t1", "t2", "t7", "t4"]);
   });
-  it("finds and splits citations", () => {
+  it("finds citations", () => {
     expect(citedRefs("a [t1] b [t2] c [t1]")).toEqual(["t1", "t2"]);
-    expect(splitRefs("x [t3] y")).toEqual([
-      { text: "x ", ref: null },
-      { text: "[t3]", ref: "t3" },
-      { text: " y", ref: null },
-    ]);
   });
   it("links citations outside code, unwrapping code that holds only citations", () => {
     expect(linkCitations("done [t1].")).toBe("done [t1](#cite-t1).");

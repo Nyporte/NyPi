@@ -20,19 +20,6 @@ export function citedRefs(text: string): string[] {
   return [...seen];
 }
 
-/** The text split into plain runs and `[tN]` citations, for highlighting. */
-export function splitRefs(text: string): { text: string; ref: string | null }[] {
-  const out: { text: string; ref: string | null }[] = [];
-  let last = 0;
-  for (const m of text.matchAll(/\[(t\d+)\]/g)) {
-    if (m.index! > last) out.push({ text: text.slice(last, m.index), ref: null });
-    out.push({ text: m[0], ref: m[1] });
-    last = m.index! + m[0].length;
-  }
-  if (last < text.length) out.push({ text: text.slice(last), ref: null });
-  return out;
-}
-
 /** The href a citation link gets before rendering; `citeOf` reads it back. */
 export const CITE_PREFIX = "#cite-";
 

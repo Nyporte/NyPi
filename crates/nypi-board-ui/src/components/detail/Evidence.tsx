@@ -1,9 +1,9 @@
 // The worker's report.md beside the Evidence Manifest the harness drew from its session (decision
 // D87): pointing at a `[tN]` in either lights it in both, and a citation that matches nothing is amber.
+// report.md is Markdown throughout (lists, tables, links), its citations marks drawn inside it.
 import clsx from "clsx";
 import { ShieldCheck, TriangleAlert } from "lucide-react";
-import { useMemo, useState } from "react";
-import { splitRefs } from "@/lib/refs";
+import { createContext, useContext, useMemo, useState } from "react";
 import { Markdown } from "../Markdown";
 
 export interface ManifestLine {
@@ -35,6 +35,23 @@ export function parseManifest(text: string): { title: string | null; lines: Mani
     lines.push({ ref: null, text: line.replace(/^\s*-\s*/, ""), quote: [], warning: /^WARNING/i.test(line.trim()) });
   }
   return { title, lines };
+}
+
+/** What a citation mark in report.md needs of the page: which one is lit, and how each was matched.
+ * Given by context, so lighting one draws the marks again and never the Markdown around them. */
+interface RefLight {
+  hover: string | null;
+  setHover: (id: string | null) => void;
+  verified: ReadonlySet<string>;
+  unknown: ReadonlySet<string>;
+}
+
+const RefLightContext = createContext<RefLight>({ hover: null, setHover: () => {}, verified: new Set(), unknown: new Set() });
+
+/** A `[tN]` in report.md, as `Markdown` draws it: one component for the page's life. */
+function ReportRef({ id }: { id: string }) {
+  const { hover, setHover, verified, unknown } = useContext(RefLightContext);
+  return <Ref id={id} active={hover === id} onHover={setHover} verified={verified.has(id)} unknown={unknown.has(id)} />;
 }
 
 function Ref({ id, active, onHover, verified, unknown }: { id: string; active: boolean; onHover: (id: string | null) => void; verified: boolean; unknown: boolean }) {
@@ -69,10 +86,9 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
 }) {
   const [hover, setHover] = useState<string | null>(null);
   const parsed = useMemo(() => parseManifest(manifest ?? ""), [manifest]);
-  const verified = new Set(verifiedRefs);
-  const unknown = new Set(unknownRefs);
-  // The report keeps its Markdown; its citations become marks a pointer can light.
-  const reportBlocks = useMemo(() => (report ?? "").split(/\n{2,}/), [report]);
+  const verified = useMemo(() => new Set(verifiedRefs), [verifiedRefs]);
+  const unknown = useMemo(() => new Set(unknownRefs), [unknownRefs]);
+  const light = useMemo<RefLight>(() => ({ hover, setHover, verified, unknown }), [hover, verified, unknown]);
 
   const reportSection = (
     <section className="min-w-0 rounded-lg border bg-raised">
@@ -80,23 +96,9 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
         <span className="text-xs font-semibold text-ink">report.md</span>
         <span className="text-2xs text-ink-3">由 Worker 撰写</span>
       </header>
-      <div className="space-y-3 px-4 py-3.5">
+      <div className="px-4 py-3.5">
         {report ? (
-          reportBlocks.map((block, i) =>
-            /\[t\d+\]/.test(block) && !block.trimStart().startsWith("#") && !block.includes("```") ? (
-              <p key={i} className="text-sm leading-[1.7] text-ink">
-                {splitRefs(block).map((part, j) =>
-                  part.ref ? (
-                    <Ref key={j} id={part.ref} active={hover === part.ref} onHover={setHover} verified={verified.has(part.ref)} unknown={unknown.has(part.ref)} />
-                  ) : (
-                    <InlineMd key={j} text={part.text} />
-                  ),
-                )}
-              </p>
-            ) : (
-              <Markdown key={i} text={block} variant="ui" />
-            ),
-          )
+          <Markdown text={report} variant="ui" cite={ReportRef} />
         ) : (
           <p className="text-sm text-ink-3">未写 report.md，审核依据的是 Worker 的回复</p>
         )}
@@ -141,56 +143,36 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
   );
 
   return (
-    <div className="space-y-4">
-      {uncheckedChange && (
-        <div className="flex gap-2.5 rounded-md border border-warn/25 bg-warn/[0.07] px-3.5 py-3 text-sm">
-          <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
-          <p className="text-ink">
-            <span className="font-medium">改动未经校验。</span><span className="text-ink-2">任务修改了文件并报告完成，但之后没有任何校验。</span>
-          </p>
+    <RefLightContext.Provider value={light}>
+      <div className="space-y-4">
+        {uncheckedChange && (
+          <div className="flex gap-2.5 rounded-md border border-warn/25 bg-warn/[0.07] px-3.5 py-3 text-sm">
+            <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
+            <p className="text-ink">
+              <span className="font-medium">改动未经校验。</span><span className="text-ink-2">任务修改了文件并报告完成，但之后没有任何校验。</span>
+            </p>
+          </div>
+        )}
+        <div className={clsx("grid gap-4", !stacked && "xl:grid-cols-2")}>
+          {manifestFirst ? (
+            <>
+              {manifestSection}
+              {reportSection}
+            </>
+          ) : (
+            <>
+              {reportSection}
+              {manifestSection}
+            </>
+          )}
         </div>
-      )}
-      <div className={clsx("grid gap-4", !stacked && "xl:grid-cols-2")}>
-        {manifestFirst ? (
-          <>
-            {manifestSection}
-            {reportSection}
-          </>
-        ) : (
-          <>
-            {reportSection}
-            {manifestSection}
-          </>
+        {(verifiedRefs.length > 0 || unknownRefs.length > 0) && (
+          <p className="text-xs text-ink-3">
+            {verifiedRefs.length} 处引用对应到工具调用
+            {unknownRefs.length > 0 && <span className="text-warn"> · {unknownRefs.join(", ")} 无对应</span>}
+          </p>
         )}
       </div>
-      {(verifiedRefs.length > 0 || unknownRefs.length > 0) && (
-        <p className="text-xs text-ink-3">
-          {verifiedRefs.length} 处引用对应到工具调用
-          {unknownRefs.length > 0 && <span className="text-warn"> · {unknownRefs.join(", ")} 无对应</span>}
-        </p>
-      )}
-    </div>
-  );
-}
-
-/** Bold and code inside a cited paragraph, without a full Markdown pass. */
-function InlineMd({ text }: { text: string }) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return (
-    <>
-      {parts.map((p, i) =>
-        p.startsWith("**") ? (
-          <strong key={i} className="font-semibold">
-            {p.slice(2, -2)}
-          </strong>
-        ) : p.startsWith("`") ? (
-          <code key={i} className="rounded-xs bg-ink/[0.06] px-1 text-[0.86em]">
-            {p.slice(1, -1)}
-          </code>
-        ) : (
-          <span key={i}>{p}</span>
-        ),
-      )}
-    </>
+    </RefLightContext.Provider>
   );
 }
