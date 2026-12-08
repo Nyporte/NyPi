@@ -10,7 +10,9 @@ use nypi_ai::{AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, 
 use nypi_vault::secrets::LiveScrubber;
 use serde_json::{Value, json};
 
-/// Where a result's details keep the arguments an agent gave after it announced the call.
+/// Where a result's details keep the arguments the evidence reads a call by, when the transcript's
+/// call does not hold them: those an agent gave after it announced the call, or a Fabric tool's
+/// own arguments, which a lazy call (`call_mcp_tool`) carries inside its input (decision D140).
 pub(crate) const ARGUMENTS_DETAIL: &str = "acpArguments";
 
 /// One run of the agent, as the runtime's events and transcript see it.
@@ -270,18 +272,24 @@ impl Translate {
             details[ARGUMENTS_DETAIL] = run.arguments.clone();
         }
         // A Fabric call an agent reports without its output (agy 1.5.13 does): what the hub
-        // carried out and kept is the evidence.
+        // carried out and kept is the evidence. A lazy one is found by the tool and the
+        // arguments inside its wrapper, which are what the evidence shows of it.
         let mut text = reported.map(|text| scrubber.scrub(&text));
-        if let Some((server, log)) = &self.fabric
-            && let Some(tool) = crate::fabric::fabric_tool(&run.name, server)
-            && let Some(record) = crate::fabric::take_record(log, tool, &run.arguments)
-        {
-            if text.is_none() {
-                text = Some(record.output.clone());
-                failed = failed || record.is_error;
+        let fabric = self.fabric.as_ref().and_then(|(server, log)| {
+            crate::fabric::fabric_call(&run.name, &run.arguments, server).map(|call| (call, log))
+        });
+        if let Some(((tool, arguments), log)) = fabric {
+            if run.name == super::mcp_call::CALL_MCP_TOOL {
+                details[ARGUMENTS_DETAIL] = arguments.clone();
             }
-            details["fabricTool"] = json!(record.tool);
-            details["fabricDevice"] = json!(record.device);
+            if let Some(record) = crate::fabric::take_record(log, &tool, &arguments) {
+                if text.is_none() {
+                    text = Some(record.output.clone());
+                    failed = failed || record.is_error;
+                }
+                details["fabricTool"] = json!(record.tool);
+                details["fabricDevice"] = json!(record.device);
+            }
         }
         let text = match text {
             Some(text) => text,
@@ -387,8 +395,8 @@ pub(crate) fn tool_name(call: &Value) -> String {
 }
 
 /// The arguments an agent gives a call: the protocol's `rawInput`, else what the agent adds.
-fn raw_input(call: &Value) -> Option<&Value> {
-    ["rawInput", "args"]
+pub(crate) fn raw_input(call: &Value) -> Option<&Value> {
+    ["rawInput", "arguments", "args"]
         .map(|key| &call[key])
         .into_iter()
         .find(|given| given.as_object().is_some_and(|m| !m.is_empty()))

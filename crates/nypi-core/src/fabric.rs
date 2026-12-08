@@ -52,9 +52,17 @@ pub const PREFIX: &str = "nypi_";
 /// The fabric tool a name means, when it is one of the session's server named `server`: the
 /// name with the agent's MCP prefix taken off (`mcp_<server>_nypi_read`, `mcp__<server>__nypi_read`).
 pub fn fabric_tool<'a>(name: &'a str, server: &str) -> Option<&'a str> {
-    let single = format!("mcp_{server}_");
-    let double = format!("mcp__{server}__");
-    name.strip_prefix(&single).or_else(|| name.strip_prefix(&double)).filter(|rest| rest.starts_with(PREFIX))
+    crate::acp_worker::mcp_call::eager(name, server).filter(|tool| tool.starts_with(PREFIX))
+}
+
+/// The fabric tool a call is of, and the arguments that tool is given, when it is one of the
+/// session's server named `server`, written either way an agent writes it (decision D140): by an
+/// eager name (`fabric_tool`, its input the tool's arguments), or through agy's lazy wrapper
+/// (`call_mcp_tool` with `{ "ServerName": server, "ToolName": "nypi_...", "Arguments": {...} }`).
+/// `input` is the call's input as the agent last reported it. A wrapper naming any other server,
+/// or a tool that is not the fabric's, is no fabric call.
+pub fn fabric_call(name: &str, input: &Value, server: &str) -> Option<(String, Value)> {
+    crate::acp_worker::mcp_call::of_server(name, input, server).filter(|(tool, _)| tool.starts_with(PREFIX))
 }
 
 /// What the session offers and how it reaches it.
@@ -434,6 +442,30 @@ mod tests {
         assert_eq!(fabric_tool("mcp_other_server_nypi_bash", "nypi_0a1b2c3d"), None);
         assert_eq!(fabric_tool("mcp_nypi_0a1b2c3d_rm", "nypi_0a1b2c3d"), None);
         assert_eq!(fabric_tool("run_command", "nypi_0a1b2c3d"), None);
+    }
+
+    /// agy 1.5.26 calls every MCP tool through one wrapper (decision D140): a fabric call is
+    /// told by the wrapper's server and tool, and carries the tool's arguments inside it.
+    #[test]
+    fn a_lazy_call_is_a_fabric_call_only_for_this_sessions_server() {
+        let server = "nypi_0a1b2c3d";
+        let arguments = json!({ "device": "vps", "command": "cargo test" });
+        let eager = fabric_call("mcp_nypi_0a1b2c3d_nypi_bash", &arguments, server);
+        assert_eq!(eager, Some(("nypi_bash".into(), arguments.clone())));
+        let lazy = json!({ "ServerName": server, "ToolName": "nypi_bash", "Arguments": arguments });
+        assert_eq!(fabric_call("call_mcp_tool", &lazy, server), Some(("nypi_bash".into(), arguments.clone())));
+        let camel = json!({ "serverName": server, "toolName": "nypi_bash", "arguments": arguments });
+        assert_eq!(fabric_call("call_mcp_tool", &camel, server), Some(("nypi_bash".into(), arguments.clone())));
+        for other in [
+            json!({ "ServerName": "github", "ToolName": "nypi_bash", "Arguments": arguments }),
+            json!({ "ServerName": "nypi_ffffffff", "ToolName": "nypi_bash", "Arguments": arguments }),
+            json!({ "ServerName": server, "ToolName": "rm", "Arguments": arguments }),
+            json!({ "ServerName": server }),
+            json!({ "title": "MCP Tool nypi_bash" }),
+        ] {
+            assert_eq!(fabric_call("call_mcp_tool", &other, server), None, "{other}");
+        }
+        assert_eq!(fabric_call("run_command", &lazy, server), None, "only the wrapper is read as one");
     }
 
     #[test]

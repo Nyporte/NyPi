@@ -84,21 +84,78 @@ impl Ask {
     }
 }
 
-/// Why NyPi's own approval policy would ask about an external agent's action, judged as the NyPi
-/// tool it is like (as `Guard::check_external` judges it).
-pub(super) fn external_ask(policy: &Policy, kind: &str, arguments: &Value, locations: &[String]) -> Option<Ask> {
-    // Whatever the agent calls its tool: one that names a credential the way `http_request` does.
-    if let Some(ask) = policy.credential_use(arguments) {
-        return Some(ask);
-    }
-    let mut paths: Vec<String> = locations.to_vec();
-    let mut commands = Vec::new();
-    collect_external(arguments, &mut paths, &mut commands);
-    commands.iter().find_map(|command| policy.check("bash", &json!({ "command": command }))).or_else(|| {
-        let tool = if matches!(kind, "read" | "search" | "fetch" | "think") { "read" } else { "write" };
-        paths.iter().find_map(|path| policy.check(tool, &json!({ "path": path })))
-    })
+/// What NyPi's own approval policy says of an external agent's action (decision D140).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum External {
+    /// It may run without a question: the policy read what it does and found nothing to ask
+    /// about, or approvals are off.
+    Clear,
+    /// One of NyPi's own rules asks about it, for this reason.
+    Asked(Ask),
+    /// Nothing NyPi's rules can read says what it does (another MCP server's tool, a fetch, a kind
+    /// with no path or command): the agent's own question goes to the reviewer, then the user.
+    Opaque,
 }
+
+/// An external agent's action, as `external` judges it.
+pub(super) struct ExternalAction<'a> {
+    /// Its ACP kind (`read`, `edit`, `execute`, ...), empty when it has none.
+    pub kind: &'a str,
+    /// The names it may be on the user's approval list by (`mcp_call::listed_names`).
+    pub names: &'a [String],
+    pub arguments: &'a Value,
+    /// The arguments of the tool a lazy MCP call (`call_mcp_tool`) carries inside its input.
+    pub wrapped: Option<&'a Value>,
+    pub locations: &'a [String],
+    /// Whether it is a call of a tool on an MCP server, which NyPi cannot read the effect of.
+    pub mcp: bool,
+}
+
+/// What NyPi's own approval policy says of an external agent's action, judged as the NyPi tool it
+/// is like (as `Guard::check_external` judges it) and by the approval mode, as a NyPi worker's
+/// call is (decision D140). Using a credential for a host it is not trusted with is the user's
+/// question in every mode.
+pub(super) fn external(policy: &Policy, action: &ExternalAction<'_>) -> External {
+    // Whatever the agent calls its tool: one that names a credential the way `http_request` does,
+    // itself or inside a lazy MCP call's wrapper.
+    let credential = || action.wrapped.and_then(|wrapped| policy.credential_use(wrapped));
+    if let Some(ask) = policy.credential_use(action.arguments).or_else(credential) {
+        return External::Asked(ask);
+    }
+    if policy.mode == ApprovalMode::Off {
+        return External::Clear;
+    }
+    if let Some(ask) = action.names.iter().find_map(|name| policy.listed(name)) {
+        return External::Asked(ask);
+    }
+    let mut paths: Vec<String> = action.locations.to_vec();
+    let mut commands = Vec::new();
+    collect_external(action.arguments, &mut paths, &mut commands);
+    let reads = matches!(action.kind, "read" | "search");
+    let asked =
+        commands.iter().find_map(|command| policy.check("bash", &json!({ "command": command }))).or_else(|| {
+            let tool = if reads || matches!(action.kind, "fetch" | "think") { "read" } else { "write" };
+            paths.iter().find_map(|path| policy.check(tool, &json!({ "path": path })))
+        });
+    if let Some(ask) = asked {
+        return External::Asked(ask);
+    }
+    // What the rules above could read: the paths of a file action, the command of a shell one.
+    let read = !action.mcp
+        && match action.kind {
+            "read" | "search" | "edit" | "delete" | "move" => !paths.is_empty(),
+            "execute" => !commands.is_empty(),
+            _ => false,
+        };
+    match policy.mode {
+        // As `UNGATED_TOOLS`: only what does nothing but read runs unasked.
+        ApprovalMode::All if read && reads => External::Clear,
+        ApprovalMode::All => External::Asked(Ask::Reviewer("approval mode is `all`".into())),
+        _ if read => External::Clear,
+        _ => External::Opaque,
+    }
+}
+
 /// Tools that never need approval in `all` mode: they only read, or (self_prompt) version every edit.
 const UNGATED_TOOLS: [&str; 8] =
     ["read", "grep", "find", "ls", "self_prompt", "vault_search", "vault_read", "vault_list"];
@@ -210,6 +267,10 @@ impl Policy {
             local: true,
         };
         (policy, invalid)
+    }
+
+    pub(super) fn mode(&self) -> ApprovalMode {
+        self.mode
     }
 
     /// Why a tool named `tool` needs approval whatever it is asked to do: it is on the user's list.
@@ -464,7 +525,15 @@ mod tests {
             let settings = ApprovalSettings { mode, tools: vec!["http_request".into()], ..Default::default() };
             let (policy, _) = Policy::new(&settings);
             assert!(matches!(policy.check("http_request", &request), Some(Ask::User(_))), "{mode:?}");
-            assert!(matches!(external_ask(&policy, "fetch", &request, &[]), Some(Ask::User(_))), "{mode:?}");
+            let action = ExternalAction {
+                kind: "fetch",
+                names: &[],
+                arguments: &request,
+                wrapped: None,
+                locations: &[],
+                mcp: false,
+            };
+            assert!(matches!(external(&policy, &action), External::Asked(Ask::User(_))), "{mode:?}");
         }
         let trusted = [("api".to_string(), vec!["api.example.com".to_string()])].into();
         let settings = ApprovalSettings { trusted_credentials: trusted, ..Default::default() };

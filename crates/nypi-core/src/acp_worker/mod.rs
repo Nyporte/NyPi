@@ -14,8 +14,11 @@
 //!   which keeps them from what `Protected` names whatever the agent decides to ask about. (An
 //!   agent may run commands it judges safe without asking; agy does.)
 //! - Its questions: each `session/request_permission` goes through the Inspector, the guard
-//!   first, then the approval reviewer, then the user, with the same timeout as NyPi's own calls.
-//!   An approval is always for this call only, never "always".
+//!   first, then NyPi's own approval policy and mode as for a worker's call (decision D140), then
+//!   the approval reviewer, then the user, with the same timeout as NyPi's own calls. An approval
+//!   is always for this call only, never "always". A question about a call of the task's own
+//!   Fabric server, named eagerly or through agy's lazy `call_mcp_tool` (`mcp_call.rs`), is
+//!   answered yes at once: the hub's Fabric gate judges the call itself.
 //! - What it reports: a call the guard would refuse that ran without asking stops the task.
 //!
 //! Only the protocol's standard fields are relied on (a tool call's `kind`, `title`, `content`,
@@ -41,6 +44,7 @@ use crate::ledger::TaskId;
 
 mod check;
 mod launch;
+pub(crate) mod mcp_call;
 mod session;
 mod translate;
 
@@ -48,7 +52,7 @@ pub use check::{CheckLine, check};
 pub use launch::{LaunchInputs, launch, resolve_binary};
 pub use session::SessionWants;
 pub(crate) use session::{configure, new_session};
-pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, usage_of};
+pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, raw_input, usage_of};
 use translate::{ToolRun, arguments_of, finish_failed, locations_of, output_text, summary_of, tool_name};
 
 /// The protocol version spoken.
@@ -560,11 +564,12 @@ impl AcpWorker {
         let arguments = arguments_of(call);
         let locations = locations_of(call);
         let tool = tool_name(call);
-        // A tool of this session's own Fabric server: the hub's Fabric gate judges the call when
-        // it arrives (guard, reviewer, user), so asking here too would ask the user twice. Only
-        // the session's unguessable server name counts; any other name is judged as usual.
-        if let (Some(server), Some(allow)) = (self.setup.fabric_server_name.as_deref(), allow.as_ref())
-            && crate::fabric::fabric_tool(&tool, server).is_some()
+        // A tool of this session's own Fabric server, by its name or through agy's lazy wrapper
+        // (decision D140): the hub's Fabric gate judges the call when it arrives (guard,
+        // reviewer, user), so asking here too would ask the user twice. Only the session's
+        // unguessable server name counts; any other server is judged as usual.
+        if let Some(allow) = allow.as_ref()
+            && self.is_fabric(&tool, &arguments)
         {
             client.respond(request, json!({ "outcome": { "outcome": "selected", "optionId": allow } }));
             return;
@@ -603,12 +608,12 @@ impl AcpWorker {
         });
     }
 
-    /// Whether a tool the agent names is one of this session's Fabric server's.
-    fn is_fabric(&self, name: &str) -> bool {
+    /// Whether a call the agent names `name`, with `input`, is of this session's Fabric server.
+    fn is_fabric(&self, name: &str, input: &Value) -> bool {
         self.setup
             .fabric_server_name
             .as_deref()
-            .is_some_and(|server| crate::fabric::fabric_tool(name, server).is_some())
+            .is_some_and(|server| crate::fabric::fabric_call(name, input, server).is_some())
     }
 
     /// Follow one `session/update`. Returns why the run must stop, when a call the guard
@@ -639,7 +644,7 @@ impl AcpWorker {
                 if matches!(status, "completed" | "failed") {
                     let (tool, output) = tr.end_tool(id, update, status == "failed", &self.scrubber)?;
                     // A call that failed was carried out too, as far as it went.
-                    let refused = if asked.contains(id) || self.is_fabric(&tool.name) {
+                    let refused = if asked.contains(id) || self.is_fabric(&tool.name, &tool.arguments) {
                         None
                     } else {
                         let target = self.setup.target.as_ref();

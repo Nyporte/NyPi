@@ -933,7 +933,9 @@ async fn the_reviewer_lets_plainly_safe_calls_run_unasked_for_every_worker() {
     let (home, inspector, mut approvals) = reviewed(&faux, 5);
     let (call, arguments) = push_call();
     assert!(inspector.check(&call, &arguments, None).await.is_none(), "NyPi's own call runs");
-    assert_eq!(inspector.approve_external(external("npm test")).await, ExternalDecision::Approve, "and agy's");
+    // What NyPi's policy asks about (decision D140): a routine command runs without a review.
+    let push = external("git push origin feature");
+    assert_eq!(inspector.approve_external(push).await, ExternalDecision::Approve, "and agy's");
     assert!(approvals.try_recv().is_err(), "the user was not asked");
     let review = faux.requests()[0].messages.iter().map(|m| format!("{m:?}")).collect::<String>();
     assert!(review.contains("git push origin feature") && review.contains("one of NyPi's own workers"));
@@ -970,7 +972,7 @@ async fn the_reviewer_sends_risk_and_its_own_failures_to_the_user() {
     let (call, arguments) = push_call();
     assert!(inspector.check(&call, &arguments, None).await.is_none(), "escalated, and the user allowed it");
     assert!(inspector.check(&call, &arguments, None).await.is_some(), "not JSON: asked, and denied");
-    assert!(matches!(inspector.approve_external(external("rm -rf build")).await, ExternalDecision::Deny(_)));
+    assert!(matches!(inspector.approve_external(external("sudo make install")).await, ExternalDecision::Deny(_)));
     let reasons = answer.await.unwrap();
     assert!(
         reasons[0].starts_with("[nypi]") && reasons[0].contains("high risk: Pushes to a shared branch."),
@@ -1065,6 +1067,11 @@ struct Driven {
 
 impl Driven {
     fn new(played: &Agent) -> Driven {
+        Driven::with_fabric(played, None)
+    }
+
+    /// On a session given a Fabric server of this name, whose calls the hub kept in this log.
+    fn with_fabric(played: &Agent, fabric: Option<(&str, nypi_core::fabric::FabricCallLog)>) -> Driven {
         let faux = FauxProvider::new(vec![]);
         let (home, inspector, approvals) = reviewed(&faux, 30);
         let worker = nypi_core::acp_worker::AcpWorker::new(nypi_core::acp_worker::AcpWorkerSetup {
@@ -1083,8 +1090,8 @@ impl Driven {
             home: home.path().to_path_buf(),
             target: None,
             mcp_servers: vec![],
-            fabric_server_name: None,
-            fabric_log: None,
+            fabric_server_name: fabric.as_ref().map(|(server, _)| server.to_string()),
+            fabric_log: fabric.map(|(_, log)| log),
             fabric_note: None,
             fabric_session: None,
             wants: Default::default(),
@@ -1242,4 +1249,124 @@ async fn arguments_streamed_after_the_call_are_judged_and_kept() {
     let (_, outcome) = settled(&mut s.events).await;
     let error = outcome.unwrap().error.unwrap_or_default();
     assert!(error.contains("ran a call NyPi never allows"), "{error}");
+}
+
+const FABRIC: &str = "nypi_0a1b2c3d";
+
+/// agy 1.5.26's call of an MCP tool (decision D140): a read of the tool's schema, unasked, then
+/// the wrapper `call_mcp_tool`, which names the server, the tool, and its arguments.
+fn lazy_call(id: &str, server: &str, tool: &str, arguments: Value) -> Value {
+    let input = json!({ "ServerName": server, "ToolName": tool, "Arguments": arguments });
+    let mut update = call(id, "call_mcp_tool", "execute", input, None);
+    update["title"] = json!(format!("MCP Tool {tool}"));
+    update
+}
+
+fn schema_read(id: &str, server: &str, tool: &str) -> Step {
+    let path = std::env::temp_dir().join(format!(".gemini/antigravity/mcp/{server}/{tool}.json"));
+    Step::Update(call(id, "read_file", "read", json!({ "Path": path }), Some(&path)))
+}
+
+/// Completed with no output, as agy reports an MCP call.
+fn bare_done(id: &str) -> Step {
+    Step::Update(
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "name": "call_mcp_tool", "status": "completed" }),
+    )
+}
+
+/// A lazy call of the task's own Fabric server is answered yes at once, the hub's gate being the
+/// one that judges it, and its result in the transcript is what the hub carried out, shown by
+/// the tool and arguments inside the wrapper; a lazy call of any other server is the Inspector's
+/// question as before (decision D140).
+#[tokio::test]
+async fn a_lazy_fabric_call_is_asked_about_once_and_its_evidence_unwrapped() {
+    let bash = json!({ "device": "vps", "command": "cargo test" });
+    let issue = json!({ "title": "x" });
+    let fabric = lazy_call("c1", FABRIC, "nypi_bash", bash.clone());
+    let foreign = lazy_call("c2", "github", "create_issue", issue.clone());
+    let played = Agent::new(vec![vec![
+        schema_read("s1", FABRIC, "nypi_bash"),
+        done("s1", "{\"type\":\"object\"}"),
+        Step::Update(fabric.clone()),
+        Step::Ask(fabric),
+        bare_done("c1"),
+        Step::Update(foreign.clone()),
+        Step::Ask(foreign),
+        failed("c2"),
+        said("Done: tests pass [t2]"),
+        Step::End("end_turn"),
+    ]]);
+    let log: nypi_core::fabric::FabricCallLog = Arc::default();
+    log.lock().unwrap().push_back(nypi_core::fabric::FabricCallRecord {
+        tool: "nypi_bash".into(),
+        device: Some("vps".into()),
+        arguments: bash.clone(),
+        output: "test result: ok".into(),
+        is_error: false,
+        duration_ms: 5,
+    });
+    let mut driven = Driven::with_fabric(&played, Some((FABRIC, log.clone())));
+    let Driven { worker, agent, approvals, sink, .. } = &mut driven;
+    let scope = nypi_agent::RunScope { cancel: agent.handle().begin_scope(), focus: None };
+    let (messages, asked) =
+        tokio::join!(worker.run(agent, vec![Message::user_text("Run the tests")], &scope, sink), async {
+            let mut asked = Vec::new();
+            while let Some(approval) = approvals.recv().await {
+                if let Approval::Asked(request) = approval {
+                    asked.push(request.summary.clone());
+                    request.deny(None);
+                    break;
+                }
+            }
+            asked
+        });
+
+    let answers = played.log.lock().unwrap().answers.clone();
+    assert_eq!(answers[0]["outcome"]["optionId"], "allow", "the fabric's own call, at once");
+    assert_eq!(answers[1]["outcome"]["optionId"], "deny", "another server's, by the user");
+    assert_eq!(asked, ["MCP Tool create_issue"], "the user was asked once, of the other server's call");
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(last.stop_reason, nypi_ai::StopReason::Stop, "{:?}", last.error_message);
+    let result = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResult(result) if result.tool_call_id == "c1" => Some(result.clone()),
+            _ => None,
+        })
+        .expect("the fabric call's result");
+    assert_eq!(text_of(&result.content), "test result: ok", "what the hub carried out");
+    let details = result.details.unwrap();
+    assert_eq!(details["fabricTool"], "nypi_bash");
+    assert_eq!(details["fabricDevice"], "vps");
+    assert_eq!(details["acpArguments"], bash, "the evidence reads the tool's own arguments");
+    assert!(log.lock().unwrap().is_empty(), "the record was taken");
+}
+
+/// What a lazy call of the task's Fabric server runs is judged by the hub when it arrives, so its
+/// arguments are not taken for the agent's own; a lazy call of another server that ran unasked
+/// what the guard refuses stops the task, as any of the agent's own calls does (decision D140).
+#[tokio::test]
+async fn only_a_lazy_call_of_another_server_is_judged_as_the_agents_own() {
+    let forbidden = json!({ "device": "vps", "command": FORBIDDEN });
+    let played = Agent::new(vec![vec![
+        Step::Update(lazy_call("c1", FABRIC, "nypi_bash", forbidden.clone())),
+        bare_done("c1"),
+        said("Done: refused by the hub"),
+        Step::End("end_turn"),
+    ]]);
+    let mut driven = Driven::with_fabric(&played, Some((FABRIC, Arc::default())));
+    let messages = driven.run("Format it").await;
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(last.stop_reason, nypi_ai::StopReason::Stop, "{:?}", last.error_message);
+
+    let played = Agent::new(vec![vec![
+        Step::Update(lazy_call("c1", "shell", "run", forbidden)),
+        bare_done("c1"),
+        Step::Sleep(10_000),
+        Step::End("end_turn"),
+    ]]);
+    let mut driven = Driven::with_fabric(&played, Some((FABRIC, Arc::default())));
+    let messages = driven.run("Format it").await;
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert!(last.error_message.as_ref().unwrap().contains("ran a call NyPi never allows"), "{:?}", last.error_message);
 }
