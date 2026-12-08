@@ -1,7 +1,7 @@
 // One turn of the conversation: the user's words on the right with where they spoke from, Lucia's
 // on the left as written (an update the Principal had her give is marked; a lookup that follows a
-// reply is a second bubble under it, decision D114), the chips of what the reply points at, and its
-// trace card. Older replies' `[tN]` citations still open the cited tool call in the drawer.
+// reply is a second bubble under it, decision D114), the chips of what the reply points at, its
+// trace's quiet line, and its actions. Older replies' `[tN]` citations still open the cited tool call in the drawer.
 import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
 import { memo, useCallback, useEffect, useState } from "react";
@@ -118,7 +118,14 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
           {failure ? <Failure {...failure} /> : <ReplyText turnId={turn.turnId} text={turn.replyText} onCite={onCite} />}
           <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}
-          <div className="-ml-1.5 mt-1.5 flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100 hover-none:opacity-100">
+          {/* Faint at rest, so it is found without hunting, and sharp under the pointer or focus.
+              Close under the trace's line when there is one, which already parts it from the prose. */}
+          <div
+            className={clsx(
+              "-ml-1.5 flex h-6 items-center gap-0.5 opacity-60 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100 hover-none:opacity-100",
+              showTrace ? "mt-0.5" : "mt-2",
+            )}
+          >
             <CopyButton text={turn.replyText} />
             <button
               type="button"

@@ -1,0 +1,59 @@
+// The top bar speaks only when there is something to see: what `pulseOf` shows and hides.
+import { describe, expect, it } from "vitest";
+import type { ActivationCard, Now, PlaneLive, Process } from "@/api/types";
+import { pulseOf } from "./pulse";
+
+function card(id: string): ActivationCard {
+  return { id, priority: "P1 Event", kind: "taskSettled", topic: "t" } as ActivationCard;
+}
+
+function process(id: string, kind: string, task = true): Process {
+  return { id, task: task ? { id: "t", goal: "g" } : null, step: { kind, since: "" } } as unknown as Process;
+}
+
+function now(over: { active?: ActivationCard | null; suspended?: ActivationCard[]; queued?: ActivationCard[]; processes?: Process[]; inbox?: number } = {}): Now {
+  return {
+    processes: over.processes ?? [],
+    inbox: Array.from({ length: over.inbox ?? 0 }, (_, i) => ({ key: `k${i}` })),
+    planes: {
+      chat: { on: true, model: "m", live: null },
+      principal: { on: true, model: "m", active: over.active ?? null, suspended: over.suspended ?? [], queued: over.queued ?? [], decisionsToday: 0, costToday: 0, live: null },
+    },
+  } as unknown as Now;
+}
+
+describe("the top bar's pulse", () => {
+  it("shows nothing while every plane is idle and nothing waits", () => {
+    for (const snapshot of [null, now(), now({ processes: [process("w1", "idle"), process("w2", "thinking", false)] })]) {
+      const p = pulseOf(snapshot, null);
+      expect(p.principal.shown).toBe(false);
+      expect(p.workers.shown).toBe(false);
+      expect(p.needs).toBe(0);
+      expect(p.running).toBe(false);
+    }
+  });
+
+  it("shows the Principal while it works, from its activation or its flight", () => {
+    const active = pulseOf(now({ active: card("a") }), null);
+    expect(active.principal).toMatchObject({ shown: true, busy: true, step: "进行中", priority: "P1" });
+    expect(active.running).toBe(true);
+    const flying = pulseOf(now(), { plane: "principal", id: "p", step: "Thinking", brief: true } as PlaneLive);
+    expect(flying.principal).toMatchObject({ shown: true, busy: true });
+  });
+
+  it("shows the Principal holding suspended or queued work, without calling it running", () => {
+    const held = pulseOf(now({ suspended: [card("s")], queued: [card("q1"), card("q2")] }), null);
+    expect(held.principal).toMatchObject({ shown: true, busy: false, step: "", suspended: 1, queued: 2 });
+    expect(held.running).toBe(false);
+  });
+
+  it("counts running and retrying Workers, and shows them only then", () => {
+    const p = pulseOf(now({ processes: [process("w1", "thinking"), process("w2", "retrying"), process("w3", "idle")] }), null);
+    expect(p.workers).toEqual({ shown: true, active: 2, retrying: 1 });
+    expect(p.running).toBe(true);
+  });
+
+  it("counts what waits for the user", () => {
+    expect(pulseOf(now({ inbox: 3 }), null).needs).toBe(3);
+  });
+});

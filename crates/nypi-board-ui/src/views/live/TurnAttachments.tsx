@@ -40,7 +40,7 @@ export function TurnAttachments({ turn }: { turn: ChatTurn }) {
   if (!attachments.length) return null;
   const reports = attachments.filter((a) => a.kind === "report").length;
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-1.5" aria-label="本条回复的附件">
+    <div className="mt-3.5 flex flex-wrap items-center gap-1.5" aria-label="本条回复的附件">
       {attachments.map((a, i) => {
         const key = attachmentKey(a, i);
         if (a.kind === "artifact" && opensOutside(a)) {

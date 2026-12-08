@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, TaskDetail } from "@/api/types";
 import { recoverFlight } from "@/api/live";
 import { CHAT_TURNS, upsertTurns, useBoard } from "./index";
+import { initialDrawer } from "./drawer";
 
 function flight(over: Partial<PlaneLive>): PlaneLive {
   return { plane: "chat", id: "f", step: "Writing", tail: "", at: "2026-11-30T10:00:00Z", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
@@ -288,5 +289,43 @@ describe("a home snapshot's other parts", () => {
     expect(next.devices[1]).not.toBe(first.devices[1]);
     expect(next.campaigns).toBe(first.campaigns);
     expect(next.planes).toBe(first.planes);
+  });
+});
+
+describe("the drawer is the user's alone", () => {
+  beforeEach(() => {
+    useBoard.setState({ drawer: initialDrawer, inspector: null });
+  });
+
+  it("stays shut while the Principal and workers start, run, and end", () => {
+    const board = useBoard.getState();
+    board.takePlane(flight({ plane: "principal", id: "p-1", step: "Thinking" }));
+    board.setNow(nowWith(null, { processes: [process("w1")] }));
+    board.takePlane(flight({ plane: "worker", id: "w1", step: "Thinking" }));
+    expect(useBoard.getState().principalLive?.id).toBe("p-1");
+    expect(useBoard.getState().drawer).toBe(initialDrawer);
+    board.endPlane("principal", "p-1");
+    board.endPlane("worker", "w1");
+    board.setNow(nowWith(null));
+    expect(useBoard.getState().drawer).toBe(initialDrawer);
+  });
+
+  it("stays open, on what the user chose, when everything goes idle", () => {
+    const board = useBoard.getState();
+    board.drawerSend({ type: "showFlight" });
+    board.takePlane(flight({ plane: "principal", id: "p-2", step: "Thinking" }));
+    board.endPlane("principal", "p-2");
+    board.setNow(nowWith(null));
+    expect(useBoard.getState().drawer).toEqual({ open: true, mode: "flight" });
+  });
+
+  it("opens the Inspector on a chosen turn, and closes on Esc", () => {
+    const board = useBoard.getState();
+    const t = turn("t-1", "2026-11-30T10:00:00Z");
+    board.inspect({ kind: "turn", turn: t });
+    expect(useBoard.getState().drawer).toEqual({ open: true, mode: "inspector" });
+    expect(useBoard.getState().inspector).toEqual({ kind: "turn", turn: t });
+    board.drawerSend({ type: "escape" });
+    expect(useBoard.getState().drawer.open).toBe(false);
   });
 });

@@ -46,8 +46,6 @@ interface BoardState {
   /** Counts what was inspected, so the inspector opens each new target at its top. */
   inspectSeq: number;
   toasts: Toast[];
-  /** Whether a new run opens the drawer by itself: on a wide screen, not on a phone. */
-  autoDrawer: boolean;
   /** The traces the page knows, by id and by turn (decision D122): changed in place, and
    * `traceRev` counts the changes, so what draws from it depends on `traceRev`. */
   traceIndex: TraceIndex;
@@ -56,7 +54,6 @@ interface BoardState {
    * missed some. */
   traceSync: number;
 
-  setAutoDrawer(auto: boolean): void;
   /** The list `/api/traces` answered, put in whole. */
   loadTraces(traces: TraceSummary[]): void;
   /** The stream's changed traces, put in one by one; `resync` asks for the list again. */
@@ -190,22 +187,6 @@ function settleChat(state: BoardState, turns: ChatTurn[], live: PlaneLive | null
   return patch;
 }
 
-/** Something runs on the Principal or a worker: what opens the drawer by itself. */
-export function anythingRunning(s: Pick<BoardState, "principalLive" | "workers" | "now">): boolean {
-  if (isFlying(s.principalLive)) return true;
-  // A worker's flight counts only while its process is on a task: the board can send the last
-  // flight of a process that has since gone idle.
-  if (!s.now) return Object.keys(s.workers).length > 0;
-  return s.now.processes.some((p) => p.task && p.step.kind !== "idle");
-}
-
-
-function withActivity(state: BoardState, patch: Partial<BoardState>): Partial<BoardState> {
-  const next = { ...state, ...patch };
-  const drawer = drawerReduce(next.drawer, { type: "activity", running: anythingRunning(next), auto: next.autoDrawer });
-  return drawer === state.drawer ? patch : { ...patch, drawer };
-}
-
 function slotOf(plane: string): "chatLive" | "principalLive" | null {
   return plane === "chat" ? "chatLive" : plane === "principal" ? "principalLive" : null;
 }
@@ -244,15 +225,11 @@ export const useBoard = create<BoardState>((set, get) => ({
   inspector: null,
   inspectSeq: 0,
   toasts: [],
-  autoDrawer: true,
   traceIndex: emptyIndex(),
   traceRev: 0,
   traceSync: 0,
   onGap: () => {},
 
-  setAutoDrawer(auto) {
-    if (get().autoDrawer !== auto) set({ autoDrawer: auto });
-  },
   loadTraces(traces) {
     const index = get().traceIndex;
     if (loadTraces(index, traces)) set({ traceRev: index.rev });
@@ -282,7 +259,7 @@ export const useBoard = create<BoardState>((set, get) => ({
     const busy = new Set(now.processes.filter((p) => p.task && p.step.kind !== "idle").map((p) => p.id));
     const workers = Object.fromEntries(Object.entries(s.workers).filter(([id]) => busy.has(id)));
     if (Object.keys(workers).length !== Object.keys(s.workers).length) patch.workers = workers;
-    set((state) => withActivity(state, patch));
+    set(patch);
   },
   setChat(chat) {
     const s = get();
@@ -305,7 +282,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       if (!isFlying(live)) delete workers[live.id];
       else if (acceptSnapshot(workers[live.id], live)) workers[live.id] = live;
       else return;
-      set((state) => withActivity(state, { workers }));
+      set({ workers });
       return;
     }
     const slot = slotOf(live.plane);
@@ -314,7 +291,7 @@ export const useBoard = create<BoardState>((set, get) => ({
     if (slot === "chatLive" && live.turnId && recorded(live, s.chat?.turns ?? [])) return;
     heard[slot] = Date.now();
     ended.delete(live.id);
-    set((state) => withActivity(state, { [slot]: snapshot(state[slot], live) }));
+    set((state) => ({ [slot]: snapshot(state[slot], live) }));
   },
   takeDelta(plane, id, seq, thinking, text) {
     set((state) => {
@@ -348,7 +325,7 @@ export const useBoard = create<BoardState>((set, get) => ({
         if (!state.workers[id]) return {};
         const workers = { ...state.workers };
         delete workers[id];
-        return withActivity(state, { workers });
+        return { workers };
       }
       const slot = slotOf(plane);
       noteEnded(id);
@@ -364,9 +341,9 @@ export const useBoard = create<BoardState>((set, get) => ({
         window.setTimeout(() => {
           set((s) => (s.chatSettling.includes(done) ? { chatSettling: s.chatSettling.filter((l) => l !== done) } : {}));
         }, SETTLE_MS);
-        return withActivity(state, { chatLive: null, chatSettling: [...state.chatSettling, done] });
+        return { chatLive: null, chatSettling: [...state.chatSettling, done] };
       }
-      return withActivity(state, { [slot]: null });
+      return { [slot]: null };
     });
   },
   setConn(conn) {

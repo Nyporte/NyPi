@@ -1,5 +1,5 @@
-// The phone's bars (below 900px): a compact top bar with the planes' pulse and Settings in its
-// right 56px (clear of NyPi.app's drag strip), and four tabs at the bottom.
+// The phone's bars (below 900px): a compact top bar with the running planes' dots (none while all is
+// idle) and Settings in its right 56px (clear of NyPi.app's drag strip), and the tabs at the bottom.
 import clsx from "clsx";
 import { Activity, Brain, Layers, MessageCircle, Settings, Waypoints } from "lucide-react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
@@ -25,12 +25,13 @@ export function MobileTopBar() {
   const send = useBoard((s) => s.drawerSend);
   const navigate = useNavigate();
   const title = TITLES.find(([p]) => location.pathname.startsWith(p))?.[1] ?? "实时";
-  const dots = (
+  // Only what runs is shown, as on the wide bar: nothing at all while every plane is idle.
+  const { principal, workers } = pulse;
+  const dots = (principal.shown || workers.shown) && (
     <span className="flex items-center gap-1.5">
-      <span className={clsx("dot bg-chat", pulse.chat.busy && "breathe text-chat")} />
-      <span className={clsx("dot bg-principal", pulse.principal.busy && "breathe text-principal")} />
-      <span className={clsx("dot bg-worker", pulse.workers.active > 0 && "breathe text-worker")} />
-      {pulse.workers.active > 0 && <span className="num text-2xs font-medium text-ink-2">{pulse.workers.active}</span>}
+      {principal.shown && <span className={clsx("dot bg-principal", principal.busy && "breathe text-principal")} />}
+      {workers.shown && <span className={clsx("dot bg-worker", workers.active > 0 && "breathe text-worker")} />}
+      {workers.active > 0 && <span className="num text-2xs font-medium text-ink-2">{workers.active}</span>}
     </span>
   );
   return (
@@ -44,13 +45,20 @@ export function MobileTopBar() {
         <ConnState compact />
       </div>
       {/* In NyPi.app the strip swallows clicks here, so the pulse is only shown. */}
-      {inApp ? (
+      {!dots ? null : inApp ? (
         dots
       ) : (
-        <button type="button" className="flex h-9 items-center rounded-full px-2.5 hover:bg-ink/[0.05]" onClick={() => {
+        <button
+          type="button"
+          className="flex h-9 items-center rounded-full px-2.5 hover:bg-ink/[0.05]"
+          onClick={() => {
+            if (location.pathname === "/") return send({ type: "showFlight" });
+            // A new address puts the sheet away (Shell): open it once the move has been drawn.
             navigate("/");
-            send({ type: "showFlight" });
-          }} aria-label="打开实况">
+            window.setTimeout(() => send({ type: "showFlight" }), 0);
+          }}
+          aria-label="打开实况"
+        >
           {dots}
         </button>
       )}

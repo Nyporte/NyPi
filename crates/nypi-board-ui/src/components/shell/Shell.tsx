@@ -5,7 +5,7 @@
 import { useEffect } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 import { useBoard } from "@/store";
-import { inApp, useMedia, useWide } from "@/lib/media";
+import { inApp, useWide } from "@/lib/media";
 import { Drawer } from "../drawer/Drawer";
 import { Locked } from "./Locked";
 import { BottomTabs, MobileTopBar } from "./MobileBars";
@@ -15,15 +15,11 @@ import { Toasts } from "./Toasts";
 
 export function Shell() {
   const wide = useWide();
-  // The drawer opens by itself only where it leaves the conversation room to read: beside a
-  // sidebar and a 432px drawer, below this width the chat would be a narrow strip.
-  const roomy = useMedia("(min-width: 1280px)");
   const locked = useBoard((s) => s.locked);
   const location = useLocation();
-  // The drawer belongs to Live; the other views show runs and spans in place.
+  // The drawer belongs to Live; the other views show runs and spans in place. It opens and closes
+  // only at the user's word (store/drawer.ts), so the view beside it keeps its width.
   const live = location.pathname === "/";
-  const setAuto = useBoard((s) => s.setAutoDrawer);
-  useEffect(() => setAuto(roomy), [roomy, setAuto]);
   // On a phone the drawer is a sheet over the page: a new address puts it away.
   useEffect(() => {
     if (!wide && useBoard.getState().drawer.open) useBoard.getState().drawerSend({ type: "close" });

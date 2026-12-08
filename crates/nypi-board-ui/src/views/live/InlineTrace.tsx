@@ -1,5 +1,7 @@
-// The trace card under a reply (spec §4.3): one quiet line (the planes it went through, how long,
-// what it cost, its Cache Hit, anything wrong) that opens to its steps; a step opens in the Inspector.
+// The trace under a reply (spec §4.3): shut, one quiet line (the planes it went through, how long,
+// whether it still runs or went wrong) that sits with the reply's prose rather than boxed beside it;
+// open, a card with what it cost, its Cache Hit, and the Waterfall, over its steps. A step opens in
+// the Inspector. Cost and cache are only in the open card: a reply is read, not billed.
 import clsx from "clsx";
 import { ArrowUpRight, ChevronDown, CircleAlert, RotateCw, TriangleAlert } from "lucide-react";
 import { useState } from "react";
@@ -42,36 +44,66 @@ function Steps({ id, running }: { id: string; running: boolean }) {
 export function InlineTrace({ summary }: { summary: TraceSummary }) {
   const [open, setOpen] = useState(false);
   const low = summary.cacheHitPct != null && summary.cacheHitPct < 50;
+  const chain = summary.planes.map((p) => PLANE_NAME[p] ?? p).join(" → ");
   return (
-    <div className={clsx("mt-3 overflow-hidden rounded-md border transition-shadow", open ? "bg-raised shadow-soft" : "bg-transparent")}>
-      <div className="flex items-center">
-        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="row-hover flex min-w-0 flex-1 items-center gap-2.5 px-3 py-[7px] text-left text-xs">
-          <span className="flex items-center -space-x-[2px]" title={summary.planes.map((p) => PLANE_NAME[p] ?? p).join(" → ")}>
-            {summary.planes.map((p) => (
-              <PlaneDot key={p} plane={p} className="ring-2 ring-surface" />
-            ))}
-          </span>
-          <span className="truncate text-ink-2">{summary.planes.map((p) => PLANE_NAME[p] ?? p).join(" → ")}</span>
-          <span className="num flex shrink-0 items-center gap-2 text-ink-3">
-            <span>{durationShort(summary.durationMs)}</span>
-            <span>{cost(summary.totalCost)}</span>
-            <span className={low ? "text-warn" : undefined}>缓存 {pct(summary.cacheHitPct)}</span>
-          </span>
-          {summary.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
-          {summary.hasError && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="错误" />}
-          {summary.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="重试" />}
-          {summary.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="未校验的改动" />}
-          <span className="flex-1" />
-          <ChevronDown className={clsx("h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-200", open && "rotate-180")} />
-        </button>
-        <Link to={`/trace/${encodeURIComponent(summary.id)}`} className="flex shrink-0 items-center gap-0.5 border-l px-3 py-[7px] text-xs font-medium text-ink-3 transition-colors hover:text-ink">
-          Waterfall
-          <ArrowUpRight className="h-3 w-3" />
-        </Link>
-      </div>
+    // Bled out by its own padding, so shut its words line up with the reply's; open, the card
+    // grows around them without moving them.
+    <div
+      className={clsx(
+        "-mx-2.5 mt-2 overflow-hidden rounded-md border transition-[background-color,border-color,box-shadow] duration-200",
+        open ? "bg-raised shadow-soft" : "border-transparent bg-transparent",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        title={open ? "收起回答过程" : "展开回答过程"}
+        className={clsx(
+          "group/trace flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors",
+          open ? "row-hover text-ink-2" : "text-ink-3 hover:text-ink-2",
+        )}
+      >
+        <span className="flex shrink-0 items-center -space-x-[2px]" aria-hidden>
+          {summary.planes.map((p) => (
+            <PlaneDot key={p} plane={p} className="h-[6px] w-[6px] ring-2 ring-surface" />
+          ))}
+        </span>
+        <span className="truncate" title={chain}>{chain}</span>
+        <span className="num shrink-0">{durationShort(summary.durationMs)}</span>
+        {summary.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
+        {summary.hasError && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="错误" />}
+        {summary.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="重试" />}
+        {summary.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="未校验的改动" />}
+        <ChevronDown
+          className={clsx(
+            "h-3.5 w-3.5 shrink-0 transition-[transform,opacity] duration-200",
+            open ? "rotate-180 opacity-100" : "opacity-60 group-hover/trace:opacity-100",
+          )}
+        />
+        <span className="flex-1" />
+      </button>
       <Reveal open={open}>
         <div className="border-t">
-          <Steps id={summary.id} running={summary.status === "running"} />
+          <div className="num flex items-center gap-3 px-3 py-1.5 text-2xs text-ink-3">
+            <span>
+              花费 <span className="text-ink-2">{cost(summary.totalCost)}</span>
+            </span>
+            <span title="Cache Hit">
+              缓存 <span className={low ? "text-warn" : "text-ink-2"}>{pct(summary.cacheHitPct)}</span>
+            </span>
+            <span className="flex-1" />
+            <Link
+              to={`/trace/${encodeURIComponent(summary.id)}`}
+              className="-mr-1 inline-flex items-center gap-0.5 rounded-sm px-1 py-0.5 font-medium transition-colors hover:text-ink"
+            >
+              Waterfall
+              <ArrowUpRight className="h-3 w-3" />
+            </Link>
+          </div>
+          <div className="border-t">
+            <Steps id={summary.id} running={summary.status === "running"} />
+          </div>
         </div>
       </Reveal>
     </div>
