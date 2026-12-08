@@ -1,6 +1,7 @@
 // Live (`/`): the conversation with Lucia, centred and quiet, with what needs the user just above
-// the box to talk to her. It follows new words while the reader is at the bottom (within 60px)
-// until they scroll up; then a pill leads back. `?turn=`, `?approval=`, `?join=` focus their item,
+// the box to talk to her. While the reader is at the bottom (within 60px) it follows what the
+// conversation writes (turns, the reply being written, messages sent, what needs the user), never
+// what the reader opens; scrolling up lets go, and a pill leads back. `?turn=`, `?approval=`, `?join=` focus their item,
 // and fall back to the latest words when it is not here.
 //
 // What streams re-draws only itself: the conversation's settled turns are one memoized list, and
@@ -15,19 +16,18 @@ import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
 import { isFlying } from "@/lib/flight";
 import { dayLabel } from "@/lib/format";
 import { useApi } from "@/lib/useApi";
+import { type Claims, reconcile } from "@/lib/pending";
 import { useProgressive } from "@/lib/useProgressive";
 import { useBoard } from "@/store";
 import { NeedsYou } from "@/components/needs/NeedsYou";
 import { ErrorNote, Skeleton } from "@/components/ui";
 import { Composer, type ComposerHandle, type Pending } from "./Composer";
+import { FollowProvider } from "./follow";
 import { LiveReply } from "./LiveReply";
 import { Turn, UserBubble } from "./Turn";
 import { Welcome } from "./Welcome";
 
 const PIN_PX = 60;
-/** A click this recent inside the conversation means the reader opened something: what grows
- * then is theirs to read, not a reason to follow the bottom. */
-const CLICK_HOLD_MS = 900;
 
 /** The settled conversation: drawn again only when a turn, the traces (`rev`), or the highlight
  * changes, and then each turn only when its own trace's summary is another object. */
@@ -108,7 +108,7 @@ export function LiveView() {
   const composer = useRef<ComposerHandle>(null);
   const pinned = useRef(!deepLink);
   const lastTop = useRef(0);
-  const clickedAt = useRef(0);
+  const claims = useRef<Claims>(new Map());
   const [away, setAway] = useState(false);
   const [pending, setPending] = useState<Pending[]>([]);
   const [lit, setLit] = useState<string | null>(null);
@@ -120,15 +120,17 @@ export function LiveView() {
   const focusIndex = focusTurn ? turns.findIndex((t) => t.turnId === focusTurn) : -1;
   const drawn = useProgressive(turns.length, focusIndex >= 0 ? turns.length - 1 - focusIndex : 0, 10, 20);
   const shownTurns = useMemo(() => turns.slice(Math.max(0, turns.length - drawn)), [turns, drawn]);
-  // A message sent is dropped once the conversation's record of it arrives: a user turn after the
-  // one that was newest when it was sent, holding its words.
+  // A message sent is dropped once the conversation's record of it arrives, one for one
+  // (lib/pending.ts): two "好" sent in a row are two bubbles until both are recorded.
   useEffect(() => {
     if (!pending.length) return;
-    setPending((list) => {
-      const next = list.filter((p) => !recordedTurn(turns, p));
-      return next.length === list.length ? list : next;
-    });
-  }, [turns, pending.length]);
+    const found = reconcile(pending, turns, claims.current);
+    claims.current = found.claims;
+    if (found.pending === pending) return;
+    const left = new Set(found.pending);
+    // Messages sent since this render are kept, whatever was found.
+    setPending((list) => list.filter((p) => left.has(p) || !pending.includes(p)));
+  }, [turns, pending]);
 
   // The traces of the turns on screen (decision D122): read once, back to the oldest of them, when
   // the conversation first shows, and again only when the stream reconnected or missed some;
@@ -168,8 +170,13 @@ export function LiveView() {
     if (deepLink) pinned.current = false;
   }, [deepLink, params]);
 
+  /** Down to the bottom, if the reader is pinned there. */
+  const follow = useCallback(() => {
+    if (pinned.current) toBottom();
+  }, [toBottom]);
+
   // Older turns drawn above a reader who scrolled up keep what they read where it was (WebKit does
-  // not anchor the scroll by itself); one at the bottom stays at the bottom.
+  // not anchor the scroll by itself); one at the bottom stays at the bottom (below).
   const height = useRef(0);
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -179,13 +186,43 @@ export function LiveView() {
     height.current = el.scrollHeight;
   }, [drawn]);
 
-  // Follow what grows only while pinned, and not what the reader just opened.
+  // What the conversation writes moves a pinned reader down with it: its turns (and older ones
+  // drawn above), their traces, the messages just sent, and what needs the user. The reply being
+  // written says so itself (`useFollowOutput`), so its every piece does not draw this view again.
+  useLayoutEffect(follow, [follow, shownTurns, traceRev, pending, inbox]);
+
+  // The window, or the box to talk in, changing the conversation's height keeps a pinned reader at
+  // the bottom; and so does the type face arriving after the first words were laid out. Observed
+  // before the conversation (below), so a resize is followed before its growth is judged.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const observer = new ResizeObserver(follow);
+    observer.observe(el);
+    let live = true;
+    void document.fonts.ready.then(() => live && follow());
+    return () => {
+      live = false;
+      observer.disconnect();
+    };
+  }, [follow]);
+
+  // Growth nobody announced is the reader's: a trace or a step they opened. When it takes the bottom
+  // out of reach, the bottom is let go, so what is written next waits behind the pill instead of
+  // pulling them away from what they opened. Announced growth was followed before this sees it.
   useLayoutEffect(() => {
     const el = content.current;
     if (!el) return;
     const observer = new ResizeObserver(() => {
-      if (pinned.current && Date.now() - clickedAt.current > CLICK_HOLD_MS) toBottom();
-      if (scroller.current) height.current = scroller.current.scrollHeight;
+      const box = scroller.current;
+      if (!box) return;
+      const grew = box.scrollHeight > height.current;
+      height.current = box.scrollHeight;
+      if (!grew || !pinned.current || box.scrollHeight - box.scrollTop - box.clientHeight < PIN_PX) return;
+      // Until the type face is in, what grows is its words taking their final size.
+      if (document.fonts.status !== "loaded") return toBottom();
+      pinned.current = false;
+      setAway(true);
     });
     observer.observe(el);
     return () => observer.disconnect();
@@ -279,9 +316,6 @@ export function LiveView() {
       <div
         ref={scroller}
         onScroll={onScroll}
-        onPointerDown={() => {
-          clickedAt.current = Date.now();
-        }}
         className="order-1 min-h-0 flex-1 overflow-y-auto"
       >
         <div ref={content} className={clsx("mx-auto flex min-h-full max-w-[760px] flex-col px-5 pb-10 md:px-8", empty ? "pt-6" : "pt-10")}>
@@ -304,7 +338,9 @@ export function LiveView() {
             <div className="mt-auto flex flex-col gap-9">
               {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
               <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} />
-              <Tail pending={pending} />
+              <FollowProvider value={follow}>
+                <Tail pending={pending} />
+              </FollowProvider>
             </div>
           )}
           {/* Hidden while Needs You draws nothing, so its margin leaves no gap below the words. */}
@@ -318,17 +354,3 @@ export function LiveView() {
 }
 
 const EMPTY: ChatTurn[] = [];
-
-/** Whether the conversation now holds the user turn a sent message became. */
-function recordedTurn(turns: ChatTurn[], p: Pending): boolean {
-  let after = p.lastUserTurnId === null;
-  for (const turn of turns) {
-    if (!after) {
-      after = turn.turnId === p.lastUserTurnId;
-      continue;
-    }
-    if (turn.origin === "userSay" && turn.userText?.includes(p.text)) return true;
-  }
-  // The turn it was sent after is out of the window: any newer user turn with its words counts.
-  return !after && turns.some((turn) => turn.origin === "userSay" && turn.userText?.includes(p.text) && turn.at >= p.sentAt);
-}

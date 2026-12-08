@@ -780,16 +780,6 @@ html[data-hidden] *::after {
   contain-intrinsic-size: auto 30px;
 }
 
-/* A word of a reply being written fades in once, as it is added (Markdown.tsx, StreamingMarkdown). */
-.prose-lucia .word {
-  animation: word-in 0.6s ease-out both;
-}
-@keyframes word-in {
-  from {
-    opacity: 0;
-  }
-}
-
 /* The caret at the end of a reply being written. */
 .caret-last .prose-lucia > :last-child::after {
   content: "";

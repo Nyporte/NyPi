@@ -4,15 +4,13 @@
 // trace's quiet line, and its actions. Older replies' `[tN]` citations still open the cited tool call in the drawer.
 import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback } from "react";
 import { Link } from "react-router-dom";
 import type { ChatTurn, TraceSummary } from "@/api/types";
 import { clock } from "@/lib/format";
-import { endHandover, takeHandover } from "@/lib/pace";
 import { failureOf } from "@/lib/replies";
-import { usePacedText } from "@/lib/usePaced";
 import { useBoard } from "@/store";
-import { Markdown, StreamingMarkdown } from "@/components/Markdown";
+import { Markdown } from "@/components/Markdown";
 import { CopyButton } from "@/components/ui";
 import { InlineTrace } from "./InlineTrace";
 import { TurnAttachments } from "./TurnAttachments";
@@ -115,7 +113,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
             )}
             <span className="num text-ink-3">{clock(turn.at)}</span>
           </div>
-          {failure ? <Failure {...failure} /> : <ReplyText turnId={turn.turnId} text={turn.replyText} onCite={onCite} />}
+          {failure ? <Failure {...failure} /> : <Markdown text={turn.replyText} onCite={onCite} />}
           <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}
           {/* Faint at rest, so it is found without hunting, and sharp under the pointer or focus.
@@ -141,27 +139,3 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
     </div>
   );
 });
-
-/** A reply's text. The record of a reply still being revealed when it arrived goes on from where
- * the reveal of the same turn (by its id) stood, at the same pace, its new words fading in, rather
- * than showing the rest at once (lib/pace.ts). Once the last word has faded in, it is the plain
- * reply with its citations. */
-function ReplyText({ turnId, text, onCite }: { turnId: string; text: string; onCite: (ref: string) => void }) {
-  const [from] = useState(() => takeHandover(turnId, text));
-  const [settled, setSettled] = useState(from === null);
-  if (settled || from === null) return <Markdown text={text} onCite={onCite} />;
-  return <PacedReply turnId={turnId} text={text} from={from} onSettled={() => setSettled(true)} />;
-}
-
-function PacedReply({ turnId, text, from, onSettled }: { turnId: string; text: string; from: number; onSettled: () => void }) {
-  const shown = usePacedText(text, true, from);
-  const whole = shown.length >= text.length;
-  useEffect(() => {
-    if (!whole) return;
-    endHandover(turnId);
-    // After the last word's fade (index.css `.word`).
-    const timer = window.setTimeout(onSettled, 800);
-    return () => window.clearTimeout(timer);
-  }, [whole, onSettled, turnId]);
-  return <StreamingMarkdown text={shown} from={from} />;
-}

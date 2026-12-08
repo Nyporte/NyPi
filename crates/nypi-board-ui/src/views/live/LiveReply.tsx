@@ -1,18 +1,17 @@
 // A reply being written (decision D101): reasoning as a calm pulse that opens to the thoughts as
 // they come, the lookups as one quiet line (those still running beneath it with a spinner, the
-// finished ones folded into a count that opens to them, decision D114), the text at a steady pace,
-// each new word fading in (decision D117).
+// finished ones folded into a count that opens to them, decision D114), and the text as it arrives,
+// a frame at a time (api/live.ts gathers the stream's pieces once a frame).
 import clsx from "clsx";
 import { Check, ChevronDown, CircleAlert, Search, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { OriginKind, PlaneLive, ToolLive } from "@/api/types";
 import { toolTally } from "@/lib/flight";
 import { duration, plural } from "@/lib/format";
 import { StreamingMarkdown } from "@/components/Markdown";
-import { noteShown } from "@/lib/pace";
-import { usePacedText } from "@/lib/usePaced";
 import { Reveal } from "@/components/detail/parts";
 import { Spinner } from "@/components/ui";
+import { useFollowOutput } from "./follow";
 
 /** What a flight answers, as the board says it (`originKind`, decision D127): chat's reply to the
  * user, its lookup after a reply, or what the Principal had it say. */
@@ -26,13 +25,8 @@ export function LiveReply({ live }: { live: PlaneLive }) {
   const [open, setOpen] = useState(false);
   const done = live.step === "Done";
   const writing = live.text.length > 0;
-  // Shown at a steady pace a moment behind what arrives (lib/pace.ts), not in the lumps it comes in.
-  const text = usePacedText(live.text, done);
-  // What was written before this view saw the reply (a page opened mid-reply) does not fade in again.
-  const [from] = useState(() => live.text.length);
-  // Where the reveal stands, for the reply's record (the turn of the same id) to go on from when it
-  // replaces this.
-  useEffect(() => noteShown(live.turnId, text), [live.turnId, text]);
+  // What it writes (and what it shows of its steps) is new output: a reader at the bottom stays there.
+  useFollowOutput([live.text, live.step, live.thinking, live.thinkingNow, live.tools]);
   const kind = kindOf(live.originKind);
   // The board names a step in English (`live.step`); the two of chat's own read in the page's words.
   const state = done ? "" : writing && !live.thinkingNow ? "撰写中" : live.step === "Thinking" || live.thinkingNow ? "思考中" : live.step;
@@ -70,7 +64,7 @@ export function LiveReply({ live }: { live: PlaneLive }) {
       )}
       {live.tools.length > 0 && <LiveTools tools={live.tools} />}
       {writing ? (
-        <StreamingMarkdown text={text} from={from} />
+        <StreamingMarkdown text={live.text} />
       ) : (
         !live.thinking &&
         !live.tools.length && (

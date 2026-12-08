@@ -58,31 +58,14 @@ export interface ComposerHandle {
   fill(text: string): void;
 }
 
-/** A copy of the box off the page, where its words are measured. Measuring the box itself meant
- * collapsing it, which moved the conversation above it and laid the page out twice at a key. */
-let ruler: HTMLTextAreaElement | null = null;
+/** What the box and its mirror share, so the mirror's words wrap where the box's do. */
+const TEXT = "px-4 pb-1 pt-3.5 text-md leading-[1.5] touch:text-base";
 
-/** The box as tall as its words, up to 38% of the window; it scrolls (and shows a bar) only past
- * that. Its height is written only when it changes, so a key that adds no line moves nothing.
- * `width` is the box's, kept by an observer: reading it here would lay the page out once more. */
-function fit(area: HTMLTextAreaElement | null, width: number) {
-  if (!area || !width) return;
-  if (!ruler) {
-    ruler = document.createElement("textarea");
-    ruler.setAttribute("aria-hidden", "true");
-    ruler.tabIndex = -1;
-    ruler.rows = 1;
-    Object.assign(ruler.style, { position: "fixed", left: "-10000px", top: "0", visibility: "hidden", pointerEvents: "none", height: "0", minHeight: "0", maxHeight: "none", overflow: "hidden" });
-    document.body.appendChild(ruler);
-  }
-  if (ruler.className !== area.className) ruler.className = area.className;
-  if (ruler.style.width !== `${width}px`) ruler.style.width = `${width}px`;
-  ruler.value = area.value;
-  const needed = ruler.scrollHeight;
-  const max = Math.round(window.innerHeight * 0.38);
-  const height = `${Math.min(needed, max)}px`;
-  if (area.style.height !== height) area.style.height = height;
-  const overflow = needed > max ? "auto" : "hidden";
+/** Lets the box scroll when its mirror's words reach past the limit; written only when that
+ * changes. The mirror is never collapsed to be measured, so nothing above it moves. */
+function scrollsPast(mirror: HTMLDivElement | null, area: HTMLTextAreaElement | null) {
+  if (!mirror || !area) return;
+  const overflow = mirror.scrollHeight > mirror.clientHeight + 1 ? "auto" : "hidden";
   if (area.style.overflowY !== overflow) area.style.overflowY = overflow;
 }
 
@@ -190,21 +173,16 @@ export const Composer = forwardRef<
   // Only what the box shows: its id, not the whole process, which is new with every snapshot.
   const answering = useBoard((s) => chatProcess(s.now)?.id ?? null);
   const touch = useMedia("(pointer: coarse)");
-  // The width before the first fit; again when the window or the box's own scroll bar changes it.
-  const width = useRef(0);
-  useLayoutEffect(() => {
-    const el = area.current;
-    if (!el) return;
-    width.current = el.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (el.clientWidth === width.current) return;
-      width.current = el.clientWidth;
-      fit(el, width.current);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
+  // The box is as tall as its mirror (below), up to 38% of the window. Only past that does it
+  // scroll, and only then may it show a bar: said when it changes, after a key or when the window's
+  // height moves the limit.
+  const mirror = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => scrollsPast(mirror.current, area.current), [text]);
+  useEffect(() => {
+    const fit = () => scrollsPast(mirror.current, area.current);
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
   }, []);
-  useLayoutEffect(() => fit(area.current, width.current), [text]);
   const signalled = useRef("");
   useEffect(() => {
     const draft = text.trim();
@@ -264,23 +242,32 @@ export const Composer = forwardRef<
     <div className={clsx("relative", className)}>
       {picking && <PlacePicker device={device} folder={folder} setDevice={setDevice} setFolder={setFolder} onClose={closePicker} />}
       <div className="rounded-xl border bg-raised shadow-lift transition-shadow focus-within:shadow-float">
-        <textarea
-          ref={area}
-          data-composer
-          rows={1}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (!touch && isSendKey(e)) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-          placeholder="给 Lucia 发消息"
-          aria-label="给 Lucia 发消息"
-          enterKeyHint={touch ? "enter" : "send"}
-          className="block max-h-[38vh] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-md leading-[1.5] text-ink outline-none placeholder:text-ink-3 touch:text-base"
-        />
+        {/* The box over an unseen copy of its words, in one grid cell: the copy's height (up to the
+            limit) is the row's, so the box grows with its words without its height being set by script.
+            The copy is a <div>, so the box stays the page's first <textarea>. */}
+        <div className="grid">
+          <textarea
+            ref={area}
+            data-composer
+            rows={1}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (!touch && isSendKey(e)) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+            placeholder="给 Lucia 发消息"
+            aria-label="给 Lucia 发消息"
+            enterKeyHint={touch ? "enter" : "send"}
+            className={clsx("col-start-1 row-start-1 block h-full w-full resize-none overflow-y-hidden bg-transparent text-ink outline-none placeholder:text-ink-3", TEXT)}
+          />
+          <div ref={mirror} aria-hidden className={clsx("pointer-events-none invisible col-start-1 row-start-1 max-h-[38vh] overflow-hidden whitespace-pre-wrap break-words", TEXT)}>
+            {/* A space after a last line break, which would otherwise not count as a line. */}
+            {`${text} `}
+          </div>
+        </div>
         <div className="flex items-center gap-1.5 px-2.5 pb-2.5 pt-1">
           <button
             ref={chip}

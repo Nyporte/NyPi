@@ -2,12 +2,12 @@
 // routed in place, `[[wikilinks]]` leading into Brain › Vault, and, where the reader gives `onCite`,
 // a worker's `[tN]` citations as marks that open the cited tool call.
 import clsx from "clsx";
-import { createContext, memo, useContext, useRef, type ReactNode } from "react";
+import { createContext, memo, useContext, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { Link } from "react-router-dom";
 import remarkGfm from "remark-gfm";
 import { withoutFrontMatter } from "@/lib/format";
-import { blocksOf } from "@/lib/pace";
+import { blocksOf } from "@/lib/blocks";
 import { citeOf, linkReferences } from "@/lib/refs";
 import { linkKind } from "@/lib/routes";
 import { CopyButton } from "./ui";
@@ -110,61 +110,23 @@ export const Markdown = memo(function Markdown({ text, className, variant = "rep
   );
 });
 
-type HastNode = { type: string; tagName?: string; value?: string; children?: HastNode[]; position?: { start: { offset?: number } }; properties?: Record<string, unknown> };
-
-const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
-
-/** Each word from `from` on (an offset in the Markdown source) in a `span.word`, which fades in once
- * as it is added (index.css); code is left whole. Words before `from` were on screen already. */
-function rehypeWords({ from }: { from: number }) {
-  const split = (node: HastNode): HastNode[] => {
-    const text = node.value ?? "";
-    const base = node.position?.start.offset ?? Number.MAX_SAFE_INTEGER;
-    const parts = segmenter ? [...segmenter.segment(text)].map((p) => ({ at: p.index, text: p.segment })) : text.split(/(\s+)/).reduce<{ at: number; text: string }[]>((all, t) => [...all, { at: all.length ? all[all.length - 1].at + all[all.length - 1].text.length : 0, text: t }], []);
-    return parts
-      .filter((part) => part.text)
-      .map((part) =>
-        /^\s+$/.test(part.text) || base + part.at < from
-          ? { type: "text", value: part.text }
-          : { type: "element", tagName: "span", properties: { className: ["word"] }, children: [{ type: "text", value: part.text }] },
-      );
-  };
-  const walk = (node: HastNode) => {
-    if (!node.children || node.tagName === "code" || node.tagName === "pre") return;
-    node.children = node.children.flatMap((child) => (child.type === "text" ? split(child) : (walk(child), [child])));
-  };
-  return (tree: HastNode) => walk(tree);
-}
-
-/** One block of a reply being written. While its words may still be fading in, each word from
- * `from` on (an offset in this block) fades in as it is added; after, it is plain Markdown, parsed
- * once. Keyed by where it starts in the reply, it keeps its words on screen as the reply grows. */
-const StreamBlock = memo(function StreamBlock({ source, fading, from }: { source: string; fading: boolean; from: number }) {
+/** One block of a reply being written, parsed alone. Keyed by where it starts in the reply, a
+ * finished block is not parsed again as the reply grows: only the last one changes. */
+const StreamBlock = memo(function StreamBlock({ source }: { source: string }) {
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={fading ? [[rehypeWords, { from }]] : []} components={components} urlTransform={transform} skipHtml>
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={transform} skipHtml>
       {source}
     </ReactMarkdown>
   );
 });
 
-/** How long a word takes to fade in (index.css `.word`), and a little more. */
-const FADE_MS = 700;
-
-/** A reply as it is being written, all in one `prose-lucia` so it reads as the finished reply will,
- * each new word fading in. `from`: where the words begin that were on screen before (a page opened
- * mid-reply, a record taking over from its stream), which do not fade in again. */
-export function StreamingMarkdown({ text, from = 0, className }: { text: string; from?: number; className?: string }) {
-  const history = useRef<{ at: number; length: number }[]>([]);
-  const now = Date.now();
-  const marks = history.current;
-  if (!marks.length || marks[marks.length - 1].length !== text.length) marks.push({ at: now, length: text.length });
-  while (marks.length > 1 && marks[1].at <= now - FADE_MS) marks.shift();
-  // The text as it stood a fade ago: a block that ended by then has faded in whole.
-  const steady = marks[0].at <= now - FADE_MS ? marks[0].length : from;
+/** A reply as it is being written, all in one `prose-lucia` so it reads as the finished reply will.
+ * Drawn as its pieces arrive (the live stream gathers them once a frame, api/live.ts). */
+export function StreamingMarkdown({ text, className }: { text: string; className?: string }) {
   return (
     <div className={clsx("prose-lucia", className)}>
       {blocksOf(text).map((block) => (
-        <StreamBlock key={block.at} source={block.text} fading={block.at + block.text.length > steady} from={from - block.at} />
+        <StreamBlock key={block.at} source={block.text} />
       ))}
     </div>
   );
