@@ -23,7 +23,7 @@ export function StimulusCard({ stimulus }: { stimulus: StimulusView }) {
   return (
     <div className="rounded-md border bg-principal/[0.035] p-3.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-principal">From the Principal · {stimulus.kind}</span>
+        <span className="text-xs font-medium text-principal">来自 Principal · {stimulus.kind}</span>
         <Link to={`/activation/${encodeURIComponent(stimulus.activation)}`} className="inline-flex items-center gap-0.5 text-2xs font-medium text-ink-3 hover:text-ink">
           {stimulus.activation}
           <ArrowUpRight className="h-3 w-3" />
@@ -40,7 +40,7 @@ export function StimulusCard({ stimulus }: { stimulus: StimulusView }) {
           ))}
         </ul>
       )}
-      {stimulus.askUser && <p className="mt-2 text-sm text-ink">Ask: {stimulus.askUser}</p>}
+      {stimulus.askUser && <p className="mt-2 text-sm text-ink">需问你：{stimulus.askUser}</p>}
     </div>
   );
 }
@@ -69,23 +69,23 @@ export function ChatTurnDetail({ turn, showReply = true }: { turn: ChatTurnParts
   return (
     <div className="divide-y divide-ink/[0.06]">
       {(turn.userText || turn.focus) && (
-        <Block title={turn.origin === "userSay" ? "The user said" : "Origin"}>
+        <Block title={turn.origin === "userSay" ? "你说" : "来源"}>
           {turn.userText && <p className="text-md text-ink">{turn.userText}</p>}
           {turn.focus && (
             <p className="mt-1.5 inline-flex items-center gap-1 text-xs text-ink-3">
               <MapPin className="h-3 w-3" />
-              Focus: {turn.focus}
+              焦点：{turn.focus}
             </p>
           )}
         </Block>
       )}
       {turn.stimulus && (
-        <Block title="Stimulus">
+        <Block title="通知">
           <StimulusCard stimulus={turn.stimulus} />
         </Block>
       )}
       {turn.recalledMemories.length > 0 && (
-        <Block title="Recalled Memory" aside={turn.recalledMemories.length}>
+        <Block title="召回的 Memory" aside={turn.recalledMemories.length}>
           <ul className="space-y-1.5">
             {turn.recalledMemories.map((m, i) => (
               <li key={i} className="rounded-md bg-sunken px-3 py-2 text-sm text-ink-2">
@@ -96,12 +96,12 @@ export function ChatTurnDetail({ turn, showReply = true }: { turn: ChatTurnParts
         </Block>
       )}
       {turn.thinking.trim() && (
-        <Block title="Thinking">
+        <Block title="思考">
           <Thinking text={turn.thinking} />
         </Block>
       )}
       {turn.toolCalls.length > 0 && (
-        <Block title="Tool I/O" aside={turn.toolCalls.length}>
+        <Block title="工具输入输出" aside={turn.toolCalls.length}>
           <div className="space-y-1.5">
             {turn.toolCalls.map((t, i) => (
               <ToolRow key={i} name={t.name} args={t.arguments} output={t.output} ms={t.durationMs} error={t.isError} timedOut={t.timedOut} />
@@ -110,13 +110,13 @@ export function ChatTurnDetail({ turn, showReply = true }: { turn: ChatTurnParts
         </Block>
       )}
       {turn.signals.length > 0 && (
-        <Block title="Signalled to the Principal">
+        <Block title="已交给 Principal">
           <SignalList signals={turn.signals} />
         </Block>
       )}
       {showReply && (turn.replyText || turn.skipped) && (
-        <Block title="Reply">
-          {turn.skipped ? <p className="text-sm text-ink-3">Skipped: the conversation had already covered it.</p> : <Markdown text={turn.replyText} variant="ui" />}
+        <Block title="回复">
+          {turn.skipped ? <p className="text-sm text-ink-3">已跳过：对话中已经说过</p> : <Markdown text={turn.replyText} variant="ui" />}
         </Block>
       )}
     </div>

@@ -38,7 +38,7 @@ function Reflection({ r }: { r: ReflectionItem }) {
           <Markdown text={r.text} variant="ui" />
           {r.task && (
             <Link to={`/task/${encodeURIComponent(r.task)}`} className="mt-3 inline-flex items-center gap-0.5 text-xs font-medium text-ink-3 hover:text-ink">
-              The task
+              查看任务
               <ArrowUpRight className="h-3 w-3" />
             </Link>
           )}
@@ -59,20 +59,20 @@ export function SelfReflections() {
         </div>
       )}
       <section>
-        <SectionTitle aside={<span className="num">{data.bytes.toLocaleString()} bytes{data.modified && ` · changed ${ago(data.modified)}`}</span>}>Self</SectionTitle>
+        <SectionTitle aside={<span className="num">{data.bytes.toLocaleString()} 字节{data.modified && ` · ${ago(data.modified)}修改`}</span>}>Self</SectionTitle>
         {data.text.trim() ? (
           <article className="rounded-lg border bg-raised px-6 py-6 shadow-soft md:px-9 md:py-8">
             <p className="label mb-4 font-mono normal-case">agents/{data.agent.toLowerCase()}/self.md</p>
             <Markdown text={data.text} variant="note" />
           </article>
         ) : (
-          <Empty icon={<Feather />} title="No Self prompt yet">
-            {data.agent}'s own words about who she is and how she works, which she revises as she learns.
+          <Empty icon={<Feather />} title="还没有 Self 提示词">
+            {data.agent} 用自己的话描述她是谁、如何工作，并随学习不断修订。
           </Empty>
         )}
       </section>
       <section>
-        <SectionTitle aside={<span className="num">{data.reflections.length}</span>}>Reflections</SectionTitle>
+        <SectionTitle aside={<span className="num">{data.reflections.length}</span>}>反思</SectionTitle>
         {data.reflections.length ? (
           <ul className="space-y-3">
             {data.reflections.map((r, i) => (
@@ -80,8 +80,8 @@ export function SelfReflections() {
             ))}
           </ul>
         ) : (
-          <Empty compact icon={<Lightbulb />} title="No reflections yet">
-            After a finished task, Lucia looks back and writes what she would do differently.
+          <Empty compact icon={<Lightbulb />} title="还没有反思">
+            任务完成后，Lucia 会回顾并写下下次会怎样做得不同。
           </Empty>
         )}
       </section>

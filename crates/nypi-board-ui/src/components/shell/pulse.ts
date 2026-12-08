@@ -4,6 +4,7 @@
 // or every word of a reply, and nothing is serialized to find that out.
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { flightStepWords } from "@/lib/derive";
 import { isFlying } from "@/lib/flight";
 import { cost, pct, priorityCode, shortModel } from "@/lib/format";
 import type { Now, PlaneLive } from "@/api/types";
@@ -63,11 +64,11 @@ function flatPulse(now: BoardNow, chatLive: PlaneLive | null, principalLive: Pla
   return {
     chatOn: !!chat?.on,
     chatBusy,
-    chatStep: chatBusy ? chatLive!.step : "Idle",
+    chatStep: chatBusy ? flightStepWords(chatLive!.step) : "空闲",
     chatModel: shortModel(chat?.model),
     pOn: !!principal?.on,
     pBusy: isFlying(principalLive) || !!principal?.active,
-    pStep: isFlying(principalLive) ? principalLive!.step : principal?.active ? "Active" : "Idle",
+    pStep: isFlying(principalLive) ? flightStepWords(principalLive!.step) : principal?.active ? "进行中" : "空闲",
     pPriority: principal?.active ? priorityCode(principal.active.priority) : null,
     pSuspended: principal?.suspended.length ?? 0,
     pQueued: principal?.queued.length ?? 0,

@@ -58,13 +58,13 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
 
   return (
     <div>
-      <p className="label">Evidence · cited by Lucia's reply</p>
+      <p className="label">证据 · Lucia 回复中的引用</p>
       <h2 className="h-pane mt-1.5">
         <span className="font-mono text-xl">{refId}</span>
         {step && <span className="text-ink-2"> · {step.name}</span>}
       </h2>
       {cited.length > 1 && (
-        <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Citations in this reply">
+        <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="本条回复的引用">
           {cited.map((r) => (
             <button
               key={r}
@@ -88,12 +88,12 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
         {found.state === "error" && <ErrorNote compact error={found.error} />}
         {found.state === "none" && (
           <p className="text-sm text-ink-3">
-            No task could be found behind this reply, so the citation has nothing to point at.
+            找不到这条回复背后的任务，引用无处可指。
             {found.activation && (
               <>
                 {" "}
                 <Link className="font-medium text-ink-2 hover:text-ink" to={`/activation/${encodeURIComponent(found.activation)}`}>
-                  Open the activation
+                  打开激活
                 </Link>
               </>
             )}
@@ -103,11 +103,11 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
           <>
             <div className="flex items-start justify-between gap-3 rounded-md border bg-sunken/50 px-3.5 py-2.5">
               <div className="min-w-0">
-                <p className="text-2xs font-medium text-ink-3">From the task</p>
+                <p className="text-2xs font-medium text-ink-3">来自任务</p>
                 <p className="mt-0.5 line-clamp-2 text-sm text-ink">{task.goal || task.prompt}</p>
               </div>
               <Link to={`/task/${encodeURIComponent(task.id)}`} className="inline-flex shrink-0 items-center gap-0.5 pt-0.5 text-xs font-medium text-ink-3 hover:text-ink">
-                Open
+                打开
                 <ArrowUpRight className="h-3 w-3" />
               </Link>
             </div>
@@ -116,10 +116,10 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
               <div className={clsx("rounded-md border px-3.5 py-2.5", unknown ? "border-warn/25 bg-warn/[0.07]" : "bg-raised")}>
                 <p className={clsx("inline-flex items-center gap-1.5 text-2xs font-medium", unknown ? "text-warn" : "text-ok")}>
                   {unknown ? <TriangleAlert className="h-3 w-3" /> : <ShieldCheck className="h-3 w-3" />}
-                  {unknown ? "Matches no tool call" : "Evidence Manifest"}
+                  {unknown ? "未对应任何工具调用" : "Evidence Manifest"}
                 </p>
                 {entry && <p className="mt-1 break-words font-mono text-xs leading-[1.55] text-ink-2">{entry.text}</p>}
-                {entry && entry.quote.length > 0 && <p className="mt-1 line-clamp-4 font-serif text-sm italic text-ink-3 [overflow-wrap:anywhere]">{entry.quote.join(" ")}</p>}
+                {entry && entry.quote.length > 0 && <p className="mt-1 line-clamp-4 border-l-2 pl-2.5 text-sm text-ink-3 [overflow-wrap:anywhere]">{entry.quote.join(" ")}</p>}
               </div>
             )}
 
@@ -140,7 +140,7 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
                 />
               </div>
             ) : (
-              <p className="text-sm text-ink-3">The task has no tool call {refId}.</p>
+              <p className="text-sm text-ink-3">该任务中没有工具调用 {refId}</p>
             )}
           </>
         )}

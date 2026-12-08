@@ -16,11 +16,11 @@ import { PrincipalCard } from "@/components/run/PrincipalCard";
 import { CodeBlock, ErrorNote, SectionTitle, Skeleton, StatusTag } from "@/components/ui";
 
 const KIND: Record<string, string> = {
-  userSignal: "A signal from Chat",
-  taskSettled: "A task settled",
-  inbound: "Material came in",
-  schedulePrompt: "A schedule fired",
-  idle: "Idle time (DMN)",
+  userSignal: "来自 Chat 的信号",
+  taskSettled: "任务已结束",
+  inbound: "收到外部材料",
+  schedulePrompt: "定时任务触发",
+  idle: "空闲时间（DMN）",
 };
 
 export function ActivationView() {
@@ -30,7 +30,7 @@ export function ActivationView() {
 
 function ActivationPage({ id }: { id: string }) {
   const { data, error, reload, set } = useApi<ActivationDetail>(`/api/activation/${encodeURIComponent(id)}`);
-  const back = useBackLink("/traces", "Traces");
+  const back = useBackLink("/traces", "Trace");
   usePageStream(id ? `activation=${encodeURIComponent(id)}` : null, (e) => {
     // Its steps that did not change stay the same objects: only new ones are drawn again.
     if (e.event === "activation" && e.activation.row.id === id)
@@ -67,10 +67,10 @@ function ActivationPage({ id }: { id: string }) {
           {took != null && <span>{duration(took)}</span>}
           <span>{tokens(r.tokens)} tokens</span>
           <span>{cost(r.cost)}</span>
-          {r.stimulatedChat && <span className="text-chat">Told the user</span>}
+          {r.stimulatedChat && <span className="text-chat">已告知用户</span>}
           <Link to={`/trace/${encodeURIComponent(r.id)}`} className="inline-flex items-center gap-0.5 hover:text-ink">
             <Waypoints className="h-3 w-3" />
-            Its trace
+            查看 Trace
           </Link>
         </div>
 
@@ -78,8 +78,8 @@ function ActivationPage({ id }: { id: string }) {
 
         {(r.summary || r.disposition) && (
           <section className="mt-8 rounded-lg bg-sunken px-5 py-4">
-            <p className="label mb-1">Disposition</p>
-            {r.summary && <p className="font-serif text-lg leading-[1.55] text-ink">{r.summary}</p>}
+            <p className="label mb-1">处置</p>
+            {r.summary && <p className="text-md leading-[1.65] text-ink">{r.summary}</p>}
             {r.disposition && <p className="mt-1.5 font-mono text-xs text-ink-3">{r.disposition}</p>}
             {(r.tasks.length > 0 || r.goals.length > 0) && (
               <div className="mt-3 flex flex-wrap gap-1.5">
@@ -92,7 +92,7 @@ function ActivationPage({ id }: { id: string }) {
                 ))}
                 {r.goals.map((g) => (
                   <Link key={g} to={`/work?tab=goals&goal=${encodeURIComponent(g)}`} className="chip">
-                    goal {g}
+                    目标 {g}
                   </Link>
                 ))}
               </div>
@@ -101,19 +101,19 @@ function ActivationPage({ id }: { id: string }) {
         )}
 
         <section className="mt-10">
-          <SectionTitle>Trigger</SectionTitle>
+          <SectionTitle>触发</SectionTitle>
           <CodeBlock text={data.trigger} maxHeight={260} />
         </section>
 
         {data.briefing && (
           <section className="mt-10">
-            <SectionTitle aside={<span className="num">{plural(data.briefing.items.length, "item")}</span>}>Briefing Pack</SectionTitle>
+            <SectionTitle aside={<span className="num">{plural(data.briefing.items.length, "项")}</span>}>Briefing Pack</SectionTitle>
             <BriefingPack items={data.briefing.items} tookMs={data.briefing.tookMs} />
           </section>
         )}
 
         <section className="mt-10">
-          <SectionTitle aside={<span className="num">{plural(data.steps.length, "step")}</span>}>Steps</SectionTitle>
+          <SectionTitle aside={<span className="num">{plural(data.steps.length, "步")}</span>}>步骤</SectionTitle>
           <ActivationSteps steps={data.steps} />
         </section>
       </div>

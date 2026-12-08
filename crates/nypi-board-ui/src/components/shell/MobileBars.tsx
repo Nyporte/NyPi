@@ -9,14 +9,14 @@ import { ConnState } from "./ConnState";
 import { usePulse } from "./pulse";
 
 const TITLES: [string, string][] = [
-  ["/traces", "Traces"],
+  ["/traces", "Trace"],
   ["/trace/", "Trace"],
-  ["/work", "Work"],
-  ["/task/", "Task"],
-  ["/activation/", "Activation"],
-  ["/brain", "Brain"],
-  ["/health", "Health"],
-  ["/settings", "Settings"],
+  ["/work", "工作"],
+  ["/task/", "任务"],
+  ["/activation/", "激活"],
+  ["/brain", "大脑"],
+  ["/health", "健康"],
+  ["/settings", "设置"],
 ];
 
 export function MobileTopBar() {
@@ -24,7 +24,7 @@ export function MobileTopBar() {
   const pulse = usePulse();
   const send = useBoard((s) => s.drawerSend);
   const navigate = useNavigate();
-  const title = TITLES.find(([p]) => location.pathname.startsWith(p))?.[1] ?? "Live";
+  const title = TITLES.find(([p]) => location.pathname.startsWith(p))?.[1] ?? "实时";
   const dots = (
     <span className="flex items-center gap-1.5">
       <span className={clsx("dot bg-chat", pulse.chat.busy && "breathe text-chat")} />
@@ -50,13 +50,13 @@ export function MobileTopBar() {
         <button type="button" className="flex h-9 items-center rounded-full px-2.5 hover:bg-ink/[0.05]" onClick={() => {
             navigate("/");
             send({ type: "showFlight" });
-          }} aria-label="Open Live Flight">
+          }} aria-label="打开实况">
           {dots}
         </button>
       )}
       <NavLink
         to="/settings"
-        aria-label="Settings"
+        aria-label="设置"
         className={({ isActive }) =>
           clsx("absolute right-0 top-0 grid h-full w-[56px] place-items-center text-ink-2 transition-colors hover:text-ink", isActive && "text-ink")
         }
@@ -71,14 +71,14 @@ export function BottomTabs() {
   const needs = useBoard((s) => s.now?.inbox.length ?? 0);
   const location = useLocation();
   const tabs = [
-    { to: "/", label: "Live", icon: MessageCircle, also: [] as string[] },
-    { to: "/traces", label: "Traces", icon: Waypoints, also: ["/trace/", "/activation/"] },
-    { to: "/work", label: "Work", icon: Layers, also: ["/task/"] },
-    { to: "/brain", label: "Brain", icon: Brain, also: [] },
-    { to: "/health", label: "Health", icon: Activity, also: [] },
+    { to: "/", label: "实时", icon: MessageCircle, also: [] as string[] },
+    { to: "/traces", label: "Trace", icon: Waypoints, also: ["/trace/", "/activation/"] },
+    { to: "/work", label: "工作", icon: Layers, also: ["/task/"] },
+    { to: "/brain", label: "大脑", icon: Brain, also: [] },
+    { to: "/health", label: "健康", icon: Activity, also: [] },
   ];
   return (
-    <nav className="safe-bottom shrink-0 border-t bg-canvas" aria-label="Views">
+    <nav className="safe-bottom shrink-0 border-t bg-canvas" aria-label="视图">
       <div className="grid h-[56px] grid-cols-5">
         {tabs.map(({ to, label, icon: Icon, also }) => (
           <NavLink

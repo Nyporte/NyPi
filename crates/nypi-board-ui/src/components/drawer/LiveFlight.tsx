@@ -16,8 +16,8 @@ export function LiveFlight() {
   const runs = workerRuns(now, workers);
   if (!principal?.on && runs.length === 0) {
     return (
-      <Empty icon={<Wind />} title="All quiet">
-        When the Principal or a Worker starts, its flight shows here: each step, the Context it fills, and the output of what it runs.
+      <Empty icon={<Wind />} title="暂无运行">
+        Principal 或 Worker 开始运行后，实况会显示在这里：每一步、Context 占用，以及所运行命令的输出。
       </Empty>
     );
   }
@@ -30,12 +30,12 @@ export function LiveFlight() {
         </>
       )}
       <SectionTitle className="!mb-0 px-1 pt-3" aside={runs.length || undefined}>
-        Workers
+        Worker
       </SectionTitle>
       {runs.length === 0 ? (
         <p className="flex items-center gap-2 px-1 text-sm text-ink-3">
           <Layers className="h-4 w-4" />
-          No Worker is running now.
+          当前没有运行中的 Worker
         </p>
       ) : (
         runs.map((r) => <RunCard key={r.process.id} process={r.process} flight={r.flight} />)

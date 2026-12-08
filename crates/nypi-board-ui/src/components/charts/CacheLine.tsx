@@ -30,7 +30,7 @@ export function CacheLine({ daily, height = 160 }: { daily: DailyBucket[]; heigh
         height={H}
         className="block rounded-md outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
         role="group"
-        aria-label="Cache Hit by day. Left and right arrows move between days."
+        aria-label="每日 Cache Hit。左右方向键切换日期。"
         tabIndex={0}
         onMouseLeave={() => setHover(null)}
         onBlur={() => setHover(null)}
@@ -66,7 +66,7 @@ export function CacheLine({ daily, height = 160 }: { daily: DailyBucket[]; heigh
           <p className="font-medium text-ink">{dayShort(daily[hover].day, false)}</p>
           <p className="num mt-1 text-xl font-medium text-ink">{pct(daily[hover].cacheHitPct)}</p>
           <p className="num text-ink-3">
-            {tokens(daily[hover].cacheReadTokens)} cached · {tokens(daily[hover].inputTokens)} uncached
+            缓存 {tokens(daily[hover].cacheReadTokens)} · 未缓存 {tokens(daily[hover].inputTokens)}
           </p>
         </div>
       )}

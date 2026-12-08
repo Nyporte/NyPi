@@ -62,7 +62,7 @@ export async function act(action: Action, opts: { quiet?: boolean; silent?: bool
     await hello();
     [result] = await post(action);
   }
-  if (!opts.silent && (!opts.quiet || !result.ok)) board.toast(result.ok, result.ok && opts.done ? opts.done : result.message || (result.ok ? "Done" : "That did not work"));
+  if (!opts.silent && (!opts.quiet || !result.ok)) board.toast(result.ok, result.ok && opts.done ? opts.done : result.message || (result.ok ? "完成" : "操作失败"));
   return result;
 }
 
@@ -86,8 +86,8 @@ async function post(action: Action): Promise<[ActionResult, number]> {
     const result = { ...body, ok: !!body?.ok && response.ok, message: body?.message ?? (response.ok ? "" : `${response.status} ${response.statusText}`) } as ActionResult;
     return [result, response.status];
   } catch (error) {
-    const why = abort.signal.aborted ? `no answer in ${ACTION_MS / 1000} s` : error instanceof Error ? error.message : String(error);
-    return [{ ok: false, message: `The board did not answer: ${why}` }, 0];
+    const why = abort.signal.aborted ? `${ACTION_MS / 1000} 秒内无响应` : error instanceof Error ? error.message : String(error);
+    return [{ ok: false, message: `看板无响应：${why}` }, 0];
   } finally {
     window.clearTimeout(timer);
   }

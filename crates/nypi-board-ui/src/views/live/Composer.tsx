@@ -123,12 +123,12 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
     <div
       ref={ref}
       role="dialog"
-      aria-label="Where you speak from"
+      aria-label="对话位置"
       className="in-up absolute bottom-full left-0 z-20 mb-2 w-[300px] origin-bottom-left rounded-lg border bg-raised p-2 shadow-float"
     >
-      <p className="px-2.5 pb-1 pt-1 text-2xs font-medium text-ink-3">Device</p>
+      <p className="px-2.5 pb-1 pt-1 text-2xs font-medium text-ink-3">设备</p>
       <Option on={device === null} onClick={() => setDevice(null)}>
-        The hub
+        Hub
       </Option>
       {devices.map((d) => (
         <Option key={d} on={device === d} onClick={() => setDevice(d)}>
@@ -137,7 +137,7 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
       ))}
       {spots.length > 0 && (
         <>
-          <p className="px-2.5 pb-1 pt-2.5 text-2xs font-medium text-ink-3">Recent places</p>
+          <p className="px-2.5 pb-1 pt-2.5 text-2xs font-medium text-ink-3">最近位置</p>
           {spots.map((s) => (
             <Option
               key={s.label}
@@ -153,7 +153,7 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
         </>
       )}
       <label className="block px-2.5 pb-1 pt-2.5">
-        <span className="text-2xs font-medium text-ink-3">Folder</span>
+        <span className="text-2xs font-medium text-ink-3">文件夹</span>
         <input ref={field} className="field mt-1 h-8 font-mono text-xs touch:text-base" placeholder="~/projects/site" value={folder} onChange={(e) => setFolder(e.target.value)} />
       </label>
       <div className="flex justify-between px-1.5 pt-1.5">
@@ -165,10 +165,10 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
             setFolder("");
           }}
         >
-          Anywhere
+          不限位置
         </button>
         <button type="button" className="btn btn-sm" onClick={onClose}>
-          Done
+          完成
         </button>
       </div>
     </div>
@@ -276,8 +276,8 @@ export const Composer = forwardRef<
               void send();
             }
           }}
-          placeholder="Message Lucia"
-          aria-label="Message Lucia"
+          placeholder="给 Lucia 发消息"
+          aria-label="给 Lucia 发消息"
           enterKeyHint={touch ? "enter" : "send"}
           className="block max-h-[38vh] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-md leading-[1.5] text-ink outline-none placeholder:text-ink-3 touch:text-base"
         />
@@ -291,23 +291,23 @@ export const Composer = forwardRef<
             className={clsx("inline-flex h-7 max-w-[60%] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors", place ? "bg-accent/10 text-accent" : "text-ink-3 hover:bg-ink/[0.05] hover:text-ink-2")}
           >
             {device ? <Monitor className="h-3.5 w-3.5 shrink-0" /> : <MapPin className="h-3.5 w-3.5 shrink-0" />}
-            <span className="truncate">{place ?? "Anywhere"}</span>
+            <span className="truncate">{place ?? "不限位置"}</span>
             <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
           </button>
           <span className="flex-1" />
           <span className="hidden text-2xs text-ink-3 lg:inline">
-            <span className="kbd">↵</span> send · <span className="kbd">⇧↵</span> new line
+            <span className="kbd">↵</span> 发送 · <span className="kbd">⇧↵</span> 换行
           </span>
           {answering && (
-            <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="Stop it?" onConfirm={() => act({ action: "stop", process: answering }, { done: "Stopped" })}>
-              Stop
+            <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="确认停止？" onConfirm={() => act({ action: "stop", process: answering }, { done: "已停止" })}>
+              停止
             </TwoStepButton>
           )}
           <button
             type="button"
             onClick={send}
             disabled={!text.trim() || busy}
-            aria-label="Send"
+            aria-label="发送"
             className="grid h-8 w-8 place-items-center rounded-full bg-ink text-canvas transition-[background-color,transform,opacity] duration-200 hover:bg-ink/85 active:scale-95 disabled:bg-ink/[0.12] disabled:text-ink-3"
           >
             <ArrowUp className="h-4 w-4 stroke-[2.25]" />

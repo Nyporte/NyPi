@@ -69,14 +69,14 @@ export function Activity({ output, writing, thinking, large }: { output?: string
       aria-live="off"
     >
       {!shown ? (
-        <p className="font-serif text-base italic text-ink-3">Waiting for the model…</p>
+        <p className="text-sm text-ink-3">等待模型…</p>
       ) : shown.kind === "output" ? (
         <Follow scrolls className="px-3 py-2.5">
           <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-[1.6] text-ink-2">{shown.text}</pre>
         </Follow>
       ) : (
         <Follow className="py-2.5 [--veil:var(--raised)]">
-          <p className={clsx("font-serif leading-relaxed", shown.kind === "thinking" ? "text-base italic text-ink-2" : "text-base text-ink")}>
+          <p className={clsx("leading-relaxed", shown.kind === "thinking" ? "text-sm text-ink-3" : "text-base text-ink")}>
             <Inline text={tailOf(shown.text, 480)} />
           </p>
         </Follow>

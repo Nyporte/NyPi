@@ -17,7 +17,7 @@ import { CopyButton } from "@/components/ui";
 import { InlineTrace } from "./InlineTrace";
 import { TurnAttachments } from "./TurnAttachments";
 
-const STATUS_TEXT = { sending: "Sending…", sent: "Sent", unanswered: "Not answered: no chat model is set (Settings)" } as const;
+const STATUS_TEXT = { sending: "发送中…", sent: "已发送", unanswered: "未回复：尚未设置 Chat 模型（见设置）" } as const;
 
 /** The user's words. `status`, for a message not yet in the conversation's record: how far it got. */
 export function UserBubble({ text, place, status }: { text: string; place?: string | null; status?: keyof typeof STATUS_TEXT }) {
@@ -25,7 +25,7 @@ export function UserBubble({ text, place, status }: { text: string; place?: stri
     <div className="flex flex-col items-end">
       <div
         className={clsx(
-          "max-w-[82%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-sunken px-4 py-2.5 text-md leading-[1.55] text-ink transition-opacity duration-300",
+          "max-w-[82%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-sunken px-4 py-2.5 text-md leading-[1.65] text-ink transition-opacity duration-300",
           status === "sending" && "opacity-70",
         )}
       >
@@ -52,7 +52,7 @@ function Failure({ what, why }: { what: string; why: string }) {
     <div className="flex gap-2.5 rounded-md border border-warn/25 bg-warn/[0.06] px-3.5 py-2.5 text-sm" role="note">
       <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
       <div className="min-w-0">
-        <p className="font-medium text-ink">{what}: your message went to the Principal as you wrote it.</p>
+        <p className="font-medium text-ink">{what}：你的消息已原样转交 Principal。</p>
         <p className="mt-0.5 break-words text-xs text-ink-3">{why}</p>
       </div>
     </div>
@@ -89,7 +89,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
     >
       {turn.origin === "userSay" && turn.userText && <UserBubble text={turn.userText} place={turn.focus} />}
       {turn.origin === "userSay" && (turn.skipped || !turn.replyText) && !answeredLater && turn.signals.length === 0 && (
-        <p className="text-xs italic text-ink-3">{turn.skipped ? "Lucia had nothing to add." : "No reply was written for this message."}</p>
+        <p className="text-xs text-ink-3">{turn.skipped ? "Lucia 没有要补充的。" : "这条消息没有回复。"}</p>
       )}
       {!turn.skipped && turn.replyText && (
         <div className="group">
@@ -98,18 +98,18 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
             {update && (
               <span className="inline-flex items-center gap-1 rounded-full bg-principal/10 px-2 py-px text-2xs font-medium text-principal">
                 <Sparkles className="h-2.5 w-2.5" />
-                Update
+                更新
               </span>
             )}
             {lookup && (
               <span className="inline-flex items-center gap-1 text-2xs font-medium text-ink-3">
                 <Search className="h-2.5 w-2.5" />
-                Looked up
+                已查询
               </span>
             )}
             {update && turn.stimulus && (
               <Link to={`/activation/${encodeURIComponent(turn.stimulus.activation)}`} className="inline-flex items-center gap-0.5 text-2xs text-ink-3 hover:text-ink">
-                why
+                原因
                 <ArrowUpRight className="h-2.5 w-2.5" />
               </Link>
             )}
@@ -125,9 +125,9 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
               className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-2xs font-medium text-ink-3 hover:bg-ink/[0.05] hover:text-ink"
               onClick={() => inspect({ kind: "turn", turn })}
             >
-              How she answered
+              回答过程
             </button>
-            <CopyButton text={() => `${location.origin}/?turn=${encodeURIComponent(turn.turnId)}`} label="Link" />
+            <CopyButton text={() => `${location.origin}/?turn=${encodeURIComponent(turn.turnId)}`} label="链接" />
           </div>
         </div>
       )}

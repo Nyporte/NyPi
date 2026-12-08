@@ -29,27 +29,27 @@ export function Reliability({ t }: { t: Telemetry }) {
   return (
     <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
       <Card
-        title="Retry recovery"
+        title="重试恢复率"
         value={pct(r.recoveryPct)}
-        sub={`${r.retriesRecovered} of ${plural(r.retries, "retry", "retries")} recovered`}
+        sub={`${r.retries} 次重试中 ${r.retriesRecovered} 次恢复`}
         meter={r.recoveryPct != null ? { value: r.recoveryPct / 100, tone: r.recoveryPct < 50 ? "bg-warn" : "bg-ok" } : undefined}
       />
-      <Card title="Review rejections" value={pct(rejection)} sub={`${r.reviewRejections} of ${plural(r.reviews, "review")} sent the task back`} meter={rejection != null ? { value: rejection / 100, tone: "bg-principal" } : undefined} />
-      <Card title="Unchecked changes" value={String(r.uncheckedChanges)} tone={r.uncheckedChanges ? "text-warn" : undefined} sub="Tasks that changed a file and reported Done with nothing checking it" />
-      <Card title="Compactions" value={String(r.compactions)} sub="Times a run's Context was compacted to keep going" />
-      <Card title="Principal nudges" value={String(r.principalNudges)} sub="Activations the harness asked to dispose of what started them" />
-      <Card title="Dropped events" value={String(r.dropped)} tone={r.dropped ? "text-warn" : undefined} sub="Events connected processes could not send because the board fell behind, now" />
+      <Card title="审核退回" value={pct(rejection)} sub={`${r.reviews} 次审核中 ${r.reviewRejections} 次退回任务`} meter={rejection != null ? { value: rejection / 100, tone: "bg-principal" } : undefined} />
+      <Card title="未经检查的改动" value={String(r.uncheckedChanges)} tone={r.uncheckedChanges ? "text-warn" : undefined} sub="改动了文件、未经任何检查就报告完成的任务" />
+      <Card title="Context 压缩" value={String(r.compactions)} sub="运行为继续而压缩 Context 的次数" />
+      <Card title="Principal 提醒" value={String(r.principalNudges)} sub="Harness 要求处理其触发事项的激活次数" />
+      <Card title="丢弃的事件" value={String(r.dropped)} tone={r.dropped ? "text-warn" : undefined} sub="因 Board 跟不上、已连接进程当前未能发送的事件" />
       <Card
-        title="Approval reviewer"
+        title="审批审核员"
         value={String(reviewed)}
-        sub={`${autoApproved} let run · ${escalated} sent to you`}
+        sub={`自动放行 ${autoApproved} · 转交给你 ${escalated}`}
         meter={autoShare != null ? { value: autoShare / 100, tone: "bg-accent" } : undefined}
       />
       <Card
-        title="Fabric calls"
+        title="Fabric 调用"
         value={String(fabricCalls)}
         tone={fabricErrors ? "text-warn" : undefined}
-        sub={`${plural(fabricErrors, "error")}, from coding agents to your devices`}
+        sub={`${plural(fabricErrors, "个错误")}，来自编码 Agent 对你设备的调用`}
       />
     </div>
   );

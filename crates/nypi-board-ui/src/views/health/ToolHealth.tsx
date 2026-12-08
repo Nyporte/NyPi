@@ -9,18 +9,18 @@ import { Empty, PLANE_NAME, PlaneDot } from "@/components/ui";
 type Key = "name" | "calls" | "errorPct" | "timeoutPct" | "p50Ms" | "p95Ms" | "maxMs";
 
 const COLS: [Key, string][] = [
-  ["calls", "Calls"],
-  ["errorPct", "Err%"],
-  ["timeoutPct", "Timeout%"],
+  ["calls", "调用"],
+  ["errorPct", "错误率"],
+  ["timeoutPct", "超时率"],
   ["p50Ms", "P50"],
   ["p95Ms", "P95"],
-  ["maxMs", "Max"],
+  ["maxMs", "最大"],
 ];
 
 export function ToolHealth({ t }: { t: Telemetry }) {
   const [key, setKey] = useState<Key>("calls");
   const [desc, setDesc] = useState(true);
-  if (!t.tools.length) return <Empty icon={<Wrench />} title="No tool calls in this window" />;
+  if (!t.tools.length) return <Empty icon={<Wrench />} title="此时间范围内没有工具调用" />;
   const rows = [...t.tools].sort((a: ToolMetrics, b: ToolMetrics) => {
     const x = a[key];
     const y = b[key];
@@ -50,8 +50,8 @@ export function ToolHealth({ t }: { t: Telemetry }) {
       <table className="num w-full min-w-[680px] text-sm">
         <thead>
           <tr className="border-b text-2xs text-ink-3">
-            {head("name", "Tool", false)}
-            <th className="px-3 py-2.5 text-left font-medium">Planes</th>
+            {head("name", "工具", false)}
+            <th className="px-3 py-2.5 text-left font-medium">平面</th>
             {COLS.map(([k, l]) => head(k, l))}
           </tr>
         </thead>
@@ -60,7 +60,7 @@ export function ToolHealth({ t }: { t: Telemetry }) {
             <tr key={r.name} className="row-hover">
               <td className="py-2.5 pl-5 pr-3 font-mono text-xs font-medium text-ink">{r.name}</td>
               <td className="px-3 py-2.5">
-                <span className="flex gap-1" title={r.planes.map((p) => PLANE_NAME[p] ?? p).join(", ")}>
+                <span className="flex gap-1" title={r.planes.map((p) => PLANE_NAME[p] ?? p).join("、")}>
                   {r.planes.map((p) => (
                     <PlaneDot key={p} plane={p} />
                   ))}

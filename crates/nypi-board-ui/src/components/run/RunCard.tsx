@@ -23,7 +23,7 @@ function Steer({ process, onDone }: { process: string; onDone: () => void }) {
     const said = text.trim();
     if (!said || busy) return;
     setBusy(true);
-    const result = await act({ action: "message", process, text: said }, { done: "Steer sent" });
+    const result = await act({ action: "message", process, text: said }, { done: "引导已发送" });
     setBusy(false);
     if (result.ok) {
       setText("");
@@ -45,15 +45,15 @@ function Steer({ process, onDone }: { process: string; onDone: () => void }) {
             void send();
           }
         }}
-        placeholder="Tell it what to change…"
+        placeholder="告诉它要改什么…"
         className="h-7 min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-ink-3 touch:text-base"
-        aria-label="Steer"
+        aria-label="引导"
         readOnly={busy}
         aria-busy={busy || undefined}
       />
       <button type="button" className="btn btn-primary btn-sm" onClick={send} disabled={busy || !text.trim()}>
         <CornerDownLeft className="h-3.5 w-3.5" />
-        Send
+        发送
       </button>
     </div>
   );
@@ -66,8 +66,8 @@ function RetryLine({ since, attempt, max, delayMs, error }: { since: string; att
     <div className="rounded-md border border-warn/25 bg-warn/[0.06] px-3 py-2.5">
       <p className="flex items-center gap-1.5 text-sm font-medium text-warn">
         <RotateCw className="h-3.5 w-3.5" />
-        Retry {attempt} of {max}
-        <span className="num font-normal text-ink-2">{left > 0 ? `· next attempt in ${Math.ceil(left / 1000)} s` : "· trying now"}</span>
+        重试 {attempt}/{max}
+        <span className="num font-normal text-ink-2">{left > 0 ? `· ${Math.ceil(left / 1000)} 秒后再试` : "· 正在重试"}</span>
       </p>
       {error && <p className="mt-1 line-clamp-3 font-mono text-xs text-ink-2">{error}</p>}
     </div>
@@ -136,10 +136,10 @@ function RunCardView({ process, flight, large }: RunCardProps) {
           >
             <Hand className="h-3.5 w-3.5 text-spark" />
             <span className="text-ink">
-              Waiting for you to allow <span className="font-mono font-medium">{step.tool}</span>
+              等你允许 <span className="font-mono font-medium">{step.tool}</span>
             </span>
             <span className="flex-1" />
-            <span className="text-xs font-medium text-spark">Answer</span>
+            <span className="text-xs font-medium text-spark">去处理</span>
           </Link>
         ) : (
           <p className="flex min-w-0 items-center gap-2 text-sm text-ink-2">
@@ -174,13 +174,13 @@ function RunCardView({ process, flight, large }: RunCardProps) {
           <div className="mb-1.5 flex items-baseline justify-between text-2xs">
             <span className="font-medium text-ink-3">Context</span>
             <span className={clsx("num", ctx >= 0.8 ? "text-warn" : "text-ink-3")}>
-              {tokens(process.contextTokens)} of {tokens(process.contextWindow)} · {Math.round(ctx * 100)}%
+              {tokens(process.contextTokens)} / {tokens(process.contextWindow)} · {Math.round(ctx * 100)}%
             </span>
           </div>
           <Meter value={ctx} />
         </div>
         )}
-        {process.dropped > 0 && <p className="text-2xs text-warn">{process.dropped} events dropped: the board fell behind.</p>}
+        {process.dropped > 0 && <p className="text-2xs text-warn">丢失 {process.dropped} 个事件：看板没跟上</p>}
       </div>
 
       <Reveal open={steering}>
@@ -199,20 +199,20 @@ function RunCardView({ process, flight, large }: RunCardProps) {
       <footer className="mt-4 flex flex-wrap items-center gap-1.5">
         <Button ref={steerButton} size="sm" onClick={() => setSteering((s) => !s)} aria-expanded={steering}>
           <MessageSquareText className="h-3.5 w-3.5" />
-          Steer
+          引导
         </Button>
         <Button
           size="sm"
           disabled={!toolRuns}
-          title="Cut short only the tool call running now; the run goes on"
-          onClick={() => act({ action: "interruptTool", process: process.id }, { done: "Tool interrupted" })}
+          title="只中断当前的工具调用，运行继续"
+          onClick={() => act({ action: "interruptTool", process: process.id }, { done: "已中断工具" })}
         >
           <OctagonX className="h-3.5 w-3.5" />
-          Interrupt Tool
+          中断工具
         </Button>
         <span className="flex-1" />
-        <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="Stop it?" onConfirm={() => act({ action: "stop", process: process.id }, { done: "Stopped" })}>
-          Stop
+        <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="确认停止？" onConfirm={() => act({ action: "stop", process: process.id }, { done: "已停止" })}>
+          停止
         </TwoStepButton>
       </footer>
     </article>

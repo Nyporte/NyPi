@@ -78,7 +78,7 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
     <section className="min-w-0 rounded-lg border bg-raised">
       <header className="flex items-center justify-between border-b px-4 py-2.5">
         <span className="text-xs font-semibold text-ink">report.md</span>
-        <span className="text-2xs text-ink-3">written by the worker</span>
+        <span className="text-2xs text-ink-3">由 Worker 撰写</span>
       </header>
       <div className="space-y-3 px-4 py-3.5">
         {report ? (
@@ -98,7 +98,7 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
             ),
           )
         ) : (
-          <p className="text-sm text-ink-3">No report.md was written; the review read the worker's reply.</p>
+          <p className="text-sm text-ink-3">未写 report.md，审核依据的是 Worker 的回复</p>
         )}
       </div>
     </section>
@@ -111,7 +111,7 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
           <ShieldCheck className="h-3.5 w-3.5 text-ok" />
           Evidence Manifest
         </span>
-        <span className="text-2xs text-ink-3">drawn by the harness</span>
+        <span className="text-2xs text-ink-3">由 Harness 生成</span>
       </header>
       <ul className="space-y-1 px-2 py-2">
         {manifest ? (
@@ -130,11 +130,11 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
                 {line.ref && <Ref id={line.ref} active={hover === line.ref} onHover={setHover} verified={verified.has(line.ref)} unknown={unknown.has(line.ref)} />}
                 <span className="min-w-0 break-words font-mono text-xs">{line.text}</span>
               </div>
-              {line.quote.length > 0 && <p className="ml-[38px] mt-0.5 truncate font-serif text-sm italic text-ink-3">{line.quote.join(" ")}</p>}
+              {line.quote.length > 0 && <p className="ml-[38px] mt-0.5 truncate text-sm text-ink-3">{line.quote.join(" ")}</p>}
             </li>
           ))
         ) : (
-          <li className="px-2.5 py-2 text-sm text-ink-3">No manifest was drawn for this task.</li>
+          <li className="px-2.5 py-2 text-sm text-ink-3">此任务没有生成 Manifest</li>
         )}
       </ul>
     </section>
@@ -146,7 +146,7 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
         <div className="flex gap-2.5 rounded-md border border-warn/25 bg-warn/[0.07] px-3.5 py-3 text-sm">
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
           <p className="text-ink">
-            <span className="font-medium">Unchecked change.</span> <span className="text-ink-2">The task changed a file and reported Done with nothing checking it afterwards.</span>
+            <span className="font-medium">改动未经校验。</span><span className="text-ink-2">任务修改了文件并报告完成，但之后没有任何校验。</span>
           </p>
         </div>
       )}
@@ -165,8 +165,8 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
       </div>
       {(verifiedRefs.length > 0 || unknownRefs.length > 0) && (
         <p className="text-xs text-ink-3">
-          {verifiedRefs.length} citation{verifiedRefs.length === 1 ? "" : "s"} match a tool call
-          {unknownRefs.length > 0 && <span className="text-warn"> · {unknownRefs.join(", ")} match none</span>}
+          {verifiedRefs.length} 处引用对应到工具调用
+          {unknownRefs.length > 0 && <span className="text-warn"> · {unknownRefs.join(", ")} 无对应</span>}
         </p>
       )}
     </div>

@@ -10,15 +10,15 @@ import { Schedules } from "./Schedules";
 export function WorkView() {
   const active = useBoard((s) => s.now?.processes.filter((p) => p.task).length ?? 0);
   const tabs: TabDef[] = [
-    { id: "pool", label: "Active Pool", count: active },
-    { id: "goals", label: "Goals & Campaigns" },
-    { id: "schedules", label: "Schedules" },
+    { id: "pool", label: "进行中", count: active },
+    { id: "goals", label: "目标" },
+    { id: "schedules", label: "定时任务" },
   ];
   // Each tab keeps its own address (the chosen goal) for when it is opened again.
   const [tab, setTab] = useRememberedTab("work", tabs.map((t) => t.id));
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <PageHead title="Work" lede="What the Principal and the Workers are doing, the goals they serve, and what is set to run.">
+      <PageHead title="工作" lede="Principal 与 Worker 在做什么、为哪些目标服务，以及已排定的任务。">
         <Tabs tabs={tabs} current={tab} onChange={setTab} />
       </PageHead>
       <div className="px-6 pb-16 pt-6 md:px-10">

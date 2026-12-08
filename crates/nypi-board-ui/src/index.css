@@ -1,8 +1,8 @@
 /* The board's look: tokens for light and dark, the type, and the few component classes every view
-   shares. Ivory and ink, cobalt for what is Lucia's, the spark only for what needs the user. */
+   shares. Ivory and ink, cobalt for what is Lucia's, the spark only for what needs the user. One
+   sans-serif family for everything, Inter for Latin beside the system's CJK sans, so Chinese and
+   English read as one voice; monospace only for code and identifiers. */
 @import "@fontsource-variable/inter/opsz.css";
-@import "@fontsource-variable/newsreader/opsz.css";
-@import "@fontsource-variable/newsreader/opsz-italic.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -13,14 +13,16 @@
     /* Matches NyPi.app's window canvas (apps/macos/MainWindow.swift, Palette.canvas). */
     --canvas: 250 249 246;
     --surface: 255 255 255;
-    --sunken: 244 243 239;
+    --sunken: 243 242 238;
     --raised: 255 255 255;
-    --code: 247 246 242;
-    --ink: 27 26 24;
-    --ink-2: 87 85 79;
-    --ink-3: 111 109 103;
+    --code: 246 245 241;
+    /* What a control turns to under the pointer. */
+    --hover: 241 240 235;
+    --ink: 26 25 23;
+    --ink-2: 84 82 77;
+    --ink-3: 110 108 102;
     --line: 28 26 22;
-    --line-a: 0.085;
+    --line-a: 0.09;
     --accent: 45 75 214;
     --spark: 180 80 28;
     --spark-fill: 235 122 71;
@@ -35,10 +37,10 @@
     --ok: 42 117 80;
     --warn: 147 96 11;
     --err: 186 48 69;
-    --shadow-soft: 0 1px 1px rgb(30 26 20 / 0.03), 0 1px 3px rgb(30 26 20 / 0.04);
-    --shadow-lift: 0 1px 2px rgb(30 26 20 / 0.04), 0 6px 20px -8px rgb(30 26 20 / 0.12);
-    --shadow-float: 0 2px 6px rgb(30 26 20 / 0.05), 0 22px 48px -16px rgb(30 26 20 / 0.22);
-    --sheet-shadow: 0 0 0 1px rgb(30 26 20 / 0.05), 0 1px 2px rgb(30 26 20 / 0.03), 0 8px 28px -14px rgb(30 26 20 / 0.12);
+    --shadow-soft: 0 1px 1px rgb(30 26 20 / 0.035), 0 1px 3px rgb(30 26 20 / 0.05);
+    --shadow-lift: 0 1px 2px rgb(30 26 20 / 0.05), 0 6px 20px -8px rgb(30 26 20 / 0.14);
+    --shadow-float: 0 2px 6px rgb(30 26 20 / 0.06), 0 22px 48px -16px rgb(30 26 20 / 0.24);
+    --sheet-shadow: 0 0 0 1px rgb(30 26 20 / 0.06), 0 1px 2px rgb(30 26 20 / 0.035), 0 8px 28px -14px rgb(30 26 20 / 0.14);
     --titlebar-h: 0px;
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -46,16 +48,19 @@
   @media (prefers-color-scheme: dark) {
     :root {
       color-scheme: dark;
+      /* Each layer a clear step of tone above the one beneath (canvas, sheet, fill, card), so they
+         part by colour and not only by a hairline; code sits below the sheet it is on. */
       --canvas: 11 12 15;
-      --surface: 19 20 25;
-      --sunken: 26 27 33;
-      --raised: 29 30 37;
+      --surface: 21 22 27;
+      --sunken: 29 30 37;
+      --raised: 34 35 43;
       --code: 15 16 20;
-      --ink: 237 236 232;
-      --ink-2: 168 167 162;
-      --ink-3: 138 137 132;
+      --hover: 43 44 53;
+      --ink: 238 237 233;
+      --ink-2: 174 173 168;
+      --ink-3: 140 139 135;
       --line: 255 255 255;
-      --line-a: 0.075;
+      --line-a: 0.09;
       --accent: 147 165 255;
       --spark: 242 146 95;
       --spark-fill: 240 138 90;
@@ -69,10 +74,11 @@
       --ok: 98 200 146;
       --warn: 230 174 78;
       --err: 244 122 141;
-      --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.3);
-      --shadow-lift: 0 1px 2px rgb(0 0 0 / 0.35), 0 8px 24px -10px rgb(0 0 0 / 0.5);
-      --shadow-float: 0 2px 8px rgb(0 0 0 / 0.4), 0 24px 56px -18px rgb(0 0 0 / 0.7);
-      --sheet-shadow: 0 0 0 1px rgb(255 255 255 / 0.055), 0 10px 40px -18px rgb(0 0 0 / 0.8);
+      /* A faint light along a raised thing's top edge, as on a lit surface: it reads as lifted. */
+      --shadow-soft: inset 0 1px 0 rgb(255 255 255 / 0.045), 0 1px 2px rgb(0 0 0 / 0.4);
+      --shadow-lift: inset 0 1px 0 rgb(255 255 255 / 0.05), 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px -10px rgb(0 0 0 / 0.6);
+      --shadow-float: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 2px 8px rgb(0 0 0 / 0.45), 0 24px 56px -18px rgb(0 0 0 / 0.75);
+      --sheet-shadow: 0 0 0 1px rgb(255 255 255 / 0.07), inset 0 1px 0 rgb(255 255 255 / 0.035), 0 10px 40px -18px rgb(0 0 0 / 0.85);
     }
   }
 
@@ -85,7 +91,9 @@
   body {
     @apply bg-canvas font-sans text-base text-ink antialiased;
     font-feature-settings: "cv11", "ss03", "calt";
-    letter-spacing: -0.006em;
+    /* Inter's optical size sets its own spacing; tracking it tighter would crowd the CJK beside it. */
+    letter-spacing: 0;
+    line-break: strict;
     margin: 0;
     overscroll-behavior: none;
   }
@@ -151,27 +159,30 @@
 }
 
 @layer components {
-  /* Display type: Newsreader at its display optical size. */
+  /* Display type: the same sans, semibold and tracked in, numbers in columns. */
   .display {
-    font-family: theme("fontFamily.serif");
+    font-family: theme("fontFamily.sans");
     font-optical-sizing: auto;
-    font-weight: 440;
-    letter-spacing: -0.018em;
-    line-height: 1.12;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
   }
 
-  /* Serif display by role: a page's title, a pane's or a detail's, a card's, and a figure. */
+  /* Display by role: a page's title, a pane's or a detail's, a card's, and a figure. */
   .h-page {
-    @apply display text-3xl text-ink md:text-4xl;
+    @apply display text-2xl text-ink md:text-3xl;
   }
   .h-pane {
-    @apply display text-2xl text-ink;
+    @apply display text-xl text-ink;
   }
   .h-card {
-    @apply display text-xl text-ink;
+    @apply display text-lg text-ink;
+    letter-spacing: -0.012em;
   }
   .figure {
     @apply display num text-3xl leading-none text-ink;
+    letter-spacing: -0.03em;
   }
 
   /* A section's heading inside a page: one look everywhere. */
@@ -181,7 +192,7 @@
 
   .eyebrow {
     @apply text-2xs font-medium text-ink-3;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
   }
 
@@ -217,7 +228,7 @@
       box-shadow 160ms var(--ease);
   }
   .btn:hover:not(:disabled) {
-    @apply bg-sunken;
+    background-color: rgb(var(--hover));
   }
   .btn:active:not(:disabled) {
     transform: translateY(0.5px) scale(0.985);
@@ -321,6 +332,7 @@
   }
   .chip:hover {
     @apply text-ink;
+    background-color: rgb(var(--hover));
   }
   .chip-sm {
     @apply h-6 px-2 text-2xs;
@@ -328,9 +340,12 @@
   .chip[data-on="true"] {
     @apply border-transparent bg-ink text-canvas;
   }
+  .chip[data-on="true"]:hover {
+    @apply bg-ink/85 text-canvas;
+  }
 
   .tag {
-    @apply inline-flex h-[20px] items-center gap-1 whitespace-nowrap rounded-sm bg-ink/[0.055] px-1.5 text-2xs font-medium text-ink-2;
+    @apply inline-flex h-[20px] items-center gap-1 whitespace-nowrap rounded-xs bg-ink/[0.06] px-1.5 text-2xs font-medium text-ink-2;
   }
   .tag-ok {
     @apply bg-ok/10 text-ok;
@@ -374,11 +389,14 @@
 
   /* A segmented control. */
   .segmented {
-    @apply inline-flex rounded-md bg-ink/[0.05] p-[3px];
+    @apply inline-flex rounded-md bg-ink/[0.055] p-[3px];
   }
   .segmented > button {
     @apply h-7 rounded-sm px-3 text-xs font-medium text-ink-2;
     transition: background-color 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+  .segmented > button:hover:not([aria-pressed="true"]) {
+    @apply text-ink;
   }
   .segmented > button[aria-pressed="true"] {
     @apply bg-raised text-ink shadow-soft;
@@ -429,16 +447,16 @@
     will-change: opacity;
   }
 
-  /* Reading text: Lucia's words. A long path or address breaks where it must rather than widen the
-     conversation past the screen. */
+  /* Reading text: Lucia's words, in the user's own messages' size and face. A long path or address
+     breaks where it must rather than widen the conversation past the screen. */
   .prose-lucia {
     @apply prose max-w-none;
     overflow-wrap: anywhere;
-    font-family: theme("fontFamily.serif");
+    font-family: theme("fontFamily.sans");
     font-optical-sizing: auto;
-    font-size: 17px;
-    line-height: 1.62;
-    letter-spacing: -0.003em;
+    font-size: 15px;
+    line-height: 1.65;
+    letter-spacing: 0;
     --tw-prose-body: rgb(var(--ink));
     --tw-prose-headings: rgb(var(--ink));
     --tw-prose-links: rgb(var(--accent));
@@ -453,8 +471,8 @@
     --tw-prose-td-borders: rgb(var(--line) / var(--line-a));
   }
   .prose-lucia :where(p, ul, ol) {
-    margin-top: 0.55em;
-    margin-bottom: 0.55em;
+    margin-top: 0.6em;
+    margin-bottom: 0.6em;
   }
   .prose-lucia > :first-child {
     margin-top: 0;
@@ -469,23 +487,27 @@
     margin: 0.2em 0;
   }
   .prose-lucia :where(h1, h2, h3, h4) {
-    font-weight: 500;
-    letter-spacing: -0.012em;
-    margin-top: 1.1em;
-    margin-bottom: 0.4em;
+    font-weight: 600;
+    letter-spacing: -0.014em;
+    line-height: 1.35;
+    margin-top: 1.2em;
+    margin-bottom: 0.45em;
   }
   .prose-lucia :where(h1) {
-    font-size: 1.5em;
+    font-size: 1.35em;
   }
   .prose-lucia :where(h2) {
-    font-size: 1.28em;
+    font-size: 1.2em;
   }
   .prose-lucia :where(h3) {
-    font-size: 1.1em;
+    font-size: 1.07em;
+  }
+  .prose-lucia :where(h4) {
+    font-size: 1em;
   }
   .prose-lucia :where(table) {
-    font-family: theme("fontFamily.sans");
     font-size: 13.5px;
+    font-variant-numeric: tabular-nums;
     margin: 0.8em 0;
   }
   .prose-lucia :where(thead th) {
@@ -493,7 +515,7 @@
     color: rgb(var(--ink-2));
   }
   .prose-lucia :where(code):not(:where(pre code)) {
-    font-size: 0.8em;
+    font-size: 0.86em;
     font-weight: 500;
     background: rgb(var(--ink) / 0.055);
     border-radius: 5px;
@@ -511,21 +533,30 @@
   .prose-lucia :where(a):hover {
     text-decoration-color: rgb(var(--accent));
   }
+  /* Upright: CJK has no italic, and a slanted one is only the upright pushed over. */
   .prose-lucia :where(blockquote) {
-    font-style: italic;
+    font-style: normal;
     font-weight: 400;
+  }
+  .prose-lucia :where(blockquote p:first-of-type)::before,
+  .prose-lucia :where(blockquote p:last-of-type)::after {
+    content: none;
   }
 
   /* The smaller reading size, for notes and reports. */
   .prose-lucia.prose-note {
-    font-size: 16px;
-    line-height: 1.65;
+    font-size: 14.5px;
+    line-height: 1.7;
   }
   .prose-lucia.prose-ui {
-    font-family: theme("fontFamily.sans");
     font-size: 13.5px;
     line-height: 1.6;
-    letter-spacing: -0.004em;
+  }
+
+  /* A model's thinking: quiet beside what it says, upright, a step down in size and tone. */
+  .thinking-text {
+    @apply whitespace-pre-wrap text-sm text-ink-3;
+    line-height: 1.65;
   }
 }
 

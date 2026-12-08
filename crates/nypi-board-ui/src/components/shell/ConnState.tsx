@@ -4,9 +4,9 @@ import { useBoard } from "@/store";
 
 export function ConnState({ compact }: { compact?: boolean }) {
   const conn = useBoard((s) => s.conn);
-  const words = conn === "live" ? "Live" : conn === "connecting" ? "Connecting" : "Reconnecting";
+  const words = conn === "live" ? "实时" : conn === "connecting" ? "连接中" : "重连中";
   return (
-    <span className="inline-flex items-center gap-2 text-xs text-ink-3" title={conn === "live" ? "The page follows the board as it changes" : "The live stream is reconnecting"}>
+    <span className="inline-flex items-center gap-2 text-xs text-ink-3" title={conn === "live" ? "页面随看板实时更新" : "实时连接正在重连"}>
       <span className={clsx("dot h-[6px] w-[6px]", conn === "live" ? "bg-ok" : "breathe bg-warn text-warn")} />
       {!compact && words}
     </span>

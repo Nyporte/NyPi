@@ -16,23 +16,23 @@ const draw = (key: string, principal?: PrincipalSetting) =>
 describe("the Planning card", () => {
   it("offers the runners, names the fallback model, and lets the fallback be turned off", () => {
     const html = draw("principal.model", view.principal);
-    expect(html).toContain("Runs on");
-    expect(html).toContain('<option value="auto" selected="">Same as tasks (other) · cannot run</option>');
+    expect(html).toContain("运行方");
+    expect(html).toContain('<option value="auto" selected="">与任务相同（other）· 无法运行</option>');
     expect(html).toContain('<option value="other" disabled="">');
     expect(html).toContain('<option value="agy">agy</option>');
-    expect(html).toContain("Fallback model");
+    expect(html).toContain("备用模型");
     expect(html).toMatch(/<input type="checkbox"[^>]*checked=""/);
     expect(html).toContain("is turned off");
   });
   it("has no fallback to switch while NyPi's own loop runs", () => {
     const html = draw("principal.model", golden.SettingsView[1].principal);
-    expect(html).toContain("directly on this model");
+    expect(html).toContain("直接在此模型上运行");
     expect(html).not.toContain("checkbox");
-    expect(html).not.toContain("Fallback model");
+    expect(html).not.toContain("备用模型");
   });
   it("leaves the other cards as they were, and injects no style", () => {
     const html = draw("chat.model");
-    expect(html).not.toContain("Runs on");
+    expect(html).not.toContain("运行方");
     for (const drawn of [html, draw("principal.model", view.principal)]) expect(drawn).not.toContain("style");
   });
 });

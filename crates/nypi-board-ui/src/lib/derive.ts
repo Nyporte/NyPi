@@ -17,26 +17,37 @@ export function workerRuns(now: Now | null, flights: Record<string, PlaneLive>):
     .sort((a, b) => (b.process.runStarted ?? "").localeCompare(a.process.runStarted ?? ""));
 }
 
-/** A step in a few words: Thinking, Writing, Running bash, Retrying 2/3, Waiting for you. */
+/** A step in a few words: 思考中, 撰写中, 运行 bash, 重试 2/3, 等你允许 bash. */
 export function stepWords(step: Step): string {
   switch (step.kind) {
     case "idle":
-      return "Idle";
+      return "空闲";
     case "waiting":
-      return "Waiting for the model";
+      return "等待模型";
     case "thinking":
-      return "Thinking";
+      return "思考中";
     case "writing":
-      return "Writing";
+      return "撰写中";
     case "tool":
-      return `Running ${step.name}`;
+      return `运行 ${step.name}`;
     case "retrying":
-      return `Retrying ${step.attempt}/${step.maxAttempts}`;
+      return `重试 ${step.attempt}/${step.maxAttempts}`;
     case "compacting":
-      return "Compacting context";
+      return "压缩 Context";
     case "approval":
-      return `Waiting for you to allow ${step.tool}`;
+      return `等你允许 ${step.tool}`;
   }
+}
+
+/** A flight's `step` as shown. The hub writes it in English (nypi-core's flight.rs: Thinking,
+ * Writing, Reading x, Calling x) and the page keeps those words as values it compares; only what
+ * is shown is put in Chinese, and a step it does not know is shown as it came. */
+export function flightStepWords(step: string): string {
+  const known: Record<string, string> = { Thinking: "思考中", Writing: "撰写中", Done: "已完成", Idle: "空闲", idle: "空闲", Active: "进行中" };
+  if (known[step]) return known[step];
+  const tool = /^(Reading|Calling|Running) (.+)$/.exec(step);
+  if (tool) return `${tool[1] === "Reading" ? "读取" : tool[1] === "Calling" ? "调用" : "运行"} ${tool[2]}`;
+  return step;
 }
 
 export function stepSince(step: Step): string | null {

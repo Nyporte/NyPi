@@ -14,7 +14,7 @@ import { SpanDetail } from "@/components/detail/SpanDetail";
 import { ErrorNote, PLANE_NAME, PlaneDot, Skeleton, StatusTag } from "@/components/ui";
 import { Waterfall } from "@/components/waterfall/Waterfall";
 
-const ORIGIN: Record<string, string> = { user: "Began with the user", schedule: "Began with a schedule", webhook: "Began with a webhook", dmn: "Began in idle time (DMN)", direct: "Started directly" };
+const ORIGIN: Record<string, string> = { user: "由你发起", schedule: "由定时任务发起", webhook: "由 Webhook 发起", dmn: "空闲时发起 (DMN)", direct: "直接启动" };
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
@@ -31,7 +31,7 @@ export function TraceDetailPane({ id }: { id: string }) {
   // Labels take two fifths of the pane: a wide screen reads whole commands, not their first word.
   const [box, boxWidth] = useWidth<HTMLDivElement>(640);
   const location = useLocation();
-  const back = useBackLink(`/traces${withoutKeys(location.search, ["span"])}`, "Traces");
+  const back = useBackLink(`/traces${withoutKeys(location.search, ["span"])}`, "Trace");
   const [running, setRunning] = useState(false);
   const { data, error, reload } = useApi<TraceDetail>(`/api/trace/${encodeURIComponent(id)}`, running ? 4000 : undefined);
   useEffect(() => setRunning(data?.summary.status === "running"), [data]);
@@ -58,7 +58,7 @@ export function TraceDetailPane({ id }: { id: string }) {
           <span className="num">{stamp(s.startedAt)}</span>
           {s.rootTurnId && (
             <Link to={`/?turn=${encodeURIComponent(s.rootTurnId)}`} className="inline-flex items-center gap-0.5 font-medium text-ink-2 hover:text-ink">
-              In the conversation
+              在对话中查看
               <ArrowUpRight className="h-3 w-3" />
             </Link>
           )}
@@ -75,22 +75,22 @@ export function TraceDetailPane({ id }: { id: string }) {
           {s.hasError && (
             <span className="tag tag-err">
               <CircleAlert className="h-3 w-3" />
-              Error
+              错误
             </span>
           )}
           {s.hasRetry && (
             <span className="tag tag-warn">
               <RotateCw className="h-3 w-3" />
-              Retry
+              重试
             </span>
           )}
           {s.uncheckedChange && (
             <span className="tag tag-warn">
               <TriangleAlert className="h-3 w-3" />
-              Unchecked change
+              未校验的改动
             </span>
           )}
-          {s.rounds > 1 && <span className="tag">{s.rounds} rounds</span>}
+          {s.rounds > 1 && <span className="tag">{s.rounds} 轮</span>}
         </div>
         {error && (
           <div className="mt-3">
@@ -98,12 +98,12 @@ export function TraceDetailPane({ id }: { id: string }) {
           </div>
         )}
         <dl className="mt-5 grid grid-cols-3 gap-4 sm:grid-cols-6">
-          <Stat label="Duration" value={duration(s.durationMs)} tone={s.slow ? "text-warn" : undefined} />
-          <Stat label="Cost" value={cost(s.totalCost)} />
+          <Stat label="耗时" value={duration(s.durationMs)} tone={s.slow ? "text-warn" : undefined} />
+          <Stat label="花费" value={cost(s.totalCost)} />
           <Stat label="Cache Hit" value={pct(s.cacheHitPct)} tone={lowCache ? "text-warn" : undefined} />
-          <Stat label="Uncached input" value={tokens(s.inputTokens)} />
-          <Stat label="Output" value={tokens(s.outputTokens)} />
-          <Stat label="Spans" value={`${s.spanCount}`} />
+          <Stat label="未缓存输入" value={tokens(s.inputTokens)} />
+          <Stat label="输出" value={tokens(s.outputTokens)} />
+          <Stat label="Span" value={`${s.spanCount}`} />
         </dl>
       </header>
       <div className="px-4 md:px-6">

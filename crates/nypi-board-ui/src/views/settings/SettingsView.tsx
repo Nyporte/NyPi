@@ -24,17 +24,17 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
   const chosen = setting.model ?? null;
   const groups = byProvider(offered(catalog, all, chosen));
   const planning = principal && planningWords(principal);
-  const now = planning?.now ?? chosen ?? (setting.fallback ? `Same as ${setting.fallback}` : "None chosen");
+  const now = planning?.now ?? chosen ?? (setting.fallback ? `与 ${setting.fallback} 相同` : "未选择");
   const choose = async (value: string) => {
     setBusy(true);
-    await act({ action: "setModel", key: setting.key, model: value || null }, { done: "Saved: applies from the next turn" });
+    await act({ action: "setModel", key: setting.key, model: value || null }, { done: "已保存：下一轮起生效" });
     setBusy(false);
     reload();
   };
   const think = async (level: string) => {
     if (!setting.thinkingKey) return;
     setBusy(true);
-    await act({ action: "setThinking", key: setting.thinkingKey, level }, { done: "Saved" });
+    await act({ action: "setThinking", key: setting.thinkingKey, level }, { done: "已保存" });
     setBusy(false);
     reload();
   };
@@ -49,7 +49,7 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
     <article className={clsx("flex flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70", principal && "md:col-span-2")} aria-busy={busy || undefined}>
       <div className="flex items-start justify-between gap-3">
         <h3 className="h-card">{setting.title}</h3>
-        <code className="mt-1 max-w-[50%] truncate rounded-sm bg-ink/[0.05] px-1.5 py-0.5 text-2xs text-ink-2" title={`Now: ${now}`}>
+        <code className="mt-1 max-w-[50%] truncate rounded-sm bg-ink/[0.05] px-1.5 py-0.5 text-2xs text-ink-2" title={`当前：${now}`}>
           {now}
         </code>
       </div>
@@ -64,7 +64,7 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
       <div className="mt-auto flex flex-wrap gap-3 pt-4">
         {principal && (
           <label className="min-w-[200px] flex-[2]">
-            <span className="text-2xs font-medium text-ink-3">Runs on</span>
+            <span className="text-2xs font-medium text-ink-3">运行方</span>
             <select className="field mt-1 text-sm touch:text-base" value={principal.runner} disabled={busy} onChange={(e) => run({ action: "setPrincipalRunner", runner: e.target.value })}>
               {principal.choices.map((c) => (
                 <option key={c.runner} value={c.runner} disabled={!c.available && c.runner !== principal.runner}>
@@ -75,9 +75,9 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
           </label>
         )}
         <label className="min-w-[200px] flex-[3]">
-          <span className="text-2xs font-medium text-ink-3">{planning?.modelLabel ?? "Model"}</span>
+          <span className="text-2xs font-medium text-ink-3">{planning?.modelLabel ?? "模型"}</span>
           <select className="field mt-1 text-sm touch:text-base" value={chosen ?? ""} disabled={busy} onChange={(e) => choose(e.target.value)}>
-            {setting.fallback ? <option value="">Same as {setting.fallback}</option> : !chosen && <option value="" disabled>Choose a model</option>}
+            {setting.fallback ? <option value="">与 {setting.fallback} 相同</option> : !chosen && <option value="" disabled>选择模型</option>}
             {groups.map(([provider, models]) => (
               <optgroup key={provider} label={provider}>
                 {models.map((m) => (
@@ -91,10 +91,10 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
         </label>
         {setting.thinkingKey && (
           <label className="min-w-[120px] flex-1">
-            <span className="text-2xs font-medium text-ink-3">Thinking</span>
+            <span className="text-2xs font-medium text-ink-3">思考强度</span>
             <select className="field mt-1 text-sm touch:text-base" value={setting.thinking ?? ""} disabled={busy} onChange={(e) => e.target.value && think(e.target.value)}>
               {/* Unset, the part thinks at its default; the board cannot set it back to unset. */}
-              {!setting.thinking && <option value="">Default</option>}
+              {!setting.thinking && <option value="">默认</option>}
               {levels.map((l) => (
                 <option key={l} value={l}>
                   {l}
@@ -113,7 +113,7 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
             disabled={busy}
             onChange={(e) => run({ action: "setPrincipalFallback", enabled: e.target.checked })}
           />
-          Fall back to NyPi&apos;s own loop when {principal.agent} fails
+          {principal.agent} 失败时回退到 NyPi 内置循环
         </label>
       )}
     </article>
@@ -141,7 +141,7 @@ function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSet
   const save = async () => {
     if (!savable || busy) return;
     setBusy(true);
-    await act({ action: "savePrompt", name: prompt.name, text: draft }, { done: "Saved: applies the next time it is read" });
+    await act({ action: "savePrompt", name: prompt.name, text: draft }, { done: "已保存：下次读取时生效" });
     setBusy(false);
     reload();
   };
@@ -151,23 +151,23 @@ function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSet
       <button type="button" className="flex w-full items-center gap-3 px-5 py-3.5 text-left" onClick={onToggle} aria-expanded={open}>
         <ChevronRight className={clsx("h-4 w-4 shrink-0 text-ink-3 transition-transform duration-200", open && "rotate-90")} />
         <span className="text-base font-medium text-ink">{prompt.title}</span>
-        {prompt.edited && <span className="tag tag-accent">Edited</span>}
-        {changed && <span className="tag tag-warn">Unsaved</span>}
+        {prompt.edited && <span className="tag tag-accent">已修改</span>}
+        {changed && <span className="tag tag-warn">未保存</span>}
         <span className="flex-1" />
         <span className="hidden truncate text-xs text-ink-3 md:block">{prompt.reads}</span>
       </button>
       <Reveal open={open}>
         <div className="border-t px-5 pb-5 pt-4">
           <p className="mb-3 text-xs text-ink-3">
-            <span className="font-mono">{prompt.name}</span> · read by {prompt.reads}
-            {ph.length > 0 && <> · {ph.join(" and ")} {ph.length === 1 ? "is" : "are"} filled in where it is used</>}
+            <span className="font-mono">{prompt.name}</span> · 读取方：{prompt.reads}
+            {ph.length > 0 && <> · 使用时填入 {ph.join("、")}</>}
           </p>
           <div className={clsx("grid gap-3", builtin && "lg:grid-cols-2")}>
             <textarea
               value={draft}
               rows={rows}
               spellCheck={false}
-              aria-label={`The ${prompt.name} prompt`}
+              aria-label={`提示词 ${prompt.name}`}
               readOnly={busy}
               aria-busy={busy || undefined}
               aria-invalid={changed && (empty || missing.length > 0) ? true : undefined}
@@ -182,7 +182,7 @@ function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSet
             />
             {builtin && (
               <div className="code-surface max-h-[640px] overflow-auto whitespace-pre-wrap bg-sunken/60 px-4 py-3 text-xs leading-[1.65] text-ink-2">
-                <p className="mb-2 font-sans text-2xs font-medium text-ink-3">Built-in text</p>
+                <p className="mb-2 font-sans text-2xs font-medium text-ink-3">内置文本</p>
                 {prompt.builtin}
               </div>
             )}
@@ -191,33 +191,33 @@ function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSet
             <p className="mt-2 flex items-center gap-2 text-xs text-warn" role="status">
               <span className="dot shrink-0 bg-warn" />
               {empty
-                ? "An empty prompt cannot be saved."
-                : `${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} missing: it must stay in the text for it to be filled in.`}
+                ? "提示词不能为空。"
+                : `缺少 ${missing.join("、")}：需保留在文本中才能填入。`}
             </p>
           )}
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <Button size="sm" variant="primary" onClick={save} disabled={!savable || busy}>
-              Save
+              保存
             </Button>
             <Button size="sm" onClick={() => setDraft(prompt.text)} disabled={!changed || busy}>
-              Undo changes
+              撤销修改
             </Button>
             <Button size="sm" variant="quiet" onClick={() => setBuiltin((b) => !b)} aria-pressed={builtin}>
-              {builtin ? "Hide the built-in text" : "Show the built-in text"}
+              {builtin ? "隐藏内置文本" : "显示内置文本"}
             </Button>
             <CopyButton text={draft} />
             <span className="hidden text-2xs text-ink-3 md:inline">
-              <span className="kbd">⌘S</span> save
+              <span className="kbd">⌘S</span> 保存
             </span>
             <span className="flex-1" />
             {prompt.edited && (
-              <TwoStepButton size="sm" icon={<RotateCcw className="h-3 w-3" />} armedLabel="Restore default?" disabled={busy} onConfirm={async () => {
+              <TwoStepButton size="sm" icon={<RotateCcw className="h-3 w-3" />} armedLabel="确认恢复默认？" disabled={busy} onConfirm={async () => {
                 setBusy(true);
-                await act({ action: "resetPrompt", name: prompt.name }, { done: "Restored the built-in text" });
+                await act({ action: "resetPrompt", name: prompt.name }, { done: "已恢复内置文本" });
                 setBusy(false);
                 reload();
               }}>
-                Restore default
+                恢复默认
               </TwoStepButton>
             )}
           </div>
@@ -245,7 +245,7 @@ export function SettingsView() {
   useLeaveGuard(dirty.size > 0);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <PageHead title="Settings" lede="The models Lucia's parts run on, and what each is told. A change applies from the next turn, planning step, or task; whatever is under way finishes as it began." />
+      <PageHead title="设置" lede="Lucia 各部分使用的模型和提示词。修改从下一轮、下一个规划步骤或任务起生效；进行中的工作按原设置完成。" />
       <div className="max-w-[1100px] px-6 pb-20 pt-6 md:px-10">
         {!data ? (
           error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />
@@ -261,15 +261,15 @@ export function SettingsView() {
                 aside={
                   <span className="flex items-center gap-3">
                     <span className="num">
-                      {keyed} of {data.catalog.length} models have a key
+                      {keyed}/{data.catalog.length} 个模型已配置密钥
                     </span>
                     <button type="button" className="chip chip-sm" data-on={all} aria-pressed={all} onClick={() => setAll(!all)}>
-                      Show all
+                      显示全部
                     </button>
                   </span>
                 }
               >
-                Models
+                模型
               </SectionTitle>
               <div className="grid gap-3 md:grid-cols-2">
                 {data.models.map((m) => (
@@ -278,8 +278,8 @@ export function SettingsView() {
               </div>
             </section>
             <section className="mt-12">
-              <SectionTitle aside={dirty.size > 0 ? <span className="text-warn">{dirty.size} unsaved</span> : null}>Prompts</SectionTitle>
-              <p className="-mt-1.5 mb-4 text-xs text-ink-3">Each is read where it is used, so an edit applies the next time it is read.</p>
+              <SectionTitle aside={dirty.size > 0 ? <span className="text-warn">{dirty.size} 个未保存</span> : null}>提示词</SectionTitle>
+              <p className="-mt-1.5 mb-4 text-xs text-ink-3">每个提示词在使用时读取，修改在下次读取时生效。</p>
               <ul className="space-y-2">
                 {data.prompts.map((p) => (
                   <Prompt key={p.name} prompt={p} open={open === p.name} onToggle={() => setOpen(open === p.name ? null : p.name)} reload={reload} onDirty={onDirty} />
@@ -288,9 +288,9 @@ export function SettingsView() {
             </section>
             <section className="mt-12 flex items-center gap-3 rounded-lg border border-dashed px-5 py-4 text-sm text-ink-2 md:hidden">
               <Cpu className="h-4 w-4 text-ink-3" />
-              <span className="flex-1">Economics, tools, devices, and the System Map</span>
+              <span className="flex-1">开销、工具、设备和系统图</span>
               <Link to="/health" className="link text-sm">
-                Health
+                健康
               </Link>
             </section>
           </>
@@ -313,7 +313,7 @@ function useLeaveGuard(on: boolean) {
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
       if (!a || a.target === "_blank" || a.origin !== window.location.origin || a.pathname === window.location.pathname) return;
-      if (!window.confirm("A prompt has changes that are not saved. Leave without saving them?")) {
+      if (!window.confirm("有提示词修改尚未保存。确定不保存就离开？")) {
         e.preventDefault();
         e.stopPropagation();
       }

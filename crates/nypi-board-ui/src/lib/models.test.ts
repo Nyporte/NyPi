@@ -13,8 +13,8 @@ describe("models", () => {
     expect(refs(offered(catalog, false, "b/two"))).toEqual(["a/one", "b/two"]);
     expect(refs(offered(catalog, true, null))).toEqual(["a/one", "b/two"]);
     expect(refs(offered(catalog, false, "c/gone"))).toEqual(["c/gone", "a/one"]);
-    expect(modelLabel(offered(catalog, false, "c/gone")[0])).toContain("not known");
-    expect(modelLabel(catalog[1])).toMatch(/no key$/);
+    expect(modelLabel(offered(catalog, false, "c/gone")[0])).toContain("NyPi 未知");
+    expect(modelLabel(catalog[1])).toMatch(/无密钥$/);
   });
   it("groups by provider in order", () => {
     expect(byProvider([m("a/1", "a", true), m("b/1", "b", true), m("a/2", "a", true)]).map(([p, l]) => [p, l.length])).toEqual([

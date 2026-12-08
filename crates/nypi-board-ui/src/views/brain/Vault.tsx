@@ -15,13 +15,13 @@ import { Markdown } from "@/components/Markdown";
 import { CopyButton, Empty, ErrorNote, Skeleton } from "@/components/ui";
 
 const FOLDER: Record<string, string> = {
-  "00-inbox": "Inbox",
-  "10-projects": "Projects",
-  "10-workspaces": "Workspaces",
-  "20-playbooks": "Playbooks",
-  "20-tasks": "Task workspaces",
-  "30-entities": "People and things",
-  "90-archive": "Archive",
+  "00-inbox": "收件箱",
+  "10-projects": "项目",
+  "10-workspaces": "工作区",
+  "20-playbooks": "操作手册",
+  "20-tasks": "任务工作区",
+  "30-entities": "人与事物",
+  "90-archive": "归档",
 };
 
 export const folderName = (name: string) => FOLDER[name] ?? name.replace(/^\d+-/, "").replace(/^\w/, (c) => c.toUpperCase());
@@ -70,13 +70,13 @@ function Reader({ path }: { path: string }) {
           ))}
         </span>
         <span className="flex-1" />
-        <CopyButton text={path} label="Copy path" />
+        <CopyButton text={path} label="复制路径" />
       </div>
       {!data ? (
         <Skeleton lines={10} className="mt-8" />
       ) : (
         <>
-          <p className="num mt-1 text-2xs text-ink-3">Changed {ago(data.modified)} · {stamp(data.modified)}</p>
+          <p className="num mt-1 text-2xs text-ink-3">{ago(data.modified)}修改 · {stamp(data.modified)}</p>
           <div className="mt-6">
             <Markdown text={data.text} variant="note" />
           </div>
@@ -136,7 +136,7 @@ export function Vault() {
       <div className="px-4 pb-3 pt-4">
         <label className="relative block">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-          <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="Filter notes" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter notes" />
+          <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="筛选笔记" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="筛选笔记" />
         </label>
       </div>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-2 pb-6" onScroll={(e) => (keptScroll = e.currentTarget.scrollTop)}>
@@ -149,8 +149,8 @@ export function Vault() {
             <Skeleton lines={10} className="px-2" />
           )
         ) : f && matches === 0 ? (
-          <Empty compact icon={<Search />} title="No notes match">
-            Nothing in the Vault has “{filter.trim()}” in its name or folder.
+          <Empty compact icon={<Search />} title="没有匹配的笔记">
+            Vault 中没有名称或文件夹包含“{filter.trim()}”的笔记。
           </Empty>
         ) : (
           data.folders.map((folder) => {
@@ -198,12 +198,12 @@ export function Vault() {
   const reader = path ? (
     <Reader key={path} path={path} />
   ) : missing ? (
-    <Empty icon={<FileText />} title="No such note yet">
-      Nothing in the Vault is called “{missing}”. A wikilink can point at a note before it is written.
+    <Empty icon={<FileText />} title="笔记尚不存在">
+      Vault 中没有名为“{missing}”的笔记。wikilink 可以指向尚未写下的笔记。
     </Empty>
   ) : (
-    <Empty icon={<FileText />} title="Choose a note">
-      The Vault is where Lucia writes what lasts: plans, playbooks, people and things, and each task's workspace.
+    <Empty icon={<FileText />} title="选择一篇笔记">
+      Vault 是 Lucia 记录长期内容的地方：计划、操作手册、人与事物，以及每个任务的工作区。
     </Empty>
   );
   if (!wide) {
@@ -213,7 +213,7 @@ export function Vault() {
           <>
             <button type="button" className="mx-5 mt-4 inline-flex items-center gap-1 text-xs font-medium text-ink-3" onClick={() => open(null)}>
               <ArrowLeft className="h-3.5 w-3.5" />
-              All notes
+              全部笔记
             </button>
             {reader}
           </>

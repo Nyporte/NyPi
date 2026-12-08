@@ -12,8 +12,8 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['"Inter Variable"', "-apple-system", "BlinkMacSystemFont", '"PingFang SC"', '"Hiragino Sans GB"', '"Noto Sans CJK SC"', "system-ui", "sans-serif"],
-        serif: ['"Newsreader Variable"', '"Iowan Old Style"', '"PingFang SC"', '"Noto Serif CJK SC"', "Georgia", "serif"],
+        // One family for the whole page: Inter for Latin and digits, the system's CJK sans for Chinese.
+        sans: ['"Inter Variable"', "-apple-system", "BlinkMacSystemFont", '"PingFang SC"', '"Hiragino Sans GB"', '"Microsoft YaHei"', '"Noto Sans CJK SC"', '"Noto Sans SC"', "system-ui", "sans-serif"],
         mono: ['"SF Mono"', "ui-monospace", "Menlo", '"JetBrains Mono"', "Consolas", "monospace"],
       },
       colors: {
@@ -35,19 +35,19 @@ export default {
         code: token("code"),
       },
       borderColor: { DEFAULT: "rgb(var(--line) / var(--line-a))" },
-      // One scale for the whole page: views name a step of it, never a size of their own. Serif
-      // display sizes are named by role in index.css (.h-page, .h-pane, .h-card, .figure).
+      // One scale for the whole page: views name a step of it, never a size of their own. Display
+      // sizes are named by role in index.css (.h-page, .h-pane, .h-card, .figure).
       fontSize: {
         "2xs": ["11px", { lineHeight: "15px", letterSpacing: "0.01em" }],
         xs: ["12px", { lineHeight: "17px" }],
         sm: ["13px", { lineHeight: "19px" }],
         base: ["14px", { lineHeight: "21px" }],
-        md: ["15px", { lineHeight: "23px" }],
+        md: ["15px", { lineHeight: "24px" }],
         lg: ["16px", { lineHeight: "24px" }],
         xl: ["19px", { lineHeight: "26px" }],
         "2xl": ["22px", { lineHeight: "28px" }],
-        "3xl": ["30px", { lineHeight: "34px" }],
-        "4xl": ["34px", { lineHeight: "38px" }],
+        "3xl": ["28px", { lineHeight: "34px" }],
+        "4xl": ["32px", { lineHeight: "38px" }],
       },
       // Five corners: a tag (sm), a control or a well (md), a card (lg), a sheet or a dialog (xl).
       borderRadius: {

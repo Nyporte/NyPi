@@ -1,11 +1,11 @@
 // An empty conversation: a greeting and a few ways to begin.
 import { useBoard } from "@/store";
 
-const STARTS = ["What is on my plate today?", "Summarise what you did while I was away.", "What are you planning on your own this week?"];
+const STARTS = ["我今天有哪些事？", "总结一下我不在时你做了什么。", "这周你自己打算做些什么？"];
 
 function greeting(): string {
   const h = new Date().getHours();
-  return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
+  return h < 5 ? "晚上好" : h < 12 ? "早上好" : h < 18 ? "下午好" : "晚上好";
 }
 
 export function Welcome({ onPick }: { onPick: (text: string) => void }) {
@@ -13,9 +13,9 @@ export function Welcome({ onPick }: { onPick: (text: string) => void }) {
   return (
     <div className="my-auto flex flex-col items-center py-16 text-center">
       <img src="/assets/icon.svg" alt="" className="h-12 w-12 rounded-md shadow-lift" />
-      <h1 className="display mt-7 text-4xl text-ink">{greeting()}.</h1>
+      <h1 className="display mt-7 text-4xl text-ink">{greeting()}</h1>
       <p className="mt-2 max-w-[44ch] text-md text-ink-2">
-        {chatOn ? "Lucia is here. Ask for anything: she answers, and hands bigger work to the Principal and its Workers." : "Chat has no model yet. Choose one in Settings, and Lucia can talk with you here."}
+        {chatOn ? "Lucia 在线。有事直接问，复杂的工作她会交给 Principal 和 Worker。" : "Chat 还没有模型。去设置里选一个，Lucia 就能在这里和你对话。"}
       </p>
       <div className="mt-8 flex flex-wrap justify-center gap-2">
         {STARTS.map((s) => (

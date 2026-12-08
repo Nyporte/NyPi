@@ -13,8 +13,8 @@ import { TraceDetailPane } from "./TraceDetailPane";
 import { TraceList } from "./TraceList";
 
 const TABS: TabDef[] = [
-  { id: "traces", label: "Traces" },
-  { id: "raw", label: "Raw Events" },
+  { id: "traces", label: "Trace" },
+  { id: "raw", label: "原始事件" },
 ];
 
 export function TracesView() {
@@ -33,7 +33,7 @@ export function TracesView() {
     navigate({ pathname: location.pathname, search: s ? `?${s}` : "" });
   };
   const header = (
-    <PageHead title="Traces" lede="Each piece of work followed from what began it, through the Principal and the Workers, to what chat said.">
+    <PageHead title="Trace" lede="每项工作从起因开始，经 Principal 与 Worker，一直追踪到 Chat 的回复。">
       <Tabs tabs={TABS} current={raw ? "raw" : "traces"} onChange={choose} />
     </PageHead>
   );
@@ -70,8 +70,8 @@ export function TracesView() {
           {id ? (
             <TraceDetailPane key={id} id={id} />
           ) : (
-            <Empty className="my-auto" icon={<Waypoints />} title="Choose a trace">
-              Each trace follows one piece of work from what began it, through the Principal's activations and the Workers' tasks, to what chat finally said.
+            <Empty className="my-auto" icon={<Waypoints />} title="选择一条 Trace">
+              每条 Trace 记录一项工作：从起因，到 Principal 的激活与 Worker 的任务，直到 Chat 的最终回复。
             </Empty>
           )}
         </section>

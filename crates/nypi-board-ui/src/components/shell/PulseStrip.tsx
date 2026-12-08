@@ -42,8 +42,8 @@ export function PulseStrip() {
   return (
     <div className="flex h-[52px] shrink-0 items-center gap-1 border-b px-3">
       <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
-        <Capsule dot={<Dot tone="bg-chat" busy={pulse.chat.busy} />} label="Chat" onClick={() => navigate("/")} title="Chat: the plane that talks with you">
-          {pulse.chat.on ? pulse.chat.step : "Off"}
+        <Capsule dot={<Dot tone="bg-chat" busy={pulse.chat.busy} />} label="Chat" onClick={() => navigate("/")} title="Chat：与你对话">
+          {pulse.chat.on ? pulse.chat.step : "关闭"}
           {pulse.chat.model && <span className="hidden font-normal text-ink-3 xl:inline">{pulse.chat.model}</span>}
         </Capsule>
         <Capsule
@@ -54,23 +54,23 @@ export function PulseStrip() {
             navigate("/work");
             window.setTimeout(() => document.getElementById("principal")?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
           }}
-          title="Principal: the plane that decides"
+          title="Principal：负责决策"
         >
-          {pulse.principal.on ? pulse.principal.step : "Off"}
+          {pulse.principal.on ? pulse.principal.step : "关闭"}
           {pulse.principal.priority && <span className="tag">{pulse.principal.priority}</span>}
-          {pulse.principal.suspended > 0 && <span className="tag" title="Suspended">S{pulse.principal.suspended}</span>}
-          {pulse.principal.queued > 0 && <span className="tag" title="Queued">Q{pulse.principal.queued}</span>}
+          {pulse.principal.suspended > 0 && <span className="tag" title="已挂起">S{pulse.principal.suspended}</span>}
+          {pulse.principal.queued > 0 && <span className="tag" title="排队中">Q{pulse.principal.queued}</span>}
         </Capsule>
-        <Capsule dot={<Dot tone="bg-worker" busy={pulse.workers.active > 0} />} label="Workers" onClick={() => navigate("/work")} title="Workers: the task pool">
+        <Capsule dot={<Dot tone="bg-worker" busy={pulse.workers.active > 0} />} label="Worker" onClick={() => navigate("/work")} title="Worker：任务池">
           {pulse.workers.active}
-          {pulse.workers.retrying > 0 && <span className="tag tag-warn">{pulse.workers.retrying} retrying</span>}
+          {pulse.workers.retrying > 0 && <span className="tag tag-warn">重试 {pulse.workers.retrying}</span>}
         </Capsule>
         <Sep />
         <Capsule
           dot={<span className="dot" style={{ background: pulse.needs ? "rgb(var(--spark-fill))" : "rgb(var(--ink) / 0.18)" }} />}
-          label="Needs You"
+          label="待你处理"
           disabled={!pulse.needs}
-          title={pulse.needs ? "What waits on you" : "Nothing waits on you"}
+          title={pulse.needs ? "有事等你处理" : "没有待你处理的事"}
           onClick={() => {
             navigate("/");
             window.setTimeout(() => document.getElementById("needs-you")?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
@@ -79,14 +79,14 @@ export function PulseStrip() {
           <span className={pulse.needs ? "text-spark" : undefined}>{pulse.needs}</span>
         </Capsule>
         <Sep />
-        <Capsule label="Today" onClick={() => navigate("/health")} title="Today's cost, Cache Hit, and errors">
+        <Capsule label="今日" onClick={() => navigate("/health")} title="今日花费、Cache Hit 与错误">
           {pulse.today.cost}
           <span className="text-ink-3">·</span>
           <span className={pulse.today.lowCache ? "text-warn" : undefined}>{pulse.today.cache}</span>
-          <span className="hidden font-normal text-ink-3 lg:inline">cache</span>
+          <span className="hidden font-normal text-ink-3 lg:inline">缓存</span>
           <span className="text-ink-3">·</span>
           <span className={pulse.today.errors ? "text-err" : undefined}>{pulse.today.errors}</span>
-          <span className="hidden font-normal text-ink-3 lg:inline">{pulse.today.errors === 1 ? "error" : "errors"}</span>
+          <span className="hidden font-normal text-ink-3 lg:inline">错误</span>
         </Capsule>
       </div>
       <div className="flex shrink-0 items-center gap-2 pl-2">
@@ -100,7 +100,7 @@ export function PulseStrip() {
             } else send({ type: "toggle" });
           }}
           aria-pressed={open && onLive}
-          title="Live Flight and Inspector (⌘\)"
+          title="实况与检查器 (⌘\)"
           className={clsx("btn btn-quiet btn-icon", open && onLive && "bg-ink/[0.06] text-ink")}
         >
           <PanelRight className="h-[17px] w-[17px] stroke-[1.75]" />

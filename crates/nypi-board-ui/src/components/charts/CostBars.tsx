@@ -32,9 +32,13 @@ export function dayKeys(e: KeyboardEvent, at: number | null, n: number, set: (i:
   }
 }
 
+const WEEKDAY = ["日", "一", "二", "三", "四", "五", "六"];
+
+/** A chart's day: 12月1日 on a long axis, 周二 1日 on a short one. */
 export function dayShort(day: string, many: boolean): string {
   const d = new Date(`${day}T12:00:00`);
-  return many ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric" });
+  if (Number.isNaN(d.getTime())) return day;
+  return many ? `${d.getMonth() + 1}月${d.getDate()}日` : `周${WEEKDAY[d.getDay()]} ${d.getDate()}日`;
 }
 
 export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height?: number }) {
@@ -71,7 +75,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
         height={H}
         className="block rounded-md outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
         role="group"
-        aria-label="Daily cost by plane. Left and right arrows move between days."
+        aria-label="Chat、Principal、Worker 每日花费。左右方向键切换日期。"
         tabIndex={0}
         onMouseLeave={() => setHover(null)}
         onBlur={() => setHover(null)}
@@ -137,7 +141,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
               </div>
             ))}
             <div className="flex border-t pt-1">
-              <dt className="flex-1 text-ink-2">Total</dt>
+              <dt className="flex-1 text-ink-2">合计</dt>
               <dd className="font-medium text-ink">{cost(daily[hover].chatCost + daily[hover].principalCost + daily[hover].workerCost)}</dd>
             </div>
           </dl>

@@ -16,7 +16,7 @@ function TaskLine({ t }: { t: TaskNode }) {
       <StatusTag status={t.state} />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium text-ink">{t.goal}</span>
-        {t.waits && <span className="block truncate text-xs text-ink-3">Waits on {t.waits}</span>}
+        {t.waits && <span className="block truncate text-xs text-ink-3">等待 {t.waits}</span>}
       </span>
       <span className="hidden max-w-[30%] truncate text-xs text-ink-3 sm:block">{t.place}</span>
       <span className="hidden font-mono text-2xs text-ink-3 md:block">{t.id}</span>
@@ -50,7 +50,7 @@ export function ActivePool() {
         {runs.length === 0 ? (
           <p className="flex items-center gap-2 text-sm text-ink-3">
             <Layers className="h-4 w-4" />
-            No Worker is running now. When the Principal starts a task, it shows here with its Context, its output, and Steer, Interrupt Tool and Stop.
+            当前没有 Worker 在运行。Principal 启动任务后会显示在这里，附带 Context、输出，以及引导、中断工具和停止。
           </p>
         ) : (
           // One run takes the page's width (up to a reading measure); two or more sit side by side.
@@ -63,7 +63,7 @@ export function ActivePool() {
       </section>
       {waiting.length > 0 && (
         <section>
-          <SectionTitle aside={waiting.length}>Waiting and open</SectionTitle>
+          <SectionTitle aside={waiting.length}>等待与未结</SectionTitle>
           <div className="divide-y divide-ink/[0.06] overflow-hidden rounded-lg border bg-raised shadow-soft">
             {waiting.map((t) => (
               <TaskLine key={t.id} t={t} />
@@ -73,7 +73,7 @@ export function ActivePool() {
       )}
       {settled.length > 0 && (
         <section>
-          <SectionTitle aside={settled.length}>Settled lately</SectionTitle>
+          <SectionTitle aside={settled.length}>最近结束</SectionTitle>
           <div className="divide-y divide-ink/[0.06] overflow-hidden rounded-lg border bg-raised shadow-soft">
             {settled.map((t) => (
               <TaskLine key={t.id} t={t} />

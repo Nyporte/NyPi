@@ -12,11 +12,11 @@ import { SystemMap } from "./SystemMap";
 import { ToolHealth } from "./ToolHealth";
 
 const TABS: TabDef[] = [
-  { id: "economics", label: "Economics & Cache" },
-  { id: "tools", label: "Tool Health" },
-  { id: "reliability", label: "Reliability" },
-  { id: "devices", label: "Devices & Nodes" },
-  { id: "system", label: "System Map" },
+  { id: "economics", label: "开销与缓存" },
+  { id: "tools", label: "工具状况" },
+  { id: "reliability", label: "可靠性" },
+  { id: "devices", label: "设备与节点" },
+  { id: "system", label: "系统图" },
 ];
 
 export function HealthView() {
@@ -33,10 +33,10 @@ export function HealthView() {
   const range = needsTelemetry && (
     <div className="flex items-center gap-2">
       {stale && <Spinner className="text-ink-3" />}
-      <div className="segmented" role="group" aria-label="Range">
+      <div className="segmented" role="group" aria-label="时间范围">
         {[1, 7, 30].map((d) => (
           <button key={d} type="button" aria-pressed={days === d} onClick={() => setDays(d)}>
-            {d === 1 ? "Today" : `${d} days`}
+            {d === 1 ? "今天" : `${d} 天`}
           </button>
         ))}
       </div>
@@ -44,7 +44,7 @@ export function HealthView() {
   );
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <PageHead title="Health" lede="What the three planes spend and how reliably they run, the devices they run on, and the whole system as a map." aside={range}>
+      <PageHead title="健康" lede="三个平面的开销与可靠性、运行所在的设备，以及整个系统的全貌。" aside={range}>
         <Tabs tabs={TABS} current={tab} onChange={setTab} />
       </PageHead>
       <div className="px-6 pb-16 pt-6 md:px-10">

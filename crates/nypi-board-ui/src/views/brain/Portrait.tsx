@@ -13,21 +13,21 @@ function Trait({ t }: { t: PortraitTrait }) {
   return (
     <li className="rounded-lg border bg-raised shadow-soft">
       <button type="button" className="w-full px-5 py-4 text-left" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-        <p className="font-serif text-lg leading-[1.5] text-ink">{t.text}</p>
+        <p className="text-md font-medium leading-[1.6] text-ink">{t.text}</p>
         <p className="num mt-2 flex items-center gap-1.5 text-2xs text-ink-3">
           <ChevronRight className={`h-3 w-3 transition-transform ${open ? "rotate-90" : ""}`} />
-          Shown {t.shown} {t.shown === 1 ? "time" : "times"} · {t.evidence.length} {t.evidence.length === 1 ? "quote" : "quotes"} · updated {ago(t.updated)}
+          展示 {t.shown} 次 · {t.evidence.length} 条引述 · {ago(t.updated)}更新
         </p>
       </button>
       <Reveal open={open}>
         <ul className="space-y-3 border-t px-5 py-4">
           {t.evidence.map((e, i) => (
             <li key={i} className="border-l-2 border-spark/40 pl-3.5">
-              <p className="font-serif text-md italic leading-[1.55] text-ink-2">“{e.quote}”</p>
+              <p className="text-sm leading-[1.65] text-ink-2">“{e.quote}”</p>
               <p className="num mt-0.5 text-2xs text-ink-3">{stamp(e.at)}</p>
             </li>
           ))}
-          {!t.evidence.length && <li className="text-sm text-ink-3">The quotes it rested on are no longer kept.</li>}
+          {!t.evidence.length && <li className="text-sm text-ink-3">所依据的引述已不再保留。</li>}
         </ul>
       </Reveal>
     </li>
@@ -39,8 +39,8 @@ export function Portrait() {
   if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />;
   if (!data.traits.length) {
     return (
-      <Empty icon={<UserRound />} title="No portrait yet">
-        As you talk, Lucia notes how you like to work, each note resting on your own words, and keeps it short.
+      <Empty icon={<UserRound />} title="还没有 Portrait">
+        交谈中，Lucia 会简要记下你喜欢的工作方式，每一条都以你的原话为依据。
       </Empty>
     );
   }
@@ -49,7 +49,7 @@ export function Portrait() {
   return (
     <div className="max-w-[980px] space-y-10">
       {error && <ErrorNote stale error={error} onRetry={reload} />}
-      {data.updated && <p className="text-xs text-ink-3">Updated {ago(data.updated)}</p>}
+      {data.updated && <p className="text-xs text-ink-3">{ago(data.updated)}更新</p>}
       {[...groups].map(([cat, traits]) => (
         <section key={cat} className="grid gap-4 md:grid-cols-[180px_1fr]">
           <h2 className="pt-4 text-sm font-semibold capitalize tracking-[-0.005em] text-ink">{cat}</h2>

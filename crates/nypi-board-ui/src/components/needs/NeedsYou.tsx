@@ -52,7 +52,7 @@ function useAnswer(): [string | null, (action: Action, done: string) => Promise<
   const answer = async (action: Action, done: string) => {
     const result = await act(action, { quiet: true });
     if (result.ok) setAnswered(done);
-    else toastError(result.message || "That did not work");
+    else toastError(result.message || "操作失败");
   };
   return [answered, answer];
 }
@@ -83,7 +83,7 @@ function Approval({ item, highlight }: { item: Extract<InboxItem, { kind: "appro
   const deny = async () => {
     if (busy) return;
     setBusy(true);
-    await answer({ action: "deny", id: item.id, reason: reason.trim() || null }, "Not allowed");
+    await answer({ action: "deny", id: item.id, reason: reason.trim() || null }, "已拒绝");
     setBusy(false);
   };
   const back = () => {
@@ -96,7 +96,7 @@ function Approval({ item, highlight }: { item: Extract<InboxItem, { kind: "appro
       since={item.since}
       eyebrow={
         <>
-          Permission
+          权限
           {item.task && (
             <>
               {" · "}
@@ -109,7 +109,7 @@ function Approval({ item, highlight }: { item: Extract<InboxItem, { kind: "appro
       }
     >
       <h3 className="h-card">
-        Allow <span className="font-mono text-lg font-medium tracking-normal">{item.tool}</span>?
+        允许 <span className="font-mono text-lg font-medium tracking-normal">{item.tool}</span>？
       </h3>
       <p className="code-surface mt-2.5 break-words px-3 py-2 text-xs text-ink">{item.summary}</p>
       {item.reason && (
@@ -125,7 +125,7 @@ function Approval({ item, highlight }: { item: Extract<InboxItem, { kind: "appro
           <input
             ref={field}
             className="field h-8 flex-1 text-sm touch:text-base"
-            placeholder="Why not? Lucia reads this (optional)"
+            placeholder="拒绝原因（选填，Lucia 会看到）"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             disabled={busy}
@@ -141,20 +141,20 @@ function Approval({ item, highlight }: { item: Extract<InboxItem, { kind: "appro
           />
           <div className="flex gap-2">
             <Button size="sm" variant="primary" onClick={deny} disabled={busy}>
-              {busy ? "Not allowing…" : "Don't allow"}
+              {busy ? "拒绝中…" : "拒绝"}
             </Button>
             <Button size="sm" variant="quiet" onClick={back} disabled={busy}>
-              Back
+              返回
             </Button>
           </div>
         </div>
       ) : (
         <div className="mt-4 flex flex-wrap gap-2">
-          <Button variant="primary" onClick={() => answer({ action: "approve", id: item.id }, "Allowed")} busyLabel="Allowing…">
-            Allow
+          <Button variant="primary" onClick={() => answer({ action: "approve", id: item.id }, "已允许")} busyLabel="允许中…">
+            允许
           </Button>
           <Button ref={denyButton} onClick={() => setDenying(true)}>
-            Don't allow
+            拒绝
           </Button>
         </div>
       )}
@@ -169,7 +169,7 @@ function Join({ item, highlight }: { item: Extract<InboxItem, { kind: "join" }>;
   const now = useNowTick(1000);
   const expired = Date.parse(item.expires) <= now;
   return (
-    <Card highlight={highlight} eyebrow={browser ? "A browser asks to see this" : "A computer asks to join"}>
+    <Card highlight={highlight} eyebrow={browser ? "有浏览器请求访问" : "有电脑请求加入"}>
       <div className="flex items-start gap-3">
         <div className="grid h-10 w-10 shrink-0 place-items-center rounded-md bg-sunken text-ink-2">
           {browser ? <Globe className="h-[18px] w-[18px] stroke-[1.75]" /> : <Laptop className="h-[18px] w-[18px] stroke-[1.75]" />}
@@ -178,39 +178,39 @@ function Join({ item, highlight }: { item: Extract<InboxItem, { kind: "join" }>;
           <h3 className="h-card">{item.name}</h3>
           <p className="text-sm text-ink-3">
             {item.system}
-            {item.from && <> · from <span className="num">{item.from}</span></>}
+            {item.from && <> · 来自 <span className="num">{item.from}</span></>}
           </p>
         </div>
       </div>
-      <p className="mt-4 text-sm text-ink-2">Admit it only if its screen shows this code.</p>
-      <div className="mt-2 flex items-center gap-1.5" role="img" aria-label={`Its code: ${digits.join(" ")}`}>
+      <p className="mt-4 text-sm text-ink-2">仅当对方屏幕显示此验证码时才允许。</p>
+      <div className="mt-2 flex items-center gap-1.5" role="img" aria-label={`验证码：${digits.join(" ")}`}>
         {digits.map((d, i) => (
-          <span key={i} className={clsx("num grid h-12 w-10 place-items-center rounded-md border bg-sunken font-serif text-2xl font-medium text-ink", i === 3 && "ml-3")}>
+          <span key={i} className={clsx("num grid h-12 w-10 place-items-center rounded-md border bg-sunken text-2xl font-semibold text-ink", i === 3 && "ml-3")}>
             {d}
           </span>
         ))}
       </div>
-      <p className={clsx("num mt-2 text-2xs", expired ? "text-warn" : "text-ink-3")}>{expired ? "Expired: it has to ask again" : `Expires ${until(item.expires, now)}`}</p>
+      <p className={clsx("num mt-2 text-2xs", expired ? "text-warn" : "text-ink-3")}>{expired ? "已过期：需重新请求" : `${until(item.expires, now)} 过期`}</p>
       {answered ? (
         <Answered text={answered} />
       ) : (
       <div className="mt-4 flex flex-wrap gap-2">
         {browser ? (
-          <Button variant="primary" disabled={expired} onClick={() => answer({ action: "admit", code: item.code, execOnly: false }, "Let in")} busyLabel="Letting it in…">
-            Let it in
+          <Button variant="primary" disabled={expired} onClick={() => answer({ action: "admit", code: item.code, execOnly: false }, "已允许访问")} busyLabel="允许中…">
+            允许访问
           </Button>
         ) : (
           <>
-            <Button variant="primary" disabled={expired} onClick={() => answer({ action: "admit", code: item.code, execOnly: false }, "Admitted")} busyLabel="Admitting…">
-              Admit as my computer
+            <Button variant="primary" disabled={expired} onClick={() => answer({ action: "admit", code: item.code, execOnly: false }, "已接纳")} busyLabel="接纳中…">
+              作为我的电脑接纳
             </Button>
-            <Button disabled={expired} onClick={() => answer({ action: "admit", code: item.code, execOnly: true }, "Admitted to run work")} busyLabel="Admitting…" title="It only carries out work; it cannot talk to Lucia">
-              Only to run work
+            <Button disabled={expired} onClick={() => answer({ action: "admit", code: item.code, execOnly: true }, "已接纳（仅执行任务）")} busyLabel="接纳中…" title="只执行任务，不能与 Lucia 对话">
+              仅执行任务
             </Button>
           </>
         )}
-        <Button variant="danger" onClick={() => answer({ action: "refuse", code: item.code }, "Refused")} busyLabel="Refusing…">
-          Refuse
+        <Button variant="danger" onClick={() => answer({ action: "refuse", code: item.code }, "已拒绝")} busyLabel="拒绝中…">
+          拒绝
         </Button>
       </div>
       )}
@@ -225,27 +225,27 @@ function TaskAsk({ item, onAnswer, onDismiss }: { item: Extract<InboxItem, { kin
   const dismiss = async () => {
     const result = await act({ action: "acknowledge", key: item.key }, { quiet: true });
     if (result.ok) onDismiss();
-    else toastError(result.message || "That did not work");
+    else toastError(result.message || "操作失败");
   };
   return (
-    <Card highlight={false} since={item.since} tone={blocked ? "spark" : "warn"} eyebrow={blocked ? "A task asks you" : "A task stopped moving"}>
+    <Card highlight={false} since={item.since} tone={blocked ? "spark" : "warn"} eyebrow={blocked ? "任务在问你" : "任务停滞"}>
       <p className="truncate text-sm text-ink-3" title={item.task.goal}>{item.task.goal}</p>
       {/* The worker's words, in Markdown; "Blocked:" is what the eyebrow already says. */}
       <Markdown className="mt-1.5" text={(blocked ? item.question : item.note || item.state).replace(/^Blocked:\s*/, "")} />
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {onAnswer && (
-          <Button variant={blocked ? "primary" : undefined} size="sm" onClick={() => onAnswer(`About the task "${item.task.goal}" (${item.task.id}): `)}>
+          <Button variant={blocked ? "primary" : undefined} size="sm" onClick={() => onAnswer(`关于任务「${item.task.goal}」(${item.task.id})：`)}>
             <MessageSquareReply className="h-3.5 w-3.5" />
-            {blocked ? "Answer" : "Tell Lucia"}
+            {blocked ? "回答" : "告诉 Lucia"}
           </Button>
         )}
         <Link to={`/task/${encodeURIComponent(item.task.id)}`} className="btn btn-sm">
-          See the task
+          查看任务
           <ArrowUpRight className="h-3.5 w-3.5" />
         </Link>
         <span className="flex-1" />
-        <Button size="sm" variant="quiet" onClick={dismiss} busyLabel="Dismissing…" title="Take it out of Needs You; it comes back if the task asks again">
-          Dismiss
+        <Button size="sm" variant="quiet" onClick={dismiss} busyLabel="忽略中…" title="从待你处理中移除；任务再次提问时会重新出现">
+          忽略
         </Button>
       </div>
     </Card>
@@ -262,7 +262,7 @@ function Alerts({ items: all }: { items: Extract<InboxItem, { kind: "alert" }>[]
     <div className="in-up overflow-hidden rounded-lg border bg-raised shadow-soft">
       <div className="flex items-center gap-2 px-4 pb-1 pt-3 text-xs md:px-5">
         <span className="dot" style={{ background: bad ? "rgb(var(--err))" : "rgb(var(--warn))" }} />
-        <span className="font-medium text-ink-2">{items.length === 1 ? "Alert" : `${items.length} alerts`}</span>
+        <span className="font-medium text-ink-2">{items.length === 1 ? "提醒" : `${items.length} 条提醒`}</span>
       </div>
       <ul className="divide-y divide-ink/[0.06]">
         {items.map((item) => (
@@ -276,11 +276,11 @@ function Alerts({ items: all }: { items: Extract<InboxItem, { kind: "alert" }>[]
               onClick={async () => {
                 const result = await act({ action: "acknowledge", key: item.key }, { quiet: true });
                 if (result.ok) setGone((g) => [...g, item.key]);
-                else toastError(result.message || "That did not work");
+                else toastError(result.message || "操作失败");
               }}
-              busyLabel="Dismissing…"
+              busyLabel="忽略中…"
             >
-              Dismiss
+              忽略
             </Button>
           </li>
         ))}
@@ -300,10 +300,10 @@ export function NeedsYou({ items: all, onAnswer }: { items: InboxItem[]; onAnswe
   const sorted = [...items].sort((a, b) => order[a.kind] - order[b.kind]);
   const alerts = items.filter((i): i is Extract<InboxItem, { kind: "alert" }> => i.kind === "alert");
   return (
-    <section id="needs-you" aria-label="Needs You" className="scroll-mt-6">
+    <section id="needs-you" aria-label="待你处理" className="scroll-mt-6">
       <div className="mb-3 flex items-center gap-2 px-1">
         <span className="dot" style={{ background: "rgb(var(--spark-fill))" }} />
-        <h2 className="text-sm font-semibold text-ink">Needs You</h2>
+        <h2 className="text-sm font-semibold text-ink">待你处理</h2>
         <span className="num text-xs text-ink-3">{items.length}</span>
       </div>
       <div className="space-y-3">

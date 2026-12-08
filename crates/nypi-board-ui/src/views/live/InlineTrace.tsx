@@ -14,7 +14,7 @@ import { PLANE_NAME, PlaneDot, Skeleton, Spinner } from "@/components/ui";
 function Steps({ id, running }: { id: string; running: boolean }) {
   const { data, error } = useApi<TraceDetail>(`/api/trace/${encodeURIComponent(id)}`, running ? 3000 : undefined);
   const inspect = useBoard((s) => s.inspect);
-  if (error) return <p className="px-3 py-2 text-xs text-ink-3">The trace could not be read.</p>;
+  if (error) return <p className="px-3 py-2 text-xs text-ink-3">无法读取 Trace。</p>;
   if (!data) return <Skeleton lines={3} className="px-3 py-3" />;
   return (
     <ul className="py-1.5">
@@ -55,12 +55,12 @@ export function InlineTrace({ summary }: { summary: TraceSummary }) {
           <span className="num flex shrink-0 items-center gap-2 text-ink-3">
             <span>{durationShort(summary.durationMs)}</span>
             <span>{cost(summary.totalCost)}</span>
-            <span className={low ? "text-warn" : undefined}>{pct(summary.cacheHitPct)} cache</span>
+            <span className={low ? "text-warn" : undefined}>缓存 {pct(summary.cacheHitPct)}</span>
           </span>
           {summary.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
-          {summary.hasError && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="Error" />}
-          {summary.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="Retry" />}
-          {summary.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="Unchecked change" />}
+          {summary.hasError && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="错误" />}
+          {summary.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="重试" />}
+          {summary.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="未校验的改动" />}
           <span className="flex-1" />
           <ChevronDown className={clsx("h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-200", open && "rotate-180")} />
         </button>

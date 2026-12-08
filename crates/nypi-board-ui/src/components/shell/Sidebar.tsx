@@ -24,7 +24,7 @@ function Item({ to, icon, label, badge, pulse, match }: { to: string; icon: Reac
     >
       <span className="text-ink-3 transition-colors group-hover:text-ink-2 group-aria-[current=page]:text-ink [&>svg]:h-[17px] [&>svg]:w-[17px] [&>svg]:stroke-[1.75]">{icon}</span>
       <span className="flex-1">{label}</span>
-      {pulse && <span className="dot breathe bg-worker text-worker" aria-label="Running" />}
+      {pulse && <span className="dot breathe bg-worker text-worker" aria-label="运行中" />}
       {badge ? (
         <span className="num grid h-[18px] min-w-[18px] place-items-center rounded-full px-1.5 text-2xs font-semibold on-fill" style={{ background: "rgb(var(--spark-fill))" }}>
           {badge}
@@ -43,16 +43,16 @@ export function Sidebar() {
         <img src="/assets/icon.svg" alt="" className="h-[22px] w-[22px] rounded-sm shadow-soft" />
         <span className="display text-xl leading-none text-ink">NyPi</span>
       </div>
-      <nav className="mt-3 flex flex-col gap-0.5" aria-label="Views">
-        <Item to="/" icon={<MessageCircle />} label="Live" badge={needs} />
-        <Item to="/traces" icon={<Waypoints />} label="Traces" match={["/trace/", "/activation/"]} />
-        <Item to="/work" icon={<Layers />} label="Work" pulse={running} match={["/task/"]} />
-        <Item to="/brain" icon={<Brain />} label="Brain" />
-        <Item to="/health" icon={<Activity />} label="Health" />
+      <nav className="mt-3 flex flex-col gap-0.5" aria-label="视图">
+        <Item to="/" icon={<MessageCircle />} label="实时" badge={needs} />
+        <Item to="/traces" icon={<Waypoints />} label="Trace" match={["/trace/", "/activation/"]} />
+        <Item to="/work" icon={<Layers />} label="工作" pulse={running} match={["/task/"]} />
+        <Item to="/brain" icon={<Brain />} label="大脑" />
+        <Item to="/health" icon={<Activity />} label="健康" />
       </nav>
       <div className="flex-1" />
-      <nav className="flex flex-col gap-0.5" aria-label="Settings">
-        <Item to="/settings" icon={<Settings />} label="Settings" />
+      <nav className="flex flex-col gap-0.5" aria-label="设置">
+        <Item to="/settings" icon={<Settings />} label="设置" />
       </nav>
     </aside>
   );

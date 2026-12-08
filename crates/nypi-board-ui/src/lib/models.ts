@@ -23,7 +23,7 @@ export function byProvider(models: ModelChoice[]): [string, ModelChoice[]][] {
 export function modelLabel(m: ModelChoice): string {
   // Its name alone (the menu groups models by provider, and the card shows the reference).
   let text = m.name || m.reference;
-  if (m.provider === "unknown") text += " · not known to NyPi";
-  else if (!m.ready) text += " · no key";
+  if (m.provider === "unknown") text += " · NyPi 未知";
+  else if (!m.ready) text += " · 无密钥";
   return text;
 }

@@ -14,7 +14,7 @@ const PAGE = 200;
 function Importance({ value }: { value: number }) {
   const n = Math.round(Math.min(1, Math.max(0, value)) * 5);
   return (
-    <span className="inline-flex items-center gap-[3px]" title={`Importance ${value.toFixed(2)}`} aria-label={`Importance ${value.toFixed(2)}`}>
+    <span className="inline-flex items-center gap-[3px]" title={`重要度 ${value.toFixed(2)}`} aria-label={`重要度 ${value.toFixed(2)}`}>
       {Array.from({ length: 5 }, (_, i) => (
         <span key={i} className={i < n ? "h-[5px] w-[5px] rounded-full bg-spark" : "h-[5px] w-[5px] rounded-full bg-ink/[0.1]"} />
       ))}
@@ -44,14 +44,14 @@ export function Memory() {
       <div className="mb-6 flex flex-wrap items-center gap-3">
         <label className="relative min-w-[220px] flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-          <input className="field pl-8 touch:text-base" placeholder="Search Memory" aria-label="Search Memory" value={typed} onChange={(e) => setTyped(e.target.value)} />
+          <input className="field pl-8 touch:text-base" placeholder="搜索 Memory" aria-label="搜索 Memory" value={typed} onChange={(e) => setTyped(e.target.value)} />
         </label>
         {stale && <Spinner className="text-ink-3" />}
-        <div className="segmented" role="group" aria-label="Order">
+        <div className="segmented" role="group" aria-label="排序">
           {[
-            ["recent", "Recent"],
-            ["importance", "Importance"],
-            ["recalls", "Recalls"],
+            ["recent", "最近"],
+            ["importance", "重要度"],
+            ["recalls", "召回次数"],
           ].map(([id, label]) => (
             <button key={id} type="button" aria-pressed={sort === id} onClick={() => setSort(id)}>
               {label}
@@ -62,8 +62,8 @@ export function Memory() {
       {!data ? (
         error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />
       ) : data.memories.length === 0 ? (
-        <Empty icon={<Sparkles />} title={q ? "Nothing remembered like that" : "No memories yet"}>
-          {q ? "Try other words." : "As Lucia works with you, she keeps what matters here and recalls it when it helps."}
+        <Empty icon={<Sparkles />} title={q ? "没有相关记忆" : "还没有记忆"}>
+          {q ? "换个关键词试试。" : "Lucia 与你协作时，会在这里记下重要的事，并在需要时召回。"}
         </Empty>
       ) : (
         <div className={clsx("transition-opacity duration-200", stale && "opacity-60")} aria-busy={stale || undefined}>
@@ -72,17 +72,17 @@ export function Memory() {
               <ErrorNote stale error={error} onRetry={reload} />
             </div>
           )}
-          <p className="num mb-3 text-xs text-ink-3">{plural(data.total, "memory", "memories")}</p>
+          <p className="num mb-3 text-xs text-ink-3">{plural(data.total, "条记忆")}</p>
           <ul className="grid gap-3 md:grid-cols-2">
             {data.memories.slice(0, drawn).map((m) => (
               <li key={m.id} className="cv-auto flex flex-col rounded-lg border bg-raised p-5 shadow-soft">
                 {m.sensitive ? (
-                  <p className="flex items-center gap-2 text-sm italic text-ink-3">
+                  <p className="flex items-center gap-2 text-sm text-ink-3">
                     <LockKeyhole className="h-3.5 w-3.5" />
-                    Marked sensitive: kept off the board.
+                    已标记为敏感，不在看板上显示。
                   </p>
                 ) : (
-                  <p className="font-serif text-lg leading-[1.5] text-ink">{m.text}</p>
+                  <p className="text-md leading-[1.65] text-ink">{m.text}</p>
                 )}
                 <div className="mt-auto pt-3">
                   {m.tags.length > 0 && (
@@ -98,7 +98,7 @@ export function Memory() {
                     <Importance value={m.importance} />
                     <span>{m.kind}</span>·<span>{ago(m.created)}</span>
                     <span className="flex-1" />
-                    <span title={m.lastRecalled ? `Last recalled ${ago(m.lastRecalled)}` : "Never recalled"}>{plural(m.recalls, "recall")}</span>
+                    <span title={m.lastRecalled ? `上次召回：${ago(m.lastRecalled)}` : "从未召回"}>召回 {m.recalls} 次</span>
                   </div>
                   {m.source && (
                     <p className="mt-1 truncate text-2xs text-ink-3" title={m.source}>
@@ -112,11 +112,11 @@ export function Memory() {
           {data.total > data.memories.length && (
             <div className="mt-4 flex items-center gap-3 text-2xs text-ink-3">
               <span className="num">
-                Showing {data.memories.length} of {data.total}
+                已显示 {data.memories.length} / {data.total}
               </span>
               <Button size="sm" variant="quiet" onClick={() => setLimit((n) => n + PAGE)} disabled={stale}>
                 {stale ? <Spinner className="h-3 w-3" /> : null}
-                Load more
+                加载更多
               </Button>
             </div>
           )}

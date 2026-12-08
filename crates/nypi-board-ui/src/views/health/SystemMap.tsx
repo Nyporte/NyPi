@@ -27,7 +27,7 @@ const STATE_FILL: Record<NodeState, string> = {
   off: "fill-ink/20",
   down: "fill-err",
 };
-const STATE_WORD: Record<NodeState, string> = { active: "Working", ready: "Ready", absent: "Not running", off: "Off", down: "Down" };
+const STATE_WORD: Record<NodeState, string> = { active: "工作中", ready: "就绪", absent: "未运行", off: "已关闭", down: "故障" };
 
 const EDGE: Record<EdgeKind, string> = {
   message: "rgb(var(--chat))",
@@ -37,9 +37,11 @@ const EDGE: Record<EdgeKind, string> = {
   notice: "rgb(var(--spark))",
 };
 
+const EDGE_WORD: Record<EdgeKind, string> = { message: "消息", work: "工作", watch: "观察", record: "记录", notice: "通知" };
+
 function Detail({ node, onClose }: { node: TopoNode; onClose: () => void }) {
   return (
-    <aside className="rounded-lg border bg-raised p-5 shadow-soft" aria-label={`About ${node.name}`}>
+    <aside className="rounded-lg border bg-raised p-5 shadow-soft" aria-label={`关于 ${node.name}`}>
       <div className="flex items-start gap-2">
         <span className={clsx("dot mt-[7px]", STATE_DOT[node.state])} />
         <div className="min-w-0 flex-1">
@@ -48,7 +50,7 @@ function Detail({ node, onClose }: { node: TopoNode; onClose: () => void }) {
             {STATE_WORD[node.state]} · {node.status}
           </p>
         </div>
-        <button type="button" className="btn btn-quiet btn-icon btn-sm" onClick={onClose} aria-label="Close">
+        <button type="button" className="btn btn-quiet btn-icon btn-sm" onClick={onClose} aria-label="关闭">
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
@@ -66,7 +68,7 @@ function Detail({ node, onClose }: { node: TopoNode; onClose: () => void }) {
       <p className="mt-4 truncate font-mono text-2xs text-ink-3">{node.source}</p>
       {node.link && (
         <Link to={node.link} className="mt-3 inline-flex items-center gap-0.5 text-xs font-medium text-accent">
-          Show more
+          查看更多
           <ArrowUpRight className="h-3 w-3" />
         </Link>
       )}
@@ -142,7 +144,7 @@ export function SystemMap() {
         {(Object.keys(EDGE) as EdgeKind[]).map((k) => (
           <span key={k} className="inline-flex items-center gap-1.5">
             <span className="h-[2px] w-4 rounded-full" style={{ background: EDGE[k] }} />
-            {k}
+            {EDGE_WORD[k]}
           </span>
         ))}
         <span className="flex-1" />
@@ -160,7 +162,7 @@ export function SystemMap() {
             className="w-full"
             style={{ minWidth: Math.round((layout.width + pad * 2 + 40) * 0.9), maxWidth: layout.width + pad * 2 + 40 }}
             role="img"
-            aria-label="System Map"
+            aria-label="系统图"
           >
             {layout.columns.map((c) => {
               const g = data.groups.find((x) => x.id === c.id)!;
@@ -206,7 +208,7 @@ export function SystemMap() {
                   opacity={dim ? 0.35 : 1}
                   role="button"
                   tabIndex={0}
-                  aria-label={`${n.name}: ${STATE_WORD[n.state]}, ${n.status}`}
+                  aria-label={`${n.name}：${STATE_WORD[n.state]}，${n.status}`}
                   aria-pressed={chosen === n.id}
                   onMouseEnter={() => setHover(n.id)}
                   onMouseLeave={() => setHover(null)}

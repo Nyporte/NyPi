@@ -36,19 +36,19 @@ export function Economics({ t }: { t: Telemetry }) {
   return (
     <div className="space-y-10">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Tile label="Cost" value={cost(sum.cost)} sub={t.days > 1 ? `${cost(sum.cost / t.days)} a day on average` : "so far today"} />
-        <Tile label="Cache Hit" value={pct(hit)} tone={hit != null && hit < 50 ? "text-warn" : undefined} sub={`${tokens(sum.read)} read from cache`} />
-        <Tile label="Tokens" value={tokens(sum.input + sum.read + sum.write + sum.output)} sub={`${tokens(sum.input)} uncached input · ${tokens(sum.output)} output`} />
-        <Tile label="Errors" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`${plural(sum.done, "task")} done · ${sum.failed} failed`} />
+        <Tile label="花费" value={cost(sum.cost)} sub={t.days > 1 ? `日均 ${cost(sum.cost / t.days)}` : "今日累计"} />
+        <Tile label="Cache Hit" value={pct(hit)} tone={hit != null && hit < 50 ? "text-warn" : undefined} sub={`${tokens(sum.read)} 读自缓存`} />
+        <Tile label="Token" value={tokens(sum.input + sum.read + sum.write + sum.output)} sub={`未缓存输入 ${tokens(sum.input)} · 输出 ${tokens(sum.output)}`} />
+        <Tile label="错误" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`完成 ${plural(sum.done, "个任务")} · 失败 ${sum.failed} 个`} />
       </div>
 
       <div className="grid gap-6 xl:grid-cols-[1.4fr_1fr]">
         <section className="rounded-lg border bg-raised p-5 shadow-soft">
-          <SectionTitle>Cost by plane, per day</SectionTitle>
+          <SectionTitle>各平面每日花费</SectionTitle>
           <CostBars daily={t.daily} />
         </section>
         <section className="rounded-lg border bg-raised p-5 shadow-soft">
-          <SectionTitle aside="dashed: 50%">Cache Hit, per day</SectionTitle>
+          <SectionTitle aside="虚线：50%">每日 Cache Hit</SectionTitle>
           <div className="pt-7">
             <CacheLine daily={t.daily} />
           </div>
@@ -56,7 +56,7 @@ export function Economics({ t }: { t: Telemetry }) {
       </div>
 
       <section>
-        <SectionTitle>By plane</SectionTitle>
+        <SectionTitle>按平面</SectionTitle>
         <div className="grid gap-3 md:grid-cols-3">
           {t.byPlane.map((p) => {
             const low = p.cacheHitPct != null && p.cacheHitPct < 50;
@@ -77,23 +77,23 @@ export function Economics({ t }: { t: Telemetry }) {
                 </div>
                 <dl className="num mt-4 grid grid-cols-3 gap-2 text-2xs">
                   <div>
-                    <dt className="text-ink-3">Calls</dt>
+                    <dt className="text-ink-3">调用</dt>
                     <dd className="mt-0.5 text-sm text-ink">{p.calls}</dd>
                   </div>
                   <div>
-                    <dt className="text-ink-3">Avg latency</dt>
+                    <dt className="text-ink-3">平均延迟</dt>
                     <dd className="mt-0.5 text-sm text-ink">{p.avgLatencyMs != null ? duration(p.avgLatencyMs) : "—"}</dd>
                   </div>
                   <div>
-                    <dt className="text-ink-3">Errors</dt>
+                    <dt className="text-ink-3">错误</dt>
                     <dd className={clsx("mt-0.5 text-sm", p.errors ? "text-err" : "text-ink")}>
                       {p.errors}
-                      {p.timeouts > 0 && <span className="text-warn"> · {p.timeouts} t/o</span>}
+                      {p.timeouts > 0 && <span className="text-warn"> · {p.timeouts} 超时</span>}
                     </dd>
                   </div>
                 </dl>
                 <p className="num mt-3 text-2xs text-ink-3">
-                  {tokens(p.inputTokens)} uncached input · {tokens(p.cacheReadTokens)} cache read · {tokens(p.cacheWriteTokens)} cache write · {tokens(p.outputTokens)} output
+                  未缓存输入 {tokens(p.inputTokens)} · 缓存读 {tokens(p.cacheReadTokens)} · 缓存写 {tokens(p.cacheWriteTokens)} · 输出 {tokens(p.outputTokens)}
                 </p>
               </article>
             );
@@ -102,18 +102,18 @@ export function Economics({ t }: { t: Telemetry }) {
       </section>
 
       <section>
-        <SectionTitle>By model</SectionTitle>
+        <SectionTitle>按模型</SectionTitle>
         <div className="overflow-x-auto rounded-lg border bg-raised shadow-soft">
           <table className="num w-full min-w-[640px] text-sm">
             <thead>
               <tr className="border-b text-left text-2xs text-ink-3">
-                <th className="px-5 py-2.5 font-medium">Model</th>
-                <th className="px-3 py-2.5 text-right font-medium">Calls</th>
-                <th className="px-3 py-2.5 text-right font-medium">Cost</th>
-                <th className="px-3 py-2.5 text-right font-medium" title="Uncached input and cache reads together">Input incl. cache</th>
-                <th className="px-3 py-2.5 text-right font-medium">Output</th>
+                <th className="px-5 py-2.5 font-medium">模型</th>
+                <th className="px-3 py-2.5 text-right font-medium">调用</th>
+                <th className="px-3 py-2.5 text-right font-medium">花费</th>
+                <th className="px-3 py-2.5 text-right font-medium" title="未缓存输入与缓存读取之和">输入（含缓存）</th>
+                <th className="px-3 py-2.5 text-right font-medium">输出</th>
                 <th className="px-3 py-2.5 text-right font-medium">Cache Hit</th>
-                <th className="px-5 py-2.5 text-right font-medium">Latency</th>
+                <th className="px-5 py-2.5 text-right font-medium">延迟</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-ink/[0.06]">

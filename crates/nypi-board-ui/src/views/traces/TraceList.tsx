@@ -18,23 +18,23 @@ import { Button, Empty, ErrorNote, PlaneDot, Skeleton, Spinner } from "@/compone
 
 /** What happened in a trace: `anomaly=` (running is one of them on the board's side). */
 export const STATES: { id: string; label: string; title?: string }[] = [
-  { id: "", label: "All" },
-  { id: "running", label: "Running" },
-  { id: "error", label: "Error" },
-  { id: "retry", label: "Retry" },
-  { id: "slow", label: "Slow", title: "Took longer than 30 seconds" },
-  { id: "low_cache", label: "Low Cache", title: "Cache Hit under 50%" },
-  { id: "unchecked", label: "Unchecked" },
+  { id: "", label: "全部" },
+  { id: "running", label: "运行中" },
+  { id: "error", label: "错误" },
+  { id: "retry", label: "重试" },
+  { id: "slow", label: "缓慢", title: "耗时超过 30 秒" },
+  { id: "low_cache", label: "低缓存", title: "Cache Hit 低于 50%" },
+  { id: "unchecked", label: "未校验" },
 ];
 
 /** What began it: `origin=`. */
 export const ORIGINS: { id: string; label: string }[] = [
-  { id: "", label: "Any" },
-  { id: "user", label: "User" },
-  { id: "autonomous", label: "Autonomous" },
+  { id: "", label: "全部" },
+  { id: "user", label: "你发起" },
+  { id: "autonomous", label: "自主" },
 ];
 
-const ORIGIN: Record<string, string> = { user: "User", schedule: "Schedule", webhook: "Webhook", dmn: "DMN", direct: "Direct" };
+const ORIGIN: Record<string, string> = { user: "你", schedule: "定时任务", webhook: "Webhook", dmn: "DMN", direct: "直接" };
 
 const PAGE = 200;
 /** A new trace the search may match is asked for at most this often. */
@@ -110,11 +110,11 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
       <div className="space-y-2.5 border-b px-4 pb-3 pt-4">
         <label className="relative block">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-          <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="Search traces" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="Search traces" />
+          <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="搜索 Trace" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="搜索 Trace" />
         </label>
         <div className="flex items-center gap-2">
           {/* What began it: three ways, one choice. */}
-          <div className="segmented" role="group" aria-label="What began it">
+          <div className="segmented" role="group" aria-label="起因">
             {ORIGINS.map((x) => (
               <button key={x.id || "any"} type="button" aria-pressed={origin === x.id} onClick={() => set("origin", x.id)}>
                 {x.label}
@@ -123,14 +123,14 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
           </div>
           <span className="flex-1" />
           {stale && <Spinner className="h-3 w-3 shrink-0 text-ink-3" />}
-          <select className="field h-8 w-auto text-sm touch:text-base" value={hours} onChange={(e) => set("hours", e.target.value === "168" ? "" : e.target.value)} aria-label="Time range">
-            <option value={24}>24 h</option>
-            <option value={72}>3 days</option>
-            <option value={168}>7 days</option>
-            <option value={720}>30 days</option>
+          <select className="field h-8 w-auto text-sm touch:text-base" value={hours} onChange={(e) => set("hours", e.target.value === "168" ? "" : e.target.value)} aria-label="时间范围">
+            <option value={24}>24 小时</option>
+            <option value={72}>3 天</option>
+            <option value={168}>7 天</option>
+            <option value={720}>30 天</option>
           </select>
         </div>
-        <ChipRow label="What happened" options={STATES} value={anomaly} onChange={(v) => set("anomaly", v)} />
+        <ChipRow label="状况" options={STATES} value={anomaly} onChange={(v) => set("anomaly", v)} />
       </div>
       <div
         ref={scroller}
@@ -141,8 +141,8 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
         {!data ? (
           error ? <div className="p-4"><ErrorNote compact error={error} onRetry={reload} /></div> : <Skeleton lines={8} className="p-4" />
         ) : data.traces.length === 0 ? (
-          <Empty compact icon={<Waypoints />} title="No traces here">
-            {filtered ? "Nothing matches. Try another filter or a longer window." : "Nothing ran in this window yet."}
+          <Empty compact icon={<Waypoints />} title="暂无 Trace">
+            {filtered ? "没有匹配项，试试其他筛选或更长的时间范围。" : "此时间范围内还没有运行记录。"}
           </Empty>
         ) : (
           <ul className="py-1.5">
@@ -163,9 +163,9 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
                     <span className="truncate text-sm font-medium text-ink">{t.title}</span>
                     <span className="flex-1" />
                     {t.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
-                    {(t.hasError || t.status === "error") && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="Error" />}
-                    {t.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="Retried" />}
-                    {t.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="Unchecked change" />}
+                    {(t.hasError || t.status === "error") && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="错误" />}
+                    {t.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="已重试" />}
+                    {t.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="未校验的改动" />}
                   </div>
                   <div className="num mt-1 flex items-center gap-1.5 overflow-hidden whitespace-nowrap pl-[30px] text-2xs text-ink-3">
                     <span>{ORIGIN[t.origin] ?? t.origin}</span>·<span>{ago(t.startedAt)}</span>·<span>{duration(t.durationMs)}</span>·<span>{cost(t.totalCost)}</span>
@@ -182,11 +182,11 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
             {data.total > data.traces.length && (
               <li className="flex items-center gap-3 px-5 py-3 text-2xs text-ink-3">
                 <span className="num">
-                  Showing {data.traces.length} of {data.total}
+                  已显示 {data.traces.length}/{data.total}
                 </span>
                 <Button size="sm" variant="quiet" onClick={() => setLimit((n) => n + PAGE)} disabled={stale}>
                   {stale ? <Spinner className="h-3 w-3" /> : null}
-                  Load more
+                  加载更多
                 </Button>
               </li>
             )}

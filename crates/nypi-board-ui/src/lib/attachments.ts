@@ -53,31 +53,31 @@ export function chipIcon(a: TurnAttachment): ChipIcon {
 export function chipLabel(a: TurnAttachment, reports = 1): string {
   switch (a.kind) {
     case "report":
-      return reports > 1 && a.title.trim() ? truncate(a.title, TITLE_CHARS) : "Report";
+      return reports > 1 && a.title.trim() ? truncate(a.title, TITLE_CHARS) : "报告";
     case "evidence":
-      if (a.verified > 0) return `Evidence · ${plural(a.verified, "check")}`;
-      if (a.changes > 0) return `Evidence · ${plural(a.changes, "change")}`;
-      return "Evidence";
+      if (a.verified > 0) return `证据 · ${plural(a.verified, "次校验")}`;
+      if (a.changes > 0) return `证据 · ${plural(a.changes, "处改动")}`;
+      return "证据";
     case "vaultNote":
-      return basename(a.path) || a.label || "Note";
+      return basename(a.path) || a.label || "笔记";
     case "artifact":
       return truncate(a.label.trim() || basename(a.target) || a.target, TITLE_CHARS + 8);
     case "lookups":
-      return plural(a.count, "lookup");
+      return plural(a.count, "次查询");
   }
 }
 
-/** A quiet second part of a chip, when something went wrong: `1 failed`, `2 timed out`. */
+/** A quiet second part of a chip, when something went wrong: `1 次失败`, `2 次超时`. */
 export function chipHint(a: TurnAttachment): string | null {
   if (a.kind === "lookups") {
     const parts: string[] = [];
-    if (a.errors > 0) parts.push(`${a.errors} failed`);
-    if (a.timedOut > 0) parts.push(`${a.timedOut} timed out`);
-    return parts.length ? parts.join(", ") : null;
+    if (a.errors > 0) parts.push(`${a.errors} 次失败`);
+    if (a.timedOut > 0) parts.push(`${a.timedOut} 次超时`);
+    return parts.length ? parts.join("，") : null;
   }
   if (a.kind === "evidence") {
-    if (a.uncheckedChange) return "unchecked change";
-    if (a.unknown > 0) return `${a.unknown} unmatched`;
+    if (a.uncheckedChange) return "未校验的改动";
+    if (a.unknown > 0) return `${a.unknown} 条未匹配`;
   }
   return null;
 }
@@ -86,12 +86,12 @@ export function chipHint(a: TurnAttachment): string | null {
 export function chipTitle(a: TurnAttachment): string {
   switch (a.kind) {
     case "report":
-      return a.title ? `The report of “${a.title}”` : "The task's report";
+      return a.title ? `“${a.title}”的报告` : "任务报告";
     case "evidence": {
-      const parts = [`${plural(a.verified, "citation")} match a tool call`];
-      if (a.unknown > 0) parts.push(`${a.unknown} match none`);
-      if (a.changes > 0) parts.push(plural(a.changes, "change"));
-      if (a.uncheckedChange) parts.push("a change nothing checked");
+      const parts = [`${plural(a.verified, "条引用")}与工具调用相符`];
+      if (a.unknown > 0) parts.push(`${a.unknown} 条无匹配`);
+      if (a.changes > 0) parts.push(plural(a.changes, "处改动"));
+      if (a.uncheckedChange) parts.push("有改动未经校验");
       return parts.join(" · ");
     }
     case "vaultNote":
@@ -99,7 +99,7 @@ export function chipTitle(a: TurnAttachment): string {
     case "artifact":
       return a.target;
     case "lookups":
-      return a.tools.length ? a.tools.join(", ") : "What Lucia looked up";
+      return a.tools.length ? a.tools.join(", ") : "Lucia 查询的内容";
   }
 }
 

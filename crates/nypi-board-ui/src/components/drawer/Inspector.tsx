@@ -11,17 +11,17 @@ import { Empty } from "../ui";
 import { clock, duration } from "@/lib/format";
 
 const TURN_TITLE: Record<string, string> = {
-  userSay: "How Lucia answered",
-  chatLookup: "What Lucia looked up",
-  principalStimulus: "An update from the Principal",
+  userSay: "Lucia 如何回答",
+  chatLookup: "Lucia 查询了什么",
+  principalStimulus: "来自 Principal 的更新",
 };
 
 export function Inspector() {
   const target = useBoard((s) => s.inspector);
   if (!target) {
     return (
-      <Empty icon={<MousePointerClick />} title="Nothing chosen yet">
-        Choose a step in a trace card or a chip under a reply, or a row of a waterfall, and it opens here.
+      <Empty icon={<MousePointerClick />} title="尚未选择">
+        在 Trace 卡片、回复下方的标签或 Waterfall 的某一行中选择一步，详情会在这里打开。
       </Empty>
     );
   }
@@ -49,16 +49,16 @@ export function Inspector() {
   const t = target.turn;
   return (
     <div className="px-5 py-5">
-      <p className="label">Chat · turn {t.turnId}</p>
-      <h2 className="h-pane mt-1.5">{TURN_TITLE[t.origin] ?? "How Lucia answered"}</h2>
+      <p className="label">Chat · 轮次 {t.turnId}</p>
+      <h2 className="h-pane mt-1.5">{TURN_TITLE[t.origin] ?? "Lucia 如何回答"}</h2>
       <p className="num mt-1 text-xs text-ink-3">
         {clock(t.at)} · {duration(t.durationMs)}
-        {t.ttftMs > 0 && ` · first reply ${duration(t.ttftMs)}`}
+        {t.ttftMs > 0 && ` · 首字 ${duration(t.ttftMs)}`}
       </p>
       <div className="mt-3 border-t">
         <ChatTurnDetail turn={t} showReply={false} />
         <div className="border-t">
-          <Block title="Usage">
+          <Block title="用量">
             <UsageGrid model={t.model} input={t.inputTokens} cacheRead={t.cacheReadTokens} cacheWrite={t.cacheWriteTokens} output={t.outputTokens} dollars={t.cost} />
           </Block>
         </div>

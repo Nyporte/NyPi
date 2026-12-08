@@ -1,6 +1,6 @@
 // How money, tokens, Cache Hit, durations, and dates read.
 import { describe, expect, it } from "vitest";
-import { ago, cacheHit, cost, dueDay, dueOver, duration, durationShort, isPast, localDay, moneyTick, pct, priorityCode, shortModel, tokens, until, usageLine, withoutFrontMatter } from "./format";
+import { ago, cacheHit, clock, cost, dayLabel, dueDay, dueOver, duration, durationShort, isPast, localDay, moneyTick, pct, plural, priorityCode, shortDate, shortModel, stamp, tokens, until, usageLine, withoutFrontMatter } from "./format";
 
 describe("format", () => {
   it("cost: two significant digits below a dollar, cents above, whole dollars from a thousand", () => {
@@ -41,8 +41,8 @@ describe("format", () => {
     expect(cacheHit(25, 75, 100)).toBe(37.5);
     expect(cacheHit(0, 0, 0)).toBeNull();
     // Cache writes are prompt tokens too: counted in "in" and against the hit rate.
-    expect(usageLine({ inputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 100, outputTokens: 20, cost: 0.01 })).toBe("500 in (60% cached) · 20 out · $0.01");
-    expect(usageLine({ inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, cost: 0 })).toBe("0 in · 0 out · $0");
+    expect(usageLine({ inputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 100, outputTokens: 20, cost: 0.01 })).toBe("输入 500 (缓存 60%) · 输出 20 · $0.01");
+    expect(usageLine({ inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, cost: 0 })).toBe("输入 0 · 输出 0 · $0");
     expect(pct(null)).toBe("—");
     expect(pct(71.7)).toBe("72%");
     expect(pct(71.75, 1)).toBe("71.8%");
@@ -68,17 +68,17 @@ describe("format", () => {
   });
   it("ago", () => {
     const now = Date.parse("2026-11-22T12:00:00Z");
-    expect(ago("2026-11-22T11:59:40Z", now)).toBe("just now");
-    expect(ago("2026-11-22T11:56:00Z", now)).toBe("4 min ago");
-    expect(ago("2026-11-22T09:00:00Z", now)).toBe("3 h ago");
-    expect(ago("2026-11-21T06:00:00Z", now)).toBe("yesterday");
+    expect(ago("2026-11-22T11:59:40Z", now)).toBe("刚刚");
+    expect(ago("2026-11-22T11:56:00Z", now)).toBe("4 分钟前");
+    expect(ago("2026-11-22T09:00:00Z", now)).toBe("3 小时前");
+    expect(ago("2026-11-21T06:00:00Z", now)).toBe("昨天");
     expect(ago(null, now)).toBe("—");
   });
   it("until reads a past time as ago, and isPast says so", () => {
     const now = Date.parse("2026-11-22T12:00:00Z");
-    expect(until("2026-11-22T12:04:00Z", now)).toBe("in 4 min");
-    expect(until("2026-11-22T15:00:00Z", now)).toBe("in 3 h");
-    expect(until("2026-11-22T11:56:00Z", now)).toBe("4 min ago");
+    expect(until("2026-11-22T12:04:00Z", now)).toBe("4 分钟后");
+    expect(until("2026-11-22T15:00:00Z", now)).toBe("3 小时后");
+    expect(until("2026-11-22T11:56:00Z", now)).toBe("4 分钟前");
     expect(isPast("2026-11-22T11:56:00Z", now)).toBe(true);
     expect(isPast("2026-11-22T12:04:00Z", now)).toBe(false);
     expect(isPast(null, now)).toBe(false);
@@ -86,10 +86,23 @@ describe("format", () => {
   it("a due date is a local day, with its year when it differs", () => {
     const now = new Date(2026, 10, 22, 12).getTime();
     expect(localDay("2026-12-01").getDate()).toBe(1);
-    expect(dueDay("2026-12-01", now)).toBe("1 Dec");
-    expect(dueDay("2027-01-05", now)).toBe("5 Jan 2027");
+    expect(dueDay("2026-12-01", now)).toBe("12月1日");
+    expect(dueDay("2027-01-05", now)).toBe("2027年1月5日");
     expect(dueOver("2026-11-22", now)).toBe(false);
     expect(dueOver("2026-11-21", now)).toBe(true);
+  });
+  it("days and times read as Chinese dates on a 24-hour clock", () => {
+    const now = new Date(2026, 10, 22, 12).getTime(); // 周日 2026年11月22日
+    expect(clock(new Date(2026, 10, 22, 9, 5).toISOString())).toBe("09:05");
+    expect(shortDate(new Date(2026, 10, 20, 9), now)).toBe("周五 20日");
+    expect(shortDate(new Date(2026, 11, 31, 9), now)).toBe("12月31日");
+    expect(shortDate(new Date(2025, 11, 31, 9), now)).toBe("2025年12月31日");
+    expect(stamp(new Date(2026, 10, 21, 14, 5).toISOString(), now)).toBe("11月21日 周六 14:05");
+    expect(dayLabel(new Date(2026, 10, 22, 8).toISOString(), now)).toBe("今天");
+    expect(dayLabel(new Date(2026, 10, 21, 23).toISOString(), now)).toBe("昨天");
+    expect(dayLabel(new Date(2026, 10, 19, 8).toISOString(), now)).toBe("11月19日 星期四");
+    expect(until(new Date(2026, 10, 25, 9).toISOString(), now)).toBe("周三 25日 09:00");
+    expect(plural(3, "步")).toBe("3 步");
   });
   it("names", () => {
     expect(shortModel("anthropic/claude-x")).toBe("claude-x");

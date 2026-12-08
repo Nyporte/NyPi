@@ -62,24 +62,24 @@ export function ToolRow({ name, summary, args, output, ms, error, timedOut, devi
         {timedOut && (
           <span className="tag tag-warn shrink-0">
             <Clock className="h-3 w-3" />
-            Timed out
+            已超时
           </span>
         )}
         {error && !timedOut && (
           <span className="tag tag-err shrink-0">
             <CircleAlert className="h-3 w-3" />
-            Error
+            错误
           </span>
         )}
         {ms != null && <span className="num shrink-0 text-2xs text-ink-3">{duration(ms)}</span>}
       </button>
       <Reveal open={open}>
         <div className="space-y-3 border-t px-3 pb-3 pt-3">
-          {args && args !== "{}" && <CodeBlock label="Arguments" text={args} maxHeight={220} />}
+          {args && args !== "{}" && <CodeBlock label="参数" text={args} maxHeight={220} />}
           {output != null && output !== "" ? (
-            <CodeBlock label="Output" text={output} tone={error ? "err" : undefined} maxHeight={320} />
+            <CodeBlock label="输出" text={output} tone={error ? "err" : undefined} maxHeight={320} />
           ) : (
-            <p className="text-xs text-ink-3">No output was kept.</p>
+            <p className="text-xs text-ink-3">未保留输出</p>
           )}
         </div>
       </Reveal>
@@ -87,7 +87,7 @@ export function ToolRow({ name, summary, args, output, ms, error, timedOut, devi
   );
 }
 
-/** What the model thought, in a quieter serif, folded when long. */
+/** What the model thought, quieter than what it says, folded when long. */
 export function Thinking({ text, live }: { text: string; live?: boolean }) {
   const [open, setOpen] = useState(false);
   if (!text.trim()) return null;
@@ -96,7 +96,7 @@ export function Thinking({ text, live }: { text: string; live?: boolean }) {
     <div className="relative">
       <p
         className={clsx(
-          "whitespace-pre-wrap font-serif text-md italic leading-[1.6] text-ink-2",
+          "thinking-text",
           long && !open && "line-clamp-4",
           live && "caret",
         )}
@@ -105,7 +105,7 @@ export function Thinking({ text, live }: { text: string; live?: boolean }) {
       </p>
       {long && (
         <button type="button" className="mt-1 text-xs font-medium text-ink-3 hover:text-ink" onClick={() => setOpen((o) => !o)}>
-          {open ? "Show less" : "Show all"}
+          {open ? "收起" : "展开"}
         </button>
       )}
     </div>
@@ -124,12 +124,12 @@ export function UsageGrid({ model, ms, input, cacheRead, cacheWrite, output, dol
 }) {
   const hit = cacheHit(input, cacheRead, cacheWrite);
   const cells: [string, string, string?][] = [
-    ["Input", tokens(input)],
-    ["Cache read", tokens(cacheRead)],
-    ["Cache write", tokens(cacheWrite)],
-    ["Output", tokens(output)],
+    ["输入", tokens(input)],
+    ["缓存读取", tokens(cacheRead)],
+    ["缓存写入", tokens(cacheWrite)],
+    ["输出", tokens(output)],
     ["Cache Hit", pct(hit), hit != null && hit < 50 ? "text-warn" : undefined],
-    ["Cost", cost(dollars)],
+    ["花费", cost(dollars)],
   ];
   return (
     <div>

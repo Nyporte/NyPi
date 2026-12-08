@@ -10,5 +10,5 @@ export function failureOf(reply: string): { what: string; why: string } | null {
   const message = /"message"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(detail)?.[1];
   const status = /HTTP (\d{3})/.exec(detail)?.[1];
   const why = message ? `${status ? `${status}: ` : ""}${message.replace(/\\"/g, '"')}` : detail;
-  return { what: m[1] === "the lookup" ? "The lookup failed" : "Chat's model failed", why };
+  return { what: m[1] === "the lookup" ? "查询失败" : "Chat 模型调用失败", why };
 }

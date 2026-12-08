@@ -13,14 +13,17 @@ import { useApi } from "@/lib/useApi";
 import { Empty, ErrorNote, Skeleton, Spinner, StatusTag } from "@/components/ui";
 
 const KINDS: [string, string][] = [
-  ["", "All"],
-  ["task", "Tasks"],
-  ["alert", "Alerts"],
-  ["approval", "Approvals"],
-  ["trigger", "Schedules"],
-  ["reflection", "Reflections"],
-  ["board", "What you did"],
+  ["", "全部"],
+  ["task", "任务"],
+  ["alert", "警报"],
+  ["approval", "审批"],
+  ["trigger", "定时任务"],
+  ["reflection", "反思"],
+  ["board", "你的操作"],
 ];
+
+/** An event's kind as the row's corner names it. */
+const KIND_NAME: Record<string, string> = { task: "任务", alert: "警报", approval: "审批", trigger: "定时任务", reflection: "反思", dmn: "DMN", board: "你的操作" };
 
 const DOT: Record<string, string> = { task: "bg-worker", alert: "bg-err", approval: "bg-spark", trigger: "bg-principal", reflection: "bg-accent", dmn: "bg-principal", board: "bg-ink-3" };
 
@@ -63,7 +66,7 @@ export function RawEvents() {
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="max-w-[1000px] px-6 pb-16 pt-6 md:px-10">
         <div className="mb-5 flex flex-wrap items-center gap-2">
-          <div role="group" aria-label="Kind of event" className="no-scrollbar flex max-w-full gap-1.5 overflow-x-auto">
+          <div role="group" aria-label="事件类型" className="no-scrollbar flex max-w-full gap-1.5 overflow-x-auto">
             {KINDS.map(([id, label]) => (
               <button key={id || "all"} type="button" className="chip shrink-0" data-on={kind === id} aria-pressed={kind === id} onClick={() => set("kind", id)}>
                 {label}
@@ -74,20 +77,20 @@ export function RawEvents() {
           {stale && <Spinner className="h-3.5 w-3.5 text-ink-3" />}
           <label className="relative w-full sm:w-56">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-            <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="Search events" aria-label="Search events" value={typed} onChange={(e) => setTyped(e.target.value)} />
+            <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="搜索事件" aria-label="搜索事件" value={typed} onChange={(e) => setTyped(e.target.value)} />
           </label>
-          <select className="field h-8 w-auto text-sm touch:text-base" value={hours} onChange={(e) => set("ehours", e.target.value === "72" ? "" : e.target.value)} aria-label="Time range">
-            <option value={24}>24 hours</option>
-            <option value={72}>3 days</option>
-            <option value={168}>7 days</option>
-            <option value={720}>30 days</option>
+          <select className="field h-8 w-auto text-sm touch:text-base" value={hours} onChange={(e) => set("ehours", e.target.value === "72" ? "" : e.target.value)} aria-label="时间范围">
+            <option value={24}>24 小时</option>
+            <option value={72}>3 天</option>
+            <option value={168}>7 天</option>
+            <option value={720}>30 天</option>
           </select>
         </div>
         {!data ? (
           error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={10} />
         ) : data.length === 0 ? (
-          <Empty icon={<ScrollText />} title="No events">
-            {kind || q ? "Nothing like that happened in this window. Try another kind or a longer window." : "Nothing happened in this window."}
+          <Empty icon={<ScrollText />} title="暂无事件">
+            {kind || q ? "此时间范围内没有匹配的事件，试试其他类型或更长的时间范围。" : "此时间范围内没有发生任何事。"}
           </Empty>
         ) : (
           <>
@@ -108,7 +111,7 @@ export function RawEvents() {
                           <span className="truncate text-sm font-medium text-ink">{row.title}</span>
                           {row.state && <StatusTag status={row.state} />}
                           <span className="flex-1" />
-                          <span className="hidden text-2xs text-ink-3 sm:inline">{row.kind}</span>
+                          <span className="hidden text-2xs text-ink-3 sm:inline">{KIND_NAME[row.kind] ?? row.kind}</span>
                         </div>
                         {row.detail && <p className="mt-0.5 line-clamp-2 pl-[15px] text-sm text-ink-2">{row.detail}</p>}
                         {row.task && (

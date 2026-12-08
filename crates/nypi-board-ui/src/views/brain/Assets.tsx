@@ -14,10 +14,10 @@ export function Assets() {
     <div className="space-y-12">
       {error && <ErrorNote stale error={error} onRetry={reload} />}
       <section>
-        <SectionTitle aside={data.assets.length}>Assets</SectionTitle>
+        <SectionTitle aside={data.assets.length}>资产</SectionTitle>
         {data.assets.length === 0 ? (
-          <Empty compact icon={<Package />} title="No assets">
-            Domains, accounts, and servers Lucia looks after appear here, with their secrets by handle only.
+          <Empty compact icon={<Package />} title="暂无资产">
+            Lucia 管理的域名、账号和服务器会显示在这里，密钥只以句柄形式出现。
           </Empty>
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -28,9 +28,9 @@ export function Assets() {
                   <span className="flex-1" />
                   {a.renewsAt &&
                     (isPast(a.renewsAt) ? (
-                      <span className="num text-err">expired {until(a.renewsAt)}</span>
+                      <span className="num text-err">过期于 {until(a.renewsAt)}</span>
                     ) : (
-                      <span className={clsx("num", new Date(a.renewsAt).getTime() - Date.now() < 30 * 86_400_000 && "text-warn")}>renews {until(a.renewsAt)}</span>
+                      <span className={clsx("num", new Date(a.renewsAt).getTime() - Date.now() < 30 * 86_400_000 && "text-warn")}>续期于 {until(a.renewsAt)}</span>
                     ))}
                 </div>
                 <p className="mt-2 text-md font-medium text-ink">{a.name}</p>
@@ -44,7 +44,7 @@ export function Assets() {
                     </span>
                   ))}
                   <p className="mt-1 text-2xs text-ink-3">
-                    {a.steward && <>Steward {a.steward} · </>}updated {ago(a.updatedAt)}
+                    {a.steward && <>负责人 {a.steward} · </>}{ago(a.updatedAt)}更新
                   </p>
                 </div>
               </article>
@@ -54,10 +54,10 @@ export function Assets() {
       </section>
 
       <section>
-        <SectionTitle aside={`${data.outbox.filter((o) => o.status === "pending").length} pending`}>Outbox</SectionTitle>
+        <SectionTitle aside={`${data.outbox.filter((o) => o.status === "pending").length} 条待发`}>发件箱</SectionTitle>
         {data.outbox.length === 0 ? (
-          <Empty compact icon={<Inbox />} title="The Outbox is empty">
-            Notices Lucia sends you (by Telegram, by mail) wait here until they are delivered.
+          <Empty compact icon={<Inbox />} title="发件箱为空">
+            Lucia 发给你的通知（Telegram、邮件）在送达前会在这里等待。
           </Empty>
         ) : (
           <ul className="divide-y divide-ink/[0.06] overflow-hidden rounded-lg border bg-raised shadow-soft">
@@ -76,10 +76,10 @@ export function Assets() {
                   </p>
                 </div>
                 <div className="num text-2xs text-ink-3 md:text-right">
-                  {o.delivered.length > 0 && <p className="text-ok">to {o.delivered.join(", ")}</p>}
-                  {o.failed.length > 0 && <p className="text-err">failed: {o.failed.join(", ")}</p>}
+                  {o.delivered.length > 0 && <p className="text-ok">已送达 {o.delivered.join("、")}</p>}
+                  {o.failed.length > 0 && <p className="text-err">失败：{o.failed.join("、")}</p>}
                   <p>
-                    {plural(o.attempts, "attempt")}
+                    {plural(o.attempts, "次尝试")}
                     {o.lastAttempt && ` · ${ago(o.lastAttempt)}`}
                   </p>
                 </div>
@@ -90,10 +90,10 @@ export function Assets() {
       </section>
 
       <section>
-        <SectionTitle aside={data.specialists.length}>Specialists</SectionTitle>
+        <SectionTitle aside={data.specialists.length}>专家</SectionTitle>
         {data.specialists.length === 0 ? (
-          <Empty compact icon={<Bot />} title="No specialists">
-            Lucia can hand narrow work to a specialist with its own tools and model.
+          <Empty compact icon={<Bot />} title="暂无专家">
+            Lucia 可以把专门的工作交给拥有自己工具和模型的专家。
           </Empty>
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">

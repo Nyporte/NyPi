@@ -17,23 +17,23 @@ export function Dmn({ summary }: { summary: BrainSummary | null }) {
       <section className="rounded-lg border bg-raised p-5 shadow-soft">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="label">Idle passes today</p>
+            <p className="label">今日空闲巡视</p>
             <p className="figure mt-1">
               {data.usedToday}
               <span className="text-2xl text-ink-3"> / {budget ?? "∞"}</span>
             </p>
           </div>
           <div className="text-right text-sm">
-            <p className={data.enabled ? "font-medium text-ok" : "font-medium text-ink-3"}>{data.enabled ? "On" : "Off"}</p>
-            <p className="num text-xs text-ink-3">{cost(data.costToday)} today</p>
+            <p className={data.enabled ? "font-medium text-ok" : "font-medium text-ink-3"}>{data.enabled ? "已开启" : "已关闭"}</p>
+            <p className="num text-xs text-ink-3">今日 {cost(data.costToday)}</p>
           </div>
         </div>
         {budget != null && <Meter className="mt-5" value={budget ? data.usedToday / budget : 0} warnAt={0.999} />}
-        <p className="mt-3 text-xs text-ink-3">When nobody has asked anything for a while, Lucia looks over goals and notes on her own, within this budget.</p>
+        <p className="mt-3 text-xs text-ink-3">一段时间无人提问时，Lucia 会在此预算内自行回顾目标与笔记。</p>
       </section>
       {data.passes.length === 0 ? (
-        <Empty icon={<Moon />} title="No idle passes yet">
-          {data.enabled ? "The first comes after a quiet stretch." : "Idle time is off in the settings."}
+        <Empty icon={<Moon />} title="还没有空闲巡视">
+          {data.enabled ? "安静一段时间后会进行第一次。" : "空闲时间已在设置中关闭。"}
         </Empty>
       ) : (
         <ol className="relative space-y-3">

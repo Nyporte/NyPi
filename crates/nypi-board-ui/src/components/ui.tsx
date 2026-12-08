@@ -152,7 +152,7 @@ export function Empty({ icon, title, children, className, compact }: { icon?: Re
           {icon}
         </div>
       )}
-      <p className={clsx("display text-ink", compact ? "text-lg" : "text-xl")}>{title}</p>
+      <p className={clsx("display text-ink", compact ? "text-md" : "text-lg")}>{title}</p>
       {children && <div className="mt-1.5 max-w-[42ch] text-sm text-ink-3">{children}</div>}
     </div>
   );
@@ -160,7 +160,7 @@ export function Empty({ icon, title, children, className, compact }: { icon?: Re
 
 export function Skeleton({ lines = 3, className }: { lines?: number; className?: string }) {
   return (
-    <div className={clsx("space-y-3", className)} aria-busy="true" aria-label="Loading">
+    <div className={clsx("space-y-3", className)} aria-busy="true" aria-label="加载中">
       {Array.from({ length: lines }, (_, i) => (
         <div key={i} className="skeleton h-3.5" style={{ width: `${[92, 76, 84, 60, 70][i % 5]}%` }} />
       ))}
@@ -177,11 +177,11 @@ export function ErrorNote({ error, onRetry, compact, stale }: { error: string; o
       <div role="alert" className={clsx("flex items-center gap-2 text-xs", stale ? "text-ink-3" : "rounded-md border bg-raised px-3 py-2 text-ink-2")}>
         <span className={clsx("dot shrink-0", stale ? "bg-warn" : "bg-err")} />
         <span className="min-w-0 flex-1 truncate" title={error}>
-          {stale ? "Could not refresh; showing the last answer." : `That could not be read: ${error}`}
+          {stale ? "刷新失败，显示的是上次结果" : `读取失败：${error}`}
         </span>
         {onRetry && (
           <button type="button" className="shrink-0 font-medium text-ink-2 hover:text-ink" onClick={onRetry}>
-            Try again
+            重试
           </button>
         )}
       </div>
@@ -189,11 +189,11 @@ export function ErrorNote({ error, onRetry, compact, stale }: { error: string; o
   }
   return (
     <div className="mx-auto my-10 max-w-md rounded-lg border bg-raised p-5 text-center shadow-soft">
-      <p className="h-card">That could not be read</p>
+      <p className="h-card">读取失败</p>
       <p className="mt-1 text-sm text-ink-3">{error}</p>
       {onRetry && (
         <Button size="sm" className="mt-4" onClick={onRetry}>
-          Try again
+          重试
         </Button>
       )}
     </div>
@@ -251,12 +251,36 @@ const STATUS_TONE: Record<string, string> = {
   stopped: "",
 };
 
+/** What each status reads as; one the page does not know is shown as it came. */
+export const STATUS_LABEL: Record<string, string> = {
+  ok: "正常",
+  done: "已完成",
+  accepted: "已通过",
+  sent: "已发送",
+  seen: "已读",
+  finished: "已结束",
+  running: "运行中",
+  active: "进行中",
+  idle: "空闲",
+  waiting: "等待中",
+  continuing: "继续中",
+  blocked: "受阻",
+  pending: "待定",
+  suspended: "已挂起",
+  stalled: "停滞",
+  queued: "排队中",
+  error: "错误",
+  failed: "失败",
+  cancelled: "已取消",
+  stopped: "已停止",
+};
+
 export function StatusTag({ status, className }: { status: string; className?: string }) {
   const tone = STATUS_TONE[status] ?? "";
   return (
     <span className={clsx("tag", tone, className)}>
       {(status === "running" || status === "active") && <span className="dot breathe h-[5px] w-[5px] bg-current" />}
-      {status ? status[0].toUpperCase() + status.slice(1) : "—"}
+      {status ? STATUS_LABEL[status] ?? status : "—"}
     </span>
   );
 }
@@ -274,7 +298,7 @@ export function Meter({ value, warnAt = 0.8, className, tone }: { value: number;
   );
 }
 
-export function CopyButton({ text, label = "Copy", className }: { text: string | (() => string); label?: string; className?: string }) {
+export function CopyButton({ text, label = "复制", className }: { text: string | (() => string); label?: string; className?: string }) {
   const [done, setDone] = useState(false);
   useEffect(() => {
     if (!done) return;
@@ -288,11 +312,11 @@ export function CopyButton({ text, label = "Copy", className }: { text: string |
       onClick={async () => {
         const value = typeof text === "function" ? text() : text;
         if (await copyText(value)) setDone(true);
-        else useBoard.getState().toast(false, "The browser would not copy here; select the text and copy it by hand.");
+        else useBoard.getState().toast(false, "浏览器不允许在此复制，请手动选中文本复制");
       }}
     >
       {done ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-      {done ? "Copied" : label}
+      {done ? "已复制" : label}
     </button>
   );
 }

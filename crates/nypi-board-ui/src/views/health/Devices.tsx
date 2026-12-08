@@ -32,10 +32,10 @@ export function Devices() {
         </div>
       )}
       <section>
-        <SectionTitle aside={devices?.length ?? 0}>Devices</SectionTitle>
+        <SectionTitle aside={devices?.length ?? 0}>设备</SectionTitle>
         {!devices?.length ? (
-          <Empty icon={<Laptop />} title="Only this computer">
-            Link another computer with <span className="font-mono">nypi node</span> on it, or open this board on a phone through the entry, and it shows here.
+          <Empty icon={<Laptop />} title="仅有这台电脑">
+            在另一台电脑上运行 <span className="font-mono">nypi node</span> 来连接它，或在手机上通过入口打开这个 Board，它就会显示在这里。
           </Empty>
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -47,16 +47,16 @@ export function Devices() {
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-md font-medium text-ink">{d.name}</p>
-                    <p className="truncate text-xs text-ink-3">{[d.system, d.version && `NyPi ${d.version}`].filter(Boolean).join(" · ") || "A browser"}</p>
+                    <p className="truncate text-xs text-ink-3">{[d.system, d.version && `NyPi ${d.version}`].filter(Boolean).join(" · ") || "浏览器"}</p>
                   </div>
                   <span className={clsx("inline-flex items-center gap-1.5 text-2xs font-medium", d.connected ? "text-ok" : "text-ink-3")}>
                     <span className={clsx("dot h-[6px] w-[6px]", d.connected ? "bg-ok" : "bg-ink/25")} />
-                    {d.connected ? "Here" : "Away"}
+                    {d.connected ? "在线" : "离线"}
                   </span>
                 </div>
                 <p className="num mt-3 text-xs text-ink-3">
-                  {d.connected ? "Connected" : "Last seen"} {ago(d.since)}
-                  {d.running > 0 && <> · {d.running} running</>}
+                  {d.connected ? "连接于" : "最后在线"} {ago(d.since)}
+                  {d.running > 0 && <> · {d.running} 个运行中</>}
                 </p>
                 {(d.paired.length > 0 || d.tools.length > 0 || (d.harnesses?.length ?? 0) > 0) && (
                   <div className="mt-3 flex flex-wrap gap-1">
@@ -69,10 +69,10 @@ export function Devices() {
                       <span
                         key={`harness-${h.name}`}
                         className={clsx("tag", h.available ? "tag-accent" : "text-ink-3")}
-                        title={h.available ? `Coding agent ${h.name}` : `Coding agent ${h.name} (unavailable)`}
+                        title={h.available ? `编码 Agent ${h.name}` : `编码 Agent ${h.name}（不可用）`}
                       >
                         {h.name}
-                        {!h.available && <span className="sr-only"> (unavailable)</span>}
+                        {!h.available && <span className="sr-only">（不可用）</span>}
                       </span>
                     ))}
                     {d.tools.map((t) => (
@@ -88,19 +88,19 @@ export function Devices() {
         )}
       </section>
       <section>
-        <SectionTitle aside={processes?.length ?? 0}>Connected processes</SectionTitle>
+        <SectionTitle aside={processes?.length ?? 0}>已连接的进程</SectionTitle>
         {!processes?.length ? (
-          <Empty compact title="No NyPi process is connected" />
+          <Empty compact title="没有已连接的 NyPi 进程" />
         ) : (
           <div className="overflow-x-auto rounded-lg border bg-raised shadow-soft">
             <table className="num w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b text-left text-2xs text-ink-3">
-                  <th className="px-5 py-2.5 font-medium">Process</th>
-                  <th className="px-3 py-2.5 font-medium">Front end</th>
-                  <th className="px-3 py-2.5 font-medium">Model</th>
-                  <th className="px-3 py-2.5 font-medium">Doing</th>
-                  <th className="px-5 py-2.5 text-right font-medium">Connected</th>
+                  <th className="px-5 py-2.5 font-medium">进程</th>
+                  <th className="px-3 py-2.5 font-medium">前端</th>
+                  <th className="px-3 py-2.5 font-medium">模型</th>
+                  <th className="px-3 py-2.5 font-medium">正在做</th>
+                  <th className="px-5 py-2.5 text-right font-medium">连接时间</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-ink/[0.06]">

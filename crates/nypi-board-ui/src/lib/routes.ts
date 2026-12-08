@@ -96,13 +96,13 @@ export function traceListQuery(params: URLSearchParams, limit: number): string {
 }
 
 /** A page's back link: back in history when the page was opened from another page of the board
- * (then it reads "Back", since that page may be any), else to `fallback` by name. */
+ * (then it reads 返回 (back), since that page may be any), else to `fallback` by name. */
 export function useBackLink(fallback: string, name: string): { to: string; label: string; onClick: (e: React.MouseEvent) => void } {
   const navigate = useNavigate();
   const back = cameFromBoard();
   return {
     to: fallback,
-    label: back ? "Back" : name,
+    label: back ? "返回" : name,
     onClick: (e) => {
       if (!back || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
       e.preventDefault();

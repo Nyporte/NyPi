@@ -20,15 +20,15 @@ function Header() {
     <div className="flex h-[52px] shrink-0 items-center gap-2 border-b px-3">
       <div className="segmented">
         <button type="button" aria-pressed={mode === "flight"} onClick={() => send({ type: "showFlight" })}>
-          Live Flight
+          实况
         </button>
         <button type="button" aria-pressed={mode === "inspector"} onClick={() => send({ type: "inspect" })} disabled={!hasTarget}>
-          Inspector
+          检查器
         </button>
       </div>
       <span className="flex-1" />
       <span className="kbd hidden md:inline-flex">⌘\</span>
-      <button type="button" className="btn btn-quiet btn-icon btn-sm" onClick={() => send({ type: "close" })} aria-label="Close the drawer">
+      <button type="button" className="btn btn-quiet btn-icon btn-sm" onClick={() => send({ type: "close" })} aria-label="关闭侧栏">
         <X className="h-4 w-4" />
       </button>
     </div>
@@ -105,7 +105,7 @@ export function Drawer({ sheet }: { sheet?: boolean }) {
           tabIndex={-1}
           role="dialog"
           aria-modal="true"
-          aria-label={mode === "inspector" ? "Inspector" : "Live Flight"}
+          aria-label={mode === "inspector" ? "检查器" : "实况"}
           className={clsx(
             "fixed inset-x-0 bottom-0 z-50 flex h-[88dvh] flex-col overflow-hidden rounded-t-xl bg-surface pb-[env(safe-area-inset-bottom)] shadow-float outline-none",
             leaving ? "out-sheet" : "in-sheet",
@@ -125,7 +125,7 @@ export function Drawer({ sheet }: { sheet?: boolean }) {
   }
 
   return (
-    <aside className="relative shrink-0 overflow-hidden" style={{ width: open ? WIDTH : 0 }} aria-hidden={!open} aria-label={mode === "inspector" ? "Inspector" : "Live Flight"}>
+    <aside className="relative shrink-0 overflow-hidden" style={{ width: open ? WIDTH : 0 }} aria-hidden={!open} aria-label={mode === "inspector" ? "检查器" : "实况"}>
       {open && (
         <div className="in-side absolute inset-y-0 left-0 flex flex-col border-l bg-surface" style={{ width: WIDTH }}>
           <Header />

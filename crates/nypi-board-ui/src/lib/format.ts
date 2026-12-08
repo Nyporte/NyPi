@@ -56,12 +56,12 @@ export function cacheHit(input: number, cacheRead: number, cacheWrite: number): 
 
 /** A model call's or a task's spending in one line: every prompt token, however it was billed
  * (uncached, read from the cache, written to it; decision D121), the share read from the cache,
- * what came out, and the cost. "4.2k in (73% cached) · 120 out · $0.01". */
+ * what came out, and the cost. "输入 4.2k (缓存 73%) · 输出 120 · $0.01". */
 export function usageLine(u: Usage): string {
   const prompt = u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens;
   const hit = cacheHit(u.inputTokens, u.cacheReadTokens, u.cacheWriteTokens);
-  const cached = hit === null ? "" : ` (${pct(hit)} cached)`;
-  return `${tokens(prompt)} in${cached} · ${tokens(u.outputTokens)} out · ${cost(u.cost)}`;
+  const cached = hit === null ? "" : ` (缓存 ${pct(hit)})`;
+  return `输入 ${tokens(prompt)}${cached} · 输出 ${tokens(u.outputTokens)} · ${cost(u.cost)}`;
 }
 
 /** A duration, the one form everywhere: 18ms, 4.2s, 42s, 3m 20s, 1h 5m, 3d 4h. Each unit rolls
@@ -97,31 +97,44 @@ function toDate(at: string | Date): Date {
   return at instanceof Date ? at : new Date(at);
 }
 
-/** How long ago: just now, 4 min ago, 3 h ago, yesterday, Mon 12, Nov 3. */
+const WEEKDAY = ["日", "一", "二", "三", "四", "五", "六"];
+
+/** 周二 (short) or 星期二 (long). */
+function weekday(d: Date, long = false): string {
+  return `${long ? "星期" : "周"}${WEEKDAY[d.getDay()]}`;
+}
+
+/** 12月1日, or 2027年1月5日 when it is not this year's. */
+function monthDay(d: Date, now: number): string {
+  const md = `${d.getMonth() + 1}月${d.getDate()}日`;
+  return d.getFullYear() === new Date(now).getFullYear() ? md : `${d.getFullYear()}年${md}`;
+}
+
+/** How long ago: 刚刚, 4 分钟前, 3 小时前, 昨天, 周一 12日, 11月3日. */
 export function ago(at: string | null | undefined, now: number = Date.now()): string {
   if (!at) return "—";
   const t = toDate(at).getTime();
   if (Number.isNaN(t)) return "—";
   const s = Math.round((now - t) / 1000);
   if (s < 0) return until(at, now);
-  if (s < 45) return "just now";
-  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
-  if (s < 86_400) return `${Math.round(s / 3600)} h ago`;
-  if (s < 172_800) return "yesterday";
+  if (s < 45) return "刚刚";
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} 分钟前`;
+  if (s < 86_400) return `${Math.round(s / 3600)} 小时前`;
+  if (s < 172_800) return "昨天";
   return shortDate(at, now);
 }
 
-/** How long until: in 4 min, in 3 h, Tue 17, 09:00. A time already gone reads as `ago` does
- * (4 min ago): the caller says what passing means (overdue, expired) by `isPast`. */
+/** How long until: 4 分钟后, 3 小时后, 周二 17日 09:00. A time already gone reads as `ago` does
+ * (4 分钟前): the caller says what passing means (overdue, expired) by `isPast`. */
 export function until(at: string | null | undefined, now: number = Date.now()): string {
   if (!at) return "—";
   const t = toDate(at).getTime();
   if (Number.isNaN(t)) return "—";
   const s = Math.round((t - now) / 1000);
   if (s <= 0) return ago(at, now);
-  if (s < 3600) return `in ${Math.max(1, Math.round(s / 60))} min`;
-  if (s < 86_400) return `in ${Math.round(s / 3600)} h`;
-  return `${shortDate(at, now)}, ${clock(at)}`;
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} 分钟后`;
+  if (s < 86_400) return `${Math.round(s / 3600)} 小时后`;
+  return `${shortDate(at, now)} ${clock(at)}`;
 }
 
 /** The time has come and gone. */
@@ -139,13 +152,12 @@ export function localDay(at: string): Date {
   return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(at);
 }
 
-/** A due date: 1 Dec, or 1 Dec 2027 when it is in another year. */
+/** A due date: 12月1日, or 2027年12月1日 when it is in another year. */
 export function dueDay(at: string | null | undefined, now: number = Date.now()): string {
   if (!at) return "—";
   const d = localDay(at);
   if (Number.isNaN(d.getTime())) return "—";
-  const sameYear = d.getFullYear() === new Date(now).getFullYear();
-  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: sameYear ? undefined : "numeric" });
+  return monthDay(d, now);
 }
 
 /** A due date is behind us once its whole day has gone. */
@@ -157,13 +169,11 @@ export function dueOver(at: string | null | undefined, now: number = Date.now())
   return end <= now;
 }
 
-/** A nearby day by its weekday (Tue 17), a farther one by its date (31 Dec). */
+/** A nearby day by its weekday (周二 17日), a farther one by its date (12月31日). */
 export function shortDate(at: string | Date, now: number = Date.now()): string {
   const d = toDate(at);
   const near = Math.abs(d.getTime() - now) < 6 * 86_400_000;
-  return near
-    ? `${d.toLocaleDateString("en-GB", { weekday: "short" })} ${d.getDate()}`
-    : d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: d.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric" });
+  return near ? `${weekday(d)} ${d.getDate()}日` : monthDay(d, now);
 }
 
 /** The time of day, 24-hour: 14:05. */
@@ -171,25 +181,25 @@ export function clock(at: string | null | undefined): string {
   if (!at) return "";
   const d = toDate(at);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/** A date and time for a heading: Sat 22 Nov, 14:05. */
-export function stamp(at: string | null | undefined): string {
+/** A date and time for a heading: 11月22日 周六 14:05. */
+export function stamp(at: string | null | undefined, now: number = Date.now()): string {
   if (!at) return "—";
   const d = toDate(at);
   if (Number.isNaN(d.getTime())) return "—";
-  return `${d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })}, ${clock(at)}`;
+  return `${monthDay(d, now)} ${weekday(d)} ${clock(at)}`;
 }
 
-/** The day a conversation divider shows: Today, Yesterday, Thursday 20 November. */
+/** The day a conversation divider shows: 今天, 昨天, 11月20日 星期四. */
 export function dayLabel(at: string, now: number = Date.now()): string {
   const d = toDate(at);
   const start = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((start(new Date(now)) - start(d)) / 86_400_000);
-  if (days === 0) return "Today";
-  if (days === 1) return "Yesterday";
-  return d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+  if (days === 0) return "今天";
+  if (days === 1) return "昨天";
+  return `${monthDay(d, now)} ${weekday(d, true)}`;
 }
 
 /** The model's own name without its provider: `anthropic/claude-x` reads `claude-x`. */
@@ -199,7 +209,9 @@ export function shortModel(model: string | null | undefined): string {
   return i >= 0 ? model.slice(i + 1) : model;
 }
 
-export function plural(n: number, one: string, many = `${one}s`): string {
+/** A count with its measure word: `plural(3, "步")` reads 3 步. Chinese has no plural, so `many`
+ * is only for a measure that changes past one. */
+export function plural(n: number, one: string, many = one): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 

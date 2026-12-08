@@ -12,7 +12,7 @@ import { Markdown } from "@/components/Markdown";
 import { Empty, ErrorNote, Skeleton, StatusTag } from "@/components/ui";
 import { useMedia } from "@/lib/media";
 
-const TERM: Record<string, string> = { short: "This week", medium: "This quarter", long: "Long run" };
+const TERM: Record<string, string> = { short: "本周", medium: "本季度", long: "长期" };
 
 function Plan({ path }: { path: string }) {
   const { data, error, reload } = useApi<VaultNoteText>(`/api/vault?path=${encodeURIComponent(path)}`);
@@ -22,7 +22,7 @@ function Plan({ path }: { path: string }) {
       <div className="mb-4 flex items-center justify-between gap-3">
         <span className="font-mono text-2xs text-ink-3">{data.path}</span>
         <Link to={`/brain?tab=vault&path=${encodeURIComponent(data.path)}`} className="inline-flex items-center gap-0.5 text-xs font-medium text-ink-3 hover:text-ink">
-          Open in Vault
+          在 Vault 中打开
           <ArrowUpRight className="h-3 w-3" />
         </Link>
       </div>
@@ -37,16 +37,16 @@ function GoalItem({ goal, tasks, on, onPick }: { goal: GoalCard; tasks: TaskNode
     <div className={clsx("rounded-lg border transition-[background-color,box-shadow]", on ? "bg-raised shadow-lift ring-1 ring-accent/20" : "bg-raised/60 hover:bg-raised hover:shadow-soft")}>
       <button type="button" onClick={onPick} aria-pressed={on} className="block w-full px-4 pb-3 pt-3.5 text-left">
         <div className="flex items-center gap-2 text-2xs">
-          <span className={clsx("font-medium", goal.done ? "text-ok" : "text-accent")}>{goal.done ? "Done" : TERM[goal.term] ?? goal.term}</span>
-          {goal.due && <span className={clsx("num", !goal.done && dueOver(goal.due) ? "text-warn" : "text-ink-3")}>· due {dueDay(goal.due)}</span>}
+          <span className={clsx("font-medium", goal.done ? "text-ok" : "text-accent")}>{goal.done ? "已完成" : TERM[goal.term] ?? goal.term}</span>
+          {goal.due && <span className={clsx("num", !goal.done && dueOver(goal.due) ? "text-warn" : "text-ink-3")}>· {dueDay(goal.due)} 截止</span>}
           <span className="flex-1" />
-          <span className="num text-ink-3">{plural(goal.tasks, "task")}</span>
+          <span className="num text-ink-3">{plural(goal.tasks, "个任务")}</span>
         </div>
         <p className="display mt-1.5 text-lg text-ink">{goal.text}</p>
         {goal.next && (
           <p className="mt-1 flex items-center gap-1.5 text-xs text-ink-2">
             <Flag className="h-3 w-3 text-ink-3" />
-            Next: {goal.next}
+            下一步：{goal.next}
           </p>
         )}
       </button>
@@ -59,8 +59,8 @@ function GoalItem({ goal, tasks, on, onPick }: { goal: GoalCard; tasks: TaskNode
                 <span className="truncate text-ink-2 hover:text-ink">{t.goal}</span>
               </Link>
               {t.activation && (
-                <Link to={`/activation/${encodeURIComponent(t.activation)}`} className="shrink-0 text-2xs text-ink-3 hover:text-ink" title="The activation that started it">
-                  why
+                <Link to={`/activation/${encodeURIComponent(t.activation)}`} className="shrink-0 text-2xs text-ink-3 hover:text-ink" title="启动它的激活">
+                  缘由
                 </Link>
               )}
             </li>
@@ -94,8 +94,8 @@ export function Goals() {
   const goals = data.goals;
   if (!goals.length) {
     return (
-      <Empty icon={<Target />} title="No goals yet">
-        Tell Lucia what you are working toward. Goals give the Principal a campaign to plan, and its tasks a reason.
+      <Empty icon={<Target />} title="还没有目标">
+        告诉 Lucia 你在朝什么努力。目标让 Principal 有了可规划的方向，也让任务有了缘由。
       </Empty>
     );
   }
@@ -117,7 +117,7 @@ export function Goals() {
         ))}
         {loose.length > 0 && (
           <div className="rounded-lg border border-dashed px-4 py-3">
-            <p className="label mb-2">Tasks for no goal</p>
+            <p className="label mb-2">无目标的任务</p>
             {loose.map((t) => (
               <Link key={t.id} to={`/task/${encodeURIComponent(t.id)}`} className="row-hover flex items-center gap-2 rounded-md px-1 py-1.5 text-xs">
                 <StatusTag status={t.state} />
@@ -132,8 +132,8 @@ export function Goals() {
         {chosen.plan ? (
           <Plan key={chosen.plan} path={chosen.plan} />
         ) : (
-          <Empty compact title="No plan yet">
-            The Principal writes a campaign's plan into <span className="font-mono">10-projects/&lt;slug&gt;/plan.md</span> when it starts working toward it.
+          <Empty compact title="还没有计划">
+            Principal 开始推进目标时，会把计划写入 <span className="font-mono">10-projects/&lt;slug&gt;/plan.md</span>。
           </Empty>
         )}
       </article>

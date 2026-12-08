@@ -55,7 +55,7 @@ export function Waterfall({ spans, totalMs, selected, onSelect, labelWidth = 300
   return (
     <div className="relative text-xs" onMouseLeave={() => setTip(null)}>
       <div className="sticky top-0 z-[2] grid border-b bg-raised" style={{ gridTemplateColumns: `${labelWidth}px 1fr` }}>
-        <div className="px-4 py-2 text-2xs font-medium text-ink-3">Span</div>
+        <div className="px-4 py-2 text-2xs font-medium text-ink-3">片段</div>
         <div className="relative mr-5 h-8">
           {marks.map((t) => (
             <span key={t} className="num absolute top-2 -translate-x-1/2 text-2xs text-ink-3 first:translate-x-0" style={{ left: `${(t / axis) * 100}%` }}>
@@ -120,7 +120,7 @@ export function Waterfall({ spans, totalMs, selected, onSelect, labelWidth = 300
                   <button
                     type="button"
                     tabIndex={-1}
-                    aria-label={shut ? `Show the ${under} steps under this one` : `Fold the ${under} steps under this one`}
+                    aria-label={shut ? `展开下方 ${under} 步` : `收起下方 ${under} 步`}
                     onClick={(e) => {
                       e.stopPropagation();
                       fold(s.id);
@@ -220,17 +220,17 @@ function Tooltip({ tip }: { tip: Tip }) {
     <div role="tooltip" className="pointer-events-none fixed z-50 w-[240px] rounded-md border bg-raised p-3 shadow-float" style={{ left, top }}>
       <p className="truncate text-xs font-medium text-ink">{s.label}</p>
       <dl className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-2xs">
-        <dt className="text-ink-3">Starts</dt>
+        <dt className="text-ink-3">开始</dt>
         <dd className="text-right text-ink">
           +{duration(s.startMs)} · {clock(s.at)}
         </dd>
-        <dt className="text-ink-3">Takes</dt>
+        <dt className="text-ink-3">耗时</dt>
         <dd className="text-right text-ink">{duration(s.durationMs)}</dd>
         {s.inputTokens + s.outputTokens + s.cacheReadTokens > 0 && (
           <>
-            <dt className="text-ink-3">Uncached input</dt>
+            <dt className="text-ink-3">未缓存输入</dt>
             <dd className="text-right text-ink">{tokens(s.inputTokens)}</dd>
-            <dt className="text-ink-3">Output</dt>
+            <dt className="text-ink-3">输出</dt>
             <dd className="text-right text-ink">{tokens(s.outputTokens)}</dd>
             <dt className="text-ink-3">Cache Hit</dt>
             <dd className={clsx("text-right", hit != null && hit < 50 ? "text-warn" : "text-ink")}>{pct(hit)}</dd>
@@ -238,7 +238,7 @@ function Tooltip({ tip }: { tip: Tip }) {
         )}
         {s.cost > 0 && (
           <>
-            <dt className="text-ink-3">Cost</dt>
+            <dt className="text-ink-3">花费</dt>
             <dd className="text-right text-ink">{cost(s.cost)}</dd>
           </>
         )}

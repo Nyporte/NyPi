@@ -27,7 +27,7 @@ function SteerBar({ process }: { process: string }) {
   const send = async () => {
     if (!text.trim() || busy) return;
     setBusy(true);
-    const r = await act({ action: "message", process, text: text.trim() }, { done: "Steer sent" });
+    const r = await act({ action: "message", process, text: text.trim() }, { done: "已发送引导" });
     setBusy(false);
     if (r.ok) setText("");
   };
@@ -37,7 +37,7 @@ function SteerBar({ process }: { process: string }) {
         <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-ink-3" />
         <input
           className="h-8 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-ink-3"
-          placeholder="Steer: tell it what to change…"
+          placeholder="引导：告诉它要改什么…"
           value={text}
           disabled={busy}
           onChange={(e) => setText(e.target.value)}
@@ -49,8 +49,8 @@ function SteerBar({ process }: { process: string }) {
           }}
         />
       </div>
-      <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="Stop it?" onConfirm={() => act({ action: "stop", process }, { done: "Stopped" })}>
-        Stop
+      <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="确认停止？" onConfirm={() => act({ action: "stop", process }, { done: "已停止" })}>
+        停止
       </TwoStepButton>
     </div>
   );
@@ -63,7 +63,7 @@ export function TaskView() {
 
 function TaskPage({ id }: { id: string }) {
   const { data, error, reload, set } = useApi<TaskDetail>(`/api/task/${encodeURIComponent(id)}`);
-  const back = useBackLink("/work", "Work");
+  const back = useBackLink("/work", "工作");
   const [tab, setTab] = useState("evidence");
   const [lit, setLit] = useState<string | null>(null);
   usePageStream(id ? `task=${encodeURIComponent(id)}` : null, (e) => {
@@ -78,10 +78,10 @@ function TaskPage({ id }: { id: string }) {
 
   if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={10} className="p-10" />;
   const tabs = [
-    ["evidence", "Report & Evidence"],
-    ...(data.plan ? [["plan", "Plan"]] : []),
-    ...(data.brief ? [["brief", "Brief"]] : []),
-    ...(data.findings ? [["findings", "Findings"]] : []),
+    ["evidence", "报告与证据"],
+    ...(data.plan ? [["plan", "计划"]] : []),
+    ...(data.brief ? [["brief", "简报"]] : []),
+    ...(data.findings ? [["findings", "发现"]] : []),
   ] as [string, string][];
   const refs = data.verifiedRefs ?? [];
   const unknown = data.unknownRefs ?? [];
@@ -110,27 +110,27 @@ function TaskPage({ id }: { id: string }) {
         {data.note && <Markdown className="mt-2 max-w-[64ch]" variant="ui" text={data.note.replace(/^(Blocked|Done|Failed):\s*/, "")} />}
         <div className="num mt-4 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-3">
           <span>{usageLine(data.usage)}</span>
-          {(data.rounds ?? 0) > 0 && <span>{data.rounds} sent back</span>}
-          {data.attempts > 1 && <span>{data.attempts} attempts</span>}
+          {(data.rounds ?? 0) > 0 && <span>退回 {data.rounds} 次</span>}
+          {data.attempts > 1 && <span>{data.attempts} 次尝试</span>}
           {data.parent && (
             <Link to={`/task/${encodeURIComponent(data.parent.id)}`} className="hover:text-ink">
-              Works for: {data.parent.goal}
+              服务于：{data.parent.goal}
             </Link>
           )}
           {data.activation && (
             <Link to={`/activation/${encodeURIComponent(data.activation)}`} className="inline-flex items-center gap-0.5 hover:text-ink">
-              Started by {data.activation}
+              由 {data.activation} 启动
               <ArrowUpRight className="h-3 w-3" />
             </Link>
           )}
           {data.goalId && (
             <Link to={`/work?tab=goals&goal=${encodeURIComponent(data.goalId)}`} className="hover:text-ink">
-              Goal {data.goalId}
+              目标 {data.goalId}
             </Link>
           )}
           <Link to={`/trace/${encodeURIComponent(data.id)}`} className="inline-flex items-center gap-0.5 hover:text-ink">
             <Waypoints className="h-3 w-3" />
-            Its trace
+            查看 Trace
           </Link>
         </div>
         {data.live && (
@@ -141,7 +141,7 @@ function TaskPage({ id }: { id: string }) {
         {data.prompt && <Brief text={data.prompt} />}
         {(refs.length > 0 || unknown.length > 0) && (
           <div className="mt-6 flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="mr-1 text-ink-3">It cites</span>
+            <span className="mr-1 text-ink-3">引用</span>
             {refs.map((r) => (
               <button key={r} type="button" onClick={() => setLit(r)} className="inline-flex items-center gap-1 rounded-sm bg-ok/10 px-1.5 py-0.5 font-mono text-2xs font-medium text-ok hover:bg-ok/20">
                 <CircleCheck className="h-3 w-3" />
@@ -149,7 +149,7 @@ function TaskPage({ id }: { id: string }) {
               </button>
             ))}
             {unknown.map((r) => (
-              <span key={r} className="inline-flex items-center gap-1 rounded-sm bg-warn/10 px-1.5 py-0.5 font-mono text-2xs font-medium text-warn" title="Matches no tool call of this task">
+              <span key={r} className="inline-flex items-center gap-1 rounded-sm bg-warn/10 px-1.5 py-0.5 font-mono text-2xs font-medium text-warn" title="未匹配本任务的任何工具调用">
                 <TriangleAlert className="h-3 w-3" />
                 {r}
               </span>
@@ -158,7 +158,7 @@ function TaskPage({ id }: { id: string }) {
         )}
 
         <section className="mt-8">
-          <div className="segmented mb-4" role="group" aria-label="What to read">
+          <div className="segmented mb-4" role="group" aria-label="阅读内容">
             {tabs.map(([tid, label]) => (
               <button key={tid} type="button" aria-pressed={tab === tid} onClick={() => setTab(tid)}>
                 {label}
@@ -185,13 +185,13 @@ function TaskPage({ id }: { id: string }) {
         {data.live && <RunningNow live={data.live} fallback={data.flight ?? null} />}
 
         <section className="mt-10">
-          <SectionTitle aside={<span className="num">{plural(data.steps.length, "step")}</span>}>Step by step</SectionTitle>
+          <SectionTitle aside={<span className="num">{plural(data.steps.length, "步")}</span>}>逐步过程</SectionTitle>
           <Story steps={data.steps} highlight={lit} />
         </section>
 
         {data.children.length > 0 && (
           <section className="mt-10">
-            <SectionTitle aside={<span className="num">{data.children.length}</span>}>Handed on</SectionTitle>
+            <SectionTitle aside={<span className="num">{data.children.length}</span>}>已转交</SectionTitle>
             <div className="flex flex-wrap gap-2">
               {data.children.map((c) => (
                 <Link key={c.id} to={`/task/${encodeURIComponent(c.id)}`} className="chip">
@@ -204,7 +204,7 @@ function TaskPage({ id }: { id: string }) {
         )}
         <div className="mt-8">
           <Button size="sm" variant="quiet" onClick={reload}>
-            Read it again
+            重新读取
           </Button>
         </div>
       </div>
@@ -220,11 +220,11 @@ function Brief({ text }: { text: string }) {
   const long = own.split("\n").length > 8 || own.length > 700;
   return (
     <div className="mt-8 rounded-lg bg-sunken px-5 py-4">
-      <p className="label mb-1">The brief it was given</p>
-      <p className={clsx("whitespace-pre-wrap font-serif text-md leading-[1.6] text-ink", long && !open && "line-clamp-[8]")}>{own}</p>
+      <p className="label mb-1">任务简报</p>
+      <p className={clsx("whitespace-pre-wrap text-md leading-[1.65] text-ink", long && !open && "line-clamp-[8]")}>{own}</p>
       {long && (
         <button type="button" className="mt-2 text-xs font-medium text-ink-3 hover:text-ink" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-          {open ? "Show less" : "Show the whole brief"}
+          {open ? "收起" : "展开完整简报"}
         </button>
       )}
     </div>
@@ -239,7 +239,7 @@ function RunningNow({ live, fallback }: { live: string; fallback: PlaneLive | nu
   if (!process) return null;
   return (
     <section className="mt-10">
-      <SectionTitle>Running now</SectionTitle>
+      <SectionTitle>正在运行</SectionTitle>
       <RunCard process={process} flight={flight ?? fallback} large />
     </section>
   );

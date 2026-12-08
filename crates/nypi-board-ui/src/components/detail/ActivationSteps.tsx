@@ -28,7 +28,7 @@ function Rail({ tone, children, at, last }: { tone: string; children: React.Reac
 
 export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps: ActivationStep[] }) {
   const drawn = useProgressive(steps.length);
-  if (!steps.length) return <p className="text-sm text-ink-3">No steps yet.</p>;
+  if (!steps.length) return <p className="text-sm text-ink-3">还没有步骤</p>;
   return (
     <ol>
       {steps.slice(0, drawn).map((step, i) => {
@@ -50,10 +50,10 @@ export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps:
                     {step.durationMs ? <span className="num">· {duration(step.durationMs)}</span> : null}
                     {step.usage && (
                       <span className="num">
-                        · {tokens(step.usage.inputTokens)} in · {tokens(step.usage.cacheReadTokens)} cached · {tokens(step.usage.outputTokens)} out · {cost(step.usage.cost)}
+                        · 输入 {tokens(step.usage.inputTokens)} · 缓存 {tokens(step.usage.cacheReadTokens)} · 输出 {tokens(step.usage.outputTokens)} · {cost(step.usage.cost)}
                       </span>
                     )}
-                    {step.stopped && <span className="tag tag-warn">Stopped</span>}
+                    {step.stopped && <span className="tag tag-warn">已停止</span>}
                   </div>
                 </div>
               </Rail>
@@ -82,11 +82,11 @@ export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps:
               <Rail key={i} tone="bg-warn" at={step.at} last={last}>
                 <p className="flex items-center gap-1.5 text-sm text-ink-2">
                   <Pause className="h-3.5 w-3.5 text-warn" />
-                  Suspended for{" "}
+                  执行 {step.stepCount} 步后为{" "}
                   <Link className="link" to={`/activation/${encodeURIComponent(step.by)}`}>
                     {step.by}
                   </Link>{" "}
-                  after {step.stepCount} steps
+                  挂起
                 </p>
               </Rail>
             );
@@ -95,7 +95,7 @@ export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps:
               <Rail key={i} tone="bg-ok" at={step.at} last={last}>
                 <p className="flex items-center gap-1.5 text-sm text-ink-2">
                   <Play className="h-3.5 w-3.5 text-ok" />
-                  Resumed
+                  已恢复
                 </p>
                 {step.delta && <p className="mt-1 whitespace-pre-wrap rounded-md bg-sunken px-3 py-2 text-xs text-ink-2">{step.delta}</p>}
               </Rail>
@@ -103,7 +103,7 @@ export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps:
           case "nudged":
             return (
               <Rail key={i} tone="bg-warn" at={step.at} last={last}>
-                <p className="text-sm font-medium text-warn">Nudged by the harness</p>
+                <p className="text-sm font-medium text-warn">Harness 提醒</p>
                 <p className="mt-0.5 text-sm text-ink-2">{step.text}</p>
               </Rail>
             );
@@ -111,17 +111,17 @@ export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps:
             return (
               <Rail key={i} tone="bg-accent" at={step.at} last={last}>
                 <p className="text-sm text-ink-2">
-                  Joined by <Link className="link" to={`/activation/${encodeURIComponent(step.activation)}`}>{step.activation}</Link>: {step.topic}
+                  并入 <Link className="link" to={`/activation/${encodeURIComponent(step.activation)}`}>{step.activation}</Link>：{step.topic}
                 </p>
               </Rail>
             );
           case "finished":
             return (
               <Rail key={i} tone="bg-ok" at={step.at} last>
-                <p className="text-sm font-medium text-ink">Finished</p>
+                <p className="text-sm font-medium text-ink">已结束</p>
                 {step.summary && <p className="mt-0.5 text-sm text-ink-2">{step.summary}</p>}
                 <p className="num mt-1 text-2xs text-ink-3">
-                  {tokens(step.tokens)} tokens · {cost(step.cost)}
+                  {tokens(step.tokens)} token · {cost(step.cost)}
                 </p>
               </Rail>
             );

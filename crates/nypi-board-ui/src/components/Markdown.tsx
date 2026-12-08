@@ -27,7 +27,7 @@ function Cite({ id }: { id: string }) {
     <button
       type="button"
       onClick={() => onCite?.(id)}
-      title={`Show the tool call ${id} cites`}
+      title={`查看 ${id} 引用的工具调用`}
       className="cite mx-[1px] inline-flex items-center rounded-sm bg-ink/[0.06] px-[5px] align-[0.08em] font-mono text-[0.72em] font-medium leading-[1.55] text-ink-2 no-underline transition-colors hover:bg-accent hover:on-fill focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
     >
       {id}

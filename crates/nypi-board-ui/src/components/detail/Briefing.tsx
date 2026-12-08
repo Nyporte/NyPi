@@ -37,7 +37,7 @@ function Item({ item }: { item: BriefingItemView }) {
           )}
           {item.path && (
             <Link to={`/brain?tab=vault&path=${encodeURIComponent(item.path)}`} className="link mt-2 inline-block text-xs">
-              Open in Vault
+              在 Vault 中打开
             </Link>
           )}
         </div>
@@ -47,7 +47,7 @@ function Item({ item }: { item: BriefingItemView }) {
 }
 
 export function BriefingPack({ items, tookMs }: { items: BriefingItemView[]; tookMs?: number }) {
-  if (!items.length) return <p className="text-sm text-ink-3">Nothing was put before it.</p>;
+  if (!items.length) return <p className="text-sm text-ink-3">没有预先准备的内容</p>;
   return (
     <div>
       <ul className="space-y-1.5">
@@ -55,7 +55,7 @@ export function BriefingPack({ items, tookMs }: { items: BriefingItemView[]; too
           <Item key={i} item={item} />
         ))}
       </ul>
-      {tookMs != null && <p className="num mt-2 text-2xs text-ink-3">Gathered in {tookMs} ms, from words and the Vault's index only.</p>}
+      {tookMs != null && <p className="num mt-2 text-2xs text-ink-3">用时 {tookMs} ms，仅依据关键词与 Vault 索引</p>}
     </div>
   );
 }

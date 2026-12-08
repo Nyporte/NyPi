@@ -19,20 +19,20 @@ const turn = (turnId: string, origin: string, parentTurnId: string | null = null
 
 describe("attachment chips", () => {
   it("names a report plainly, or by its task when there are several", () => {
-    expect(chipLabel(report())).toBe("Report");
+    expect(chipLabel(report())).toBe("报告");
     expect(chipLabel(report(), 2)).toBe("Compare the two release not…");
     expect(chipLabel(report("Short"), 3)).toBe("Short");
-    expect(chipLabel(report(""), 2)).toBe("Report");
+    expect(chipLabel(report(""), 2)).toBe("报告");
   });
   it("counts evidence by checks, else by changes, and warns on what is unchecked", () => {
-    expect(chipLabel(evidence({ verified: 1 }))).toBe("Evidence · 1 check");
-    expect(chipLabel(evidence({ verified: 4, changes: 2 }))).toBe("Evidence · 4 checks");
-    expect(chipLabel(evidence({ changes: 2 }))).toBe("Evidence · 2 changes");
-    expect(chipLabel(evidence())).toBe("Evidence");
+    expect(chipLabel(evidence({ verified: 1 }))).toBe("证据 · 1 次校验");
+    expect(chipLabel(evidence({ verified: 4, changes: 2 }))).toBe("证据 · 4 次校验");
+    expect(chipLabel(evidence({ changes: 2 }))).toBe("证据 · 2 处改动");
+    expect(chipLabel(evidence())).toBe("证据");
     expect(chipIcon(evidence({ verified: 3 }))).toBe("evidence");
     expect(chipIcon(evidence({ unknown: 1 }))).toBe("evidenceWarn");
     expect(chipIcon(evidence({ uncheckedChange: true }))).toBe("evidenceWarn");
-    expect(chipHint(evidence({ uncheckedChange: true }))).toBe("unchecked change");
+    expect(chipHint(evidence({ uncheckedChange: true }))).toBe("未校验的改动");
     expect(chipHint(evidence({ verified: 2 }))).toBeNull();
   });
   it("names a vault note by its file and an artifact by its label", () => {
@@ -44,10 +44,10 @@ describe("attachment chips", () => {
     expect(chipIcon({ kind: "artifact", artifactKind: "file", label: "", target: "x" })).toBe("file");
   });
   it("counts lookups with a quiet hint when some went wrong", () => {
-    expect(chipLabel(lookups())).toBe("3 lookups");
-    expect(chipLabel({ kind: "lookups", count: 1, tools: [], errors: 0, timedOut: 0 })).toBe("1 lookup");
+    expect(chipLabel(lookups())).toBe("3 次查询");
+    expect(chipLabel({ kind: "lookups", count: 1, tools: [], errors: 0, timedOut: 0 })).toBe("1 次查询");
     expect(chipHint(lookups())).toBeNull();
-    expect(chipHint(lookups(1, 2))).toBe("1 failed, 2 timed out");
+    expect(chipHint(lookups(1, 2))).toBe("1 次失败，2 次超时");
   });
   it("opens only plain web links outside the board", () => {
     expect(opensOutside({ kind: "artifact", artifactKind: "url", label: "", target: "https://api.example.com/x" })).toBe(true);

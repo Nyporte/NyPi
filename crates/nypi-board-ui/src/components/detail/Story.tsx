@@ -18,7 +18,7 @@ export const Story = memo(function Story({ steps, highlight }: { steps: StorySte
   const refs = useMemo(() => stepRefs(steps), [steps]);
   // Hundreds of steps are drawn a part at a time; the one a link points at, at once.
   const drawn = useProgressive(steps.length, highlight ? refs.indexOf(highlight) : 0);
-  if (!steps.length) return <p className="text-sm text-ink-3">No steps yet.</p>;
+  if (!steps.length) return <p className="text-sm text-ink-3">还没有步骤</p>;
   return (
     <ol className="relative">
       {steps.slice(0, drawn).map((step, i) => (
@@ -38,7 +38,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
       tone = "bg-accent";
       body = (
         <div>
-          <p className="label mb-1">Asked by {step.from || "the user"}</p>
+          <p className="label mb-1">{step.from || "你"} 的请求</p>
           <p className="whitespace-pre-wrap text-md text-ink">{step.text}</p>
         </div>
       );
@@ -77,7 +77,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
       tone = "bg-spark";
       body = (
         <div>
-          <p className="label mb-1">Steer</p>
+          <p className="label mb-1">引导</p>
           <p className="text-sm text-ink">{step.text}</p>
         </div>
       );
@@ -87,7 +87,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
       body = (
         <div className="rounded-md border bg-principal/[0.035] px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-medium text-ink">{step.accepted ? "Accepted by the Principal" : "Sent back by the Principal"}</span>
+            <span className="text-sm font-medium text-ink">{step.accepted ? "Principal 已通过" : "Principal 已退回"}</span>
             <Link to={`/activation/${encodeURIComponent(step.activation)}`} className="inline-flex items-center gap-0.5 text-2xs text-ink-3 hover:text-ink">
               {step.activation}
               <ArrowUpRight className="h-3 w-3" />
@@ -110,7 +110,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
       tone = "bg-worker";
       body = (
         <Link to={`/task/${encodeURIComponent(step.task.id)}`} className="flex items-center gap-2 rounded-md border bg-raised px-3 py-2 text-sm hover:bg-sunken">
-          <span className="text-ink-3">Handed to</span>
+          <span className="text-ink-3">转交给</span>
           <span className="truncate font-medium text-ink">{step.task.goal}</span>
           <span className="flex-1" />
           <StatusTag status={step.state} />
@@ -122,7 +122,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
       body = (
         <div>
           <div className="flex items-center gap-2">
-            <span className="text-sm font-medium text-ink">Ended</span>
+            <span className="text-sm font-medium text-ink">结束</span>
             <StatusTag status={step.status} />
           </div>
           {step.text && <p className="mt-1 text-sm text-ink-2">{step.text}</p>}

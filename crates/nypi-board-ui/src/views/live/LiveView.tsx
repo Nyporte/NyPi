@@ -199,7 +199,7 @@ export function LiveView() {
     if (!el) {
       pinned.current = true;
       toBottom();
-      toast(false, "That message is older than the conversation shown here; it is in Traces.");
+      toast(false, "这条消息早于当前显示的对话，可在 Trace 中查看。");
       return;
     }
     pinned.current = false;
@@ -269,7 +269,7 @@ export function LiveView() {
                   className="in-up pointer-events-auto inline-flex items-center gap-1.5 rounded-full border bg-raised px-3.5 py-1.5 text-xs font-medium text-ink shadow-lift hover:bg-sunken"
                 >
                   {streaming ? <span className="dot breathe bg-chat text-chat" /> : <ArrowDown className="h-3.5 w-3.5" />}
-                  {streaming ? "Lucia is writing" : "Jump to latest"}
+                  {streaming ? "Lucia 正在输入" : "回到最新"}
                 </button>
               )}
           </div>
@@ -288,10 +288,10 @@ export function LiveView() {
           {chat === null ? (
             conn === "down" ? (
               <div className="mt-auto">
-                <ErrorNote error="The board is not answering. It is tried again by itself; the conversation shows as soon as it answers." onRetry={() => window.location.reload()} />
+                <ErrorNote error="Board 暂无响应，正在自动重连；恢复后即显示对话。" onRetry={() => window.location.reload()} />
               </div>
             ) : (
-              <div className="mt-auto space-y-8" aria-busy="true" aria-label="Loading the conversation">
+              <div className="mt-auto space-y-8" aria-busy="true" aria-label="正在加载对话">
                 <Skeleton lines={2} className="ml-auto w-1/2" />
                 <Skeleton lines={4} />
               </div>
@@ -302,7 +302,7 @@ export function LiveView() {
             // Spaced by a gap, not space-y: its sibling selector made every turn drawn above the
             // others (older turns filling in) restyle all of them, some 25 ms each time.
             <div className="mt-auto flex flex-col gap-9">
-              {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">Older turns are in Traces.</p>}
+              {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
               <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} />
               <Tail pending={pending} />
             </div>
