@@ -492,7 +492,9 @@ model unless you name one), without doing anything twice; you are told when that
 ```
 
 `runner` is `agy`, the name of an agent under `tasks.acpAgents`, `native` (NyPi's own loop, on `model`), or `auto` (what
-`tasks.defaultRunner` says). `acpModel` is the agent's own model, as the agent names it; `model` is always NyPi's.
+`tasks.defaultRunner` says). `acpModel` is the agent's own model, as the agent names it (for agy either
+`gemini-4-neon`, with `thinking` setting its level, or an id `agy models` prints, such as `gemini-4-neon-xhigh`, whose
+level stands); `model` is always NyPi's. The Principal never takes a coding agent's `tasks.agy.model`.
 After a failure the agent is left alone for `fallbackCooldownSeconds`, longer after each failure in a row, up to an
 hour. With `fallbackToNative` off, what the agent fails at fails, and you are told. The board's Settings page has the
 runner and the fallback on its Planning card; a change applies from the next planning step, with no restart. The first
@@ -651,7 +653,9 @@ runs on NyPi's own worker; so does everything when the agent cannot start or sig
       "passEnv": [],
       "fallbackToNative": true,
       "startupTimeoutSeconds": 30,
-      "mcpTransport": "http"
+      "mcpTransport": "http",
+      "model": null,
+      "thinking": null
     },
     "acpAgents": {
       "other": { "binary": "/path/to/agent", "args": ["--acp"], "mcpTransport": "stdio" }
@@ -668,8 +672,13 @@ runs on NyPi's own worker; so does everything when the agent cannot start or sig
 
 `defaultRunner` is `native` (NyPi's own worker) or an agent's name. Any agent under `acpAgents` can be chosen by name.
 `passEnv` lets environment variables through that look like secrets (NyPi's own API keys never pass). A flag that
-approves everything (`--dangerously-skip-permissions`, `--yolo`) is never passed. Like approvals, `tasks.agy` and
-`tasks.acpAgents` are read from your own settings only.
+approves everything (`--dangerously-skip-permissions`, `--yolo`) is never passed. `model` and `thinking` set each
+task's session: `model` as the agent names it (`gemini-4-neon`, or a whole id such as `gemini-4-neon-xhigh`, whose
+level then stands), `thinking` from `low` to `max`, the nearest the agent offers; without them the agent chooses
+(agy starts at `gemini-4-neon-high`). What the agent does not offer is a warning, and the task runs on what it chose.
+They are your hub's settings for that agent wherever it runs. A session the agent fails to open for a moment is asked
+for again, twice at most, within `startupTimeoutSeconds`. Like approvals, `tasks.agy` and `tasks.acpAgents` are read
+from your own settings only.
 
 ```bash
 nypi acp list

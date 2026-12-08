@@ -38,6 +38,10 @@ impl Runtime {
         let local = self.settings.tasks.acp_agent(name).cloned();
         let startup =
             std::time::Duration::from_secs(local.as_ref().map_or(30, |profile| profile.startup_timeout_seconds).max(1));
+        // The hub speaks the session wherever the agent runs, so the model and the level it sets are
+        // the hub's settings' for the agent of that name.
+        let wants = local.as_ref().map(|profile| crate::acp_worker::SessionWants::for_task(name, profile));
+        let wants = wants.unwrap_or_default();
         // The tests' connection, in memory: no node and no fabric.
         if let Some(connector) = self.made_from.acp.clone() {
             let cwd = self.folder_at(focus.as_ref());
@@ -48,7 +52,7 @@ impl Runtime {
                 env_clear: Vec::new(),
                 cwd,
             };
-            return Ok(self.install_acp(name, launch, connector, startup, None, None, None, None));
+            return Ok(self.install_acp(name, launch, connector, startup, None, None, None, None, wants));
         }
         let crate::place::HarnessSite { node, folder, target } = self.place.node_for(focus.as_ref())?;
         // How the agent reaches the fabric is its device's to say (decision D111): a harness on
@@ -86,7 +90,7 @@ impl Runtime {
             cwd: std::path::PathBuf::from(folder),
         };
         let worker =
-            self.install_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note, session);
+            self.install_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note, session, wants);
         Ok(worker)
     }
 
@@ -101,6 +105,7 @@ impl Runtime {
         fabric: Option<(String, crate::fabric::FabricCallLog)>,
         fabric_note: Option<String>,
         fabric_session: Option<Arc<crate::fabric::FabricSession>>,
+        wants: crate::acp_worker::SessionWants,
     ) -> Arc<crate::acp_worker::AcpWorker> {
         let (fabric_server_name, fabric_log) = match fabric {
             Some((server, log)) => (Some(server), Some(log)),
@@ -120,6 +125,7 @@ impl Runtime {
             fabric_log,
             fabric_note,
             fabric_session,
+            wants,
         }));
         self.driver = Driver::Acp(worker.clone());
         self.settings.compaction.enabled = false;

@@ -210,6 +210,7 @@ impl Runner {
             self.note(json!({ "acpSession": {
                 "agent": plan.agent, "model": session.reference(), "activation": activation.id,
                 "traceId": activation.trace_id, "openedMs": u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "retried": session.retried,
             }}));
             for unmet in &session.unmet {
                 if self.unmet_said.insert(unmet.clone()) {

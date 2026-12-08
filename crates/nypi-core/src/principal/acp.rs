@@ -28,7 +28,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::lockdown::{Lockdown, permission_answer};
 use crate::acp::{AcpClient, AcpConnection, AcpConnector, AcpLaunch, Incoming};
-use crate::acp_worker::{AcpTurn, PROTOCOL_VERSION, Translate, chunk_text, usage_of};
+use crate::acp_worker::{
+    AcpTurn, PROTOCOL_VERSION, SessionWants, Translate, chunk_text, configure, new_session, usage_of,
+};
 
 /// How long a stopped prompt may take to end before its session is given up.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
@@ -46,10 +48,24 @@ pub(super) struct Plan {
     pub(super) agent: String,
     pub(super) startup: Duration,
     pub(super) transport: FabricTransport,
-    /// The agent's own model; what it chooses without one.
+    /// The agent's own model (`principal.acpModel`); what it chooses without one.
     pub(super) model: Option<String>,
+    /// The Principal's slot's level (`principal.thinking`), set as far as the agent offers levels.
     pub(super) thinking: ThinkingLevel,
     pub(super) tools: Vec<ToolDefinition>,
+}
+
+impl Plan {
+    fn wants(&self) -> SessionWants {
+        SessionWants {
+            model: self.model.clone(),
+            model_setting: "principal.acpModel".into(),
+            thinking: Some(self.thinking),
+            thinking_setting: "principal.thinking".into(),
+            thinking_by_default: true,
+            unreadable: Vec::new(),
+        }
+    }
 }
 
 /// The connection to a real agent: started by this computer's node as a task's is (the agent's
@@ -416,6 +432,8 @@ pub(super) struct AcpSession {
     pub(super) fresh: bool,
     /// What the settings asked of the session and the agent does not offer.
     pub(super) unmet: Vec<String>,
+    /// How many times `session/new` failed for a moment before it opened.
+    pub(super) retried: usize,
 }
 
 impl Drop for AcpSession {
@@ -437,11 +455,11 @@ impl AcpSession {
         let server = format!("nypi_{}", nypi_node::fabric_mcp::nonce(8));
         let relay = std::env::current_exe().ok();
         let config = bridge.endpoint.mcp_server(&server, plan.transport, relay.as_deref()).to_value();
-        let answer = daemon
-            .client
-            .request("session/new", json!({ "cwd": daemon.cwd.path().display().to_string(), "mcpServers": [config] }))
+        let params = json!({ "cwd": daemon.cwd.path().display().to_string(), "mcpServers": [config] });
+        let opened = new_session(&daemon.client, params)
             .await
             .map_err(|error| format!("{} could not open a session: {error}", plan.agent))?;
+        let answer = opened.answer;
         let id = answer["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -451,11 +469,10 @@ impl AcpSession {
         let entry = Entry { lockdown: Lockdown::new(&server, names), turn: None, violation: None };
         daemon.sessions.0.lock().unwrap().insert(id.clone(), entry);
         // Made before anything else is asked of it, so it is closed however that goes.
-        let model = answer["models"]["currentModelId"].as_str().unwrap_or(&plan.agent).to_string();
         let mut session = AcpSession {
             daemon,
             id,
-            model,
+            model: plan.agent.clone(),
             server,
             bridge,
             scrubber,
@@ -463,48 +480,11 @@ impl AcpSession {
             unsent: None,
             fresh: true,
             unmet: Vec::new(),
+            retried: opened.passed.len(),
         };
-        session.configure(&answer["configOptions"], plan).await;
+        let configured = configure(&session.daemon.client, &session.id, &plan.agent, &answer, &plan.wants()).await;
+        (session.model, session.unmet) = (configured.model, configured.unmet);
         Ok(session)
-    }
-
-    /// Set the model and the thinking level the settings name, as far as the agent offers them.
-    async fn configure(&mut self, options: &Value, plan: &Plan) {
-        let of = |category: &str| {
-            options.as_array().into_iter().flatten().find(|option| option["category"] == category).cloned()
-        };
-        let model = of("model");
-        let current = model.as_ref().and_then(|option| option["currentValue"].as_str()).map(str::to_string);
-        if let Some(current) = current.as_ref().filter(|_| self.model == plan.agent) {
-            self.model = current.clone();
-        }
-        if let Some(wanted) = plan.model.as_deref().map(str::trim).filter(|wanted| !wanted.is_empty())
-            && wanted != current.as_deref().unwrap_or(&self.model)
-        {
-            let offered = model.filter(|option| offered(option).iter().any(|value| value == wanted));
-            match offered {
-                Some(option) => match self.set(&option, wanted).await {
-                    Ok(()) => self.model = wanted.to_string(),
-                    Err(error) => self.unmet.push(format!("principal.acpModel {wanted}: {error}")),
-                },
-                None => self.unmet.push(format!(
-                    "principal.acpModel: {} offers no model {wanted}; it runs on {}",
-                    plan.agent, self.model
-                )),
-            }
-        }
-        if let Some(option) = of("thought_level")
-            && let Some(level) = nearest_level(plan.thinking, &offered(&option))
-            && option["currentValue"] != level.as_str()
-            && let Err(error) = self.set(&option, &level).await
-        {
-            self.unmet.push(format!("principal.thinking {level}: {error}"));
-        }
-    }
-
-    async fn set(&self, option: &Value, value: &str) -> Result<(), String> {
-        let params = json!({ "sessionId": self.id, "configId": option["id"], "value": value });
-        self.daemon.client.request("session/set_config_option", params).await.map(|_| ())
     }
 
     pub(super) fn agent(&self) -> &str {
@@ -778,29 +758,6 @@ async fn until(at: Option<Instant>) {
     }
 }
 
-/// The values a session's option offers, whether the agent lists them flat or in groups.
-fn offered(option: &Value) -> Vec<String> {
-    let mut values = Vec::new();
-    for choice in option["options"].as_array().into_iter().flatten() {
-        match choice["value"].as_str() {
-            Some(value) => values.push(value.to_string()),
-            None => values.extend(offered(choice)),
-        }
-    }
-    values
-}
-
-/// The offered level nearest to `wanted`: the highest not above it, else the lowest there is.
-fn nearest_level(wanted: ThinkingLevel, offered: &[String]) -> Option<String> {
-    let rank =
-        |level: &str| ["off", "minimal", "low", "medium", "high", "xhigh", "max"].iter().position(|l| *l == level);
-    let wanted = rank(wanted.as_str())?;
-    let mut known: Vec<(usize, &String)> = offered.iter().filter_map(|level| Some((rank(level)?, level))).collect();
-    known.sort_by_key(|(rank, _)| *rank);
-    let at_most = known.iter().rev().find(|(rank, _)| *rank <= wanted);
-    at_most.or(known.first()).map(|(_, level)| (*level).clone())
-}
-
 /// Make a transcript an ACP agent wrote one that NyPi's own loop can go on from: its replies that
 /// failed or were stopped, its reasoning (another model's), and what is left empty by that are
 /// taken out; every call stays with its result. NyPi's own replies are left as they are.
@@ -822,26 +779,6 @@ pub(super) fn readable_by_native(messages: &mut Vec<Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_nearest_thinking_level_offered_is_chosen() {
-        let offered: Vec<String> = ["low", "medium", "high", "xhigh"].map(String::from).into();
-        let nearest = |level| nearest_level(level, &offered).unwrap();
-        assert_eq!(nearest(ThinkingLevel::Off), "low");
-        assert_eq!(nearest(ThinkingLevel::Minimal), "low");
-        assert_eq!(nearest(ThinkingLevel::High), "high");
-        assert_eq!(nearest_level(ThinkingLevel::Max, &offered).unwrap(), "xhigh");
-        assert_eq!(nearest_level(ThinkingLevel::High, &["fast".into()]), None, "none it knows");
-    }
-
-    #[test]
-    fn offered_values_are_read_flat_or_in_groups() {
-        let flat = json!({ "options": [{ "value": "a" }, { "value": "b" }] });
-        let grouped = json!({ "options": [{ "group": "g", "options": [{ "value": "a" }] }, { "value": "b" }] });
-        assert_eq!(offered(&flat), ["a", "b"]);
-        assert_eq!(offered(&grouped), ["a", "b"]);
-        assert!(offered(&json!({})).is_empty());
-    }
 
     #[test]
     fn a_transcript_handed_over_keeps_calls_and_drops_what_failed_or_is_empty() {

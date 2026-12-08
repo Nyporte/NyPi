@@ -495,6 +495,11 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **任务页与分区**：任务页的 SteerBar 去掉，唯一的运行卡片紧贴页头；发件箱移到 `Health`，Specialists 移到 `Settings`；`Evidence` 中的 `report.md` 以完整 Markdown 显示并在其中标出 `[tN]`。
 - **页面内部**：`useApi` 直接给出 `stale`（保留的旧答案属于之前的地址、新答案还在路上），各列表不再各自记录；Trace 与原始事件的搜索框共用一个防抖写入地址的 hook（`useDebouncedParam`）；列表滚动位置按列表与筛选保存在本标签页的会话存储中（`lib/scroll.ts`）；“何时收到、何时结束”的飞行记录归 store 所有（`FlightTimes`），重置 store 即清空。
 
+### 2ae. ACP 会话的模型、思考级别与开启重试（D139）
+- **任务也能指定模型**：编码代理的配置（`tasks.agy`、`tasks.acpAgents.<名称>`）新增 `model` 与 `thinking`，只取自用户自己的设置（随整个代理配置属于 `USER_ONLY_SETTINGS`，受信项目与远端设备都不能设置）；未设置时沿用代理自己的选择。`Principal` 只读自己的 `principal.acpModel` 与 `principal.thinking`，不读任务的配置。
+- **一处设置，两种写法都认**（`acp_worker/session.rs`，任务与 `Principal` 共用）：模型若在代理 `configOptions` 的 `model` 选项中（如 `gemini-4-neon`），用 `session/set_config_option` 设置，再按最接近的级别设 `thought_level`（如 `xhigh`）；若只在 `models.availableModels` 中（如 `agy models` 列出的 `gemini-4-neon-xhigh`），用 `session/set_model` 整体设置，ID 末尾已带的级别优先，不被思考设置改回。会话名称取设置之后的实际状态（`gemini-4-neon` 加 `xhigh` 显示为 `gemini-4-neon-xhigh`），看板与日志不再显示开启时的 `-high`。代理不提供的选项只发一条警告，不中断任务（任务在运行开始时告知一次，`Principal` 每进程一次）。
+- **`session/new` 短暂失败自动重试**：代理仍在运行且错误可能是暂时的（如 agy 新建数据库时被其他程序抢占导致的 `Failed to start Antigravity conversation`），最多共发送三次，间隔 250 ms、500 ms，全部计入启动超时；请求本身有误（`-32600`/`-32601`/`-32602`）、需要登录（`-32000` 或提及登录）或代理已退出时不重试。重试经过记入审计（`acpSessionRetried`）与 `Principal` 的 `acpSession` 记录（`retried`），不再因此回退到原生循环并进入冷却。
+
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。
 - **离线故障沙盒基准评测（`nypi eval`）**：在临时隔离目录与本地 `FaultServer` 上运行 16 道故障与协作考题（12 道执行阻碍题 + 4 道三层配合题：模糊目标预探、未验证修改拦截、并行检查汇总、快速查询留存 `Chat`），支持单层 Worker 与 `--three-planes` 三层全链路模式，不听模型自报状态，只按磁盘与服务端真实结果打分。

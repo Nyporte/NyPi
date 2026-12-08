@@ -139,7 +139,21 @@ pub enum Incoming {
     },
 }
 
-type Waiting = Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
+/// Why a request got no result: the agent's JSON-RPC error, with its code, or the end of the
+/// connection, which has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestError {
+    pub code: Option<i64>,
+    pub message: String,
+}
+
+impl RequestError {
+    fn ended(message: String) -> RequestError {
+        RequestError { code: None, message }
+    }
+}
+
+type Waiting = Mutex<HashMap<u64, oneshot::Sender<Result<Value, RequestError>>>>;
 
 /// What the client and its reader share.
 struct Shared {
@@ -222,7 +236,7 @@ impl AcpClient {
             reader.closed.store(true, Ordering::SeqCst);
             let waiting = std::mem::take(&mut *reader.waiting.lock().unwrap());
             for (_, sender) in waiting {
-                let _ = sender.send(Err(why.clone()));
+                let _ = sender.send(Err(RequestError::ended(why.clone())));
             }
             reader.let_go();
         });
@@ -231,6 +245,11 @@ impl AcpClient {
 
     /// Send a request and wait for its result, or for the error it got.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_code(method, params).await.map_err(|error| error.message)
+    }
+
+    /// The same, keeping the error's JSON-RPC code: what tells a refusal from a passing failure.
+    pub async fn request_with_code(&self, method: &str, params: Value) -> Result<Value, RequestError> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (sender, answer) = oneshot::channel();
         self.shared.waiting.lock().unwrap().insert(id, sender);
@@ -238,9 +257,9 @@ impl AcpClient {
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
         // Checked after the request is listed: a connection that ends from here on answers it.
         if self.shared.closed.load(Ordering::SeqCst) || self.out.send(line).is_err() {
-            return Err(self.shared.ended());
+            return Err(RequestError::ended(self.shared.ended()));
         }
-        answer.await.unwrap_or_else(|_| Err(self.shared.ended()))
+        answer.await.unwrap_or_else(|_| Err(RequestError::ended(self.shared.ended())))
     }
 
     /// Send a request whose answer nobody needs (`session/close` of a session let go).
@@ -291,11 +310,14 @@ fn dispatch(message: Value, waiting: &Waiting, take: &mut impl FnMut(Incoming)) 
             let Some(id) = id.as_u64() else { return };
             let Some(sender) = waiting.lock().unwrap().remove(&id) else { return };
             let answer = match (message.get("result"), message.get("error")) {
-                (_, Some(error)) => Err(error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| error.to_string())),
+                (_, Some(error)) => Err(RequestError {
+                    code: error.get("code").and_then(Value::as_i64),
+                    message: error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| error.to_string()),
+                }),
                 (Some(result), None) => Ok(result.clone()),
                 (None, None) => Ok(Value::Null),
             };

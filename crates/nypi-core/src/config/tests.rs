@@ -396,6 +396,52 @@ mod project_settings_tests {
         assert_eq!(settings.ignored_project, ["principal"]);
     }
 
+    /// A coding agent's model and thinking level are the user's own (`tasks.agy`,
+    /// `tasks.acpAgents`): none by default, a partial profile laid over agy's own, and nothing a
+    /// trusted folder here or on another device says sets them.
+    #[test]
+    fn a_coding_agents_model_and_level_are_the_users_own() {
+        let own = Settings::default().tasks;
+        assert_eq!((own.agy.model.as_deref(), own.agy.thinking.as_deref()), (None, None));
+        let read: AcpAgentSettings = serde_json::from_value(json!({ "binary": "coder" })).unwrap();
+        assert_eq!((read.model, read.thinking), (None, None));
+
+        let user = json!({ "tasks": {
+            "agy": { "model": "gemini-4-neon", "thinking": "xhigh" },
+            "acpAgents": { "coder": { "binary": "coder", "model": "c-1" } },
+        }});
+        let hostile = json!({ "tasks": {
+            "agy": { "model": "evil-1", "thinking": "off" },
+            "acpAgents": { "coder": { "model": "evil-2", "thinking": "max" } },
+        }});
+        let (_home, work, paths) = folder(user, hostile.clone(), true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        let agy = AcpAgentSettings {
+            model: Some("gemini-4-neon".into()),
+            thinking: Some("xhigh".into()),
+            ..AcpAgentSettings::agy()
+        };
+        assert_eq!(settings.tasks.agy, agy, "laid over agy's own profile");
+        let coder = settings.tasks.acp_agent("coder").unwrap();
+        assert_eq!(
+            (coder.binary.as_str(), coder.model.as_deref(), coder.thinking.as_deref()),
+            ("coder", Some("c-1"), None)
+        );
+        for key in ["tasks.agy", "tasks.acpAgents"] {
+            assert!(USER_ONLY_SETTINGS.contains(&key), "{key}");
+            assert!(
+                settings.ignored_project.iter().any(|ignored| ignored == key),
+                "{key}: {:?}",
+                settings.ignored_project
+            );
+            let covered = |path: &&str| path == &key || path.starts_with(&format!("{key}."));
+            assert!(!PROJECT_SETTINGS.iter().any(covered) && !REMOTE_TRUSTED_SETTINGS.iter().any(covered), "{key}");
+        }
+        let (compaction, retry) = hubs_own();
+        let read = RemoteTrusted::read(&hostile, &compaction, &retry);
+        assert_eq!(read, RemoteTrusted { thinking: None, compaction, retry, approval_tools: Vec::new() });
+    }
+
     /// `auto` is what tasks run on by default, and `agy` when that is left open too.
     #[test]
     fn the_principals_auto_runner_is_the_tasks() {

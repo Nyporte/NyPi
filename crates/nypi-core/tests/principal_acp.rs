@@ -39,6 +39,8 @@ struct Log {
     cancelled: Vec<String>,
     closed: Vec<String>,
     configured: Vec<Value>,
+    /// The `modelId`s `session/set_model` was sent.
+    models_set: Vec<String>,
     answers: Vec<Value>,
 }
 
@@ -48,6 +50,10 @@ struct Agent {
     plays: Arc<dyn Fn(Prompt) -> BoxFuture<'static, Ends> + Send + Sync>,
     /// `session/new` is refused while this is set.
     signed_out: Arc<AtomicBool>,
+    /// How many `session/new` fail for a moment before one opens, as agy's do now and then.
+    passing_failures: Arc<AtomicUsize>,
+    /// Its model list (`models` of `session/new`), when it has one besides its options.
+    models: Arc<Mutex<Option<Value>>>,
     /// What each connection says; null is the end of its program.
     connections: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
     /// The program ends once it has answered this many prompts.
@@ -161,6 +167,8 @@ impl Agent {
             log: Arc::default(),
             plays: Arc::new(move |prompt| Box::pin(plays(prompt))),
             signed_out: Arc::default(),
+            passing_failures: Arc::default(),
+            models: Arc::default(),
             connections: Arc::default(),
             ends_after: None,
         }
@@ -215,11 +223,20 @@ impl Agent {
                         out.send(json!({ "jsonrpc": "2.0", "id": id, "error": error })).unwrap();
                         continue;
                     }
+                    let failing = self
+                        .passing_failures
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+                    if failing.is_ok() {
+                        let error = json!({ "code": -32603, "message": "Failed to start Antigravity conversation" });
+                        out.send(json!({ "jsonrpc": "2.0", "id": id, "error": error })).unwrap();
+                        continue;
+                    }
                     let name = format!("s{n}");
+                    let models = self.models.lock().unwrap().clone();
                     sessions.insert(name.clone(), (params["mcpServers"][0].clone(), CancellationToken::new()));
                     answer(json!({
                         "sessionId": name,
-                        "models": { "currentModelId": "played-pro" },
+                        "models": models.unwrap_or_else(|| json!({ "currentModelId": "played-pro" })),
                         "configOptions": [
                             { "id": "model", "category": "model", "currentValue": "played-pro",
                               "options": [{ "value": "played-pro" }, { "value": "played-flash" }] },
@@ -230,6 +247,10 @@ impl Agent {
                 }
                 Some("session/set_config_option") => {
                     self.log.lock().unwrap().configured.push(params.clone());
+                    answer(json!({}));
+                }
+                Some("session/set_model") => {
+                    self.log.lock().unwrap().models_set.push(params["modelId"].as_str().unwrap().to_string());
                     answer(json!({}));
                 }
                 Some("session/prompt") => {
@@ -528,6 +549,48 @@ async fn an_activation_runs_on_the_agent_through_the_principals_tools() {
         assert!(log.cancelled.is_empty());
     });
     assert!(planes.runner().starts_with("agy, no failure") && planes.runner().contains("agy/played-flash"));
+}
+
+/// The model may be named as the agent's list names it, its level with it (agy's
+/// `gemini-4-neon-xhigh`): it is set with `session/set_model`, and the thinking setting does not
+/// undo that level. Named as the options name it, the level is set beside it, and the activation
+/// is named by the pair as the list names it. A `session/new` that failed for a moment is asked
+/// for again: nothing falls back and nobody is told.
+#[tokio::test]
+async fn the_model_is_set_as_either_list_names_it_and_a_passing_failure_is_asked_again() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("the agent's way")).await;
+        Ok("end_turn")
+    });
+    let listed = ["played-pro-medium", "played-pro-high", "played-flash-high"];
+    let available: Vec<Value> = listed.iter().map(|id| json!({ "modelId": id, "name": id })).collect();
+    *agent.models.lock().unwrap() =
+        Some(json!({ "currentModelId": "played-pro-medium", "availableModels": available }));
+    agent.passing_failures.store(1, Ordering::SeqCst);
+    let native = never();
+    let planes = Planes::start(Some(&agent), &native, json!({ "acpModel": "played-pro-high", "thinking": "low" }));
+    let id = planes.asks("first");
+    let decision = planes.decided(&id).await;
+    assert_eq!(
+        (decision.disposition.as_str(), decision.model.as_str()),
+        ("noted_only: the agent's way", "agy/played-pro-high")
+    );
+    agent.log(|log| {
+        assert_eq!(log.opened, 2, "asked again once");
+        assert_eq!(log.models_set, ["played-pro-high"]);
+        assert!(log.configured.is_empty(), "the level its id names stands: {:?}", log.configured);
+    });
+
+    write_settings(planes.home.path(), &json!({ "acpModel": "played-flash", "thinking": "xhigh" }));
+    let id = planes.asks("second");
+    assert_eq!(planes.decided(&id).await.model, "agy/played-flash-high", "not the played-pro-medium it opened on");
+    agent.log(|log| {
+        let set: Vec<_> = log.configured.iter().map(|set| (set["configId"].clone(), set["value"].clone())).collect();
+        assert_eq!(set, [(json!("model"), json!("played-flash")), (json!("effort"), json!("high"))]);
+    });
+    assert!(native.requests().is_empty());
+    assert!(planes.alerts(AlertLevel::Warning).is_empty(), "{:?}", planes.alerts(AlertLevel::Warning));
+    assert!(planes.runner().starts_with("agy, no failure"), "{}", planes.runner());
 }
 
 /// One program serves every activation, each in a session of its own.

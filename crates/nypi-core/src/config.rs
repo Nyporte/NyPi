@@ -551,6 +551,14 @@ pub struct AcpAgentSettings {
     /// How the agent reaches NyPi's Fabric MCP server (decision D110): `stdio`, which every ACP
     /// agent supports, or `http`, which agy does without a relay process.
     pub mcp_transport: nypi_node::proto::FabricTransport,
+    /// The model a task's session is set to, by the agent's own id: a value of its `model` option
+    /// (`gemini-4-neon`) or an id of its model list (`gemini-4-neon-xhigh`, which carries its
+    /// level). What the agent chooses itself without one. The tasks' alone: the Principal's is
+    /// `principal.acpModel`.
+    pub model: Option<String>,
+    /// The thinking level a task's session is set to (`low` to `max`), the nearest the agent offers;
+    /// its own without one, and not changed when `model` names a level.
+    pub thinking: Option<String>,
 }
 
 impl Default for AcpAgentSettings {
@@ -568,6 +576,8 @@ impl Default for AcpAgentSettings {
             fallback_to_native: true,
             startup_timeout_seconds: 30,
             mcp_transport: nypi_node::proto::FabricTransport::Stdio,
+            model: None,
+            thinking: None,
         }
     }
 }

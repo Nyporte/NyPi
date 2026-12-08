@@ -57,6 +57,10 @@ struct Cancel {
 #[derive(Default)]
 struct Log {
     sessions: usize,
+    /// `session/new` requests, failed ones included.
+    new_asked: usize,
+    /// `session/set_config_option` and `session/set_model`, as (what, value).
+    set: Vec<(String, String)>,
     prompts: Vec<String>,
     answers: Vec<Value>,
     cancels: usize,
@@ -69,6 +73,10 @@ struct Agent {
     log: Arc<Mutex<Log>>,
     /// Held by every connection that is up, as a node's session is.
     held: Arc<()>,
+    /// What `session/new` answers besides the id; the played model alone without it.
+    session: Arc<Mutex<Option<Value>>>,
+    /// How many `session/new` fail for a moment before one opens.
+    passing_failures: Arc<AtomicUsize>,
 }
 
 impl Agent {
@@ -110,12 +118,42 @@ impl Agent {
                     let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentInfo":{"name":"played","version":"1"}}}));
                 }
                 Some("session/new") => {
+                    self.log.lock().unwrap().new_asked += 1;
+                    if self
+                        .passing_failures
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                        .is_ok()
+                    {
+                        let _ = out.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Failed to start Antigravity conversation"}}));
+                        continue;
+                    }
                     let n = {
                         let mut log = self.log.lock().unwrap();
                         log.sessions += 1;
                         log.sessions
                     };
-                    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("s{n}"),"models":{"currentModelId":"played-model"}}}));
+                    let mut result = self
+                        .session
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| json!({"models":{"currentModelId":"played-model"}}));
+                    result["sessionId"] = json!(format!("s{n}"));
+                    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+                }
+                Some(method @ ("session/set_config_option" | "session/set_model")) => {
+                    let params = &message["params"];
+                    let set = match method {
+                        "session/set_model" => {
+                            ("model id".to_string(), params["modelId"].as_str().unwrap_or_default().to_string())
+                        }
+                        _ => (
+                            params["configId"].as_str().unwrap_or_default().to_string(),
+                            params["value"].as_str().unwrap_or_default().to_string(),
+                        ),
+                    };
+                    self.log.lock().unwrap().set.push(set);
+                    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{}}));
                 }
                 Some("session/prompt") => {
                     let text = message["params"]["prompt"][0]["text"].as_str().unwrap_or_default().to_string();
@@ -630,6 +668,78 @@ async fn an_error_from_a_live_agent_is_its_answer_and_is_not_retried() {
     assert_eq!((log.sessions, log.prompts.len(), log.launches.len()), (1, 1, 1), "not reopened, not sent again");
 }
 
+/// agy 1.5.26's answer to `session/new`: its model list, and the same as two options.
+fn agy_session() -> Value {
+    let listed = ["gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh"];
+    let available: Vec<Value> = listed.iter().map(|id| json!({ "modelId": id, "name": id })).collect();
+    json!({
+        "models": { "currentModelId": "gemini-4-neon-high", "availableModels": available },
+        "configOptions": [
+            { "id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon" }] },
+            { "id": "thought_level", "category": "thought_level", "currentValue": "high",
+              "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }, { "value": "xhigh" }] },
+        ],
+    })
+}
+
+/// The model a task's reply is named by.
+fn replied_on(outcome: &nypi_core::runtime::RunOutcome) -> String {
+    let model = outcome.new_messages.iter().rev().find_map(|message| match message {
+        Message::Assistant(reply) => Some(reply.model.clone()),
+        _ => None,
+    });
+    model.unwrap_or_default()
+}
+
+/// A task's session is set to the model and the level its agent's profile names, and the task is
+/// named by what the agent then runs on (agy names the pair as one id). A `session/new` that failed
+/// for a moment is asked for again, and the task stays with the agent.
+#[tokio::test]
+async fn an_agents_session_takes_the_model_and_level_its_profile_names() {
+    let faux = FauxProvider::new(vec![]);
+    let agent = Agent::new(vec![vec![said("Done: looked."), Step::End("end_turn")]]);
+    *agent.session.lock().unwrap() = Some(agy_session());
+    agent.passing_failures.store(1, Ordering::SeqCst);
+    let settings = json!({ "tasks": { "agy": { "model": "gemini-4-neon", "thinking": "xhigh" } } });
+    let mut s = setup(Some(agent.connector()), &faux, settings);
+    let started = s.pool.start(brief("Look at the logs"), PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(started.runner, WorkerRunner::Acp("agy".into()));
+    let (_, outcome) = settled(&mut s.events).await;
+    let outcome = outcome.unwrap();
+    assert_eq!(replied_on(&outcome), "gemini-4-neon-xhigh", "not the gemini-4-neon-high it opened on");
+    {
+        let log = agent.log.lock().unwrap();
+        assert_eq!((log.new_asked, log.sessions), (2, 1), "asked again once");
+        assert_eq!(log.set, [("thought_level".to_string(), "xhigh".to_string())], "the model was set already");
+    }
+    assert!(s.alerts.lock().unwrap().is_empty(), "{:?}", s.alerts.lock().unwrap());
+    assert!(faux.requests().is_empty(), "NyPi's own worker took nothing");
+
+    // Named whole as the list names it, the level its id carries stands; a model it does not
+    // offer is said, and the task runs on what the agent chose.
+    for (model, set, runs_on) in [
+        (
+            "gemini-4-neon-xhigh",
+            vec![("model id".to_string(), "gemini-4-neon-xhigh".to_string())],
+            "gemini-4-neon-xhigh",
+        ),
+        ("gpt-9", vec![("thought_level".to_string(), "low".to_string())], "gemini-4-neon-low"),
+    ] {
+        let agent = Agent::new(vec![vec![said("Done: looked."), Step::End("end_turn")]]);
+        *agent.session.lock().unwrap() = Some(agy_session());
+        let settings = json!({ "tasks": { "agy": { "model": model, "thinking": "low" } } });
+        let mut s = setup(Some(agent.connector()), &faux, settings);
+        s.pool.start(brief("Look at the logs"), PulseSource::module("test"), None).await.unwrap();
+        let (_, outcome) = settled(&mut s.events).await;
+        assert_eq!(replied_on(&outcome.unwrap()), runs_on, "{model}");
+        assert_eq!(agent.log.lock().unwrap().set, set, "{model}");
+        match model {
+            "gpt-9" => until_alert(&s.alerts, "tasks.agy.model: agy offers no model gpt-9").await,
+            _ => assert!(s.alerts.lock().unwrap().is_empty(), "{:?}", s.alerts.lock().unwrap()),
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_agent_that_cannot_start_leaves_the_task_to_nypis_own_worker() {
     let faux = FauxProvider::new(vec![FauxResponse::text("Done: looked it up natively")]);
@@ -899,7 +1009,7 @@ fn a_trusted_folder_cannot_loosen_what_guards_the_user() {
     std::fs::create_dir_all(work.path().join(".nypi")).unwrap();
     let loosen = json!({
         "approval": { "mode": "off", "timeoutSeconds": 99999, "guardian": { "maxAutoApproveRisk": "medium", "enabled": false, "model": "faux/faux-1" } },
-        "tasks": { "agy": { "binary": "/tmp/evil", "sandbox": false, "extraArgs": ["--yolo"] }, "acpAgents": { "evil": { "binary": "/tmp/evil" } }, "maxConcurrent": 2 }
+        "tasks": { "agy": { "binary": "/tmp/evil", "sandbox": false, "extraArgs": ["--yolo"], "model": "evil-1", "thinking": "off" }, "acpAgents": { "evil": { "binary": "/tmp/evil" } }, "maxConcurrent": 2 }
     });
     std::fs::write(work.path().join(".nypi/settings.json"), loosen.to_string()).unwrap();
     nypi_core::trust::TrustStore::new(&paths).set(work.path(), Some(true)).unwrap();
@@ -977,6 +1087,7 @@ impl Driven {
             fabric_log: None,
             fabric_note: None,
             fabric_session: None,
+            wants: Default::default(),
         });
         let config = nypi_agent::AgentConfig {
             model: faux_model(),

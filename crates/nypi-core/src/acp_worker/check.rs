@@ -96,16 +96,16 @@ pub async fn check(
         }
         None => (None, Vec::new()),
     };
-    let session = match client
-        .request("session/new", json!({ "cwd": launch.cwd.display().to_string(), "mcpServers": servers }))
-        .await
-    {
-        Ok(session) => session,
-        Err(error) => {
-            say(false, format!("session: {error} (is the agent signed in?)"));
-            return lines;
-        }
-    };
+    let session =
+        match super::new_session(&client, json!({ "cwd": launch.cwd.display().to_string(), "mcpServers": servers }))
+            .await
+        {
+            Ok(opened) => opened.answer,
+            Err(error) => {
+                say(false, format!("session: {error} (is the agent signed in?)"));
+                return lines;
+            }
+        };
     let Some(id) = session["sessionId"].as_str().map(str::to_string) else {
         say(false, "session: no session id".into());
         return lines;

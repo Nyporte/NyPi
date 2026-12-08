@@ -41,10 +41,13 @@ use crate::ledger::TaskId;
 
 mod check;
 mod launch;
+mod session;
 mod translate;
 
 pub use check::{CheckLine, check};
 pub use launch::{LaunchInputs, launch, resolve_binary};
+pub use session::SessionWants;
+pub(crate) use session::{configure, new_session};
 pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, usage_of};
 use translate::{ToolRun, arguments_of, finish_failed, locations_of, output_text, summary_of, tool_name};
 
@@ -78,6 +81,8 @@ pub struct AcpWorkerSetup {
     /// The task's Fabric session: each prompt is a turn of it, and stopping or interrupting the
     /// turn withdraws its calls (decision D111).
     pub fabric_session: Option<Arc<crate::fabric::FabricSession>>,
+    /// The model and the thinking level each session is set to (`tasks.agy`, `tasks.acpAgents`).
+    pub wants: SessionWants,
 }
 
 /// An agent session that lives as long as the runtime, so a task sent back goes on where it
@@ -94,13 +99,17 @@ pub struct AcpWorker {
     /// The model the agent named for its session, for the board and the session file.
     model: Mutex<String>,
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
+    /// What the agent did not offer of `wants`: all of it, so each is said once even when a
+    /// session is opened again, and what is still to be said. Said when a run begins, since what a
+    /// task's runtime raises while it is made is not news (`TaskPool::spawn_beside`).
+    unmet: Mutex<(HashSet<String>, Vec<String>)>,
 }
 
 impl AcpWorker {
     pub fn new(setup: AcpWorkerSetup) -> AcpWorker {
         let scrubber = crate::shared::live_scrubber(&setup.home);
         let model = Mutex::new(setup.agent.clone());
-        AcpWorker { setup, live: tokio::sync::Mutex::new(None), model, scrubber }
+        AcpWorker { setup, live: tokio::sync::Mutex::new(None), model, scrubber, unmet: Mutex::default() }
     }
 
     pub fn agent(&self) -> &str {
@@ -160,32 +169,40 @@ impl AcpWorker {
                 self.setup.agent
             ));
         }
-        let session = client
-            .request(
-                "session/new",
-                json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers }),
-            )
+        let params = json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers });
+        let opened = new_session(&client, params)
             .await
             .map_err(|error| format!("{} could not open a session: {error}", self.setup.agent))?;
+        if !opened.passed.is_empty() {
+            let passed: Vec<String> = opened.passed.iter().map(|error| self.scrubber.scrub(error)).collect();
+            self.setup
+                .inspector
+                .record("harness", json!({ "acpSessionRetried": { "agent": self.setup.agent, "failed": passed } }));
+        }
+        let session = opened.answer;
         let id = session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(|| format!("{} opened a session without an id", self.setup.agent))?
             .to_string();
-        let model = session["models"]["currentModelId"]
-            .as_str()
-            .or_else(|| {
-                session["configOptions"].as_array().and_then(|options| {
-                    options
-                        .iter()
-                        .find(|option| option["category"] == "model")
-                        .and_then(|option| option["currentValue"].as_str())
-                })
-            })
-            .map(str::to_string)
-            .unwrap_or_else(|| self.setup.agent.clone());
-        *self.model.lock().unwrap() = model;
+        let configured = configure(&client, &id, &self.setup.agent, &session, &self.setup.wants).await;
+        *self.model.lock().unwrap() = configured.model;
+        // Not a reason to stop: the task runs on what the agent chose, and the user is told.
+        let mut said = self.unmet.lock().unwrap();
+        for unmet in configured.unmet {
+            if said.0.insert(unmet.clone()) {
+                said.1.push(unmet);
+            }
+        }
         Ok(Live { client, id, incoming })
+    }
+
+    /// Warn of what the settings asked of the session and the agent did not offer, once.
+    fn tell_unmet(&self) {
+        let unmet = std::mem::take(&mut self.unmet.lock().unwrap().1);
+        for unmet in unmet {
+            self.setup.inspector.alert(Alert::new(AlertLevel::Warning, self.scrubber.scrub(&unmet)));
+        }
     }
 
     fn origin(&self) -> ApprovalOrigin {
@@ -326,6 +343,7 @@ impl AcpWorker {
             finish_failed(&mut run.turn, &self.model(), &error);
             return;
         }
+        self.tell_unmet();
         let mut live = self.live.lock().await;
         let mut reopened = false;
         while !text.trim().is_empty() {
@@ -347,6 +365,7 @@ impl AcpWorker {
                 match opened {
                     Ok(session) => {
                         *live = Some(session);
+                        self.tell_unmet();
                         continue;
                     }
                     Err(error) => {

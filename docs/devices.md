@@ -230,7 +230,8 @@ within the reconnect grace, and ends only when the device stays away longer; the
 runs out with no link up. A frame for a session the hub does not know is answered `acp_close`, so a harness the hub
 gave up on is stopped as soon as it speaks again, and a close that comes while a harness starts stops it. Each node
 declares, with each harness, how it reaches the Fabric endpoint (`mcpTransport`, from its own settings); the hub
-leaves that to the device.
+leaves that to the device. The model and thinking level a session is set to are the hub's to ask (`tasks.<agent>.model`
+and `thinking` of its own settings, decision D139), since the hub speaks the session; the node only carries it.
 
 **Delegated specialists.** A long piece of autonomous work is not driven call by call. Lucia delegates it to a
 specialist on that device (Codex, Claude Code), which the node starts as a durable job; its loop runs beside the
