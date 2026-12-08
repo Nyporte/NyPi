@@ -32,14 +32,12 @@ export function Shell() {
         className={wide ? "flex min-w-0 flex-1 flex-col py-2 pr-2" : "flex min-h-0 flex-1 flex-col"}
         style={wide && inApp ? { paddingTop: "var(--titlebar-h)" } : undefined}
       >
-        <main className={wide ? "sheet flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg" : "flex min-h-0 flex-1 flex-col bg-surface"}>
-          {wide && <PulseStrip />}
-          <div className="flex min-h-0 flex-1">
-            <div className="flex min-w-0 flex-1 flex-col">
-              <Outlet />
-            </div>
-            {wide && live && <Drawer />}
+        <main className={wide ? "sheet flex min-h-0 flex-1 overflow-hidden rounded-lg" : "flex min-h-0 flex-1 flex-col bg-surface"}>
+          <div className="relative flex min-w-0 flex-1 flex-col">
+            {wide && <PulseStrip />}
+            <Outlet />
           </div>
+          {wide && live && <Drawer />}
         </main>
       </div>
       {!wide && <BottomTabs />}

@@ -7,6 +7,7 @@ import type { ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useBoard } from "@/store";
 import { inApp } from "@/lib/media";
+import { ConnState } from "./ConnState";
 
 function Item({ to, icon, label, badge, pulse, match }: { to: string; icon: ReactNode; label: string; badge?: number; pulse?: boolean; match?: string[] }) {
   const location = useLocation();
@@ -42,6 +43,8 @@ export function Sidebar() {
       <div className={clsx("flex items-center gap-2.5 px-2", inApp ? "h-10" : "h-[60px]")}>
         <img src="/assets/icon.svg" alt="" className="h-[22px] w-[22px] rounded-sm shadow-soft" />
         <span className="display text-xl leading-none text-ink">NyPi</span>
+        <span className="flex-1" />
+        <ConnState compact />
       </div>
       <nav className="mt-3 flex flex-col gap-0.5" aria-label="视图">
         <Item to="/" icon={<MessageCircle />} label="实时" badge={needs} />

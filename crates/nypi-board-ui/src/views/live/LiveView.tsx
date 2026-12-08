@@ -289,6 +289,7 @@ export function LiveView() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-surface to-surface/0" />
       {/* First in the document, so it is the page's first textarea; drawn last. */}
       <div className="order-2 shrink-0 px-4 pb-4 md:px-8 md:pb-6">
         <div className="relative mx-auto max-w-[760px]">
