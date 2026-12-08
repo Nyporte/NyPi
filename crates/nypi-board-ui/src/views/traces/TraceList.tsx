@@ -10,7 +10,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { TraceList as TraceListData } from "@/api/types";
 import { ago, cost, duration, pct } from "@/lib/format";
-import { pageParams, traceListQuery, withoutKeys } from "@/lib/routes";
+import { traceListQuery, useDebouncedParam, withParam, withoutKeys } from "@/lib/routes";
+import { keepScroll, recallScroll } from "@/lib/scroll";
 import { applyToList, type ListFilter } from "@/lib/traceIndex";
 import { useApi } from "@/lib/useApi";
 import { useBoard } from "@/store";
@@ -40,10 +41,6 @@ const PAGE = 200;
 /** A new trace the search may match is asked for at most this often. */
 const REREAD_MS = 1500;
 
-// Where the list was scrolled, kept while the page lives, so a phone coming back from a trace
-// finds its place again.
-let keptScroll = { key: "", top: 0 };
-
 export function TraceList({ selected, autoSelect }: { selected: string | null; autoSelect?: boolean }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -52,44 +49,20 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
   const origin = params.get("origin") ?? "";
   const hours = Number(params.get("hours")) || 168;
   const q = params.get("q") ?? "";
-  const [typed, setTyped] = useState(q);
+  const [typed, setTyped] = useDebouncedParam("q");
   const [limit, setLimit] = useState(PAGE);
   const scroller = useRef<HTMLDivElement>(null);
 
-  const set = (key: string, value: string) => {
-    const next = pageParams(params);
-    if (value) next.set(key, value);
-    else next.delete(key);
-    setParams(next, { replace: true });
-  };
-  // Words typed settle into the address after a breath; words the address brings (back, a link)
-  // fill the field.
-  const pushed = useRef(q);
-  useEffect(() => {
-    const words = typed.trim();
-    if (words === pushed.current) return;
-    const t = window.setTimeout(() => {
-      pushed.current = words;
-      set("q", words);
-    }, 250);
-    return () => window.clearTimeout(t);
-  }, [typed]);
-  useEffect(() => {
-    if (q === pushed.current) return;
-    pushed.current = q;
-    setTyped(q);
-  }, [q]);
+  const set = (key: string, value: string) => setParams(withParam(params, key, value), { replace: true });
 
   const filterKey = `${anomaly}|${origin}|${hours}|${q}`;
   useEffect(() => setLimit(PAGE), [filterKey]);
 
   const query = `/api/traces?${traceListQuery(params, limit)}`;
-  const { data: read, error, loading, reload } = useApi<TraceListData>(query, undefined, { keep: true });
+  // What is shown answers these filters and this length; while another answer is on its way (not
+  // a read again of the same one), it is dimmed.
+  const { data: read, error, stale, reload } = useApi<TraceListData>(query, undefined, { keep: true });
   const data = useFollowed(read, query, { anomaly, origin, q, hours }, reload);
-  // What is shown answers these filters; while another answer is on its way, it is dimmed.
-  const [shownFor, setShownFor] = useState(`${filterKey}|${limit}`);
-  useEffect(() => setShownFor(`${filterKey}|${limit}`), [data]);
-  const stale = loading && !!data && shownFor !== `${filterKey}|${limit}`;
 
   const listSearch = withoutKeys(location.search, ["span"]);
   // On a wide screen the newest trace opens beside the list rather than an empty pane.
@@ -101,7 +74,8 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
   // Back on the list with the same filters: where it was.
   const hasData = !!data;
   useLayoutEffect(() => {
-    if (hasData && scroller.current && keptScroll.key === filterKey) scroller.current.scrollTop = keptScroll.top;
+    const top = recallScroll("traces", filterKey);
+    if (hasData && scroller.current && top !== null) scroller.current.scrollTop = top;
   }, [hasData]);
 
   const filtered = !!(anomaly || origin || q);
@@ -136,7 +110,7 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
         ref={scroller}
         className={clsx("min-h-0 flex-1 overflow-y-auto transition-opacity duration-200", stale && "opacity-60")}
         aria-busy={stale || undefined}
-        onScroll={(e) => (keptScroll = { key: filterKey, top: e.currentTarget.scrollTop })}
+        onScroll={(e) => keepScroll("traces", e.currentTarget.scrollTop, filterKey)}
       >
         {!data ? (
           error ? <div className="p-4"><ErrorNote compact error={error} onRetry={reload} /></div> : <Skeleton lines={8} className="p-4" />
@@ -229,7 +203,8 @@ function useFollowed(read: TraceListData | null, query: string, filter: ListFilt
     since.current = useBoard.getState().traceIndex.rev;
     reload();
   }, [sync, reload]);
-  useEffect(() => {
+  // Before paint, so a new answer is never drawn undimmed (`stale` ends with it) as the old list.
+  useLayoutEffect(() => {
     if (!read) {
       setShown(null);
       return;

@@ -1,6 +1,7 @@
 // Reading one endpoint for a view. The latest address wins; a poll never cuts short a read still on
 // its way (the board would go on computing it anyway); polling rests while the tab is hidden and
-// reads once on return; and a failed refresh keeps what is shown (`error` then says it is stale).
+// reads once on return; a failed refresh keeps what is shown (`error` then says it is stale); and,
+// with `keep`, `stale` says what is shown answers an address asked for before.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { get, Locked } from "@/api/client";
 import { clockOf } from "./clock";
@@ -11,6 +12,10 @@ export interface Loaded<T> {
   error: string | null;
   /** A read is on its way. */
   loading: boolean;
+  /** With `keep`: what is shown answers another address than the one asked for now, whose own
+   * answer is still on its way (a filter changed), so a view dims it. Never for a poll or a read
+   * again of the same address. */
+  stale: boolean;
   reload: () => void;
   set: (data: T | ((was: T | null) => T)) => void;
 }
@@ -21,6 +26,15 @@ export interface ApiOptions {
   keep?: boolean;
 }
 
+/** Whether what is shown is another address's answer, awaited for `path`: kept (`keep`), shown,
+ * from another address than `path`, and `path`'s own read not yet settled (still `loading`, or
+ * not yet begun in the render the address changed). A failed read for `path` ends it: the view
+ * then shows the error beside the last answer instead. */
+export function isStale(at: { keep: boolean; path: string | null; hasData: boolean; shownFor: string | null; settledFor: string | null; loading: boolean }): boolean {
+  if (!at.keep || !at.path || !at.hasData || at.shownFor === at.path) return false;
+  return at.loading || at.settledFor !== at.path;
+}
+
 export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOptions = {}): Loaded<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +42,9 @@ export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOpti
   const round = useRef(0);
   const inFlight = useRef(false);
   const shownPath = useRef<string | null>(null);
+  // The address the shown answer is of, and the last address whose read settled, for `stale`.
+  const [shownFor, setShownFor] = useState<string | null>(null);
+  const [settledFor, setSettledFor] = useState<string | null>(null);
   const currentPath = useRef(path);
   currentPath.current = path;
   const reading = useRef<AbortController | null>(null);
@@ -62,6 +79,8 @@ export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOpti
         inFlight.current = false;
         shownPath.current = path;
         setData(value);
+        setShownFor(path);
+        setSettledFor(path);
         setError(null);
         setLoading(false);
       })
@@ -70,6 +89,7 @@ export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOpti
         inFlight.current = false;
         setLoading(false);
         if (abort.signal.aborted) return;
+        setSettledFor(path);
         if (!(e instanceof Locked)) setError(e instanceof Error ? e.message : String(e));
       });
     // Only a new address cuts a read short; a reload leaves it to finish (its answer is ignored).
@@ -102,7 +122,8 @@ export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOpti
     };
   }, [refreshMs, path, poll]);
 
-  return { data, error, loading, reload, set: setData };
+  const stale = isStale({ keep, path, hasData: data !== null, shownFor, settledFor, loading });
+  return { data, error, loading, stale, reload, set: setData };
 }
 
 /** The current time, ticking every `ms` on the page's one clock of that pace (`lib/clock`), for

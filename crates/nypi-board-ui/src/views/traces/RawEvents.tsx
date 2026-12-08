@@ -4,11 +4,11 @@
 import { useProgressive } from "@/lib/useProgressive";
 import clsx from "clsx";
 import { Search, ScrollText } from "lucide-react";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { ActivityRow } from "@/api/types";
 import { clock, dayLabel } from "@/lib/format";
-import { pageParams } from "@/lib/routes";
+import { useDebouncedParam, withParam } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
 import { Empty, ErrorNote, Skeleton, Spinner, StatusTag } from "@/components/ui";
 
@@ -32,35 +32,11 @@ export function RawEvents() {
   const kind = params.get("kind") ?? "";
   const hours = Number(params.get("ehours")) || 72;
   const q = params.get("eq") ?? "";
-  const [typed, setTyped] = useState(q);
-  const set = (key: string, value: string) => {
-    const next = pageParams(params);
-    if (value) next.set(key, value);
-    else next.delete(key);
-    setParams(next, { replace: true });
-  };
-  const pushed = useRef(q);
-  useEffect(() => {
-    const words = typed.trim();
-    if (words === pushed.current) return;
-    const t = window.setTimeout(() => {
-      pushed.current = words;
-      set("eq", words);
-    }, 250);
-    return () => window.clearTimeout(t);
-  }, [typed]);
-  useEffect(() => {
-    if (q === pushed.current) return;
-    pushed.current = q;
-    setTyped(q);
-  }, [q]);
+  const [typed, setTyped] = useDebouncedParam("eq");
+  const set = (key: string, value: string) => setParams(withParam(params, key, value), { replace: true });
 
-  const filterKey = `${hours}|${kind}|${q}`;
-  const { data, error, loading, reload } = useApi<ActivityRow[]>(`/api/activity?hours=${hours}&kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`, 15_000, { keep: true });
+  const { data, error, stale, reload } = useApi<ActivityRow[]>(`/api/activity?hours=${hours}&kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`, 15_000, { keep: true });
   const drawn = useProgressive(data?.length ?? 0);
-  const [shownFor, setShownFor] = useState(filterKey);
-  useEffect(() => setShownFor(filterKey), [data]);
-  const stale = loading && !!data && shownFor !== filterKey;
   let lastDay = "";
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">

@@ -50,20 +50,27 @@ only through the actions in `nypi-board-proto`.
 
 ### 2.1 Shape
 
-- **Plane Pulse Strip.** Across the top of every view: *Chat* (idle or writing, and its turn), *Principal* (its
-  step, the priority it runs at, and how many activations are suspended and queued), *Workers* (how many run),
-  *Needs You* (how many wait on the user, in the spark colour), and *Today* (cost, Cache Hit, errors), with whether
-  the page is live at its end and the drawer's button. Each capsule leads to where it is shown in full.
-- **Navigation.** On a wide screen a sidebar: *Live*, *Traces*, *Work*, *Brain*, *Health*, and *Settings* below.
-  Live carries the Needs You count; Work a pulse while a Worker runs. On a phone a bar at the top with the view's
-  name, the planes' dots, and Settings, and five tabs at the bottom. The window's title carries the Needs You count.
+- **Plane Pulse Strip.** Across the top of every wide view, quiet while nothing happens: a capsule appears only when
+  there is something to see, *Principal* while it works or holds work (its step, the priority it runs at, and how
+  many activations are suspended, 挂起, and queued, 排队), *Worker* while tasks run (how many, and how many retry), and
+  *待你处理* (Needs You: how many wait on the user, in the spark colour). Idle planes and the day's spend are not here
+  (the spend is on Health). On Live a plane's capsule opens Live Flight in the drawer, elsewhere it leads to Work; the
+  Needs You capsule leads to the cards on Live. At its end, whether the page is live and the drawer's switch, which
+  carries a dot while something runs that the shut drawer would show.
+- **Navigation.** On a wide screen a sidebar: *实时* (Live), *Trace*, *工作* (Work), *大脑* (Brain), *健康* (Health),
+  and *设置* (Settings) below. Live carries the Needs You count; Work a pulse while a Worker runs. On a phone a compact
+  bar at the top with the running planes' dots (none while all is idle) and Settings, and five tabs at the bottom. The
+  window's title carries the Needs You count.
 - **The drawer** (on Live, ⌘\ to open or close): *Live Flight*, the Principal's current activation as it is written
   and every running task (its step, the command's output tail, its Context gauge, *Steer*, *Interrupt Tool*, and
-  *Stop*, asked twice); and the *Inspector*, which shows whatever span, turn, or step was selected. On a phone it is a
-  bottom sheet that opens only when asked.
+  *Stop*, asked twice); and the *Inspector*, which shows whatever span, turn, or step was selected. It opens and
+  closes only when the user asks (its switch, `⌘\`, a running plane's capsule, or a step, turn, chip, or citation
+  chosen for the Inspector); nothing a plane does opens it, shuts it, or changes its width, so the conversation never
+  reflows under the reader (decision D138). On a phone it is a bottom sheet dragged down by its handle.
 - **Look.** An editorial page rather than a dashboard: each view on a white sheet over a warm ivory canvas (deep
-  graphite in dark, `prefers-color-scheme`), with soft depth and hairline borders. Lucia's words and the titles are
-  set in Newsreader, the interface in Inter with tabular figures, both bundled with the page. Cobalt marks what is
+  graphite in dark, `prefers-color-scheme`), with soft depth and hairline borders. One sans-serif family for
+  everything, Inter (bundled with the page, tabular figures) for Latin beside the system's own CJK sans, so Chinese and
+  English read as one voice; monospace only for code and identifiers. Cobalt marks what is
   Lucia's and the spark only what needs the user. Each plane has one colour wherever it appears (Chat blue, Principal
   plum, Worker teal, chosen to stay apart for colour-blind readers). Technical text sits on a light code surface,
   not a dark terminal. Charts are drawn as SVG by the page. Motion only where something is under way, and none when
@@ -90,11 +97,16 @@ The conversation with Chat, what needs the user, and the box to talk to her.
 - **The conversation.** The user's words on the right, with where they spoke from; Lucia's on the left, set as
   prose. What the user sends shows at once, until the conversation's record of it arrives (and goes back into the
   box, with the error, if the hub did not take it). A stimulus the Principal had her give is marked, with its
-  activation. Under each reply a one-line trace card: the planes it went through (Chat → Principal → Worker), its
-  time, cost, and Cache Hit; it opens inline to its spans, a span opens in the Inspector, and *Waterfall* opens the
-  whole trace. A reply the user stops is taken away at once, never shown as done (decision D132). A reply being written streams in place (decision D101): its thinking, each tool call as one line with
-  a spinner, then its time, and the text. The page follows the newest words only while the user is at the bottom;
-  scrolled up, *Jump to latest* leads back. An empty conversation offers a few ways to begin.
+  activation. Under each reply that looked something up or went to the Principal, its trace as one quiet line with no
+  border, part of the reply's prose: the planes it went through (Chat → Principal → Worker), how long it took, and
+  whether it still runs, retried, or went wrong. Opened, it is a card with its cost, its Cache Hit, a *Waterfall* link
+  to the whole trace, and its spans; a span opens in the Inspector. A reply is read, not billed: cost and cache are
+  only in the open card. A reply the user stops is taken away at once, never shown as done (decision D132). A reply
+  being written streams in place (decision D101): its thinking, its lookups as one line (those running beneath it,
+  the finished ones folded into a count), and the text as it arrives, drawn once a frame with no pacing and no fade
+  (decision D138); its finished Markdown blocks keep what they drew and only the last is parsed again. The page follows
+  what the conversation writes only while the user is at the bottom, never growth the user caused by opening
+  something; scrolled up, *回到最新* (Jump to latest) leads back. An empty conversation offers a few ways to begin.
 - **Needs You,** just above the box: one card per item, each with its answer on it: a tool call to *Allow* or
   *Don't allow* (with a reason Lucia reads), a computer asking to join (*Personal*, *Exec-Only*, *Refuse*, with its
   six-digit code as six large tiles) or a browser (*Let it in*, *Refuse*), a task that asked something (*See the
@@ -111,9 +123,10 @@ the trigger that began it (a schedule, a webhook, idle time, or a task started f
 Principal's activations and the Workers' tasks, to what Chat finally said. Nothing new is stored for them; the board
 stitches them from the planes' logs (§3).
 
-- **The list,** newest first, filtered by words, time (today, 7 days, 30 days), and kind (*All*, *Running*,
-  *Error*, *Retry*, *Slow >30s*, *Unchecked*, *User*, *Autonomous*). Each row has its planes as dots, its origin,
-  age, duration, cost, Cache Hit, and a mark when it failed.
+- **The list,** newest first, filtered by words, time (24 hours, 3, 7, or 30 days), what happened (*运行中*,
+  *错误*, *重试*, *缓慢* over 30 s, *低缓存* under 50% Cache Hit, *未校验*), and what began it (*你发起*, *自主*),
+  all kept in the address. Each row has its planes as dots, its origin, age, duration, cost, Cache Hit, and a mark
+  when it failed. While another filter's answer is on its way, the list shown stays, dimmed.
 - **A trace** opens beside the list on a wide screen (the newest by default) and in its place on a phone: its title,
   origin and status; its duration, cost, Cache Hit, tokens (input, output), and number of spans; then the waterfall,
   one row per span indented under its parent, each a bar in its plane's colour placed on the trace's time line, with
@@ -137,7 +150,9 @@ stitches them from the planes' logs (§3).
 - **A task** opens on how it stands and what it is for, then the report with its references checked against the
   Evidence Manifest, the goal's plan, its brief, and its findings; *Step by step* is the whole story as a timeline
   (open while it runs), with each step's input, output, and device, the observer's nudges, the Principal's review,
-  and how it ended. While it runs, its reply streams at the bottom and a bar at the top holds *Steer* and *Stop*.
+  and how it ended. While it runs, its one run card sits right under the header (its step, output, Context, and
+  *Steer*, *Interrupt Tool*, and *Stop*), the one place to act on it; the report is drawn as Markdown throughout (lists,
+  tables, links) with its `[tN]` marks lit against the Evidence Manifest.
 - **An activation** (`/activation/:id`) shows its priority and trigger, the Briefing Pack it was given, its
   thoughts, each step with its model, time, and tokens, where it was suspended and resumed, and its disposition.
 - A task's steps and its whole carry their tokens as the read model splits them (D121: uncached input, cache reads,
@@ -156,12 +171,13 @@ What Lucia knows and believes, read only (`/api/brain/*`):
 - **Self & Reflections:** her Self prompt as it reads now, and the Reflections written after finished tasks with
   the changes they propose.
 - **DMN:** the day's budget of idle passes, and each pass with why it ran, what came of it, and its trace.
-- **Assets & Outbox:** the asset registry (credentials as `cred://` handles only, never a value), the notices
-  waiting to reach the user and how they went, and the specialists Lucia can hand work to.
+- **Assets:** the asset registry (credentials as `cred://` handles only, never a value). On a phone Brain's tabs
+  scroll sideways in one bar.
 
 ### 2.6 Health (`/health`)
 
-Read from what the planes log (`/api/telemetry`), over today, 7 days, or 30 days:
+The first three are read from what the planes log (`/api/telemetry`), over today, 7 days, or 30 days (another range
+keeps the last numbers in view, dimmed, until its own arrive); the day's spend lives here, not in the top bar:
 
 - **Economics & Cache:** cost, Cache Hit, tokens (uncached input, cache reads, cache writes, output), and errors;
   cost per plane per day and Cache Hit per day; then each plane and each model with its spend and Cache Hit.
@@ -169,6 +185,8 @@ Read from what the planes log (`/api/telemetry`), over today, 7 days, or 30 days
   longest).
 - **Reliability:** retries and how many recovered, compactions, the Principal's nudges, reviews and how often they
   sent work back, unchecked changes, and events dropped because the board fell behind.
+- **Outbox:** the notices waiting to reach the user (Telegram, mail) and how each went: where it was delivered,
+  where it failed, and how many tries it took (`?tab=outbox`).
 - **Devices & Nodes:** each computer or browser linked to the hub, here or away and since when, its NyPi version, how
   it is linked, and what it can do; join requests on top.
 - **System Map:** the whole program as a map (decision D65), each module's state read live and the connections work
@@ -182,7 +200,8 @@ for (those without one when asked, and the one chosen always), grouped by provid
 thinking level beside. A part that can run on another's model offers "Same as the Work model". *Prompts*: every
 prompt by its plain name and who reads it, folded; open, it is an editor with Save, Undo changes, Show the built-in
 text, and, for one the user changed, Restore the default (asked twice). Each says that a change applies from the next
-turn, planning step, or task, and that what is under way finishes as it began.
+turn, planning step, or task, and that what is under way finishes as it began. Between them, *Specialists*: who Lucia
+can hand work to, each with its own model and tools, as configured (read only).
 
 ### 2.7 Deep links
 
@@ -199,8 +218,9 @@ The board uses the system's own names, the same in the code, the docs, and the p
 (the task pool), *P0* / *P1* / *P2* (an activation's priority: for the user, on events, in idle time), *activation*,
 *Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache reads over every prompt token, cache writes included; decision D121), *Context*, *Steer*, *Interrupt
 Tool*, *Vault*, *Memory*, *Portrait*, *Self*, *Reflections*, *DMN* (idle time), *Schedules*, *Assets*, *Outbox*, and
-*Needs You* (the inbox). Only the actions speak plainly to the person pressing them: *Allow*, *Don't allow*, *Let it
-in*, *Refuse*, *Dismiss*.
+*Needs You* (the inbox). Everything else on the page is concise Chinese (decision D138): the views (实时, 工作, 大脑,
+健康, 设置), the actions, which speak plainly to the person pressing them (允许, 拒绝, 允许访问, 仅执行, 忽略), and the
+states, while those names stay as they are.
 
 ## 3. How the board gets its information
 

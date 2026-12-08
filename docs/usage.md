@@ -1506,29 +1506,43 @@ needs no token (section "More machines").
 Run `nypi board` again while one runs and it opens that board instead: in NyPi.app on a Mac that has it, else in your
 default browser. `nypi board --link` only prints the link.
 
-The board is your workspace with Lucia. On a computer a sidebar leads to each part; on a phone, tabs at the bottom.
+The board is mission control for Lucia's three planes (Chat, Principal, Worker). Its words are concise Chinese, with
+the system's own names (Principal, Worker, Cache Hit, Vault, Memory, DMN, and the like) kept as they are. On a computer
+a sidebar leads to each view; on a phone, five tabs at the bottom and a small bar at the top with the dots of what runs
+and Settings. Across the top of a wide view a quiet bar shows only what is happening: the Principal while it works or
+holds work back, the Workers while they run, and how many things wait for you (待你处理), each leading to where it is
+shown in full. The day's spend is under 健康 (Health), not there.
 
-- **Lucia** opens on what needs you: a step to allow or not (with a reason she reads), a computer or browser asking
-  to join (compare its six-digit code first), a task that asked you something or stopped, an alert. Then the
-  conversation: her reply appears as she writes it, her thinking a quiet pulse you can open, each lookup one line.
-  *How she answered* under a reply shows her thoughts and lookups. What she plans in the background shows across
-  the top, and the panel beside the conversation opens to follow it. Type below (Enter sends, `/` or ⌘K jumps there); *Anywhere* chooses
+- **实时 (Live)** opens on what needs you, just above the box: a step to allow or not (with a reason she reads), a
+  computer or browser asking to join (compare its six-digit code first), a task that asked you something or stopped,
+  an alert. Then the conversation: her reply appears as she writes it, drawn as the words arrive, her thinking a quiet
+  pulse you can open, each lookup one line. Under a reply that looked something up or went to the Principal is one
+  quiet line of its trace (the planes it went through, how long, whether it went wrong); open it for the cost, Cache
+  Hit, the steps, and *Waterfall*. Scrolled up, the page leaves you where you are and 回到最新 leads back. The panel on
+  the right (its switch at the end of the top bar, or `⌘\`) follows what runs (Live Flight: the Principal and each task,
+  with *Steer*, *Interrupt Tool*, and *Stop*) and shows any step you choose; it opens and closes only when you ask, and
+  its switch carries a dot while something runs. Type below (Enter sends, `/` or ⌘K jumps there); *Anywhere* chooses
   where you speak from, a device and a folder, which is where she works. *Stop* stops her.
-- **Work**: what runs now (with *Tell her…* and *Stop*), your goals with their next steps, plans, and tasks, what
-  comes next, and the day in numbers. A task opens on its report and the evidence behind it; *Step by step* is the
-  whole story, growing while it runs.
-- **Notes**: what Lucia keeps, by folder, with a filter; a note opens beside the list.
-- **Activity**: what happened, by kind, time, and words; and *How Lucia planned*: what she is planning, what waits,
-  and each planning session with what she decided.
-- **Devices**: your computers and browsers, here or away, their NyPi version, and requests to join.
-- **System** is the whole program as a map: every module in its region (You, Always on, Lucia, Tools and models, Kept on
-  disk), the connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow
-  dot is not open, dashed is off, red needs attention; a line that moves has work going over it. Point at a module
-  to light what it is connected to; select it to read what it is for, its numbers, and where it lives in the code.
+- **Trace**: every piece of work followed across the planes, newest first, filtered by words, time, what happened
+  (running, errors, retries, slow, low cache, unchecked), and who began it; one opens as a waterfall of its steps, each
+  step readable in full. *原始事件* (Raw events) is the audit's own record.
+- **工作 (Work)**: what runs now, your goals with their campaigns and tasks, and every schedule. A task opens on how it
+  stands; while it runs, its one run card sits under the header with *Steer*, *Interrupt Tool*, and *Stop*. Its report
+  is shown beside the evidence behind it, and *Step by step* is the whole story, growing while it runs.
+- **大脑 (Brain)**: what Lucia knows, read only: the Vault (notes by folder, a note beside the list), Memory, the
+  Portrait, her Self prompt and reflections, idle passes (DMN), and Assets (secrets only as `cred://` handles).
+- **健康 (Health)**: cost and Cache Hit by plane and model, tool health, reliability, the Outbox (notices waiting to
+  reach you and how each went), your devices and requests to join, and the System map: every module in its region, the
+  connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow dot is not
+  open, dashed is off, red needs attention; a line that moves has work going over it. Point at a module to light what
+  it is connected to; select it to read what it is for, its numbers, and where it lives in the code. The chips show
+  one kind of connection at a time. Below the map the same modules are a list, for a phone.
+- **设置 (Settings)**: the model and thinking level of each part of Lucia, who runs the Principal, the specialists she
+  can hand work to (read only), and every prompt she reads, editable.
 
-Links open one thing: `/?approval=<id>`, `/?join=<code>`, `/task/<id>`, `/notes?path=<note>`. Secrets are taken out
-of everything the board shows, also while a reply streams.
-  The chips show one kind of connection at a time. Below the map the same modules are a list, for a phone.
+Links open one thing: `/?approval=<id>`, `/?join=<code>`, `/?turn=<id>`, `/task/<id>`, `/activation/<id>`,
+`/trace/<id>`; older ones (`/notes?path=<note>`, `/activity`, `/devices`, `/system`) still lead to their place. Secrets
+are taken out of everything the board shows, also while a reply streams.
 
 Approvals can be answered from the board or where the run started, whichever comes first. Message steers a running
 task; a blocked task is answered where it was started. Everything you do from the board is in the audit log.

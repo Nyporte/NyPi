@@ -9,6 +9,7 @@ import type { VaultNoteText, VaultView } from "@/api/types";
 import { ago, stamp } from "@/lib/format";
 import { useWide } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
+import { keepScroll, recallScroll } from "@/lib/scroll";
 import { resolveWikilink } from "@/lib/wikilinks";
 import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
@@ -50,9 +51,6 @@ function bySubfolder<T extends { path: string }>(notes: T[]): { rest: string; no
   }
   return groups;
 }
-
-// Where the list was scrolled, kept while the page lives (a phone shows the list or a note).
-let keptScroll = 0;
 
 function Reader({ path }: { path: string }) {
   const { data, error, reload } = useApi<VaultNoteText>(`/api/vault?path=${encodeURIComponent(path)}`);
@@ -127,7 +125,7 @@ export function Vault() {
     if (!el || !hasData || !showsList) return;
     const row = asked ? el.querySelector<HTMLElement>(`[data-note="${CSS.escape(asked)}"]`) : null;
     if (row && !clicked.current) row.scrollIntoView({ block: "nearest" });
-    else el.scrollTop = keptScroll;
+    else el.scrollTop = recallScroll("vault") ?? 0;
     clicked.current = false;
   }, [hasData, showsList, asked]);
 
@@ -139,7 +137,7 @@ export function Vault() {
           <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="筛选笔记" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="筛选笔记" />
         </label>
       </div>
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-2 pb-6" onScroll={(e) => (keptScroll = e.currentTarget.scrollTop)}>
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-2 pb-6" onScroll={(e) => keepScroll("vault", e.currentTarget.scrollTop)}>
         {!data ? (
           error ? (
             <div className="px-2">

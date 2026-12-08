@@ -33,12 +33,9 @@ export function Memory() {
   const [limit, setLimit] = useState(PAGE);
   const asked = `${sort}|${q}`;
   useEffect(() => setLimit(PAGE), [asked]);
-  const { data, error, loading, reload } = useApi<MemoryList>(`/api/brain/memories?sort=${sort}&limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ""}`, undefined, { keep: true });
-  const drawn = useProgressive(data?.memories.length ?? 0);
   // What is shown answers these words and this order; another answer on its way dims it.
-  const [shownFor, setShownFor] = useState(`${asked}|${limit}`);
-  useEffect(() => setShownFor(`${asked}|${limit}`), [data]);
-  const stale = loading && !!data && shownFor !== `${asked}|${limit}`;
+  const { data, error, stale, reload } = useApi<MemoryList>(`/api/brain/memories?sort=${sort}&limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ""}`, undefined, { keep: true });
+  const drawn = useProgressive(data?.memories.length ?? 0);
   return (
     <div className="max-w-[860px]">
       <div className="mb-6 flex flex-wrap items-center gap-3">

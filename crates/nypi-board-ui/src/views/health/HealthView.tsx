@@ -1,7 +1,7 @@
 // Health (`/health`): Economics & Cache, Tool Health, Reliability, the Outbox's deliveries, Devices &
 // Nodes, and the System Map. One telemetry read serves the first three.
 import clsx from "clsx";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Telemetry } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { ErrorNote, PageHead, Skeleton, Spinner, Tabs, useTab, type TabDef } from "@/components/ui";
@@ -26,12 +26,7 @@ export function HealthView() {
   const [days, setDays] = useState(7);
   const needsTelemetry = tab === "economics" || tab === "tools" || tab === "reliability";
   // Another range keeps the last numbers in view, dimmed, until its own arrive.
-  const { data, error, loading, reload } = useApi<Telemetry>(needsTelemetry ? `/api/telemetry?days=${days}` : null, 60_000, { keep: true });
-  const [shownDays, setShownDays] = useState(days);
-  useEffect(() => {
-    if (data) setShownDays(data.days || days);
-  }, [data]); // what arrived answers the range asked when it was read
-  const stale = loading && !!data && shownDays !== days;
+  const { data, error, stale, reload } = useApi<Telemetry>(needsTelemetry ? `/api/telemetry?days=${days}` : null, 60_000, { keep: true });
   const range = needsTelemetry && (
     <div className="flex items-center gap-2">
       {stale && <Spinner className="text-ink-3" />}

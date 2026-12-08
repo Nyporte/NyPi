@@ -1,6 +1,6 @@
 // Old addresses keep working: each goes where it lives now.
 import { describe, expect, it } from "vitest";
-import { isBoardPath, legacyRedirect, linkKind, pageParams, traceListQuery, withoutKeys } from "./routes";
+import { isBoardPath, legacyRedirect, linkKind, pageParams, traceListQuery, withParam, withoutKeys } from "./routes";
 
 describe("legacyRedirect", () => {
   it.each([
@@ -86,5 +86,13 @@ describe("pageParams", () => {
     const params = new URLSearchParams("token=secret&q=a");
     pageParams(params).delete("q");
     expect(params.toString()).toBe("token=secret&q=a");
+  });
+});
+
+describe("withParam", () => {
+  it("sets a filter, takes an empty one off, and never keeps the token", () => {
+    expect(withParam("?token=secret&kind=task", "eq", "a b").toString()).toBe("kind=task&eq=a+b");
+    expect(withParam("?kind=task&eq=x", "eq", "").toString()).toBe("kind=task");
+    expect(withParam(new URLSearchParams("q=old"), "q", "new").toString()).toBe("q=new");
   });
 });

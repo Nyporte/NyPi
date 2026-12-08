@@ -5,6 +5,7 @@ import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TraceSumm
 import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
 import { same, shareById, shareList } from "@/lib/share";
 import { applyTraces, emptyIndex, loadTraces, type TraceIndex } from "@/lib/traceIndex";
+import { FlightTimes } from "./flightTimes";
 import { drawerReduce, initialDrawer, type DrawerEvent, type DrawerState } from "./drawer";
 
 export type Conn = "connecting" | "live" | "down";
@@ -53,6 +54,9 @@ interface BoardState {
   /** Counts the times a list of traces must be read again: the stream (re)opened, or said it
    * missed some. */
   traceSync: number;
+  /** When flights were last heard from and when they ended: kept by the store, changed in place,
+   * and never drawn from. */
+  flightTimes: FlightTimes;
 
   /** The list `/api/traces` answered, put in whole. */
   loadTraces(traces: TraceSummary[]): void;
@@ -83,25 +87,14 @@ interface BoardState {
 
 let toastSeq = 0;
 
-/** When each plane's flight last heard from its own events, and when flights ended. A `now`
+/** What a `now` snapshot, or the chat view's flight, may do to the flight held in a slot. A
  * snapshot is built a moment before it arrives, so it may only start a flight the page has not
  * heard of, or end one that has been silent a while; it never brings back one that just ended. (A
  * flight's own `plane` event may: a retried reply or a resumed activation flies again by its id.) */
-const heard: Record<string, number> = {};
-const ended = new Map<string, number>();
-const QUIET_MS = 4000;
-
-function noteEnded(id: string) {
-  ended.set(id, Date.now());
-  if (ended.size > 50) ended.delete(ended.keys().next().value!);
-}
-
-/** What a `now` snapshot, or the chat view's flight, may do to the flight held in a slot. */
-function fromNow(slot: string, current: PlaneLive | null, next: PlaneLive | null): PlaneLive | null {
-  const endedAt = next ? ended.get(next.id) : undefined;
-  if (next && isFlying(next) && endedAt !== undefined && Date.now() - endedAt < QUIET_MS) return current;
+function fromNow(times: FlightTimes, slot: string, current: PlaneLive | null, next: PlaneLive | null): PlaneLive | null {
+  if (next && isFlying(next) && times.justEnded(next.id)) return current;
   if (!current) return next && isFlying(next) ? next : null;
-  if (!next || !isFlying(next)) return Date.now() - (heard[slot] ?? 0) > QUIET_MS ? null : current;
+  if (!next || !isFlying(next)) return times.quiet(slot) ? null : current;
   if (current.id !== next.id) return next;
   // `now` names its flights only, without their words (decision D120): a flight the page follows
   // changes by its own events, never by a brief. A whole flight (the chat view's) fills in a brief
@@ -179,7 +172,7 @@ function settleChat(state: BoardState, turns: ChatTurn[], live: PlaneLive | null
   const settling = state.chatSettling.filter((l) => !recorded(l, turns));
   if (settling.length !== state.chatSettling.length) patch.chatSettling = settling;
   if (live && live.turnId && recorded(live, turns)) {
-    noteEnded(live.id);
+    state.flightTimes.ended(live.id);
     patch.chatLive = null;
   } else if (live !== state.chatLive) {
     patch.chatLive = live;
@@ -228,6 +221,7 @@ export const useBoard = create<BoardState>((set, get) => ({
   traceIndex: emptyIndex(),
   traceRev: 0,
   traceSync: 0,
+  flightTimes: new FlightTimes(),
   onGap: () => {},
 
   loadTraces(traces) {
@@ -251,8 +245,8 @@ export const useBoard = create<BoardState>((set, get) => ({
     const patch: Partial<BoardState> = { now };
     // A brief keeps the turn it names: one whose record is here is over, however `now` saw it.
     const named = now.planes?.chat.live ?? null;
-    const chat = fromNow("chatLive", s.chatLive, named?.turnId && recorded(named, s.chat?.turns ?? []) ? null : named);
-    const principal = fromNow("principalLive", s.principalLive, now.planes?.principal.live ?? null);
+    const chat = fromNow(s.flightTimes, "chatLive", s.chatLive, named?.turnId && recorded(named, s.chat?.turns ?? []) ? null : named);
+    const principal = fromNow(s.flightTimes, "principalLive", s.principalLive, now.planes?.principal.live ?? null);
     if (chat !== s.chatLive) patch.chatLive = chat;
     if (principal !== s.principalLive) patch.principalLive = principal;
     // A worker whose process is gone or idle has no flight any more.
@@ -264,7 +258,7 @@ export const useBoard = create<BoardState>((set, get) => ({
   setChat(chat) {
     const s = get();
     const turns = shareTurns(s.chat?.turns, inOrder([...chat.turns], false));
-    const live = chat.live !== undefined ? fromNow("chatLive", s.chatLive, chat.live) : s.chatLive;
+    const live = chat.live !== undefined ? fromNow(s.flightTimes, "chatLive", s.chatLive, chat.live) : s.chatLive;
     set((state) => ({ chat: { ...chat, turns }, ...settleChat(state, turns, live) }));
   },
   takeChatTurns(incoming) {
@@ -289,15 +283,15 @@ export const useBoard = create<BoardState>((set, get) => ({
     if (!slot) return;
     // A reply whose turn is already here is over, whatever its flight still says.
     if (slot === "chatLive" && live.turnId && recorded(live, s.chat?.turns ?? [])) return;
-    heard[slot] = Date.now();
-    ended.delete(live.id);
+    s.flightTimes.heard(slot);
+    s.flightTimes.resumed(live.id);
     set((state) => ({ [slot]: snapshot(state[slot], live) }));
   },
   takeDelta(plane, id, seq, thinking, text) {
     set((state) => {
       const held = flightOf(state, plane, id);
       if (!held) return {};
-      if (held.slot) heard[held.slot] = Date.now();
+      if (held.slot) state.flightTimes.heard(held.slot);
       // A piece missing between: joining around it would garble the reply. Read the flight again.
       if (isGap(held.live, seq)) {
         state.onGap(held.live);
@@ -310,7 +304,7 @@ export const useBoard = create<BoardState>((set, get) => ({
     set((state) => {
       const held = flightOf(state, plane, id);
       if (!held) return {};
-      if (held.slot) heard[held.slot] = Date.now();
+      if (held.slot) state.flightTimes.heard(held.slot);
       // A tool call's change is a piece like a word: one missing means the calls shown are wrong.
       if (isGap(held.live, seq)) {
         state.onGap(held.live);
@@ -328,8 +322,8 @@ export const useBoard = create<BoardState>((set, get) => ({
         return { workers };
       }
       const slot = slotOf(plane);
-      noteEnded(id);
-      heard[slot ?? plane] = Date.now();
+      state.flightTimes.ended(id);
+      state.flightTimes.heard(slot ?? plane);
       if (!slot || state[slot]?.id !== id) return {};
       const live = state[slot];
       // Chat's reply stays as it stood until its turn is read (or a few seconds pass), unless the

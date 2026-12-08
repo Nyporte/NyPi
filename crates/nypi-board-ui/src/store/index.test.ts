@@ -6,6 +6,7 @@ import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, TaskDetail
 import { recoverFlight } from "@/api/live";
 import { CHAT_TURNS, upsertTurns, useBoard } from "./index";
 import { initialDrawer } from "./drawer";
+import { FlightTimes } from "./flightTimes";
 
 function flight(over: Partial<PlaneLive>): PlaneLive {
   return { plane: "chat", id: "f", step: "Writing", tail: "", at: "2026-11-30T10:00:00Z", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
@@ -43,7 +44,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   gaps.length = 0;
-  useBoard.setState({ now: null, chat: null, chatLive: null, chatSettling: [], principalLive: null, workers: {}, onGap: (live) => gaps.push(live) });
+  useBoard.setState({ now: null, chat: null, chatLive: null, chatSettling: [], principalLive: null, workers: {}, flightTimes: new FlightTimes(), onGap: (live) => gaps.push(live) });
 });
 
 describe("a brief flight and a whole one (decision D120)", () => {
@@ -165,6 +166,43 @@ describe("a reply and its record, by the turn it writes (decision D127)", () => 
     expect(useBoard.getState().chatSettling).toHaveLength(1);
     board.takeChatTurns([turn("t-old", "2026-11-30T10:00:05Z")]);
     expect(useBoard.getState().chatSettling).toHaveLength(0);
+  });
+});
+
+describe("when flights were heard and ended (FlightTimes)", () => {
+  it("keeps a just-ended flight from a late snapshot, and only for a while", () => {
+    const times = new FlightTimes();
+    times.ended("c-1", 1000);
+    expect(times.justEnded("c-1", 1000 + 3999)).toBe(true);
+    expect(times.justEnded("c-1", 1000 + 4000)).toBe(false);
+    times.resumed("c-1");
+    expect(times.justEnded("c-1", 1001)).toBe(false);
+    times.heard("chatLive", 1000);
+    expect(times.quiet("chatLive", 1000 + 4000)).toBe(false);
+    expect(times.quiet("chatLive", 1000 + 4001)).toBe(true);
+    expect(times.quiet("principalLive", 10_000)).toBe(true);
+  });
+
+  it("remembers the newest fifty ends, an end noted again counting as new", () => {
+    const times = new FlightTimes();
+    for (let i = 0; i < 50; i++) times.ended(`f-${i}`, 0);
+    times.ended("f-0", 0);
+    times.ended("f-50", 0);
+    expect(times.justEnded("f-0", 1)).toBe(true);
+    expect(times.justEnded("f-1", 1)).toBe(false);
+    expect(times.justEnded("f-50", 1)).toBe(true);
+  });
+
+  it("belongs to the store: a store set back forgets what an earlier one ended", () => {
+    const board = useBoard.getState();
+    board.takePlane(flight({ id: "c-60", seq: 1, text: "Hi" }));
+    board.endPlane("chat", "c-60", true);
+    board.setNow(nowWith(brief("c-60")));
+    expect(useBoard.getState().chatLive).toBeNull();
+
+    useBoard.setState({ chatLive: null, flightTimes: new FlightTimes() });
+    useBoard.getState().setNow(nowWith(brief("c-60")));
+    expect(useBoard.getState().chatLive?.id).toBe("c-60");
   });
 });
 
