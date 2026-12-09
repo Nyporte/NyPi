@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
 import type { PrincipalSetting, SettingsView } from "@/api/types";
 import { ModelSlot } from "./SettingsView";
+import { AutonomySection, validateAutopilot, validateDmn, validateGoals } from "./Autonomy";
 
 const view: SettingsView = golden.SettingsView[0];
 const draw = (key: string, principal?: PrincipalSetting) =>
@@ -34,5 +35,40 @@ describe("the Planning card", () => {
     const html = draw("chat.model");
     expect(html).not.toContain("运行方");
     for (const drawn of [html, draw("principal.model", view.principal)]) expect(drawn).not.toContain("style");
+  });
+});
+
+describe("the Autonomy settings section", () => {
+  it("renders DMN, GoalReview, and Autopilot cards with labels and injects no inline style", () => {
+    const html = renderToStaticMarkup(
+      createElement(AutonomySection, {
+        dmn: view.dmn,
+        goals: view.goals,
+        autopilot: view.autopilot,
+        reload: () => {},
+        onDirty: () => {},
+      }),
+    );
+    expect(html).toContain("Autopilot 连续自主推进");
+    expect(html).toContain("DMN 空闲巡视");
+    expect(html).toContain("GoalReview 定时目标巡检");
+    expect(html).toContain("autopilot.cooldownSecs");
+    expect(html).toContain("dmn.idleMinutes");
+    expect(html).toContain("goals.reviewEveryHours");
+    expect(html).not.toContain("style=");
+  });
+
+  it("validates DMN, GoalReview, and Autopilot bounds cleanly", () => {
+    expect(validateDmn(view.dmn)).toBeNull();
+    expect(validateDmn({ ...view.dmn, idleMinutes: 0 })).not.toBeNull();
+    expect(validateDmn({ ...view.dmn, maxTokensPerDay: 100 })).not.toBeNull();
+
+    expect(validateGoals(view.goals)).toBeNull();
+    expect(validateGoals({ ...view.goals, reviewEveryHours: -1 })).not.toBeNull();
+    expect(validateGoals({ ...view.goals, maxReviewsPerDay: 0 })).not.toBeNull();
+
+    expect(validateAutopilot(view.autopilot)).toBeNull();
+    expect(validateAutopilot({ ...view.autopilot, cooldownSecs: 2 })).not.toBeNull();
+    expect(validateAutopilot({ ...view.autopilot, maxConsecutiveNoops: 0 })).not.toBeNull();
   });
 });

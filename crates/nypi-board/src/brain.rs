@@ -236,8 +236,13 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
     let is_today = |at: &str| {
         DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&chrono::Local).date_naive() == midnight)
     };
-    let used_today = passes.iter().filter(|pass| is_today(&pass.at)).count() as u32;
-    let cost_today = passes.iter().filter(|pass| is_today(&pass.at)).map(|pass| pass.cost).sum();
+    let used_today =
+        passes.iter().filter(|pass| pass.kind == nypi_core::dmn::PassKind::Dmn && is_today(&pass.at)).count() as u32;
+    let cost_today = passes
+        .iter()
+        .filter(|pass| pass.kind == nypi_core::dmn::PassKind::Dmn && is_today(&pass.at))
+        .map(|pass| pass.cost)
+        .sum();
     passes.reverse();
     passes.truncate(PASSES_SHOWN);
     let oldest = passes.iter().filter_map(|pass| ms_of(&pass.at)).min().unwrap_or(now.timestamp_millis());
@@ -568,6 +573,7 @@ mod tests {
         let log = nypi_core::dmn::PassLog::new(home.paths.dmn_passes());
         let pass = |ago: i64, task: Option<&str>| nypi_core::dmn::Pass {
             at: home.ago(ago),
+            kind: nypi_core::dmn::PassKind::Dmn,
             why: nypi_core::dmn::Why::Idle,
             outcome: nypi_core::dmn::Outcome::Note,
             tokens: 1000,

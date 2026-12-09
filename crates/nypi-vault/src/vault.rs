@@ -43,6 +43,19 @@ impl std::fmt::Display for VaultError {
 
 impl std::error::Error for VaultError {}
 
+/// The file name an attachment's path names, when it is one `attach` could have made:
+/// `attachments/<name>`, relative, with nothing else on the way and no hidden or odd name.
+fn attachment_name(relative: &str) -> Result<&str, VaultError> {
+    let refused =
+        || VaultError::Refused(format!("{relative} is not an attachment of the vault ({ATTACHMENTS}/<name>)"));
+    let name = relative.strip_prefix(ATTACHMENTS).and_then(|rest| rest.strip_prefix('/')).ok_or_else(refused)?;
+    let odd = name.is_empty()
+        || name.starts_with('.')
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(char::is_control);
+    if odd { Err(refused()) } else { Ok(name) }
+}
+
 /// Whether an error says the file is not there, rather than that it could not be read.
 fn absent(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
@@ -276,6 +289,68 @@ impl Vault {
         Ok(candidate)
     }
 
+    /// An attachment's bytes, whole, when it is at most `max_bytes` (decision D141). Only a file
+    /// directly in `attachments/` is read, as `attach` names it (`attachments/<name>`), whoever
+    /// gives the path: a client of the board, a channel, or a model. Nothing else of the vault,
+    /// no `..`, no absolute path, no symlink, nothing but a regular file.
+    pub fn read_attachment(&self, relative: &str, max_bytes: u64) -> Result<Vec<u8>, VaultError> {
+        use std::io::Read;
+        let (mut file, size, path) = self.open_attachment(relative)?;
+        if size > max_bytes {
+            return Err(VaultError::Refused(format!(
+                "{relative} is {size} bytes, more than the {max_bytes} it may be"
+            )));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        // Counted as it is read: the file may have grown since it was looked at.
+        (&mut file).take(max_bytes + 1).read_to_end(&mut bytes).map_err(|error| io("read", &path, error))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(VaultError::Refused(format!("{relative} grew past the {max_bytes} bytes it may be")));
+        }
+        Ok(bytes)
+    }
+
+    /// The first `head` bytes of an attachment, and its whole size: enough to tell what it is
+    /// without reading all of it. Confined as `read_attachment` is.
+    pub fn attachment_head(&self, relative: &str, head: usize) -> Result<(Vec<u8>, u64), VaultError> {
+        use std::io::Read;
+        let (file, size, path) = self.open_attachment(relative)?;
+        let mut bytes = Vec::with_capacity(head.min(size as usize));
+        file.take(head as u64).read_to_end(&mut bytes).map_err(|error| io("read", &path, error))?;
+        Ok((bytes, size))
+    }
+
+    /// An attachment opened for reading, with its size and where it is. The path is checked by
+    /// its text before anything is opened, and the file opened without following a link, then
+    /// looked at by the handle, so what is read is what was checked.
+    fn open_attachment(&self, relative: &str) -> Result<(std::fs::File, u64, PathBuf), VaultError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let name = attachment_name(relative)?;
+        let path = self.root.join(ATTACHMENTS).join(name);
+        let missing = || VaultError::NotFound(format!("no attachment at {relative}"));
+        // The folder itself must be the vault's own, not a link elsewhere.
+        match std::fs::symlink_metadata(self.root.join(ATTACHMENTS)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(VaultError::Refused(format!("{ATTACHMENTS}/ is not a folder of the vault"))),
+            Err(error) if absent(&error) => return Err(missing()),
+            Err(error) => return Err(io("open", &path, error)),
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::ELOOP) => VaultError::Refused(format!("{relative} is a symlink; the vault follows none")),
+                _ if absent(&error) => missing(),
+                _ => io("open", &path, error),
+            })?;
+        let meta = file.metadata().map_err(|error| io("read", &path, error))?;
+        if !meta.is_file() {
+            return Err(VaultError::Refused(format!("{relative} is not a file")));
+        }
+        Ok((file, meta.len(), path))
+    }
+
     /// Move a workspace (a folder under `10-workspaces`) into the archive, under the month
     /// `month` names (`YYYY-MM`). Returns where it went, relative to the vault.
     pub fn archive(&self, workspace: &str, month: &str) -> Result<String, VaultError> {
@@ -442,6 +517,48 @@ mod tests {
         assert!(!outside.join("planted.md").exists());
         assert!(vault.list("00-inbox").unwrap().is_empty(), "links are not listed");
         assert!(vault.notes().is_empty(), "nor indexed");
+    }
+
+    /// An attachment is read back only from `attachments/` as `attach` names it (decision D141):
+    /// no other folder of the vault, no `..`, no absolute path, no link, no folder, and nothing
+    /// over the bound.
+    #[test]
+    fn an_attachment_is_read_back_only_from_its_own_folder() {
+        let (dir, vault) = vault();
+        let path = vault.attach("shot.png", b"\x89PNG-bytes").unwrap();
+        assert_eq!(vault.read_attachment(&path, 1024).unwrap(), b"\x89PNG-bytes");
+        assert_eq!(vault.attachment_head(&path, 4).unwrap(), (b"\x89PNG".to_vec(), 10));
+        assert!(matches!(vault.read_attachment(&path, 4), Err(VaultError::Refused(_))), "over the bound");
+        assert!(matches!(vault.read_attachment("attachments/none.png", 1024), Err(VaultError::NotFound(_))));
+
+        vault.write("00-inbox/note.md", "private", WriteMode::Replace).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let absolute = vault.root().join(&path).display().to_string();
+        for refused in [
+            "00-inbox/note.md",
+            "attachments/../00-inbox/note.md",
+            "attachments/../../outside/secret.txt",
+            "/attachments/shot.png",
+            absolute.as_str(),
+            "./attachments/shot.png",
+            "attachments/",
+            "attachments",
+            "attachments/.hidden",
+            "attachments/a/b.png",
+            "attachments\\shot.png",
+            "",
+        ] {
+            assert!(matches!(vault.read_attachment(refused, 1 << 20), Err(VaultError::Refused(_))), "{refused:?}");
+            assert!(matches!(vault.attachment_head(refused, 8), Err(VaultError::Refused(_))), "{refused:?}");
+        }
+
+        // A link put into the folder by hand is not followed, nor is a folder read.
+        std::os::unix::fs::symlink(outside.join("secret.txt"), vault.root().join("attachments/door.txt")).unwrap();
+        assert!(matches!(vault.read_attachment("attachments/door.txt", 1 << 20), Err(VaultError::Refused(_))));
+        std::fs::create_dir(vault.root().join("attachments/folder")).unwrap();
+        assert!(matches!(vault.read_attachment("attachments/folder", 1 << 20), Err(VaultError::Refused(_))));
     }
 
     #[test]

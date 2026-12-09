@@ -302,6 +302,16 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
         ttft_ms: turn.ttft_ms,
         focus: turn.focus.as_ref().map(|focus| focus.to_string()),
         user_text: turn.user_text.clone(),
+        user_attachments: turn
+            .user_attachments
+            .iter()
+            .map(|a| nypi_board_proto::UserAttachment {
+                path: a.path.clone(),
+                name: a.name.clone(),
+                mime_type: a.mime_type.clone(),
+                bytes: a.bytes,
+            })
+            .collect(),
         stimulus: turn.stimulus.as_ref().map(stimulus_view),
         recalled_memories: turn.recalled_memories.clone(),
         thinking: turn.thinking.clone(),

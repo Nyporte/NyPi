@@ -1,12 +1,14 @@
 //! Telegram's Bot API, as the channel in the daemon (`channels::telegram`) and the notifier use
-//! it: the bot token, a small client, the long-poll that turns updates into messages, the file
-//! of paired chats, and how a chat's approval answer is read.
+//! it: the bot token, a small client, the long-poll that turns updates into messages (text, and
+//! a photo or a document with or without a caption, decision D141), the bounded download of a
+//! file a chat sent, the file of paired chats, and how a chat's approval answer is read. The
+//! token is in every address the client asks, so no error it gives names one.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use nypi_ai::auth::lookup_env;
 use nypi_core::config::{Paths, Settings};
 use nypi_vault::secrets::{Handle, SecretStore};
@@ -53,12 +55,68 @@ pub(crate) fn approval_answer(text: &str) -> Option<Answer> {
     Some(Answer { approve, id, reason })
 }
 
-/// A text message from a chat.
-#[derive(Clone, Debug)]
+/// A message from a chat: its text (a photo's or a document's caption), and the files it sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incoming {
     pub chat_id: i64,
     pub from: String,
     pub text: String,
+    pub attachments: Vec<TelegramFile>,
+}
+
+/// A file a chat sent (decision D141), by Telegram's id: fetched only for a paired chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelegramFile {
+    pub file_id: String,
+    /// What it is kept as: a document's own name, else one made for a photo.
+    pub name: String,
+    /// Its size as Telegram states it, when it does.
+    pub size: Option<u64>,
+}
+
+/// The message an update carries, when it is one the channel reads: text, or a photo (its largest
+/// size) or a document, with or without a caption. Anything else (a sticker, a voice note, an
+/// edit) is passed over.
+pub(crate) fn incoming_of(update: &Value) -> Option<Incoming> {
+    let message = &update["message"];
+    let chat_id = message["chat"]["id"].as_i64()?;
+    let mut attachments = Vec::new();
+    // The largest size of a photo: by the bytes Telegram states, else by its pixels.
+    let largest = message["photo"].as_array().and_then(|sizes| {
+        sizes.iter().max_by_key(|size| {
+            let pixels = size["width"].as_u64().unwrap_or(0) * size["height"].as_u64().unwrap_or(0);
+            (size["file_size"].as_u64().unwrap_or(0), pixels)
+        })
+    });
+    if let Some(largest) = largest
+        && let Some(file_id) = largest["file_id"].as_str()
+    {
+        let unique = largest["file_unique_id"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| update["update_id"].as_i64().unwrap_or(0).to_string());
+        attachments.push(TelegramFile {
+            file_id: file_id.to_string(),
+            name: format!("photo-{unique}.jpg"),
+            size: largest["file_size"].as_u64(),
+        });
+    }
+    let document = &message["document"];
+    if let Some(file_id) = document["file_id"].as_str() {
+        let name = document["file_name"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or("document");
+        attachments.push(TelegramFile {
+            file_id: file_id.to_string(),
+            name: name.to_string(),
+            size: document["file_size"].as_u64(),
+        });
+    }
+    let text = message["text"].as_str().or(message["caption"].as_str());
+    if text.is_none() && attachments.is_empty() {
+        return None;
+    }
+    let from =
+        message["from"]["username"].as_str().or(message["from"]["first_name"].as_str()).unwrap_or_default().to_string();
+    Some(Incoming { chat_id, from, text: text.unwrap_or_default().to_string(), attachments })
 }
 
 pub(crate) fn spawn_poller(api: TelegramApi, shutdown: CancellationToken) -> mpsc::UnboundedReceiver<Incoming> {
@@ -83,16 +141,8 @@ pub(crate) fn spawn_poller(api: TelegramApi, shutdown: CancellationToken) -> mps
             };
             for update in updates {
                 offset = offset.max(update["update_id"].as_i64().unwrap_or(0) + 1);
-                let message = &update["message"];
-                let (Some(chat_id), Some(text)) = (message["chat"]["id"].as_i64(), message["text"].as_str()) else {
-                    continue;
-                };
-                let from = message["from"]["username"]
-                    .as_str()
-                    .or(message["from"]["first_name"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if tx.send(Incoming { chat_id, from, text: text.to_string() }).is_err() {
+                let Some(incoming) = incoming_of(&update) else { continue };
+                if tx.send(incoming).is_err() {
                     return;
                 }
             }
@@ -105,6 +155,8 @@ pub(crate) fn spawn_poller(api: TelegramApi, shutdown: CancellationToken) -> mps
 #[derive(Clone)]
 pub struct TelegramApi {
     base: String,
+    /// Where the bot's files are fetched from (`<server>/file/bot<token>`).
+    files: String,
     client: reqwest::Client,
 }
 
@@ -139,16 +191,19 @@ impl TelegramApi {
     }
 
     pub fn new(base: &str, token: &str) -> Self {
+        let server = base.trim_end_matches('/');
         TelegramApi {
-            base: format!("{}/bot{token}", base.trim_end_matches('/')),
+            base: format!("{server}/bot{token}"),
+            files: format!("{server}/file/bot{token}"),
             client: reqwest::Client::builder().timeout(Duration::from_secs(90)).build().expect("HTTP client builds"),
         }
     }
 
     /// Call `method`; returns the `result` field.
     pub async fn call(&self, method: &str, body: Value) -> anyhow::Result<Value> {
-        let response = self.client.post(format!("{}/{method}", self.base)).json(&body).send().await?;
-        let value: Value = response.json().await?;
+        let response =
+            self.client.post(format!("{}/{method}", self.base)).json(&body).send().await.map_err(unaddressed)?;
+        let value: Value = response.json().await.map_err(unaddressed)?;
         if value["ok"].as_bool() != Some(true) {
             bail!("Telegram {method} failed: {}", value["description"].as_str().unwrap_or("unknown error"));
         }
@@ -162,8 +217,38 @@ impl TelegramApi {
     /// Call `method` and hand back Telegram's whole answer, `ok` or not, so the caller can read
     /// `error_code` and `parameters.retry_after`.
     async fn call_answer(&self, method: &str, body: &Value) -> anyhow::Result<Value> {
-        let response = self.client.post(format!("{}/{method}", self.base)).json(body).send().await?;
-        Ok(response.json().await?)
+        let response =
+            self.client.post(format!("{}/{method}", self.base)).json(body).send().await.map_err(unaddressed)?;
+        response.json().await.map_err(unaddressed)
+    }
+
+    /// The bytes of the file a chat sent as `file_id` (decision D141), at most `max_bytes`: refused
+    /// when Telegram states more, and cut off once more than that has come, counted as it comes.
+    pub async fn download(&self, file_id: &str, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+        let file = self.call("getFile", json!({ "file_id": file_id })).await?;
+        let too_large = |size: u64| anyhow!("it is {size} bytes, more than the {max_bytes} an attachment may be");
+        if let Some(size) = file["file_size"].as_u64().filter(|size| *size > max_bytes) {
+            return Err(too_large(size));
+        }
+        let path = file["file_path"]
+            .as_str()
+            .filter(|path| !path.is_empty() && !path.split('/').any(|part| part == ".."))
+            .ok_or_else(|| anyhow!("Telegram gave no path for it"))?;
+        let mut response = self.client.get(format!("{}/{path}", self.files)).send().await.map_err(unaddressed)?;
+        if !response.status().is_success() {
+            bail!("Telegram answered the download with {}", response.status());
+        }
+        if let Some(size) = response.content_length().filter(|size| *size > max_bytes) {
+            return Err(too_large(size));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(unaddressed)? {
+            if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
+                bail!("it is more than the {max_bytes} bytes an attachment may be");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     /// Send `text` as one message and return its id, waiting when Telegram asks to (a `429`
@@ -224,6 +309,11 @@ impl TelegramApi {
         }
         Ok(())
     }
+}
+
+/// A client error without the address it was for: the bot's token is in every one.
+fn unaddressed(error: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(error.without_url())
 }
 
 /// What became of an edit.
@@ -328,6 +418,21 @@ pub(crate) mod tests {
         calls: Arc<Mutex<Vec<(String, Value)>>>,
         limits: Arc<Mutex<Vec<(&'static str, u64)>>>,
     ) -> String {
+        mock_bot_api_files(updates, sent, calls, limits, Files::default()).await
+    }
+
+    /// The files the mock serves, by id: the size `getFile` states (None: none), and the bytes its
+    /// download path gives.
+    pub(crate) type Files = Arc<Mutex<std::collections::HashMap<String, (Option<u64>, Vec<u8>)>>>;
+
+    /// The mock, also answering `getFile` for `files` and serving them at `file/bot<token>/files/<id>`.
+    pub(crate) async fn mock_bot_api_files(
+        updates: Vec<(&'static str, Value)>,
+        sent: Arc<Mutex<Vec<(i64, String)>>>,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        limits: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        files: Files,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let updates = Arc::new(Mutex::new(updates));
@@ -337,7 +442,7 @@ pub(crate) mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else { return };
                 let updates = updates.clone();
                 let sent = sent.clone();
-                let (calls, limits, next_id) = (calls.clone(), limits.clone(), next_id.clone());
+                let (calls, limits, next_id, files) = (calls.clone(), limits.clone(), next_id.clone(), files.clone());
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -362,6 +467,17 @@ pub(crate) mod tests {
                             }
                         }
                     };
+                    if let Some(path) = head.split_whitespace().nth(1).filter(|path| path.contains("/file/bot")) {
+                        let id = path.rsplit('/').next().unwrap_or_default().to_string();
+                        calls.lock().unwrap().push(("download".into(), json!(id)));
+                        let bytes = files.lock().unwrap().get(&id).map(|(_, bytes)| bytes.clone()).unwrap_or_default();
+                        let head =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+                        // No length is said: the client counts what comes.
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&bytes).await;
+                        return;
+                    }
                     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let method = head
                         .split_whitespace()
@@ -389,6 +505,24 @@ pub(crate) mod tests {
                     }
                     let result = if head.contains("/getMe") {
                         json!({ "username": "test_bot" })
+                    } else if head.contains("/getFile") {
+                        let id = body["file_id"].as_str().unwrap_or_default().to_string();
+                        let file = files.lock().unwrap().get(&id).cloned();
+                        match file {
+                            Some((stated, _)) => {
+                                json!({ "file_id": id, "file_size": stated, "file_path": format!("files/{id}") })
+                            }
+                            None => {
+                                let payload =
+                                    json!({ "ok": false, "description": "Bad Request: invalid file_id" }).to_string();
+                                let response = format!(
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                    payload.len()
+                                );
+                                let _ = socket.write_all(response.as_bytes()).await;
+                                return;
+                            }
+                        }
                     } else if head.contains("/getUpdates") {
                         let batch: Vec<Value> = {
                             let sent = sent.lock().unwrap();
@@ -429,6 +563,75 @@ pub(crate) mod tests {
 
     pub(crate) fn update(id: i64, chat: i64, text: &str) -> Value {
         json!({ "update_id": id, "message": { "chat": { "id": chat }, "from": { "username": "u" }, "text": text } })
+    }
+
+    /// A photo is taken at its largest size, a document by its own name, each with its caption
+    /// as the message's words; what is neither text nor a file is passed over (decision D141).
+    #[test]
+    fn photos_and_documents_are_read_with_their_captions() {
+        let photo = json!({ "update_id": 9, "message": { "chat": { "id": 42 }, "from": { "username": "u" },
+            "caption": "why is this red?",
+            "photo": [
+                { "file_id": "small", "file_unique_id": "s1", "file_size": 900, "width": 90, "height": 90 },
+                { "file_id": "large", "file_unique_id": "l1", "file_size": 80_000, "width": 1280, "height": 960 },
+                { "file_id": "medium", "file_unique_id": "m1", "file_size": 20_000, "width": 320, "height": 240 }
+            ] } });
+        let read = incoming_of(&photo).unwrap();
+        assert_eq!((read.chat_id, read.text.as_str()), (42, "why is this red?"));
+        assert_eq!(
+            read.attachments,
+            [TelegramFile { file_id: "large".into(), name: "photo-l1.jpg".into(), size: Some(80_000) }]
+        );
+        // Without stated sizes, by pixels; without a unique id, by the update's.
+        let bare = json!({ "update_id": 10, "message": { "chat": { "id": 42 }, "photo": [
+            { "file_id": "a", "width": 800, "height": 600 }, { "file_id": "b", "width": 90, "height": 90 } ] } });
+        let read = incoming_of(&bare).unwrap();
+        assert_eq!((read.text.as_str(), read.attachments[0].file_id.as_str()), ("", "a"));
+        assert_eq!(read.attachments[0].name, "photo-10.jpg");
+
+        let document = json!({ "update_id": 11, "message": { "chat": { "id": 42 }, "caption": "the log",
+            "document": { "file_id": "d1", "file_name": "server.log", "file_size": 2048, "mime_type": "text/html" } } });
+        let read = incoming_of(&document).unwrap();
+        assert_eq!(read.text, "the log");
+        assert_eq!(
+            read.attachments,
+            [TelegramFile { file_id: "d1".into(), name: "server.log".into(), size: Some(2048) }]
+        );
+        let unnamed = json!({ "update_id": 12, "message": { "chat": { "id": 42 }, "document": { "file_id": "d2" } } });
+        assert_eq!(incoming_of(&unnamed).unwrap().attachments[0].name, "document");
+
+        assert_eq!(incoming_of(&update(13, 42, "hi")).unwrap().attachments, []);
+        let sticker = json!({ "update_id": 14, "message": { "chat": { "id": 42 }, "sticker": { "file_id": "x" } } });
+        assert!(incoming_of(&sticker).is_none());
+    }
+
+    /// A file is fetched within its bound: refused before the download when Telegram states more,
+    /// cut off when more comes than was stated, and no error names the address the token is in.
+    #[tokio::test]
+    async fn a_download_is_bounded() {
+        let files: Files = Arc::default();
+        files.lock().unwrap().insert("ok".into(), (Some(5), b"hello".to_vec()));
+        files.lock().unwrap().insert("big".into(), (Some(10_000), vec![1; 10]));
+        files.lock().unwrap().insert("liar".into(), (Some(4), vec![7; 64 * 1024]));
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let base = mock_bot_api_files(vec![], Arc::default(), calls.clone(), Arc::default(), files).await;
+        let api = TelegramApi::new(&base, "123:secret-token");
+        assert_eq!(api.download("ok", 100).await.unwrap(), b"hello");
+
+        let big = api.download("big", 100).await.unwrap_err().to_string();
+        assert!(big.contains("10000 bytes"), "{big}");
+        let liar = api.download("liar", 1000).await.unwrap_err().to_string();
+        assert!(liar.contains("more than the 1000 bytes"), "{liar}");
+        let unknown = format!("{:#}", api.download("nope", 100).await.unwrap_err());
+        let downloads: Vec<Value> =
+            calls.lock().unwrap().iter().filter(|(method, _)| method == "download").map(|(_, id)| id.clone()).collect();
+        assert_eq!(downloads, [json!("ok"), json!("liar")], "the stated size is refused before the download");
+
+        let gone = TelegramApi::new("http://127.0.0.1:9", "123:secret-token");
+        let unreachable = format!("{:#}", gone.download("ok", 100).await.unwrap_err());
+        for error in [&big, &liar, &unknown, &unreachable] {
+            assert!(!error.contains("secret-token"), "{error}");
+        }
     }
 
     #[test]

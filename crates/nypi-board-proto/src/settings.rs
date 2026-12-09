@@ -15,6 +15,53 @@ pub struct SettingsView {
     pub levels: Vec<String>,
     pub prompts: Vec<PromptSetting>,
     pub principal: PrincipalSetting,
+    /// Idle-time reflection settings (`dmn`, decision D142).
+    #[serde(default)]
+    pub dmn: DmnSetting,
+    /// Timed goal review cadence and independent daily budget (`goals`, decision D142).
+    #[serde(default)]
+    pub goals: GoalsSetting,
+    /// Continuous autonomous progression settings (`autopilot`, decision D142).
+    #[serde(default)]
+    pub autopilot: AutopilotSetting,
+}
+
+/// DMN idle-pass configuration exposed on the Settings page (decision D142).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DmnSetting {
+    pub enabled: bool,
+    pub idle_minutes: u64,
+    /// Minimum gap between DMN passes in minutes (maps cleanly to/from `dmn.minGapHours`).
+    pub min_interval_minutes: u64,
+    /// Forced interval fallback in hours (0 disables the fallback).
+    pub every_hours: f64,
+    pub max_passes_per_day: u32,
+    pub max_tokens_per_day: u64,
+}
+
+/// Periodic GoalReview configuration with its own daily budget decoupled from DMN (decision D142).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GoalsSetting {
+    /// Hours between scheduled goal reviews (0 disables periodic reviews).
+    pub review_every_hours: f64,
+    pub max_reviews_per_day: u32,
+    pub max_tokens_per_day: u64,
+}
+
+/// Continuous autonomous goal progression configuration (`autopilot`, decision D142).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutopilotSetting {
+    pub enabled: bool,
+    pub cooldown_secs: u64,
+    pub max_consecutive_passes: u32,
+    pub max_consecutive_noops: u32,
+    pub max_tokens_per_day: u64,
 }
 
 /// Who runs the Principal (decision D137): a coding agent over ACP, or NyPi's own loop on the

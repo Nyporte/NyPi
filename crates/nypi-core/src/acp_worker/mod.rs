@@ -95,6 +95,8 @@ struct Live {
     client: Arc<AcpClient>,
     id: String,
     incoming: mpsc::UnboundedReceiver<Incoming>,
+    /// What the agent said at `initialize` it takes in a prompt (decision D141).
+    capabilities: crate::attachments::PromptCapabilities,
 }
 
 pub struct AcpWorker {
@@ -198,7 +200,8 @@ impl AcpWorker {
                 said.1.push(unmet);
             }
         }
-        Ok(Live { client, id, incoming })
+        let capabilities = crate::attachments::PromptCapabilities::of(&init);
+        Ok(Live { client, id, incoming, capabilities })
     }
 
     /// Warn of what the settings asked of the session and the agent did not offer, once.
@@ -339,8 +342,21 @@ impl AcpWorker {
         // The prompts are the user messages the run began with. A run continued with none (a
         // retry, a resume) sends the transcript's last prompt again: the agent holds the rest.
         let mut text = prompt_text(&run.turn.new_messages);
+        // The messages whose images go with the prompt (decision D141): the run's own, else the
+        // transcript's last prompt, sent again.
+        let mut asked: Vec<Message> =
+            run.turn.new_messages.iter().filter(|message| matches!(message, Message::User(_))).cloned().collect();
         if text.trim().is_empty() {
             text = last_prompt(run.turn.messages);
+            asked = run
+                .turn
+                .messages
+                .iter()
+                .rev()
+                .find(|message| matches!(message, Message::User(_)))
+                .cloned()
+                .into_iter()
+                .collect();
         }
         if let Err(error) = self.connect().await {
             self.setup.inspector.alert(Alert::new(AlertLevel::Error, error.clone()));
@@ -355,7 +371,8 @@ impl AcpWorker {
             // half way lets the session go, rather than leave it working on what nobody follows,
             // with the rest of that prompt waiting to be read as the next one's.
             let Some(mut session) = live.take() else { break };
-            let ended = self.prompt(&mut session, &text, run).await;
+            let prompt = crate::attachments::acp_prompt(&text, &asked, session.capabilities);
+            let ended = self.prompt(&mut session, prompt, run).await;
             if let Ended::Lost(why) = &ended {
                 // Its harness ended since the last turn: once, a new session takes the prompt.
                 drop(session);
@@ -391,6 +408,7 @@ impl AcpWorker {
                 next = run.handle.follow_up.drain();
             }
             text = next.iter().map(message_text).collect::<Vec<_>>().join("\n\n");
+            asked = next.clone();
             for message in next {
                 run.turn.append(message);
             }
@@ -401,11 +419,11 @@ impl AcpWorker {
     }
 
     /// Send one prompt and follow what the agent does until it answers.
-    async fn prompt(&self, session: &mut Live, text: &str, run: &mut Run<'_>) -> Ended {
+    async fn prompt(&self, session: &mut Live, prompt: Value, run: &mut Run<'_>) -> Ended {
         let client = session.client.clone();
         let id = session.id.clone();
         let outstanding = Outstanding::begin(self.setup.fabric_session.as_deref());
-        let params = json!({ "sessionId": id, "prompt": [{ "type": "text", "text": text }] });
+        let params = json!({ "sessionId": id, "prompt": prompt });
         let mut answer = {
             let client = client.clone();
             AbortOnDropHandle::new(tokio::spawn(async move { client.request("session/prompt", params).await }))

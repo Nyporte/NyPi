@@ -75,6 +75,9 @@ pub(crate) enum HubCommand {
         text: String,
         behavior: Option<Behavior>,
         focus: Option<Focus>,
+        /// What the user attached (decision D141), by vault path; why not, when the line's list
+        /// does not read. The shell checks each against the vault before anything is said.
+        attachments: Result<Vec<nypi_core::attachments::UserAttachment>, String>,
     },
     /// A prompt that is not the owner's words (`"source"`): a fired schedule, a goal review.
     Sourced(Result<Sourced, String>),
@@ -448,6 +451,16 @@ pub(crate) fn focus_of(command: &Value) -> Option<Focus> {
     Some(Focus { device: focus.device, folder: focus.cwd.display().to_string() })
 }
 
+/// What a prompt's line says the user attached (`"attachments"`, decision D141): none when it says
+/// nothing, and why not when what it says does not read as a list of them.
+fn attachments_of(command: &Value) -> Result<Vec<nypi_core::attachments::UserAttachment>, String> {
+    match command.get("attachments") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(list) => serde_json::from_value(list.clone())
+            .map_err(|error| format!("attachments is a list of {{ path, name }}: {error}")),
+    }
+}
+
 /// The command in a record an interface sent. Its `type` is the name a response repeats.
 pub(crate) fn parse(command: &Value) -> HubCommand {
     let kind = command["type"].as_str().unwrap_or_default();
@@ -462,6 +475,7 @@ pub(crate) fn parse(command: &Value) -> HubCommand {
                 _ => None,
             },
             focus: focus_of(command),
+            attachments: attachments_of(command),
         },
         "steer" => HubCommand::Steer(message()),
         "follow_up" => HubCommand::FollowUp(message()),
@@ -541,8 +555,17 @@ mod tests {
     fn records_become_commands_once_at_the_edge() {
         let prompt = parse(&json!({ "type": "prompt", "message": "hi", "streamingBehavior": "followUp" }));
         assert!(
-            matches!(prompt, HubCommand::Prompt { text, behavior: Some(Behavior::FollowUp), focus: None } if text == "hi")
+            matches!(prompt, HubCommand::Prompt { text, behavior: Some(Behavior::FollowUp), focus: None, attachments: Ok(none) } if text == "hi" && none.is_empty())
         );
+        // What the user attached comes by vault path (decision D141); a list that does not read is
+        // refused, never taken for none.
+        let attached = parse(&json!({ "type": "prompt", "message": "", "attachments": [
+            { "path": "attachments/shot.png", "name": "shot.png", "mimeType": "image/png", "bytes": 12 }
+        ] }));
+        let HubCommand::Prompt { attachments: Ok(attachments), text, .. } = attached else { panic!("a prompt") };
+        assert_eq!((text.as_str(), attachments.len(), attachments[0].path.as_str()), ("", 1, "attachments/shot.png"));
+        let broken = parse(&json!({ "type": "prompt", "message": "x", "attachments": "attachments/shot.png" }));
+        assert!(matches!(broken, HubCommand::Prompt { attachments: Err(_), .. }));
         let from = json!({ "type": "prompt", "message": "hi", "focus": { "device": "mini", "cwd": "/srv/app" } });
         let HubCommand::Prompt { focus: Some(focus), .. } = parse(&from) else { panic!("a prompt with its focus") };
         assert_eq!(focus.to_string(), "/srv/app on mini");

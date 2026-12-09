@@ -107,6 +107,10 @@ pub enum Trigger {
         /// before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
+        /// What the user attached to their message (decision D141), named, never its bytes:
+        /// shown to the Principal with its opening message, and handed on to the tasks it starts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::attachments::UserAttachment>,
     },
     /// A task the Principal started settled, and is its to review.
     TaskSettled(Box<Settled>),
@@ -193,6 +197,27 @@ impl Trigger {
             gathered,
             focus,
             trace_id: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// The same, with what the user attached to their message (decision D141). Sent with no
+    /// words, its topic names the files.
+    pub fn with_attachments(mut self, given: Vec<crate::attachments::UserAttachment>) -> Trigger {
+        if let Trigger::UserSignal { attachments, topic, .. } = &mut self {
+            if topic.trim().is_empty() {
+                *topic = one_line(&crate::attachments::summary(&given), 80);
+            }
+            *attachments = given;
+        }
+        self
+    }
+
+    /// What the user attached to the message that woke it.
+    pub fn attachments(&self) -> &[crate::attachments::UserAttachment] {
+        match self {
+            Trigger::UserSignal { attachments, .. } => attachments,
+            _ => &[],
         }
     }
 
@@ -255,7 +280,11 @@ impl Trigger {
             }
             Trigger::Inbound { note, .. } => format!("File {note}"),
             Trigger::SchedulePrompt { text, .. } => format!("Scheduled: {}", crate::ledger::short_title(text)),
-            Trigger::Idle { why, .. } => format!("Idle pass ({why})"),
+            Trigger::Idle { why, .. } => match why.as_str() {
+                "autopilot" => "Autopilot pass".into(),
+                "goal review" => "Goal review".into(),
+                _ => format!("Idle pass ({why})"),
+            },
         }
     }
 
@@ -493,6 +522,9 @@ struct Current {
     cause: Option<PulseId>,
     focus: Option<Focus>,
     conversation: Option<String>,
+    /// What the user attached to the requests it handles (decision D141): a task it starts takes
+    /// them unless `start_task` names others.
+    attachments: Vec<crate::attachments::UserAttachment>,
     work: Arc<Mutex<Touched>>,
 }
 
@@ -634,8 +666,9 @@ pub struct PrincipalParts {
     pub board: Option<Arc<crate::board_link::BoardLink>>,
     /// The episodic memory a briefing pack draws facts from.
     pub valve: Option<crate::valve::MemoryValve>,
-    /// The idle passes' budget, which a pack for idle time states.
-    pub dmn: crate::dmn::DmnSettings,
+    /// Hot-reloaded settings (DMN, GoalReview, Autopilot, vault archive age), read fresh on each
+    /// activation and Autopilot tick instead of cloned at startup (decision D142).
+    pub live_settings: Arc<crate::live_settings::LiveSettings>,
     /// How a reply that failed with a transient error is retried (`settings.retry`); a review
     /// that failed for good is held as long as a first retry waits before it runs again.
     pub retry: nypi_ai::retry::RetryPolicy,
@@ -683,6 +716,7 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
     }));
     let agent = Agent::new(AgentConfig { tools, ..parts.config.clone() }, Vec::new());
     let logs = Logs { paths: parts.paths.clone(), scrubber: parts.scrubber.clone() };
+    let settings_changed = crate::shared::settings_changed(&parts.paths.home);
     let executive = Runner {
         warm: fallback::warm(parts.acp.as_ref(), &parts.scrubber),
         standing,
@@ -696,6 +730,8 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         queued: Vec::new(),
         suspended: Vec::new(),
         held: Vec::new(),
+        autopilot: crate::autopilot::AutopilotController::new(),
+        settings_changed,
     };
     tokio::spawn(executive.run(waking));
     handle

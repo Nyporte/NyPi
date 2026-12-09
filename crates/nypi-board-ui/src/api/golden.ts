@@ -48,6 +48,36 @@ export const golden = {
       "text": "build it here"
     },
     {
+      "action": "say",
+      "attachments": [
+        {
+          "bytes": 183204,
+          "mimeType": "image/png",
+          "name": "shot.png",
+          "path": "attachments/shot.png"
+        }
+      ],
+      "text": "why does it fail here?"
+    },
+    {
+      "action": "say",
+      "attachments": [
+        {
+          "bytes": 52011,
+          "mimeType": "application/pdf",
+          "name": "report.pdf",
+          "path": "attachments/report.pdf"
+        },
+        {
+          "bytes": 2048,
+          "mimeType": "text/plain",
+          "name": "build-log.txt",
+          "path": "attachments/build-log.txt"
+        }
+      ],
+      "text": ""
+    },
+    {
       "action": "typing",
       "text": "what is le"
     },
@@ -96,6 +126,35 @@ export const golden = {
     {
       "action": "resetPrompt",
       "name": "chat"
+    },
+    {
+      "action": "setDmn",
+      "dmn": {
+        "enabled": true,
+        "everyHours": 12.0,
+        "idleMinutes": 30,
+        "maxPassesPerDay": 6,
+        "maxTokensPerDay": 300000,
+        "minIntervalMinutes": 120
+      }
+    },
+    {
+      "action": "setGoals",
+      "goals": {
+        "maxReviewsPerDay": 6,
+        "maxTokensPerDay": 300000,
+        "reviewEveryHours": 4.0
+      }
+    },
+    {
+      "action": "setAutopilot",
+      "autopilot": {
+        "cooldownSecs": 60,
+        "enabled": true,
+        "maxConsecutiveNoops": 2,
+        "maxConsecutivePasses": 8,
+        "maxTokensPerDay": 500000
+      }
     }
   ] satisfies wire.Action[],
   ActionResult: [
@@ -221,6 +280,14 @@ export const golden = {
       "traceId": "tr-1",
       "ttftMs": 420,
       "turnId": "turn-1",
+      "userAttachments": [
+        {
+          "bytes": 2048,
+          "mimeType": "text/plain",
+          "name": "build-log.txt",
+          "path": "attachments/build-log.txt"
+        }
+      ],
       "userText": "clean the build"
     },
     {
@@ -266,6 +333,7 @@ export const golden = {
       "traceId": null,
       "ttftMs": 0,
       "turnId": "turn-1-lookup",
+      "userAttachments": [],
       "userText": null
     },
     {
@@ -321,6 +389,7 @@ export const golden = {
       "traceId": "tr-1",
       "ttftMs": 0,
       "turnId": "turn-2",
+      "userAttachments": [],
       "userText": null
     }
   ] satisfies wire.ChatTurn[],
@@ -529,6 +598,7 @@ export const golden = {
             "traceId": "tr-1",
             "ttftMs": 0,
             "turnId": "turn-1",
+            "userAttachments": [],
             "userText": "clean the build"
           }
         ]
@@ -562,6 +632,7 @@ export const golden = {
           "traceId": "tr-1",
           "ttftMs": 0,
           "turnId": "turn-1",
+          "userAttachments": [],
           "userText": "clean the build"
         }
       ]
@@ -1093,6 +1164,13 @@ export const golden = {
   ] satisfies wire.OriginKind[],
   SettingsView: [
     {
+      "autopilot": {
+        "cooldownSecs": 60,
+        "enabled": false,
+        "maxConsecutiveNoops": 2,
+        "maxConsecutivePasses": 8,
+        "maxTokensPerDay": 500000
+      },
       "catalog": [
         {
           "contextWindow": 200000,
@@ -1103,6 +1181,19 @@ export const golden = {
           "reference": "provider/model-a"
         }
       ],
+      "dmn": {
+        "enabled": true,
+        "everyHours": 12.0,
+        "idleMinutes": 30,
+        "maxPassesPerDay": 6,
+        "maxTokensPerDay": 300000,
+        "minIntervalMinutes": 120
+      },
+      "goals": {
+        "maxReviewsPerDay": 6,
+        "maxTokensPerDay": 300000,
+        "reviewEveryHours": 4.0
+      },
       "levels": [
         "off",
         "low",
@@ -1177,7 +1268,27 @@ export const golden = {
       ]
     },
     {
+      "autopilot": {
+        "cooldownSecs": 60,
+        "enabled": false,
+        "maxConsecutiveNoops": 2,
+        "maxConsecutivePasses": 8,
+        "maxTokensPerDay": 500000
+      },
       "catalog": [],
+      "dmn": {
+        "enabled": false,
+        "everyHours": 12.0,
+        "idleMinutes": 30,
+        "maxPassesPerDay": 6,
+        "maxTokensPerDay": 300000,
+        "minIntervalMinutes": 120
+      },
+      "goals": {
+        "maxReviewsPerDay": 6,
+        "maxTokensPerDay": 300000,
+        "reviewEveryHours": 0.0
+      },
       "levels": [],
       "models": [],
       "principal": {

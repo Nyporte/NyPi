@@ -322,8 +322,21 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        // The board's page takes no files, so nothing in the window may ask for one.
-        completionHandler(nil)
+        // Only the board's own page, in its own frame, may ask for files (decision D141): what the
+        // user picks is uploaded to the board, which keeps it in the vault's attachments. A frame
+        // of anything else gets none.
+        guard frame.isMainFrame, let url = frame.request.url, isBoard(url) else {
+            completionHandler(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+        panel.beginSheetModal(for: window) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,

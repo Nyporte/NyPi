@@ -31,10 +31,20 @@ pub(super) struct LookupRequest {
     /// The turn whose reply it follows.
     pub(super) parent_turn_id: String,
     pub(super) user_text: String,
+    /// What the user attached to it (decision D141): the lookup is shown them too.
+    pub(super) attachments: Vec<crate::attachments::UserAttachment>,
     /// What chat already told the user.
     pub(super) opening: String,
     pub(super) focus: Option<crate::place::Focus>,
     pub(super) pulse: PulseId,
+}
+
+/// What the user said that a turn answers: their words, what they attached, and the message the
+/// model is given, the attachments put on it (decision D141).
+pub(super) struct Spoken<'a> {
+    pub(super) text: &'a str,
+    pub(super) attachments: Vec<crate::attachments::UserAttachment>,
+    pub(super) message: Message,
 }
 
 /// How telling the user a stimulus ended.
@@ -391,11 +401,21 @@ impl Module {
     /// A turn the user sees, for `text`, said when they had aborted `aborts` times, in the trace
     /// `trace`. Messages that arrive meanwhile join it; what arrived too late for it is returned,
     /// to be the next turn.
-    pub(super) async fn turn(&mut self, agent: &mut Agent, text: &str, aborts: u64, trace: &str) -> Vec<Said> {
+    pub(super) async fn turn(
+        &mut self,
+        agent: &mut Agent,
+        text: &str,
+        attachments: Vec<crate::attachments::UserAttachment>,
+        aborts: u64,
+        trace: &str,
+    ) -> Vec<Said> {
+        // What the user attached is put before the model with their words (decision D141).
+        let message = self.attaching.message(text, &attachments, self.live.focus().as_ref());
         let mut conversation = agent.messages.clone();
-        conversation.push(Message::user_text(text));
+        conversation.push(message.clone());
         let cancel = self.live.begin_answer(conversation, aborts, trace);
-        self.answer(agent, text, trace, nypi_agent::RunScope { cancel, focus: None }).await;
+        let said = Spoken { text, attachments, message };
+        self.answer(agent, said, trace, nypi_agent::RunScope { cancel, focus: None }).await;
         // What joined after the answer's last request is taken here, once nothing joins any more.
         self.live.end_answer();
         self.live.left_over(agent.handle().steering.take_all())
@@ -404,18 +424,20 @@ impl Module {
     /// The first reply to the user's message (decision D114): at once, with no tools and
     /// memories by words only. Its marker says what follows: nothing, a lookup, or the
     /// Principal. `scope` is the answer's from its preparation on.
-    async fn answer(&mut self, agent: &mut Agent, text: &str, trace: &str, scope: nypi_agent::RunScope) {
+    async fn answer(&mut self, agent: &mut Agent, said: Spoken<'_>, trace: &str, scope: nypi_agent::RunScope) {
         let began = Instant::now();
+        let Spoken { text, attachments, mut message } = said;
+        // What the user said, in words: their text, else the names of what they attached.
+        let words = crate::attachments::words_or_summary(text, &attachments);
         let pulse = self.bus.publish(
             PulseSource::user(&self.channel),
             None,
-            PulsePayload::UserMessage { delivery: Delivery::Prompt, text: text.to_string() },
+            PulsePayload::UserMessage { delivery: Delivery::Prompt, text: words.clone() },
         );
         let mut prompts: Vec<Message> = Vec::new();
-        let mut message = Message::user_text(text);
         let mut recalled = Vec::new();
         if let Some(valve) = &self.valve
-            && let Some(decision) = valve.consider_now(text, &agent.messages)
+            && let Some(decision) = valve.consider_now(&words, &agent.messages)
         {
             recalled = decision.surfaced.iter().map(|memory| format!("{}: {}", memory.id, memory.text)).collect();
             crate::valve::attach(&mut message, &decision);
@@ -439,9 +461,13 @@ impl Module {
             ..Shown::new("the user", crate::flight::FlightOrigin::UserSay)
         };
         let (mut added, seen) = self.run_turn(agent, prompts, scope, &pulse, &shown).await;
+        // An image is seen in its own turn only: its bytes go from the history now, the line
+        // naming it stays (decision D141).
+        crate::attachments::strip_images(&mut agent.messages);
         let ttft_ms = shown.ttft_ms(began);
         if self.live.answer_aborted() || ended_aborted(&added) {
-            return self.answer_stopped(agent, text, &pulse, &shown, (&added, &seen), recalled, ttft_ms);
+            let asked = (text, attachments.as_slice());
+            return self.answer_stopped(agent, asked, &pulse, &shown, (&added, &seen), recalled, ttft_ms);
         }
         let action = strip_reply(&mut added);
         strip_reply(&mut agent.messages);
@@ -470,8 +496,9 @@ impl Module {
             let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
             let conversation = conversation_slice(&self.live.conversation()).unwrap_or_default();
             let activation = crate::principal::new_activation_id();
-            let trigger =
-                Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone()).with_trace(&turn_id);
+            let trigger = Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone())
+                .with_attachments(attachments.clone())
+                .with_trace(&turn_id);
             let topic = trigger.topic();
             self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
             self.log_turn(
@@ -481,6 +508,7 @@ impl Module {
                     origin: "userSay".into(),
                     focus,
                     user_text: Some(text.to_string()),
+                    user_attachments: attachments.to_vec(),
                     recalled_memories: recalled,
                     signals_fired: vec![SignalFired { topic, urgency: "normal".into(), activation_id: activation }],
                     reply_text: format!("(the chat model failed: {error})"),
@@ -527,6 +555,7 @@ impl Module {
             self.pending_lookup = Some(LookupRequest {
                 parent_turn_id: turn_id.clone(),
                 user_text: text.to_string(),
+                attachments: attachments.clone(),
                 opening: reply.clone(),
                 focus: focus.clone(),
                 pulse: pulse.clone(),
@@ -543,7 +572,8 @@ impl Module {
         let mut fired = Vec::new();
         if let Some(urgency) = urgency {
             let conversation = conversation_slice(&agent.messages).unwrap_or_default();
-            let trigger = Trigger::user_signal(text, urgency, conversation, gathered(&seen), focus.clone());
+            let trigger = Trigger::user_signal(text, urgency, conversation, gathered(&seen), focus.clone())
+                .with_attachments(attachments.clone());
             fired.push(self.signal(trigger.with_trace(&turn_id), &pulse));
         }
         self.log_turn(
@@ -553,6 +583,7 @@ impl Module {
                 origin: "userSay".into(),
                 focus,
                 user_text: Some(text.to_string()),
+                user_attachments: attachments.to_vec(),
                 recalled_memories: recalled,
                 signals_fired: fired,
                 reply_text: reply,
@@ -572,7 +603,7 @@ impl Module {
     fn answer_stopped(
         &mut self,
         agent: &mut Agent,
-        text: &str,
+        (text, attachments): (&str, &[crate::attachments::UserAttachment]),
         pulse: &PulseId,
         shown: &Shown,
         (added, seen): (&[Message], &[AgentEvent]),
@@ -598,6 +629,7 @@ impl Module {
                 origin: "userSay".into(),
                 focus: self.live.focus(),
                 user_text: Some(text.to_string()),
+                user_attachments: attachments.to_vec(),
                 recalled_memories: recalled,
                 reply_text: "(stopped by the user)".into(),
                 ttft_ms,
@@ -645,8 +677,10 @@ impl Module {
         // A lookup is of the trace its turn began.
         .of(None, Some(request.parent_turn_id.clone()));
         let scope = nypi_agent::RunScope { cancel, focus: request.focus.clone() };
-        let (mut added, seen) =
-            self.run_turn(lookup, vec![Message::user_text(opening)], scope, &request.pulse, &shown).await;
+        // The lookup is shown what the user attached as well (decision D141).
+        let mut opening = Message::user_text(opening);
+        self.attaching.onto(&mut opening, &request.attachments, request.focus.as_ref());
+        let (mut added, seen) = self.run_turn(lookup, vec![opening], scope, &request.pulse, &shown).await;
         let stopped = self.live.finish();
         let ended = matches!(stopped, Some(Stop::Abort | Stop::Closed | Stop::Reset));
         if stopped == Some(Stop::Message) {
@@ -696,7 +730,8 @@ impl Module {
                 conversation,
                 gathered(&seen),
                 request.focus.clone(),
-            );
+            )
+            .with_attachments(request.attachments.clone());
             let fired = self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse);
             self.log_turn(record(format!("(the lookup failed: {error})"), vec![fired]), &added, &seen);
             let trace_id = Some(request.parent_turn_id.clone());
@@ -733,7 +768,8 @@ impl Module {
         if let Some(urgency) = urgency {
             let conversation = conversation_slice(&chat.messages).unwrap_or_default();
             let trigger =
-                Trigger::user_signal(&request.user_text, urgency, conversation, gathered(&seen), request.focus.clone());
+                Trigger::user_signal(&request.user_text, urgency, conversation, gathered(&seen), request.focus.clone())
+                    .with_attachments(request.attachments.clone());
             fired.push(self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse));
         }
         self.log_turn(record(reply, fired), &added, &seen);

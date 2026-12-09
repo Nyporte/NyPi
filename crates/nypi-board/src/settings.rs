@@ -6,7 +6,8 @@
 //! it is the user's interface, and nothing the agent can call reaches either file (`Protected`).
 
 use nypi_board_proto::{
-    ActionResult, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, RunnerChoice, SettingsView,
+    ActionResult, AutopilotSetting, DmnSetting, GoalsSetting, ModelChoice, ModelSetting, PrincipalSetting,
+    PromptSetting, RunnerChoice, SettingsView,
 };
 use nypi_core::config::{Paths, Settings, TaskSettings, WorkerRunner};
 use nypi_core::live_settings::{MODEL_SLOTS, value_at};
@@ -86,7 +87,27 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
         })
         .collect();
     let levels = nypi_ai::ThinkingLevel::ALL.iter().map(|level| level.as_str().to_string()).collect();
-    Ok(SettingsView { models, catalog, levels, prompts, principal: principal(&settings) })
+    let dmn = DmnSetting {
+        enabled: settings.dmn.enabled,
+        idle_minutes: settings.dmn.idle_minutes,
+        min_interval_minutes: settings.dmn.min_interval_minutes(),
+        every_hours: settings.dmn.every_hours,
+        max_passes_per_day: u32::try_from(settings.dmn.max_passes_per_day).unwrap_or(u32::MAX),
+        max_tokens_per_day: settings.dmn.daily_tokens,
+    };
+    let goals = GoalsSetting {
+        review_every_hours: settings.goals.review_every_hours,
+        max_reviews_per_day: u32::try_from(settings.goals.max_reviews_per_day).unwrap_or(u32::MAX),
+        max_tokens_per_day: settings.goals.max_tokens_per_day,
+    };
+    let autopilot = AutopilotSetting {
+        enabled: settings.autopilot.enabled,
+        cooldown_secs: settings.autopilot.cooldown_secs,
+        max_consecutive_passes: settings.autopilot.max_consecutive_passes,
+        max_consecutive_noops: settings.autopilot.max_consecutive_noops,
+        max_tokens_per_day: settings.autopilot.max_tokens_per_day,
+    };
+    Ok(SettingsView { models, catalog, levels, prompts, principal: principal(&settings), dmn, goals, autopilot })
 }
 
 /// Why the settings do not let the coding agent `name` run; None when they do.
@@ -235,6 +256,126 @@ pub fn set_principal_fallback(paths: &Paths, enabled: bool) -> ActionResult {
         "When the coding agent fails, the planning step fails, and you are told."
     };
     save(paths, "principal.fallbackToNative", serde_json::json!(enabled), message)
+}
+
+/// Atomically save a validated top-level settings section after verifying `settings.json` reads
+/// cleanly (decision D135). Fires `notify_settings_changed` so hub loops hot-reload immediately.
+fn save_section(
+    paths: &Paths,
+    section: &str,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    message: &str,
+) -> ActionResult {
+    if let Err(error) = load(paths) {
+        return refused(format!("Could not save it: {error}."));
+    }
+    match Settings::update_global_section(paths, section, edit) {
+        Ok(()) => done(message),
+        Err(error) => refused(format!("Could not save it: {error:#}")),
+    }
+}
+
+/// Update DMN idle-pass settings (`dmn`, decision D142). Preserves untouched keys like `dmn.model`,
+/// writes canonical `minGapHours` and `dailyTokens`, and removes legacy alias keys to avoid drift.
+pub fn set_dmn(paths: &Paths, dmn: DmnSetting) -> ActionResult {
+    if !(1..=10_080).contains(&dmn.idle_minutes) {
+        return refused("DMN idle threshold must be between 1 and 10080 minutes.");
+    }
+    if !(1..=10_080).contains(&dmn.min_interval_minutes) {
+        return refused("DMN minimum interval must be between 1 and 10080 minutes.");
+    }
+    if !dmn.every_hours.is_finite() || !(0.0..=720.0).contains(&dmn.every_hours) {
+        return refused("DMN fallback interval must be between 0 and 720 hours.");
+    }
+    if !(1..=500).contains(&dmn.max_passes_per_day) {
+        return refused("DMN max passes per day must be between 1 and 500.");
+    }
+    if !(1_000..=100_000_000).contains(&dmn.max_tokens_per_day) {
+        return refused("DMN daily token budget must be between 1,000 and 100,000,000.");
+    }
+    // Round to 4 decimals so common minute values (30 -> 0.5, 45 -> 0.75, 120 -> 2.0) stay tidy.
+    let min_gap_hours = ((dmn.min_interval_minutes as f64 / 60.0) * 10_000.0).round() / 10_000.0;
+    let message = if dmn.enabled {
+        "DMN settings saved and active from the next scheduler check."
+    } else {
+        "DMN turned off and saved."
+    };
+    save_section(
+        paths,
+        "dmn",
+        |map| {
+            map.insert("enabled".into(), serde_json::json!(dmn.enabled));
+            map.insert("idleMinutes".into(), serde_json::json!(dmn.idle_minutes));
+            map.insert("minGapHours".into(), serde_json::json!(min_gap_hours));
+            map.insert("everyHours".into(), serde_json::json!(dmn.every_hours));
+            map.insert("maxPassesPerDay".into(), serde_json::json!(dmn.max_passes_per_day));
+            map.insert("dailyTokens".into(), serde_json::json!(dmn.max_tokens_per_day));
+            map.remove("minIntervalMinutes");
+            map.remove("maxTokensPerDay");
+        },
+        message,
+    )
+}
+
+/// Update periodic GoalReview cadence and independent daily budget (`goals`, decision D142).
+pub fn set_goals(paths: &Paths, goals: GoalsSetting) -> ActionResult {
+    if !goals.review_every_hours.is_finite() || !(0.0..=720.0).contains(&goals.review_every_hours) {
+        return refused("Goal review interval must be between 0 and 720 hours.");
+    }
+    if !(1..=500).contains(&goals.max_reviews_per_day) {
+        return refused("Max goal reviews per day must be between 1 and 500.");
+    }
+    if !(1_000..=100_000_000).contains(&goals.max_tokens_per_day) {
+        return refused("Goal review daily token budget must be between 1,000 and 100,000,000.");
+    }
+    let message = if goals.review_every_hours > 0.0 {
+        "Goal review schedule and budget saved; active immediately."
+    } else {
+        "Periodic goal reviews disabled and budget saved."
+    };
+    save_section(
+        paths,
+        "goals",
+        |map| {
+            map.insert("reviewEveryHours".into(), serde_json::json!(goals.review_every_hours));
+            map.insert("maxReviewsPerDay".into(), serde_json::json!(goals.max_reviews_per_day));
+            map.insert("maxTokensPerDay".into(), serde_json::json!(goals.max_tokens_per_day));
+        },
+        message,
+    )
+}
+
+/// Update Autopilot continuous progression settings (`autopilot`, decision D142).
+pub fn set_autopilot(paths: &Paths, autopilot: AutopilotSetting) -> ActionResult {
+    if !(5..=86_400).contains(&autopilot.cooldown_secs) {
+        return refused("Autopilot cooldown must be between 5 and 86400 seconds.");
+    }
+    if !(1..=200).contains(&autopilot.max_consecutive_passes) {
+        return refused("Autopilot max consecutive passes must be between 1 and 200.");
+    }
+    if !(1..=50).contains(&autopilot.max_consecutive_noops) {
+        return refused("Autopilot no-op circuit breaker threshold must be between 1 and 50.");
+    }
+    if !(1_000..=100_000_000).contains(&autopilot.max_tokens_per_day) {
+        return refused("Autopilot daily token budget must be between 1,000 and 100,000,000.");
+    }
+    let message = if autopilot.enabled {
+        "Autopilot saved and active immediately."
+    } else {
+        "Autopilot turned off; any pending cooldown is cancelled."
+    };
+    save_section(
+        paths,
+        "autopilot",
+        |map| {
+            map.insert("enabled".into(), serde_json::json!(autopilot.enabled));
+            map.insert("cooldownSecs".into(), serde_json::json!(autopilot.cooldown_secs));
+            map.insert("maxConsecutivePasses".into(), serde_json::json!(autopilot.max_consecutive_passes));
+            map.insert("maxConsecutiveNoops".into(), serde_json::json!(autopilot.max_consecutive_noops));
+            map.insert("maxTokensPerDay".into(), serde_json::json!(autopilot.max_tokens_per_day));
+        },
+        message,
+    )
 }
 
 pub fn save_prompt(paths: &Paths, name: &str, text: &str) -> ActionResult {
@@ -454,5 +595,81 @@ mod tests {
         assert!(!save_prompt(&paths, "../settings", "x").ok, "only the prompts there are");
         assert!(reset_prompt(&paths, "chat").ok);
         assert!(!view(&paths).unwrap().prompts.iter().any(|prompt| prompt.edited));
+    }
+
+    /// Decision D142: DMN, Goals, and Autopilot settings round-trip through the board API,
+    /// validate bounds, preserve untouched sibling keys (like `dmn.model`), refuse broken files,
+    /// and hot-reload through `LiveSettings` with zero restart.
+    #[test]
+    fn dmn_goals_and_autopilot_settings_round_trip_validate_and_hot_reload() {
+        let (_dir, paths) = home();
+        std::fs::write(
+            paths.settings(),
+            r#"{ "entry": "nypi.example.com:443", "dmn": { "model": "anthropic/claude-haiku" } }"#,
+        )
+        .unwrap();
+        let initial = load(&paths).unwrap();
+        let live = nypi_core::live_settings::LiveSettings::new(&paths, &paths.home, &initial);
+
+        let before = view(&paths).unwrap();
+        assert!(!before.dmn.enabled);
+        assert_eq!(before.dmn.min_interval_minutes, 120);
+        assert_eq!(before.goals.review_every_hours, 0.0);
+        assert_eq!(before.goals.max_reviews_per_day, 6);
+        assert!(!before.autopilot.enabled);
+        assert_eq!(before.autopilot.cooldown_secs, 60);
+
+        // Invalid inputs are refused and leave the file untouched.
+        let bytes = std::fs::read(paths.settings()).unwrap();
+        assert!(!set_dmn(&paths, DmnSetting { idle_minutes: 0, ..before.dmn.clone() }).ok);
+        assert!(!set_dmn(&paths, DmnSetting { max_tokens_per_day: 500, ..before.dmn.clone() }).ok);
+        assert!(!set_goals(&paths, GoalsSetting { review_every_hours: -1.0, ..before.goals.clone() }).ok);
+        assert!(!set_goals(&paths, GoalsSetting { max_reviews_per_day: 0, ..before.goals.clone() }).ok);
+        assert!(!set_autopilot(&paths, AutopilotSetting { cooldown_secs: 2, ..before.autopilot.clone() }).ok);
+        assert!(!set_autopilot(&paths, AutopilotSetting { max_consecutive_noops: 0, ..before.autopilot.clone() }).ok);
+        assert_eq!(std::fs::read(paths.settings()).unwrap(), bytes);
+
+        // Valid updates persist cleanly and are immediately visible through LiveSettings & view().
+        let next_dmn = DmnSetting {
+            enabled: true,
+            idle_minutes: 20,
+            min_interval_minutes: 45,
+            every_hours: 8.0,
+            max_passes_per_day: 10,
+            max_tokens_per_day: 400_000,
+        };
+        assert!(set_dmn(&paths, next_dmn.clone()).ok);
+        let next_goals = GoalsSetting { review_every_hours: 3.0, max_reviews_per_day: 8, max_tokens_per_day: 350_000 };
+        assert!(set_goals(&paths, next_goals.clone()).ok);
+        let next_auto = AutopilotSetting {
+            enabled: true,
+            cooldown_secs: 45,
+            max_consecutive_passes: 6,
+            max_consecutive_noops: 3,
+            max_tokens_per_day: 600_000,
+        };
+        assert!(set_autopilot(&paths, next_auto.clone()).ok);
+
+        let after = view(&paths).unwrap();
+        assert_eq!(after.dmn, next_dmn);
+        assert_eq!(after.goals, next_goals);
+        assert_eq!(after.autopilot, next_auto);
+
+        let reloaded = live.settings();
+        assert!(reloaded.dmn.enabled);
+        assert_eq!(reloaded.dmn.model.as_deref(), Some("anthropic/claude-haiku"), "untouched sibling preserved");
+        assert_eq!(reloaded.dmn.min_interval_minutes(), 45);
+        assert_eq!(reloaded.goals.review_every_hours, 3.0);
+        assert_eq!(reloaded.goals.max_reviews_per_day, 8);
+        assert!(reloaded.autopilot.enabled);
+        assert_eq!(reloaded.autopilot.cooldown_secs, 45);
+        assert_eq!(reloaded.autopilot.max_tokens_per_day, 600_000);
+
+        // Broken settings.json is never overwritten (D135).
+        std::fs::write(paths.settings(), "{ broken").unwrap();
+        assert!(!set_dmn(&paths, next_dmn).ok);
+        assert!(!set_goals(&paths, next_goals).ok);
+        assert!(!set_autopilot(&paths, next_auto).ok);
+        assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), "{ broken");
     }
 }

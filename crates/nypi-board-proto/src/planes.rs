@@ -293,6 +293,8 @@ pub struct ChatTurn {
     /// Where the owner was: the device and folder.
     pub focus: Option<String>,
     pub user_text: Option<String>,
+    /// What the user attached to their message (decision D141); empty in turns logged before.
+    pub user_attachments: Vec<crate::UserAttachment>,
     pub stimulus: Option<StimulusView>,
     pub recalled_memories: Vec<String>,
     pub thinking: String,

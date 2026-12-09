@@ -69,7 +69,16 @@ fn the_owners_request_is_briefed_with_its_plan_notes_memories_and_assets() {
         })
         .unwrap();
     let dmn = nypi_core::dmn::DmnSettings::default();
-    let sources = Sources { paths: &paths, vault: Some(&vault), valve: Some(&valve), dmn: &dmn };
+    let goals = nypi_core::config::GoalSettings::default();
+    let autopilot = nypi_core::autopilot::AutopilotSettings::default();
+    let sources = Sources {
+        paths: &paths,
+        vault: Some(&vault),
+        valve: Some(&valve),
+        dmn: &dmn,
+        goals: &goals,
+        autopilot: &autopilot,
+    };
     // The pack is looked up by the user's own words (decision D114), not by the line-long topic.
     let trigger = Trigger::user_signal(
         "When does the Atlas contract renew, and is the shop's checkout ready?",
@@ -115,7 +124,10 @@ fn a_review_and_idle_time_are_briefed_for_what_they_are() {
     )
     .unwrap();
     let dmn = nypi_core::dmn::DmnSettings::default();
-    let sources = Sources { paths: &paths, vault: Some(&vault), valve: None, dmn: &dmn };
+    let goals = nypi_core::config::GoalSettings::default();
+    let autopilot = nypi_core::autopilot::AutopilotSettings::default();
+    let sources =
+        Sources { paths: &paths, vault: Some(&vault), valve: None, dmn: &dmn, goals: &goals, autopilot: &autopilot };
     let settled = Settled {
         task: "t-1".into(),
         ledger_task: None,

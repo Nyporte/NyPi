@@ -17,6 +17,7 @@ import { planningWords, runnerLabel } from "@/lib/principal";
 import { Reveal } from "@/components/detail/parts";
 import { Button, CopyButton, ErrorNote, PageHead, SectionTitle, Skeleton, TwoStepButton } from "@/components/ui";
 import { Specialists } from "./Specialists";
+import { AutonomySection } from "./Autonomy";
 
 /** `principal` is given to the Planning card alone: who runs the Principal is chosen there, beside
  * the model that NyPi's own loop plans on or falls back to. */
@@ -278,6 +279,14 @@ export function SettingsView() {
                 ))}
               </div>
             </section>
+            <AutonomySection
+              className="mt-12"
+              dmn={data.dmn}
+              goals={data.goals}
+              autopilot={data.autopilot}
+              reload={reload}
+              onDirty={onDirty}
+            />
             <Specialists className="mt-12" />
             <section className="mt-12">
               <SectionTitle aside={dirty.size > 0 ? <span className="text-warn">{dirty.size} 个未保存</span> : null}>提示词</SectionTitle>

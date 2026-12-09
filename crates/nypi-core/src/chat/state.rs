@@ -18,6 +18,7 @@ use nypi_ai::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::log::new_turn_id;
+use crate::attachments::UserAttachment;
 use crate::place::Focus;
 use crate::pulse::{Delivery, PulseBus, PulsePayload, PulseSource};
 
@@ -66,6 +67,11 @@ pub(super) struct Said {
     /// The trace of the turn it is part of: what is said before chat takes it up is one turn, and
     /// shares one (decision D136).
     pub(super) trace: String,
+    /// What they attached to it (decision D141), named; put before the model as the turn begins.
+    pub(super) attachments: Vec<UserAttachment>,
+    /// What the message steered into an answer reads as (`text_of`), when it joined one: how a
+    /// message the answer did not take is known again among those that joined it.
+    pub(super) steered: String,
 }
 
 /// Chat's state, and where the user was when they said what it answers.
@@ -186,11 +192,19 @@ impl Live {
         matches!(self.state.lock().unwrap().phase, Phase::Answering { aborted: true, .. })
     }
 
-    /// The user said `text` from `focus`: it joins the answer under way, steering it. When chat is
+    /// The user said `text` from `focus`, with `attachments` (decision D141): it joins the answer
+    /// under way, steering it as `message` makes it (the attachments put on it). When chat is
     /// not answering, or the conversation is moving to another session, it is a turn of its own,
     /// with whatever else chat has not taken up yet, and `send` queues it, under the lock, so that
     /// turn is queued whole when chat takes it up. The trace of the turn it is part of.
-    pub(super) fn say(&self, text: &str, focus: Option<Focus>, send: impl FnOnce(Said)) -> String {
+    pub(super) fn say(
+        &self,
+        text: &str,
+        attachments: Vec<UserAttachment>,
+        focus: Option<Focus>,
+        message: impl FnOnce(&str, &[UserAttachment], Option<&Focus>) -> Message,
+        send: impl FnOnce(Said),
+    ) -> String {
         let mut state = self.state.lock().unwrap();
         let aborts = state.aborts;
         let ChatState {
@@ -207,20 +221,33 @@ impl Live {
             };
             state.next = Some((aborts, trace.clone()));
             state.said += 1;
-            send(Said { text: text.to_string(), focus, aborts, trace: trace.clone() });
+            let steered = String::new();
+            send(Said { text: text.to_string(), focus, aborts, trace: trace.clone(), attachments, steered });
             return trace;
         };
         let trace = trace.clone();
         if focus.is_some() {
             *held = focus;
         }
-        joined.push(Said { text: text.to_string(), focus: held.clone(), aborts, trace: trace.clone() });
-        let message = Message::user_text(text);
+        let message = message(text, &attachments, held.as_ref());
+        let steered = match &message {
+            Message::User(user) => nypi_ai::text_of(&user.content),
+            _ => String::new(),
+        };
+        let words = crate::attachments::words_or_summary(text, &attachments);
+        joined.push(Said {
+            text: text.to_string(),
+            focus: held.clone(),
+            aborts,
+            trace: trace.clone(),
+            attachments,
+            steered,
+        });
         conversation.push(message.clone());
         self.bus.publish(
             PulseSource::user(&self.channel),
             None,
-            PulsePayload::UserMessage { delivery: Delivery::Steer, text: text.to_string() },
+            PulsePayload::UserMessage { delivery: Delivery::Steer, text: words },
         );
         // Under the lock: a turn that is ending takes what was steered after it lets go.
         self.agent.steer(message);
@@ -293,9 +320,16 @@ impl Live {
             .map(|text| {
                 joined
                     .iter_mut()
-                    .find(|entry| entry.as_ref().is_some_and(|said| said.text == text))
+                    .find(|entry| entry.as_ref().is_some_and(|said| said.steered == text))
                     .and_then(Option::take)
-                    .unwrap_or_else(|| Said { text, focus: fallback.clone(), aborts, trace: String::new() })
+                    .unwrap_or_else(|| Said {
+                        text,
+                        focus: fallback.clone(),
+                        aborts,
+                        trace: String::new(),
+                        attachments: Vec::new(),
+                        steered: String::new(),
+                    })
             })
             .map(|said| Said { trace: trace.clone(), ..said })
             .collect();
@@ -421,7 +455,8 @@ mod tests {
     /// The user says `text`: the trace of its turn, and what was queued as a turn of its own.
     fn say(live: &Live, text: &str, focus: Option<Focus>) -> (String, Option<Said>) {
         let mut own = None;
-        let trace = live.say(text, focus, |said| own = Some(said));
+        let plain = |text: &str, _: &[UserAttachment], _: Option<&Focus>| Message::user_text(text);
+        let trace = live.say(text, Vec::new(), focus, plain, |said| own = Some(said));
         (trace, own)
     }
 

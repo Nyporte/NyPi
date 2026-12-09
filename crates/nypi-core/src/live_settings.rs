@@ -189,7 +189,20 @@ pub fn value_at<'a>(settings: &'a Value, key: &str) -> &'a Value {
     key.split('.').fold(settings, |node, part| &node[part])
 }
 
-type Stamp = Vec<Option<(SystemTime, u64)>>;
+/// File identity for hot-reload change detection. Includes Unix `(dev, ino)` so atomic
+/// write-and-rename updates (`Settings::save_global`) that preserve byte length within one
+/// filesystem timestamp tick are still detected immediately (decision D142).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+type Stamp = Vec<Option<FileStamp>>;
 
 struct State {
     stamp: Stamp,
@@ -463,10 +476,19 @@ fn as_model(value: &Value) -> Option<String> {
 }
 
 fn stamp(files: &[PathBuf]) -> Stamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     files
         .iter()
         .map(|file| {
-            std::fs::metadata(file).ok().map(|meta| (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()))
+            std::fs::metadata(file).ok().map(|meta| FileStamp {
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                len: meta.len(),
+                #[cfg(unix)]
+                dev: meta.dev(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            })
         })
         .collect()
 }

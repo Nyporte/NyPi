@@ -17,6 +17,7 @@ use chrono::Utc;
 use nypi_core::config::{Paths, Settings};
 use nypi_core::dmn::DmnSettings;
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
+use nypi_core::live_settings::LiveSettings;
 use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::{PulseBus, PulsePayload, PulseSource};
 use nypi_core::schedule::{Action, CommandWhen, Firing, ScheduleEvent, ScheduleStore, Trigger};
@@ -33,39 +34,86 @@ pub struct Round {
     pub orders: Vec<Order>,
 }
 
+/// Dynamic timer for periodic `Order::GoalReview` scheduling (decision D142).
+/// Keeps the anchor instant of the last arm/firing so hot-reloading `goals.reviewEveryHours`
+/// immediately enables, disables, or recomputes the next deadline without restarting the hub.
+#[derive(Clone, Debug, Default)]
+struct GoalReviewSchedule {
+    /// When the current review interval started counting; `None` while disabled (`<= 0`).
+    anchor: Option<tokio::time::Instant>,
+}
+
+impl GoalReviewSchedule {
+    fn new(interval: Option<Duration>, now: tokio::time::Instant) -> Self {
+        GoalReviewSchedule { anchor: interval.map(|_| now) }
+    }
+
+    /// Recompute the next firing instant against the latest hot-reloaded `interval`.
+    /// - Disabled (`None`): clears anchor so re-enabling later starts a fresh interval from then.
+    /// - Enabled while disarmed: arms anchor at `now` and returns `Some(now + interval)`.
+    /// - Enabled while armed: returns `Some(anchor + interval)` so shortening fires promptly and
+    ///   lengthening defers accordingly.
+    fn next_due(&mut self, interval: Option<Duration>, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let Some(every) = interval else {
+            self.anchor = None;
+            return None;
+        };
+        let anchor = *self.anchor.get_or_insert(now);
+        Some(anchor + every)
+    }
+
+    /// Re-validate live `interval` when the timer wakes so a concurrent hot-disable never emits a
+    /// stale `Order::GoalReview`. Advances `anchor` to `now` when firing.
+    fn fire_if_due(&mut self, interval: Option<Duration>, now: tokio::time::Instant) -> bool {
+        let Some(every) = interval else {
+            self.anchor = None;
+            return false;
+        };
+        let Some(anchor) = self.anchor else {
+            self.anchor = Some(now);
+            return false;
+        };
+        if now >= anchor + every {
+            self.anchor = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Check the schedules in the background for as long as the hub runs. What fires is shown by
 /// the interface named by `shown_in` and goes through the outbox to the channels; what is to be
-/// done goes to `jobs`.
+/// done goes to `jobs`. Reads `dmn` from `live` on every round (decision D142).
 pub fn spawn(
     paths: Paths,
-    dmn: DmnSettings,
+    live: Arc<LiveSettings>,
     inspector: Arc<Inspector>,
     notifier: Option<Notifier>,
     bus: Option<PulseBus>,
     shown_in: Option<&'static str>,
     jobs: Jobs,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_in(Taker::Other, paths, dmn, inspector, notifier, bus, shown_in, jobs, None, None)
+    spawn_in(Taker::Other, paths, live, inspector, notifier, bus, shown_in, jobs, None, false)
 }
 
 /// `spawn`, for the daemon, a hub that reaches other devices: a command condition set at a folder
-/// on one of them is checked there (decision D80). `goal_reviews` is how often the hub reviews the
-/// goals (principle B4), when it does; the first comes one interval after the start.
+/// on one of them is checked there (decision D80). Both `dmn` and `goals.reviewEveryHours` are
+/// hot-reloaded through `live` on every tick and settings change (decision D142).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_with(
     paths: Paths,
-    dmn: DmnSettings,
+    live: Arc<LiveSettings>,
     inspector: Arc<Inspector>,
     notifier: Option<Notifier>,
     bus: Option<PulseBus>,
     shown_in: Option<&'static str>,
     jobs: Jobs,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
-    goal_reviews: Option<Duration>,
 ) -> tokio::task::JoinHandle<()> {
     // Read once: whether a conversation has chat in front is settled when the hub starts.
-    let taker = Taker::Daemon { chat: names_chat(&load_settings(&paths)) };
-    spawn_in(taker, paths, dmn, inspector, notifier, bus, shown_in, jobs, devices, goal_reviews)
+    let taker = Taker::Daemon { chat: names_chat(&live.settings()) };
+    spawn_in(taker, paths, live, inspector, notifier, bus, shown_in, jobs, devices, true)
 }
 
 /// Whose conversation a fired prompt goes to, as the process doing the round knows it.
@@ -102,32 +150,49 @@ fn load_settings(paths: &Paths) -> Settings {
 fn spawn_in(
     taker: Taker,
     paths: Paths,
-    dmn: DmnSettings,
+    live: Arc<LiveSettings>,
     inspector: Arc<Inspector>,
     notifier: Option<Notifier>,
     bus: Option<PulseBus>,
     shown_in: Option<&'static str>,
     jobs: Jobs,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
-    goal_reviews: Option<Duration>,
+    enable_goal_reviews: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut checked = BTreeMap::new();
         let mut interval = tokio::time::interval(CHECK_EVERY);
-        let mut next_review = goal_reviews.map(|every| tokio::time::Instant::now() + every);
+        let initial_review = enable_goal_reviews.then(|| live.settings().goals.review_interval()).flatten();
+        let mut reviews = GoalReviewSchedule::new(initial_review, tokio::time::Instant::now());
+        let settings_changed = nypi_core::shared::settings_changed(&paths.home);
         loop {
+            // Register settings-change listener before sampling `live.settings()` so an in-process
+            // save (e.g. board Settings Save) racing right after this read is never missed.
+            let notified = settings_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let settings = live.settings();
+            let now = tokio::time::Instant::now();
+            let next_review =
+                enable_goal_reviews.then(|| reviews.next_due(settings.goals.review_interval(), now)).flatten();
             tokio::select! {
                 _ = interval.tick() => {}
+                _ = &mut notified => {
+                    // Settings changed in-process: recompute goal review timer and run a fresh
+                    // DMN check immediately on the reloaded settings.
+                }
                 _ = sleep_until(next_review) => {
-                    if let (Some(at), Some(every)) = (next_review.as_mut(), goal_reviews) {
-                        *at += every;
+                    let latest = live.settings();
+                    if reviews.fire_if_due(latest.goals.review_interval(), tokio::time::Instant::now()) {
+                        crate::daemon::log("goal review due");
+                        jobs.take(Order::GoalReview);
                     }
-                    crate::daemon::log("goal review due");
-                    jobs.take(Order::GoalReview);
                     continue;
                 }
             }
-            let round = run_for(taker, &paths, &dmn, &mut checked, bus.as_ref(), devices.clone());
+            let latest = live.settings();
+            let round = run_for(taker, &paths, Some(&latest.dmn), &mut checked, bus.as_ref(), devices.clone());
             let round = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, round).await.unwrap_or_default();
             for (level, message) in round.reports {
                 inspector.alert(Alert::new(level, message.clone()));
@@ -167,13 +232,13 @@ pub async fn run_once_with(
     bus: Option<&PulseBus>,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> Round {
-    run_for(Taker::Other, paths, dmn, checked, bus, devices).await
+    run_for(Taker::Other, paths, Some(dmn), checked, bus, devices).await
 }
 
 async fn run_for(
     taker: Taker,
     paths: &Paths,
-    dmn: &DmnSettings,
+    dmn_override: Option<&DmnSettings>,
     checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
     bus: Option<&PulseBus>,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
@@ -221,6 +286,7 @@ async fn run_for(
             }
         }
     }
+    let dmn = dmn_override.unwrap_or(&settings.dmn);
     if let Ok(why) = nypi_core::dmn::due(dmn, paths, Utc::now()) {
         orders.push(Order::IdlePass(why));
     }
@@ -431,12 +497,12 @@ mod tests {
 
         set(prompt());
         set(Action::Notify { text: "Call the dentist".into() });
-        let round = run_for(Taker::Daemon { chat: true }, &paths, &off, &mut BTreeMap::new(), None, None).await;
+        let round = run_for(Taker::Daemon { chat: true }, &paths, Some(&off), &mut BTreeMap::new(), None, None).await;
         assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
         assert!(matches!(round.orders.as_slice(), [Order::Prompt { .. }]), "still carried out: {:?}", round.orders);
 
         set(prompt());
-        let round = run_for(Taker::Daemon { chat: false }, &paths, &off, &mut BTreeMap::new(), None, None).await;
+        let round = run_for(Taker::Daemon { chat: false }, &paths, Some(&off), &mut BTreeMap::new(), None, None).await;
         assert!(round.reports[0].1.contains("Started scheduled task"), "{:?}", round.reports);
 
         // Chat is named in the settings, but no daemon has it in front: the prompt is a job here.
@@ -539,5 +605,54 @@ mod tests {
             round.reports,
             store.get(&id).map(|schedule| (schedule.observed, schedule.fired))
         );
+    }
+
+    /// Decision D142: GoalReview interval dynamically enables, shortens, lengthens, and disables
+    /// on hot reload without restarting the scheduler.
+    #[test]
+    fn goal_review_schedule_hot_reloads_cleanly() {
+        let t0 = tokio::time::Instant::now();
+        let mut sched = GoalReviewSchedule::new(None, t0);
+        assert_eq!(sched.next_due(None, t0), None);
+        assert!(!sched.fire_if_due(None, t0));
+
+        // Hot-enabling from off arms anchor at t0 + 10s -> due at t0 + 10s + 60s.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(sched.next_due(Some(Duration::from_secs(60)), t1), Some(t1 + Duration::from_secs(60)));
+        // Hot-shortening to 20s at t1 + 25s makes it overdue immediately.
+        let t2 = t1 + Duration::from_secs(25);
+        assert_eq!(sched.next_due(Some(Duration::from_secs(20)), t2), Some(t1 + Duration::from_secs(20)));
+        assert!(sched.fire_if_due(Some(Duration::from_secs(20)), t2));
+        // Anchor moved to t2; next due is t2 + 20s.
+        assert_eq!(sched.next_due(Some(Duration::from_secs(20)), t2), Some(t2 + Duration::from_secs(20)));
+        assert!(!sched.fire_if_due(Some(Duration::from_secs(20)), t2 + Duration::from_secs(5)));
+
+        // Hot-disabling cancels pending firing immediately.
+        assert!(!sched.fire_if_due(None, t2 + Duration::from_secs(30)));
+        assert_eq!(sched.next_due(None, t2 + Duration::from_secs(30)), None);
+    }
+
+    /// Decision D142: `run_for` with no explicit override hot-reloads `dmn` from `settings.json`
+    /// on every round without recreating the scheduler.
+    #[tokio::test]
+    async fn dmn_hot_reloads_on_every_scheduler_round() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let live = Arc::new(LiveSettings::new(&paths, home.path(), &Settings::default()));
+        let mut checked = BTreeMap::new();
+
+        // Off by default -> no IdlePass order.
+        let round = run_for(Taker::Other, &paths, Some(&live.settings().dmn), &mut checked, None, None).await;
+        assert!(round.orders.is_empty(), "{:?}", round.orders);
+
+        // Hot-enable DMN in settings.json without restarting anything.
+        Settings::save_global(&paths, &["dmn", "enabled"], serde_json::json!(true)).unwrap();
+        let round = run_for(Taker::Other, &paths, Some(&live.settings().dmn), &mut checked, None, None).await;
+        assert!(matches!(round.orders.as_slice(), [Order::IdlePass(nypi_core::dmn::Why::Idle)]), "{:?}", round.orders);
+
+        // Hot-disable DMN again -> stops emitting IdlePass immediately.
+        Settings::save_global(&paths, &["dmn", "enabled"], serde_json::json!(false)).unwrap();
+        let round = run_for(Taker::Other, &paths, Some(&live.settings().dmn), &mut checked, None, None).await;
+        assert!(round.orders.is_empty(), "{:?}", round.orders);
     }
 }

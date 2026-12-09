@@ -608,6 +608,7 @@
             "ttftMs": 0,
             "focus": null,
             "userText": "clean the build",
+            "userAttachments": [],
             "stimulus": null,
             "recalledMemories": [],
             "thinking": "",
@@ -641,6 +642,7 @@
           "ttftMs": 0,
           "focus": null,
           "userText": "clean the build",
+          "userAttachments": [],
           "stimulus": null,
           "recalledMemories": [],
           "thinking": "",
@@ -957,6 +959,21 @@
       "folder": "~/site"
     },
     {
+      "action": "say",
+      "text": "why does it fail here?",
+      "attachments": [
+        { "path": "attachments/shot.png", "name": "shot.png", "mimeType": "image/png", "bytes": 183204 }
+      ]
+    },
+    {
+      "action": "say",
+      "text": "",
+      "attachments": [
+        { "path": "attachments/report.pdf", "name": "report.pdf", "mimeType": "application/pdf", "bytes": 52011 },
+        { "path": "attachments/build-log.txt", "name": "build-log.txt", "mimeType": "text/plain", "bytes": 2048 }
+      ]
+    },
+    {
       "action": "typing",
       "text": "what is le"
     },
@@ -1005,6 +1022,35 @@
     {
       "action": "resetPrompt",
       "name": "chat"
+    },
+    {
+      "action": "setDmn",
+      "dmn": {
+        "enabled": true,
+        "idleMinutes": 30,
+        "minIntervalMinutes": 120,
+        "everyHours": 12.0,
+        "maxPassesPerDay": 6,
+        "maxTokensPerDay": 300000
+      }
+    },
+    {
+      "action": "setGoals",
+      "goals": {
+        "reviewEveryHours": 4.0,
+        "maxReviewsPerDay": 6,
+        "maxTokensPerDay": 300000
+      }
+    },
+    {
+      "action": "setAutopilot",
+      "autopilot": {
+        "enabled": true,
+        "cooldownSecs": 60,
+        "maxConsecutivePasses": 8,
+        "maxConsecutiveNoops": 2,
+        "maxTokensPerDay": 500000
+      }
     }
   ],
   "ActionResult": [
@@ -1083,6 +1129,9 @@
       "ttftMs": 420,
       "focus": "laptop ~/site",
       "userText": "clean the build",
+      "userAttachments": [
+        { "path": "attachments/build-log.txt", "name": "build-log.txt", "mimeType": "text/plain", "bytes": 2048 }
+      ],
       "stimulus": null,
       "recalledMemories": [
         "prefers short replies"
@@ -1117,6 +1166,7 @@
       "ttftMs": 0,
       "focus": null,
       "userText": null,
+      "userAttachments": [],
       "stimulus": null,
       "recalledMemories": [],
       "thinking": "",
@@ -1162,6 +1212,7 @@
       "ttftMs": 0,
       "focus": null,
       "userText": null,
+      "userAttachments": [],
       "stimulus": {
         "activation": "a-7",
         "kind": "taskSettled",
@@ -1525,6 +1576,26 @@
         "problem": "The coding agent other is turned off.",
         "fallbackToNative": true,
         "nativeModel": "provider/model-a"
+      },
+      "dmn": {
+        "enabled": true,
+        "idleMinutes": 30,
+        "minIntervalMinutes": 120,
+        "everyHours": 12.0,
+        "maxPassesPerDay": 6,
+        "maxTokensPerDay": 300000
+      },
+      "goals": {
+        "reviewEveryHours": 4.0,
+        "maxReviewsPerDay": 6,
+        "maxTokensPerDay": 300000
+      },
+      "autopilot": {
+        "enabled": false,
+        "cooldownSecs": 60,
+        "maxConsecutivePasses": 8,
+        "maxConsecutiveNoops": 2,
+        "maxTokensPerDay": 500000
       }
     },
     {
@@ -1536,6 +1607,26 @@
         "runner": "native",
         "choices": [{ "runner": "native", "available": true }],
         "fallbackToNative": false
+      },
+      "dmn": {
+        "enabled": false,
+        "idleMinutes": 30,
+        "minIntervalMinutes": 120,
+        "everyHours": 12.0,
+        "maxPassesPerDay": 6,
+        "maxTokensPerDay": 300000
+      },
+      "goals": {
+        "reviewEveryHours": 0.0,
+        "maxReviewsPerDay": 6,
+        "maxTokensPerDay": 300000
+      },
+      "autopilot": {
+        "enabled": false,
+        "cooldownSecs": 60,
+        "maxConsecutivePasses": 8,
+        "maxConsecutiveNoops": 2,
+        "maxTokensPerDay": 500000
       }
     }
   ]

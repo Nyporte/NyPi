@@ -266,6 +266,11 @@ never edit that tree.
   it is (decision D135): a board read returns `ReadError`, and a file that is there and does not read is never shown as
   defaults or as nothing.
 - `<portrait>` and whatever else is in a system prompt is ordered by what does not change, never by a count.
+- What the user attaches (decision D141) is kept once in the vault's `attachments/` and named everywhere else by
+  `nypi_core::attachments::UserAttachment`: checked, typed by its bytes, put before a model (`materialize`) or an ACP
+  agent (`acp_prompt`), and stripped from history (`strip_images`) in that one module, read back only through
+  `Vault::read_attachment`. Never write an attachment's bytes (base64) into a log, a history, a record, or the
+  stream, never take a client's type or name for what a file is, and serve inline only a raster image.
 - A stimulus is in `chat/stimuli.json` from before it waits until the user was told (decision D133): every way
   telling one ends is a `Conveyed`, and each settles what follows the conversation.
 - Every file starts with a `//!` comment saying what it is for. Comments explain non-obvious reasons, not what the

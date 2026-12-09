@@ -77,8 +77,9 @@ impl Voice {
     }
 
     /// Say `text` as the user from `place` (decision D86): as from any interface, its place
-    /// checked as an interface's focus is (decision D102).
-    pub fn say(&self, place: &Place, text: &str) -> Said {
+    /// checked as an interface's focus is (decision D102). `attachments` were checked by the board
+    /// against the vault (decision D141); the hub checks them again as it does any interface's.
+    pub fn say(&self, place: &Place, text: &str, attachments: &[nypi_core::attachments::UserAttachment]) -> Said {
         let Some(primary) = self.primary.upgrade() else { return Said::NoHub };
         let focus: anyhow::Result<AmbientFocus> = match place {
             Place::Hub => primary.focus(None, None),
@@ -89,7 +90,7 @@ impl Voice {
             Ok(focus) => focus,
             Err(why) => return Said::Refused(format!("{why:#}")),
         };
-        match primary.say(crate::link::message(&crate::link::new_id(), text), Some(&focus)) {
+        match primary.say(crate::link::message_with(&crate::link::new_id(), text, attachments), Some(&focus)) {
             true => Said::Sent,
             false => Said::NoHub,
         }

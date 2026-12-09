@@ -982,6 +982,7 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     nypi_core::dmn::PassLog::new(home.paths.dmn_passes())
         .append(&nypi_core::dmn::Pass {
             at: home.ago(30),
+            kind: nypi_core::dmn::PassKind::Dmn,
             why: nypi_core::dmn::Why::Idle,
             outcome: nypi_core::dmn::Outcome::Note,
             tokens: 10,
@@ -1812,4 +1813,202 @@ async fn the_system_map_reads_the_boards_own_home() {
     assert_eq!(inputs.specialists, ["cartographer"]);
     std::fs::write(paths.settings(), "{").unwrap();
     assert!(topology::gather(&board, chrono::Utc::now()).is_err(), "never a map of the defaults");
+}
+
+/// The first bytes of a PNG, enough for its type to be read.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-a-tiny-image";
+
+impl Client {
+    /// `POST /api/attachments?name=` with `body`, with the cookie and `csrf` when given.
+    async fn upload(&self, name: &str, body: Vec<u8>, csrf: Option<&str>, cookie: bool) -> reqwest::Response {
+        let mut request = self.http.post(format!("{}/api/attachments?name={name}", self.address));
+        if cookie {
+            request = request.header("cookie", format!("nypi_board={TOKEN}"));
+        }
+        if let Some(csrf) = csrf {
+            request = request.header("x-board-csrf", csrf);
+        }
+        // What a browser says the file is counts for nothing (decision D141).
+        request.header("content-type", "text/html").body(body).send().await.unwrap()
+    }
+}
+
+/// Decision D141: a file is attached only from the board's own page (the cookie and its CSRF
+/// value, as an action), bounded as it is read, and typed by its bytes, never by the browser's
+/// word or its name.
+#[tokio::test]
+async fn a_file_is_attached_only_from_the_page_and_typed_by_its_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let home = tempfile::tempdir().unwrap();
+    let (board, client) = hosted_board(home.path(), LOOK_HOSTED).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap().to_string();
+
+    assert_eq!(client.upload("shot.png", PNG.to_vec(), None, true).await.status(), 403, "no CSRF value");
+    assert_eq!(client.upload("shot.png", PNG.to_vec(), Some("forged"), true).await.status(), 403);
+    assert_eq!(client.upload("shot.png", PNG.to_vec(), Some(&csrf), false).await.status(), 401, "no token");
+    assert_eq!(client.upload("empty.txt", Vec::new(), Some(&csrf), true).await.status(), 400);
+
+    let kept = client.upload("shot.png", PNG.to_vec(), Some(&csrf), true).await;
+    assert_eq!(kept.status(), 200);
+    let kept: nypi_board_proto::UserAttachment = kept.json().await.unwrap();
+    assert_eq!(
+        kept,
+        nypi_board_proto::UserAttachment {
+            path: "attachments/shot.png".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            bytes: PNG.len() as u64,
+        }
+    );
+    let on_disk = home.path().join("vault/attachments/shot.png");
+    assert_eq!(std::fs::read(&on_disk).unwrap(), PNG);
+    let disguised = client.upload("evil.png", b"<html><script>alert(1)</script>".to_vec(), Some(&csrf), true).await;
+    let disguised: nypi_board_proto::UserAttachment = disguised.json().await.unwrap();
+    assert_eq!(disguised.mime_type, "text/plain", "a name never makes bytes an image");
+    let unnamed = client.upload("", b"words".to_vec(), Some(&csrf), true).await;
+    assert_eq!(unnamed.json::<nypi_board_proto::UserAttachment>().await.unwrap().path, "attachments/attachment");
+    let other_site = client
+        .http
+        .post(format!("{}/api/attachments?name=x.txt", client.address))
+        .header("cookie", format!("nypi_board={TOKEN}"))
+        .header("x-board-csrf", &csrf)
+        .header("origin", "https://evil.example.com")
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_site.status(), 403, "another site's page");
+
+    // A body said to be larger than the bound is refused before it is read.
+    let mut raw = tokio::net::TcpStream::connect(client.address.trim_start_matches("http://")).await.unwrap();
+    let head = format!(
+        "POST /api/attachments?name=big.bin HTTP/1.1\r\nHost: x\r\nCookie: nypi_board={TOKEN}\r\nx-board-csrf: \
+         {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        nypi_core::attachments::MAX_UPLOAD_BYTES + 1
+    );
+    raw.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = vec![0; 512];
+    let read = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut answer)).await.unwrap().unwrap();
+    assert!(
+        String::from_utf8_lossy(&answer[..read]).starts_with("HTTP/1.1 413"),
+        "{}",
+        String::from_utf8_lossy(&answer[..read])
+    );
+
+    // A browser through the entry with no admitted session attaches nothing.
+    let (status, _, _) = public_request(&board, "POST /api/attachments?name=x.txt HTTP/1.1").await;
+    assert_eq!(status, 401);
+}
+
+/// Decision D141: an attachment is read back only from `attachments/`; a raster image is shown
+/// in the page, and every other file (SVG, HTML, text, PDF) is only ever downloaded, as bytes
+/// the browser does not run.
+#[tokio::test]
+async fn an_attachment_is_shown_inline_only_as_a_raster_image() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let vault = nypi_vault::vault::Vault::open(&paths.vault()).unwrap();
+    for (name, bytes) in [
+        ("shot.png", PNG.to_vec()),
+        ("logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>".to_vec()),
+        ("page.html", b"<html><script>alert(1)</script></html>".to_vec()),
+        ("notes.txt", b"plain words".to_vec()),
+        ("paper.pdf", b"%PDF-1.7\n...".to_vec()),
+        ("r\u{e9}sum\u{e9} \"v2\".pdf", b"%PDF-1.4".to_vec()),
+    ] {
+        nypi_core::attachments::store(&vault, name, &bytes).unwrap();
+    }
+    std::fs::write(paths.vault().join("00-inbox/private.md"), "private").unwrap();
+    let client = start_board(home.path()).await;
+
+    let locked = client.http.get(format!("{}/api/attachment?path=attachments/shot.png", client.address));
+    assert_eq!(locked.send().await.unwrap().status(), 401);
+
+    for path in ["attachments/../00-inbox/private.md", "../private.md", "/etc/passwd", "00-inbox/private.md"] {
+        let response = client.get(&format!("/api/attachment?path={path}")).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+        assert_ne!(response.text().await.unwrap(), "private", "{path}: never served");
+    }
+    assert_eq!(client.get("/api/attachment?path=attachments/none.png").send().await.unwrap().status(), 404);
+    assert_eq!(client.get("/api/attachment").send().await.unwrap().status(), 400);
+
+    let image = client.get("/api/attachment?path=attachments/shot.png").send().await.unwrap();
+    assert_eq!(image.status(), 200);
+    let headers = image.headers().clone();
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["cache-control"], "private, max-age=31536000, immutable");
+    assert!(headers.get("content-disposition").is_none(), "shown in the page");
+    assert_eq!(image.bytes().await.unwrap().as_ref(), PNG);
+
+    for name in ["logo.svg", "page.html", "notes.txt", "paper.pdf"] {
+        let response = client.get(&format!("/api/attachment?path=attachments/{name}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{name}");
+        let headers = response.headers();
+        assert_eq!(headers["content-type"], "application/octet-stream", "{name}");
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{name}");
+        let disposition = headers["content-disposition"].to_str().unwrap();
+        assert!(disposition.starts_with(&format!("attachment; filename=\"{name}\"")), "{disposition}");
+        assert_eq!(headers["cache-control"], "no-store", "{name}");
+    }
+    let odd = client.get("/api/attachment?path=attachments/r%C3%A9sum%C3%A9%20%22v2%22.pdf").send().await.unwrap();
+    assert_eq!(odd.status(), 200);
+    assert_eq!(
+        odd.headers()["content-disposition"],
+        "attachment; filename=\"r_sum_ _v2_.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%22v2%22.pdf"
+    );
+}
+
+/// Decision D141: a message may be its attachments alone; what it names is checked against the
+/// vault before anything is said, and a path outside `attachments/` or not there says nothing.
+#[tokio::test]
+async fn a_message_of_attachments_is_checked_before_it_is_said() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap().to_string();
+    let kept: Value = client.upload("shot.png", PNG.to_vec(), Some(&csrf), true).await.json().await.unwrap();
+
+    let nothing = client.act(&csrf, json!({ "action": "say", "text": " ", "attachments": [] })).await;
+    assert_eq!((nothing["ok"].as_bool(), nothing["message"].as_str()), (Some(false), Some("Write a message first.")));
+    // Its words are none, its attachment is real: it passes, and goes as far as the hub, which this
+    // board does not have.
+    let alone = client.act(&csrf, json!({ "action": "say", "text": "", "attachments": [kept] })).await;
+    assert_eq!(alone["ok"], false);
+    let said = alone["message"].as_str().unwrap();
+    assert!(said.contains("hub") && !said.contains("attachment") && !said.contains("Write"), "{said}");
+
+    std::fs::write(home.path().join("vault/00-inbox/private.md"), "private").unwrap();
+    for path in ["attachments/../00-inbox/private.md", "00-inbox/private.md", "attachments/none.png"] {
+        let tampered = json!({ "path": path, "name": "x.png", "mimeType": "image/png", "bytes": 1 });
+        let refused = client.act(&csrf, json!({ "action": "say", "text": "look", "attachments": [tampered] })).await;
+        assert_eq!(refused["ok"], false, "{path}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.starts_with("Not sent:") && !message.contains("hub"), "{path}: {message}");
+    }
+}
+
+/// Decision D141: what the user attached to a turn reaches the conversation's view by its
+/// names and paths.
+#[tokio::test]
+async fn a_turns_attachments_are_shown_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let mut turn = user_turn("c-attached");
+    turn["userAttachments"] =
+        json!([{ "path": "attachments/shot.png", "name": "shot.png", "mimeType": "image/png", "bytes": 35 }]);
+    append_line(&paths.chat_turns(), &turn);
+    let client = start_board(home.path()).await;
+    let view: nypi_board_proto::ChatView = client.json("/api/chat").await;
+    let shown = view.turns.iter().find(|turn| turn.turn_id == "c-attached").expect("the turn");
+    assert_eq!(
+        shown.user_attachments,
+        [nypi_board_proto::UserAttachment {
+            path: "attachments/shot.png".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            bytes: 35,
+        }]
+    );
 }

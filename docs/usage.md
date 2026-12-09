@@ -1005,25 +1005,39 @@ when the text shows up. `--when-file` with `--repeat` fires on every write.
 
 ### Idle time (DMN)
 
-When nothing is going on, Lucia can look over her goals, recent tasks, schedules, and commitments in memory, and act
-on what deserves it: take a goal's next step, set a reminder, or tell you that something is coming due. Most passes
-find nothing and stay silent; otherwise you get a short note through your notification channels. It acts without
-being asked and costs tokens, so it is off until you turn it on:
+When nothing is going on, Lucia looks over her open goals, recent tasks, schedules, commitments in memory, and
+`00-inbox/` notes, and picks the highest-value unblocked, reversible milestone or vault upkeep item to advance. She
+replies `NOTHING` only when all open goals are completed, explicitly paused/on hold, or strictly blocked on a
+user-only boundary (spending money, credentials/2FA, identity proof, or irreversible external sends/pushes). Because
+it acts without being asked and costs tokens, it is off until you turn it on:
 
 ```json
-{ "dmn": { "enabled": true } }
+{
+  "dmn": {
+    "enabled": true,
+    "idleMinutes": 30,
+    "minIntervalMinutes": 120,
+    "everyHours": 12,
+    "maxPassesPerDay": 6,
+    "maxTokensPerDay": 300000
+  }
+}
 ```
 
-It runs after 30 idle minutes (at most every 2 hours), or every 12 hours regardless, at most 6 times and 300,000
-tokens a day (`idleMinutes`, `minGapHours`, `everyHours`, `maxPassesPerDay`, `dailyTokens`, and `model` to use a
-cheaper model). A front end must be running, or call `nypi schedule tick` from launchd or cron.
+It runs after `idleMinutes` (default `30`) of quiet and at least `minIntervalMinutes` (default `120`; legacy
+`minGapHours` is still read if `minIntervalMinutes` is unset) since the previous DMN pass, or every `everyHours`
+(`12`) regardless, capped at `maxPassesPerDay` (`6`) and `maxTokensPerDay` (`300000`; legacy `dailyTokens` is an
+accepted alias) per UTC day, with optional `model` to use a cheaper model. Changes saved to `~/.nypi/settings.json`
+or through the board's **Settings → Autonomy** panel hot-reload without restarting the hub; project-level
+`.nypi/settings.json` files cannot enable DMN or relax its budgets. A front end or hub must be running, or call
+`nypi schedule tick` from launchd or cron.
 
-With chat in front of the hub's conversation, a pass is the Principal's instead (on its model, within the same
-daily budget, one at a time). It looks at your goals by two clocks: a deadline coming up or past, and what blocks it
-(if only you can unblock it, chat tells you); and the goals left longest, one of which gets its next step started, so
-none is forgotten. It also files what waits in the vault's inbox. You hear from it only through chat, and only when
-it has something to say. A fired schedule's prompt and anything handed in through the webhook go to the Principal
-too, to decide what to do with.
+With chat in front of the hub's conversation, a pass is the Principal's instead (on its model, within DMN's own daily
+budget, one at a time). It looks at your goals by two clocks: a deadline coming up or past, and what blocks it (if
+only you can unblock it, chat tells you); and the goals left longest, one of which gets its next step started, so none
+is forgotten. It also files what waits in the vault's inbox. You hear from it only through chat, and only when it has
+verified progress, a risk, or a real decision for you. A fired schedule's prompt and anything handed in through the
+webhook go to the Principal too, to decide what to do with.
 
 | Command | What it does |
 |---|---|
@@ -1039,6 +1053,41 @@ under `20-playbooks/`. She writes only inside the vault; your skill folders are 
 
 Notices (results nobody was there to see, a run gone quiet, an approval nobody answered) go through the channels
 the hub runs too: a paired Telegram chat hears each once, whether or not `notify.telegram` is on.
+
+### Autopilot (continuous 7×24h progression)
+
+When you want Lucia to keep chaining unblocked milestones across your open goals instead of waiting for DMN's 30-minute
+idle threshold, enable **Autopilot** (off by default):
+
+```json
+{
+  "autopilot": {
+    "enabled": true,
+    "cooldownSecs": 60,
+    "maxConsecutivePasses": 8,
+    "maxConsecutiveNoops": 2,
+    "maxTokensPerDay": 500000
+  }
+}
+```
+
+| Field | Default | What it controls |
+|---|---|---|
+| `enabled` | `false` | Master switch; hot-reloads immediately without restarting the hub |
+| `cooldownSecs` | `60` | Short pause after the queue and task pool drain before launching the next `P2` pass |
+| `maxConsecutivePasses` | `8` | Maximum consecutive autonomous passes without a new user message (`P0`) |
+| `maxConsecutiveNoops` | `2` | Circuit breaker: consecutive `NOTHING` / no-progress / error passes before sleeping until new input, task settlement, schedule, or goal/config change |
+| `maxTokensPerDay` | `500000` | Daily UTC token cap dedicated to Autopilot (isolated from DMN and Goal Review budgets) |
+
+Guardrails built into code:
+- **Zero-goal zero-token skip**: if `~/.nypi/goals.md` has no open goals, Autopilot skips without calling a model.
+- **Strict P0/P1 preemption**: any user signal (`P0`), task settlement, fired schedule, or inbound webhook (`P1`)
+  cancels a pending cooldown immediately and resets the consecutive pass / circuit-breaker counters (settlements from
+  Autopilot's own tasks reset the no-op streak while keeping the consecutive-pass cap intact).
+- **Immediate hot-disable**: turning `autopilot.enabled` off in `~/.nypi/settings.json` or the board's **Settings →
+  Autonomy** panel cancels any armed cooldown at once.
+- **User-only**: `autopilot`, `dmn`, and `goals` are user-only settings and cannot be enabled or relaxed by a project's
+  `.nypi/settings.json`.
 
 ### Handing things in (the inbound webhook)
 
@@ -1142,11 +1191,21 @@ nypi goals review
 She picks the goal that matters most and can move without you, does the step (or delegates it), updates the goal, and
 reports; if nothing can move without you, she says what she needs. A review works in the goal's `dir` and can change
 files there, like any task. To have the hub review every few hours, behind whatever task is under way (with chat
-in front, the review is the Principal's, by the same two clocks as idle time, below):
+in front, the review is the Principal's, using its own daily budget decoupled from DMN and hot-reloaded without
+restarting the hub):
 
 ```json
-{ "goals": { "reviewEveryHours": 6 } }
+{
+  "goals": {
+    "reviewEveryHours": 6,
+    "maxReviewsPerDay": 4,
+    "maxTokensPerDay": 300000
+  }
+}
 ```
+
+`goals.maxReviewsPerDay` (default `4`) and `goals.maxTokensPerDay` (default `300000`) are tracked separately from DMN
+and Autopilot passes, so exhausting DMN's daily quota never starves scheduled goal reviews and vice versa.
 
 ### Watchdog
 

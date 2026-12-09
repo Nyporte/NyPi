@@ -201,6 +201,14 @@ pub(super) fn audited(event: &AgentEvent) -> Option<Value> {
             Some(json!({ "type": "turn_end", "tool_results": tool_results.len() }))
         }
         AgentEvent::AgentEnd { new_messages } => Some(json!({ "type": "agent_end", "messages": new_messages.len() })),
+        // An image the user attached is kept by its name, never its bytes (decision D141).
+        AgentEvent::MessageEnd { message }
+            if !crate::attachments::images_of(std::slice::from_ref(message)).is_empty() =>
+        {
+            let mut message = message.clone();
+            crate::attachments::strip_images(std::slice::from_mut(&mut message));
+            serde_json::to_value(AgentEvent::MessageEnd { message }).ok()
+        }
         other => serde_json::to_value(other).ok(),
     }
 }
@@ -341,5 +349,24 @@ mod tests {
         };
         let kept = audited(&end).unwrap();
         assert_eq!(kept["output"], json!({ "isError": false }), "the output is its message's, kept once");
+    }
+
+    /// A user message with an attached picture is audited with a label for the picture, not its
+    /// base64.
+    #[test]
+    fn an_image_is_audited_without_its_bytes() {
+        use nypi_ai::{ContentBlock, Message, UserMessage};
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg";
+        let message = Message::User(UserMessage {
+            content: vec![
+                ContentBlock::text("what is this?"),
+                ContentBlock::Image { data: data.into(), mime_type: "image/png".into() },
+            ],
+            timestamp: 0,
+        });
+        let kept = audited(&AgentEvent::MessageEnd { message }).unwrap();
+        let text = kept.to_string();
+        assert!(!text.contains("iVBORw0KGgo"), "{text}");
+        assert!(text.contains("what is this?") && text.contains("[Attached image: image/png]"), "{text}");
     }
 }

@@ -1262,6 +1262,12 @@ mod tests {
             "child.rs",
             // The embedding sources as Memory and the Vault rank with them (D126): part of both.
             "embedding.rs",
+            // What the user attaches to a message, kept in the vault and put before each plane's
+            // model (D141): part of the Vault, Chat, the Principal, and the Worker.
+            "attachments.rs",
+            // Budgeted, circuit-broken continuous progression owned by the Principal's runner:
+            // part of the Principal and Idle passes.
+            "autopilot.rs",
         ];
         let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
         for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {

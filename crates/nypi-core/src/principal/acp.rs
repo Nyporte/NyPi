@@ -160,6 +160,9 @@ struct Daemon {
     sessions: Arc<Sessions>,
     /// Where it runs: an empty folder of its own, never one of the user's, gone with it.
     cwd: tempfile::TempDir,
+    /// What it said at `initialize` it takes in a prompt (decision D141): the user's images go to
+    /// it as images only when it takes them.
+    capabilities: crate::attachments::PromptCapabilities,
 }
 
 impl Daemon {
@@ -198,7 +201,8 @@ impl Daemon {
         if version != PROTOCOL_VERSION {
             return Err(format!("{agent} speaks ACP version {version}; NyPi speaks version {PROTOCOL_VERSION}"));
         }
-        Ok(Daemon { agent: agent.to_string(), client, sessions, cwd })
+        let capabilities = crate::attachments::PromptCapabilities::of(&init);
+        Ok(Daemon { agent: agent.to_string(), client, sessions, cwd, capabilities })
     }
 }
 
@@ -521,6 +525,12 @@ impl AcpSession {
         sink: &EventSink,
     ) -> Ended {
         let config = &agent.config;
+        // The images of what it is asked (decision D141): of what came before the session too,
+        // when the session is new and is told that as well (`wire`).
+        let images: Vec<Message> = match self.fresh {
+            true => agent.messages.iter().chain(&prompts).cloned().collect(),
+            false => prompts.clone(),
+        };
         let mut turn = AcpTurn { messages: &mut agent.messages, new_messages: Vec::new(), sink, turn_open: false };
         turn.emit(AgentEvent::AgentStart);
         turn.open_turn();
@@ -542,7 +552,10 @@ impl AcpSession {
                 self.unsent = Some(text);
                 (end, Usage::default())
             }
-            None => self.follow(config, &mut tr, &mut turn, text, scope, &mut terminated).await,
+            None => {
+                let prompt = crate::attachments::acp_prompt(&text, &images, self.daemon.capabilities);
+                self.follow(config, &mut tr, &mut turn, prompt, scope, &mut terminated).await
+            }
         };
         let (reason, error) = match &end {
             End::Done => (StopReason::Stop, None),
@@ -580,7 +593,7 @@ impl AcpSession {
         config: &nypi_agent::AgentConfig,
         tr: &mut Translate,
         turn: &mut AcpTurn<'_>,
-        text: String,
+        prompt: Value,
         scope: &RunScope,
         terminated: &mut bool,
     ) -> (End, Usage) {
@@ -592,8 +605,7 @@ impl AcpSession {
         let withdraw = calling.cancel.clone().drop_guard();
         self.fresh = false;
         let mut answer: Answer = {
-            let (daemon, params) =
-                (daemon.clone(), json!({ "sessionId": self.id, "prompt": [{ "type": "text", "text": text }] }));
+            let (daemon, params) = (daemon.clone(), json!({ "sessionId": self.id, "prompt": prompt }));
             AbortOnDropHandle::new(tokio::spawn(async move { daemon.client.request("session/prompt", params).await }))
         };
         let mut running: Option<Running<'_>> = None;

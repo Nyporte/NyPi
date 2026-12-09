@@ -19,11 +19,13 @@ use hyper_util::rt::TokioIo;
 use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent};
 use std::collections::{HashMap, HashSet};
 
+use nypi_core::attachments;
 use nypi_core::board_link::CommittedLog;
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger};
 use nypi_core::read_model::audit;
 use nypi_hub::board_host::{Place, Said};
+use nypi_vault::vault::{Vault, VaultError};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -564,6 +566,8 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, "/api/settings") => answer(&board, read_planes(&board, super::settings::view).await),
         (&Method::GET, "/api/live") => live(&board, &query, session),
         (&Method::POST, "/api/action") => act(&board, request).await,
+        (&Method::POST, "/api/attachments") => upload(&board, request, &query).await,
+        (&Method::GET, "/api/attachment") => attachment(&board, &query).await,
         (&Method::GET, _) if path.starts_with("/api/task/") => {
             let id = decode_path(&path["/api/task/".len()..]);
             found(&board, story(&board, id).await, "no such task")
@@ -775,10 +779,12 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
                 Err(Failed) => return acted(board, Err(Failed)),
             }
         }
-        Action::Say { text, .. } if text.trim().is_empty() => {
+        Action::Say { text, attachments, .. } if text.trim().is_empty() && attachments.is_empty() => {
             ActionResult { ok: false, message: "Write a message first.".into() }
         }
-        Action::Say { text, device, folder } => say(board, &text, device.as_deref(), folder.as_deref()).await,
+        Action::Say { text, device, folder, attachments } => {
+            say(board, &text, device.as_deref(), folder.as_deref(), attachments).await
+        }
         Action::Typing { text } => {
             // Passed on without waiting: the page sends it on a pause in typing, and nothing
             // it shows depends on the hub's answer. A burst is passed on once, a long draft cut.
@@ -835,6 +841,18 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
                 off_thread(board, move |board| super::settings::reset_prompt(&board.paths, &name)).await,
             );
         }
+        Action::SetDmn { dmn } => {
+            return acted(board, off_thread(board, move |board| super::settings::set_dmn(&board.paths, dmn)).await);
+        }
+        Action::SetGoals { goals } => {
+            return acted(board, off_thread(board, move |board| super::settings::set_goals(&board.paths, goals)).await);
+        }
+        Action::SetAutopilot { autopilot } => {
+            return acted(
+                board,
+                off_thread(board, move |board| super::settings::set_autopilot(&board.paths, autopilot)).await,
+            );
+        }
     };
     json(board, StatusCode::OK, &outcome)
 }
@@ -855,8 +873,20 @@ fn acted(board: &Board, outcome: Result<ActionResult, Failed>) -> Response<Body>
 /// one more interface, so chat answers it as it answers any. Said from a place (decision D102),
 /// a folder on the hub or on a device, the hub checks it as it checks any interface's focus.
 /// Inside the hub it goes straight into the conversation (decision D127); a board on its own,
-/// with no hub, says so.
-async fn say(board: &Board, text: &str, device: Option<&str>, folder: Option<&str>) -> ActionResult {
+/// with no hub, says so. What the page attached (decision D141) is checked against the vault
+/// first, whatever the page said of it: a path outside `attachments/`, or one not there, says
+/// nothing at all; the type and size said are those read from the disk.
+async fn say(
+    board: &Arc<Board>,
+    text: &str,
+    device: Option<&str>,
+    folder: Option<&str>,
+    attachments: Vec<nypi_board_proto::UserAttachment>,
+) -> ActionResult {
+    let checked = match checked_attachments(board, attachments).await {
+        Ok(checked) => checked,
+        Err(why) => return ActionResult { ok: false, message: format!("Not sent: {why}") },
+    };
     let Some(voice) = board.voice() else {
         let message = match board.hosted {
             true => "The hub is still starting; try again in a moment.",
@@ -867,7 +897,7 @@ async fn say(board: &Board, text: &str, device: Option<&str>, folder: Option<&st
     let place = Place::of(device, folder);
     let text = text.to_string();
     // The place is checked against the folders and devices on disk: off the async threads.
-    let said = tokio::task::spawn_blocking(move || voice.say(&place, &text)).await;
+    let said = tokio::task::spawn_blocking(move || voice.say(&place, &text, &checked)).await;
     match said {
         Ok(Said::Sent) => ActionResult { ok: true, message: "Sent.".into() },
         Ok(Said::NoHub) => ActionResult { ok: false, message: "The hub is stopping; the message was not sent.".into() },
@@ -876,6 +906,144 @@ async fn say(board: &Board, text: &str, device: Option<&str>, folder: Option<&st
         }
         Err(_) => ActionResult { ok: false, message: "Not sent: the board failed while saying it.".into() },
     }
+}
+
+/// The attachments a message names, as the vault has them (`attachments::check`), off the async
+/// threads; why not, in words the page shows.
+async fn checked_attachments(
+    board: &Arc<Board>,
+    given: Vec<nypi_board_proto::UserAttachment>,
+) -> Result<Vec<attachments::UserAttachment>, String> {
+    if given.is_empty() {
+        return Ok(Vec::new());
+    }
+    let given: Vec<attachments::UserAttachment> = given
+        .into_iter()
+        .map(|a| attachments::UserAttachment { path: a.path, name: a.name, mime_type: a.mime_type, bytes: a.bytes })
+        .collect();
+    let checked = off_thread(board, move |board| {
+        let vault = Vault::open_existing(&board.paths.vault())
+            .map_err(|_| "the attachments are not in the vault; upload them again".to_string())?;
+        attachments::check(&vault, &given)
+    })
+    .await;
+    checked.unwrap_or_else(|Failed| Err("the board failed while checking the attachments".into()))
+}
+
+/// The page's attachment as the wire carries it.
+fn wire_attachment(attachment: attachments::UserAttachment) -> nypi_board_proto::UserAttachment {
+    nypi_board_proto::UserAttachment {
+        path: attachment.path,
+        name: attachment.name,
+        mime_type: attachment.mime_type,
+        bytes: attachment.bytes,
+    }
+}
+
+/// `POST /api/attachments?name=`: a file the user attached, kept in the vault's `attachments/`
+/// (decision D141) before the message that names it is sent. Held as an action is: only the
+/// board's own page, with its CSRF value; the body bounded as it is read; the type read from the
+/// bytes, never from the browser's `Content-Type` or the name.
+async fn upload(board: &Arc<Board>, request: Request<Incoming>, query: &str) -> Response<Body> {
+    let refused = |status: StatusCode, message: &str| {
+        json(board, status, &ActionResult { ok: false, message: message.to_string() })
+    };
+    if !public::same_origin(&request) {
+        return refused(StatusCode::FORBIDDEN, "Only the board's own page may attach files.");
+    }
+    let csrf = request.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if !same(csrf, &board.csrf) {
+        return refused(StatusCode::FORBIDDEN, "Reload the board and try again.");
+    }
+    let too_large =
+        format!("Too large: files up to {} are taken.", attachments::human_size(attachments::MAX_UPLOAD_BYTES));
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|length| length > attachments::MAX_UPLOAD_BYTES) {
+        return refused(StatusCode::PAYLOAD_TOO_LARGE, &too_large);
+    }
+    let body = match Limited::new(request.into_body(), attachments::MAX_UPLOAD_BYTES as usize).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) if error.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
+            return refused(StatusCode::PAYLOAD_TOO_LARGE, &too_large);
+        }
+        Err(_) => return refused(StatusCode::BAD_REQUEST, "The file did not arrive whole."),
+    };
+    if body.is_empty() {
+        return refused(StatusCode::BAD_REQUEST, "The file is empty.");
+    }
+    let name = param(query, "name").unwrap_or_else(|| "attachment".into());
+    // The harness writes the vault in process: the board is the hub's, or the user's own board.
+    let stored = off_thread(board, move |board| {
+        let vault = Vault::open(&board.paths.vault())?;
+        attachments::store(&vault, &name, &body)
+    })
+    .await;
+    match stored {
+        Ok(Ok(stored)) => json(board, StatusCode::OK, &wire_attachment(stored)),
+        Ok(Err(VaultError::Refused(why))) => refused(StatusCode::BAD_REQUEST, &why),
+        Ok(Err(_)) | Err(Failed) => refused(StatusCode::INTERNAL_SERVER_ERROR, "The file could not be kept."),
+    }
+}
+
+/// `GET /api/attachment?path=`: an attachment's bytes (decision D141), read only from the vault's
+/// `attachments/` (`Vault::read_attachment`). A raster image is shown in the page; every other
+/// file (SVG, HTML, a script, a PDF, text) is only ever downloaded, as an opaque type, so nothing
+/// the user attached runs on the board's origin. The bytes are the user's own file, not a value
+/// of the board's, so `Board::scrub` (which scrubs what the board writes as JSON) does not apply.
+async fn attachment(board: &Arc<Board>, query: &str) -> Response<Body> {
+    let error = |status: StatusCode, message: String| json(board, status, &serde_json::json!({ "error": message }));
+    let Some(path) = param(query, "path") else {
+        return error(StatusCode::BAD_REQUEST, "which attachment? (path=attachments/<name>)".into());
+    };
+    let wanted = path.clone();
+    let read = off_thread(board, move |board| {
+        let vault = Vault::open_existing(&board.paths.vault())?;
+        vault.read_attachment(&wanted, nypi_vault::vault::MAX_ATTACHMENT_BYTES)
+    })
+    .await;
+    let bytes = match read {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(VaultError::NotFound(_))) => return error(StatusCode::NOT_FOUND, format!("no attachment at {path}")),
+        Ok(Err(VaultError::Refused(why))) => return error(StatusCode::BAD_REQUEST, why),
+        Ok(Err(VaultError::Io(_))) | Err(Failed) => return failed(),
+    };
+    let name = path.rsplit('/').next().unwrap_or("attachment").to_string();
+    let mime = attachments::sniff(&bytes, &name, true);
+    if attachments::is_raster_image(mime) {
+        let mut response = respond(StatusCode::OK, mime, bytes);
+        // The path names one file for good: `attach` never writes over one.
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+        return response;
+    }
+    let mut response = respond(StatusCode::OK, "application/octet-stream", bytes);
+    let disposition = format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", ascii_name(&name), utf8_name(&name));
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static("attachment")),
+    );
+    response
+}
+
+/// A file name as a header's plain `filename` may carry it: printable ASCII, no quote or backslash.
+fn ascii_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '_' }).collect()
+}
+
+/// A file name as RFC 5987's `filename*` carries it: UTF-8, everything but the unreserved
+/// characters percent-encoded.
+fn utf8_name(name: &str) -> String {
+    name.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// A file's length and time of change, to see that it grew without reading it.

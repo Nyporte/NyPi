@@ -12,11 +12,27 @@ pub use nypi_vault::shared::SharedByKey;
 /// any more is let go.
 static LIVE_SCRUBBERS: SharedByKey<std::path::PathBuf, nypi_vault::secrets::LiveScrubber> = SharedByKey::new();
 
+/// Per-home notification bus fired whenever this process saves `settings.json` (decision D142),
+/// so long-lived loops (the scheduler, Autopilot) wake immediately instead of polling disk.
+static SETTINGS_CHANGED: SharedByKey<std::path::PathBuf, tokio::sync::Notify> = SharedByKey::new();
+
 /// The live scrubber of the NyPi home `home`, shared with every other holder of it.
 pub fn live_scrubber(home: &std::path::Path) -> Arc<nypi_vault::secrets::LiveScrubber> {
     // Keyed by the home's real path, so two spellings of one home (a symlink, `..`) share one.
     let key = nypi_vault::home::real_path(home);
     LIVE_SCRUBBERS.get_or_insert_with(key, || nypi_vault::secrets::LiveScrubber::new(home))
+}
+
+/// Signal handle for settings updates in `home`, shared across in-process listeners (hub, board,
+/// scheduler, Principal) and reclaimed when the last holder drops.
+pub fn settings_changed(home: &std::path::Path) -> Arc<tokio::sync::Notify> {
+    let key = nypi_vault::home::real_path(home);
+    SETTINGS_CHANGED.get_or_insert_with(key, tokio::sync::Notify::new)
+}
+
+/// Wake every in-process listener waiting on settings changes for `home`.
+pub fn notify_settings_changed(home: &std::path::Path) {
+    settings_changed(home).notify_waiters();
 }
 
 #[cfg(test)]

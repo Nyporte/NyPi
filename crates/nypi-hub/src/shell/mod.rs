@@ -16,6 +16,7 @@ use std::future::Future;
 use std::ops::ControlFlow;
 
 use nypi_ai::{Message, text_of};
+use nypi_core::attachments::UserAttachment;
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, Approval, ApprovalRequest};
 use nypi_core::place::Focus;
@@ -119,13 +120,21 @@ pub(crate) trait Planes: Send {
         None
     }
 
-    /// The user's words as these planes take them, or why not.
-    fn words(&self, text: String) -> Result<String, String> {
+    /// The user's words as these planes take them, or why not. `attached`: the message carries
+    /// attachments, so it may have no words (decision D141).
+    fn words(&self, text: String, _attached: bool) -> Result<String, String> {
         Ok(text)
     }
 
-    /// The user's words, to answer.
-    fn say(&mut self, shell: &mut Shell, id: CommandId, text: String, focus: Option<Focus>);
+    /// The user's words, to answer, with what they attached, checked against the vault.
+    fn say(
+        &mut self,
+        shell: &mut Shell,
+        id: CommandId,
+        text: String,
+        attachments: Vec<UserAttachment>,
+        focus: Option<Focus>,
+    );
 
     /// A slash or `!` command that needs the runtime. Its outcome comes back through
     /// `Shell::command_ran`, at once, or through `Shell::ran` when the planes ran it off the loop.
@@ -349,8 +358,10 @@ impl Shell {
         let Some((id, command)) = self.parse(line) else { return };
         let kind = command["type"].as_str().unwrap_or_default().to_string();
         let parsed = protocol::parse(&command);
-        // Before the planes may refuse or queue it: these act whatever runs.
-        if let HubCommand::Prompt { text, .. } = &parsed
+        // Before the planes may refuse or queue it: these act whatever runs. One sent with
+        // attachments is no command (decision D141), and is refused as a prompt.
+        if let HubCommand::Prompt { text, attachments: Ok(attached), .. } = &parsed
+            && attached.is_empty()
             && let Some(output) = self.at_once(planes, text.trim())
         {
             return self.records.handled(&id, output);
@@ -378,7 +389,9 @@ impl Shell {
             HubCommand::Prompt { text, behavior: Some(behavior), .. } if planes.occupied() => {
                 planes.instruct(self, id, "prompt", behavior, text)
             }
-            HubCommand::Prompt { text, focus, .. } => self.prompt(planes, id, text, focus).await,
+            HubCommand::Prompt { text, focus, attachments, .. } => {
+                self.prompt(planes, id, text, attachments, focus).await
+            }
             HubCommand::Steer(text) => planes.instruct(self, id, &kind, Behavior::Steer, text),
             HubCommand::FollowUp(text) => planes.instruct(self, id, &kind, Behavior::FollowUp, text),
             HubCommand::ClearQueue => {
@@ -437,16 +450,42 @@ impl Shell {
         }
     }
 
-    /// The user's words, or a slash or `!` command.
-    async fn prompt<P: Planes>(&mut self, planes: &mut P, id: CommandId, text: String, focus: Option<Focus>) {
-        let text = match planes.words(text) {
+    /// The user's words, or a slash or `!` command. What they attached (decision D141) goes
+    /// with words only, and only what is really in the vault's attachments: each is checked
+    /// there again, whoever sent it, and a message naming anything else is refused whole.
+    async fn prompt<P: Planes>(
+        &mut self,
+        planes: &mut P,
+        id: CommandId,
+        text: String,
+        attachments: Result<Vec<UserAttachment>, String>,
+        focus: Option<Focus>,
+    ) {
+        let attachments = match attachments {
+            Ok(attachments) => attachments,
+            Err(error) => return self.records.error(&id, "prompt", error),
+        };
+        let attachments = match attachments.is_empty() {
+            true => attachments,
+            false => {
+                let command = text.trim_start();
+                if command.starts_with('/') || command.starts_with('!') {
+                    return self.records.error(&id, "prompt", "attachments go with a message, not a command");
+                }
+                match checked(&self.paths, attachments).await {
+                    Ok(attachments) => attachments,
+                    Err(error) => return self.records.error(&id, "prompt", format!("Not sent: {error}")),
+                }
+            }
+        };
+        let text = match planes.words(text, !attachments.is_empty()) {
             Ok(text) => text,
             Err(error) => return self.records.error(&id, "prompt", error),
         };
-        if text.starts_with('/') || text.starts_with('!') {
+        if attachments.is_empty() && (text.starts_with('/') || text.starts_with('!')) {
             planes.command_line(self, id, text, focus).await;
         } else {
-            planes.say(self, id, text, focus);
+            planes.say(self, id, text, attachments, focus);
         }
     }
 
@@ -465,6 +504,27 @@ impl Shell {
             }
             CommandResult::Quit | CommandResult::Handled => self.records.handled(&id, output),
         }
+    }
+}
+
+/// `attachments` as the vault has them (`attachments::check`), read off the async threads.
+async fn checked(paths: &Paths, attachments: Vec<UserAttachment>) -> Result<Vec<UserAttachment>, String> {
+    let vault = paths.vault();
+    let checked = tokio::task::spawn_blocking(move || {
+        let vault = nypi_core::attachments::vault_at(&vault).map_err(|error| error.to_string())?;
+        nypi_core::attachments::check(&vault, &attachments)
+    });
+    checked.await.unwrap_or_else(|_| Err("the attachments could not be checked".into()))
+}
+
+/// What a record of the user's words says when they attached something (decision D141): their
+/// words, and a line naming the files, or that line alone.
+pub(crate) fn said_text(text: &str, attachments: &[UserAttachment]) -> String {
+    let summary = nypi_core::attachments::summary(attachments);
+    match (text.trim().is_empty(), summary.is_empty()) {
+        (_, true) => text.to_string(),
+        (true, false) => summary,
+        (false, false) => format!("{text}\n{summary}"),
     }
 }
 
@@ -642,6 +702,68 @@ mod tests {
         assert_eq!((output("13"), output("14")), ("Nothing is running.".into(), "Nothing is running.".into()));
         assert_eq!((output("15"), output("17")), ("Idle.".into(), "Started a new session.".into()));
         assert!(output("16").contains("/detach"));
+    }
+
+    /// What the user attaches goes with their words, only from the vault's attachments, checked
+    /// again by the shell whoever sent it, behind either kind of planes (decision D141): a message
+    /// of attachments alone is said, one naming any other file is refused whole, and a command
+    /// takes none.
+    #[tokio::test]
+    async fn attachments_are_checked_again_and_may_stand_alone() {
+        for three in [false, true] {
+            let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let vault = nypi_vault::vault::Vault::open(&home.path().join("vault")).unwrap();
+            let shot = nypi_core::attachments::store(&vault, "shot.png", b"\x89PNG\r\n\x1a\nrest").unwrap();
+            vault.write("00-inbox/private.md", "private", nypi_vault::vault::WriteMode::Replace).unwrap();
+            let faux = FauxProvider::new(vec![]);
+            let runtime = runtime(home.path(), work.path(), &faux);
+            let (commands, input) = mpsc::unbounded_channel();
+            let (out, mut records) = wire();
+            let server = match three {
+                false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
+                true => {
+                    let options = ChatOptions { stream_fn: Some(faux.stream_fn()), ..Default::default() };
+                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                }
+            };
+            let named = |path: &str| json!([{ "path": path, "name": "x.png" }]);
+            let lines = [
+                json!({ "id": "inbox", "type": "prompt", "message": "look", "attachments": named("attachments/../00-inbox/private.md") }),
+                json!({ "id": "etc", "type": "prompt", "message": "look", "attachments": named("/etc/passwd") }),
+                json!({ "id": "broken", "type": "prompt", "message": "look", "attachments": "attachments/shot.png" }),
+                json!({ "id": "command", "type": "prompt", "message": "/task", "attachments": [shot] }),
+                // Alone first: worker-only planes take an empty prompt as a run of its own.
+                json!({ "id": "alone", "type": "prompt", "message": "", "attachments": [shot] }),
+                json!({ "id": "empty", "type": "prompt", "message": "  " }),
+            ];
+            for line in &lines {
+                commands.send(line.to_string()).unwrap();
+            }
+            let (mut answered, mut said) = (BTreeMap::new(), Vec::new());
+            while answered.len() < lines.len() || (three && said.is_empty()) {
+                let wait = std::time::Duration::from_secs(10);
+                let record = tokio::time::timeout(wait, records.recv()).await.expect("in time").unwrap();
+                match record["type"].as_str() {
+                    Some("response") => {
+                        answered.insert(record["id"].as_str().unwrap().to_string(), record);
+                    }
+                    Some("user_said") => said.push(record["text"].as_str().unwrap_or_default().to_string()),
+                    _ => {}
+                }
+            }
+            let error = |id: &str| answered[id]["error"].as_str().unwrap_or_default().to_string();
+            assert!(error("inbox").starts_with("Not sent:"), "three planes: {three}: {answered:?}");
+            assert!(error("etc").starts_with("Not sent:"), "three planes: {three}: {answered:?}");
+            assert!(error("broken").contains("attachments is a list"), "{answered:?}");
+            assert_eq!(error("command"), "attachments go with a message, not a command");
+            assert_eq!(answered["alone"]["success"], true, "three planes: {three}: {answered:?}");
+            if three {
+                assert_eq!(error("empty"), "message is required");
+                assert_eq!(said, ["[Attached shot.png]"], "only the message with what it attached was said");
+            }
+            drop(commands);
+            server.abort();
+        }
     }
 
     /// The commands that act at once do so while something runs, behind either kind of planes

@@ -180,7 +180,8 @@ impl Tool for TaskTool {
                  conversation unless `include_conversation` is true. Match the brief to the work: a quick lookup \
                  needs a one- or two-sentence instruction and `review_policy: direct`; multi-step or risky work \
                  needs `workspace: true`, `done_when`, and `bounds`. Give `folder` and `device` only when needed. \
-                 Several tasks may work at once. Returns the task's id.",
+                 The files the user attached to their message go with the task unless `attachments` names \
+                 others. Several tasks may work at once. Returns the task's id.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -197,6 +198,11 @@ impl Tool for TaskTool {
                             "description": "Attach recent verbatim chat turns when the worker needs the user's exact phrasing. Defaults to true when only `topic` is given, false when `instruction` is provided."
                         },
                         "bounds": { "type": "string", "description": "Where to stop, beyond the usual boundaries" },
+                        "attachments": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "The files the worker is given, by their vault paths (attachments/<name>). Leave it out to give it what the user attached to their message; an empty list gives none"
+                        },
                         "folder": { "type": "string", "description": "Folder to work in, when not where the user is" },
                         "device": { "type": "string", "description": "Device that folder is on, when not this computer" },
                         "goal": { "type": "string", "description": "The goal (g-...) this task advances: its project plan is shown to the worker" },
@@ -336,6 +342,31 @@ impl Tool for TaskTool {
                     // A self-contained instruction goes lean (decision D105); a topic alone leans
                     // on the user's own words (decision D82).
                     let with_conversation = args["include_conversation"].as_bool().unwrap_or(instruction.is_none());
+                    // What the user attached goes along unless the Principal names others
+                    // (decision D141), each checked against the vault's attachments.
+                    let attachments = match args.get("attachments") {
+                        None | Some(Value::Null) => current.attachments.clone(),
+                        Some(Value::Array(paths)) => {
+                            let paths: Vec<String> =
+                                paths.iter().filter_map(|path| path.as_str().map(str::to_string)).collect();
+                            let vault_root = self.pool.own().paths().vault();
+                            let checked = crate::attachments::vault_at(&vault_root)
+                                .map_err(|error| error.to_string())
+                                .and_then(|vault| crate::attachments::check_paths(&vault, &paths));
+                            match checked {
+                                Ok(checked) => checked,
+                                Err(error) => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "attachments: {error}. Name files under attachments/ by their vault paths, \
+                                         or leave attachments out to give the user's own."
+                                    )));
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            return Ok(ToolOutput::error("attachments is a list of vault paths (attachments/<name>)"));
+                        }
+                    };
                     let direct = review_policy == crate::task_pool::ReviewPolicy::Direct;
                     let brief = TaskBrief {
                         runner: crate::config::WorkerRunner::parse(&text("runner").unwrap_or_default()),
@@ -352,6 +383,7 @@ impl Tool for TaskTool {
                         thinking,
                         specialist: text("specialist"),
                         bounds: text("bounds"),
+                        attachments,
                         place: match (text("device"), text("folder")) {
                             (device, Some(folder)) => Some(Focus { device, folder }),
                             (Some(device), None) => {

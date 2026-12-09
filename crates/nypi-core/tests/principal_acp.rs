@@ -36,6 +36,8 @@ struct Log {
     /// The `session/new` requests answered, refused ones included.
     opened: usize,
     prompts: Vec<(String, String)>,
+    /// Each prompt's blocks, whole.
+    blocks: Vec<Value>,
     cancelled: Vec<String>,
     closed: Vec<String>,
     configured: Vec<Value>,
@@ -58,6 +60,8 @@ struct Agent {
     connections: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
     /// The program ends once it has answered this many prompts.
     ends_after: Option<usize>,
+    /// It says at `initialize` that it takes images in a prompt.
+    takes_images: bool,
 }
 
 type PendingAnswers = Arc<Mutex<Vec<(String, oneshot::Sender<Value>)>>>;
@@ -171,6 +175,7 @@ impl Agent {
             models: Arc::default(),
             connections: Arc::default(),
             ends_after: None,
+            takes_images: false,
         }
     }
 
@@ -211,7 +216,12 @@ impl Agent {
             };
             let session = params["sessionId"].as_str().unwrap_or_default().to_string();
             match message["method"].as_str() {
-                Some("initialize") => answer(json!({ "protocolVersion": 1 })),
+                Some("initialize") => answer(match self.takes_images {
+                    true => {
+                        json!({ "protocolVersion": 1, "agentCapabilities": { "promptCapabilities": { "image": true } } })
+                    }
+                    false => json!({ "protocolVersion": 1 }),
+                }),
                 Some("session/new") => {
                     let n = {
                         let mut log = self.log.lock().unwrap();
@@ -258,6 +268,7 @@ impl Agent {
                     let asked = {
                         let mut log = self.log.lock().unwrap();
                         log.prompts.push((session.clone(), text.clone()));
+                        log.blocks.push(params["prompt"].clone());
                         log.prompts.len()
                     };
                     let ends = self.ends_after == Some(asked);
@@ -1021,4 +1032,47 @@ async fn a_scripted_principal_starts_no_agent_and_the_runner_is_followed_live() 
     write_settings(planes.home.path(), &json!({ "runner": "auto" }));
     let id = planes.asks("Hello again");
     assert_eq!(planes.decided(&id).await.model, "agy/played-pro");
+}
+
+/// The user's image goes to an agent that said at `initialize` it takes images as ACP's own
+/// `image` block, after the words that name it (decision D141); to one that said nothing, the
+/// words alone, which give its vault path.
+#[tokio::test]
+async fn the_users_image_goes_as_an_image_only_to_an_agent_that_takes_them() {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0u8..64).map(|n| n.wrapping_mul(29)));
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    };
+    for takes_images in [true, false] {
+        let mut agent = Agent::new(|prompt: Prompt| async move {
+            prompt.call("conclude_activation", noted("looked")).await;
+            Ok("end_turn")
+        });
+        agent.takes_images = takes_images;
+        let planes = Planes::start(Some(&agent), &never(), json!({}));
+        let vault = nypi_vault::vault::Vault::open(&planes.paths().vault()).unwrap();
+        let shot = nypi_core::attachments::store(&vault, "shot.png", &png).unwrap();
+        let id = planes.chat.principal().wake(signal("What is this?").with_attachments(vec![shot]));
+        assert_eq!(planes.decided(&id).await.disposition, "noted_only: looked");
+        agent.log(|log| {
+            let blocks = log.blocks[0].as_array().unwrap();
+            let text = blocks[0]["text"].as_str().unwrap();
+            assert!(text.contains("User: What is this?"), "{text}");
+            assert!(text.contains("vault path attachments/shot.png"), "{text}");
+            assert!(!text.contains(&encoded), "no base64 in the words");
+            let images: Vec<&Value> = blocks.iter().filter(|block| block["type"] == "image").collect();
+            match takes_images {
+                true => {
+                    assert_eq!(images.len(), 1, "{blocks:?}");
+                    assert_eq!(
+                        (images[0]["mimeType"].as_str(), images[0]["data"].as_str()),
+                        (Some("image/png"), Some(encoded.as_str()))
+                    );
+                }
+                false => assert_eq!(blocks.len(), 1, "the words alone: {blocks:?}"),
+            }
+        });
+    }
 }

@@ -506,6 +506,15 @@ NyPi 不依赖任何外部数据库进程，全部采用**纯文本 Markdown + �
 - **任务的 Fabric**（`fabric::fabric_call`）：指向本会话 Fabric 服务器、工具以 `nypi_` 开头的 `call_mcp_tool` 与即时名称一样视为 Fabric 调用——权限请求直接 `allow_once`（由 Hub 的 `FabricSession` 作为唯一闸门），完成时不按代理自己的调用检查；证据按包装内的工具与参数匹配 `FabricCallLog`，回填输出、`fabricTool`、`fabricDevice`，并把内层参数存入 `acpArguments` 供证据清单显示。指向其他服务器的照常审批。
 - **代理的权限请求遵循审批模式**（`Inspector::approve_external`、`policy::external`）：Guard 先行（各模式都拒绝禁止的操作），不受信任主机上的 `cred://` 在各模式下都只问用户（包装的 `Arguments` 内也一样），且从不交给审查员。之后按 NyPi 自己的策略与 `approval.mode` 判断，与原生工人一致：`off` 立即批准；`risky` 下命中 NyPi 规则或 `approval.tools`（也按包装所调用的工具名及 `mcp__<服务>__<工具>` 匹配）的才询问，策略读得懂且判为无风险的文件或命令操作直接放行，读不懂的（其他 MCP 服务器的工具、`fetch`、其他类型、无路径或命令）交给审查员再到用户；`all` 只放行策略读过路径的 `read`/`search`。直接批准记入审计日志（`stage: "policy"`，附模式）。从不向代理传入跳过询问的参数。
 
+### 2ag. 用户的图片与文件贯穿三个平面（D141，Stage 1A）
+- **只存一份，处处只记引用**：用户附上的图片与文件只保存在 vault 的 `attachments/` 中，其他地方一律只记小记录 `UserAttachment { path, name, mimeType, bytes }`（vault 路径、用户给的名字、按字节判断的类型、大小）。`chat/turns.jsonl`（`userAttachments`）、`chat/<会话>.json`、`Principal` 的日志、账本与看板的实时流都不含 base64。检查、判型与呈现只在一个模块里（`nypi_core::attachments`）。
+- **严格校验**：任何客户端给出的路径都要重新对照 vault 检查（`attachments::check`）：每条消息最多 8 个，只能是 `attachments/` 下直接的普通文件（`Vault::read_attachment`/`attachment_head`：不允许 `..`、绝对路径、符号链接或超出大小）；类型与大小从磁盘重新读取。类型只看字节（`sniff`）：PNG、JPEG、GIF、WebP、BMP 与 PDF 按文件签名，UTF-8 且无 NUL 的按扩展名定为文本类，其余为 `application/octet-stream`。浏览器声明的类型与扩展名都不采信。
+- **模型看到什么**（`materialize`，提示词 `user-attachments`）：用户原话之后每个文件一行（名称、类型、大小、vault 路径；任务在本机运行时附上磁盘上的位置，在其他设备上只给 vault 路径）；32 KB 以内的文本文件附上经 `LiveScrubber` 脱敏的全文；8 MB 以内的位图作为图片块（前有一行标签），更大的只注明大小，不让本轮失败。Chat 的第一段回复与查询、原生循环中的 `Principal`、任务的工人都这样看到附件。
+- **编码代理看到什么**（`acp_prompt`）：代理在 `initialize` 中声明 `promptCapabilities.image`（如 agy 1.5.26）时，图片以 ACP 的 `image` 块发送，否则只发文本（文本中已列出每个文件）。运行在代理上的 `Principal` 由此直接看到截图，锁定规则不变，无需读取任何文件。
+- **一路传递**：Chat 交给 `Principal` 的请求带着附件（`Trigger::UserSignal { attachments }`，回复失败时也带；没有文字时主题列出文件名）；`start_task` 默认把本次激活的附件交给任务，也可指定 vault 路径（同样校验，空列表表示不带）；任务简报（`TaskBrief::attachments`）与 `RunRequest::attachments` 把它们放上工人的第一条提示。
+- **不留重量**：一轮结束后，图片字节从 Chat 的历史中移除，只留标签 `[Attached image: <名称> (<路径>)]`，历史文件不含 base64，也不会每轮重发旧图片。
+- **入口**：看板先上传（`POST /api/attachments`，与动作相同的令牌、CSRF 与同源检查，最多 20 MB，超出 413、空体 400），再以 `Action::Say { text, attachments }` 发送，可以只有附件；`GET /api/attachment?path=` 只把位图以原类型内联返回（`nosniff`、`Cache-Control: private, max-age=31536000, immutable`），SVG、HTML、XML、脚本、PDF、文本与其他文件一律以 `application/octet-stream` 加 `Content-Disposition: attachment` 下载，用户的文件不会在看板的源上运行。Hub 的 `prompt` 行可带 `attachments`；斜杠或 `!` 命令不带附件。Telegram 已配对的聊天发来的照片（取最大尺寸）或文档（可带说明文字）在流式下载时计数限额（最多 20 MB），存入 vault 后连同说明文字一起说出；未配对的聊天不下载。NyPi.app 只为看板自己页面的主框架弹出原生 `NSOpenPanel` 选择文件。Stage 1B 将在这些接口与线上类型之上做页面的输入框（粘贴、拖放、长文本折叠、图片查看）。
+
 ### 3. 双重质量评估体系
 - **日常主观记分卡（`nypi rate` / `nypi scorecard`）**：支持一键给历史任务打分（`good` / `fixed` / `wrong` / `silent`），按周统计四大硬指标：**静默中断数（硬标准为 0）、一次做对率、虚假报完率、主动发起工作的有效率**。
 - **离线故障沙盒基准评测（`nypi eval`）**：在临时隔离目录与本地 `FaultServer` 上运行 16 道故障与协作考题（12 道执行阻碍题 + 4 道三层配合题：模糊目标预探、未验证修改拦截、并行检查汇总、快速查询留存 `Chat`），支持单层 Worker 与 `--three-planes` 三层全链路模式，不听模型自报状态，只按磁盘与服务端真实结果打分。

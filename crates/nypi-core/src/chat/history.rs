@@ -224,13 +224,25 @@ pub(super) fn trim_history(messages: &mut Vec<Message>, limit: usize) {
 
 /// Write chat's history for `session` into `dir`. It is bounded by `historyMessages`, so the
 /// whole file is written each time, through a draft, never half; scrubbed as a value, and
-/// readable by the user alone (decision D133).
+/// readable by the user alone (decision D133). An image the user attached is kept as the line
+/// that names it, never as its bytes (decision D141).
 pub(super) fn write_history(
     dir: &std::path::Path,
     session: &str,
     messages: &[Message],
     scrubber: &LiveScrubber,
 ) -> std::io::Result<()> {
+    let has_image = |message: &Message| matches!(message, Message::User(user) if user.content.iter().any(|block| matches!(block, ContentBlock::Image { .. })));
+    let stripped;
+    let messages = match messages.iter().any(has_image) {
+        true => {
+            let mut copy = messages.to_vec();
+            crate::attachments::strip_images(&mut copy);
+            stripped = copy;
+            &stripped[..]
+        }
+        false => messages,
+    };
     let mut clean = serde_json::to_value(messages).map_err(std::io::Error::other)?;
     scrubber.scrub_value(&mut clean);
     nypi_vault::atomic::write_private(&history_file(dir, session), &serde_json::to_vec(&clean)?)
@@ -283,6 +295,25 @@ mod tests {
         );
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// What chat keeps of a message with an image holds the line naming it, never its bytes
+    /// (decision D141).
+    #[test]
+    fn an_image_is_kept_as_the_line_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let scrubber = LiveScrubber::fixed(nypi_vault::secrets::SecretScrubber::new([]));
+        let mut message = Message::user_text("what is this?");
+        if let Message::User(user) = &mut message {
+            user.content.push(ContentBlock::text("\n\n[Attached image: shot.png (attachments/shot.png)]"));
+            user.content.push(ContentBlock::Image { data: "iVBORw0KGgoAAAA".into(), mime_type: "image/png".into() });
+        }
+        write_history(dir.path(), "s-1", std::slice::from_ref(&message), &scrubber).unwrap();
+        let text = std::fs::read_to_string(history_file(dir.path(), "s-1")).unwrap();
+        assert!(!text.contains("iVBORw0KGgo") && !text.contains("\"image\""), "{text}");
+        assert!(text.contains("[Attached image: shot.png (attachments/shot.png)]"), "{text}");
+        let back = load_history(dir.path(), "s-1");
+        assert_eq!(conversation_slice(&back).unwrap(), "User: what is this?");
     }
 
     /// Past the limit the history is cut to two thirds of it at once, so its first message stays

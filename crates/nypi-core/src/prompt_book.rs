@@ -107,6 +107,13 @@ pub const PROMPTS: &[PromptInfo] = &[
         placeholders: &["{{conversation}}"],
     },
     PromptInfo {
+        name: "user-attachments",
+        title: "Attachments: the user's files",
+        reads: "Added to a message the user sent with images or files (decision D141), for chat, the Principal, and a task's worker.",
+        builtin: include_str!("../prompts/user-attachments.md"),
+        placeholders: &["{{list}}"],
+    },
+    PromptInfo {
         name: "worker-brief-workspace",
         title: "Worker: workspace brief note",
         reads: "Added to a worker's task brief when the task has a vault workspace.",

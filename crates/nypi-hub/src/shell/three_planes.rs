@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nypi_ai::Message;
+use nypi_core::attachments::UserAttachment;
 use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
-use nypi_core::dmn::Why;
+use nypi_core::dmn::{PassKind, Why};
 use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::ledger::TaskRecord;
 use nypi_core::live_settings::LiveSettings;
@@ -99,9 +100,10 @@ pub(crate) struct ThreePlanes {
     /// Reports of settled tasks the principal is reviewing, by task: shown only if chat, having
     /// accepted one, says nothing of its own.
     held: Held,
-    /// The Principal's idle activations this thread started, why, and when: their passes are
-    /// recorded when they finish, and one waits at a time.
-    idle: HashMap<String, (Why, Instant)>,
+    /// The Principal's idle activations this thread started, their budget pool (`PassKind`), why,
+    /// and when: their passes are recorded under their own pool when they finish, and at most one
+    /// of each kind waits at a time (decision D142).
+    idle: HashMap<String, (PassKind, Why, Instant)>,
     /// The user's shell commands waiting for or running on the worker's runtime, each under
     /// its own number, for `abort_bash`.
     bash: Arc<Mutex<Bash>>,
@@ -147,7 +149,7 @@ impl Held {
 /// The idle activations of `idle` the Principal no longer holds (not active, suspended, or
 /// queued) and that have had `IDLE_GRACE` to get there: they ended without a decision.
 fn vanished(
-    idle: &HashMap<String, (Why, Instant)>,
+    idle: &HashMap<String, (PassKind, Why, Instant)>,
     holds: &nypi_core::principal::PrincipalStatus,
     now: Instant,
 ) -> Vec<String> {
@@ -155,7 +157,7 @@ fn vanished(
         holds.active.iter().chain(&holds.suspended).chain(&holds.queued).any(|activation| activation.id == id)
     };
     idle.iter()
-        .filter(|(id, (_, since))| now.saturating_duration_since(*since) >= IDLE_GRACE && !held(id))
+        .filter(|(id, (_, _, since))| now.saturating_duration_since(*since) >= IDLE_GRACE && !held(id))
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -175,7 +177,7 @@ impl ThreePlanes {
     fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<(Value, String), String> {
         let Sourced { text, source, origin, cause, focus, note, why } = sourced;
         let handed = Handed { origin: origin.clone(), text, source, focus, note, why };
-        let dmn = self.live.settings().dmn;
+        let settings = self.live.settings();
         // An idle activation that ended without its decision (the Principal stopped, or its run
         // was lost) would otherwise refuse every idle pass after it for the thread's whole life.
         let holds = self.chat.principal().status();
@@ -183,11 +185,17 @@ impl ThreePlanes {
             self.idle.remove(&gone);
             crate::daemon::log(&format!("idle activation {gone} ended without a decision; idle passes go on"));
         }
-        let waiting = self.idle.keys().next().map(String::as_str);
-        let (trigger, idle) = handed::trigger(&self.paths, &dmn, waiting, handed, chrono::Utc::now())?;
+        // Only block an incoming idle handoff if another activation of the *same* PassKind is
+        // still in flight, so a DMN pass and a GoalReview never block each other (decision D142).
+        let incoming_kind = handed::idle_kind(origin.as_deref());
+        let waiting = incoming_kind.and_then(|wanted| {
+            self.idle.iter().find_map(|(id, (kind, _, _))| (*kind == wanted).then_some(id.as_str()))
+        });
+        let (trigger, idle) =
+            handed::trigger(&self.paths, &settings.dmn, &settings.goals, waiting, handed, chrono::Utc::now())?;
         let activation = nypi_core::principal::new_activation_id();
-        if let Some(why) = idle {
-            self.idle.insert(activation.clone(), (why, Instant::now()));
+        if let Some((kind, why)) = idle {
+            self.idle.insert(activation.clone(), (kind, why, Instant::now()));
         }
         // What it begins is of the trace it continues, else of its own (decision D121).
         let trace = trigger.trace_id().unwrap_or(&activation).to_string();
@@ -273,8 +281,8 @@ impl ThreePlanes {
             // user hears nothing. Accepted without words of chat's own, the worker's report is
             // the answer, as it was before reviews (decision D19).
             ModuleEvent::ActivationFinished { decision, working, words } => {
-                if let Some((why, _)) = self.idle.remove(&decision.activation_id)
-                    && let Err(error) = crate::idle_pass::record_decision(&self.paths, why, &decision)
+                if let Some((kind, why, _)) = self.idle.remove(&decision.activation_id)
+                    && let Err(error) = crate::idle_pass::record_decision(&self.paths, kind, why, &decision)
                 {
                     crate::daemon::log(&format!("the idle pass could not be recorded: {error}"));
                 }
@@ -338,19 +346,26 @@ impl Planes for ThreePlanes {
         self.chat.worker().current().is_some()
     }
 
-    fn words(&self, text: String) -> Result<String, String> {
+    fn words(&self, text: String, attached: bool) -> Result<String, String> {
         let text = text.trim();
-        match text.is_empty() {
+        match text.is_empty() && !attached {
             true => Err("message is required".into()),
             false => Ok(text.to_string()),
         }
     }
 
-    fn say(&mut self, shell: &mut Shell, id: CommandId, text: String, focus: Option<Focus>) {
+    fn say(
+        &mut self,
+        shell: &mut Shell,
+        id: CommandId,
+        text: String,
+        attachments: Vec<UserAttachment>,
+        focus: Option<Focus>,
+    ) {
         // Said once, by the shell's side: the modules' own transcripts also hold notes that are
         // not the user's words.
-        shell.records.emit(FromHub::UserSaid { text: text.clone() });
-        let trace = self.chat.say_from(text, focus);
+        shell.records.emit(FromHub::UserSaid { text: super::said_text(&text, &attachments) });
+        let trace = self.chat.say_from_with(text, focus, attachments);
         shell.records.started(&id, "prompt", Some(trace));
     }
 
@@ -1051,10 +1066,10 @@ mod tests {
         use nypi_core::principal::{ActivationView, PrincipalStatus};
         let now = Instant::now();
         let long_ago = now - IDLE_GRACE - Duration::from_secs(1);
-        let idle: HashMap<String, (Why, Instant)> = [
-            ("a-held".to_string(), (Why::Idle, long_ago)),
-            ("a-gone".to_string(), (Why::Idle, long_ago)),
-            ("a-new".to_string(), (Why::Interval, now)),
+        let idle: HashMap<String, (PassKind, Why, Instant)> = [
+            ("a-held".to_string(), (PassKind::Dmn, Why::Idle, long_ago)),
+            ("a-gone".to_string(), (PassKind::Dmn, Why::Idle, long_ago)),
+            ("a-new".to_string(), (PassKind::GoalReview, Why::GoalReview, now)),
         ]
         .into();
         let view = |id: &str| ActivationView {

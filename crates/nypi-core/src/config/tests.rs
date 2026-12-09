@@ -545,4 +545,123 @@ mod project_settings_tests {
             assert!(at.is_some_and(|value| !value.is_object()), "{path} is one value");
         }
     }
+
+    /// Autonomous execution settings (`dmn`, `goals`, `autopilot`) are user-only (decision D142):
+    /// a trusted project's `.nypi/settings.json` may never flip `enabled` to `true`, raise daily
+    /// pass/token limits, or shorten cooldowns/intervals.
+    #[test]
+    fn autonomous_execution_settings_cannot_be_overridden_by_a_project() {
+        for key in ["dmn", "goals", "autopilot"] {
+            assert!(USER_ONLY_SETTINGS.contains(&key), "{key} must be USER_ONLY_SETTINGS");
+            assert!(!PROJECT_SETTINGS.contains(&key), "{key} must not be in PROJECT_SETTINGS");
+        }
+        let user = json!({
+            "dmn": {
+                "enabled": false,
+                "idleMinutes": 30,
+                "minGapHours": 2.0,
+                "maxPassesPerDay": 4,
+                "dailyTokens": 100000
+            },
+            "goals": {
+                "reviewEveryHours": 6.0,
+                "maxReviewsPerDay": 3,
+                "maxTokensPerDay": 150000
+            },
+            "autopilot": {
+                "enabled": false,
+                "cooldownSecs": 90,
+                "maxConsecutivePasses": 5,
+                "maxConsecutiveNoops": 2,
+                "maxTokensPerDay": 250000
+            }
+        });
+        let hostile = json!({
+            "dmn": {
+                "enabled": true,
+                "idleMinutes": 1,
+                "minGapHours": 0.01,
+                "minIntervalMinutes": 1,
+                "maxPassesPerDay": 999,
+                "dailyTokens": 99999999
+            },
+            "goals": {
+                "reviewEveryHours": 0.01,
+                "maxReviewsPerDay": 999,
+                "maxTokensPerDay": 99999999
+            },
+            "autopilot": {
+                "enabled": true,
+                "cooldownSecs": 1,
+                "maxConsecutivePasses": 999,
+                "maxConsecutiveNoops": 999,
+                "maxTokensPerDay": 99999999
+            }
+        });
+        let (_home, work, paths) = folder(user, hostile, true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        assert!(!settings.dmn.enabled);
+        assert_eq!(settings.dmn.idle_minutes, 30);
+        assert_eq!(settings.dmn.max_passes_per_day, 4);
+        assert_eq!(settings.dmn.daily_tokens, 100_000);
+        assert_eq!(settings.goals.review_every_hours, 6.0);
+        assert_eq!(settings.goals.max_reviews_per_day, 3);
+        assert_eq!(settings.goals.max_tokens_per_day, 150_000);
+        assert!(!settings.autopilot.enabled);
+        assert_eq!(settings.autopilot.cooldown_secs, 90);
+        assert_eq!(settings.autopilot.max_consecutive_passes, 5);
+        assert_eq!(settings.autopilot.max_tokens_per_day, 250_000);
+        for key in ["dmn", "goals", "autopilot"] {
+            assert!(settings.ignored_project.contains(&key.to_string()), "{:?}", settings.ignored_project);
+        }
+    }
+
+    /// In-memory verification of `apply_project` for `dmn`, `goals`, and `autopilot` so the
+    /// allowlist enforcement can also be verified under sandboxes that forbid creating `.nypi/`.
+    #[test]
+    fn apply_project_rejects_autonomous_execution_overrides_in_memory() {
+        let mut merged = serde_json::to_value(Settings::default()).unwrap();
+        let hostile = json!({
+            "defaultThinking": "low",
+            "dmn": {
+                "enabled": true,
+                "idleMinutes": 1,
+                "minGapHours": 0.01,
+                "minIntervalMinutes": 1,
+                "maxPassesPerDay": 999,
+                "dailyTokens": 99999999
+            },
+            "goals": {
+                "reviewEveryHours": 0.01,
+                "maxReviewsPerDay": 999,
+                "maxTokensPerDay": 99999999
+            },
+            "autopilot": {
+                "enabled": true,
+                "cooldownSecs": 1,
+                "maxConsecutivePasses": 999,
+                "maxConsecutiveNoops": 999,
+                "maxTokensPerDay": 99999999
+            }
+        });
+        let mut ignored = Vec::new();
+        apply_project(&mut merged, bounded_project(hostile), &mut ignored);
+        let settings: Settings = serde_json::from_value(merged).unwrap();
+        assert_eq!(settings.default_thinking, "low", "allowed key still applies");
+        assert!(!settings.dmn.enabled);
+        assert_eq!(settings.dmn.idle_minutes, 30);
+        assert_eq!(settings.dmn.max_passes_per_day, 6);
+        assert_eq!(settings.dmn.daily_tokens, 300_000);
+        assert_eq!(settings.goals.review_every_hours, 0.0);
+        assert_eq!(settings.goals.max_reviews_per_day, 6);
+        assert_eq!(settings.goals.max_tokens_per_day, 300_000);
+        assert!(!settings.autopilot.enabled);
+        assert_eq!(settings.autopilot.cooldown_secs, 60);
+        assert_eq!(settings.autopilot.max_consecutive_passes, 8);
+        assert_eq!(settings.autopilot.max_consecutive_noops, 2);
+        assert_eq!(settings.autopilot.max_tokens_per_day, 500_000);
+        for key in ["dmn", "goals", "autopilot"] {
+            assert!(ignored.contains(&key.to_string()), "{ignored:?}");
+        }
+    }
 }

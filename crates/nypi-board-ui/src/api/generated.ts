@@ -15,7 +15,7 @@ export type Action =
   | { "action": "interruptTool", process: string, }
   | { "action": "message", process: string, text: string, }
   | { "action": "acknowledge", key: string, }
-  | { "action": "say", text: string, device?: string, folder?: string, }
+  | { "action": "say", text: string, device?: string, folder?: string, /** Files the page uploaded first (`POST /api/attachments`), by what the board answered (decision D141); the text may be empty when there are some. The board checks each against the vault again before it says anything. */ attachments?: Array<UserAttachment>, }
   | { "action": "typing", text: string, }
   | { "action": "admit", code: string, execOnly: boolean, }
   | { "action": "refuse", code: string, }
@@ -24,7 +24,10 @@ export type Action =
   | { "action": "setPrincipalRunner", runner: string, }
   | { "action": "setPrincipalFallback", enabled: boolean, }
   | { "action": "savePrompt", name: string, text: string, }
-  | { "action": "resetPrompt", name: string, };
+  | { "action": "resetPrompt", name: string, }
+  | { "action": "setDmn", dmn: DmnSetting, }
+  | { "action": "setGoals", goals: GoalsSetting, }
+  | { "action": "setAutopilot", autopilot: AutopilotSetting, };
 
 export type ActionResult = {
   ok: boolean,
@@ -128,6 +131,15 @@ export type AssetsView = {
   specialists: Array<SpecialistItem>,
 };
 
+/** Continuous autonomous goal progression configuration (`autopilot`, decision D142). */
+export type AutopilotSetting = {
+  enabled: boolean,
+  cooldownSecs: number,
+  maxConsecutivePasses: number,
+  maxConsecutiveNoops: number,
+  maxTokensPerDay: number,
+};
+
 /** `/api/brain/summary`: how much each store holds, and when it last changed. */
 export type BrainSummary = {
   agent: string,
@@ -207,6 +219,8 @@ export type ChatTurn = {
   /** Where the owner was: the device and folder. */
   focus: string | null,
   userText: string | null,
+  /** What the user attached to their message (decision D141); empty in turns logged before. */
+  userAttachments: Array<UserAttachment>,
   stimulus: StimulusView | null,
   recalledMemories: Array<string>,
   thinking: string,
@@ -287,6 +301,18 @@ export type DmnPass = {
   traceId: string | null,
 };
 
+/** DMN idle-pass configuration exposed on the Settings page (decision D142). */
+export type DmnSetting = {
+  enabled: boolean,
+  idleMinutes: number,
+  /** Minimum gap between DMN passes in minutes (maps cleanly to/from `dmn.minGapHours`). */
+  minIntervalMinutes: number,
+  /** Forced interval fallback in hours (0 disables the fallback). */
+  everyHours: number,
+  maxPassesPerDay: number,
+  maxTokensPerDay: number,
+};
+
 /** `/api/brain/dmn`: idle time's daily budget and its passes, newest first. */
 export type DmnView = {
   enabled: boolean,
@@ -330,6 +356,14 @@ export type GoalGroup = {
   /** None for the tasks that serve no goal. */
   goal: GoalCard | null,
   tasks: Array<TaskNode>,
+};
+
+/** Periodic GoalReview configuration with its own daily budget decoupled from DMN (decision D142). */
+export type GoalsSetting = {
+  /** Hours between scheduled goal reviews (0 disables periodic reviews). */
+  reviewEveryHours: number,
+  maxReviewsPerDay: number,
+  maxTokensPerDay: number,
 };
 
 /** A coding agent a device hosts, and whether it can start there now (decision D111). */
@@ -708,6 +742,12 @@ export type SettingsView = {
   levels: Array<string>,
   prompts: Array<PromptSetting>,
   principal: PrincipalSetting,
+  /** Idle-time reflection settings (`dmn`, decision D142). */
+  dmn: DmnSetting,
+  /** Timed goal review cadence and independent daily budget (`goals`, decision D142). */
+  goals: GoalsSetting,
+  /** Continuous autonomous progression settings (`autopilot`, decision D142). */
+  autopilot: AutopilotSetting,
 };
 
 /** What chat handed up, and the activation it became. */
@@ -1052,6 +1092,16 @@ export type Usage = {
   cacheWriteTokens: number,
   outputTokens: number,
   cost: number,
+};
+
+/** A file the user attached to a message (decision D141): kept once in the vault's `attachments/`, and named everywhere else by this, never by its bytes. `mimeType` is what the board read from the bytes, never what a browser said; `GET /api/attachment?path=` serves it. */
+export type UserAttachment = {
+  /** Where it is in the vault: `attachments/<name>`. */
+  path: string,
+  /** What the user called it. */
+  name: string,
+  mimeType: string,
+  bytes: number,
 };
 
 export type VaultFolder = {

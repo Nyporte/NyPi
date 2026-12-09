@@ -471,6 +471,21 @@ pub enum EdgeKind {
     Notice,
 }
 
+/// A file the user attached to a message (decision D141): kept once in the vault's
+/// `attachments/`, and named everywhere else by this, never by its bytes. `mimeType` is what the
+/// board read from the bytes, never what a browser said; `GET /api/attachment?path=` serves it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAttachment {
+    /// Where it is in the vault: `attachments/<name>`.
+    pub path: String,
+    /// What the user called it.
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+}
+
 /// What the owner asks the board to do.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -511,6 +526,12 @@ pub enum Action {
         #[cfg_attr(test, ts(optional))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
+        /// Files the page uploaded first (`POST /api/attachments`), by what the board answered
+        /// (decision D141); the text may be empty when there are some. The board checks each
+        /// against the vault again before it says anything.
+        #[cfg_attr(test, ts(as = "Option<Vec<UserAttachment>>", optional))]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<UserAttachment>,
     },
     /// The user is writing a message (decision D120): the draft so far, so the hub can have the
     /// model's connection ready and recall memories for it before it is sent. Answered at once.
@@ -552,6 +573,18 @@ pub enum Action {
     /// Go back to a prompt's built-in text.
     ResetPrompt {
         name: String,
+    },
+    /// Update DMN idle-pass settings; hot-reloaded on the next scheduler tick (decision D142).
+    SetDmn {
+        dmn: DmnSetting,
+    },
+    /// Update GoalReview cadence and independent daily budget; hot-reloaded immediately (decision D142).
+    SetGoals {
+        goals: GoalsSetting,
+    },
+    /// Update Autopilot continuous progression settings; disabling cancels any armed cooldown immediately (decision D142).
+    SetAutopilot {
+        autopilot: AutopilotSetting,
     },
 }
 
@@ -659,8 +692,13 @@ mod tests {
         assert_eq!(action, Action::Deny { id: "a1".into(), reason: Some("not now".into()) });
         // Said from nowhere in particular, as a board before D102 says it; or from a place.
         let said: Action = serde_json::from_str(r#"{"action":"say","text":"hi"}"#).unwrap();
-        assert_eq!(said, Action::Say { text: "hi".into(), device: None, folder: None });
-        let placed = Action::Say { text: "hi".into(), device: Some("laptop".into()), folder: Some("~/site".into()) };
+        assert_eq!(said, Action::Say { text: "hi".into(), device: None, folder: None, attachments: Vec::new() });
+        let placed = Action::Say {
+            text: "hi".into(),
+            device: Some("laptop".into()),
+            folder: Some("~/site".into()),
+            attachments: Vec::new(),
+        };
         let wire = serde_json::to_value(&placed).unwrap();
         assert_eq!(wire, serde_json::json!({ "action": "say", "text": "hi", "device": "laptop", "folder": "~/site" }));
         let step = Step::Retrying { since: "t".into(), attempt: 1, max_attempts: 3, delay_ms: 2000, error: "e".into() };

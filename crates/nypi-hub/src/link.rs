@@ -228,6 +228,16 @@ pub fn message(id: &str, text: &str) -> Value {
     json!({ "id": id, "type": "prompt", "message": text, "streamingBehavior": "steer" })
 }
 
+/// `message`, with what the user attached (decision D141): named by their vault paths, never
+/// their bytes, and left out when there are none, so the line reads as before.
+pub fn message_with(id: &str, text: &str, attachments: &[nypi_core::attachments::UserAttachment]) -> Value {
+    let mut line = message(id, text);
+    if !attachments.is_empty() {
+        line["attachments"] = serde_json::to_value(attachments).unwrap_or_default();
+    }
+    line
+}
+
 pub fn new_id() -> String {
     format!("c-{}", uuid::Uuid::now_v7().simple())
 }

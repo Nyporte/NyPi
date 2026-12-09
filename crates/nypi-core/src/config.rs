@@ -119,6 +119,8 @@ pub struct Settings {
     pub portrait: crate::portrait::PortraitSettings,
     /// Idle-time reflection over goals, tasks, schedules, and memory (decision D37); off by default.
     pub dmn: crate::dmn::DmnSettings,
+    /// Continuous autonomous goal progression when the Principal queue drains (decision D142); off by default.
+    pub autopilot: crate::autopilot::AutopilotSettings,
     /// The observer of working runs, which steers one that goes wrong (decision D78); off by default.
     pub thinking: crate::thinking::ThinkingSettings,
     /// The bars `nypi scorecard` judges a week against (decision D63).
@@ -288,17 +290,29 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
     })
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GoalSettings {
     /// The hub runs a goal review this often while idle, as the Principal's idle-time activation
     /// (decision D85); 0 never (the default).
     pub review_every_hours: f64,
+    /// Independent daily review cap for `Order::GoalReview`, decoupled from DMN (decision D142).
+    pub max_reviews_per_day: usize,
+    /// Independent daily token budget for `Order::GoalReview`, decoupled from DMN (decision D142).
+    pub max_tokens_per_day: u64,
+}
+
+impl Default for GoalSettings {
+    fn default() -> Self {
+        GoalSettings { review_every_hours: 0.0, max_reviews_per_day: 6, max_tokens_per_day: 300_000 }
+    }
 }
 
 impl GoalSettings {
+    /// Configured goal review interval, or `None` when disabled (`<= 0` or non-finite).
     pub fn review_interval(&self) -> Option<std::time::Duration> {
-        (self.review_every_hours > 0.0).then(|| std::time::Duration::from_secs_f64(self.review_every_hours * 3600.0))
+        (self.review_every_hours.is_finite() && self.review_every_hours > 0.0)
+            .then(|| std::time::Duration::from_secs_f64(self.review_every_hours * 3600.0))
     }
 }
 
@@ -658,6 +672,7 @@ impl Default for Settings {
             memory: Default::default(),
             portrait: Default::default(),
             dmn: Default::default(),
+            autopilot: Default::default(),
             thinking: Default::default(),
             scorecard: Default::default(),
             hub: Default::default(),
@@ -776,6 +791,39 @@ impl Settings {
             let text = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
             Ok((Some(format!("{text}\n").into_bytes()), ()))
         })?;
+        crate::shared::notify_settings_changed(&paths.home);
+        Ok(())
+    }
+
+    /// Atomically update one top-level object section (such as `"dmn"`, `"goals"`, `"autopilot"`)
+    /// in the global settings file under the file lock, preserving sibling keys and notifying
+    /// in-process hot-reload watchers (`scheduler`, Principal `Runner`) immediately.
+    pub fn update_global_section(
+        paths: &Paths,
+        section: &str,
+        edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) -> anyhow::Result<()> {
+        let file = paths.settings();
+        nypi_vault::atomic::update(&file, false, |before| {
+            let invalid = |why: String| std::io::Error::other(format!("settings file {}: {why}", file.display()));
+            let mut root = match before {
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| invalid(format!("invalid: {e}")))?,
+                None => Value::Object(Default::default()),
+            };
+            let Some(root_map) = root.as_object_mut() else {
+                return Err(invalid("not a JSON object".into()));
+            };
+            let entry = root_map.entry(section.to_string()).or_insert_with(|| Value::Object(Default::default()));
+            if !entry.is_object() {
+                *entry = Value::Object(Default::default());
+            }
+            if let Some(section_map) = entry.as_object_mut() {
+                edit(section_map);
+            }
+            let text = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
+            Ok((Some(format!("{text}\n").into_bytes()), ()))
+        })?;
+        crate::shared::notify_settings_changed(&paths.home);
         Ok(())
     }
 }

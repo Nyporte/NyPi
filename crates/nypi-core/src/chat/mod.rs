@@ -62,7 +62,7 @@ pub use log::{SignalFired, ToolStep, TurnRecord, read_turns, turns};
 pub(crate) use render::self_section;
 
 use history::load_history;
-use render::{BasePrompt, settled_note, user_ref};
+use render::{Attaching, BasePrompt, settled_note, user_ref};
 use state::{Live, Said, Stop};
 use stimuli::{Stimuli, Waiting};
 use turn::{Conveyed, LookupRequest};
@@ -164,6 +164,8 @@ pub struct ChatHandle {
     /// Whether the Principal reviews a task's settlement before the user hears of it.
     reviews: bool,
     live: Arc<Live>,
+    /// How what the user attaches is put on their message (decision D141).
+    attaching: Arc<Attaching>,
 }
 
 impl ChatHandle {
@@ -177,7 +179,22 @@ impl ChatHandle {
     /// instead of waiting for a turn of its own. Returns the trace of the turn it is part of,
     /// which everything that comes of it carries (decision D136).
     pub fn say_from(&self, text: impl Into<String>, focus: Option<crate::place::Focus>) -> String {
-        self.live.say(&text.into(), focus, |said| {
+        self.say_from_with(text, focus, Vec::new())
+    }
+
+    /// The same, with what the user attached (decision D141), checked against the vault by
+    /// whoever took the message in. The text may be empty when there are attachments.
+    pub fn say_from_with(
+        &self,
+        text: impl Into<String>,
+        focus: Option<crate::place::Focus>,
+        attachments: Vec<crate::attachments::UserAttachment>,
+    ) -> String {
+        let attaching = self.attaching.clone();
+        let message = move |text: &str, attachments: &[crate::attachments::UserAttachment], focus: Option<&_>| {
+            attaching.message(text, attachments, focus)
+        };
+        self.live.say(&text.into(), attachments, focus, message, |said| {
             let _ = self.inputs.send(ChatInput::Say(said));
         })
     }
@@ -448,7 +465,7 @@ pub fn start(
         enforce_disposition: settings.principal.enforce_disposition.applies(principal_api),
         board: board.clone(),
         valve: valve.clone(),
-        dmn: settings.dmn.clone(),
+        live_settings: live_settings.clone(),
         batch_hold: std::time::Duration::from_secs(settings.tasks.batch_hold_seconds),
         retry: settings.retry.clone(),
         inspector: inspector.clone(),
@@ -467,6 +484,7 @@ pub fn start(
         reads: reads_cache,
     });
     lookup_tools.extend(reads);
+    let attaching = Arc::new(Attaching { paths: paths.clone(), scrubber: scrubber.clone(), place: place.clone() });
     let handle = ChatHandle {
         inputs: inputs.clone(),
         worker: worker.clone(),
@@ -474,6 +492,7 @@ pub fn start(
         principal: principal.clone(),
         reviews,
         live: live.clone(),
+        attaching: attaching.clone(),
     };
 
     // Every event of the tasks goes on to whoever draws them. A settlement of a task the pool
@@ -550,6 +569,7 @@ pub fn start(
         lookup_tools,
         pending_lookup: None,
         stimuli,
+        attaching,
     };
     tokio::spawn(async move {
         // What the user sent and no turn has taken yet, and stimuli a message stopped.
@@ -565,7 +585,7 @@ pub fn start(
             if let Some(at) = says {
                 let input = pending.remove(at).expect("found");
                 match input {
-                    ChatInput::Say(Said { text, mut focus, aborts, trace }) => {
+                    ChatInput::Say(Said { text, mut focus, aborts, trace, mut attachments, .. }) => {
                         // Everything said before chat took this up is one turn, its trace's
                         // (decision D136), unless the user aborted, or something joined the
                         // history, between them (`Live::say`). It is all queued by now; a
@@ -581,10 +601,17 @@ pub fn start(
                         {
                             let Some(ChatInput::Say(more)) = pending.remove(more) else { break };
                             texts.push(more.text);
+                            attachments.extend(more.attachments);
                             focus = more.focus.or(focus);
                         }
+                        // Messages said together are one turn, with what each attached, once each
+                        // and no more than one message may carry (decision D141).
+                        let mut seen = std::collections::HashSet::new();
+                        attachments.retain(|attachment| seen.insert(attachment.path.clone()));
+                        attachments.truncate(crate::attachments::MAX_PER_MESSAGE);
+                        texts.retain(|text| !text.trim().is_empty());
                         module.live.set_focus(focus);
-                        let left = module.turn(&mut agent, &texts.join("\n\n"), aborts, &trace).await;
+                        let left = module.turn(&mut agent, &texts.join("\n\n"), attachments, aborts, &trace).await;
                         // What joined the answer too late for it is the next turn, from where
                         // it was said.
                         for said in left.into_iter().rev() {
@@ -799,6 +826,8 @@ struct Module {
     pending_lookup: Option<LookupRequest>,
     /// What chat was asked to tell and has not yet (decision D133).
     stimuli: Stimuli,
+    /// How what the user attaches is put on their message (decision D141).
+    attaching: Arc<Attaching>,
 }
 
 impl Module {

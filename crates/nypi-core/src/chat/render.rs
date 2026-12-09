@@ -10,6 +10,58 @@ use nypi_ai::{ContentBlock, Message};
 use crate::config::Settings;
 use crate::principal::Stimulus;
 
+/// How the user's attachments are put on a message of theirs (decision D141): as
+/// `attachments::materialize` says, the files' places on disk named only when the user is on
+/// this computer. Shared by the user's side (a message that joins an answer) and chat's turns.
+pub(super) struct Attaching {
+    pub(super) paths: crate::config::Paths,
+    pub(super) scrubber: std::sync::Arc<nypi_vault::secrets::LiveScrubber>,
+    pub(super) place: std::sync::Arc<crate::place::Place>,
+}
+
+impl Attaching {
+    /// Whether a user at `focus` works on the computer the hub runs on.
+    fn local(&self, focus: Option<&crate::place::Focus>) -> bool {
+        match focus.and_then(|focus| focus.device.as_deref()) {
+            None => true,
+            Some(device) => self.place.here_name().as_deref() == Some(device),
+        }
+    }
+
+    /// Put `attachments` on `message`, said from `focus`.
+    pub(super) fn onto(
+        &self,
+        message: &mut Message,
+        attachments: &[crate::attachments::UserAttachment],
+        focus: Option<&crate::place::Focus>,
+    ) {
+        if attachments.is_empty() {
+            return;
+        }
+        let prompts = crate::prompt_book::PromptBook::new(&self.paths);
+        let vault_root = self.paths.vault();
+        let how = crate::attachments::Materialize {
+            vault_root: &vault_root,
+            local: self.local(focus),
+            scrubber: &self.scrubber,
+            prompts: &prompts,
+        };
+        crate::attachments::materialize(attachments, &how).onto(message);
+    }
+
+    /// The user's message of `text` with `attachments`, said from `focus`.
+    pub(super) fn message(
+        &self,
+        text: &str,
+        attachments: &[crate::attachments::UserAttachment],
+        focus: Option<&crate::place::Focus>,
+    ) -> Message {
+        let mut message = Message::user_text(text.trim());
+        self.onto(&mut message, attachments, focus);
+        message
+    }
+}
+
 /// A long worker report is cut to this many characters in chat's context; the user saw all of it.
 const RESULT_CONTEXT_CHARS: usize = 4000;
 const GATHERED_CHARS: usize = 600;

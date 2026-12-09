@@ -95,6 +95,10 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "principal.fallbackToNative",
     "principal.fallbackCooldownSeconds",
     "principal.acpModel",
+    // Autonomous background execution and budgets: never enabled or relaxed by a project folder (D142).
+    "dmn",
+    "goals",
+    "autopilot",
     "update",
     "hub",
     "relay",

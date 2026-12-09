@@ -11,6 +11,11 @@
 //! paired chats, whoever started the run, and other NyPi processes' questions arrive here too
 //! (the bridge socket).
 //!
+//! A paired chat's photo or document (decision D141) is fetched, bounded, kept in the vault's
+//! `attachments/` (`nypi_core::attachments::store`), and said with its caption as one prompt that
+//! names it; a chat nobody paired gets nothing fetched. A caption that starts with `/` is a
+//! command, which takes no file: the file is not fetched and the chat is told so.
+//!
 //! Chat's reply streams into its message as it is written, edited at most once a second, and the
 //! end is one last edit, never a second message (decision D101, `live.rs`).
 //!
@@ -35,8 +40,9 @@ use tokio_util::sync::CancellationToken;
 use crate::bridge::{self, BridgeDecision, RemoteApproval};
 use crate::daemon::{CHANNEL_ID, Port, log};
 use crate::records::{Disposition, FromHub, HubRecord, Module, Response, RunEvent};
-use api::{Access, Answer, Incoming, TelegramApi, approval_answer, recv_remote, spawn_poller};
+use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, recv_remote, spawn_poller};
 use live::LiveReply;
+use nypi_core::attachments::{self, UserAttachment};
 use nypi_vault::secrets::LiveScrubber;
 
 pub mod api;
@@ -49,6 +55,8 @@ const TOOL_LOG_LINES: usize = 8;
 /// Wrong codes before the code is replaced, and before pairing closes.
 const TRIES_PER_CODE: u32 = 5;
 const TRIES_IN_ALL: u32 = 15;
+/// How long fetching one file a chat sent may take.
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(60);
 
 /// What the channel needs besides its port.
 pub struct Setup {
@@ -367,6 +375,9 @@ impl Channel {
         if !self.access.allowed_chat_ids.contains(&message.chat_id) {
             return self.unpaired(&message).await;
         }
+        if !message.attachments.is_empty() {
+            return self.files(message).await;
+        }
         let chat = message.chat_id;
         let text = message.text.trim().to_string();
         self.port.inspector().record(NAME, json!({ "chat": chat, "from": message.from, "input": text }));
@@ -375,8 +386,7 @@ impl Channel {
             return self.send(chat, &reply).await;
         }
         // A join request's answer (decision D93): the file of paired chats is in the NyPi home.
-        let home = self.access_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-        if let Some(reply) = crate::commands::join_command(&Paths { home }, &text) {
+        if let Some(reply) = crate::commands::join_command(&self.paths(), &text) {
             return self.send(chat, &reply).await;
         }
         let reply = match text.as_str() {
@@ -392,19 +402,99 @@ impl Channel {
             _ if text.starts_with('/') && self.busy && !self.port.chat() => {
                 "Commands wait until the run ends; /abort stops it, plain text steers it.".into()
             }
-            _ => {
-                // It starts a run when she is idle and steers the run when she is not.
-                let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
-                self.exchanges.sent(id.clone(), chat);
-                let command = json!({ "id": id, "type": "prompt", "message": text, "streamingBehavior": "steer" });
-                if self.port.send(command) {
-                    return;
-                }
-                self.exchanges.unsent(&id);
-                "The hub is stopping; send that again in a moment.".into()
-            }
+            _ => match self.prompt(chat, &text, &[]) {
+                true => return,
+                false => "The hub is stopping; send that again in a moment.".into(),
+            },
         };
         self.send(chat, &reply).await;
+    }
+
+    /// NyPi's home: the file of paired chats is in it.
+    fn paths(&self) -> Paths {
+        Paths { home: self.access_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default() }
+    }
+
+    /// Say `text` and `attachments` as the user, for `chat` to follow: it starts a run when she is
+    /// idle and steers the run when she is not. False when the hub is stopping.
+    fn prompt(&mut self, chat: i64, text: &str, attachments: &[UserAttachment]) -> bool {
+        let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
+        self.exchanges.sent(id.clone(), chat);
+        if self.port.send(crate::link::message_with(&id, text, attachments)) {
+            return true;
+        }
+        self.exchanges.unsent(&id);
+        false
+    }
+
+    /// A paired chat's photo or document (decision D141): fetched, kept in the vault, and said with
+    /// its caption as one message. What could not be fetched is told in a line, and the rest goes on.
+    async fn files(&mut self, message: Incoming) {
+        let chat = message.chat_id;
+        let text = message.text.trim().to_string();
+        // A command takes no file, and a file is never fetched for one.
+        if text.starts_with('/') {
+            self.port.inspector().record(NAME, json!({ "chat": chat, "from": message.from, "commandWithFile": text }));
+            let reply = "A caption that starts with / is a command, which takes no file: send the file with a plain \
+                         caption, or the command on its own.";
+            return self.send(chat, reply).await;
+        }
+        let (attachments, failed) = self.fetch(&message.attachments).await;
+        for line in &failed {
+            self.send(chat, line).await;
+        }
+        let kept: Vec<_> = attachments
+            .iter()
+            .map(|kept| json!({ "path": kept.path, "mimeType": kept.mime_type, "bytes": kept.bytes }))
+            .collect();
+        self.port.inspector().record(
+            NAME,
+            json!({ "chat": chat, "from": message.from, "input": text, "attachments": kept, "notFetched": failed.len() }),
+        );
+        if text.is_empty() && attachments.is_empty() {
+            return;
+        }
+        if !self.prompt(chat, &text, &attachments) {
+            self.send(chat, "The hub is stopping; send that again in a moment.").await;
+        }
+    }
+
+    /// Fetch each of `files` (at most `attachments::MAX_PER_MESSAGE`, each within
+    /// `attachments::MAX_UPLOAD_BYTES` and `DOWNLOAD_WAIT`) and keep it in the vault's attachments:
+    /// what was kept, and a line for each that was not.
+    async fn fetch(&self, files: &[TelegramFile]) -> (Vec<UserAttachment>, Vec<String>) {
+        let mut kept = Vec::new();
+        let mut failed = Vec::new();
+        let vault_root = self.paths().vault();
+        for file in files.iter().take(attachments::MAX_PER_MESSAGE) {
+            let fetched =
+                tokio::time::timeout(DOWNLOAD_WAIT, self.api.download(&file.file_id, attachments::MAX_UPLOAD_BYTES))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("it took more than {} s", DOWNLOAD_WAIT.as_secs())));
+            let bytes = match fetched {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failed.push(format!("{} could not be fetched: {error:#}", file.name));
+                    continue;
+                }
+            };
+            let (root, name) = (vault_root.clone(), file.name.clone());
+            // The vault is written on disk: off the async threads.
+            let stored = tokio::task::spawn_blocking(move || {
+                let vault = nypi_vault::vault::Vault::open(&root)?;
+                attachments::store(&vault, &name, &bytes)
+            })
+            .await;
+            match stored {
+                Ok(Ok(attachment)) => kept.push(attachment),
+                Ok(Err(error)) => failed.push(format!("{} could not be kept: {error}", file.name)),
+                Err(_) => failed.push(format!("{} could not be kept: the hub failed while keeping it", file.name)),
+            }
+        }
+        if files.len() > attachments::MAX_PER_MESSAGE {
+            failed.push(format!("Only the first {} files of a message are taken.", attachments::MAX_PER_MESSAGE));
+        }
+        (kept, failed)
     }
 
     /// How a run ended, to the chats it was for.
@@ -716,7 +806,7 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::api::tests::{mock_bot_api, mock_bot_api_with, update};
+    use super::api::tests::{Files, mock_bot_api, mock_bot_api_files, mock_bot_api_with, update};
     use super::*;
     use crate::daemon::tests::{Client, runtime};
 
@@ -1112,11 +1202,104 @@ mod tests {
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let mut channel = channel(home.path(), work.path(), &sent).await;
         channel.busy = false;
-        let stop = || Incoming { chat_id: 42, from: "the user".into(), text: "/stop".into() };
+        let stop = || Incoming { chat_id: 42, from: "the user".into(), text: "/stop".into(), attachments: Vec::new() };
         channel.message(stop()).await;
         channel.record(&typed(json!({ "type": "task_started", "task": "x", "lane": "t-1", "trace_id": "a-9" }))).await;
         channel.message(stop()).await;
         let sent: Vec<String> = sent.lock().unwrap().iter().map(|(_, text)| text.clone()).collect();
         assert_eq!(sent, ["Nothing is running.", "Stopping."]);
+    }
+
+    /// Every line the home's audit log holds.
+    fn audit_lines(home: &Path) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut pending = vec![Paths { home: home.to_path_buf() }.audit()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    lines.extend(text.lines().map(str::to_string));
+                }
+            }
+        }
+        lines
+    }
+
+    fn photo(id: i64, chat: i64, caption: &str) -> Value {
+        json!({ "update_id": id, "message": { "chat": { "id": chat }, "from": { "username": "u" }, "caption": caption,
+            "photo": [{ "file_id": "p-small", "file_unique_id": "s", "file_size": 3, "width": 9, "height": 9 },
+                      { "file_id": "p-large", "file_unique_id": "big", "file_size": 26, "width": 90, "height": 90 }] } })
+    }
+
+    /// Decision D141: a paired chat's photo is fetched, kept in the vault's attachments, and said
+    /// with its caption as one message, which the audit log names by its path; a stranger's photo
+    /// is never fetched, and a command's is not either.
+    #[tokio::test]
+    async fn a_paired_chats_photo_reaches_the_hub_and_a_strangers_is_never_fetched() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-tiny";
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let faux = FauxProvider::new(vec![FauxResponse::text("A red light.\n\nDone: looked.")]);
+        let sent: Sent = Arc::new(Mutex::new(Vec::new()));
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let files: Files = Arc::default();
+        files.lock().unwrap().insert("p-large".into(), (Some(PNG.len() as u64), PNG.to_vec()));
+        files.lock().unwrap().insert("p-small".into(), (Some(3), b"tiny".to_vec()));
+        let updates = vec![
+            ("", photo(1, 666, "look")),
+            ("not paired", photo(2, 42, "/approve")),
+            ("takes no file", photo(3, 42, "why is this red?")),
+        ];
+        let base = mock_bot_api_files(updates, sent.clone(), calls.clone(), Arc::default(), files).await;
+        let socket = home.path().join("d.sock");
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(crate::daemon::serve(
+            runtime(home.path(), work.path(), &faux),
+            UnixListener::bind(&socket).unwrap(),
+            shutdown.clone(),
+            Some(setup_for(home.path(), &base, "123456")),
+        ));
+        until(&sent, "A red light.").await;
+        shutdown.cancel();
+        daemon.await.unwrap();
+
+        let fetched: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "getFile" || method == "download")
+            .map(|(method, body)| format!("{method} {}", body.as_str().or(body["file_id"].as_str()).unwrap_or("?")))
+            .collect();
+        assert_eq!(fetched, ["getFile p-large", "download p-large"], "only the paired chat's plain message's largest");
+        let kept = home.path().join("vault/attachments/photo-big.jpg");
+        assert_eq!(std::fs::read(&kept).unwrap(), PNG);
+        let audit = audit_lines(home.path());
+        let named = audit.iter().find(|line| line.contains("\"attachments\"") && line.contains("why is this red?"));
+        let named = named.unwrap_or_else(|| panic!("{audit:#?}"));
+        assert!(named.contains("attachments/photo-big.jpg") && named.contains("image/png"), "{named}");
+        assert!(!named.contains("iVBOR"), "the channel's record names the file, never its bytes: {named}");
+        // The caption reached the conversation as the user's words.
+        let asked = format!("{:?}", faux.requests().first().map(|request| request.messages.clone()));
+        assert!(asked.contains("why is this red?"), "{asked}");
+        let sent = sent.lock().unwrap().clone();
+        assert!(sent.iter().any(|(chat, text)| *chat == 666 && text.starts_with("This chat is not paired")));
+        assert!(sent.iter().any(|(chat, text)| *chat == 42 && text.contains("takes no file")), "{sent:?}");
+    }
+
+    /// The line a chat's message is said with names its attachments, also with no words.
+    #[test]
+    fn a_prompt_line_carries_the_attachments() {
+        let attachment = UserAttachment {
+            path: "attachments/photo-big.jpg".into(),
+            name: "photo-big.jpg".into(),
+            mime_type: "image/png".into(),
+            bytes: 26,
+        };
+        let line = crate::link::message_with("tg-1", "", std::slice::from_ref(&attachment));
+        assert_eq!((line["type"].as_str(), line["message"].as_str()), (Some("prompt"), Some("")));
+        assert_eq!(line["attachments"][0]["path"], "attachments/photo-big.jpg");
+        assert!(crate::link::message_with("tg-2", "hi", &[]).get("attachments").is_none());
     }
 }

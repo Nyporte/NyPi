@@ -6,7 +6,7 @@
 
 use chrono::Utc;
 use nypi_core::config::Paths;
-use nypi_core::dmn::{Outcome, Pass, PassLog, Why, read_answer};
+use nypi_core::dmn::{Outcome, Pass, PassKind, PassLog, Why, read_answer};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::TaskId;
 use nypi_core::runtime::{RunOutcome, Runtime};
@@ -47,13 +47,20 @@ impl Ran {
     }
 }
 
-/// Record a pass the Principal ran as an idle activation (decision D85), from its decision.
-/// Nothing is said here: what the owner should hear, the Principal had chat tell them.
-pub fn record_decision(paths: &Paths, why: Why, decision: &nypi_core::principal::Decision) -> std::io::Result<()> {
+/// Record a pass the Principal ran as an idle activation (decision D85, D142), from its decision.
+/// `kind` tags whether the pass counts against DMN or GoalReview so the two pools never collide.
+/// Nothing is said here: what the user should hear, the Principal had chat tell them.
+pub fn record_decision(
+    paths: &Paths,
+    kind: PassKind,
+    why: Why,
+    decision: &nypi_core::principal::Decision,
+) -> std::io::Result<()> {
     let ran = decision.seq > 0;
     let note = ran.then(|| read_answer(&decision.summary)).flatten();
     let pass = Pass {
         at: Utc::now().to_rfc3339(),
+        kind,
         why,
         outcome: match (ran, &note) {
             (false, _) => Outcome::Failed,
@@ -74,6 +81,7 @@ pub async fn record(paths: &Paths, agent: &str, notifier: Option<&Notifier>, why
     let note = if ran.error.is_some() { None } else { read_answer(&ran.answer) };
     let pass = Pass {
         at: Utc::now().to_rfc3339(),
+        kind: PassKind::Dmn,
         why,
         outcome: match (&ran.error, &note) {
             (Some(_), _) => Outcome::Failed,

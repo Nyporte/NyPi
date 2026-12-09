@@ -10,6 +10,7 @@ use std::pin::Pin;
 
 use nypi_agent::AgentHandle;
 use nypi_ai::Message;
+use nypi_core::attachments::UserAttachment;
 use nypi_core::place::Focus;
 use nypi_core::runtime::{InputHandle, Job, RunOutcome, RunRequest, Runtime, RuntimeEvent};
 use nypi_core::session::BashExecution;
@@ -206,13 +207,21 @@ impl Planes for WorkerOnly {
         }
     }
 
-    fn say(&mut self, shell: &mut Shell, id: CommandId, text: String, focus: Option<Focus>) {
+    fn say(
+        &mut self,
+        shell: &mut Shell,
+        id: CommandId,
+        text: String,
+        attachments: Vec<UserAttachment>,
+        focus: Option<Focus>,
+    ) {
         if self.runtime().is_none() {
             return shell.records.error(&id, "prompt", "Agent is already running");
         }
-        // The run works where its sender is; nothing changes for a runtime with one place.
+        // The run works where its sender is; nothing changes for a runtime with one place. What
+        // the user attached goes with the run, which puts it before the model (decision D141).
         shell.records.started(&id, "prompt", None);
-        self.start(shell, Job::Prompt(text), RunRequest { focus, ..Default::default() });
+        self.start(shell, Job::Prompt(text), RunRequest { focus, attachments, ..Default::default() });
     }
 
     async fn command_line(&mut self, shell: &mut Shell, id: CommandId, line: String, focus: Option<Focus>) {

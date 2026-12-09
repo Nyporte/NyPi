@@ -21,7 +21,7 @@ pub const NOTHING: &str = "NOTHING";
 const RECENT_TASKS: usize = 10;
 const RECENT_MEMORIES: usize = 10;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DmnSettings {
     /// Off unless the user turns it on: it acts and spends without being asked.
@@ -30,10 +30,15 @@ pub struct DmnSettings {
     pub idle_minutes: u64,
     /// And at least this long after the last pass.
     pub min_gap_hours: f64,
-    /// Also run after this long even when the user has been busy throughout.
+    /// Optional minute-granularity alias for `minGapHours` (when set in JSON, overrides
+    /// `minGapHours`; omitted on serialization unless explicitly set so existing configs stay tidy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_minutes: Option<u64>,
+    /// Also run after this long even when the user has been busy throughout (0 disables interval fallback).
     pub every_hours: f64,
     pub max_passes_per_day: usize,
-    /// Tokens (input plus output) all passes of a day may use.
+    /// Tokens (input plus output) all DMN passes of a day may use.
+    #[serde(alias = "maxTokensPerDay")]
     pub daily_tokens: u64,
     /// Model for passes as `provider/id`; defaults to the agent's.
     pub model: Option<String>,
@@ -45,6 +50,7 @@ impl Default for DmnSettings {
             enabled: false,
             idle_minutes: 30,
             min_gap_hours: 2.0,
+            min_interval_minutes: None,
             every_hours: 12.0,
             max_passes_per_day: 6,
             daily_tokens: 300_000,
@@ -53,12 +59,46 @@ impl Default for DmnSettings {
     }
 }
 
+impl DmnSettings {
+    /// Effective minimum gap between DMN passes in hours: honors `minIntervalMinutes` when
+    /// explicitly set in JSON, else `minGapHours`, clamping negative/non-finite values to 0.
+    pub fn effective_min_gap_hours(&self) -> f64 {
+        let raw = self.min_interval_minutes.map(|mins| mins as f64 / 60.0).unwrap_or(self.min_gap_hours);
+        if raw.is_finite() && raw >= 0.0 { raw } else { 0.0 }
+    }
+
+    /// Effective minimum gap between DMN passes in whole minutes (used by the board Settings UI).
+    pub fn min_interval_minutes(&self) -> u64 {
+        self.min_interval_minutes.unwrap_or_else(|| (self.effective_min_gap_hours() * 60.0).round() as u64)
+    }
+
+    /// Effective forced-interval period in hours; `None` when non-positive or non-finite.
+    pub fn effective_every_hours(&self) -> Option<f64> {
+        (self.every_hours.is_finite() && self.every_hours > 0.0).then_some(self.every_hours)
+    }
+}
+
+/// Which autonomous budget pool a `Pass` record belongs to (decision D142).
+/// Legacy `dmn/passes.jsonl` records omit `kind` and deserialize as `PassKind::Dmn`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PassKind {
+    #[default]
+    Dmn,
+    #[serde(alias = "goal_review", alias = "goalreview")]
+    GoalReview,
+    Autopilot,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Why {
     Idle,
     Interval,
     Manual,
+    #[serde(rename = "goalReview", alias = "goal_review", alias = "goalreview")]
+    GoalReview,
+    Autopilot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +113,10 @@ pub enum Outcome {
 #[serde(rename_all = "camelCase")]
 pub struct Pass {
     pub at: String,
+    /// Budget pool this pass belongs to (`dmn`, `goalReview`, or `autopilot`).
+    /// Defaults to `dmn` so pre-D142 `passes.jsonl` files remain 100% readable.
+    #[serde(default)]
+    pub kind: PassKind,
     pub why: Why,
     pub outcome: Outcome,
     pub tokens: u64,
@@ -111,35 +155,50 @@ impl PassLog {
         self.passes().as_ref().clone()
     }
 
-    /// Passes and tokens since local midnight.
+    /// DMN passes and tokens since local midnight (delegates to `today_of(PassKind::Dmn, now)` so
+    /// GoalReview and Autopilot usage never counts against DMN's quota).
     pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
+        self.today_of(PassKind::Dmn, now)
+    }
+
+    /// Passes and tokens since local midnight for a single autonomous pool (`PassKind`).
+    pub fn today_of(&self, kind: PassKind, now: DateTime<Utc>) -> (usize, u64) {
         let midnight = now.with_timezone(&chrono::Local).date_naive();
         let passes = self.passes();
-        let today: Vec<&Pass> = passes
-            .iter()
-            .filter(|p| {
-                DateTime::parse_from_rfc3339(&p.at)
-                    .is_ok_and(|t| t.with_timezone(&chrono::Local).date_naive() == midnight)
-            })
-            .collect();
-        (today.len(), today.iter().map(|p| p.tokens).sum())
+        let mut count = 0usize;
+        let mut tokens = 0u64;
+        for pass in passes.iter() {
+            if pass.kind != kind {
+                continue;
+            }
+            if DateTime::parse_from_rfc3339(&pass.at)
+                .is_ok_and(|t| t.with_timezone(&chrono::Local).date_naive() == midnight)
+            {
+                count += 1;
+                tokens = tokens.saturating_add(pass.tokens);
+            }
+        }
+        (count, tokens)
     }
 }
 
-/// Whether a pass should start now, and why; or why not.
+/// Whether a DMN pass should start now, and why; or why not.
 pub fn due(settings: &DmnSettings, paths: &Paths, now: DateTime<Utc>) -> Result<Why, String> {
     if !settings.enabled {
         return Err("the DMN is off (dmn.enabled)".into());
     }
     let log = PassLog::new(paths.dmn_passes());
-    let (passes, tokens) = log.today(now);
+    let (passes, tokens) = log.today_of(PassKind::Dmn, now);
     if passes >= settings.max_passes_per_day {
         return Err(format!("{passes} passes today, the most allowed"));
     }
     if tokens >= settings.daily_tokens {
         return Err(format!("{tokens} tokens used today, the daily budget"));
     }
-    let last_pass = log.load().last().and_then(|p| parse(&p.at));
+    // Only DMN passes govern DMN's gap and interval clock; GoalReview and Autopilot live in
+    // separate pools and must not delay or starve DMN (decision D142).
+    let last_pass = log.passes().iter().rev().find(|p| p.kind == PassKind::Dmn).and_then(|p| parse(&p.at));
+    let min_gap_hours = settings.effective_min_gap_hours();
     let hours_since = |t: Option<DateTime<Utc>>| t.map_or(f64::INFINITY, |t| (now - t).num_seconds() as f64 / 3600.0);
     // Asked every scheduler round: looked at in place, not copied.
     let (running, last_activity) = Ledger::new(paths.ledger()).read(|tasks| {
@@ -151,16 +210,18 @@ pub fn due(settings: &DmnSettings, paths: &Paths, now: DateTime<Utc>) -> Result<
         return Err("a task is running".into());
     }
     let idle_minutes = hours_since(last_activity) * 60.0;
-    if idle_minutes >= settings.idle_minutes as f64 && hours_since(last_pass) >= settings.min_gap_hours {
+    if idle_minutes >= settings.idle_minutes as f64 && hours_since(last_pass) >= min_gap_hours {
         return Ok(Why::Idle);
     }
-    if hours_since(last_pass) >= settings.every_hours {
+    if let Some(every_hours) = settings.effective_every_hours()
+        && hours_since(last_pass) >= every_hours
+    {
         return Ok(Why::Interval);
     }
     if idle_minutes < settings.idle_minutes as f64 {
         Err(format!("idle {idle_minutes:.0} of {} min", settings.idle_minutes))
     } else {
-        Err(format!("the last pass was {:.1} h ago, the gap is {} h", hours_since(last_pass), settings.min_gap_hours))
+        Err(format!("the last pass was {:.1} h ago, the gap is {min_gap_hours} h", hours_since(last_pass)))
     }
 }
 
@@ -375,6 +436,7 @@ mod tests {
         let log = PassLog::new(paths.dmn_passes());
         let pass = |minutes_ago: i64, tokens: u64| Pass {
             at: (now - chrono::Duration::minutes(minutes_ago)).to_rfc3339(),
+            kind: PassKind::Dmn,
             why: Why::Idle,
             outcome: Outcome::Nothing,
             tokens,
@@ -390,6 +452,62 @@ mod tests {
             log.append(&pass(0, settings.daily_tokens)).unwrap();
             assert!(due(&settings, &paths, later).unwrap_err().contains("budget"));
         }
+    }
+
+    #[test]
+    fn pass_kinds_are_isolated_and_legacy_lines_default_to_dmn() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let now = Utc::now();
+        let log = PassLog::new(paths.dmn_passes());
+
+        // Pre-D142 passes.jsonl line without a `kind` field deserializes as PassKind::Dmn.
+        std::fs::create_dir_all(paths.dmn_passes().parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "at": (now - chrono::Duration::hours(3)).to_rfc3339(),
+            "why": "idle",
+            "outcome": "nothing",
+            "tokens": 1200,
+            "cost": 0.01
+        });
+        std::fs::write(paths.dmn_passes(), format!("{legacy}\n")).unwrap();
+        assert_eq!(log.today_of(PassKind::Dmn, now), (1, 1200));
+        assert_eq!(log.today_of(PassKind::GoalReview, now), (0, 0));
+        assert_eq!(log.today_of(PassKind::Autopilot, now), (0, 0));
+
+        // GoalReview and Autopilot passes neither exhaust DMN's budget nor reset DMN's min gap.
+        for (kind, why, tokens) in
+            [(PassKind::GoalReview, Why::GoalReview, 500_000), (PassKind::Autopilot, Why::Autopilot, 900_000)]
+        {
+            log.append(&Pass {
+                at: now.to_rfc3339(),
+                kind,
+                why,
+                outcome: Outcome::Note,
+                tokens,
+                cost: 0.0,
+                task: None,
+                note: None,
+            })
+            .unwrap();
+        }
+        assert_eq!(log.today(now), (1, 1200));
+        assert_eq!(log.today_of(PassKind::GoalReview, now), (1, 500_000));
+        assert_eq!(log.today_of(PassKind::Autopilot, now), (1, 900_000));
+
+        let settings = DmnSettings { enabled: true, min_gap_hours: 2.0, daily_tokens: 5_000, ..Default::default() };
+        assert_eq!(due(&settings, &paths, now), Ok(Why::Idle));
+
+        // Aliases `minIntervalMinutes` and `maxTokensPerDay` deserialize cleanly.
+        let aliased: DmnSettings = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "minIntervalMinutes": 45,
+            "maxTokensPerDay": 42000
+        }))
+        .unwrap();
+        assert_eq!(aliased.min_interval_minutes(), 45);
+        assert!((aliased.effective_min_gap_hours() - 0.75).abs() < 1e-6);
+        assert_eq!(aliased.daily_tokens, 42_000);
     }
 
     #[test]

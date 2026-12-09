@@ -472,14 +472,29 @@ fn health(sources: &Sources, hours: i64) -> String {
     let _ = write!(text, "\n\nNotices not yet seen by the user: {unseen}");
     if let Ok(settings) = crate::config::Settings::load(&sources.paths, &sources.cwd) {
         let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
-        let (passes, tokens) = crate::dmn::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
+        let log = crate::dmn::PassLog::new(sources.paths.dmn_passes());
+        let now_utc = chrono::Utc::now();
+        let (dmn_passes, dmn_tokens) = log.today_of(crate::dmn::PassKind::Dmn, now_utc);
+        let (goal_reviews, goal_tokens) = log.today_of(crate::dmn::PassKind::GoalReview, now_utc);
+        let (auto_passes, auto_tokens) = log.today_of(crate::dmn::PassKind::Autopilot, now_utc);
         let dmn = &settings.dmn;
+        let goals = &settings.goals;
+        let auto = &settings.autopilot;
         let _ = write!(
             text,
-            "\n\nIdle time: {} today: {passes} of {} pass(es), {tokens} of {} token(s)",
+            "\n\nIdle time (DMN): {} today: {dmn_passes} of {} pass(es), {dmn_tokens} of {} token(s)\
+             \nGoal reviews: every {}h, today: {goal_reviews} of {} review(s), {goal_tokens} of {} token(s)\
+             \nAutopilot: {} today: {auto_passes} pass(es), {auto_tokens} of {} token(s) (cooldown {}s, max {} consecutive)",
             if dmn.enabled { "on" } else { "off" },
             dmn.max_passes_per_day,
-            dmn.daily_tokens
+            dmn.daily_tokens,
+            goals.review_every_hours,
+            goals.max_reviews_per_day,
+            goals.max_tokens_per_day,
+            if auto.enabled { "on" } else { "off" },
+            auto.max_tokens_per_day,
+            auto.cooldown_secs,
+            auto.max_consecutive_passes,
         );
     }
     let now = chrono::Utc::now().timestamp_millis();

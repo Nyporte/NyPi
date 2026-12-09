@@ -34,6 +34,9 @@ pub struct RunRequest {
     /// Where the run comes from in the ledger (a fired schedule's `timer`), when it is not the
     /// runtime's own front end.
     pub origin: Option<String>,
+    /// What the user attached to the request the run carries out (decision D141): put on its
+    /// opening prompt, for NyPi's own loop and an ACP agent alike.
+    pub attachments: Vec<crate::attachments::UserAttachment>,
 }
 
 /// How one task's run sets its thinking level, for that run only (decision D113).
@@ -72,7 +75,13 @@ impl Runtime {
     ) -> anyhow::Result<RunOutcome> {
         let text = message_text(&message);
         let mut message = message;
+        let attachments = request.attachments.clone();
         let (mut run, scope) = ActiveRun::begin(self, request, &text);
+        // What the user attached goes with the opening prompt (decision D141), for NyPi's own loop
+        // and an ACP agent alike: where the run works on this computer, with the files' places.
+        if !attachments.is_empty() {
+            run.attach(&mut message, &attachments, scope.focus.as_ref());
+        }
         // An ACP agent is given its brief whole: no memories are added to it (D111).
         if matches!(run.driver, Driver::Model) {
             run.open_valve(&mut message, &text, &pulse).await;
@@ -81,6 +90,11 @@ impl Runtime {
         run.inspector.set_cause(Some(pulse.clone()));
         run.of_task(task);
         let outcome = run.run_prompt(Some(message), &pulse, &scope, sink).await;
+        // An image was for the turn it came with: a round sent back, or a compaction, does not
+        // carry it again (its label stays).
+        if !attachments.is_empty() {
+            crate::attachments::strip_images(&mut run.agent.messages);
+        }
         let outcome = run.settle(outcome, sink);
         drop(run);
         if let Ok(outcome) = &outcome {
@@ -90,6 +104,25 @@ impl Runtime {
             portrait.after_turn();
         }
         outcome
+    }
+
+    /// Put `attachments` on `message` (decision D141). A run on another device is told vault paths
+    /// only: a path of this computer means nothing there.
+    pub(super) fn attach(
+        &self,
+        message: &mut Message,
+        attachments: &[crate::attachments::UserAttachment],
+        focus: Option<&crate::place::Focus>,
+    ) {
+        let here = self.place.here_name();
+        let local =
+            focus.and_then(|focus| focus.device.as_deref()).is_none_or(|device| here.as_deref() == Some(device));
+        let prompts = crate::prompt_book::PromptBook::new(&self.paths);
+        let vault_root = self.paths.vault();
+        let scrubber = crate::shared::live_scrubber(&self.paths.home);
+        let how =
+            crate::attachments::Materialize { vault_root: &vault_root, local, scrubber: &scrubber, prompts: &prompts };
+        crate::attachments::materialize(attachments, &how).onto(message);
     }
 
     /// Take up `request` as the run under way, and begin its abort scope: an abort from now on
@@ -589,9 +622,10 @@ impl Runtime {
                         citations.lock().unwrap().set_pulse(&call_id, id);
                     }
                 }
-                // Persist at message end, so a crash mid-run keeps everything completed so far.
+                // Persist at message end, so a crash mid-run keeps everything completed so far. A
+                // user's image is kept as its label only (decision D141): the file is in the vault.
                 if let AgentEvent::MessageEnd { message } = &event
-                    && let Err(error) = session.lock().unwrap().append_message(message.clone())
+                    && let Err(error) = session.lock().unwrap().append_message(kept(message))
                 {
                     inspector.alert(Alert::new(AlertLevel::Error, format!("Session write failed: {error}")));
                 }
@@ -717,4 +751,11 @@ impl Runtime {
         }
         added
     }
+}
+
+/// A message as the session file keeps it: a user's images by their labels (decision D141).
+fn kept(message: &Message) -> Message {
+    let mut message = message.clone();
+    crate::attachments::strip_images(std::slice::from_mut(&mut message));
+    message
 }

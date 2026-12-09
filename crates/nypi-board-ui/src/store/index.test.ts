@@ -18,7 +18,7 @@ function brief(id: string): PlaneLive {
 }
 
 function turn(turnId: string, at: string, over: Partial<ChatTurn> = {}): ChatTurn {
-  return { turnId, at, origin: "userSay", parentTurnId: null, ttftMs: 0, focus: null, userText: "hi", stimulus: null, recalledMemories: [], thinking: "", toolCalls: [], signals: [], replyText: "Hello.", skipped: false, tokens: 0, cost: 0, model: "", durationMs: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, traceId: null, attachments: [], ...over };
+  return { turnId, at, origin: "userSay", parentTurnId: null, ttftMs: 0, focus: null, userText: "hi", userAttachments: [], stimulus: null, recalledMemories: [], thinking: "", toolCalls: [], signals: [], replyText: "Hello.", skipped: false, tokens: 0, cost: 0, model: "", durationMs: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, traceId: null, attachments: [], ...over };
 }
 
 function process(id: string, over: Partial<Process> = {}): Process {

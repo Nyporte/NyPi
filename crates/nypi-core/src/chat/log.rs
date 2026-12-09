@@ -29,6 +29,9 @@ pub struct TurnRecord {
     pub parent_turn_id: Option<String>,
     pub focus: Option<crate::place::Focus>,
     pub user_text: Option<String>,
+    /// What the user attached to their message (decision D141), named, never its bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub user_attachments: Vec<crate::attachments::UserAttachment>,
     pub stimulus: Option<Stimulus>,
     pub recalled_memories: Vec<String>,
     pub thinking: String,

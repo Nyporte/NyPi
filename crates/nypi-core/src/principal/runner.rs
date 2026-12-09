@@ -155,6 +155,18 @@ const SIBLING_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 const SIBLING_HOLDS: u32 = 5;
 /// A review that failed runs again after at least this long, however short the retry delay.
 const REVIEW_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(100);
+/// While an Autopilot cooldown is armed, re-evaluate hot-reloaded settings at least this often so
+/// out-of-process edits (e.g. toggling `autopilot.enabled` off) cancel the cooldown promptly.
+const AUTOPILOT_COOLDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+/// While idle with Autopilot stopped (disabled or tripped), re-check out-of-process edits to
+/// `settings.json` or `goals.md` at this cadence; in-process saves wake immediately via `Notify`.
+const AUTOPILOT_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Result of checking whether Autopilot should launch a P2 pass or schedule a timer wakeup.
+enum AutopilotNext {
+    Launch(Box<Activation>),
+    WakeAt(tokio::time::Instant),
+}
 
 impl Activation {
     pub(super) fn of(wake: Wake) -> Activation {
@@ -231,6 +243,10 @@ pub(super) struct Runner {
     pub(super) warm: Option<super::acp::WarmAgent>,
     pub(super) standing: Arc<Mutex<super::fallback::Standing>>,
     pub(super) unmet_said: super::fallback::Said,
+    /// Continuous autonomous progression state machine (decision D142).
+    pub(super) autopilot: crate::autopilot::AutopilotController,
+    /// Process-local wakeup notified immediately by `Settings::save_global` / board Save.
+    pub(super) settings_changed: Arc<tokio::sync::Notify>,
 }
 
 impl Runner {
@@ -246,12 +262,40 @@ impl Runner {
                     break;
                 }
                 self.publish(None);
-                let until = self.held.iter().map(|held| held.until).min();
+                // Register settings change notification before reading LiveSettings so an
+                // in-process save racing right after `evaluate_autopilot` is never missed.
+                let settings_changed = self.settings_changed.clone();
+                let settings_notify = settings_changed.notified();
+                tokio::pin!(settings_notify);
+                settings_notify.as_mut().enable();
+
+                let autopilot_until = if open && self.held.is_empty() {
+                    match self.evaluate_autopilot() {
+                        AutopilotNext::Launch(activation) => {
+                            self.activate(*activation, &mut waking, &mut open).await;
+                            continue;
+                        }
+                        AutopilotNext::WakeAt(deadline) => Some(deadline),
+                    }
+                } else {
+                    None
+                };
+
+                let held_until = self.held.iter().map(|held| held.until).min();
+                let until = match (held_until, autopilot_until) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
                 tokio::select! {
+                    // Strict P0/P1 preemption: always accept external wakes ahead of Autopilot timers.
+                    biased;
                     wake = waking.recv(), if open => match wake {
                         Some(wake) => self.enqueue(wake),
                         None => open = false,
                     },
+                    _ = &mut settings_notify, if open => {}
                     _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => {}
                 }
                 continue;
@@ -260,8 +304,119 @@ impl Runner {
         }
     }
 
+    /// Evaluate the Autopilot state machine against live hot-reloaded settings, pool activity,
+    /// active goals, and daily budgets (decision D142). Emits audit events on transitions.
+    fn evaluate_autopilot(&mut self) -> AutopilotNext {
+        let settings = self.parts.live_settings.settings();
+        let pool_busy = self.parts.pool.running() > 0
+            || !self.parts.pool.views().is_empty()
+            || !self.parts.pool.waiting_approvals().is_empty();
+        let now_instant = tokio::time::Instant::now();
+        let now_utc = chrono::Utc::now();
+        let eval = self.autopilot.evaluate(&self.parts.paths, &settings.autopilot, pool_busy, now_instant, now_utc);
+        if eval.cancelled_cooldown {
+            self.parts.inspector.record(
+                PRINCIPAL_MODULE,
+                json!({
+                    "autopilot": {
+                        "event": "cooldown_cancelled",
+                        "reason": match &eval.decision {
+                            crate::autopilot::Decision::Stop(stop) => stop.code(),
+                            _ => "rearmed",
+                        }
+                    }
+                }),
+            );
+        }
+        if eval.recovered {
+            self.parts.inspector.record(
+                PRINCIPAL_MODULE,
+                json!({
+                    "autopilot": {
+                        "event": "recovered",
+                        "detail": "goals or autopilot settings changed"
+                    }
+                }),
+            );
+        }
+        if let Some(stop) = eval.new_stop {
+            self.parts.inspector.record(
+                PRINCIPAL_MODULE,
+                json!({
+                    "autopilot": {
+                        "event": "stopped",
+                        "reason": stop.code(),
+                        "detail": stop.summary(),
+                        "consecutivePasses": self.autopilot.consecutive_passes(),
+                        "consecutiveNoops": self.autopilot.consecutive_noops(),
+                    }
+                }),
+            );
+        }
+        match eval.decision {
+            crate::autopilot::Decision::Ready => {
+                let consolidated =
+                    crate::dmn::consolidate(&self.parts.paths, settings.vault.archive_after_days, now_utc);
+                let digest = format!(
+                    "{}\n\n{}",
+                    crate::campaign::goal_digest(&self.parts.paths, now_utc),
+                    crate::dmn::state_digest(&self.parts.paths, now_utc, &consolidated)
+                );
+                let id = new_activation_id();
+                let wake =
+                    Wake { id: id.clone(), trigger: Trigger::Idle { why: "autopilot".into(), digest }, cause: None };
+                let activation = Activation::of(wake);
+                self.logs.event(
+                    &activation.id,
+                    &ActivationEvent::Created {
+                        at: now(),
+                        priority: activation.priority,
+                        topic: activation.topic.clone(),
+                        trigger: Box::new(activation.trigger.clone()),
+                        trace_id: Some(activation.trace_id.clone()),
+                    },
+                );
+                self.index(&activation, "created", "");
+                self.autopilot.record_started(&id);
+                self.parts.inspector.record(
+                    PRINCIPAL_MODULE,
+                    json!({
+                        "autopilot": {
+                            "event": "started",
+                            "activation": id,
+                            "consecutivePasses": self.autopilot.consecutive_passes(),
+                        }
+                    }),
+                );
+                AutopilotNext::Launch(Box::new(activation))
+            }
+            crate::autopilot::Decision::WaitUntil(deadline) => {
+                AutopilotNext::WakeAt(deadline.min(now_instant + AUTOPILOT_COOLDOWN_POLL))
+            }
+            crate::autopilot::Decision::Stop(_) => AutopilotNext::WakeAt(now_instant + AUTOPILOT_IDLE_POLL),
+        }
+    }
+
+    /// Notify Autopilot of an incoming external wake (P0/P1/DMN/GoalReview) so any pending
+    /// cooldown is cancelled immediately and counters reset appropriately.
+    fn notify_autopilot_wake(&mut self, trigger: &Trigger) {
+        if self.autopilot.on_external_wake(trigger) {
+            self.parts.inspector.record(
+                PRINCIPAL_MODULE,
+                json!({
+                    "autopilot": {
+                        "event": "preempted",
+                        "by": trigger.kind(),
+                        "priority": trigger.priority().label(),
+                    }
+                }),
+            );
+        }
+    }
+
     /// Take a wake into the queue, by priority, as long as there is room.
     pub(super) fn enqueue(&mut self, wake: Wake) {
+        self.notify_autopilot_wake(&wake.trigger);
         // A `direct` task's Done needs no review: chat tells the user now (decision D105).
         if let Trigger::TaskSettled(settled) = &wake.trigger
             && settled.brief.review_policy == crate::task_pool::ReviewPolicy::Direct
@@ -674,11 +829,14 @@ impl Runner {
 
     /// The briefing pack for an activation (decision D88's third ring), logged for the board.
     pub(super) fn briefing(&self, activation: &Activation, dossiers: &[crate::evidence::Dossier]) -> Option<String> {
+        let settings = self.parts.live_settings.settings();
         let sources = crate::briefing::Sources {
             paths: &self.parts.paths,
             vault: self.parts.vault.as_deref(),
             valve: self.parts.valve.as_ref(),
-            dmn: &self.parts.dmn,
+            dmn: &settings.dmn,
+            goals: &settings.goals,
+            autopilot: &settings.autopilot,
         };
         let pack = crate::briefing::pack(&sources, &activation.trigger, dossiers, chrono::Utc::now());
         let pack = crate::briefing::BriefingPack {
@@ -710,6 +868,7 @@ impl Runner {
             cause: activation.cause.clone(),
             focus: activation.trigger.focus(),
             conversation: activation.trigger.conversation(),
+            attachments: activation.trigger.attachments().to_vec(),
             work: activation.work.clone(),
         });
         let mut agent = self.agent.take().expect("the Principal's agent is back between activations");
@@ -741,11 +900,15 @@ impl Runner {
             self.index(&activation, "started", "");
             let dossiers = self.dossiers(&activation.trigger);
             let briefing = self.briefing(&activation, &dossiers).map(|pack| format!("{pack}\n\n")).unwrap_or_default();
-            vec![Message::user_text(format!(
+            let mut opening = Message::user_text(format!(
                 "{}\n\n{briefing}{}",
                 self.situation(&activation),
                 activation.trigger.message(&prompts_book, self.parts.max_rounds, &dossiers)
-            ))]
+            ));
+            // What the user attached is seen with the request (decision D141): an image as an
+            // image, every file by its vault path.
+            self.attach(&mut opening, activation.trigger.attachments(), &prompts_book);
+            vec![opening]
         };
         activation.started = true;
         self.publish(Some(&activation));
@@ -1098,7 +1261,29 @@ impl Runner {
         }
     }
 
+    /// Put what the user attached on `message` (decision D141). The Principal reads files only
+    /// through the vault, so it is told vault paths alone.
+    fn attach(
+        &self,
+        message: &mut Message,
+        attachments: &[crate::attachments::UserAttachment],
+        prompts: &crate::prompt_book::PromptBook,
+    ) {
+        if attachments.is_empty() {
+            return;
+        }
+        let vault_root = self.parts.paths.vault();
+        let how = crate::attachments::Materialize {
+            vault_root: &vault_root,
+            local: false,
+            scrubber: &self.parts.scrubber,
+            prompts,
+        };
+        crate::attachments::materialize(attachments, &how).onto(message);
+    }
+
     pub(super) fn join(&mut self, activation: &Activation, wake: Wake, handle: &nypi_agent::AgentHandle) {
+        self.notify_autopilot_wake(&wake.trigger);
         let topic = wake.trigger.topic();
         let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let text = match &wake.trigger {
@@ -1107,7 +1292,20 @@ impl Runner {
             }
             other => other.message(&prompts, self.parts.max_rounds, &[]),
         };
-        handle.steer(Message::user_text(text));
+        let mut message = Message::user_text(text);
+        let attachments = wake.trigger.attachments();
+        if !attachments.is_empty() {
+            self.attach(&mut message, attachments, &prompts);
+            // A task the activation starts from here on takes them too.
+            if let Some(current) = self.current.lock().unwrap().as_mut() {
+                for attachment in attachments {
+                    if !current.attachments.iter().any(|kept| kept.path == attachment.path) {
+                        current.attachments.push(attachment.clone());
+                    }
+                }
+            }
+        }
+        handle.steer(message);
         self.logs.event(
             &activation.id,
             &ActivationEvent::Joined { at: now(), activation: wake.id.clone(), topic: topic.clone() },
@@ -1193,10 +1391,18 @@ impl Runner {
             .or_else(|| failed.as_ref().map(|error| format!("(the model's reply failed: {error})")))
             .or_else(|| activation.work.lock().unwrap().summary().map(|text| one_line(&text, SUMMARY_CHARS)))
             .unwrap_or_else(|| "(no summary)".into());
-        let (tasks, goals, stimulated, concluded, disposition) = {
+        let (tasks, goals, stimulated, concluded, made_progress, disposition) = {
             let work = activation.work.lock().unwrap();
             let disposition = if failed.is_some() { "error".to_string() } else { work.disposition() };
-            (work.tasks.clone(), work.goals.clone(), work.stimulated, work.concluded.is_some(), disposition)
+            let made_progress = failed.is_none() && (work.tasks_acted || work.stores_changed || work.stimulated);
+            (
+                work.tasks.clone(),
+                work.goals.clone(),
+                work.stimulated,
+                work.concluded.is_some(),
+                made_progress,
+                disposition,
+            )
         };
         let decision = Decision {
             seq: 0,
@@ -1222,6 +1428,44 @@ impl Runner {
             joined_trace: None,
         };
         let seq = self.journal.append(decision.clone()).unwrap_or_default();
+        if self.autopilot.is_autopilot_activation(&activation.id) {
+            let outcome = if failed.is_some() {
+                crate::dmn::Outcome::Failed
+            } else if made_progress {
+                crate::dmn::Outcome::Note
+            } else {
+                crate::dmn::Outcome::Nothing
+            };
+            let pass = crate::dmn::Pass {
+                at: now(),
+                kind: crate::dmn::PassKind::Autopilot,
+                why: crate::dmn::Why::Autopilot,
+                outcome,
+                tokens: activation.tokens,
+                cost: activation.cost,
+                task: decision.tasks_touched.first().cloned(),
+                note: stimulated.then(|| decision.summary.clone()),
+            };
+            let _ = crate::dmn::PassLog::new(self.parts.paths.dmn_passes()).append(&pass);
+            let settings = self.parts.live_settings.settings();
+            if let Some(stop) =
+                self.autopilot.record_finished(&self.parts.paths, &settings.autopilot, made_progress, failed.is_some())
+            {
+                self.parts.inspector.record(
+                    PRINCIPAL_MODULE,
+                    json!({
+                        "autopilot": {
+                            "event": "stopped",
+                            "activation": activation.id,
+                            "reason": stop.code(),
+                            "detail": stop.summary(),
+                            "consecutivePasses": self.autopilot.consecutive_passes(),
+                            "consecutiveNoops": self.autopilot.consecutive_noops(),
+                        }
+                    }),
+                );
+            }
+        }
         (self.parts.finished)(Decision { seq, ..decision });
         self.logs.event(
             &activation.id,

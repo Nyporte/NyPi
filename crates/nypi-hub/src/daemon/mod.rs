@@ -432,7 +432,9 @@ pub async fn serve_hub(
     home.share_handover(handover.flag.clone());
     let paths = home.paths.clone();
     let cwd = home.cwd.clone();
-    let review_every = home.settings.goals.review_interval();
+    // Shared hot-reloading handle so the scheduler reads live `dmn` and `goals.reviewEveryHours`
+    // on every tick and settings change without restarting the hub (decision D142).
+    let live_settings = home.live_settings();
     // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when
     // it is turned on. Made first, so every notifier of this hub offers its notices to them
     // (decision D128); they take what comes in once the conversation is open.
@@ -440,7 +442,7 @@ pub async fn serve_hub(
     let outlets = Outlets::default();
     outlets.set(channels.clone());
     // What the scheduler and the watchdog need of the home runtime, taken before it becomes a thread.
-    let (watchdog, dmn, inspector) = (home.settings.watchdog.clone(), home.settings.dmn.clone(), home.inspector());
+    let (watchdog, inspector) = (home.settings.watchdog.clone(), home.inspector());
     let notifiers = [Notifier::of_hub(&home, &outlets), Notifier::of_hub(&home, &outlets)];
     let told = Arc::new(Notifier::of_outlets(&paths, outlets.clone()));
     let threads = PrimaryStream::new(home, &outlets);
@@ -464,14 +466,13 @@ pub async fn serve_hub(
         crate::watchdog::spawn(paths.clone(), watchdog, inspector.clone(), Some(for_watchdog), None, jobs.clone());
     let scheduling = crate::scheduler::spawn_with(
         paths.clone(),
-        dmn,
+        live_settings,
         inspector,
         Some(for_scheduler),
         Some(bus),
         None,
         jobs.clone(),
         devices,
-        review_every,
     );
     let home = threads.thread();
     let port = home.port();

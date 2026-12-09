@@ -62,6 +62,8 @@ struct Log {
     /// `session/set_config_option` and `session/set_model`, as (what, value).
     set: Vec<(String, String)>,
     prompts: Vec<String>,
+    /// Each prompt's blocks, whole.
+    blocks: Vec<Value>,
     answers: Vec<Value>,
     cancels: usize,
     launches: Vec<AcpLaunch>,
@@ -77,6 +79,8 @@ struct Agent {
     session: Arc<Mutex<Option<Value>>>,
     /// How many `session/new` fail for a moment before one opens.
     passing_failures: Arc<AtomicUsize>,
+    /// It says at `initialize` that it takes images in a prompt.
+    takes_images: bool,
 }
 
 impl Agent {
@@ -115,7 +119,11 @@ impl Agent {
             let id = message["id"].clone();
             match message["method"].as_str() {
                 Some("initialize") => {
-                    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentInfo":{"name":"played","version":"1"}}}));
+                    let mut result = json!({"protocolVersion":1,"agentInfo":{"name":"played","version":"1"}});
+                    if self.takes_images {
+                        result["agentCapabilities"] = json!({ "promptCapabilities": { "image": true } });
+                    }
+                    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":result}));
                 }
                 Some("session/new") => {
                     self.log.lock().unwrap().new_asked += 1;
@@ -157,7 +165,10 @@ impl Agent {
                 }
                 Some("session/prompt") => {
                     let text = message["params"]["prompt"][0]["text"].as_str().unwrap_or_default().to_string();
-                    self.log.lock().unwrap().prompts.push(text);
+                    let mut log = self.log.lock().unwrap();
+                    log.prompts.push(text);
+                    log.blocks.push(message["params"]["prompt"].clone());
+                    drop(log);
                     let steps = self.prompts.lock().unwrap().pop_front().unwrap_or_else(|| vec![Step::End("end_turn")]);
                     let session = message["params"]["sessionId"].clone();
                     tokio::spawn(play(
@@ -1369,4 +1380,57 @@ async fn only_a_lazy_call_of_another_server_is_judged_as_the_agents_own() {
     let messages = driven.run("Format it").await;
     let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
     assert!(last.error_message.as_ref().unwrap().contains("ran a call NyPi never allows"), "{:?}", last.error_message);
+}
+
+/// A task's attachments go to its agent (decision D141): an image as ACP's own `image` block
+/// when the agent said at `initialize` that it takes images, else the words alone, which name it
+/// with its place on this computer. Nothing NyPi keeps of the task holds the image's base64.
+#[tokio::test]
+async fn a_tasks_image_goes_as_an_image_only_to_an_agent_that_takes_them() {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0u8..64).map(|n| n.wrapping_mul(53).wrapping_add(7)));
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    };
+    for takes_images in [true, false] {
+        let faux = FauxProvider::new(vec![]);
+        let mut agent = Agent::new(vec![vec![said("Done: a lighthouse at dusk."), Step::End("end_turn")]]);
+        agent.takes_images = takes_images;
+        let mut s = setup(Some(agent.connector()), &faux, json!({}));
+        let vault = nypi_vault::vault::Vault::open(&s.home.path().join("vault")).unwrap();
+        let shot = nypi_core::attachments::store(&vault, "shot.png", &png).unwrap();
+        let task = TaskBrief { attachments: vec![shot], ..brief("Say what the picture shows") };
+        s.pool.start(task, PulseSource::module("test"), None).await.unwrap();
+        let (_, outcome) = settled(&mut s.events).await;
+        assert_eq!(outcome.unwrap().status.kind, StatusKind::Done);
+        let blocks = agent.log.lock().unwrap().blocks[0].as_array().unwrap().clone();
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(text.contains("Say what the picture shows"), "{text}");
+        assert!(text.contains("vault path attachments/shot.png"), "{text}");
+        assert!(text.contains("; on this computer at "), "{text}");
+        let images: Vec<&Value> = blocks.iter().filter(|block| block["type"] == "image").collect();
+        match takes_images {
+            true => {
+                assert_eq!(images.len(), 1, "{blocks:?}");
+                assert_eq!(
+                    (images[0]["mimeType"].as_str(), images[0]["data"].as_str()),
+                    (Some("image/png"), Some(encoded.as_str()))
+                );
+            }
+            false => assert_eq!(blocks.len(), 1, "the words alone: {blocks:?}"),
+        }
+        let mut folders = vec![s.home.path().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    assert!(!String::from_utf8_lossy(&bytes).contains(&encoded[..48]), "base64 kept in {path:?}");
+                }
+            }
+        }
+    }
 }

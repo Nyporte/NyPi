@@ -86,6 +86,10 @@ pub struct TaskBrief {
     /// model, tools, instructions, and experience. NyPi's own worker without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub specialist: Option<String>,
+    /// What the user attached to the request it came of (decision D141), named, never its
+    /// bytes: put before the worker with its opening prompt.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::UserAttachment>,
 }
 
 /// When a settled task is reviewed (decision D87).
@@ -149,6 +153,7 @@ impl TaskBrief {
             review_policy: self.review_policy,
             thinking: self.run_thinking(),
             origin: None,
+            attachments: self.attachments.clone(),
         }
     }
 

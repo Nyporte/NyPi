@@ -384,9 +384,11 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
     }
     let voice = voice.expect("the hub gives its board a voice");
     let gone = home.path().join("gone").display().to_string();
-    assert!(matches!(voice.say(&Place::Folder(gone), "lost"), Said::Refused(why) if why.contains("is not a folder")));
+    assert!(
+        matches!(voice.say(&Place::Folder(gone), "lost", &[]), Said::Refused(why) if why.contains("is not a folder"))
+    );
     voice.typing("note the dep");
-    assert_eq!(voice.say(&Place::Hub, "note the deploy"), Said::Sent);
+    assert_eq!(voice.say(&Place::Hub, "note the deploy", &[]), Said::Sent);
     // Nobody reads the conversation: the result is posted for the user.
     let mut told = Vec::new();
     for _ in 0..100 {
@@ -399,7 +401,7 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
     assert_eq!(told.len(), 1, "a result nobody saw reaches the user");
     shutdown.cancel();
     daemon.await.unwrap();
-    assert_eq!(voice.say(&Place::Hub, "after"), Said::NoHub, "a stopped hub's voice says so");
+    assert_eq!(voice.say(&Place::Hub, "after", &[]), Said::NoHub, "a stopped hub's voice says so");
 }
 
 #[tokio::test]

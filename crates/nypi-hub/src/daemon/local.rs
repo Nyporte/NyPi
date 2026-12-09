@@ -37,7 +37,7 @@ impl Local {
             ));
             rounds.push(crate::scheduler::spawn(
                 runtime.paths.clone(),
-                runtime.settings.dmn.clone(),
+                runtime.live_settings(),
                 runtime.inspector(),
                 Notifier::from_runtime(&runtime),
                 Some(bus),

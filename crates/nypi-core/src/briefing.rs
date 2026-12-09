@@ -97,6 +97,8 @@ pub struct Sources<'a> {
     pub vault: Option<&'a nypi_vault::store::VaultStore>,
     pub valve: Option<&'a crate::valve::MemoryValve>,
     pub dmn: &'a crate::dmn::DmnSettings,
+    pub goals: &'a crate::config::GoalSettings,
+    pub autopilot: &'a crate::autopilot::AutopilotSettings,
 }
 
 /// The pack for `trigger`. `dossiers` are a review's, in the order of its tasks.
@@ -157,7 +159,7 @@ pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: Dat
             items.extend(plans_for(sources, text, &hits, &goals));
             items.extend(notes_of(&hits, &[nypi_vault::vault::ENTITIES]));
         }
-        Trigger::Idle { digest, .. } => {
+        Trigger::Idle { why, digest } => {
             let has_clocks = ["(the urgent clock)", "(the clock of neglect)", "No open goal has"]
                 .iter()
                 .any(|mark| digest.contains(mark));
@@ -171,18 +173,53 @@ pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: Dat
                 });
             }
             items.extend(inbox(sources.paths));
-            let (passes, tokens) = crate::dmn::PassLog::new(sources.paths.dmn_passes()).today(now);
+            let log = crate::dmn::PassLog::new(sources.paths.dmn_passes());
+            // Show the budget pool that governs this activation (DMN, GoalReview, or Autopilot).
+            let (title, text) = match why.as_str() {
+                "goal review" => {
+                    let (reviews, tokens) = log.today_of(crate::dmn::PassKind::GoalReview, now);
+                    (
+                        "what goal reviews have left today",
+                        format!(
+                            "{} of {} goal reviews and {} of {} tokens left today.",
+                            sources.goals.max_reviews_per_day.saturating_sub(reviews),
+                            sources.goals.max_reviews_per_day,
+                            sources.goals.max_tokens_per_day.saturating_sub(tokens),
+                            sources.goals.max_tokens_per_day
+                        ),
+                    )
+                }
+                "autopilot" => {
+                    let (passes, tokens) = log.today_of(crate::dmn::PassKind::Autopilot, now);
+                    (
+                        "what autopilot has left today",
+                        format!(
+                            "{passes} autopilot pass(es) today; {} of {} tokens left today (max {} consecutive passes).",
+                            sources.autopilot.max_tokens_per_day.saturating_sub(tokens),
+                            sources.autopilot.max_tokens_per_day,
+                            sources.autopilot.max_consecutive_passes
+                        ),
+                    )
+                }
+                _ => {
+                    let (passes, tokens) = log.today_of(crate::dmn::PassKind::Dmn, now);
+                    (
+                        "what idle time has left today",
+                        format!(
+                            "{} of {} idle passes and {} of {} tokens left today.",
+                            sources.dmn.max_passes_per_day.saturating_sub(passes),
+                            sources.dmn.max_passes_per_day,
+                            sources.dmn.daily_tokens.saturating_sub(tokens),
+                            sources.dmn.daily_tokens
+                        ),
+                    )
+                }
+            };
             items.push(BriefingItem {
                 kind: "budget".into(),
-                title: "what idle time has left today".into(),
+                title: title.into(),
                 path: None,
-                text: format!(
-                    "{} of {} idle passes and {} of {} tokens left today.",
-                    sources.dmn.max_passes_per_day.saturating_sub(passes),
-                    sources.dmn.max_passes_per_day,
-                    sources.dmn.daily_tokens.saturating_sub(tokens),
-                    sources.dmn.daily_tokens
-                ),
+                text,
                 links: Vec::new(),
             });
         }
