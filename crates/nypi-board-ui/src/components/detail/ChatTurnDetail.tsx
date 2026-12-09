@@ -1,8 +1,9 @@
-// One chat turn opened up: where the user was, what was recalled, the thinking, each lookup with
+// One chat turn opened up: where the user was and what they attached, what was recalled, the thinking, each lookup with
 // its input and output, what was handed to the Principal, and the reply.
-import { ArrowUpRight, MapPin } from "lucide-react";
+import { ArrowUpRight, MapPin, Paperclip } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { ChatToolCall, SignalPill, StimulusView } from "@/api/types";
+import type { ChatToolCall, SignalPill, StimulusView, UserAttachment } from "@/api/types";
+import { attachmentUrl, formatBytes, isRasterImage } from "@/lib/userAttachments";
 import { Markdown } from "../Markdown";
 import { Block, Thinking, ToolRow } from "./parts";
 
@@ -10,6 +11,8 @@ export interface ChatTurnParts {
   origin: string;
   focus: string | null;
   userText: string | null;
+  /** What the user attached (decision D141); a trace's span does not carry it. */
+  userAttachments?: UserAttachment[];
   stimulus: StimulusView | null;
   recalledMemories: string[];
   thinking: string;
@@ -65,12 +68,35 @@ export function SignalList({ signals }: { signals: SignalPill[] }) {
   );
 }
 
+/** The files a turn's message named: an image opens in a tab of its own, anything else downloads. */
+function Files({ files }: { files: UserAttachment[] }) {
+  return (
+    <ul className="mt-1.5 space-y-1">
+      {files.map((f) => (
+        <li key={f.path}>
+          <a
+            href={attachmentUrl(f.path)}
+            {...(isRasterImage(f.mimeType) ? { target: "_blank", rel: "noopener noreferrer" } : { download: f.name })}
+            className="inline-flex max-w-full items-center gap-1.5 text-sm text-ink-2 hover:text-ink"
+          >
+            <Paperclip className="h-3 w-3 shrink-0 text-ink-3" />
+            <span className="truncate">{f.name}</span>
+            <span className="num shrink-0 text-2xs text-ink-3">{formatBytes(f.bytes)}</span>
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ChatTurnDetail({ turn, showReply = true }: { turn: ChatTurnParts; showReply?: boolean }) {
+  const files = turn.userAttachments ?? [];
   return (
     <div className="divide-y divide-ink/[0.06]">
-      {(turn.userText || turn.focus) && (
+      {(turn.userText || turn.focus || files.length > 0) && (
         <Block title={turn.origin === "userSay" ? "你说" : "来源"}>
           {turn.userText && <p className="text-md text-ink">{turn.userText}</p>}
+          {files.length > 0 && <Files files={files} />}
           {turn.focus && (
             <p className="mt-1.5 inline-flex items-center gap-1 text-xs text-ink-3">
               <MapPin className="h-3 w-3" />

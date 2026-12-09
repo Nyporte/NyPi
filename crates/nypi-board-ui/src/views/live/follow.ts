@@ -13,3 +13,9 @@ export function useFollowOutput(deps: DependencyList): void {
   const follow = useContext(FollowContext);
   useLayoutEffect(follow, [follow, ...deps]);
 }
+
+/** Follow the bottom, if the reader is pinned there, after something already drawn grew by itself
+ * (an image that arrived and took its height). */
+export function useFollow(): () => void {
+  return useContext(FollowContext);
+}

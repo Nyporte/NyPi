@@ -1,4 +1,4 @@
-// One turn of the conversation: the user's words on the right with where they spoke from, Lucia's
+// One turn of the conversation: the user's words and files on the right with where they spoke from, Lucia's
 // on the left as written (an update the Principal had her give is marked; a lookup that follows a
 // reply is a second bubble under it, decision D114), the chips of what the reply points at, its
 // trace's quiet line, and its actions. Older replies' `[tN]` citations still open the cited tool call in the drawer.
@@ -6,7 +6,7 @@ import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
 import { memo, useCallback } from "react";
 import { Link } from "react-router-dom";
-import type { ChatTurn, TraceSummary } from "@/api/types";
+import type { ChatTurn, TraceSummary, UserAttachment } from "@/api/types";
 import { clock } from "@/lib/format";
 import { failureOf } from "@/lib/replies";
 import { useBoard } from "@/store";
@@ -14,23 +14,30 @@ import { Markdown } from "@/components/Markdown";
 import { CopyButton } from "@/components/ui";
 import { InlineTrace } from "./InlineTrace";
 import { TurnAttachments } from "./TurnAttachments";
+import { BubbleFiles } from "./UserFiles";
 
 const STATUS_TEXT = { sending: "发送中…", sent: "已发送", unanswered: "未回复：尚未设置 Chat 模型（见设置）" } as const;
 
-/** The user's words. `status`, for a message not yet in the conversation's record: how far it got. */
-export function UserBubble({ text, place, status }: { text: string; place?: string | null; status?: keyof typeof STATUS_TEXT }) {
+const NO_FILES: readonly UserAttachment[] = [];
+
+/** The user's words and what they attached (either may be missing, not both). `status`, for a
+ * message not yet in the conversation's record: how far it got. */
+export function UserBubble({ text, files = NO_FILES, place, status }: { text: string; files?: readonly UserAttachment[]; place?: string | null; status?: keyof typeof STATUS_TEXT }) {
   return (
-    <div className="flex flex-col items-end">
-      <div
-        className={clsx(
-          "max-w-[82%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-sunken px-4 py-2.5 text-md leading-[1.65] text-ink transition-opacity duration-300",
-          status === "sending" && "opacity-70",
-        )}
-      >
-        {text}
-      </div>
+    <div className="flex flex-col items-end gap-1.5">
+      {files.length > 0 && <BubbleFiles files={files} dim={status === "sending"} />}
+      {text && (
+        <div
+          className={clsx(
+            "max-w-[82%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-sunken px-4 py-2.5 text-md leading-[1.65] text-ink transition-opacity duration-300",
+            status === "sending" && "opacity-70",
+          )}
+        >
+          {text}
+        </div>
+      )}
       {(place || status) && (
-        <p className="mt-1.5 flex items-center gap-1.5 px-1 text-2xs text-ink-3">
+        <p className="flex items-center gap-1.5 px-1 text-2xs text-ink-3">
           {place && (
             <span className="inline-flex min-w-0 items-center gap-1">
               <MapPin className="h-3 w-3 shrink-0" />
@@ -74,7 +81,9 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
   const failure = failureOf(turn.replyText);
   const lookup = turn.origin === "chatLookup";
   const showTrace = !!trace && !hideTrace && (turn.toolCalls.length > 0 || turn.signals.length > 0 || trace.planes.length > 1);
-  if (turn.skipped && !turn.userText) return null;
+  // A message of files alone is still the user's message.
+  const userSaid = turn.origin === "userSay" && (!!turn.userText || turn.userAttachments.length > 0);
+  if (turn.skipped && !userSaid) return null;
   return (
     <div
       id={`turn-${turn.turnId}`}
@@ -85,7 +94,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
         highlight && "bg-accent/[0.04] shadow-[0_0_0_10px_rgb(var(--accent)/0.04)]",
       )}
     >
-      {turn.origin === "userSay" && turn.userText && <UserBubble text={turn.userText} place={turn.focus} />}
+      {userSaid && <UserBubble text={turn.userText ?? ""} files={turn.userAttachments} place={turn.focus} />}
       {turn.origin === "userSay" && (turn.skipped || !turn.replyText) && !answeredLater && turn.signals.length === 0 && (
         <p className="text-xs text-ink-3">{turn.skipped ? "Lucia 没有要补充的。" : "这条消息没有回复。"}</p>
       )}

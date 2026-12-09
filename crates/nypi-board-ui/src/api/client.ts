@@ -1,6 +1,6 @@
-// Talking to `nypi board`: JSON reads, actions with the CSRF value, and what a locked board means.
+// Talking to `nypi board`: JSON reads, actions and uploads with the CSRF value, and what a locked board means.
 import { useBoard } from "@/store";
-import type { Action, ActionResult } from "./types";
+import type { Action, ActionResult, UserAttachment } from "./types";
 
 export class Locked extends Error {}
 
@@ -94,3 +94,78 @@ async function post(action: Action): Promise<[ActionResult, number]> {
 }
 
 export const enc = encodeURIComponent;
+
+/** How long one file's upload may take before the page gives up on it (20 MB on a slow link). */
+const UPLOAD_MS = 120_000;
+
+/** What became of an upload: the board's record of the file, or why not (`aborted` when the page
+ * itself stopped it, which needs no word to the user). */
+export type UploadResult = { ok: true; attachment: UserAttachment } | { ok: false; aborted: boolean; message: string };
+
+/** Upload one file for a message (decision D141): its bytes as the body, with the CSRF value, as an
+ * action is sent. The board answers what the bytes are; the name is only what the user calls it. */
+export async function uploadAttachment(file: Blob, name: string, signal?: AbortSignal): Promise<UploadResult> {
+  if (!useBoard.getState().csrf) await hello();
+  let [result, status] = await upload(file, name, signal);
+  // A stale CSRF value: learn the board's value now and send it again, once (as `act` does).
+  if (status === CSRF_REFUSED && !signal?.aborted) {
+    await hello();
+    [result] = await upload(file, name, signal);
+  }
+  return result;
+}
+
+/** One upload: what came of it, and the board's status (0 when it did not answer). */
+async function upload(file: Blob, name: string, signal?: AbortSignal): Promise<[UploadResult, number]> {
+  const abort = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    abort.abort();
+  }, UPLOAD_MS);
+  const stop = () => abort.abort();
+  if (signal?.aborted) abort.abort();
+  signal?.addEventListener("abort", stop);
+  try {
+    const response = await fetch(`/api/attachments?name=${enc(name)}`, {
+      method: "POST",
+      credentials: "same-origin",
+      signal: abort.signal,
+      headers: { "x-board-csrf": useBoard.getState().csrf },
+      body: file,
+    });
+    if (response.status === 401) void confirmLocked();
+    const body = (await response.json().catch(() => null)) as (Partial<UserAttachment> & { message?: string }) | null;
+    if (response.ok && body && typeof body.path === "string" && typeof body.name === "string" && typeof body.mimeType === "string" && typeof body.bytes === "number") {
+      return [{ ok: true, attachment: { path: body.path, name: body.name, mimeType: body.mimeType, bytes: body.bytes } }, response.status];
+    }
+    return [{ ok: false, aborted: false, message: uploadRefusal(response.status, body?.message) }, response.status];
+  } catch (error) {
+    if (signal?.aborted) return [{ ok: false, aborted: true, message: "已取消" }, 0];
+    const why = timedOut ? `${UPLOAD_MS / 1000} 秒内未传完` : error instanceof Error ? error.message : String(error);
+    return [{ ok: false, aborted: false, message: `上传失败：${why}` }, 0];
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+/** The page's words for an upload the board refused, by its status. */
+export function uploadRefusal(status: number, message?: string): string {
+  switch (status) {
+    case 200:
+      return "上传失败：看板的回答无法识别";
+    case 400:
+      return /empty/i.test(message ?? "") ? "文件为空" : `文件未被接受${message ? `：${message}` : ""}`;
+    case 401:
+      return "看板已锁定，请重新登录后再附加";
+    case 403:
+      return "看板拒绝了上传，请刷新页面后重试";
+    case 413:
+      return "文件超过 20 MB";
+    case 500:
+      return "看板未能保存该文件";
+    default:
+      return `上传失败：${status}${message ? ` ${message}` : ""}`;
+  }
+}

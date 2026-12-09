@@ -4,11 +4,18 @@
 // first up into one turn, a blank line between them (decision D136). So each message claims the
 // next stretch of a turn's words, in the order they were sent, and a stretch claimed once is never
 // claimed again: "好" sent twice is two bubbles until the second "好" is recorded too.
+//
+// A message with files (decision D141) is known by them: each upload is kept under a path of its
+// own, so a turn naming one of its paths is its turn, whatever the words; its words, if any, still
+// claim their stretch there, so the same words sent again alone wait for their own. The hub keeps
+// no more than eight files a turn; a message whose files all fell past that is known by its words
+// (one of files alone is then never known, and its bubble stays until the view is opened again).
 
-/** What is matched of a message sent: its words (trimmed as sent), the newest user turn when it was
- * sent, and when. */
+/** What is matched of a message sent: its words (trimmed as sent, empty with files alone), the files
+ * it named, the newest user turn when it was sent, and when. */
 export interface Sent {
   text: string;
+  attachments?: readonly { path: string }[];
   lastUserTurnId: string | null;
   sentAt: string;
 }
@@ -19,7 +26,11 @@ export interface RecordedTurn {
   at: string;
   origin: string;
   userText: string | null;
+  userAttachments: readonly { path: string }[];
 }
+
+/** The most files the hub keeps in one turn (`attachments::MAX_PER_MESSAGE`). */
+const TURN_FILES = 8;
 
 /** How far into each turn's words messages have claimed, by turn id. Kept between reconciliations:
  * a message dropped once must not leave its stretch for the next one to claim. */
@@ -56,8 +67,20 @@ export function reconcile<P extends Sent>(pending: readonly P[], turns: readonly
 /** The turn and the end of the stretch of its words `p` claims, if a turn after it was sent holds
  * them next. */
 function claimIn(p: Sent, turns: readonly RecordedTurn[], said: readonly RecordedTurn[], claims: Claims): { turnId: string; end: number } | null {
+  const paths = p.attachments?.map((a) => a.path) ?? [];
   for (const turn of after(p, turns, said)) {
-    const end = stretchEnd(turn.userText!, claims.get(turn.turnId) ?? 0, p.text);
+    const words = turn.userText ?? "";
+    const from = claims.get(turn.turnId) ?? 0;
+    if (paths.length) {
+      if (turn.userAttachments.some((a) => paths.includes(a.path))) {
+        const end = p.text ? stretchEnd(words, from, p.text) : null;
+        return { turnId: turn.turnId, end: end ?? from };
+      }
+      // Files are told by their paths: only a full turn may have dropped these, and then only the
+      // words can tell (files alone cannot: another message's files may fill the turn).
+      if (turn.userAttachments.length < TURN_FILES || !p.text) continue;
+    }
+    const end = stretchEnd(words, from, p.text);
     if (end !== null) return { turnId: turn.turnId, end };
   }
   return null;
@@ -74,7 +97,7 @@ function after(p: Sent, turns: readonly RecordedTurn[], said: readonly RecordedT
 }
 
 function isSaid(turn: RecordedTurn): boolean {
-  return turn.origin === "userSay" && !!turn.userText;
+  return turn.origin === "userSay" && (!!turn.userText || turn.userAttachments.length > 0);
 }
 
 /** Where `text` ends in `words` when the stretch from `from` on (past the blank line between joined

@@ -1,22 +1,30 @@
 // The box to talk to Lucia: Enter sends (never while an input method is choosing; on a touch
 // keyboard, which has no Shift, Enter is a new line and the button sends), Shift+Enter is a new
-// line, a failed send puts the words back. "Anywhere" chooses where the user speaks from. The draft
-// and the place outlive a visit to another view. It is the first <textarea> on the page, which
-// NyPi.app's New Message focuses.
+// line, a failed send puts the words and files back. "Anywhere" chooses where the user speaks from.
+// Files (decision D141) come by the paperclip, a paste, or a drop anywhere on the Live view, upload
+// at once, and wait in a strip above the words; a paste past 3,000 characters or 50 lines is folded
+// into a text file, which "展开" puts back as words. The draft, its files, and the place outlive a
+// visit to another view. It is the first <textarea> on the page, which NyPi.app's New Message focuses.
 import clsx from "clsx";
-import { ArrowUp, Check, ChevronDown, MapPin, Monitor, Square } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, MapPin, Monitor, Paperclip, Square } from "lucide-react";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { act } from "@/api/client";
+import type { UserAttachment } from "@/api/types";
 import { chatProcess } from "@/lib/derive";
 import { isSendKey } from "@/lib/keys";
 import { useMedia } from "@/lib/media";
 import { placeLabel, recentSpots } from "@/lib/places";
+import { attachmentUrl, parseDraft, serializeDraft, shouldFold, type Draft } from "@/lib/userAttachments";
 import { useBoard } from "@/store";
-import { TwoStepButton } from "@/components/ui";
+import { Spinner, TwoStepButton } from "@/components/ui";
+import { ComposerFiles } from "./ComposerFiles";
+import { isReady, useAttachments } from "./useAttachments";
 
 export interface Pending {
   id: number;
   text: string;
+  /** The files it named, as the board took them. */
+  attachments: UserAttachment[];
   place: string | null;
   /** The newest user turn id when sent: the turn it becomes comes after it. */
   lastUserTurnId: string | null;
@@ -27,19 +35,19 @@ export interface Pending {
 
 let pendingSeq = 0;
 
-/** The draft and the place, kept for the tab's life (a visit to Traces does not lose them). */
+/** The draft, its files that are in, and the place, kept for the tab's life (a visit to Traces does
+ * not lose them). */
 const DRAFT_KEY = "nypi.composer";
-function loadDraft(): { text: string; device: string | null; folder: string } {
+function loadDraft(): Draft {
   try {
-    const kept = JSON.parse(sessionStorage.getItem(DRAFT_KEY) ?? "null") as { text?: string; device?: string | null; folder?: string } | null;
-    return { text: kept?.text ?? "", device: kept?.device ?? null, folder: kept?.folder ?? "" };
+    return parseDraft(sessionStorage.getItem(DRAFT_KEY));
   } catch {
-    return { text: "", device: null, folder: "" };
+    return parseDraft(null);
   }
 }
-function saveDraft(text: string, device: string | null, folder: string) {
+function saveDraft(draft: Draft) {
   try {
-    sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ text, device, folder }));
+    sessionStorage.setItem(DRAFT_KEY, serializeDraft(draft));
   } catch {
     // Storage refused (private mode): the draft lives as long as the view.
   }
@@ -56,6 +64,8 @@ function Option({ on, onClick, children }: { on: boolean; onClick: () => void; c
 
 export interface ComposerHandle {
   fill(text: string): void;
+  /** Files dropped on the Live view. */
+  attach(files: File[]): void;
 }
 
 /** What the box and its mirror share, so the mirror's words wrap where the box's do. */
@@ -166,10 +176,17 @@ export const Composer = forwardRef<
   const chip = useRef<HTMLButtonElement>(null);
   const [initial] = useState(loadDraft);
   const [text, setText] = useState(initial.text);
+  // The words as they are now, for what finishes after an await.
+  const latest = useRef(text);
+  latest.current = text;
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [device, setDevice] = useState<string | null>(initial.device);
   const [folder, setFolder] = useState(initial.folder);
+  const files = useAttachments(initial.attachments);
+  const picker = useRef<HTMLInputElement>(null);
+  const ready = files.items.filter(isReady);
+  const uploading = files.items.some((i) => i.state === "uploading");
   // Only what the box shows: its id, not the whole process, which is new with every snapshot.
   const answering = useBoard((s) => chatProcess(s.now)?.id ?? null);
   const touch = useMedia("(pointer: coarse)");
@@ -193,7 +210,10 @@ export const Composer = forwardRef<
     }, TYPING_PAUSE_MS);
     return () => window.clearTimeout(timer);
   }, [text]);
-  useEffect(() => saveDraft(text, device, folder), [text, device, folder]);
+  useEffect(
+    () => saveDraft({ text, device, folder, attachments: files.items.filter(isReady).map((i) => ({ attachment: i.attachment, ...(i.pasted ? { pastedLines: i.pasted.lines } : {}) })) }),
+    [text, device, folder, files.items],
+  );
   const closePicker = useCallback(() => {
     setPicking(false);
     chip.current?.focus();
@@ -209,26 +229,82 @@ export const Composer = forwardRef<
         el.setSelectionRange(el.value.length, el.value.length);
       }, 0);
     },
+    attach(dropped: File[]) {
+      if (files.attach(dropped)) area.current?.focus();
+    },
   }));
+
+  /** A folded paste back as words, where the caret is (or after the words), and its file taken off.
+   * Its words are this page's while it holds them, else read back from the board. */
+  const expand = async (key: number) => {
+    const item = files.items.find((i) => i.key === key);
+    if (!item?.pasted) return;
+    let words = item.pasted.text;
+    if (words === undefined && item.attachment) {
+      try {
+        const response = await fetch(attachmentUrl(item.attachment.path), { credentials: "same-origin" });
+        if (!response.ok) throw new Error(String(response.status));
+        words = await response.text();
+      } catch {
+        useBoard.getState().toast(false, "无法读回这段粘贴文本");
+        return;
+      }
+    }
+    if (words === undefined) return;
+    files.remove(key);
+    const el = area.current;
+    const now = latest.current;
+    const [from, to] = el && document.activeElement === el ? [el.selectionStart, el.selectionEnd] : [now.length, now.length];
+    const before = now.slice(0, from);
+    const glue = before && !before.endsWith("\n") ? "\n" : "";
+    const caret = before.length + glue.length + words.length;
+    setText(`${before}${glue}${words}${now.slice(to)}`);
+    window.setTimeout(() => {
+      area.current?.focus();
+      area.current?.setSelectionRange(caret, caret);
+    }, 0);
+  };
+
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const data = e.clipboardData;
+    const pastedFiles = Array.from(data.files);
+    const words = data.getData("text/plain");
+    // A spreadsheet's cells come with a picture of them too: words beside pictures alone are words.
+    const picturesOfWords = !!words.trim() && pastedFiles.every((f) => f.type.startsWith("image/"));
+    if (pastedFiles.length && !picturesOfWords) {
+      e.preventDefault();
+      void files.attachPasted(pastedFiles);
+      return;
+    }
+    if (words && shouldFold(words) && files.fold(words)) e.preventDefault();
+  };
   const place = placeLabel(device, folder);
+
+  const canSend = (!!text.trim() || ready.length > 0) && !busy && !uploading;
 
   const send = async () => {
     const said = text.trim();
-    if (!said || busy) return;
+    if (!canSend) return;
     setBusy(true);
     const userTurns = useBoard.getState().chat?.turns.filter((t) => t.origin === "userSay") ?? [];
     const lastUserTurnId = userTurns[userTurns.length - 1]?.turnId ?? null;
     const id = ++pendingSeq;
-    onSent({ id, text: said, place, lastUserTurnId, sentAt: new Date().toISOString(), status: "sending" });
+    const sent = files.takeReady();
+    const attachments = sent.map((i) => i.attachment);
+    onSent({ id, text: said, attachments, place, lastUserTurnId, sentAt: new Date().toISOString(), status: "sending" });
     setText("");
     area.current?.focus();
     const f = folder.trim();
     try {
-      const result = await act({ action: "say", text: said, ...(device ? { device } : {}), ...(f ? { folder: f } : {}) }, { quiet: true });
+      const result = await act(
+        { action: "say", text: said, ...(attachments.length ? { attachments } : {}), ...(device ? { device } : {}), ...(f ? { folder: f } : {}) },
+        { quiet: true },
+      );
       if (!result.ok) {
         onSettled(id, null);
-        // The words go back into the box, unless something new was typed meanwhile.
+        // The words and files go back into the box, unless something new was typed or attached meanwhile.
         setText((now) => (now.trim() ? now : said));
+        files.restore(sent);
         return;
       }
       // Read as it stands now, not as it stood when the message was sent.
@@ -242,6 +318,7 @@ export const Composer = forwardRef<
     <div className={clsx("relative", className)}>
       {picking && <PlacePicker device={device} folder={folder} setDevice={setDevice} setFolder={setFolder} onClose={closePicker} />}
       <div className="rounded-xl border bg-raised shadow-lift transition-shadow focus-within:shadow-float">
+        <ComposerFiles items={files.items} onRemove={files.remove} onRetry={files.retry} onExpand={(key) => void expand(key)} />
         {/* The box over an unseen copy of its words, in one grid cell: the copy's height (up to the
             limit) is the row's, so the box grows with its words without its height being set by script.
             The copy is a <div>, so the box stays the page's first <textarea>. */}
@@ -252,6 +329,7 @@ export const Composer = forwardRef<
             rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onPaste={onPaste}
             onKeyDown={(e) => {
               if (!touch && isSendKey(e)) {
                 e.preventDefault();
@@ -269,6 +347,28 @@ export const Composer = forwardRef<
           </div>
         </div>
         <div className="flex items-center gap-1.5 px-2.5 pb-2.5 pt-1">
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            tabIndex={-1}
+            onChange={(e) => {
+              const chosen = Array.from(e.target.files ?? []);
+              // Emptied, so choosing the same file again is a change too.
+              e.target.value = "";
+              if (chosen.length && files.attach(chosen)) area.current?.focus();
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => picker.current?.click()}
+            aria-label="附加图片或文件"
+            title="附加图片或文件"
+            className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-ink-3 transition-colors hover:bg-ink/[0.05] hover:text-ink-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            <Paperclip className="h-[15px] w-[15px]" />
+          </button>
           <button
             ref={chip}
             type="button"
@@ -293,11 +393,12 @@ export const Composer = forwardRef<
           <button
             type="button"
             onClick={send}
-            disabled={!text.trim() || busy}
-            aria-label="发送"
+            disabled={!canSend}
+            aria-label={uploading ? "附件上传中" : "发送"}
+            title={uploading ? "附件上传中" : undefined}
             className="grid h-8 w-8 place-items-center rounded-full bg-ink text-canvas transition-[background-color,transform,opacity] duration-200 hover:bg-ink/85 active:scale-95 disabled:bg-ink/[0.12] disabled:text-ink-3"
           >
-            <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+            {uploading ? <Spinner className="h-3.5 w-3.5" /> : <ArrowUp className="h-4 w-4 stroke-[2.25]" />}
           </button>
         </div>
       </div>

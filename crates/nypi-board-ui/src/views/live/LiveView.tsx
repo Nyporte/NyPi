@@ -2,15 +2,17 @@
 // the box to talk to her. While the reader is at the bottom (within 60px) it follows what the
 // conversation writes (turns, the reply being written, messages sent, what needs the user), never
 // what the reader opens; scrolling up lets go, and a pill leads back. `?turn=`, `?approval=`, `?join=` focus their item,
-// and fall back to the latest words when it is not here.
+// and fall back to the latest words when it is not here. Files dropped anywhere on it are attached
+// to the message being written (decision D141), and an image the user attached opens in the
+// lightbox, from a bubble or from the composer.
 //
 // What streams re-draws only itself: the conversation's settled turns are one memoized list, and
 // the reply being written subscribes to its own flight, so a piece of text never re-draws the rest.
 import clsx from "clsx";
-import { ArrowDown } from "lucide-react";
+import { ArrowDown, Paperclip } from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import type { ChatTurn, InboxItem, TraceList, TraceSummary } from "@/api/types";
+import type { ChatTurn, InboxItem, TraceList, TraceSummary, UserAttachment } from "@/api/types";
 import { hoursBack } from "@/lib/traceIndex";
 import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
 import { isFlying } from "@/lib/flight";
@@ -23,6 +25,7 @@ import { NeedsYou } from "@/components/needs/NeedsYou";
 import { ErrorNote, Skeleton } from "@/components/ui";
 import { Composer, type ComposerHandle, type Pending } from "./Composer";
 import { FollowProvider } from "./follow";
+import { Lightbox, LightboxProvider, type Shown } from "./Lightbox";
 import { LiveReply } from "./LiveReply";
 import { Turn, UserBubble } from "./Turn";
 import { Welcome } from "./Welcome";
@@ -76,7 +79,7 @@ function Tail({ pending }: { pending: Pending[] }) {
   return (
     <div className="space-y-5">
       {pending.map((p) => (
-        <UserBubble key={p.id} text={p.text} place={p.place} status={p.status} />
+        <UserBubble key={p.id} text={p.text} files={p.attachments} place={p.place} status={p.status} />
       ))}
       {settling.map((s) => (
         <LiveReply key={`${s.id}:${s.startedAt}`} live={s} />
@@ -92,6 +95,66 @@ function useInbox(): InboxItem[] {
 }
 
 const NO_ITEMS: InboxItem[] = [];
+
+/** Whether a drag carries files (not words or a link dragged from the page). */
+function carriesFiles(e: { dataTransfer: DataTransfer | null }): boolean {
+  return !!e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files");
+}
+
+/** Files dragged over the Live view: shown while they are over it, attached when dropped. Entering
+ * and leaving each child counts, so moving across the turns never flickers; a drop elsewhere on the
+ * page is refused rather than opened by the browser in place of the board. */
+function useFileDrop(root: React.RefObject<HTMLElement>, onFiles: (files: File[]) => void) {
+  const [over, setOver] = useState(false);
+  const depth = useRef(0);
+  useEffect(() => {
+    const reset = () => {
+      depth.current = 0;
+      setOver(false);
+    };
+    const elsewhere = (e: DragEvent) => {
+      if (!carriesFiles(e) || root.current?.contains(e.target as Node)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      if (e.type === "drop") reset();
+    };
+    window.addEventListener("dragover", elsewhere);
+    window.addEventListener("drop", elsewhere);
+    window.addEventListener("dragend", reset);
+    return () => {
+      window.removeEventListener("dragover", elsewhere);
+      window.removeEventListener("drop", elsewhere);
+      window.removeEventListener("dragend", reset);
+    };
+  }, [root]);
+  const handlers = {
+    onDragEnter: (e: React.DragEvent) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      depth.current += 1;
+      setOver(true);
+    },
+    onDragOver: (e: React.DragEvent) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (!carriesFiles(e)) return;
+      depth.current = Math.max(0, depth.current - 1);
+      if (depth.current === 0) setOver(false);
+    },
+    onDrop: (e: React.DragEvent) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      depth.current = 0;
+      setOver(false);
+      const files = Array.from(e.dataTransfer.files);
+      if (files.length) onFiles(files);
+    },
+  };
+  return { over, handlers };
+}
 
 export function LiveView() {
   const chat = useBoard((s) => s.chat);
@@ -112,6 +175,12 @@ export function LiveView() {
   const [away, setAway] = useState(false);
   const [pending, setPending] = useState<Pending[]>([]);
   const [lit, setLit] = useState<string | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const drop = useFileDrop(root, useCallback((files: File[]) => composer.current?.attach(files), []));
+  const [shown, setShown] = useState<Shown | null>(null);
+  const openImage = useCallback((list: readonly UserAttachment[], index: number) => setShown({ list, index }), []);
+  const closeImage = useCallback(() => setShown(null), []);
+  const moveImage = useCallback((index: number) => setShown((s) => (s ? { ...s, index } : s)), []);
 
   const turns = chat?.turns ?? EMPTY;
   // The newest turns are drawn at once and the older ones above them while the page is idle: two
@@ -288,69 +357,83 @@ export function LiveView() {
   }, []);
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-surface to-surface/0" />
-      {/* First in the document, so it is the page's first textarea; drawn last. */}
-      <div className="order-2 shrink-0 px-4 pb-4 md:px-8 md:pb-6">
-        <div className="relative mx-auto max-w-[760px]">
-          <div className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-b from-surface/0 to-surface" />
-          {/* Centred by its row, not by a translate: the motion's own transform would replace it. */}
-          <div className="pointer-events-none absolute inset-x-0 -top-12 z-10 flex justify-center">
-            {away && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    pinned.current = true;
-                    setAway(false);
-                    toBottom(true);
-                  }}
-                  className="in-up pointer-events-auto inline-flex items-center gap-1.5 rounded-full border bg-raised px-3.5 py-1.5 text-xs font-medium text-ink shadow-lift hover:bg-sunken"
-                >
-                  {streaming ? <span className="dot breathe bg-chat text-chat" /> : <ArrowDown className="h-3.5 w-3.5" />}
-                  {streaming ? "Lucia 正在输入" : "回到最新"}
-                </button>
-              )}
-          </div>
-          <Composer ref={composer} onSent={onSent} onSettled={onSettled} />
-        </div>
-      </div>
-      <div
-        ref={scroller}
-        onScroll={onScroll}
-        className="order-1 min-h-0 flex-1 overflow-y-auto"
-      >
-        <div ref={content} className={clsx("mx-auto flex min-h-full max-w-[760px] flex-col px-5 pb-10 md:px-8", empty ? "pt-6" : "pt-10")}>
-          {chat === null ? (
-            conn === "down" ? (
-              <div className="mt-auto">
-                <ErrorNote error="Board 暂无响应，正在自动重连；恢复后即显示对话。" onRetry={() => window.location.reload()} />
-              </div>
-            ) : (
-              <div className="mt-auto space-y-8" aria-busy="true" aria-label="正在加载对话">
-                <Skeleton lines={2} className="ml-auto w-1/2" />
-                <Skeleton lines={4} />
-              </div>
-            )
-          ) : empty ? (
-            <Welcome onPick={(t) => composer.current?.fill(t)} />
-          ) : (
-            // Spaced by a gap, not space-y: its sibling selector made every turn drawn above the
-            // others (older turns filling in) restyle all of them, some 25 ms each time.
-            <div className="mt-auto flex flex-col gap-9">
-              {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
-              <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} />
-              <FollowProvider value={follow}>
-                <Tail pending={pending} />
-              </FollowProvider>
+    <LightboxProvider value={openImage}>
+      <div ref={root} className="relative flex min-h-0 flex-1 flex-col" {...drop.handlers}>
+        {drop.over && (
+          <div className="in-fade pointer-events-none absolute inset-2 z-30 grid place-items-center rounded-xl border-2 border-dashed border-accent/35 bg-surface/85 backdrop-blur-[2px] md:inset-4">
+            <div className="flex flex-col items-center gap-2 text-center">
+              <span className="grid h-11 w-11 place-items-center rounded-full bg-accent/10 text-accent">
+                <Paperclip className="h-5 w-5" />
+              </span>
+              <p className="text-md font-medium text-ink">松开以附加图片或文件</p>
+              <p className="text-xs text-ink-3">每条消息最多 8 个，每个不超过 20 MB</p>
             </div>
-          )}
-          {/* Hidden while Needs You draws nothing, so its margin leaves no gap below the words. */}
-          <div className={clsx("empty:hidden", !empty && "mt-10")}>
-            <NeedsYou items={inbox} onAnswer={(t) => composer.current?.fill(t)} />
+          </div>
+        )}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-surface to-surface/0" />
+        {/* First in the document, so it is the page's first textarea; drawn last. */}
+        <div className="order-2 shrink-0 px-4 pb-4 md:px-8 md:pb-6">
+          <div className="relative mx-auto max-w-[760px]">
+            <div className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-b from-surface/0 to-surface" />
+            {/* Centred by its row, not by a translate: the motion's own transform would replace it. */}
+            <div className="pointer-events-none absolute inset-x-0 -top-12 z-10 flex justify-center">
+              {away && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pinned.current = true;
+                      setAway(false);
+                      toBottom(true);
+                    }}
+                    className="in-up pointer-events-auto inline-flex items-center gap-1.5 rounded-full border bg-raised px-3.5 py-1.5 text-xs font-medium text-ink shadow-lift hover:bg-sunken"
+                  >
+                    {streaming ? <span className="dot breathe bg-chat text-chat" /> : <ArrowDown className="h-3.5 w-3.5" />}
+                    {streaming ? "Lucia 正在输入" : "回到最新"}
+                  </button>
+                )}
+            </div>
+            <Composer ref={composer} onSent={onSent} onSettled={onSettled} />
           </div>
         </div>
+        <div
+          ref={scroller}
+          onScroll={onScroll}
+          className="order-1 min-h-0 flex-1 overflow-y-auto"
+        >
+          <div ref={content} className={clsx("mx-auto flex min-h-full max-w-[760px] flex-col px-5 pb-10 md:px-8", empty ? "pt-6" : "pt-10")}>
+            {chat === null ? (
+              conn === "down" ? (
+                <div className="mt-auto">
+                  <ErrorNote error="Board 暂无响应，正在自动重连；恢复后即显示对话。" onRetry={() => window.location.reload()} />
+                </div>
+              ) : (
+                <div className="mt-auto space-y-8" aria-busy="true" aria-label="正在加载对话">
+                  <Skeleton lines={2} className="ml-auto w-1/2" />
+                  <Skeleton lines={4} />
+                </div>
+              )
+            ) : empty ? (
+              <Welcome onPick={(t) => composer.current?.fill(t)} />
+            ) : (
+              // Spaced by a gap, not space-y: its sibling selector made every turn drawn above the
+              // others (older turns filling in) restyle all of them, some 25 ms each time.
+              <div className="mt-auto flex flex-col gap-9">
+                {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
+                <FollowProvider value={follow}>
+                  <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} />
+                  <Tail pending={pending} />
+                </FollowProvider>
+              </div>
+            )}
+            {/* Hidden while Needs You draws nothing, so its margin leaves no gap below the words. */}
+            <div className={clsx("empty:hidden", !empty && "mt-10")}>
+              <NeedsYou items={inbox} onAnswer={(t) => composer.current?.fill(t)} />
+            </div>
+          </div>
+        </div>
+        {shown && <Lightbox shown={shown} onIndex={moveImage} onClose={closeImage} />}
       </div>
-    </div>
+    </LightboxProvider>
   );
 }
 

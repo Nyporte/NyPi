@@ -33,7 +33,9 @@ export function Shell() {
         style={wide && inApp ? { paddingTop: "var(--titlebar-h)" } : undefined}
       >
         <main className={wide ? "sheet flex min-h-0 flex-1 overflow-hidden rounded-lg" : "flex min-h-0 flex-1 flex-col bg-surface"}>
-          <div className="relative flex min-w-0 flex-1 flex-col">
+          {/* min-h-0: on a phone `main` is a column, and without it a long conversation would push the
+              composer below the screen and draw over the bottom tabs. */}
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             {wide && <PulseStrip />}
             <Outlet />
           </div>
