@@ -14,7 +14,6 @@ use nypi_agent::AgentEvent;
 use nypi_ai::Message;
 use nypi_core::inspector::call_summary;
 use nypi_core::retry::RetryNotice;
-use nypi_core::runtime::RunOutcome;
 use serde::{Deserialize, Serialize};
 
 pub use nypi_hub_proto::{
@@ -37,24 +36,17 @@ pub enum RunEvent {
 /// A record of a thread of the hub.
 pub type HubRecord = nypi_hub_proto::Record<RunEvent>;
 
-/// A record on its way out of a thread: typed for the readers in this process, serialized at
-/// most once for the interfaces that read lines, and, for a run's end, with the run's outcome
-/// for whoever in the process acts on it (a job, an idle pass).
+/// A record on its way out of a thread: typed for the readers in this process, and serialized
+/// at most once for the interfaces that read lines.
 #[derive(Debug)]
 pub struct Outgoing {
     pub record: HubRecord,
-    pub outcome: Option<RunOutcome>,
     line: OnceLock<Arc<str>>,
 }
 
 impl Outgoing {
     pub fn new(record: impl Into<HubRecord>) -> Outgoing {
-        Outgoing { record: record.into(), outcome: None, line: OnceLock::new() }
-    }
-
-    /// A run's end, with its outcome.
-    pub fn settled(record: HubRecord, outcome: Option<RunOutcome>) -> Outgoing {
-        Outgoing { record, outcome, line: OnceLock::new() }
+        Outgoing { record: record.into(), line: OnceLock::new() }
     }
 
     /// The record as one line of JSON, made the first time it is asked for.
@@ -129,7 +121,6 @@ pub fn show(record: &HubRecord, replies: bool) -> Option<String> {
         FromHub::Reflection { summary } => Some(format!("[{summary}]")),
         FromHub::SourcedPrompt(sourced) => Some(match sourced.origin.as_deref() {
             Some("timer") => "[a scheduled task is starting]".to_string(),
-            Some("goals") => "[a goal review is starting]".to_string(),
             Some(origin) => format!("[a task from {origin} is starting]"),
             None => "[a task nobody typed is starting]".to_string(),
         }),

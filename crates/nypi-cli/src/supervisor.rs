@@ -3,8 +3,8 @@
 //! reads `instance.json`: on the hub it keeps the daemon (`nypi hub run`, which serves the board
 //! in its own process, decision D127) there, starting one that is not running, killing and starting again one that hangs, and telling the
 //! user when it had to (a service that keeps stopping is retried more slowly and reported as an
-//! error); and it does the rounds that must not depend on the daemon being well (due schedules
-//! and DMN passes, stalled and interrupted tasks, notices no channel has taken), sharing the
+//! error); and it does the rounds that must not depend on the daemon being well (due schedules,
+//! stalled and interrupted tasks, notices no channel has taken; never a review, decision D145), sharing the
 //! watchdog's and scheduler's locks with the daemon so nothing is reported twice. On a node it
 //! keeps `nypi node run` there and does no rounds: they are the hub's. When the mode changes
 //! between rounds, what the old mode ran is stopped before the new mode's services start.
@@ -881,7 +881,7 @@ pub async fn round(
     if fallback_rounds(wanted.hub, daemon_answering, hub.starting(now)) {
         let jobs =
             state.jobs.get_or_insert_with(|| crate::jobs::Jobs::here(paths, nypi_core::pulse::PulseBus::new())).clone();
-        let fired = scheduler::run_once(paths, &settings.dmn, &mut state.checked, None);
+        let fired = scheduler::run_once(paths, &mut state.checked, None);
         let fired = tokio::time::timeout(watchdog::ROUND_LIMIT, fired).await.unwrap_or_default();
         raised.extend(fired.reports.into_iter().map(|(level, message)| ("scheduler", level, message)));
         fired.orders.into_iter().for_each(|order| jobs.take(order));

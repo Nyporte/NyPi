@@ -111,16 +111,14 @@ pub struct Settings {
     pub tui: bool,
     /// The periodic ledger check for stalled and interrupted tasks.
     pub watchdog: crate::watchdog::WatchdogSettings,
-    pub goals: GoalSettings,
     /// Post-task reflection: when to look back on a task and what to learn from it.
     pub reflection: crate::reflection::ReflectionSettings,
     pub memory: MemorySettings,
     /// The user portrait: lasting traits learned from the user's words (decision D35).
     pub portrait: crate::portrait::PortraitSettings,
-    /// Idle-time reflection over goals, tasks, schedules, and memory (decision D37); off by default.
-    pub dmn: crate::dmn::DmnSettings,
-    /// Continuous autonomous goal progression when the Principal queue drains (decision D142); off by default.
-    pub autopilot: crate::autopilot::AutopilotSettings,
+    /// The Global Duty Review (decision D145): the Principal looks over Lucia's duties ten minutes
+    /// after work goes quiet and every hour whatever is working. One switch, on unless turned off.
+    pub global_review: crate::global_review::GlobalReviewSettings,
     /// The observer of working runs, which steers one that goes wrong (decision D78); off by default.
     pub thinking: crate::thinking::ThinkingSettings,
     /// The bars `nypi scorecard` judges a week against (decision D63).
@@ -136,7 +134,7 @@ pub struct Settings {
     /// The entry (`host:port`, `https://…`, or `http://host:port`; decisions D93, D97), empty for
     /// none; `NYPI_ENTRY` takes precedence, and `--entry` on `hub up` or `node up` saves one here.
     pub entry: String,
-    /// The vault's upkeep in idle time (decision D81).
+    /// The vault's upkeep, done before a Global Duty Review (decision D81).
     pub vault: VaultSettings,
     /// Inbound channels besides the interfaces (decision D81). `notify.channels` are the
     /// outbound ones.
@@ -145,7 +143,7 @@ pub struct Settings {
     pub board: BoardSettings,
 }
 
-/// What the idle-time consolidator does with the vault (decision D81).
+/// What the consolidator does with the vault before a Global Duty Review (decision D81).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultSettings {
@@ -178,6 +176,42 @@ pub struct ScorecardSettings {
 impl Default for ScorecardSettings {
     fn default() -> Self {
         ScorecardSettings { right_without_help: 0.8, false_done: 0.05, useful_self_started: 0.5, min_rated: 5 }
+    }
+}
+
+/// A settings file written before decision D145 names three engines where there is one switch
+/// now, `globalReview.enabled`: `dmn.enabled`, `autopilot.enabled`, and `goals.reviewEveryHours`.
+/// A file that sets the switch is taken at its word. One that does not is read for what it said
+/// of the old engines: any of them on is on; none on and one switched off in so many words
+/// (`"enabled": false`) is off, since the user had turned background work down and is not signed
+/// up for it by an update; a file that says nothing is on, as a new home is. `dmn.model` is
+/// `globalReview.model` now, where the file does not set that itself. A `null` says nothing. The
+/// old sections stay in the file and are not read again.
+fn fold_review(file: &mut Value) {
+    let Some(root) = file.as_object_mut() else { return };
+    let old = |section: &str, key: &str| root.get(section).and_then(|section| section.get(key)).cloned();
+    let (dmn, autopilot) = (old("dmn", "enabled"), old("autopilot", "enabled"));
+    let timed = old("goals", "reviewEveryHours").and_then(|hours| hours.as_f64()).is_some_and(|hours| hours > 0.0);
+    let model = old("dmn", "model").filter(Value::is_string);
+    let said = |value: &Option<Value>, what: bool| value.as_ref().and_then(Value::as_bool) == Some(what);
+    let any_on = said(&dmn, true) || said(&autopilot, true) || timed;
+    let one_off = said(&dmn, false) || said(&autopilot, false);
+
+    let review = root.entry("globalReview").or_insert(Value::Null);
+    if review.is_null() {
+        *review = Value::Object(Default::default());
+    }
+    let Some(review) = review.as_object_mut() else { return };
+    if review.get("enabled").is_some_and(Value::is_null) {
+        review.remove("enabled");
+    }
+    if !review.contains_key("enabled") && one_off && !any_on {
+        review.insert("enabled".into(), Value::Bool(false));
+    }
+    if !review.contains_key("model")
+        && let Some(model) = model
+    {
+        review.insert("model".into(), model);
     }
 }
 
@@ -290,32 +324,6 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GoalSettings {
-    /// The hub runs a goal review this often while idle, as the Principal's idle-time activation
-    /// (decision D85); 0 never (the default).
-    pub review_every_hours: f64,
-    /// Independent daily review cap for `Order::GoalReview`, decoupled from DMN (decision D142).
-    pub max_reviews_per_day: usize,
-    /// Independent daily token budget for `Order::GoalReview`, decoupled from DMN (decision D142).
-    pub max_tokens_per_day: u64,
-}
-
-impl Default for GoalSettings {
-    fn default() -> Self {
-        GoalSettings { review_every_hours: 0.0, max_reviews_per_day: 6, max_tokens_per_day: 300_000 }
-    }
-}
-
-impl GoalSettings {
-    /// Configured goal review interval, or `None` when disabled (`<= 0` or non-finite).
-    pub fn review_interval(&self) -> Option<std::time::Duration> {
-        (self.review_every_hours.is_finite() && self.review_every_hours > 0.0)
-            .then(|| std::time::Duration::from_secs_f64(self.review_every_hours * 3600.0))
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatSettings {
@@ -356,7 +364,7 @@ pub struct PrincipalSettings {
     /// `provider/id` of NyPi's own loop, which is the fallback too; the worker's model without one.
     pub model: Option<String>,
     pub thinking: String,
-    /// Activations that may wait; past this, the newest idle-time one is dropped.
+    /// Activations that may wait; past this, the newest review (`P2`) is dropped.
     pub max_activations_queued: usize,
     /// Whether an owner's or an event's activation that ends having done nothing (no task
     /// touched, no store changed, nothing told the owner, no `conclude_activation`) is nudged
@@ -667,12 +675,10 @@ impl Default for Settings {
             tasks: TaskSettings::default(),
             tui: false,
             watchdog: Default::default(),
-            goals: Default::default(),
             reflection: Default::default(),
             memory: Default::default(),
             portrait: Default::default(),
-            dmn: Default::default(),
-            autopilot: Default::default(),
+            global_review: Default::default(),
             thinking: Default::default(),
             scorecard: Default::default(),
             hub: Default::default(),
@@ -703,6 +709,8 @@ impl Settings {
         let mut merged = serde_json::to_value(Settings::default())?;
         if let Some(mut users) = read_settings_file(&paths.settings())? {
             fold_daemon(&mut users);
+            // The user's file alone: what a project's says of the review is never read (D145).
+            fold_review(&mut users);
             merge(&mut merged, users);
         }
         let (mut ignored, mut unpinned) = (Vec::new(), Vec::new());
@@ -795,9 +803,9 @@ impl Settings {
         Ok(())
     }
 
-    /// Atomically update one top-level object section (such as `"dmn"`, `"goals"`, `"autopilot"`)
-    /// in the global settings file under the file lock, preserving sibling keys and notifying
-    /// in-process hot-reload watchers (`scheduler`, Principal `Runner`) immediately.
+    /// Atomically update one top-level object section (such as `"globalReview"`) in the global
+    /// settings file under the file lock, preserving sibling keys and notifying in-process
+    /// hot-reload watchers (the Principal's `Runner`) immediately.
     pub fn update_global_section(
         paths: &Paths,
         section: &str,

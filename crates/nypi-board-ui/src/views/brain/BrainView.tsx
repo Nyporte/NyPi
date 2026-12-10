@@ -1,6 +1,6 @@
 // Brain (`/brain`): what Lucia keeps, read-only: the Vault, Memory, the Portrait, her Self prompt
-// and Reflections, the DMN's idle passes, and Assets. The Outbox is Health's, the Specialists are
-// Settings'.
+// and Reflections, the Global Duty Review's passes, and Assets. The Outbox is Health's, the
+// Specialists are Settings'.
 import type { BrainSummary } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { useRememberedTab } from "@/lib/routes";
@@ -19,7 +19,8 @@ export function BrainView() {
     { id: "memory", label: "Memory", count: sum?.memories },
     { id: "portrait", label: "Portrait", count: sum?.portraitTraits },
     { id: "self", label: "自省", count: sum?.reflections },
-    { id: "dmn", label: "DMN" },
+    // The id is the pass log's older name, so an address saved before decision D145 still opens it.
+    { id: "dmn", label: "履职复盘", count: sum?.dmnToday },
     { id: "assets", label: "资产", count: sum?.assets },
   ];
   // Each tab keeps its own address (the note open in the Vault) for when it is opened again.

@@ -1,5 +1,5 @@
 //! Append-only JSONL logs (ledger, schedules, memory, portrait, outbox, chat's turns, the
-//! Principal's activations and decisions, the idle passes, assets): one event per line, synced
+//! Principal's activations and decisions, the review passes, assets): one event per line, synced
 //! before returning, and a fresh line when a crash left the last one partial, so one torn write
 //! never swallows the next event.
 //!
@@ -41,7 +41,7 @@ pub trait LogFold: Default + Send + 'static {
 /// Every line of a log that reads as a `T`, oldest first, as a snapshot its readers share: the
 /// list is copied only when a line arrives while someone still holds the last snapshot. For the
 /// logs whose meaning is their lines (chat's turns, the Principal's decisions and activations,
-/// the idle passes), read many times a minute by the board and the planes.
+/// the review passes), read many times a minute by the board and the planes.
 pub struct Records<T>(Arc<Vec<T>>);
 
 impl<T> Default for Records<T> {

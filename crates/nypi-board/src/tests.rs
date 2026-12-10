@@ -229,7 +229,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
         (node.state, node.status.clone())
     };
     let quiet: Topology = client.json("/api/topology").await;
-    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 71));
+    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 70));
     assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 runtimes reporting".into()));
     assert_eq!(state(&quiet, "terminal"), (NodeState::Absent, "not open".into()));
     assert_eq!(state(&quiet, "hub").0, NodeState::Absent);
@@ -982,13 +982,10 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     nypi_core::dmn::PassLog::new(home.paths.dmn_passes())
         .append(&nypi_core::dmn::Pass {
             at: home.ago(30),
-            kind: nypi_core::dmn::PassKind::Dmn,
-            why: nypi_core::dmn::Why::Idle,
-            outcome: nypi_core::dmn::Outcome::Note,
             tokens: 10,
-            cost: 0.0,
             task: Some("t-1".into()),
             note: Some(format!("Found {SECRET}")),
+            ..nypi_core::dmn::Pass::now(nypi_core::dmn::Why::Quiet, nypi_core::dmn::Outcome::Note)
         })
         .unwrap();
     nypi_core::schedule::ScheduleStore::new(home.paths.schedules())

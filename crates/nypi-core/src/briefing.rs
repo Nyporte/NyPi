@@ -43,7 +43,7 @@ const INBOX_LISTED: usize = 20;
 #[serde(rename_all = "camelCase", default)]
 pub struct BriefingItem {
     /// `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`,
-    /// `digest`, `inbox`, `budget`.
+    /// `digest`, `inbox`, `reviews` (`budget` in a pack kept before decision D145).
     pub kind: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,9 +96,24 @@ pub struct Sources<'a> {
     pub paths: &'a Paths,
     pub vault: Option<&'a nypi_vault::store::VaultStore>,
     pub valve: Option<&'a crate::valve::MemoryValve>,
-    pub dmn: &'a crate::dmn::DmnSettings,
-    pub goals: &'a crate::config::GoalSettings,
-    pub autopilot: &'a crate::autopilot::AutopilotSettings,
+}
+
+/// How many Global Duty Reviews ended today, and what the last one came to.
+fn reviews_so_far(paths: &Paths, now: DateTime<Utc>) -> String {
+    use crate::dmn::Outcome;
+    let log = crate::dmn::PassLog::new(paths.dmn_passes());
+    let (today, _) = log.today(now);
+    let passes = log.passes();
+    let Some(last) = passes.last() else { return "None yet: this is the first.".into() };
+    let at = DateTime::parse_from_rfc3339(&last.at)
+        .map(|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| last.at.clone());
+    let came_to = match last.outcome {
+        Outcome::Nothing => "found nothing to do",
+        Outcome::Note => "acted",
+        Outcome::Failed => "failed before it was through",
+    };
+    format!("{today} so far today. The last one ({at}) {came_to}.")
 }
 
 /// The pack for `trigger`. `dossiers` are a review's, in the order of its tasks.
@@ -159,7 +174,7 @@ pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: Dat
             items.extend(plans_for(sources, text, &hits, &goals));
             items.extend(notes_of(&hits, &[nypi_vault::vault::ENTITIES]));
         }
-        Trigger::Idle { why, digest } => {
+        Trigger::Idle { digest, .. } => {
             let has_clocks = ["(the urgent clock)", "(the clock of neglect)", "No open goal has"]
                 .iter()
                 .any(|mark| digest.contains(mark));
@@ -173,53 +188,13 @@ pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: Dat
                 });
             }
             items.extend(inbox(sources.paths));
-            let log = crate::dmn::PassLog::new(sources.paths.dmn_passes());
-            // Show the budget pool that governs this activation (DMN, GoalReview, or Autopilot).
-            let (title, text) = match why.as_str() {
-                "goal review" => {
-                    let (reviews, tokens) = log.today_of(crate::dmn::PassKind::GoalReview, now);
-                    (
-                        "what goal reviews have left today",
-                        format!(
-                            "{} of {} goal reviews and {} of {} tokens left today.",
-                            sources.goals.max_reviews_per_day.saturating_sub(reviews),
-                            sources.goals.max_reviews_per_day,
-                            sources.goals.max_tokens_per_day.saturating_sub(tokens),
-                            sources.goals.max_tokens_per_day
-                        ),
-                    )
-                }
-                "autopilot" => {
-                    let (passes, tokens) = log.today_of(crate::dmn::PassKind::Autopilot, now);
-                    (
-                        "what autopilot has left today",
-                        format!(
-                            "{passes} autopilot pass(es) today; {} of {} tokens left today (max {} consecutive passes).",
-                            sources.autopilot.max_tokens_per_day.saturating_sub(tokens),
-                            sources.autopilot.max_tokens_per_day,
-                            sources.autopilot.max_consecutive_passes
-                        ),
-                    )
-                }
-                _ => {
-                    let (passes, tokens) = log.today_of(crate::dmn::PassKind::Dmn, now);
-                    (
-                        "what idle time has left today",
-                        format!(
-                            "{} of {} idle passes and {} of {} tokens left today.",
-                            sources.dmn.max_passes_per_day.saturating_sub(passes),
-                            sources.dmn.max_passes_per_day,
-                            sources.dmn.daily_tokens.saturating_sub(tokens),
-                            sources.dmn.daily_tokens
-                        ),
-                    )
-                }
-            };
+            // What the reviews before this one came to (decision D145), so one that would only
+            // find the same again says so quickly.
             items.push(BriefingItem {
-                kind: "budget".into(),
-                title: title.into(),
+                kind: "reviews".into(),
+                title: "the reviews before this one".into(),
                 path: None,
-                text,
+                text: reviews_so_far(sources.paths, now),
                 links: Vec::new(),
             });
         }

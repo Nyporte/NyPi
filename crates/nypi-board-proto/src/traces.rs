@@ -58,8 +58,8 @@ pub struct TraceSummary {
     /// URL-safe; `/api/trace/<id>` and `/trace/<id>` take it as it is.
     pub id: String,
     pub title: String,
-    /// `user` (a chat turn), `schedule`, `webhook`, `dmn` (idle time), or `direct` (a task
-    /// started from a terminal, with no activation above it).
+    /// `user` (a chat turn), `schedule`, `webhook`, `dmn` (a Global Duty Review), or `direct` (a
+    /// task started from a terminal, with no activation above it).
     pub origin: String,
     /// `running`, `ok`, `error`, `waiting` (on the user or a schedule), `cancelled`.
     pub status: String,

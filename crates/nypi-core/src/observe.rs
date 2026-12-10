@@ -272,7 +272,7 @@ impl Tool for InspectSystem {
                     "view": {
                         "type": "string",
                         "enum": ["activation", "health", "economics", "traces", "config"],
-                        "description": "activation (the Principal's stack, recent activations and decisions, or one activation step by step with id), health (approvals waiting, recent alerts, interrupted, stalled, blocked, or failed tasks, notices not yet seen, idle-time budget, retries and errors), economics (tokens, cache use, cost, and chat's time to first reply, by plane and model), traces (recent requests through chat, the Principal, and the tasks, or one with id), config (the models and thinking levels in use, prompts the user changed, devices and their coding agents, schedules)"
+                        "description": "activation (the Principal's stack, recent activations and decisions, or one activation step by step with id), health (approvals waiting, recent alerts, interrupted, stalled, blocked, or failed tasks, notices not yet seen, the Global Duty Review and its reviews today, retries and errors), economics (tokens, cache use, cost, and chat's time to first reply, by plane and model), traces (recent requests through chat, the Principal, and the tasks, or one with id), config (the models and thinking levels in use, prompts the user changed, devices and their coding agents, schedules)"
                     },
                     "id": { "type": "string", "description": "An activation (a-...), a chat turn (c-...), or a task (t-...), for activation or traces" },
                     "hours": { "type": "integer", "description": "How far back health, economics, and traces look, in hours (default 24, at most 168)" }
@@ -412,8 +412,8 @@ fn event_line(event: &ActivationEvent) -> String {
     }
 }
 
-/// Approvals, alerts, tasks in trouble, unseen notices, the idle-time budget, and the audit
-/// log's counts for the window.
+/// Approvals, alerts, tasks in trouble, unseen notices, the Global Duty Review's switch and its
+/// reviews today, and the audit log's counts for the window.
 fn health(sources: &Sources, hours: i64) -> String {
     let since = chrono::Utc::now().timestamp_millis() - hours * 3_600_000;
     let mut text = format!("## Health over the last {hours} hour(s)");
@@ -472,29 +472,13 @@ fn health(sources: &Sources, hours: i64) -> String {
     let _ = write!(text, "\n\nNotices not yet seen by the user: {unseen}");
     if let Ok(settings) = crate::config::Settings::load(&sources.paths, &sources.cwd) {
         let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
-        let log = crate::dmn::PassLog::new(sources.paths.dmn_passes());
-        let now_utc = chrono::Utc::now();
-        let (dmn_passes, dmn_tokens) = log.today_of(crate::dmn::PassKind::Dmn, now_utc);
-        let (goal_reviews, goal_tokens) = log.today_of(crate::dmn::PassKind::GoalReview, now_utc);
-        let (auto_passes, auto_tokens) = log.today_of(crate::dmn::PassKind::Autopilot, now_utc);
-        let dmn = &settings.dmn;
-        let goals = &settings.goals;
-        let auto = &settings.autopilot;
+        let (reviews, tokens) = crate::dmn::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
         let _ = write!(
             text,
-            "\n\nIdle time (DMN): {} today: {dmn_passes} of {} pass(es), {dmn_tokens} of {} token(s)\
-             \nGoal reviews: every {}h, today: {goal_reviews} of {} review(s), {goal_tokens} of {} token(s)\
-             \nAutopilot: {} today: {auto_passes} pass(es), {auto_tokens} of {} token(s) (cooldown {}s, max {} consecutive)",
-            if dmn.enabled { "on" } else { "off" },
-            dmn.max_passes_per_day,
-            dmn.daily_tokens,
-            goals.review_every_hours,
-            goals.max_reviews_per_day,
-            goals.max_tokens_per_day,
-            if auto.enabled { "on" } else { "off" },
-            auto.max_tokens_per_day,
-            auto.cooldown_secs,
-            auto.max_consecutive_passes,
+            "\n\nGlobal Duty Review: {} ({}); today: {reviews} of at most {} review(s), {tokens} token(s)",
+            if settings.global_review.enabled { "on" } else { "off" },
+            crate::global_review::cadence(),
+            crate::global_review::MAX_PASSES_PER_DAY,
         );
     }
     let now = chrono::Utc::now().timestamp_millis();

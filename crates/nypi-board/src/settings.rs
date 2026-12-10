@@ -1,13 +1,15 @@
 //! The Settings page's side of the board (decision D106): what every model setting and every
-//! prompt say now, who runs the Principal (decision D137), and the actions that change them. A
-//! choice is written into `settings.json` and a prompt into `~/.nypi/prompt/<name>.md`; the hub's
-//! planes read both again at the start of their next turn, planning step, or task
-//! (`LiveSettings`, `PromptBook`), so nothing needs a restart. The board writes these as the user:
-//! it is the user's interface, and nothing the agent can call reaches either file (`Protected`).
+//! prompt say now, who runs the Principal (decision D137), the Global Duty Review's one switch
+//! (decision D145), and the actions that change them. A choice is written into `settings.json`
+//! and a prompt into `~/.nypi/prompt/<name>.md`; the hub's planes read both again at the start of
+//! their next turn, planning step, or task (`LiveSettings`, `PromptBook`), so nothing needs a
+//! restart. The board writes these as the user: it is the user's interface, and nothing the agent
+//! can call reaches either file (`Protected`).
 
+use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    ActionResult, AutopilotSetting, DmnSetting, GoalsSetting, ModelChoice, ModelSetting, PrincipalSetting,
-    PromptSetting, RunnerChoice, SettingsView,
+    ActionResult, GlobalReviewSetting, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, ReviewStanding,
+    RunnerChoice, SettingsView,
 };
 use nypi_core::config::{Paths, Settings, TaskSettings, WorkerRunner};
 use nypi_core::live_settings::{MODEL_SLOTS, value_at};
@@ -87,27 +89,46 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
         })
         .collect();
     let levels = nypi_ai::ThinkingLevel::ALL.iter().map(|level| level.as_str().to_string()).collect();
-    let dmn = DmnSetting {
-        enabled: settings.dmn.enabled,
-        idle_minutes: settings.dmn.idle_minutes,
-        min_interval_minutes: settings.dmn.min_interval_minutes(),
-        every_hours: settings.dmn.every_hours,
-        max_passes_per_day: u32::try_from(settings.dmn.max_passes_per_day).unwrap_or(u32::MAX),
-        max_tokens_per_day: settings.dmn.daily_tokens,
+    Ok(SettingsView {
+        models,
+        catalog,
+        levels,
+        prompts,
+        principal: principal(&settings),
+        global_review: global_review(paths, &settings, Utc::now()),
+    })
+}
+
+/// The Global Duty Review as the settings and its pass log say at `now` (decision D145): the
+/// switch, and what comes of it. The two clocks and the day's limit are `nypi-core`'s own
+/// (`global_review`), read here and never set.
+pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> GlobalReviewSetting {
+    use nypi_core::global_review::{PERIODIC, QUIET, capped};
+    let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
+    let enabled = settings.global_review.enabled;
+    let standing = if !enabled {
+        ReviewStanding::Off
+    } else if settings.chat.model.is_none() {
+        // The clocks are the Principal's, and there is none without chat in front.
+        ReviewStanding::NoPrincipal
+    } else if capped(&log, now).is_some() {
+        ReviewStanding::Capped
+    } else {
+        ReviewStanding::Running
     };
-    let goals = GoalsSetting {
-        review_every_hours: settings.goals.review_every_hours,
-        max_reviews_per_day: u32::try_from(settings.goals.max_reviews_per_day).unwrap_or(u32::MAX),
-        max_tokens_per_day: settings.goals.max_tokens_per_day,
-    };
-    let autopilot = AutopilotSetting {
-        enabled: settings.autopilot.enabled,
-        cooldown_secs: settings.autopilot.cooldown_secs,
-        max_consecutive_passes: settings.autopilot.max_consecutive_passes,
-        max_consecutive_noops: settings.autopilot.max_consecutive_noops,
-        max_tokens_per_day: settings.autopilot.max_tokens_per_day,
-    };
-    Ok(SettingsView { models, catalog, levels, prompts, principal: principal(&settings), dmn, goals, autopilot })
+    let passes = log.passes();
+    let last = passes.last();
+    GlobalReviewSetting {
+        enabled,
+        standing,
+        quiet_minutes: (QUIET.as_secs() / 60) as u32,
+        periodic_minutes: (PERIODIC.as_secs() / 60) as u32,
+        reviews_today: u32::try_from(log.today(now).0).unwrap_or(u32::MAX),
+        last_at: last.map(|pass| pass.at.clone()),
+        last_outcome: last
+            .and_then(|pass| serde_json::to_value(pass.outcome).ok())
+            .and_then(|outcome| outcome.as_str().map(str::to_string)),
+    }
 }
 
 /// Why the settings do not let the coding agent `name` run; None when they do.
@@ -259,7 +280,8 @@ pub fn set_principal_fallback(paths: &Paths, enabled: bool) -> ActionResult {
 }
 
 /// Atomically save a validated top-level settings section after verifying `settings.json` reads
-/// cleanly (decision D135). Fires `notify_settings_changed` so hub loops hot-reload immediately.
+/// cleanly (decision D135). Fires `notify_settings_changed`, so what waits on the settings in
+/// this process (the Principal's review clocks) follows at once.
 fn save_section(
     paths: &Paths,
     section: &str,
@@ -275,104 +297,21 @@ fn save_section(
     }
 }
 
-/// Update DMN idle-pass settings (`dmn`, decision D142). Preserves untouched keys like `dmn.model`,
-/// writes canonical `minGapHours` and `dailyTokens`, and removes legacy alias keys to avoid drift.
-pub fn set_dmn(paths: &Paths, dmn: DmnSetting) -> ActionResult {
-    if !(1..=10_080).contains(&dmn.idle_minutes) {
-        return refused("DMN idle threshold must be between 1 and 10080 minutes.");
-    }
-    if !(1..=10_080).contains(&dmn.min_interval_minutes) {
-        return refused("DMN minimum interval must be between 1 and 10080 minutes.");
-    }
-    if !dmn.every_hours.is_finite() || !(0.0..=720.0).contains(&dmn.every_hours) {
-        return refused("DMN fallback interval must be between 0 and 720 hours.");
-    }
-    if !(1..=500).contains(&dmn.max_passes_per_day) {
-        return refused("DMN max passes per day must be between 1 and 500.");
-    }
-    if !(1_000..=100_000_000).contains(&dmn.max_tokens_per_day) {
-        return refused("DMN daily token budget must be between 1,000 and 100,000,000.");
-    }
-    // Round to 4 decimals so common minute values (30 -> 0.5, 45 -> 0.75, 120 -> 2.0) stay tidy.
-    let min_gap_hours = ((dmn.min_interval_minutes as f64 / 60.0) * 10_000.0).round() / 10_000.0;
-    let message = if dmn.enabled {
-        "DMN settings saved and active from the next scheduler check."
+/// Turn the Global Duty Review on or off (`globalReview.enabled`, decision D145), the one thing
+/// there is to set of it. What the user says here is explicit, so it stands over whatever an
+/// older file still says under `dmn`, `autopilot`, or `goals.reviewEveryHours`, which are left as
+/// they are. The Principal follows it at once: turned on, its clocks run from that moment.
+pub fn set_global_review(paths: &Paths, enabled: bool) -> ActionResult {
+    let message = if enabled {
+        "Global Duty Review is on: ten minutes after work goes quiet, and every hour while it goes on."
     } else {
-        "DMN turned off and saved."
+        "Global Duty Review is off. `nypi dmn run` still runs one when you ask."
     };
     save_section(
         paths,
-        "dmn",
+        "globalReview",
         |map| {
-            map.insert("enabled".into(), serde_json::json!(dmn.enabled));
-            map.insert("idleMinutes".into(), serde_json::json!(dmn.idle_minutes));
-            map.insert("minGapHours".into(), serde_json::json!(min_gap_hours));
-            map.insert("everyHours".into(), serde_json::json!(dmn.every_hours));
-            map.insert("maxPassesPerDay".into(), serde_json::json!(dmn.max_passes_per_day));
-            map.insert("dailyTokens".into(), serde_json::json!(dmn.max_tokens_per_day));
-            map.remove("minIntervalMinutes");
-            map.remove("maxTokensPerDay");
-        },
-        message,
-    )
-}
-
-/// Update periodic GoalReview cadence and independent daily budget (`goals`, decision D142).
-pub fn set_goals(paths: &Paths, goals: GoalsSetting) -> ActionResult {
-    if !goals.review_every_hours.is_finite() || !(0.0..=720.0).contains(&goals.review_every_hours) {
-        return refused("Goal review interval must be between 0 and 720 hours.");
-    }
-    if !(1..=500).contains(&goals.max_reviews_per_day) {
-        return refused("Max goal reviews per day must be between 1 and 500.");
-    }
-    if !(1_000..=100_000_000).contains(&goals.max_tokens_per_day) {
-        return refused("Goal review daily token budget must be between 1,000 and 100,000,000.");
-    }
-    let message = if goals.review_every_hours > 0.0 {
-        "Goal review schedule and budget saved; active immediately."
-    } else {
-        "Periodic goal reviews disabled and budget saved."
-    };
-    save_section(
-        paths,
-        "goals",
-        |map| {
-            map.insert("reviewEveryHours".into(), serde_json::json!(goals.review_every_hours));
-            map.insert("maxReviewsPerDay".into(), serde_json::json!(goals.max_reviews_per_day));
-            map.insert("maxTokensPerDay".into(), serde_json::json!(goals.max_tokens_per_day));
-        },
-        message,
-    )
-}
-
-/// Update Autopilot continuous progression settings (`autopilot`, decision D142).
-pub fn set_autopilot(paths: &Paths, autopilot: AutopilotSetting) -> ActionResult {
-    if !(5..=86_400).contains(&autopilot.cooldown_secs) {
-        return refused("Autopilot cooldown must be between 5 and 86400 seconds.");
-    }
-    if !(1..=200).contains(&autopilot.max_consecutive_passes) {
-        return refused("Autopilot max consecutive passes must be between 1 and 200.");
-    }
-    if !(1..=50).contains(&autopilot.max_consecutive_noops) {
-        return refused("Autopilot no-op circuit breaker threshold must be between 1 and 50.");
-    }
-    if !(1_000..=100_000_000).contains(&autopilot.max_tokens_per_day) {
-        return refused("Autopilot daily token budget must be between 1,000 and 100,000,000.");
-    }
-    let message = if autopilot.enabled {
-        "Autopilot saved and active immediately."
-    } else {
-        "Autopilot turned off; any pending cooldown is cancelled."
-    };
-    save_section(
-        paths,
-        "autopilot",
-        |map| {
-            map.insert("enabled".into(), serde_json::json!(autopilot.enabled));
-            map.insert("cooldownSecs".into(), serde_json::json!(autopilot.cooldown_secs));
-            map.insert("maxConsecutivePasses".into(), serde_json::json!(autopilot.max_consecutive_passes));
-            map.insert("maxConsecutiveNoops".into(), serde_json::json!(autopilot.max_consecutive_noops));
-            map.insert("maxTokensPerDay".into(), serde_json::json!(autopilot.max_tokens_per_day));
+            map.insert("enabled".into(), serde_json::json!(enabled));
         },
         message,
     )
@@ -597,79 +536,146 @@ mod tests {
         assert!(!view(&paths).unwrap().prompts.iter().any(|prompt| prompt.edited));
     }
 
-    /// Decision D142: DMN, Goals, and Autopilot settings round-trip through the board API,
-    /// validate bounds, preserve untouched sibling keys (like `dmn.model`), refuse broken files,
-    /// and hot-reload through `LiveSettings` with zero restart.
+    fn pass(at: DateTime<Utc>, outcome: nypi_core::dmn::Outcome) -> nypi_core::dmn::Pass {
+        nypi_core::dmn::Pass {
+            at: at.to_rfc3339(),
+            tokens: 1_000,
+            ..nypi_core::dmn::Pass::now(nypi_core::dmn::Why::Quiet, outcome)
+        }
+    }
+
+    /// Decision D145: the review is on unless the user turned it off, there is one thing to set
+    /// of it, and what is set is followed without a restart.
     #[test]
-    fn dmn_goals_and_autopilot_settings_round_trip_validate_and_hot_reload() {
+    fn the_global_review_is_on_by_default_and_its_one_switch_is_followed_at_once() {
         let (_dir, paths) = home();
-        std::fs::write(
-            paths.settings(),
-            r#"{ "entry": "nypi.example.com:443", "dmn": { "model": "anthropic/claude-haiku" } }"#,
-        )
-        .unwrap();
         let initial = load(&paths).unwrap();
         let live = nypi_core::live_settings::LiveSettings::new(&paths, &paths.home, &initial);
+        let shown = || view(&paths).unwrap().global_review;
 
-        let before = view(&paths).unwrap();
-        assert!(!before.dmn.enabled);
-        assert_eq!(before.dmn.min_interval_minutes, 120);
-        assert_eq!(before.goals.review_every_hours, 0.0);
-        assert_eq!(before.goals.max_reviews_per_day, 6);
-        assert!(!before.autopilot.enabled);
-        assert_eq!(before.autopilot.cooldown_secs, 60);
+        let fresh = shown();
+        assert!(fresh.enabled, "a file that says nothing of it");
+        assert_eq!((fresh.quiet_minutes, fresh.periodic_minutes), (10, 60));
+        assert_eq!((fresh.reviews_today, fresh.last_at.as_deref(), fresh.last_outcome.as_deref()), (0, None, None));
+        assert_eq!(fresh.standing, ReviewStanding::NoPrincipal, "no chat model, so no Principal to review");
 
-        // Invalid inputs are refused and leave the file untouched.
-        let bytes = std::fs::read(paths.settings()).unwrap();
-        assert!(!set_dmn(&paths, DmnSetting { idle_minutes: 0, ..before.dmn.clone() }).ok);
-        assert!(!set_dmn(&paths, DmnSetting { max_tokens_per_day: 500, ..before.dmn.clone() }).ok);
-        assert!(!set_goals(&paths, GoalsSetting { review_every_hours: -1.0, ..before.goals.clone() }).ok);
-        assert!(!set_goals(&paths, GoalsSetting { max_reviews_per_day: 0, ..before.goals.clone() }).ok);
-        assert!(!set_autopilot(&paths, AutopilotSetting { cooldown_secs: 2, ..before.autopilot.clone() }).ok);
-        assert!(!set_autopilot(&paths, AutopilotSetting { max_consecutive_noops: 0, ..before.autopilot.clone() }).ok);
-        assert_eq!(std::fs::read(paths.settings()).unwrap(), bytes);
+        // Whoever waits on the settings in this process is told the moment the switch is saved.
+        let changed = nypi_core::shared::settings_changed(&paths.home);
+        let told = changed.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        let off = set_global_review(&paths, false);
+        assert!(off.ok && off.message.contains("off"), "{off:?}");
+        assert!(
+            futures::FutureExt::now_or_never(told.as_mut()).is_some(),
+            "the save wakes what follows the settings (the Principal's review clocks)"
+        );
+        assert_eq!((shown().enabled, shown().standing), (false, ReviewStanding::Off));
+        assert!(!live.settings().global_review.enabled, "read again with no restart");
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();
+        assert_eq!(file["globalReview"], serde_json::json!({ "enabled": false }));
+        assert_eq!(file["entry"], "nypi.example.com:443", "the rest of the file is left as it was");
 
-        // Valid updates persist cleanly and are immediately visible through LiveSettings & view().
-        let next_dmn = DmnSetting {
-            enabled: true,
-            idle_minutes: 20,
-            min_interval_minutes: 45,
-            every_hours: 8.0,
-            max_passes_per_day: 10,
-            max_tokens_per_day: 400_000,
-        };
-        assert!(set_dmn(&paths, next_dmn.clone()).ok);
-        let next_goals = GoalsSetting { review_every_hours: 3.0, max_reviews_per_day: 8, max_tokens_per_day: 350_000 };
-        assert!(set_goals(&paths, next_goals.clone()).ok);
-        let next_auto = AutopilotSetting {
-            enabled: true,
-            cooldown_secs: 45,
-            max_consecutive_passes: 6,
-            max_consecutive_noops: 3,
-            max_tokens_per_day: 600_000,
-        };
-        assert!(set_autopilot(&paths, next_auto.clone()).ok);
+        let on = set_global_review(&paths, true);
+        assert!(on.ok && on.message.contains("ten minutes"), "{on:?}");
+        assert!(shown().enabled && live.settings().global_review.enabled);
 
-        let after = view(&paths).unwrap();
-        assert_eq!(after.dmn, next_dmn);
-        assert_eq!(after.goals, next_goals);
-        assert_eq!(after.autopilot, next_auto);
-
-        let reloaded = live.settings();
-        assert!(reloaded.dmn.enabled);
-        assert_eq!(reloaded.dmn.model.as_deref(), Some("anthropic/claude-haiku"), "untouched sibling preserved");
-        assert_eq!(reloaded.dmn.min_interval_minutes(), 45);
-        assert_eq!(reloaded.goals.review_every_hours, 3.0);
-        assert_eq!(reloaded.goals.max_reviews_per_day, 8);
-        assert!(reloaded.autopilot.enabled);
-        assert_eq!(reloaded.autopilot.cooldown_secs, 45);
-        assert_eq!(reloaded.autopilot.max_tokens_per_day, 600_000);
-
-        // Broken settings.json is never overwritten (D135).
+        // A file that cannot be read is never written over (decision D135).
         std::fs::write(paths.settings(), "{ broken").unwrap();
-        assert!(!set_dmn(&paths, next_dmn).ok);
-        assert!(!set_goals(&paths, next_goals).ok);
-        assert!(!set_autopilot(&paths, next_auto).ok);
+        assert!(!set_global_review(&paths, false).ok);
         assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), "{ broken");
+    }
+
+    /// What an older file says of the three engines is read as one switch, the board's switch
+    /// stands over it, and the old keys are left where they are.
+    #[test]
+    fn an_older_files_engines_are_one_switch_and_the_boards_answer_stands_over_them() {
+        let (_dir, paths) = home();
+        let old = r#"{
+            "dmn": { "enabled": false, "model": "provider/model-a", "idleMinutes": 30 },
+            "autopilot": { "enabled": false, "cooldownSecs": 60 },
+            "goals": { "reviewEveryHours": 0 }
+        }"#;
+        std::fs::write(paths.settings(), old).unwrap();
+        let initial = load(&paths).unwrap();
+        let live = nypi_core::live_settings::LiveSettings::new(&paths, &paths.home, &initial);
+        assert!(!view(&paths).unwrap().global_review.enabled, "the user had turned the engines off");
+
+        assert!(set_global_review(&paths, true).ok);
+        assert!(view(&paths).unwrap().global_review.enabled);
+        let now = live.settings();
+        assert!(now.global_review.enabled);
+        assert_eq!(now.global_review.model.as_deref(), Some("provider/model-a"), "the old model is still read");
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();
+        assert_eq!(file["dmn"]["enabled"], false, "nothing of the old sections is rewritten");
+        assert_eq!(file["autopilot"]["cooldownSecs"], 60);
+
+        // An older engine that was on means on, and a file with none of them does too.
+        for text in [
+            r#"{ "autopilot": { "enabled": true }, "dmn": { "enabled": false } }"#,
+            r#"{ "goals": { "reviewEveryHours": 4 } }"#,
+            r#"{ "dmn": { "idleMinutes": 45 } }"#,
+            "{}",
+        ] {
+            std::fs::write(paths.settings(), text).unwrap();
+            assert!(view(&paths).unwrap().global_review.enabled, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_review_says_what_comes_of_the_switch_and_counts_every_pass_of_the_day() {
+        use nypi_core::dmn::{Outcome, PassLog};
+        let (_dir, paths) = home();
+        std::fs::write(paths.settings(), r#"{ "chat": { "model": "provider/model-a" } }"#).unwrap();
+        let settings = load(&paths).unwrap();
+        // Noon of the local day, so the passes written around it are all of today.
+        let now = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .and_then(|noon| noon.and_local_timezone(chrono::Local).single())
+            .map(|noon| noon.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let minutes = chrono::Duration::minutes;
+        assert_eq!(global_review(&paths, &settings, now).standing, ReviewStanding::Running);
+
+        let log = PassLog::new(paths.dmn_passes());
+        // Lines of every age count: one from before D142 (no kind), one of each D142 engine.
+        let older = now - minutes(90);
+        std::fs::create_dir_all(paths.dmn_passes().parent().unwrap()).unwrap();
+        let lines = [
+            format!(r#"{{"at":"{}","why":"idle","outcome":"nothing","tokens":10,"cost":0.0}}"#, older.to_rfc3339()),
+            format!(
+                r#"{{"at":"{}","kind":"goalReview","why":"goalReview","outcome":"note","tokens":10,"cost":0.0}}"#,
+                older.to_rfc3339()
+            ),
+            format!(
+                r#"{{"at":"{}","kind":"autopilot","why":"autopilot","outcome":"nothing","tokens":10,"cost":0.0}}"#,
+                older.to_rfc3339()
+            ),
+        ];
+        std::fs::write(paths.dmn_passes(), format!("{}\n", lines.join("\n"))).unwrap();
+        log.append(&pass(now - minutes(20), Outcome::Note)).unwrap();
+        log.append(&pass(now - minutes(5), Outcome::Failed)).unwrap();
+        let shown = global_review(&paths, &settings, now);
+        assert_eq!(shown.reviews_today, 5);
+        assert_eq!(shown.last_at.as_deref(), Some((now - minutes(5)).to_rfc3339().as_str()));
+        assert_eq!(shown.last_outcome.as_deref(), Some("failed"));
+        assert_eq!(shown.standing, ReviewStanding::Running);
+
+        // The day's limit is code's: once it is reached the clocks rest until tomorrow.
+        for _ in 0..nypi_core::global_review::MAX_PASSES_PER_DAY {
+            log.append(&pass(now - minutes(1), Outcome::Nothing)).unwrap();
+        }
+        assert_eq!(global_review(&paths, &settings, now).standing, ReviewStanding::Capped);
+        let mut off = settings.clone();
+        off.global_review.enabled = false;
+        assert_eq!(global_review(&paths, &off, now).standing, ReviewStanding::Off, "off comes first");
+    }
+
+    /// A project's file never sets the switch (`USER_ONLY_SETTINGS`): only the user's own does.
+    #[test]
+    fn only_the_users_own_file_sets_the_switch() {
+        assert!(nypi_core::config::USER_ONLY_SETTINGS.contains(&"globalReview"));
+        assert!(!nypi_core::config::PROJECT_SETTINGS.contains(&"globalReview"));
     }
 }

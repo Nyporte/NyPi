@@ -456,7 +456,7 @@ pub struct ActivationRow {
 pub struct ActivationDetail {
     pub row: ActivationRow,
     /// What woke it, as indented JSON: chat's hand-over, the settled task, the material, the
-    /// schedule, or the digest of idle time.
+    /// schedule, or the state digest of a Global Duty Review.
     pub trigger: String,
     pub started: Option<String>,
     pub steps: Vec<ActivationStep>,
@@ -478,7 +478,7 @@ pub struct BriefingView {
 #[serde(rename_all = "camelCase", default)]
 pub struct BriefingItemView {
     /// `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`,
-    /// `digest`, `inbox`, `budget`.
+    /// `digest`, `inbox`, `reviews`.
     pub kind: String,
     pub title: String,
     pub path: Option<String>,

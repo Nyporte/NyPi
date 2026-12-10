@@ -23,11 +23,13 @@ pub(crate) enum Behavior {
     FollowUp,
 }
 
-/// A prompt that is not the user's own words: a fired schedule, a goal review, a module's
-/// (`"source"` on a `prompt` command). It runs as a task of its own, named for where it came
-/// from, after whatever is running.
+/// A prompt that is not the user's own words: a fired schedule, a review asked for by hand, a
+/// module's (`"source"` on a `prompt` command). It runs as a task of its own, named for where it
+/// came from, after whatever is running, unless it is the Principal's to decide.
 #[derive(Debug)]
 pub(crate) struct Sourced {
+    /// Its words. Only a Global Duty Review may come without any (decision D145): the review has
+    /// instructions of its own, and what is handed in follows them.
     pub(crate) text: String,
     pub(crate) source: nypi_core::pulse::PulseSource,
     /// The task's origin in the ledger (`timer`, `goals`), when it differs from the front end's.
@@ -38,8 +40,6 @@ pub(crate) struct Sourced {
     pub(crate) focus: Option<Focus>,
     /// The vault note material handed in was saved as (`"note"`, the inbound webhook's).
     pub(crate) note: Option<String>,
-    /// Why an idle pass is due (`"why"`).
-    pub(crate) why: Option<nypi_core::dmn::Why>,
 }
 
 impl Sourced {
@@ -51,18 +51,18 @@ impl Sourced {
             return Err("a sourced prompt cannot claim to be the user's".into());
         }
         let text = command["message"].as_str().unwrap_or_default().to_string();
-        if text.trim().is_empty() {
+        let origin = command["origin"].as_str().map(str::to_string);
+        if text.trim().is_empty() && !nypi_core::principal::handed::asks_review(origin.as_deref()) {
             return Err("message is required".into());
         }
         let cause = command["cause"].as_str().map(|id| nypi_core::pulse::PulseId(id.to_string()));
         Ok(Sourced {
             text,
             source,
-            origin: command["origin"].as_str().map(str::to_string),
+            origin,
             cause,
             focus: focus_of(command),
             note: command["note"].as_str().map(str::to_string),
-            why: serde_json::from_value(command["why"].clone()).ok(),
         })
     }
 }
@@ -79,7 +79,7 @@ pub(crate) enum HubCommand {
         /// does not read. The shell checks each against the vault before anything is said.
         attachments: Result<Vec<nypi_core::attachments::UserAttachment>, String>,
     },
-    /// A prompt that is not the owner's words (`"source"`): a fired schedule, a goal review.
+    /// A prompt that is not the owner's words (`"source"`): a fired schedule, a review asked for.
     Sourced(Result<Sourced, String>),
     Steer(String),
     FollowUp(String),
@@ -572,6 +572,16 @@ mod tests {
         let forged =
             parse(&json!({ "type": "prompt", "message": "x", "source": { "type": "userInput", "channel": "cli" } }));
         assert!(matches!(forged, HubCommand::Sourced(Err(why)) if why.contains("cannot claim")));
+        // Only a Global Duty Review asked for by hand may come without words (decision D145).
+        let review =
+            |origin: &str| json!({ "type": "prompt", "message": "", "source": { "type": "dmn" }, "origin": origin });
+        for origin in ["dmn", "goals"] {
+            assert!(
+                matches!(parse(&review(origin)), HubCommand::Sourced(Ok(sourced)) if sourced.text.is_empty()),
+                "{origin}"
+            );
+        }
+        assert!(matches!(parse(&review("timer")), HubCommand::Sourced(Err(why)) if why == "message is required"));
         let answer = parse(&json!({ "type": "approval_response", "id": "a1b2", "approved": true }));
         assert!(matches!(answer, HubCommand::Answer { id, approved: true, reason: None } if id == "a1b2"));
         assert!(matches!(

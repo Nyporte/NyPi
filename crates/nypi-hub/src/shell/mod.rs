@@ -20,6 +20,7 @@ use nypi_core::attachments::UserAttachment;
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, Approval, ApprovalRequest};
 use nypi_core::place::Focus;
+use nypi_core::principal::handed;
 use nypi_core::pulse::{PulseBus, PulseKind, PulsePayload, PulseSource, Subscription};
 use nypi_core::runtime::{Runtime, RuntimeEvent};
 use nypi_core::session::BashExecution;
@@ -380,6 +381,13 @@ impl Shell {
                 };
                 self.records.respond_in(&id, "prompt", woken, trace);
             }
+            // A Global Duty Review is the Principal's alone (decision D145): where there is none,
+            // whoever asks runs it itself, and it never runs here as a task of the words handed in.
+            HubCommand::Sourced(Ok(sourced)) if handed::asks_review(sourced.origin.as_deref()) => self.records.error(
+                &id,
+                "prompt",
+                "no Principal is here to review: this conversation has no chat in front",
+            ),
             // Not the user's words: it waits its turn and never steers their run.
             HubCommand::Sourced(Ok(sourced)) if planes.working() => {
                 self.later.push_back(sourced);
@@ -702,6 +710,57 @@ mod tests {
         assert_eq!((output("13"), output("14")), ("Nothing is running.".into(), "Nothing is running.".into()));
         assert_eq!((output("15"), output("17")), ("Idle.".into(), "Started a new session.".into()));
         assert!(output("16").contains("/detach"));
+    }
+
+    /// A Global Duty Review asked for by hand is the Principal's alone (decision D145): behind
+    /// the three planes it is taken as an activation, needing no words; behind the worker alone it
+    /// is refused, with words or without, so whoever asks runs it itself and nothing handed in
+    /// runs as a task.
+    #[tokio::test]
+    async fn a_review_is_taken_only_where_a_principal_is() {
+        use nypi_ai::providers::faux::FauxResponse;
+        let review = |id: u64, origin: &str, message: &str| {
+            let source = json!({ "type": "dmn" });
+            json!({ "id": id, "type": "prompt", "message": message, "source": source, "origin": origin }).to_string()
+        };
+        for three in [false, true] {
+            let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let faux = FauxProvider::new(vec![]);
+            let runtime = runtime(home.path(), work.path(), &faux);
+            let (commands, input) = mpsc::unbounded_channel();
+            let (out, records) = wire();
+            match three {
+                false => {
+                    let server = tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new()));
+                    commands.send(review(1, "dmn", "")).unwrap();
+                    commands.send(review(2, "goals", "Take the goals first.")).unwrap();
+                    let answered = answers(records, 2).await;
+                    for id in ["1", "2"] {
+                        let refused = answered[id]["error"].as_str().unwrap_or_default();
+                        assert!(refused.starts_with("no Principal is here to review"), "{}", answered[id]);
+                    }
+                    drop(commands);
+                    server.await.unwrap();
+                    assert!(faux.requests().is_empty(), "nothing ran as a task");
+                }
+                true => {
+                    let principal = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
+                    let options = ChatOptions {
+                        stream_fn: Some(faux.stream_fn()),
+                        principal_stream_fn: Some(principal.stream_fn()),
+                        ..Default::default()
+                    };
+                    let server = tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options));
+                    commands.send(review(1, "dmn", "")).unwrap();
+                    let answered = answers(records, 1).await;
+                    assert_eq!(answered["1"]["success"], true, "{}", answered["1"]);
+                    assert_eq!(answered["1"]["data"]["disposition"], "activation");
+                    drop(commands);
+                    server.await.unwrap();
+                    assert!(faux.requests().is_empty(), "the worker is not asked to review");
+                }
+            }
+        }
     }
 
     /// What the user attaches goes with their words, only from the vault's attachments, checked

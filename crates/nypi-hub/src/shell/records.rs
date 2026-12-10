@@ -29,7 +29,7 @@ pub(crate) fn sourced_record(sourced: &Sourced) -> HubRecord {
 pub(crate) fn settled(result: &Result<RunOutcome, String>) -> Settled {
     match result {
         Ok(outcome) => Settled {
-            // What the run cost, for whoever accounts for it (an idle pass has a daily budget).
+            // What the run cost, for whoever accounts for it.
             usage: Some(usage_of(outcome)),
             aborted: outcome.final_stop == Some(StopReason::Aborted),
             status: Some(Status {

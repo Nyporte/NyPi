@@ -38,7 +38,7 @@ pub enum SlotId {
     Work,
     Reflection,
     Portrait,
-    /// The idle passes (the DMN).
+    /// A Global Duty Review run by hand where no Principal is (`globalReview.model`).
     Idle,
     /// The observer of a long run (Thinking).
     Observer,
@@ -150,10 +150,10 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
     },
     ModelSlot {
         id: SlotId::Idle,
-        key: "dmn.model",
+        key: "globalReview.model",
         thinking: None,
-        title: "Idle time",
-        about: "Looks over goals and notes when nobody asked anything.",
+        title: "Review by hand",
+        about: "A Global Duty Review you start yourself with no chat model in front. With one, reviews run on Planning.",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -249,7 +249,7 @@ impl LiveSettings {
     }
 
     /// The settings as the files say them now, read again only when a file changed: for what a
-    /// plane decides by a setting that is no model's (the idle passes' budget).
+    /// plane decides by a setting that is no model's (the Global Duty Review's switch).
     pub fn settings(&self) -> Settings {
         self.refresh().latest.clone()
     }
@@ -373,7 +373,7 @@ pub fn model_setting(settings: &mut Settings, slot: SlotId) -> &mut Option<Strin
         SlotId::Work => &mut settings.default_model,
         SlotId::Reflection => &mut settings.reflection.model,
         SlotId::Portrait => &mut settings.portrait.model,
-        SlotId::Idle => &mut settings.dmn.model,
+        SlotId::Idle => &mut settings.global_review.model,
         SlotId::Observer => &mut settings.thinking.model,
         SlotId::Guardian => &mut settings.approval.guardian.model,
     }

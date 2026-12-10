@@ -279,14 +279,7 @@ export function SettingsView() {
                 ))}
               </div>
             </section>
-            <AutonomySection
-              className="mt-12"
-              dmn={data.dmn}
-              goals={data.goals}
-              autopilot={data.autopilot}
-              reload={reload}
-              onDirty={onDirty}
-            />
+            <AutonomySection className="mt-12" review={data.globalReview} reload={reload} />
             <Specialists className="mt-12" />
             <section className="mt-12">
               <SectionTitle aside={dirty.size > 0 ? <span className="text-warn">{dirty.size} 个未保存</span> : null}>提示词</SectionTitle>

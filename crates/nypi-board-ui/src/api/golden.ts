@@ -128,33 +128,8 @@ export const golden = {
       "name": "chat"
     },
     {
-      "action": "setDmn",
-      "dmn": {
-        "enabled": true,
-        "everyHours": 12.0,
-        "idleMinutes": 30,
-        "maxPassesPerDay": 6,
-        "maxTokensPerDay": 300000,
-        "minIntervalMinutes": 120
-      }
-    },
-    {
-      "action": "setGoals",
-      "goals": {
-        "maxReviewsPerDay": 6,
-        "maxTokensPerDay": 300000,
-        "reviewEveryHours": 4.0
-      }
-    },
-    {
-      "action": "setAutopilot",
-      "autopilot": {
-        "cooldownSecs": 60,
-        "enabled": true,
-        "maxConsecutiveNoops": 2,
-        "maxConsecutivePasses": 8,
-        "maxTokensPerDay": 500000
-      }
+      "action": "setGlobalReview",
+      "enabled": false
     }
   ] satisfies wire.Action[],
   ActionResult: [
@@ -1175,15 +1150,14 @@ export const golden = {
     "activation",
     "task"
   ] satisfies wire.OriginKind[],
+  ReviewStanding: [
+    "off",
+    "running",
+    "noPrincipal",
+    "capped"
+  ] satisfies wire.ReviewStanding[],
   SettingsView: [
     {
-      "autopilot": {
-        "cooldownSecs": 60,
-        "enabled": false,
-        "maxConsecutiveNoops": 2,
-        "maxConsecutivePasses": 8,
-        "maxTokensPerDay": 500000
-      },
       "catalog": [
         {
           "contextWindow": 200000,
@@ -1194,18 +1168,14 @@ export const golden = {
           "reference": "provider/model-a"
         }
       ],
-      "dmn": {
+      "globalReview": {
         "enabled": true,
-        "everyHours": 12.0,
-        "idleMinutes": 30,
-        "maxPassesPerDay": 6,
-        "maxTokensPerDay": 300000,
-        "minIntervalMinutes": 120
-      },
-      "goals": {
-        "maxReviewsPerDay": 6,
-        "maxTokensPerDay": 300000,
-        "reviewEveryHours": 4.0
+        "lastAt": "2026-11-30T09:20:00Z",
+        "lastOutcome": "note",
+        "periodicMinutes": 60,
+        "quietMinutes": 10,
+        "reviewsToday": 3,
+        "standing": "running"
       },
       "levels": [
         "off",
@@ -1281,26 +1251,13 @@ export const golden = {
       ]
     },
     {
-      "autopilot": {
-        "cooldownSecs": 60,
-        "enabled": false,
-        "maxConsecutiveNoops": 2,
-        "maxConsecutivePasses": 8,
-        "maxTokensPerDay": 500000
-      },
       "catalog": [],
-      "dmn": {
+      "globalReview": {
         "enabled": false,
-        "everyHours": 12.0,
-        "idleMinutes": 30,
-        "maxPassesPerDay": 6,
-        "maxTokensPerDay": 300000,
-        "minIntervalMinutes": 120
-      },
-      "goals": {
-        "maxReviewsPerDay": 6,
-        "maxTokensPerDay": 300000,
-        "reviewEveryHours": 0.0
+        "periodicMinutes": 60,
+        "quietMinutes": 10,
+        "reviewsToday": 0,
+        "standing": "off"
       },
       "levels": [],
       "models": [],

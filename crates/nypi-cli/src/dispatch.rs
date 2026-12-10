@@ -320,21 +320,9 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Some(task) = resume {
         return print_mode(&mut runtime, Job::Resume(task.id), cli.json).await;
     }
-    if let Some(Command::Dmn { action: Some(DmnCommand::Run { why }) }) = &cli.command {
-        let why = match why.as_str() {
-            "idle" => nypi_core::dmn::Why::Idle,
-            "interval" => nypi_core::dmn::Why::Interval,
-            _ => nypi_core::dmn::Why::Manual,
-        };
-        return dmn::run(runtime, why, cli.json).await;
-    }
-    if matches!(cli.command, Some(Command::Goals { action: Some(GoalsCommand::Review) })) {
-        runtime.set_channel("goals");
-        // A review usually runs from cron or launchd; its result always goes out.
-        runtime.settings.notify.after_seconds = 0;
-        let text = nypi_core::prompt_book::PromptBook::new(&runtime.paths).get("goal-review");
-        let job = Job::Sourced { text, source: nypi_core::pulse::PulseSource::module("goals"), cause: None };
-        return print_mode(&mut runtime, job, cli.json).await;
+    // No Principal took it (no hub, no chat in front, or `--standalone`): the review runs here.
+    if let Some(review) = review_asked(&cli) {
+        return dmn::run(runtime, review, cli.json).await;
     }
     if matches!(cli.command, Some(Command::Rpc)) {
         rpc::run(runtime).await?;
@@ -431,22 +419,28 @@ fn needs_own_runtime(cli: &Cli, settings: &nypi_core::config::Settings) -> Optio
     }
 }
 
+/// The Global Duty Review this invocation asks for by hand, when it does (decision D145):
+/// `nypi dmn run`, or `nypi goals review` for the goals first. `--why` is from before the hub's
+/// own clocks; what a person or cron starts is always a review asked for by hand.
+fn review_asked(cli: &Cli) -> Option<dmn::Review> {
+    match &cli.command {
+        Some(Command::Dmn { action: Some(DmnCommand::Run { why: _ }) }) => Some(dmn::Review::Whole),
+        Some(Command::Goals { action: Some(GoalsCommand::Review) }) => Some(dmn::Review::GoalsFirst),
+        _ => None,
+    }
+}
+
 /// Do this invocation's work through the running daemon. None when it has to run here.
 async fn through_the_daemon(
     cli: &Cli,
     paths: &Paths,
     resume: Option<&nypi_core::ledger::TaskRecord>,
 ) -> anyhow::Result<Option<i32>> {
+    // A Global Duty Review asked for by hand is the Principal's where there is one (decision D145).
+    if let Some(review) = review_asked(cli) {
+        return dmn::asked(paths, review).await;
+    }
     match &cli.command {
-        Some(Command::Goals { action: Some(GoalsCommand::Review) }) => {
-            let source = serde_json::to_value(nypi_core::pulse::PulseSource::module("goals"))?;
-            let review = nypi_core::prompt_book::PromptBook::new(paths).get("goal-review");
-            let taken = client::deliver(paths, None, &review, &source, "goals").await?;
-            if taken {
-                println!("The goal review was handed to the hub; its result reaches you as a notice.");
-            }
-            Ok(taken.then_some(0))
-        }
         // A thread that opens resumes what its conversation's last process left. When the task
         // belongs to another conversation in that folder, it is resumed here as before.
         Some(Command::Tasks { action: Some(TasksCommand::Resume { .. }), .. }) => {

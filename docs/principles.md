@@ -64,9 +64,11 @@ Lucia works on a long horizon with the user. Her biggest advantage is time lever
 parallel, while a human has 24 hours. She should use that leverage actively rather than wait for the user to come up with
 the next idea.
 
-Status: since M3 the user's short-, medium-, and long-term goals live in `~/.nypi/goals.md`. Lucia sees the open ones,
-records progress on them with the `goals` tool, and advances one per `nypi goals review` (on demand, from cron, or every
-few hours from the Telegram bridge when configured). Deciding by herself when to review is the DMN's job (M4).
+Status: since M3 the user's short-, medium-, and long-term goals live in `~/.nypi/goals.md`. Lucia sees the open ones
+and records progress on them with the `goals` tool. Since decision D145 she decides by herself when to look: the
+Global Duty Review, on unless the user turns it off, goes over the tasks at work, what she promised, the goals, and
+the vault ten minutes after work goes quiet and every hour while it goes on, and advances a goal by leaving a
+finished, checked draft (decision D144). `nypi goals review` asks for one now that takes the goals first.
 
 ### B5. Context is all you need
 
@@ -104,8 +106,9 @@ report their status.
 
 Since decisions D57 to D60 the chain holds with the terminal closed. "Continuing" stands only with a schedule that
 brings Lucia back; otherwise she is told to go on, and after three such promises the user is told she is blocked. A
-supervisor (`nypi supervisor install`) keeps the watchdog, the schedules, and idle passes running when no front end
-is open. Everything nobody is watching is written to an outbox before it is sent, sent again until a channel takes it,
+supervisor (`nypi supervisor install`) keeps the watchdog and the schedules running when no front end
+is open. A task that runs for hours is looked at every hour by the Global Duty Review (decision D145), which also picks
+up what was promised and never done. Everything nobody is watching is written to an outbox before it is sent, sent again until a channel takes it,
 and shown the next time the user opens NyPi; a run started in the background reports its result, or its failure to
 start, whatever its length. Limit: without the supervisor installed, nothing runs while NyPi is closed, and what
 happened is told at the next start.

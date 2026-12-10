@@ -113,7 +113,7 @@ Pi's README states that it skips sub-agents and plan mode and leaves them to ext
 does nothing until the user types. The NyPi vision (see [principles.md](principles.md) and [roadmap.md](roadmap.md))
 inverts both:
 
-- **Proactive**: pulses, the default mode network (DMN), and a watchdog. Pi has no notion of idle-time activity.
+- **Proactive**: pulses, the Global Duty Review, and a watchdog. Pi has no notion of work nobody asked for.
 - **Multi-agent**: Lucia manages long-lived specialist agents.
 - **Memory**: Pi has session history and compaction, but no long-term associative memory.
 - **Split cognition**: a fast chat module separate from slower thinking, memory, and tool modules. Pi has one

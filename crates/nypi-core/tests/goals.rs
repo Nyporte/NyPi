@@ -1,6 +1,6 @@
 //! Goals with the faux provider: open goals reach the prompt, the agent updates one through the
 //! goals tool, and writing the file directly is blocked; a goal names its project folder in the
-//! vault, and idle time reads the goals by two clocks (decision D85).
+//! vault, and a review reads the goals by two clocks (decision D85).
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
@@ -147,7 +147,7 @@ async fn a_goal_names_its_project_folder_and_nothing_outside_it() {
     assert_eq!(GoalsFile::new(paths.goals()).goals()[0].attribute("vault"), None);
 }
 
-/// Idle time by two clocks (decision D85): a deadline near and what blocks it, the goal left
+/// The goals by two clocks (decision D85): a deadline near and what blocks it, the goal left
 /// longest with the next item of its plan, and the inbox.
 #[test]
 fn the_goal_digest_reads_both_clocks_and_the_inbox() {

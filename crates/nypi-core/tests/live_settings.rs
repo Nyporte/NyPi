@@ -137,7 +137,7 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
         reads: None,
     };
     let (chat, mut events) = chat::start(runtime, options).unwrap();
-    let idle = || Trigger::Idle { why: "idle pass".into(), digest: "Nothing is due.".into() };
+    let idle = || Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
     chat.say("hello");
     replied(&mut events).await;
     chat.principal().wake(idle());
@@ -169,7 +169,7 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
         principal_requests[1].system_prompt
     );
     assert!(
-        format!("{:?}", principal_requests[1].messages).contains("[Custom idle idle pass]"),
+        format!("{:?}", principal_requests[1].messages).contains("[Custom idle work has been quiet for ten minutes]"),
         "activation trigger prompts hot-reload too"
     );
 

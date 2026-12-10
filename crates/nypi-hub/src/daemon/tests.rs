@@ -488,7 +488,6 @@ async fn a_chat_reply_nobody_saw_reaches_the_user_and_one_followed_by_work_does_
         Hello { chat: Some("faux/faux-1".into()), ..Hello::default() },
         runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
         false,
-        false,
     );
     let (out, records) = mpsc::unbounded_channel();
     let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
@@ -539,12 +538,8 @@ async fn a_chat_reply_nobody_saw_reaches_the_user_and_one_followed_by_work_does_
 async fn with_nobody_attached_results_and_questions_go_to_the_user() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    let hub = Hub::new(
-        Hello::default(),
-        runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
-        false,
-        false,
-    );
+    let hub =
+        Hub::new(Hello::default(), runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(), false);
     let (out, records) = mpsc::unbounded_channel();
     let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
     let mut watching = hub.lines.subscribe();
@@ -594,12 +589,8 @@ async fn with_nobody_attached_results_and_questions_go_to_the_user() {
 async fn a_run_gone_quiet_and_a_question_nobody_answers_reach_the_owner() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    let hub = Hub::new(
-        Hello::default(),
-        runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
-        false,
-        false,
-    );
+    let hub =
+        Hub::new(Hello::default(), runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(), false);
     let mut teller = Teller::new(paths.clone(), nowhere(&paths));
     teller.notify.stall_seconds = 600;
     teller.notify.approval_seconds = 60;

@@ -1,12 +1,12 @@
-// The Planning card as it is drawn: the runner's selector, the model's name, and the fallback's
-// switch. Drawn to text, so no browser is needed.
+// The Planning card as it is drawn (the runner's selector, the model's name, and the fallback's
+// switch) and the Global Duty Review's one card. Drawn to text, so no browser is needed.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { PrincipalSetting, SettingsView } from "@/api/types";
+import type { Action, GlobalReviewSetting, PrincipalSetting, ReviewStanding, SettingsView } from "@/api/types";
 import { ModelSlot } from "./SettingsView";
-import { AutonomySection, validateAutopilot, validateDmn, validateGoals } from "./Autonomy";
+import { AutonomySection, cadenceLine, saveReview, standingLine } from "./Autonomy";
 
 const view: SettingsView = golden.SettingsView[0];
 const draw = (key: string, principal?: PrincipalSetting) =>
@@ -38,37 +38,60 @@ describe("the Planning card", () => {
   });
 });
 
-describe("the Autonomy settings section", () => {
-  it("renders DMN, GoalReview, and Autopilot cards with labels and injects no inline style", () => {
-    const html = renderToStaticMarkup(
-      createElement(AutonomySection, {
-        dmn: view.dmn,
-        goals: view.goals,
-        autopilot: view.autopilot,
-        reload: () => {},
-        onDirty: () => {},
-      }),
-    );
-    expect(html).toContain("Autopilot 连续自主推进");
-    expect(html).toContain("DMN 空闲巡视");
-    expect(html).toContain("GoalReview 定时目标巡检");
-    expect(html).toContain("autopilot.cooldownSecs");
-    expect(html).toContain("dmn.idleMinutes");
-    expect(html).toContain("goals.reviewEveryHours");
-    expect(html).not.toContain("style=");
+describe("the Global Duty Review card", () => {
+  const review: GlobalReviewSetting = view.globalReview;
+  const card = (setting: GlobalReviewSetting) => renderToStaticMarkup(createElement(AutonomySection, { review: setting, reload: () => {} }));
+  const pressed = (html: string) => [...html.matchAll(/<button type="button" aria-pressed="(true|false)"[^>]*>([^<]+)<\/button>/g)].map((m) => `${m[2]}:${m[1]}`);
+
+  it("is one card with a two-state switch and the rule of the two clocks, and nothing else to set", () => {
+    const html = card(review);
+    expect(html).toContain("全局履职复盘");
+    expect(pressed(html)).toEqual(["关闭:false", "开启:true"]);
+    expect(html).toContain("任务全部停下 10 分钟后复盘一次；任务持续运行时，每 1 小时复盘一次。");
+    expect(html.match(/<article/g)).toHaveLength(1);
+    for (const gone of ["<input", "<select", "Autopilot", "DMN", "GoalReview", "保存", "maxTokens", "cooldown"]) expect(html).not.toContain(gone);
+    expect(html).not.toContain("style");
   });
 
-  it("validates DMN, GoalReview, and Autopilot bounds cleanly", () => {
-    expect(validateDmn(view.dmn)).toBeNull();
-    expect(validateDmn({ ...view.dmn, idleMinutes: 0 })).not.toBeNull();
-    expect(validateDmn({ ...view.dmn, maxTokensPerDay: 100 })).not.toBeNull();
+  it("shows the switch off as the board says it", () => {
+    const html = card(golden.SettingsView[1].globalReview);
+    expect(pressed(html)).toEqual(["关闭:true", "开启:false"]);
+    expect(html).toContain("已关闭：不会自动复盘");
+  });
 
-    expect(validateGoals(view.goals)).toBeNull();
-    expect(validateGoals({ ...view.goals, reviewEveryHours: -1 })).not.toBeNull();
-    expect(validateGoals({ ...view.goals, maxReviewsPerDay: 0 })).not.toBeNull();
+  it("reads the clocks from the wire, never from the page", () => {
+    expect(cadenceLine({ quietMinutes: 15, periodicMinutes: 90 })).toBe("任务全部停下 15 分钟后复盘一次；任务持续运行时，每 90 分钟复盘一次。");
+    expect(cadenceLine({ quietMinutes: 10, periodicMinutes: 120 })).toContain("每 2 小时复盘一次");
+  });
 
-    expect(validateAutopilot(view.autopilot)).toBeNull();
-    expect(validateAutopilot({ ...view.autopilot, cooldownSecs: 2 })).not.toBeNull();
-    expect(validateAutopilot({ ...view.autopilot, maxConsecutiveNoops: 0 })).not.toBeNull();
+  it("says what comes of the switch for every standing", () => {
+    const now = Date.parse("2026-11-30T09:40:00Z");
+    const at = (standing: ReviewStanding, more: Partial<GlobalReviewSetting> = {}) => standingLine({ ...review, standing, ...more }, now);
+    expect(at("running")).toEqual({ text: "今日已复盘 3 次，上次 20 分钟前（已处理）。", tone: "plain" });
+    expect(at("running", { reviewsToday: 0, lastAt: undefined, lastOutcome: undefined }).text).toBe("今日尚未复盘。");
+    expect(at("running", { lastOutcome: "nothing" }).text).toContain("（无需处理）");
+    expect(at("running", { lastOutcome: "failed" }).text).toContain("（未能完成）");
+    expect(at("off")).toEqual({ text: "已关闭：不会自动复盘。需要时运行 nypi dmn run，可手动复盘一次。", tone: "plain" });
+    expect(at("noPrincipal").tone).toBe("warn");
+    expect(at("noPrincipal").text).toContain("尚未设置 Chat 模型");
+    expect(at("capped")).toEqual({ text: "今日已复盘 3 次，已达当日安全上限，明天恢复；手动复盘不受影响。", tone: "warn" });
+    // Every standing the wire may carry has a line of its own.
+    for (const standing of golden.ReviewStanding) expect(at(standing).text.length).toBeGreaterThan(0);
+  });
+
+  it("saves the switch as one action the moment it is pressed", async () => {
+    const sent: Action[] = [];
+    const send = (ok: boolean) => async (action: Action) => {
+      sent.push(action);
+      return { ok, message: "" };
+    };
+    expect(await saveReview(false, send(true))).toBe(true);
+    expect(await saveReview(true, send(true))).toBe(true);
+    expect(await saveReview(true, send(false))).toBe(false);
+    expect(sent).toEqual([
+      { action: "setGlobalReview", enabled: false },
+      { action: "setGlobalReview", enabled: true },
+      { action: "setGlobalReview", enabled: true },
+    ]);
   });
 });

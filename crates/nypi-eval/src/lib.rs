@@ -358,7 +358,10 @@ fn settings(options: &EvalOptions, reserve: Option<u64>) -> serde_json::Value {
     // download, and approvals as they are for an unattended run (what is risky is denied).
     // Tasks run on NyPi's own worker: the model under test does the work, not a coding agent
     // (`tasks.defaultRunner` is `agy` otherwise), whose plan and model the benchmark does not measure,
-    // and the Principal on its own loop for the same reason (`principal.runner`).
+    // and the Principal on its own loop for the same reason (`principal.runner`). No Global Duty
+    // Review starts beside a scenario (`globalReview.enabled`, on by default; decision D145): one
+    // that came ten minutes into a long run would spend the model under test on work the
+    // benchmark did not ask for, and what it did would be scored as the scenario's.
     let mut settings = json!({
         "reflection": { "mode": "off" },
         "portrait": { "mode": "off" },
@@ -366,6 +369,7 @@ fn settings(options: &EvalOptions, reserve: Option<u64>) -> serde_json::Value {
         "notify": { "telegram": false, "channels": [] },
         "tasks": { "defaultRunner": "native" },
         "principal": { "runner": "native" },
+        "globalReview": { "enabled": false },
     });
     if let Some(home) = &options.borrow_from
         && let Ok(text) = std::fs::read_to_string(home.join("settings.json"))
@@ -916,6 +920,36 @@ mod tests {
             let settings: nypi_core::config::Settings = serde_json::from_value(settings(&options, None)).unwrap();
             assert_eq!(settings.principal.runner, nypi_core::config::WorkerRunner::Native);
             assert_eq!(settings.tasks.default_runner, nypi_core::config::WorkerRunner::Native);
+        }
+    }
+
+    /// Decision D145: the Global Duty Review is on by default everywhere else, and never beside a
+    /// scenario, whatever the home the run borrows its models from says.
+    #[test]
+    fn no_global_duty_review_runs_beside_a_scenario() {
+        assert!(nypi_core::config::Settings::default().global_review.enabled, "on by default elsewhere");
+        let borrowed = tempfile::tempdir().unwrap();
+        std::fs::write(
+            borrowed.path().join("settings.json"),
+            r#"{ "defaultModel": "provider/model-a", "globalReview": { "enabled": true }, "dmn": { "enabled": true },
+                 "autopilot": { "enabled": true }, "goals": { "reviewEveryHours": 1 } }"#,
+        )
+        .unwrap();
+        for three_planes in [false, true] {
+            for borrow_from in [None, Some(borrowed.path().to_path_buf())] {
+                let options = EvalOptions { three_planes, borrow_from, ..Default::default() };
+                let written = settings(&options, None);
+                assert_eq!(written["globalReview"], json!({ "enabled": false }), "{written}");
+                for older in ["dmn", "autopilot", "goals"] {
+                    assert!(written[older].is_null(), "nothing of {older} is borrowed: {written}");
+                }
+                // As the isolated home's file is read: the switch is off there.
+                let home = tempfile::tempdir().unwrap();
+                let paths = Paths { home: home.path().to_path_buf() };
+                std::fs::write(paths.settings(), written.to_string()).unwrap();
+                let read = nypi_core::config::Settings::load(&paths, &paths.home).unwrap();
+                assert!(!read.global_review.enabled);
+            }
         }
     }
 

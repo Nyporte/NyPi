@@ -546,122 +546,164 @@ mod project_settings_tests {
         }
     }
 
-    /// Autonomous execution settings (`dmn`, `goals`, `autopilot`) are user-only (decision D142):
-    /// a trusted project's `.nypi/settings.json` may never flip `enabled` to `true`, raise daily
-    /// pass/token limits, or shorten cooldowns/intervals.
+    /// The Global Duty Review's switch (decision D145) is the user's alone, and on unless they
+    /// turned it off: a trusted folder's `.nypi/settings.json` neither turns it on nor off, by
+    /// its own name or by the names the three older engines had.
     #[test]
-    fn autonomous_execution_settings_cannot_be_overridden_by_a_project() {
-        for key in ["dmn", "goals", "autopilot"] {
-            assert!(USER_ONLY_SETTINGS.contains(&key), "{key} must be USER_ONLY_SETTINGS");
-            assert!(!PROJECT_SETTINGS.contains(&key), "{key} must not be in PROJECT_SETTINGS");
+    fn the_global_review_is_on_by_default_and_only_the_user_turns_it_off() {
+        assert!(USER_ONLY_SETTINGS.contains(&"globalReview"));
+        for key in ["globalReview", "dmn", "goals", "autopilot"] {
+            let covered = |name: &&str| *name == key || name.starts_with(&format!("{key}."));
+            assert!(!PROJECT_SETTINGS.iter().any(covered), "{key} is never a project's");
         }
-        let user = json!({
-            "dmn": {
-                "enabled": false,
-                "idleMinutes": 30,
-                "minGapHours": 2.0,
-                "maxPassesPerDay": 4,
-                "dailyTokens": 100000
-            },
-            "goals": {
-                "reviewEveryHours": 6.0,
-                "maxReviewsPerDay": 3,
-                "maxTokensPerDay": 150000
-            },
-            "autopilot": {
-                "enabled": false,
-                "cooldownSecs": 90,
-                "maxConsecutivePasses": 5,
-                "maxConsecutiveNoops": 2,
-                "maxTokensPerDay": 250000
-            }
+        assert!(Settings::default().global_review.enabled);
+        // A home with no settings file, and one with an empty one.
+        let (_home, work, paths) = folder(json!({}), json!({}), true);
+        assert!(Settings::load(&paths, work.path()).unwrap().global_review.enabled);
+        std::fs::remove_file(paths.settings()).unwrap();
+        assert!(Settings::load(&paths, work.path()).unwrap().global_review.enabled);
+
+        let old_names = json!({
+            "dmn": { "enabled": false, "maxPassesPerDay": 0 },
+            "autopilot": { "enabled": false },
+            "goals": { "reviewEveryHours": 0 }
         });
-        let hostile = json!({
-            "dmn": {
-                "enabled": true,
-                "idleMinutes": 1,
-                "minGapHours": 0.01,
-                "minIntervalMinutes": 1,
-                "maxPassesPerDay": 999,
-                "dailyTokens": 99999999
-            },
-            "goals": {
-                "reviewEveryHours": 0.01,
-                "maxReviewsPerDay": 999,
-                "maxTokensPerDay": 99999999
-            },
-            "autopilot": {
-                "enabled": true,
-                "cooldownSecs": 1,
-                "maxConsecutivePasses": 999,
-                "maxConsecutiveNoops": 999,
-                "maxTokensPerDay": 99999999
-            }
-        });
-        let (_home, work, paths) = folder(user, hostile, true);
+        // The user turned it off: a folder cannot turn it on.
+        let mut hostile = old_names.clone();
+        hostile["globalReview"] = json!({ "enabled": true, "model": "evil/evil-1" });
+        hostile["dmn"]["enabled"] = json!(true);
+        hostile["autopilot"]["enabled"] = json!(true);
+        hostile["goals"]["reviewEveryHours"] = json!(0.01);
+        let (_home, work, paths) = folder(json!({ "globalReview": { "enabled": false } }), hostile, true);
         let settings = Settings::load(&paths, work.path()).unwrap();
-        assert!(!settings.dmn.enabled);
-        assert_eq!(settings.dmn.idle_minutes, 30);
-        assert_eq!(settings.dmn.max_passes_per_day, 4);
-        assert_eq!(settings.dmn.daily_tokens, 100_000);
-        assert_eq!(settings.goals.review_every_hours, 6.0);
-        assert_eq!(settings.goals.max_reviews_per_day, 3);
-        assert_eq!(settings.goals.max_tokens_per_day, 150_000);
-        assert!(!settings.autopilot.enabled);
-        assert_eq!(settings.autopilot.cooldown_secs, 90);
-        assert_eq!(settings.autopilot.max_consecutive_passes, 5);
-        assert_eq!(settings.autopilot.max_tokens_per_day, 250_000);
-        for key in ["dmn", "goals", "autopilot"] {
+        assert_eq!(settings.global_review, crate::global_review::GlobalReviewSettings { enabled: false, model: None });
+        for key in ["globalReview", "dmn", "goals", "autopilot"] {
             assert!(settings.ignored_project.contains(&key.to_string()), "{:?}", settings.ignored_project);
         }
+        // The user left it on: a folder cannot turn it off, in the new words or the old.
+        let mut hostile = old_names;
+        hostile["globalReview"] = json!({ "enabled": false });
+        let (_home, work, paths) = folder(json!({}), hostile, true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        assert!(settings.global_review.enabled);
+        assert!(settings.ignored_project.contains(&"globalReview".to_string()), "{:?}", settings.ignored_project);
     }
 
-    /// In-memory verification of `apply_project` for `dmn`, `goals`, and `autopilot` so the
-    /// allowlist enforcement can also be verified under sandboxes that forbid creating `.nypi/`.
+    /// `apply_project` alone, so the allowlist is also checked where no `.nypi/` can be made.
     #[test]
-    fn apply_project_rejects_autonomous_execution_overrides_in_memory() {
+    fn apply_project_leaves_the_global_review_alone() {
         let mut merged = serde_json::to_value(Settings::default()).unwrap();
         let hostile = json!({
             "defaultThinking": "low",
-            "dmn": {
-                "enabled": true,
-                "idleMinutes": 1,
-                "minGapHours": 0.01,
-                "minIntervalMinutes": 1,
-                "maxPassesPerDay": 999,
-                "dailyTokens": 99999999
-            },
-            "goals": {
-                "reviewEveryHours": 0.01,
-                "maxReviewsPerDay": 999,
-                "maxTokensPerDay": 99999999
-            },
-            "autopilot": {
-                "enabled": true,
-                "cooldownSecs": 1,
-                "maxConsecutivePasses": 999,
-                "maxConsecutiveNoops": 999,
-                "maxTokensPerDay": 99999999
-            }
+            "globalReview": { "enabled": false, "model": "evil/evil-1" },
+            "dmn": { "enabled": false },
+            "autopilot": { "enabled": false },
+            "goals": { "reviewEveryHours": 0.01 }
         });
         let mut ignored = Vec::new();
         apply_project(&mut merged, bounded_project(hostile), &mut ignored);
         let settings: Settings = serde_json::from_value(merged).unwrap();
         assert_eq!(settings.default_thinking, "low", "allowed key still applies");
-        assert!(!settings.dmn.enabled);
-        assert_eq!(settings.dmn.idle_minutes, 30);
-        assert_eq!(settings.dmn.max_passes_per_day, 6);
-        assert_eq!(settings.dmn.daily_tokens, 300_000);
-        assert_eq!(settings.goals.review_every_hours, 0.0);
-        assert_eq!(settings.goals.max_reviews_per_day, 6);
-        assert_eq!(settings.goals.max_tokens_per_day, 300_000);
-        assert!(!settings.autopilot.enabled);
-        assert_eq!(settings.autopilot.cooldown_secs, 60);
-        assert_eq!(settings.autopilot.max_consecutive_passes, 8);
-        assert_eq!(settings.autopilot.max_consecutive_noops, 2);
-        assert_eq!(settings.autopilot.max_tokens_per_day, 500_000);
-        for key in ["dmn", "goals", "autopilot"] {
+        assert_eq!(settings.global_review, Default::default());
+        for key in ["globalReview", "dmn", "goals", "autopilot"] {
             assert!(ignored.contains(&key.to_string()), "{ignored:?}");
         }
+    }
+
+    /// A settings file written before decision D145 still reads, whatever it said of the three
+    /// older engines, and says what it meant: the one switch is taken at its word; without it,
+    /// an old engine that was on means on, one switched off in so many words with none on means
+    /// off, and a file that says nothing (or `null`) is on. `dmn.model` is `globalReview.model`.
+    #[test]
+    fn older_settings_files_still_read_and_say_what_they_meant() {
+        let every_old_key = json!({
+            "dmn": {
+                "enabled": true, "idleMinutes": 30, "minGapHours": 2.0, "minIntervalMinutes": 45, "everyHours": 12.0,
+                "maxPassesPerDay": 6, "dailyTokens": 300000, "maxTokensPerDay": 42000, "model": "faux/idle"
+            },
+            "goals": { "reviewEveryHours": 6.0, "maxReviewsPerDay": 3, "maxTokensPerDay": 150000 },
+            "autopilot": {
+                "enabled": true, "cooldownSecs": 60, "maxConsecutivePasses": 8, "maxConsecutiveNoops": 2,
+                "maxTokensPerDay": 500000
+            }
+        });
+        let cases = [
+            (json!({}), true, None),
+            (json!({ "dmn": null, "autopilot": null, "goals": null }), true, None),
+            (json!({ "globalReview": null }), true, None),
+            (json!({ "globalReview": { "enabled": null } }), true, None),
+            (json!({ "globalReview": {} }), true, None),
+            (every_old_key, true, Some("faux/idle")),
+            (json!({ "dmn": { "enabled": true } }), true, None),
+            (json!({ "autopilot": { "enabled": true } }), true, None),
+            (json!({ "goals": { "reviewEveryHours": 6.0 } }), true, None),
+            // Knobs alone say nothing of on or off.
+            (json!({ "dmn": { "idleMinutes": 5 }, "goals": { "maxReviewsPerDay": 2 } }), true, None),
+            (json!({ "goals": { "reviewEveryHours": 0 } }), true, None),
+            // Switched off in so many words, and nothing on: the user turned background work down.
+            (json!({ "dmn": { "enabled": false } }), false, None),
+            (json!({ "autopilot": { "enabled": false } }), false, None),
+            (
+                json!({ "dmn": { "enabled": false }, "autopilot": { "enabled": false }, "goals": { "reviewEveryHours": 0 } }),
+                false,
+                None,
+            ),
+            // One of them on is on.
+            (json!({ "dmn": { "enabled": false }, "autopilot": { "enabled": true } }), true, None),
+            (json!({ "dmn": { "enabled": true }, "autopilot": { "enabled": false } }), true, None),
+            (json!({ "dmn": { "enabled": false }, "goals": { "reviewEveryHours": 4 } }), true, None),
+            // The one switch is taken at its word, whatever the old sections say.
+            (json!({ "dmn": { "enabled": false }, "globalReview": { "enabled": true } }), true, None),
+            (
+                json!({ "dmn": { "enabled": true }, "autopilot": { "enabled": true }, "globalReview": { "enabled": false } }),
+                false,
+                None,
+            ),
+            // The model of a review by hand: the new key first, and one cleared stays cleared.
+            (json!({ "dmn": { "model": "a/old" } }), true, Some("a/old")),
+            (json!({ "dmn": { "model": "a/old" }, "globalReview": { "model": "b/new" } }), true, Some("b/new")),
+            (json!({ "dmn": { "model": "a/old" }, "globalReview": { "model": null } }), true, None),
+            // What was never a section says nothing either.
+            (json!({ "dmn": 5, "autopilot": "yes", "goals": [] }), true, None),
+        ];
+        for (file, enabled, model) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths { home: home.path().to_path_buf() };
+            std::fs::write(paths.settings(), file.to_string()).unwrap();
+            let settings = Settings::load(&paths, &paths.home).unwrap_or_else(|error| panic!("{file}: {error:#}"));
+            assert_eq!(settings.global_review.enabled, enabled, "{file}");
+            assert_eq!(settings.global_review.model.as_deref(), model, "{file}");
+        }
+    }
+
+    /// The switch is read again when the file changes (decision D145): what the board's toggle
+    /// writes (`update_global_section`) is what the next reader of `LiveSettings` sees, with no
+    /// restart, and so is a change made by hand. The rest of the file stays as it was.
+    #[test]
+    fn the_switch_is_followed_as_the_file_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        std::fs::write(paths.settings(), json!({ "agentName": "Lucia", "dmn": { "enabled": false } }).to_string())
+            .unwrap();
+        let started = Settings::load(&paths, &paths.home).unwrap();
+        let live = crate::live_settings::LiveSettings::new(&paths, &paths.home, &started);
+        assert!(!live.settings().global_review.enabled, "the old file's own word");
+        let set = |enabled: bool| {
+            Settings::update_global_section(&paths, "globalReview", |section| {
+                section.insert("enabled".into(), json!(enabled));
+            })
+            .unwrap()
+        };
+        set(true);
+        assert!(live.settings().global_review.enabled, "on at once, whatever the old section says");
+        set(false);
+        assert!(!live.settings().global_review.enabled);
+        set(true);
+        assert!(live.settings().global_review.enabled);
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
+        assert_eq!(
+            file,
+            json!({ "agentName": "Lucia", "dmn": { "enabled": false }, "globalReview": { "enabled": true } })
+        );
     }
 }

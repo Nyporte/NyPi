@@ -9,7 +9,7 @@
 //! `direct` task's answer (decision D105) names its delivery (`Stimulus::direct`) and its task.
 //! Every record written since decision D121 also carries the trace it belongs to (`trace_id`):
 //! the id of the user's turn that began it, or of the activation a schedule, inbound material,
-//! or idle time began, or of a task started from a terminal. Where a record's links above it
+//! or a review began, or of a task started from a terminal. Where a record's links above it
 //! are gone (a log cut short, an activation's story lost), its `trace_id` still puts it in its
 //! trace. Whatever has no link above it begins a trace of its own, called by its id (`c-…`,
 //! `a-…`, `t-…`), which is URL-safe as it is.

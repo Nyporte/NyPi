@@ -95,10 +95,8 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "principal.fallbackToNative",
     "principal.fallbackCooldownSeconds",
     "principal.acpModel",
-    // Autonomous background execution and budgets: never enabled or relaxed by a project folder (D142).
-    "dmn",
-    "goals",
-    "autopilot",
+    // Work nobody asked for: the Global Duty Review's switch is never a project folder's (D145).
+    "globalReview",
     "update",
     "hub",
     "relay",

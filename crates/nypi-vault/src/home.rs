@@ -199,7 +199,8 @@ impl Paths {
     pub fn outbox(&self) -> PathBuf {
         self.home.join("outbox").join("notices.jsonl")
     }
-    /// The DMN's passes and their cost; only the harness writes it.
+    /// The Global Duty Review's passes and their cost (the folder keeps its older name, from
+    /// when they were the DMN's idle passes); only the harness writes it.
     pub fn dmn_passes(&self) -> PathBuf {
         self.home.join("dmn").join("passes.jsonl")
     }

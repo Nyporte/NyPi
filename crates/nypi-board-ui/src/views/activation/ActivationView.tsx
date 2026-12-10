@@ -20,7 +20,7 @@ const KIND: Record<string, string> = {
   taskSettled: "任务已结束",
   inbound: "收到外部材料",
   schedulePrompt: "定时任务触发",
-  idle: "空闲时间（DMN）",
+  idle: "全局履职复盘",
 };
 
 export function ActivationView() {

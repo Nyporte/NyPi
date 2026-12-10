@@ -1,5 +1,6 @@
-//! `nypi goals`: show and edit the goals file by hand, and run a goal review
-//! (nypi-core/src/goals.rs). Edits from here are versioned like the agent's.
+//! `nypi goals`: show and edit the goals file by hand (nypi-core/src/goals.rs). Edits from here
+//! are versioned like the agent's. `nypi goals review` is a Global Duty Review that takes the
+//! goals first (dmn.rs).
 
 use anyhow::bail;
 use nypi_core::config::Paths;

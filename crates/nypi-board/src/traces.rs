@@ -1336,7 +1336,7 @@ mod tests {
         assert!(view.turns.iter().all(|turn| turn.trace_id.as_deref() == Some("c-3")));
     }
 
-    /// Schedules, the webhook, idle time, and a task from a terminal begin traces of their own;
+    /// Schedules, the webhook, a review, and a task from a terminal begin traces of their own;
     /// the filters pick them out.
     #[test]
     fn traces_without_a_user_turn_and_the_filters() {
@@ -1364,7 +1364,7 @@ mod tests {
         home.activation(
             "a-i",
             &[
-                created(&home, 800, P2, "Idle pass", Trigger::Idle { why: "idle".into(), digest: String::new() }),
+                created(&home, 800, P2, "Global review", Trigger::Idle { why: "quiet".into(), digest: String::new() }),
                 said(&home, 795, 500, usage(10, 90, 0, 5, 0.001), &[]),
                 finished(&home, 790, "Nothing to do", 0.001),
             ],

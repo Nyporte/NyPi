@@ -9,7 +9,8 @@ action chain never breaks silently).
 ## 1. Who it is for, and what they need
 
 One user: the user of a long-lived chief of staff. They hand Lucia work from the terminal, the TUI, Telegram, and
-schedules; Lucia hands parts of it to specialists, reflects, remembers, and acts on her own when idle (DMN). The
+schedules; Lucia hands parts of it to specialists, reflects, remembers, and looks over her duties on her own (the
+Global Duty Review). The
 user is often away from the machine, and checks in from a phone.
 
 The board answers, in this order of urgency:
@@ -126,7 +127,7 @@ The conversation with Chat, what needs the user, and the box to talk to her.
 ### 2.3 Traces (`/traces`, `/trace/:id`)
 
 Causal traces (`/api/traces`, `/api/trace/:id`): one piece of work followed across the planes, from the chat turn or
-the trigger that began it (a schedule, a webhook, idle time, or a task started from a terminal), through the
+the trigger that began it (a schedule, a webhook, a Global Duty Review, or a task started from a terminal), through the
 Principal's activations and the Workers' tasks, to what Chat finally said. Nothing new is stored for them; the board
 stitches them from the planes' logs (§3).
 
@@ -143,7 +144,7 @@ stitches them from the planes' logs (§3).
   Evidence Manifest (the verified and unknown `[tN]` references, and a warning when it changed a file with nothing
   checking it); a tool call's arguments and output. `?span=` opens the page on one span.
 - **Raw Events:** the audit's own record, newest first: tasks with how they ended, alerts, approvals, schedules that
-  fired, reflections, idle passes, and what the user did on the board.
+  fired, reflections, reviews, and what the user did on the board.
 
 ### 2.4 Work (`/work`) and a task (`/task/:id`)
 
@@ -177,7 +178,10 @@ What Lucia knows and believes, read only (`/api/brain/*`):
   rests on.
 - **Self & Reflections:** her Self prompt as it reads now, and the Reflections written after finished tasks with
   the changes they propose.
-- **DMN:** the day's budget of idle passes, and each pass with why it ran, what came of it, and its trace.
+- **履职复盘** (the Global Duty Review, decision D145; the tab's address is still `?tab=dmn`): today's reviews
+  against the day's safety limit, whether the switch is on, and each review with why it ran (work went quiet, the
+  hourly look, asked for by hand), what came of it, its tokens and cost, and its trace. Passes the older engines
+  wrote are listed with them.
 - **Assets:** the asset registry (credentials as `cred://` handles only, never a value). On a phone Brain's tabs
   scroll sideways in one bar.
 
@@ -202,13 +206,17 @@ keeps the last numbers in view, dimmed, until its own arrive); the day's spend l
 ### 2.6a Settings (`/settings`)
 
 Decision D106. *Models*: one card per part of Lucia (Conversation, Planning, Work, Looking back, Learning about you,
-Idle time, Watching work), each with what it does, the model it runs on now, and a choice of the models NyPi has a key
+Review by hand, Watching work), each with what it does, the model it runs on now, and a choice of the models NyPi has a key
 for (those without one when asked, and the one chosen always), grouped by provider; the three that think have a
 thinking level beside. A part that can run on another's model offers "Same as the Work model". *Prompts*: every
 prompt by its plain name and who reads it, folded; open, it is an editor with Save, Undo changes, Show the built-in
 text, and, for one the user changed, Restore the default (asked twice). Each says that a change applies from the next
-turn, planning step, or task, and that what is under way finishes as it began. Between them, *Specialists*: who Lucia
-can hand work to, each with its own model and tools, as configured (read only).
+turn, planning step, or task, and that what is under way finishes as it began. Between them, *自主推进*: the Global
+Duty Review's one card (decision D145), with a two-state switch (关闭, 开启) that saves the moment it is pressed and
+is followed at once, a sentence for the rule of its two clocks (ten minutes after every task has stopped; every hour
+while tasks keep running), and one line of standing (today's reviews and the last one; or that it is off, that no
+chat model is set so nothing reviews by itself, or that the day's limit is reached). There is no number to set. Then
+*Specialists*: who Lucia can hand work to, each with its own model and tools, as configured (read only).
 
 ### 2.7 Deep links
 
@@ -222,18 +230,18 @@ its `kind`, words, and hours kept; `?view=plans` to the traces), `/devices` and 
 ### 2.8 Words
 
 The board uses the system's own names, the same in the code, the docs, and the page: *Chat*, *Principal*, *Worker*
-(the task pool), *P0* / *P1* / *P2* (an activation's priority: for the user, on events, in idle time), *activation*,
+(the task pool), *P0* / *P1* / *P2* (an activation's priority: for the user, on events, for a Global Duty Review), *activation*,
 *Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache reads over every prompt token, cache writes included; decision D121), *Context*, *Steer*, *Interrupt
-Tool*, *Vault*, *Memory*, *Portrait*, *Self*, *Reflections*, *DMN* (idle time), *Schedules*, *Assets*, *Outbox*, and
+Tool*, *Vault*, *Memory*, *Portrait*, *Self*, *Reflections*, *Schedules*, *Assets*, *Outbox*, and
 *Needs You* (the inbox). Everything else on the page is concise Chinese (decision D138): the views (实时, 工作, 大脑,
-健康, 设置), the actions, which speak plainly to the person pressing them (允许, 拒绝, 允许访问, 仅执行, 忽略), and the
+健康, 设置), the Global Duty Review (全局履职复盘, decision D145), the actions, which speak plainly to the person pressing them (允许, 拒绝, 允许访问, 仅执行, 忽略), and the
 states, while those names stay as they are.
 
 ## 3. How the board gets its information
 
 Two kinds of information, two paths.
 
-**What NyPi stores** (sessions, the task ledger, the audit log, memory, goals, schedules, portrait, DMN passes,
+**What NyPi stores** (sessions, the task ledger, the audit log, memory, goals, schedules, portrait, review passes,
 reflections, specialists, the self-prompt history) is read from disk by the board, read-only. Since decision D84 that
 includes the three planes' logs: every chat turn (`chat/turns.jsonl`), every step of each of the Principal's
 activations (`principal/activations/<id>.jsonl`, indexed in `stores/activations.jsonl`), and the Principal's
@@ -332,7 +340,7 @@ works in temporary homes of its own and never shows on the board.
 1. **Live core**: the board service, reports from every runtime, Home (inbox with approve/deny/stop, live work
    with streaming), the task view, and Activity. This is what makes the board worth opening.
 2. **Agents and Health**: per-agent and cost views, retries and tool failures, MCP and watchdog state.
-3. **Knowledge and Plans**: memory, portrait, self-prompt history, lessons, goals, schedules, DMN.
+3. **Knowledge and Plans**: memory, portrait, self-prompt history, lessons, goals, schedules, the day's reviews.
 4. **More actions**: resume/cancel from the inbox, edit goals and schedules, review skill proposals.
 
 ## 6. Decisions the user made

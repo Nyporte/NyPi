@@ -137,7 +137,7 @@ pub struct Week {
     /// Tasks the user gave it, and the days they did so on.
     pub asked: u32,
     pub active_days: u32,
-    /// Tasks NyPi started itself: idle passes, goal reviews, schedules.
+    /// Tasks NyPi started itself: reviews run where no Principal is, and schedules.
     pub self_started: u32,
     /// Sub-tasks handed to specialists.
     pub delegated: u32,

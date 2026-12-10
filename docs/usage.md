@@ -307,7 +307,7 @@ NyPi reports out of band, so you hear about things when you are not watching the
 They go to the paired Telegram chats (when a bot is set up) and to every channel in `notify.channels`. Unless you
 set `channels`, it is a desktop notification; `"channels": []` turns that off.
 
-Anything raised while nobody is watching (by the watchdog, a schedule, an idle pass, or a run started in the
+Anything raised while nobody is watching (by the watchdog, a schedule, a review, or a run started in the
 background) is written to an outbox first. If no channel takes it, it is sent again later, and the next time you open
 NyPi in a terminal it is shown as "While you were away". To see what NyPi tried to tell you and how each notice
 arrived:
@@ -440,8 +440,9 @@ chat's answer when she answers herself, and the worker's report when she hands t
   seconds is stopped: chat tells you and hands the search on instead.
 - Send several messages in a row and they are answered as one; a message sent while chat is answering joins that
   answer. You never wait behind chat phrasing something the Principal sent: your message comes first.
-- Your request goes first with the Principal too: if it is busy reviewing a task or with idle work, it sets that
-  aside, with what it has done so far, handles yours, and goes back to it knowing what it decided for you.
+- Your request goes first with the Principal too: if it is busy reviewing a task or with a Global Duty Review (see
+  The Global Duty Review), it sets that aside, with what it has done so far, handles yours, and goes back to it
+  knowing what it decided for you.
 - While a task runs, keep talking: corrections go into the running task, and "stop" cancels it. A separate request
   starts a task of its own beside it, up to `tasks.maxConcurrent` (4) at once; its lines are marked with its task.
   `/task` shows what is running; `/abort` or Ctrl-C stops all of it, what the Principal started too.
@@ -796,8 +797,8 @@ NyPi scorecard · week of 9 Nov (so far)
 - **Right without help**: of the tasks you asked for and rated, those rated `good` that you never sent a message
   into while they ran.
 - **Done that was wrong**: of the rated tasks that reported Done, those rated `wrong`.
-- **Useful self-started work**: of the rated tasks NyPi started itself (idle passes, goal reviews, schedules),
-  those rated `good`.
+- **Useful self-started work**: of the rated tasks NyPi started itself (a review or a schedule that ran as a task of
+  its own), those rated `good`.
 
 The three shares count rated tasks only, so unrated work never passes for success, and a share with too few
 verdicts is shown as not judged. Below the bars come the facts that need no verdict: how many tasks you gave it and
@@ -1003,91 +1004,84 @@ A notice costs nothing; a task is a full model run each time it fires. To be tol
 test for it with a command (`--when-command "grep -q FAILED build.log" --notify "The build failed"`): it fires once,
 when the text shows up. `--when-file` with `--repeat` fires on every write.
 
-### Idle time (DMN)
+### The Global Duty Review
 
-When nothing is going on, Lucia looks over her open goals, recent tasks, schedules, commitments in memory, and
-`00-inbox/` notes, and picks the highest-value unblocked, reversible milestone or vault upkeep item to advance. She
-replies `NOTHING` only when all open goals are completed, explicitly paused/on hold, or strictly blocked on a
-user-only boundary (spending money, credentials/2FA, identity proof, or irreversible external sends/pushes). Because
-it acts without being asked and costs tokens, it is off until you turn it on:
+Nobody has to ask Lucia to keep things moving. When work goes quiet, and every hour while it goes on, she looks over
+her duties to you as a chief of staff would, in this order, and acts where something is not in order:
+
+1. **The tasks at work.** Is each one getting somewhere? One that hangs on a command is interrupted and told what to
+   do instead; one that went off course is steered back or stopped early.
+2. **What she promised.** Whatever she said would happen, and whatever a finished task left open, is picked up.
+3. **Your goals.** The next step of a goal that can move without you is done as a draft you can look at: in a git
+   repository, in a `git worktree` of its own on a branch `nypi/<short-name>` with the build, lint, and tests run
+   there; elsewhere, as a checked `<name>.draft.<ext>` beside the original. Your checked-out branch and your files
+   are not touched, and nothing is pushed or merged. A goal whose decision already waits on you is not gone over
+   again while it waits, and neither is one where nothing changed.
+4. **The vault.** Notes waiting in `00-inbox/` are filed, and what proved itself is written into `20-playbooks/` and
+   `30-entities/`.
+5. **Quiet.** You hear of a review only through chat, and only when there is a checked result or draft, a real risk,
+   or a question that is yours alone, with the answers to choose from. A review that finds everything in order says
+   nothing.
+
+It is on unless you turn it off, and the switch is all there is to set:
 
 ```json
-{
-  "dmn": {
-    "enabled": true,
-    "idleMinutes": 30,
-    "minIntervalMinutes": 120,
-    "everyHours": 12,
-    "maxPassesPerDay": 6,
-    "maxTokensPerDay": 300000
-  }
-}
+{ "globalReview": { "enabled": false } }
 ```
 
-It runs after `idleMinutes` (default `30`) of quiet and at least `minIntervalMinutes` (default `120`; legacy
-`minGapHours` is still read if `minIntervalMinutes` is unset) since the previous DMN pass, or every `everyHours`
-(`12`) regardless, capped at `maxPassesPerDay` (`6`) and `maxTokensPerDay` (`300000`; legacy `dailyTokens` is an
-accepted alias) per UTC day, with optional `model` to use a cheaper model. Changes saved to `~/.nypi/settings.json`
-or through the board's **Settings → Autonomy** panel hot-reload without restarting the hub; project-level
-`.nypi/settings.json` files cannot enable DMN or relax its budgets. A front end or hub must be running, or call
-`nypi schedule tick` from launchd or cron.
+The same switch is on the board, under **设置 (Settings) → 自主推进**: 关闭 or 开启. Either way it is followed at once,
+with no restart of the hub. It is yours alone: a project's `.nypi/settings.json` turns it neither on nor off.
 
-With chat in front of the hub's conversation, a pass is the Principal's instead (on its model, within DMN's own daily
-budget, one at a time). It looks at your goals by two clocks: a deadline coming up or past, and what blocks it (if
-only you can unblock it, chat tells you); and the goals left longest, one of which gets its next step started, so none
-is forgotten. It also files what waits in the vault's inbox. You hear from it only through chat, and only when it has
-verified progress, a risk, or a real decision for you. A fired schedule's prompt and anything handed in through the
-webhook go to the Principal too, to decide what to do with.
+**When a review comes.** Two clocks, both built in:
+
+- **Ten minutes after work goes quiet.** No task is running, the last one stopped at least ten minutes ago, and the
+  last review ended at least ten minutes ago. A hub that has just started waits its ten minutes too, and so does the
+  switch when you turn it on.
+- **Every hour, whatever is working.** An hour after the last review (or after the hub started) one comes even while
+  tasks run, so a task that goes on for hours, or hangs, is looked at while it does.
+
+A review that found nothing to do is not repeated every ten minutes. Only the hourly one comes until something
+happens: a task starts or ends, you say something, a schedule fires, something is handed in, or `goals.md` or the
+vault's `00-inbox/` changes. The next review is then ten minutes after that. When a review starts a task, the next one
+comes ten minutes after that task stops. There is one review at a time and it is last in line: your message and the
+review of a finished task go first, and your message sets a review that is running aside until you are answered. The
+clocks count the time the machine was awake, so a night asleep is not quiet time.
+
+A day holds at most 72 reviews and 3,000,000 tokens of them; past that none starts by itself until the next day.
+These are not settings: they are there so that a review which keeps finding work cannot run away with your budget.
+
+The reviews are the Principal's, so they need a chat model (see Chat mode) and the hub. Where a terminal has a session
+of its own beside the hub, the hub reviews and that session does not. Without a chat model nothing starts a review by
+itself, and you can still ask for one:
 
 | Command | What it does |
 |---|---|
-| `nypi dmn` | whether a pass is due, today's budget, recent passes and their notes |
-| `nypi dmn run` | one pass now |
+| `nypi dmn` | the switch, the two clocks, today's reviews against the day's limit, and what the last ones cost and came to |
+| `nypi dmn run` | one review now |
+| `nypi goals review` | one review now that takes your goals first |
 
-A pass also keeps her vault in order, within the same budget. The workspace of a task that has been settled for a
-week is moved to `90-archive/<year>-<month>/` (`{ "vault": { "archiveAfterDays": 7 } }`; a task that is open or
-waits for you keeps its workspace, however old). Notes waiting in `00-inbox/` are filed into the pages they are
+Where the hub runs with chat in front, both commands hand the review to its Principal and what it has to tell you
+comes through chat; a second one asked for while one is under way is refused. Anywhere else the review runs in the
+command's own process as a task (on `globalReview.model` if you set one, else the default model), and its note of two
+to four lines, when it has one, goes to your notification channels. A review you ask for is never held back by the
+day's limit.
+
+A review also keeps her vault in order. Before it starts, the workspace of a task that has been settled for a week is
+moved to `90-archive/<year>-<month>/` (`{ "vault": { "archiveAfterDays": 7 } }`; a task that is open or waits for you
+keeps its workspace, however old). In the review, notes waiting in `00-inbox/` are filed into the pages they are
 about under `30-entities/`, or into the workspace of a task under way. What keeps coming up in memory about one
 person, project, or thing is written into its page. A lesson from her reflections that recurred becomes a draft
 under `20-playbooks/`. She writes only inside the vault; your skill folders are not touched.
 
+**Settings from an older version.** `dmn`, `autopilot`, and `goals.reviewEveryHours` set three engines that are this
+one review now. A file that still has them reads without a change: `globalReview.enabled` stands where you wrote it;
+otherwise the review is on when any of the three was on, off when none was on and you had written `"enabled": false`
+for `dmn` or `autopilot`, and on when the file says nothing. Their numbers (idle minutes, intervals, cooldowns,
+budgets) are no longer read, and `dmn.model` is taken as `globalReview.model`. The log of reviews,
+`~/.nypi/dmn/passes.jsonl`, keeps its older lines: they still show, and today's still count against the day.
+
 Notices (results nobody was there to see, a run gone quiet, an approval nobody answered) go through the channels
 the hub runs too: a paired Telegram chat hears each once, whether or not `notify.telegram` is on.
-
-### Autopilot (continuous 7×24h progression)
-
-When you want Lucia to keep chaining unblocked milestones across your open goals instead of waiting for DMN's 30-minute
-idle threshold, enable **Autopilot** (off by default):
-
-```json
-{
-  "autopilot": {
-    "enabled": true,
-    "cooldownSecs": 60,
-    "maxConsecutivePasses": 8,
-    "maxConsecutiveNoops": 2,
-    "maxTokensPerDay": 500000
-  }
-}
-```
-
-| Field | Default | What it controls |
-|---|---|---|
-| `enabled` | `false` | Master switch; hot-reloads immediately without restarting the hub |
-| `cooldownSecs` | `60` | Short pause after the queue and task pool drain before launching the next `P2` pass |
-| `maxConsecutivePasses` | `8` | Maximum consecutive autonomous passes without a new user message (`P0`) |
-| `maxConsecutiveNoops` | `2` | Circuit breaker: consecutive `NOTHING` / no-progress / error passes before sleeping until new input, task settlement, schedule, or goal/config change |
-| `maxTokensPerDay` | `500000` | Daily UTC token cap dedicated to Autopilot (isolated from DMN and Goal Review budgets) |
-
-Guardrails built into code:
-- **Zero-goal zero-token skip**: if `~/.nypi/goals.md` has no open goals, Autopilot skips without calling a model.
-- **Strict P0/P1 preemption**: any user signal (`P0`), task settlement, fired schedule, or inbound webhook (`P1`)
-  cancels a pending cooldown immediately and resets the consecutive pass / circuit-breaker counters (settlements from
-  Autopilot's own tasks reset the no-op streak while keeping the consecutive-pass cap intact).
-- **Immediate hot-disable**: turning `autopilot.enabled` off in `~/.nypi/settings.json` or the board's **Settings →
-  Autonomy** panel cancels any armed cooldown at once.
-- **User-only**: `autopilot`, `dmn`, and `goals` are user-only settings and cannot be enabled or relaxed by a project's
-  `.nypi/settings.json`.
 
 ### Handing things in (the inbound webhook)
 
@@ -1188,24 +1182,13 @@ To have her move a goal forward now:
 nypi goals review
 ```
 
-She picks the goal that matters most and can move without you, does the step (or delegates it), updates the goal, and
-reports; if nothing can move without you, she says what she needs. A review works in the goal's `dir` and can change
-files there, like any task. To have the hub review every few hours, behind whatever task is under way (with chat
-in front, the review is the Principal's, using its own daily budget decoupled from DMN and hot-reloaded without
-restarting the hub):
-
-```json
-{
-  "goals": {
-    "reviewEveryHours": 6,
-    "maxReviewsPerDay": 4,
-    "maxTokensPerDay": 300000
-  }
-}
-```
-
-`goals.maxReviewsPerDay` (default `4`) and `goals.maxTokensPerDay` (default `300000`) are tracked separately from DMN
-and Autopilot passes, so exhausting DMN's daily quota never starves scheduled goal reviews and vice versa.
+It asks for a Global Duty Review that takes your goals first (see The Global Duty Review): she picks the goal that
+matters most and can move without you, does the step as a checked draft (or starts a task for it), records what moved
+and the next step, and goes on with the rest of her duties; if nothing can move without you, she says what she needs.
+Where the hub runs with chat in front the review is the Principal's, and you hear of it through chat. Anywhere else
+it runs as a task of its own and can change files in the goal's `dir`, like any task. Nothing has to be set for your
+goals to be looked at regularly: every Global Duty Review does, urgent and overdue deadlines first, then the goal left
+longest.
 
 ### Watchdog
 
@@ -1290,9 +1273,10 @@ With one (see Chat mode), a separate request starts a task beside the first, up 
 told what else is under way (tasks beside this one, jobs a schedule started, runs in other programs), so you can
 ask about any of it.
 
-**Schedules and goal reviews** go to the hub as messages: a schedule's prompt joins the conversation after
-whatever is running, as a task of its own, and works in the folder (and on the device) it was set in;
-`nypi goals review` works in the hub's own folder.
+**Schedules and reviews asked for by hand** go to the hub as messages: a schedule's prompt joins the conversation
+after whatever is running, as a task of its own, and works in the folder (and on the device) it was set in;
+`nypi dmn run` and `nypi goals review` are handed to the hub's Principal when chat is in front, and run in the
+command's own process otherwise.
 
 Conversations the hub held per folder before this version are still in `~/.nypi/sessions/`; open one with
 `nypi --standalone -c` in its folder. The hub does not continue them.
@@ -1301,7 +1285,8 @@ Conversations the hub held per folder before this version are still in `~/.nypi/
 tool set given on the command line; `--session` and `--no-session`; `--json`, `--mode`, and `nypi rpc`; and a chat
 model of its own (`--chat-model`) or none (`--no-chat`). `nypi` says so when that is why. Such a session runs the
 same hub inside its own process, so the terminal, `-p`, and the full-screen UI behave as they do with the hub;
-it ends when you leave. Idle passes (the DMN) run inside the hub, as a job of their own, not in a conversation.
+it ends when you leave. One Principal of your home starts the Global Duty Review, the hub's when it runs with a chat
+model: a session of its own beside it starts none.
 
 What the hub does when nobody is attached:
 - a finished task's status line, and an approval she is waiting for, reach you as notices (see Status lines and
@@ -1330,8 +1315,8 @@ so. `"board": { "enabled": false }` leaves the board to you.
 foreground, for trying it or for another service manager. The agent's own tools cannot talk to the hub: a message on its socket
 counts as yours.
 
-The supervisor also does the rounds that must not depend on the hub: it checks tasks, fires schedules, starts
-idle passes when they are due, and sends again any notice that has not reached you.
+The supervisor also does the rounds that must not depend on the hub: it checks tasks, fires schedules, and sends
+again any notice that has not reached you. It starts no review: that is the Principal's.
 
 ```bash
 nypi status
@@ -1575,7 +1560,7 @@ Run `nypi board` again while one runs and it opens that board instead: in NyPi.a
 default browser. `nypi board --link` only prints the link.
 
 The board is mission control for Lucia's three planes (Chat, Principal, Worker). Its words are concise Chinese, with
-the system's own names (Principal, Worker, Cache Hit, Vault, Memory, DMN, and the like) kept as they are. On a computer
+the system's own names (Principal, Worker, Cache Hit, Vault, Memory, and the like) kept as they are. On a computer
 a sidebar leads to each view; on a phone, five tabs at the bottom and a small bar at the top with the dots of what runs
 and Settings. Across the top of a wide view a quiet bar shows only what is happening: the Principal while it works or
 holds work back, the Workers while they run, and how many things wait for you (待你处理), each leading to where it is
@@ -1598,15 +1583,17 @@ shown in full. The day's spend is under 健康 (Health), not there.
   stands; while it runs, its one run card sits under the header with *Steer*, *Interrupt Tool*, and *Stop*. Its report
   is shown beside the evidence behind it, and *Step by step* is the whole story, growing while it runs.
 - **大脑 (Brain)**: what Lucia knows, read only: the Vault (notes by folder, a note beside the list), Memory, the
-  Portrait, her Self prompt and reflections, idle passes (DMN), and Assets (secrets only as `cred://` handles).
+  Portrait, her Self prompt and reflections, the day's reviews (履职复盘), and Assets (secrets only as `cred://`
+  handles).
 - **健康 (Health)**: cost and Cache Hit by plane and model, tool health, reliability, the Outbox (notices waiting to
   reach you and how each went), your devices and requests to join, and the System map: every module in its region, the
   connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow dot is not
   open, dashed is off, red needs attention; a line that moves has work going over it. Point at a module to light what
   it is connected to; select it to read what it is for, its numbers, and where it lives in the code. The chips show
   one kind of connection at a time. Below the map the same modules are a list, for a phone.
-- **设置 (Settings)**: the model and thinking level of each part of Lucia, who runs the Principal, the specialists she
-  can hand work to (read only), and every prompt she reads, editable.
+- **设置 (Settings)**: the model and thinking level of each part of Lucia, who runs the Principal, the Global Duty
+  Review's one switch (自主推进: 关闭 or 开启), the specialists she can hand work to (read only), and every prompt she
+  reads, editable.
 
 Links open one thing: `/?approval=<id>`, `/?join=<code>`, `/?turn=<id>`, `/task/<id>`, `/activation/<id>`,
 `/trace/<id>`; older ones (`/notes?path=<note>`, `/activity`, `/devices`, `/system`) still lead to their place. Secrets

@@ -7,11 +7,11 @@
 //!
 //! It is one, and does one thing at a time: an **activation**. Whatever wakes it (the user
 //! through the chat module, P0; a task that settled, material handed in, a schedule's prompt,
-//! P1; idle time, P2) becomes an activation with an id (`a-...`), queued by priority. When the
-//! user's signal arrives while a lower one runs, only the model's request in flight is
-//! stopped: the steps it completed are kept, the activation is suspended, the user's runs to
-//! its end, and the suspended one resumes with a note of what was decided meanwhile, read from
-//! the decision journal. A second signal from the user while theirs runs joins it.
+//! P1; a Global Duty Review, P2) becomes an activation with an id (`a-...`), queued by
+//! priority. When the user's signal arrives while a lower one runs, only the model's request in
+//! flight is stopped: the steps it completed are kept, the activation is suspended, the user's
+//! runs to its end, and the suspended one resumes with a note of what was decided meanwhile,
+//! read from the decision journal. A second signal from the user while theirs runs joins it.
 //!
 //! Nothing here happens out of sight: every activation's steps are written to
 //! `principal/activations/<id>.jsonl` as they happen, its life to `stores/activations.jsonl`,
@@ -71,7 +71,7 @@ pub enum Priority {
     P0,
     /// An event: a task settled, material was handed in, a schedule fired.
     P1,
-    /// Idle time: a pass over goals and the vault.
+    /// The Global Duty Review (decision D145): nobody asked, she looks over her duties.
     P2,
 }
 
@@ -128,7 +128,9 @@ pub enum Trigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<Focus>,
     },
-    /// Idle time: a pass over what is open.
+    /// A Global Duty Review (decision D145; `idle` in every log since D85): `why` is the word of
+    /// the clock it came by (`dmn::Why::word`: `quiet`, `periodic`, or `manual` for one asked for
+    /// by hand), `digest` the state it opens with.
     Idle { why: String, digest: String },
 }
 
@@ -231,7 +233,7 @@ impl Trigger {
 
     /// The trace what woke the Principal belongs to, when it came from one (decision D121): the
     /// user's turn behind a signal, the trace a settled task was started in (a batch's first
-    /// task's that names one). A schedule, inbound material, and idle time begin a trace of
+    /// task's that names one). A schedule, inbound material, and a review begin a trace of
     /// their own, under the activation's id.
     pub fn trace_id(&self) -> Option<&str> {
         match self {
@@ -280,10 +282,10 @@ impl Trigger {
             }
             Trigger::Inbound { note, .. } => format!("File {note}"),
             Trigger::SchedulePrompt { text, .. } => format!("Scheduled: {}", crate::ledger::short_title(text)),
-            Trigger::Idle { why, .. } => match why.as_str() {
-                "autopilot" => "Autopilot pass".into(),
-                "goal review" => "Goal review".into(),
-                _ => format!("Idle pass ({why})"),
+            Trigger::Idle { why, .. } => match crate::dmn::Why::of_word(why) {
+                crate::dmn::Why::Quiet => "Global review (work went quiet)".into(),
+                crate::dmn::Why::Periodic => "Global review (hourly)".into(),
+                _ => "Global review (asked for)".into(),
             },
         }
     }
@@ -396,7 +398,8 @@ impl Trigger {
                 )
             }
             Trigger::Idle { why, digest } => {
-                prompts.render("principal-idle", &[("why", why.as_str()), ("digest", digest.as_str())])
+                let why = crate::dmn::Why::of_word(why).told();
+                prompts.render("principal-idle", &[("why", why), ("digest", digest.as_str())])
             }
         }
     }
@@ -625,6 +628,15 @@ pub struct PrincipalHandle {
     journal: DecisionJournal,
     paths: Paths,
     standing: Arc<Mutex<fallback::Standing>>,
+    review: Arc<ReviewWatch>,
+}
+
+/// The Global Duty Review's clocks (decision D145), and the signal that a run began or ended: the
+/// runner reads the clocks when it has nothing to do, and the handle is told of every run, so the
+/// quiet clock runs from the moment work stopped, whatever the runner was doing then.
+struct ReviewWatch {
+    clocks: Mutex<crate::global_review::Clocks>,
+    changed: tokio::sync::Notify,
 }
 
 impl PrincipalHandle {
@@ -648,6 +660,20 @@ impl PrincipalHandle {
         let id = new_activation_id();
         self.wake_with(id.clone(), trigger);
         id
+    }
+
+    /// A run began or ended, the pool's or the conversation's own worker's, and `executing` says
+    /// whether any works now. The Global Duty Review comes ten minutes after the last one stops
+    /// (decision D145).
+    pub fn work_changed(&self, executing: bool) {
+        self.review.clocks.lock().unwrap().work(executing, tokio::time::Instant::now());
+        self.review.changed.notify_one();
+    }
+
+    /// Whether a Global Duty Review runs or waits now: there is one at a time (decision D145).
+    pub fn reviewing(&self) -> bool {
+        let status = self.status.lock().unwrap();
+        status.active.iter().chain(&status.suspended).chain(&status.queued).any(|activation| activation.kind == "idle")
     }
 
     /// What it is doing, and what it runs on (decision D144).
@@ -756,8 +782,8 @@ pub struct PrincipalParts {
     pub board: Option<Arc<crate::board_link::BoardLink>>,
     /// The episodic memory a briefing pack draws facts from.
     pub valve: Option<crate::valve::MemoryValve>,
-    /// Hot-reloaded settings (DMN, GoalReview, Autopilot, vault archive age), read fresh on each
-    /// activation and Autopilot tick instead of cloned at startup (decision D142).
+    /// The settings as they are now (the Global Duty Review's switch, the vault's archive age),
+    /// read again whenever they are used, never only at the start (decisions D142, D145).
     pub live_settings: Arc<crate::live_settings::LiveSettings>,
     /// How a reply that failed with a transient error is retried (`settings.retry`); a review
     /// that failed for good is held as long as a first retry waits before it runs again.
@@ -766,6 +792,9 @@ pub struct PrincipalParts {
     pub inspector: Arc<crate::inspector::Inspector>,
     /// What the read model keeps between reads (decision D121): the sessions its reviews read.
     pub reads: Arc<crate::read_model::ReadCache>,
+    /// The hub's flag for a move to another machine (decision D95): once one began, no Global
+    /// Duty Review starts.
+    pub handing_over: crate::runtime::HandingOver,
 }
 
 /// Start the Principal in a task of its own.
@@ -774,12 +803,18 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
     let status: Arc<Mutex<PrincipalStatus>> = Arc::default();
     let journal = DecisionJournal::new(&parts.paths);
     let standing: Arc<Mutex<fallback::Standing>> = Arc::default();
+    // The review's clocks run from here: a process that just started never reviews at once.
+    let review = Arc::new(ReviewWatch {
+        clocks: Mutex::new(crate::global_review::Clocks::new(tokio::time::Instant::now())),
+        changed: tokio::sync::Notify::new(),
+    });
     let handle = PrincipalHandle {
         inbox,
         status: status.clone(),
         journal: journal.clone(),
         paths: parts.paths.clone(),
         standing: standing.clone(),
+        review: review.clone(),
     };
     let current: CurrentSlot = Arc::default();
     // The stores' tools, with what each change was for: a schedule is set for a goal and by an
@@ -811,6 +846,11 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         warm: fallback::warm(parts.acp.as_ref(), &parts.scrubber),
         standing,
         unmet_said: Default::default(),
+        review_on: parts.live_settings.settings().global_review.enabled,
+        review_capped: false,
+        review_turn: None,
+        review_waited: false,
+        review,
         parts,
         agent: Some(agent),
         logs,
@@ -820,7 +860,6 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         queued: Vec::new(),
         suspended: Vec::new(),
         held: Vec::new(),
-        autopilot: crate::autopilot::AutopilotController::new(),
         settings_changed,
     };
     tokio::spawn(executive.run(waking));

@@ -12,8 +12,9 @@ pub use nypi_vault::shared::SharedByKey;
 /// any more is let go.
 static LIVE_SCRUBBERS: SharedByKey<std::path::PathBuf, nypi_vault::secrets::LiveScrubber> = SharedByKey::new();
 
-/// Per-home notification bus fired whenever this process saves `settings.json` (decision D142),
-/// so long-lived loops (the scheduler, Autopilot) wake immediately instead of polling disk.
+/// Per-home signal fired whenever this process saves `settings.json` (decision D142), so what
+/// follows the settings for as long as it lives (the Principal's review clocks, decision D145)
+/// wakes at once instead of polling the disk.
 static SETTINGS_CHANGED: SharedByKey<std::path::PathBuf, tokio::sync::Notify> = SharedByKey::new();
 
 /// The live scrubber of the NyPi home `home`, shared with every other holder of it.

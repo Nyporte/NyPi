@@ -841,16 +841,10 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
                 off_thread(board, move |board| super::settings::reset_prompt(&board.paths, &name)).await,
             );
         }
-        Action::SetDmn { dmn } => {
-            return acted(board, off_thread(board, move |board| super::settings::set_dmn(&board.paths, dmn)).await);
-        }
-        Action::SetGoals { goals } => {
-            return acted(board, off_thread(board, move |board| super::settings::set_goals(&board.paths, goals)).await);
-        }
-        Action::SetAutopilot { autopilot } => {
+        Action::SetGlobalReview { enabled } => {
             return acted(
                 board,
-                off_thread(board, move |board| super::settings::set_autopilot(&board.paths, autopilot)).await,
+                off_thread(board, move |board| super::settings::set_global_review(&board.paths, enabled)).await,
             );
         }
     };

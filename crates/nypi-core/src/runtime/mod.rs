@@ -59,19 +59,38 @@ pub use runs_on::RunsOn;
 pub(crate) use runs_on::agent_on;
 
 /// Whether the hub these runtimes work for is handing over to another machine (decision D95),
-/// shared by the hub with every runtime it makes (decision D128). While it is, a run stopped
-/// there stays running in the ledger: the hub that takes over finds it interrupted and resumes
-/// it, as after a restart (decision D22), instead of seeing a task the user stopped.
+/// shared by the hub with every runtime it makes (decision D128). A move has two moments. It
+/// begins (`begin`): from then on the hub starts nothing of its own (no Global Duty Review,
+/// decision D145), while what runs is given time to end. Then its work is stopped (`set`): a run
+/// stopped while that is on stays running in the ledger, so the hub that takes over finds it
+/// interrupted and resumes it, as after a restart (decision D22), instead of seeing a task the
+/// user stopped. A process whose move began ends with it, so `begin` is never taken back.
 #[derive(Clone, Debug, Default)]
-pub struct HandingOver(Arc<std::sync::atomic::AtomicBool>);
+pub struct HandingOver(Arc<Moving>);
+
+#[derive(Debug, Default)]
+struct Moving {
+    begun: std::sync::atomic::AtomicBool,
+    stopping: std::sync::atomic::AtomicBool,
+}
 
 impl HandingOver {
+    /// The move began: nothing new is started from here on.
+    pub fn begin(&self) {
+        self.0.begun.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a move began, its work stopped yet or not.
+    pub fn has_begun(&self) -> bool {
+        self.0.begun.load(std::sync::atomic::Ordering::SeqCst) || self.is_on()
+    }
+
     pub fn set(&self, on: bool) {
-        self.0.store(on, std::sync::atomic::Ordering::SeqCst);
+        self.0.stopping.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn is_on(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -215,7 +234,7 @@ impl Drop for ThreadEnd {
 pub enum Job {
     Prompt(String),
     Resume(TaskId),
-    /// A prompt that did not come from the user (a timer, a condition, a goal review, the DMN):
+    /// A prompt that did not come from the user (a timer, a condition, a review run by hand):
     /// its pulse names where it came from, so it is never mistaken for the user's own words.
     Sourced {
         text: String,
@@ -782,6 +801,11 @@ impl Runtime {
     /// The model settings as the files say now (decision D106).
     pub fn live_settings(&self) -> Arc<crate::live_settings::LiveSettings> {
         self.live_settings.clone()
+    }
+
+    /// The hub's flag for a move, as this runtime was given it.
+    pub fn handing_over(&self) -> HandingOver {
+        self.handing_over.clone()
     }
 
     /// The model a task started now works on: the one the settings chose since this runtime

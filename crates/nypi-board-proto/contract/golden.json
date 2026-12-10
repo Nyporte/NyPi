@@ -484,6 +484,12 @@
     "record",
     "notice"
   ],
+  "ReviewStanding": [
+    "off",
+    "running",
+    "noPrincipal",
+    "capped"
+  ],
   "LiveEvent": [
     {
       "event": "now",
@@ -1025,33 +1031,8 @@
       "name": "chat"
     },
     {
-      "action": "setDmn",
-      "dmn": {
-        "enabled": true,
-        "idleMinutes": 30,
-        "minIntervalMinutes": 120,
-        "everyHours": 12.0,
-        "maxPassesPerDay": 6,
-        "maxTokensPerDay": 300000
-      }
-    },
-    {
-      "action": "setGoals",
-      "goals": {
-        "reviewEveryHours": 4.0,
-        "maxReviewsPerDay": 6,
-        "maxTokensPerDay": 300000
-      }
-    },
-    {
-      "action": "setAutopilot",
-      "autopilot": {
-        "enabled": true,
-        "cooldownSecs": 60,
-        "maxConsecutivePasses": 8,
-        "maxConsecutiveNoops": 2,
-        "maxTokensPerDay": 500000
-      }
+      "action": "setGlobalReview",
+      "enabled": false
     }
   ],
   "ActionResult": [
@@ -1590,25 +1571,14 @@
         "fallbackToNative": true,
         "nativeModel": "provider/model-a"
       },
-      "dmn": {
+      "globalReview": {
         "enabled": true,
-        "idleMinutes": 30,
-        "minIntervalMinutes": 120,
-        "everyHours": 12.0,
-        "maxPassesPerDay": 6,
-        "maxTokensPerDay": 300000
-      },
-      "goals": {
-        "reviewEveryHours": 4.0,
-        "maxReviewsPerDay": 6,
-        "maxTokensPerDay": 300000
-      },
-      "autopilot": {
-        "enabled": false,
-        "cooldownSecs": 60,
-        "maxConsecutivePasses": 8,
-        "maxConsecutiveNoops": 2,
-        "maxTokensPerDay": 500000
+        "standing": "running",
+        "quietMinutes": 10,
+        "periodicMinutes": 60,
+        "reviewsToday": 3,
+        "lastAt": "2026-11-30T09:20:00Z",
+        "lastOutcome": "note"
       }
     },
     {
@@ -1621,25 +1591,12 @@
         "choices": [{ "runner": "native", "available": true }],
         "fallbackToNative": false
       },
-      "dmn": {
+      "globalReview": {
         "enabled": false,
-        "idleMinutes": 30,
-        "minIntervalMinutes": 120,
-        "everyHours": 12.0,
-        "maxPassesPerDay": 6,
-        "maxTokensPerDay": 300000
-      },
-      "goals": {
-        "reviewEveryHours": 0.0,
-        "maxReviewsPerDay": 6,
-        "maxTokensPerDay": 300000
-      },
-      "autopilot": {
-        "enabled": false,
-        "cooldownSecs": 60,
-        "maxConsecutivePasses": 8,
-        "maxConsecutiveNoops": 2,
-        "maxTokensPerDay": 500000
+        "standing": "off",
+        "quietMinutes": 10,
+        "periodicMinutes": 60,
+        "reviewsToday": 0
       }
     }
   ]

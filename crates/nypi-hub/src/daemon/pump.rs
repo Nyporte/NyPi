@@ -55,8 +55,6 @@ pub(super) struct Hub {
     /// Nobody can attach to this thread later: it lives inside a terminal's own process, or it
     /// is one job.
     pub(super) local: bool,
-    /// The thread's owner reports its results itself (an idle pass says only its note).
-    pub(super) quiet: bool,
     /// Someone has the board's live stream open, as the process's board link last heard
     /// (decision D104); set for the hub's conversation only.
     pub(super) board_viewed: std::sync::OnceLock<Arc<AtomicBool>>,
@@ -95,7 +93,7 @@ impl Drop for AbortOnDrop {
 }
 
 impl Hub {
-    pub(super) fn new(about: Hello, inspector: Arc<Inspector>, local: bool, quiet: bool) -> Arc<Self> {
+    pub(super) fn new(about: Hello, inspector: Arc<Inspector>, local: bool) -> Arc<Self> {
         Arc::new(Hub {
             lines: broadcast::channel(BACKLOG).0,
             clients: AtomicUsize::new(0),
@@ -109,7 +107,6 @@ impl Hub {
             approvers: AtomicUsize::new(0),
             answering: AtomicUsize::new(0),
             local,
-            quiet,
             board_viewed: std::sync::OnceLock::new(),
         })
     }
@@ -417,7 +414,7 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
         // asked, which streamed it already.
         FromHub::ChatSettled(settled) if settled.stimulus => {
             let text = settled.reply.trim();
-            if !hub.quiet && !hub.attended() && !relayed && !text.is_empty() {
+            if !hub.attended() && !relayed && !text.is_empty() {
                 teller.tell(AlertLevel::Notice, text, None).await;
             }
         }
@@ -450,9 +447,7 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
             let (level, text) = settled_report(settled);
             log(&format!("run settled: {}", text.split(':').next().unwrap_or_default()));
             let took = run.take().map(|run| run.started.elapsed()).unwrap_or_default();
-            if hub.quiet {
-                // Whoever started this job reads the record and says what there is to say.
-            } else if !hub.attended() && !relayed {
+            if !hub.attended() && !relayed {
                 let task = settled.task.as_ref().map(|id| TaskId(id.clone()));
                 teller.tell(level, &text, task.as_ref()).await;
             } else if !relayed && took >= Duration::from_secs(teller.notify.after_seconds) {
@@ -467,7 +462,7 @@ async fn follow(hub: &Arc<Hub>, teller: &Teller, run: &mut Option<Run>, relays: 
 /// A task's result nobody puts in words: a notice of it, unless it was shown to an interface or is
 /// the channel's that asked for it (`relayed`).
 async fn tell_result(hub: &Hub, teller: &Teller, settled: &Settled, relayed: bool) {
-    if hub.quiet || hub.attended() || relayed {
+    if hub.attended() || relayed {
         return;
     }
     let (level, text) = settled_report(settled);
@@ -566,7 +561,7 @@ mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
         let runtime = super::super::tests::runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
-        let hub = Hub::new(Hello::default(), runtime.inspector(), false, false);
+        let hub = Hub::new(Hello::default(), runtime.inspector(), false);
         assert!(!hub.attended(), "nobody attached, and no board");
         let viewed = Arc::new(AtomicBool::new(true));
         hub.board_viewed.set(viewed.clone()).unwrap();
@@ -607,7 +602,7 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let runtime = super::super::tests::runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
         let chat = Hello { chat: Some("faux/faux-1".into()), ..Hello::default() };
-        let hub = Hub::new(chat, runtime.inspector(), false, false);
+        let hub = Hub::new(chat, runtime.inspector(), false);
         let (out, records) = mpsc::unbounded_channel();
         let teller = Teller::new(paths.clone(), Notifier::of_outlets(&paths, crate::notify::Outlets::default()));
         let pumping = tokio::spawn(pump(hub.clone(), records, teller, None));
@@ -649,7 +644,7 @@ mod tests {
     {
         let runtime = super::super::tests::runtime(&paths.home, work, &FauxProvider::new(vec![]));
         let chat = Hello { chat: Some("faux/faux-1".into()), ..Hello::default() };
-        let hub = Hub::new(chat, runtime.inspector(), false, false);
+        let hub = Hub::new(chat, runtime.inspector(), false);
         let (out, records) = mpsc::unbounded_channel();
         let teller = Teller::new(paths.clone(), Notifier::of_outlets(paths, crate::notify::Outlets::default()));
         let pumping = tokio::spawn(pump(hub.clone(), records, teller, None));

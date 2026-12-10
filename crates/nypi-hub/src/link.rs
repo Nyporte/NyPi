@@ -285,15 +285,34 @@ pub async fn deliver_at(
     let Some(mut link) = link else { return Ok(false) };
     let id = new_id();
     link.send(json!({ "id": id, "type": "prompt", "message": text, "source": source, "origin": origin })).await?;
+    taken(&mut link, &id).await.map(|()| true)
+}
+
+/// Ask the running daemon's Principal for a Global Duty Review now (decision D145), handing in
+/// `words` to follow its digest (none for `nypi dmn run`). False when no daemon listens, or its
+/// conversation has no chat in front: there is no Principal then, and whoever asks runs the
+/// review itself. An error when the hub did not take it (another review is under way).
+pub async fn ask_review(paths: &Paths, words: &str, source: &Value, origin: &str) -> anyhow::Result<bool> {
+    let Some(mut link) = Link::hub(paths, None, false).await? else { return Ok(false) };
+    if link.hello.chat.is_none() {
+        return Ok(false);
+    }
+    let id = new_id();
+    link.send(json!({ "id": id, "type": "prompt", "message": words, "source": source, "origin": origin })).await?;
+    taken(&mut link, &id).await.map(|()| true)
+}
+
+/// Wait for the hub's answer to the command `id`: an error when it refused, or left first.
+async fn taken(link: &mut Link, id: &str) -> anyhow::Result<()> {
     while let Some(record) = link.next().await? {
         if let FromHub::Response(response) = record.body
-            && response.answers(&id)
+            && response.answers(id)
         {
             if !response.success {
                 let why = response.error.unwrap_or_else(|| "no reason given".into());
                 anyhow::bail!("the hub did not take it: {why}");
             }
-            return Ok(true);
+            return Ok(());
         }
     }
     anyhow::bail!("the hub closed the connection before taking it")

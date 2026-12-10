@@ -112,9 +112,9 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
     (
         "dmn",
         "always",
-        "Idle passes",
-        "The DMN: while you are away she reviews goals, tasks, and memory, and may act.",
-        "crates/nypi-core/src/dmn.rs",
+        "Global Duty Review",
+        "Ten minutes after work goes quiet, and every hour while it goes on, she looks over the tasks at work, what she promised, the goals, and the vault, and acts on what is not in order.",
+        "crates/nypi-core/src/global_review.rs",
     ),
     (
         "outbox",
@@ -324,7 +324,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
 use EdgeKind::{Message, Notice, Record, Watch, Work};
 
 /// Every connection: from, to, what goes over it, of which kind.
-const LINKS: [(&str, &str, &str, EdgeKind); 71] = [
+const LINKS: [(&str, &str, &str, EdgeKind); 70] = [
     ("owner", "terminal", "you type", Message),
     ("owner", "attach", "you type", Message),
     ("owner", "telegram", "you message", Message),
@@ -345,7 +345,7 @@ const LINKS: [(&str, &str, &str, EdgeKind); 71] = [
     ("thinking", "worker", "steers a run off course", Message),
     ("webhook", "hub", "material for the inbox", Message),
     ("scheduler", "principal", "a fired prompt, with chat in front", Work),
-    ("dmn", "principal", "idle time by two clocks, with chat in front", Work),
+    ("dmn", "principal", "a review when one is due, with chat in front", Work),
     ("principal", "vault", "goals' plans and notes", Record),
     ("principal", "journal", "each decision and step", Record),
     ("chat", "journal", "each turn", Record),
@@ -369,14 +369,13 @@ const LINKS: [(&str, &str, &str, EdgeKind); 71] = [
     ("acp", "inspector", "asks before risky calls", Work),
     ("worker", "compaction", "when the context fills", Work),
     ("worker", "reflection", "after a task", Work),
-    ("dmn", "worker", "an idle pass", Work),
+    ("dmn", "worker", "a review by hand, with no chat in front", Work),
     ("scheduler", "worker", "a fired prompt", Work),
     ("watchdog", "worker", "resumes a cut-off task", Work),
     ("supervisor", "hub", "keeps alive", Watch),
     ("supervisor", "watchdog", "runs its rounds", Watch),
     ("supervisor", "scheduler", "runs its rounds", Watch),
     ("supervisor", "outbox", "sends again", Watch),
-    ("scheduler", "dmn", "starts a pass when due", Watch),
     ("inspector", "tools", "guards every call", Watch),
     ("worker", "bus", "every step is a pulse", Watch),
     ("bus", "inspector", "sees every pulse", Watch),
@@ -673,13 +672,20 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
             }
         }
         "dmn" => {
-            let facts = vec![fact("Passes today", input.dmn_passes_today)];
-            if !settings.dmn.enabled {
-                (NodeState::Off, "turned off (dmn.enabled)".into(), facts, None)
-            } else if of(&|p| p.front_end == "dmn").iter().any(|p| busy(p)) {
-                (NodeState::Active, "a pass is running".into(), facts, None)
+            let facts = vec![fact("Reviews today", input.dmn_passes_today)];
+            // The Principal's own (a `P2` activation), or one run by hand where no Principal is.
+            let reviewing = input.planes.principal.active.as_ref().is_some_and(|active| active.kind == "idle")
+                || of(&|p| p.front_end == "dmn").iter().any(|p| busy(p));
+            let today = format!("{} today", plural(input.dmn_passes_today, "review", "reviews"));
+            if reviewing {
+                (NodeState::Active, "a review is running".into(), facts, None)
+            } else if !settings.global_review.enabled {
+                (NodeState::Off, "turned off (globalReview.enabled)".into(), facts, None)
+            } else if settings.chat.model.is_none() {
+                // The clocks are the Principal's, and there is none without chat in front.
+                (NodeState::Absent, format!("by hand only (nypi dmn run); {today}"), facts, None)
             } else {
-                (NodeState::Ready, format!("{} today", plural(input.dmn_passes_today, "pass", "passes")), facts, None)
+                (NodeState::Ready, today, facts, None)
             }
         }
         "outbox" => {
@@ -1234,7 +1240,7 @@ mod tests {
             "introspect.rs",
             // What chat's lookups read of NyPi itself (D114): part of Chat.
             "observe.rs",
-            // Goals' project plans and the two clocks of idle time: part of Goals (D85).
+            // Goals' project plans and the goal digest a review reads: part of Goals (D85).
             "campaign.rs",
             // A settled task's report and the manifest the harness draws: part of the Principal (D87).
             "evidence.rs",
@@ -1265,9 +1271,9 @@ mod tests {
             // What the user attaches to a message, kept in the vault and put before each plane's
             // model (D141): part of the Vault, Chat, the Principal, and the Worker.
             "attachments.rs",
-            // Budgeted, circuit-broken continuous progression owned by the Principal's runner:
-            // part of the Principal and Idle passes.
-            "autopilot.rs",
+            // What a review reads and leaves (the state digest, the pass log `dmn/passes.jsonl`):
+            // part of the Global Duty Review (D145).
+            "dmn.rs",
             // The machine's awake time, from the wall clock and the monotonic one (D143): part of
             // the Watchdog, the Supervisor, and the Hub's beat.
             "awake.rs",
@@ -1298,7 +1304,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.notify.telegram = false;
         let quiet = build(&Inputs { settings, sandbox_here: true, ..Default::default() });
-        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 71));
+        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 70));
         assert_eq!(node(&quiet, "acp").status, "tasks go to agy by default");
         let state = |id: &str| (node(&quiet, id).state, node(&quiet, id).status.as_str());
         assert_eq!(state("supervisor"), (NodeState::Off, "not installed: nypi hub up"));
@@ -1309,7 +1315,7 @@ mod tests {
         assert_eq!(state("telegram"), (NodeState::Off, "not set up"));
         assert_eq!(state("chat"), (NodeState::Off, "off: one agent does everything"));
         assert_eq!(state("principal"), (NodeState::Off, "off: one agent does everything"));
-        assert_eq!(state("dmn"), (NodeState::Off, "turned off (dmn.enabled)"));
+        assert_eq!(state("dmn"), (NodeState::Absent, "by hand only (nypi dmn run); 0 reviews today"));
         assert_eq!(state("worker"), (NodeState::Ready, "idle; 0 done today"));
         assert_eq!(state("sandbox").0, NodeState::Ready);
         assert_eq!(state("owner"), (NodeState::Ready, "nothing waits for you"));

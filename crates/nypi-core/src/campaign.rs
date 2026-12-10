@@ -1,8 +1,8 @@
 //! The four tiers of a campaign (decision D85): a goal in `goals.md` names its project folder
 //! in the vault (`vault: 10-projects/<slug>`), whose `plan.md` lays out the workstreams; a task
 //! and a schedule carry the goal they serve (`goal`), so a task for a goal sees its plan on every
-//! turn (`<project_plan>`); and idle time is spent by two clocks, how near a goal's deadline is
-//! and how long it has been left, read here as the Principal's goal digest.
+//! turn (`<project_plan>`); and a Global Duty Review reads the goals by two clocks, how near a
+//! goal's deadline is and how long it has been left, made here as the Principal's goal digest.
 
 use std::path::Path;
 
@@ -183,10 +183,10 @@ fn date(goal: &Goal, key: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(goal.attribute(key)?.trim(), "%Y-%m-%d").ok()
 }
 
-/// What idle time is for, by two clocks (the Principal's `P2` activations): goals whose
-/// deadline is near or past and what blocks them (the owner is nudged, through chat), the goals
-/// left longest with the next item of their plan (one is advanced with a task), and the inbox
-/// waiting to be filed.
+/// The goals as a Global Duty Review reads them, by two clocks (the Principal's `P2`
+/// activations): goals whose deadline is near or past and what blocks them (the user is told,
+/// through chat), the goals left longest with the next item of their plan (one is advanced with a
+/// task), and the inbox waiting to be filed.
 pub fn goal_digest(paths: &Paths, now: DateTime<Utc>) -> String {
     let clocks = clocks(paths, now);
     let mut sections = Vec::new();

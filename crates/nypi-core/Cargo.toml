@@ -37,3 +37,5 @@ uuid.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+# The test clock (`start_paused`), so the Global Duty Review's clocks are tested without waiting (D145).
+tokio = { workspace = true, features = ["test-util"] }

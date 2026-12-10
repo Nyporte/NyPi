@@ -14,9 +14,8 @@ pub(crate) enum Role {
     Conversation,
     /// The one thread of a hub inside a terminal's process, named for its front end (`cli`, `print`).
     Local(&'static str),
-    /// One job nobody is talking to (jobs.rs), named for where it came from. A quiet job's
-    /// owner reports its result itself.
-    Job { origin: &'static str, quiet: bool },
+    /// One job nobody is talking to (jobs.rs), named for where it came from.
+    Job { origin: &'static str },
 }
 
 /// One conversation of the hub: a runtime at a folder, its record stream, and its command
@@ -44,10 +43,10 @@ impl Thread {
     /// `outlets` are the channels of the hub it is part of, which its notices are offered first.
     pub(crate) fn start(runtime: Runtime, role: Role, outlets: &Outlets) -> Thread {
         let cwd = runtime.cwd.clone();
-        let (local, channel, quiet) = match role {
-            Role::Conversation => (false, "hub", false),
-            Role::Local(front_end) => (true, front_end, false),
-            Role::Job { origin, quiet } => (true, origin, quiet),
+        let (local, channel) = match role {
+            Role::Conversation => (false, "hub"),
+            Role::Local(front_end) => (true, front_end),
+            Role::Job { origin } => (true, origin),
         };
         // The chat module is part of Lucia wherever a chat model is named (the user's first
         // concept), not a mode of one front end. A job is not a conversation: the worker alone.
@@ -80,7 +79,7 @@ impl Thread {
             local,
             ..Hello::default()
         };
-        let hub = Hub::new(about, runtime.inspector(), local, quiet);
+        let hub = Hub::new(about, runtime.inspector(), local);
         // The board's chat screen shows the conversation, not a terminal's own thread or a job.
         if matches!(role, Role::Conversation)
             && let Some(link) = runtime.board_link()
@@ -139,11 +138,6 @@ impl Thread {
         if let Some(release) = self.release.lock().unwrap().take() {
             let _ = release.send(());
         }
-    }
-
-    /// Whether the chat module (and so the Principal) is in front of this thread's worker.
-    pub(crate) fn has_chat(&self) -> bool {
-        self.hub.about.chat.is_some()
     }
 
     /// The conversation this thread holds (its session's id).

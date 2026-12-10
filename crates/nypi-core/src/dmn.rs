@@ -1,10 +1,9 @@
-//! The default mode network (docs/architecture.md §4.2, requirement R3, decision D37): when
-//! nothing is going on, Lucia looks over her state (open goals, stuck or failed tasks, schedules,
-//! commitments in memory) and decides whether anything deserves action, the way a mind wanders
-//! back to unfinished business. A pass is a task with source `dmn`, run in its own process, and
-//! usually ends in silence; when it did something or the user should know something, it sends a
-//! short note. It acts unasked and spends money, so it is opt-in and capped per day. Passes are
-//! kept in `~/.nypi/dmn/passes.jsonl`, which only the harness writes.
+//! What a Global Duty Review leaves and reads (decision D145; before it, the idle passes of the
+//! default mode network, D37): the passes kept in `~/.nypi/dmn/passes.jsonl`, which only the
+//! harness writes, the digest of Lucia's state a review opens with (open goals, recent tasks,
+//! schedules, commitments in memory, her last note), the vault's upkeep done before one, and the
+//! prompt of a review run by hand where no Principal is (`nypi dmn run` without chat in front).
+//! When a review is due is `global_review.rs`'s.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
-use crate::ledger::{Ledger, TaskState};
+use crate::ledger::Ledger;
 use crate::memory::{MemoryKind, MemoryStore};
 use crate::schedule::ScheduleStore;
 
@@ -21,90 +20,83 @@ pub const NOTHING: &str = "NOTHING";
 const RECENT_TASKS: usize = 10;
 const RECENT_MEMORIES: usize = 10;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DmnSettings {
-    /// Off unless the user turns it on: it acts and spends without being asked.
-    pub enabled: bool,
-    /// Run once nothing has happened for this long.
-    pub idle_minutes: u64,
-    /// And at least this long after the last pass.
-    pub min_gap_hours: f64,
-    /// Optional minute-granularity alias for `minGapHours` (when set in JSON, overrides
-    /// `minGapHours`; omitted on serialization unless explicitly set so existing configs stay tidy).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_interval_minutes: Option<u64>,
-    /// Also run after this long even when the user has been busy throughout (0 disables interval fallback).
-    pub every_hours: f64,
-    pub max_passes_per_day: usize,
-    /// Tokens (input plus output) all DMN passes of a day may use.
-    #[serde(alias = "maxTokensPerDay")]
-    pub daily_tokens: u64,
-    /// Model for passes as `provider/id`; defaults to the agent's.
-    pub model: Option<String>,
-}
-
-impl Default for DmnSettings {
-    fn default() -> Self {
-        DmnSettings {
-            enabled: false,
-            idle_minutes: 30,
-            min_gap_hours: 2.0,
-            min_interval_minutes: None,
-            every_hours: 12.0,
-            max_passes_per_day: 6,
-            daily_tokens: 300_000,
-            model: None,
-        }
-    }
-}
-
-impl DmnSettings {
-    /// Effective minimum gap between DMN passes in hours: honors `minIntervalMinutes` when
-    /// explicitly set in JSON, else `minGapHours`, clamping negative/non-finite values to 0.
-    pub fn effective_min_gap_hours(&self) -> f64 {
-        let raw = self.min_interval_minutes.map(|mins| mins as f64 / 60.0).unwrap_or(self.min_gap_hours);
-        if raw.is_finite() && raw >= 0.0 { raw } else { 0.0 }
-    }
-
-    /// Effective minimum gap between DMN passes in whole minutes (used by the board Settings UI).
-    pub fn min_interval_minutes(&self) -> u64 {
-        self.min_interval_minutes.unwrap_or_else(|| (self.effective_min_gap_hours() * 60.0).round() as u64)
-    }
-
-    /// Effective forced-interval period in hours; `None` when non-positive or non-finite.
-    pub fn effective_every_hours(&self) -> Option<f64> {
-        (self.every_hours.is_finite() && self.every_hours > 0.0).then_some(self.every_hours)
-    }
-}
-
-/// Which autonomous budget pool a `Pass` record belongs to (decision D142).
-/// Legacy `dmn/passes.jsonl` records omit `kind` and deserialize as `PassKind::Dmn`.
+/// Which engine a pass was of. Since decision D145 there is one, and every pass counts against
+/// the one daily cap; the older names stay so that every line of `dmn/passes.jsonl` still reads
+/// (a line from before D142 has no `kind` and is a `Dmn` pass).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PassKind {
+    /// An idle pass of the default mode network (before D145), and what a line without a kind is.
     #[default]
     Dmn,
+    /// A timed goal review (D142 to D145).
     #[serde(alias = "goal_review", alias = "goalreview")]
     GoalReview,
+    /// An Autopilot pass (D142 to D145).
     Autopilot,
+    /// A Global Duty Review (decision D145): what is written now.
+    #[serde(alias = "global_review", alias = "globalreview")]
+    GlobalReview,
 }
 
+/// Why a pass ran. The first three are written now (decision D145); the others are read from
+/// lines older than it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Why {
+    /// Work had been quiet for ten minutes.
+    Quiet,
+    /// An hour had passed since the last review, whatever was working.
+    Periodic,
+    /// The user asked for one (`nypi dmn run`, `nypi goals review`).
+    Manual,
     Idle,
     Interval,
-    Manual,
     #[serde(rename = "goalReview", alias = "goal_review", alias = "goalreview")]
     GoalReview,
     Autopilot,
 }
 
+impl Why {
+    /// The word a pass is recorded and a `Trigger::Idle` is named with.
+    pub fn word(self) -> &'static str {
+        match self {
+            Why::Quiet => "quiet",
+            Why::Periodic => "periodic",
+            Why::Manual => "manual",
+            Why::Idle => "idle",
+            Why::Interval => "interval",
+            Why::GoalReview => "goalReview",
+            Why::Autopilot => "autopilot",
+        }
+    }
+
+    /// The reason a `Trigger::Idle` named with `word`; a word nobody writes now is a review
+    /// somebody asked for.
+    pub fn of_word(word: &str) -> Why {
+        match word {
+            "quiet" => Why::Quiet,
+            "periodic" => Why::Periodic,
+            _ => Why::Manual,
+        }
+    }
+
+    /// What the review is told of why it runs, in its opening line.
+    pub fn told(self) -> &'static str {
+        match self {
+            Why::Quiet => "work has been quiet for ten minutes",
+            Why::Periodic => "an hour has passed since the last review",
+            _ => "asked for by hand",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
+    /// It looked and did nothing.
     Nothing,
+    /// It acted: started or steered a task, changed a store, or had chat tell the user.
     Note,
     Failed,
 }
@@ -113,8 +105,7 @@ pub enum Outcome {
 #[serde(rename_all = "camelCase")]
 pub struct Pass {
     pub at: String,
-    /// Budget pool this pass belongs to (`dmn`, `goalReview`, or `autopilot`).
-    /// Defaults to `dmn` so pre-D142 `passes.jsonl` files remain 100% readable.
+    /// Which engine it was of; `dmn` for a line without one, so every older file still reads.
     #[serde(default)]
     pub kind: PassKind,
     pub why: Why,
@@ -126,6 +117,27 @@ pub struct Pass {
     /// The note sent to the user, if any.
     #[serde(default)]
     pub note: Option<String>,
+    /// The Principal's activation the review was (decision D135: a record says what it is of);
+    /// None for one run by hand where no Principal is, and in lines older than decision D145.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<String>,
+}
+
+impl Pass {
+    /// A Global Duty Review that ended now.
+    pub fn now(why: Why, outcome: Outcome) -> Pass {
+        Pass {
+            at: Utc::now().to_rfc3339(),
+            kind: PassKind::GlobalReview,
+            why,
+            outcome,
+            tokens: 0,
+            cost: 0.0,
+            task: None,
+            note: None,
+            activation: None,
+        }
+    }
 }
 
 pub struct PassLog {
@@ -155,22 +167,13 @@ impl PassLog {
         self.passes().as_ref().clone()
     }
 
-    /// DMN passes and tokens since local midnight (delegates to `today_of(PassKind::Dmn, now)` so
-    /// GoalReview and Autopilot usage never counts against DMN's quota).
+    /// Passes and tokens since local midnight, of every kind: the day has one cap (decision D145).
     pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
-        self.today_of(PassKind::Dmn, now)
-    }
-
-    /// Passes and tokens since local midnight for a single autonomous pool (`PassKind`).
-    pub fn today_of(&self, kind: PassKind, now: DateTime<Utc>) -> (usize, u64) {
         let midnight = now.with_timezone(&chrono::Local).date_naive();
         let passes = self.passes();
         let mut count = 0usize;
         let mut tokens = 0u64;
         for pass in passes.iter() {
-            if pass.kind != kind {
-                continue;
-            }
             if DateTime::parse_from_rfc3339(&pass.at)
                 .is_ok_and(|t| t.with_timezone(&chrono::Local).date_naive() == midnight)
             {
@@ -182,55 +185,12 @@ impl PassLog {
     }
 }
 
-/// Whether a DMN pass should start now, and why; or why not.
-pub fn due(settings: &DmnSettings, paths: &Paths, now: DateTime<Utc>) -> Result<Why, String> {
-    if !settings.enabled {
-        return Err("the DMN is off (dmn.enabled)".into());
-    }
-    let log = PassLog::new(paths.dmn_passes());
-    let (passes, tokens) = log.today_of(PassKind::Dmn, now);
-    if passes >= settings.max_passes_per_day {
-        return Err(format!("{passes} passes today, the most allowed"));
-    }
-    if tokens >= settings.daily_tokens {
-        return Err(format!("{tokens} tokens used today, the daily budget"));
-    }
-    // Only DMN passes govern DMN's gap and interval clock; GoalReview and Autopilot live in
-    // separate pools and must not delay or starve DMN (decision D142).
-    let last_pass = log.passes().iter().rev().find(|p| p.kind == PassKind::Dmn).and_then(|p| parse(&p.at));
-    let min_gap_hours = settings.effective_min_gap_hours();
-    let hours_since = |t: Option<DateTime<Utc>>| t.map_or(f64::INFINITY, |t| (now - t).num_seconds() as f64 / 3600.0);
-    // Asked every scheduler round: looked at in place, not copied.
-    let (running, last_activity) = Ledger::new(paths.ledger()).read(|tasks| {
-        let running =
-            tasks.values().any(|t| matches!(t.state, TaskState::Running | TaskState::Planned) && !t.is_interrupted());
-        (running, tasks.values().filter_map(|t| parse(&t.heartbeat_at)).max())
-    });
-    if running {
-        return Err("a task is running".into());
-    }
-    let idle_minutes = hours_since(last_activity) * 60.0;
-    if idle_minutes >= settings.idle_minutes as f64 && hours_since(last_pass) >= min_gap_hours {
-        return Ok(Why::Idle);
-    }
-    if let Some(every_hours) = settings.effective_every_hours()
-        && hours_since(last_pass) >= every_hours
-    {
-        return Ok(Why::Interval);
-    }
-    if idle_minutes < settings.idle_minutes as f64 {
-        Err(format!("idle {idle_minutes:.0} of {} min", settings.idle_minutes))
-    } else {
-        Err(format!("the last pass was {:.1} h ago, the gap is {min_gap_hours} h", hours_since(last_pass)))
-    }
-}
-
 fn parse(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text).ok().map(|t| t.with_timezone(&Utc))
 }
 
-/// What the vault needs from an idle pass (decision D81): what the harness put away itself,
-/// and what is there for Lucia to file, distil, or write up.
+/// What the vault needs from a review (decision D81): what the harness put away itself, and
+/// what is there for Lucia to file, distil, or write up.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Consolidation {
     /// Workspaces of settled tasks moved to the archive now: from, to.
@@ -330,7 +290,8 @@ fn vault_section(found: &Consolidation, book: &crate::prompt_book::PromptBook) -
     Some(lines.join("\n"))
 }
 
-/// The pass's prompt: the instructions and a digest of the current state.
+/// The prompt of a review run as a task, where no Principal is: the instructions (`idle.md`) and
+/// a digest of the current state.
 pub fn build_prompt(paths: &Paths, now: DateTime<Utc>) -> String {
     build_prompt_with(paths, now, &Consolidation::default())
 }
@@ -342,9 +303,9 @@ pub fn build_prompt_with(paths: &Paths, now: DateTime<Utc>, vault: &Consolidatio
     format!("{instructions}\n\n{}", state_digest(paths, now, vault))
 }
 
-/// The state a pass looks over (the time, goals, recent tasks, schedules, commitments in memory,
-/// its last note, the vault's upkeep), without the instructions of a pass run as a task: the
-/// Principal's idle activations get it with their own (decision D85).
+/// The state a review looks over (the time, goals, recent tasks, schedules, commitments in memory,
+/// its last note, the vault's upkeep), without the instructions of one run as a task: the
+/// Principal's reviews get it with their own (decisions D85, D145).
 pub fn state_digest(paths: &Paths, now: DateTime<Utc>, vault: &Consolidation) -> String {
     let mut sections = vec![format!("Now: {}", now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %A"))];
     let goals = crate::goals::GoalsFile::new(paths.goals()).prompt_section();
@@ -411,6 +372,13 @@ pub fn state_digest(paths: &Paths, now: DateTime<Utc>, vault: &Consolidation) ->
     sections.join("\n\n")
 }
 
+/// What a review opens with (decision D145): the vault's upkeep is done first (`consolidate`),
+/// then come the goals on their two clocks and the state digest.
+pub fn review_digest(paths: &Paths, archive_after_days: u64, now: DateTime<Utc>) -> String {
+    let vault = consolidate(paths, archive_after_days, now);
+    format!("{}\n\n{}", crate::campaign::goal_digest(paths, now), state_digest(paths, now, &vault))
+}
+
 /// What a pass's answer means: silence, or a note for the user.
 pub fn read_answer(answer: &str) -> Option<String> {
     let note: Vec<&str> = answer.lines().take_while(|l| crate::status::parse(l).is_none()).collect();
@@ -423,105 +391,103 @@ pub fn read_answer(answer: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn passes_wait_for_idle_and_respect_the_budget() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths { home: home.path().to_path_buf() };
-        let now = chrono::Local::now()
+    /// Three in the afternoon today, here: an hour either way is the same local day.
+    fn afternoon() -> DateTime<Utc> {
+        chrono::Local::now()
             .date_naive()
             .and_hms_opt(15, 0, 0)
             .unwrap()
             .and_local_timezone(chrono::Local)
             .earliest()
             .unwrap()
-            .with_timezone(&Utc);
-        let mut settings = DmnSettings::default();
-        assert!(due(&settings, &paths, now).is_err(), "off by default");
-        settings.enabled = true;
-        assert_eq!(due(&settings, &paths, now), Ok(Why::Idle), "nothing has ever happened: idle");
+            .with_timezone(&Utc)
+    }
+
+    /// Every line `dmn/passes.jsonl` ever held still reads (decision D145): one from before D142
+    /// without a kind, D142's three kinds with their reasons, and what is written now. Each keeps
+    /// its tokens and cost, and all of them count against the one daily cap.
+    #[test]
+    fn every_older_pass_still_reads_and_counts_once() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let now = afternoon();
+        let at = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let lines = [
+            serde_json::json!({ "at": at, "why": "idle", "outcome": "nothing", "tokens": 1200, "cost": 0.01 }),
+            serde_json::json!({ "at": at, "kind": "dmn", "why": "interval", "outcome": "note", "tokens": 300,
+                "cost": 0.02, "note": "Filed two notes." }),
+            serde_json::json!({ "at": at, "kind": "goalReview", "why": "goalReview", "outcome": "note",
+                "tokens": 5000, "cost": 0.03, "task": "t-7" }),
+            serde_json::json!({ "at": at, "kind": "goal_review", "why": "goal_review", "outcome": "failed",
+                "tokens": 0, "cost": 0.0 }),
+            serde_json::json!({ "at": at, "kind": "autopilot", "why": "autopilot", "outcome": "nothing",
+                "tokens": 900, "cost": 0.04 }),
+            serde_json::json!({ "at": at, "kind": "globalReview", "why": "quiet", "outcome": "note", "tokens": 40,
+                "cost": 0.05 }),
+            serde_json::json!({ "at": at, "kind": "globalReview", "why": "periodic", "outcome": "nothing",
+                "tokens": 60, "cost": 0.06, "activation": "a-9" }),
+            // Yesterday's: read, and not counted today.
+            serde_json::json!({ "at": (now - chrono::Duration::hours(30)).to_rfc3339(), "kind": "autopilot",
+                "why": "manual", "outcome": "note", "tokens": 7, "cost": 1.0 }),
+        ];
+        std::fs::create_dir_all(paths.dmn_passes().parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(paths.dmn_passes(), text).unwrap();
 
         let log = PassLog::new(paths.dmn_passes());
-        let pass = |minutes_ago: i64, tokens: u64| Pass {
-            at: (now - chrono::Duration::minutes(minutes_ago)).to_rfc3339(),
-            kind: PassKind::Dmn,
-            why: Why::Idle,
-            outcome: Outcome::Nothing,
-            tokens,
-            cost: 0.0,
-            task: None,
-            note: None,
-        };
-        log.append(&pass(30, 1000)).unwrap();
-        assert!(due(&settings, &paths, now).unwrap_err().contains("the gap is 2 h"));
-        let later = now + chrono::Duration::hours(3);
-        if later.with_timezone(&chrono::Local).date_naive() == now.with_timezone(&chrono::Local).date_naive() {
-            assert_eq!(due(&settings, &paths, later), Ok(Why::Idle), "the gap passed");
-            log.append(&pass(0, settings.daily_tokens)).unwrap();
-            assert!(due(&settings, &paths, later).unwrap_err().contains("budget"));
-        }
+        let passes = log.load();
+        let kinds: Vec<PassKind> = passes.iter().map(|pass| pass.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                PassKind::Dmn,
+                PassKind::Dmn,
+                PassKind::GoalReview,
+                PassKind::GoalReview,
+                PassKind::Autopilot,
+                PassKind::GlobalReview,
+                PassKind::GlobalReview,
+                PassKind::Autopilot
+            ]
+        );
+        let whys: Vec<Why> = passes.iter().map(|pass| pass.why).collect();
+        assert_eq!(
+            whys,
+            [
+                Why::Idle,
+                Why::Interval,
+                Why::GoalReview,
+                Why::GoalReview,
+                Why::Autopilot,
+                Why::Quiet,
+                Why::Periodic,
+                Why::Manual
+            ]
+        );
+        assert_eq!(passes.iter().map(|pass| pass.tokens).sum::<u64>(), 7507);
+        assert!((passes.iter().map(|pass| pass.cost).sum::<f64>() - 1.21).abs() < 1e-9);
+        assert_eq!((passes[1].note.as_deref(), passes[2].task.as_deref()), (Some("Filed two notes."), Some("t-7")));
+        assert_eq!((passes[5].activation.as_deref(), passes[6].activation.as_deref()), (None, Some("a-9")));
+        assert_eq!(log.today(now), (7, 7500), "every kind of today, and none of yesterday");
+
+        // What is written now reads back as it was, beside the old lines.
+        log.append(&Pass { at: now.to_rfc3339(), tokens: 11, ..Pass::now(Why::Manual, Outcome::Failed) }).unwrap();
+        let last = log.load().pop().unwrap();
+        assert_eq!((last.kind, last.why, last.outcome), (PassKind::GlobalReview, Why::Manual, Outcome::Failed));
+        assert_eq!(log.today(now), (8, 7511));
+        let written = std::fs::read_to_string(paths.dmn_passes()).unwrap();
+        assert!(written.lines().last().unwrap().contains(r#""kind":"globalReview","why":"manual""#), "{written}");
     }
 
     #[test]
-    fn pass_kinds_are_isolated_and_legacy_lines_default_to_dmn() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths { home: home.path().to_path_buf() };
-        let now = chrono::Local::now()
-            .date_naive()
-            .and_hms_opt(15, 0, 0)
-            .unwrap()
-            .and_local_timezone(chrono::Local)
-            .earliest()
-            .unwrap()
-            .with_timezone(&Utc);
-        let log = PassLog::new(paths.dmn_passes());
-
-        // Pre-D142 passes.jsonl line without a `kind` field deserializes as PassKind::Dmn.
-        std::fs::create_dir_all(paths.dmn_passes().parent().unwrap()).unwrap();
-        let legacy = serde_json::json!({
-            "at": (now - chrono::Duration::hours(3)).to_rfc3339(),
-            "why": "idle",
-            "outcome": "nothing",
-            "tokens": 1200,
-            "cost": 0.01
-        });
-        std::fs::write(paths.dmn_passes(), format!("{legacy}\n")).unwrap();
-        assert_eq!(log.today_of(PassKind::Dmn, now), (1, 1200));
-        assert_eq!(log.today_of(PassKind::GoalReview, now), (0, 0));
-        assert_eq!(log.today_of(PassKind::Autopilot, now), (0, 0));
-
-        // GoalReview and Autopilot passes neither exhaust DMN's budget nor reset DMN's min gap.
-        for (kind, why, tokens) in
-            [(PassKind::GoalReview, Why::GoalReview, 500_000), (PassKind::Autopilot, Why::Autopilot, 900_000)]
-        {
-            log.append(&Pass {
-                at: now.to_rfc3339(),
-                kind,
-                why,
-                outcome: Outcome::Note,
-                tokens,
-                cost: 0.0,
-                task: None,
-                note: None,
-            })
-            .unwrap();
+    fn a_reason_is_named_by_one_word_and_read_back_from_it() {
+        for why in [Why::Quiet, Why::Periodic, Why::Manual] {
+            assert_eq!(Why::of_word(why.word()), why);
+            assert_eq!(serde_json::to_value(why).unwrap(), serde_json::json!(why.word()));
         }
-        assert_eq!(log.today(now), (1, 1200));
-        assert_eq!(log.today_of(PassKind::GoalReview, now), (1, 500_000));
-        assert_eq!(log.today_of(PassKind::Autopilot, now), (1, 900_000));
-
-        let settings = DmnSettings { enabled: true, min_gap_hours: 2.0, daily_tokens: 5_000, ..Default::default() };
-        assert_eq!(due(&settings, &paths, now), Ok(Why::Idle));
-
-        // Aliases `minIntervalMinutes` and `maxTokensPerDay` deserialize cleanly.
-        let aliased: DmnSettings = serde_json::from_value(serde_json::json!({
-            "enabled": true,
-            "minIntervalMinutes": 45,
-            "maxTokensPerDay": 42000
-        }))
-        .unwrap();
-        assert_eq!(aliased.min_interval_minutes(), 45);
-        assert!((aliased.effective_min_gap_hours() - 0.75).abs() < 1e-6);
-        assert_eq!(aliased.daily_tokens, 42_000);
+        // What an older hand-over called it is a review somebody asked for.
+        assert_eq!(Why::of_word("goal review"), Why::Manual);
+        assert_eq!(Why::Quiet.told(), "work has been quiet for ten minutes");
     }
 
     #[test]
@@ -535,18 +501,11 @@ mod tests {
     }
 
     #[test]
-    fn idle_time_puts_settled_workspaces_away_and_lists_what_needs_filing() {
-        use crate::ledger::{LedgerEvent, TaskId};
+    fn a_review_puts_settled_workspaces_away_and_lists_what_needs_filing() {
+        use crate::ledger::{LedgerEvent, TaskId, TaskState};
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
-        let now = chrono::Local::now()
-            .date_naive()
-            .and_hms_opt(15, 0, 0)
-            .unwrap()
-            .and_local_timezone(chrono::Local)
-            .earliest()
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = afternoon();
         assert_eq!(consolidate(&paths, 7, now), Consolidation::default(), "no vault: nothing is made for this");
         assert!(!paths.vault().exists());
 

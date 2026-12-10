@@ -415,7 +415,7 @@ async fn hub_command(
                 Some(ScheduleCommand::Tick) => {
                     let settings = settings_with_keys(&paths, cwd)?;
                     let notifier = notify::Notifier::from_settings(&settings, &paths, cwd, true);
-                    scheduler::tick(&paths, &settings.dmn, notifier).await
+                    scheduler::tick(&paths, notifier).await
                 }
             };
         }

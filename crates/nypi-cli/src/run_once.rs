@@ -1,6 +1,7 @@
 //! One job in a runtime of this process, run to its end and printed as it goes: what the
-//! commands a person or cron runs by name use (`nypi tasks resume`, `nypi dmn run`, `nypi goals
-//! review` without a daemon, `nypi specialists run`) and what `--json` prints from. A person's
+//! commands a person or cron runs by name use (`nypi tasks resume`, `nypi specialists run`, and
+//! `nypi dmn run` and `nypi goals review` where no Principal takes the review) and what `--json`
+//! prints from. A person's
 //! own message never comes this way: it goes to a thread of the hub through an interface
 //! (client.rs). Nor does work the hub finds to do by itself: that is a job of the hub (jobs.rs).
 
@@ -128,7 +129,7 @@ pub(crate) async fn print_run(
             eprintln!("error: {error}");
         }
     }
-    // A caller that reports for itself (a DMN pass) sets the threshold out of reach.
+    // A caller that reports for itself (a review run by hand) sets the threshold out of reach.
     let after = runtime.settings.notify.after_seconds;
     let report = notify::run_report(&outcome, started.elapsed());
     if crate::unattended() && after != u64::MAX {

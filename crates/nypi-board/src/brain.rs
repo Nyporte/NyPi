@@ -1,5 +1,5 @@
 //! What Lucia keeps, read-only, for the board's Brain view (decision D107): Memory, the
-//! Portrait, the Self prompt and Reflections, idle passes, Assets, the Outbox, Specialists, and
+//! Portrait, the Self prompt and Reflections, Global Duty Reviews, Assets, the Outbox, Specialists, and
 //! the schedules. Each is read through its own store's reader, from the file the harness keeps
 //! it in. Secrets appear only as `cred://` handles: the secret store is never opened here, and a
 //! memory marked sensitive keeps its text off the board. Every answer is scrubbed again as the
@@ -23,11 +23,12 @@ use super::traces::{Roots, ms_of};
 
 /// Memories `/api/brain/memories` sends at most.
 const MEMORIES_SHOWN: usize = 1000;
-/// Reflections, idle passes, and notices listed at most, newest first.
+/// Reflections, reviews, and notices listed at most, newest first.
 const REFLECTIONS_SHOWN: usize = 50;
 const PASSES_SHOWN: usize = 100;
 const NOTICES_SHOWN: usize = 200;
-/// How far an activation may be from the idle pass, or the firing, it belongs to.
+/// How far an activation may be from the firing it belongs to, or from a review's pass that
+/// does not name its activation (one written before decision D145).
 const PASS_SLACK_MS: i64 = 5 * 60_000;
 
 /// What `/api/brain/memories` was asked for.
@@ -106,7 +107,7 @@ pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainS
         reflections: reflections.len() as u32,
         reflections_updated: reflections.iter().filter_map(|path| modified(path)).max(),
         dmn_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0 as u32,
-        dmn_budget: Some(settings.dmn.max_passes_per_day as u32),
+        dmn_budget: Some(nypi_core::global_review::MAX_PASSES_PER_DAY as u32),
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).list().len() as u32,
         outbox_pending: notices.iter().filter(|notice| notice.is_open()).count() as u32,
         outbox_sent: notices.iter().filter(|notice| !notice.is_open()).count() as u32,
@@ -227,8 +228,10 @@ pub fn self_view(paths: &Paths, settings: &Settings) -> Result<SelfView, ReadErr
     })
 }
 
-/// `/api/brain/dmn`: idle time's budget, and its passes with the traces they are in: the task a
-/// pass started, or the idle activation that began near it.
+/// `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: the switch,
+/// today's reviews of every kind against the day's limit, and the passes with the traces they
+/// are in. A pass names the Principal's activation it was; an older one, or one run by hand where
+/// no Principal is, is found by the task it started or the review activation that began near it.
 pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> DmnView {
     let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
     let mut passes = log.load();
@@ -236,13 +239,9 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
     let is_today = |at: &str| {
         DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&chrono::Local).date_naive() == midnight)
     };
-    let used_today =
-        passes.iter().filter(|pass| pass.kind == nypi_core::dmn::PassKind::Dmn && is_today(&pass.at)).count() as u32;
-    let cost_today = passes
-        .iter()
-        .filter(|pass| pass.kind == nypi_core::dmn::PassKind::Dmn && is_today(&pass.at))
-        .map(|pass| pass.cost)
-        .sum();
+    // Every kind counts: the day has one limit, and an older engine's pass spent of it too.
+    let used_today = passes.iter().filter(|pass| is_today(&pass.at)).count() as u32;
+    let cost_today = passes.iter().filter(|pass| is_today(&pass.at)).map(|pass| pass.cost).sum();
     passes.reverse();
     passes.truncate(PASSES_SHOWN);
     let oldest = passes.iter().filter_map(|pass| ms_of(&pass.at)).min().unwrap_or(now.timestamp_millis());
@@ -257,7 +256,8 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
         .into_iter()
         .map(|pass| {
             let at = ms_of(&pass.at).unwrap_or_default();
-            let trace_id = pass.task.as_deref().and_then(|task| roots.of_task(task)).or_else(|| {
+            let named = pass.activation.as_deref().and_then(|id| roots.of_activation(id));
+            let trace_id = named.or_else(|| pass.task.as_deref().and_then(|task| roots.of_task(task))).or_else(|| {
                 idle.iter()
                     .filter(|(created, _)| (created - at).abs() <= PASS_SLACK_MS)
                     .min_by_key(|(created, _)| (created - at).abs())
@@ -276,8 +276,8 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
         })
         .collect();
     DmnView {
-        enabled: settings.dmn.enabled,
-        budget_per_day: Some(settings.dmn.max_passes_per_day as u32),
+        enabled: settings.global_review.enabled,
+        budget_per_day: Some(nypi_core::global_review::MAX_PASSES_PER_DAY as u32),
         used_today,
         cost_today,
         passes,
@@ -567,22 +567,29 @@ mod tests {
         assert_eq!((summary.assets, summary.outbox_pending, summary.outbox_sent, summary.specialists), (1, 2, 1, 1));
     }
 
+    /// Decision D145: every pass of the day counts against the one limit, whichever engine wrote
+    /// it, and each is linked to its trace: by the activation it names, else the task it
+    /// started, else the review activation that began near it.
     #[test]
-    fn idle_passes_count_against_the_budget_and_link_their_trace() {
+    fn reviews_count_against_the_days_limit_and_link_their_trace() {
+        use nypi_core::dmn::{Outcome, Pass, PassKind, Why};
         let home = Home::new();
         let log = nypi_core::dmn::PassLog::new(home.paths.dmn_passes());
-        let pass = |ago: i64, task: Option<&str>| nypi_core::dmn::Pass {
+        let pass = |ago: i64, kind: PassKind, why: Why| Pass {
             at: home.ago(ago),
-            kind: nypi_core::dmn::PassKind::Dmn,
-            why: nypi_core::dmn::Why::Idle,
-            outcome: nypi_core::dmn::Outcome::Note,
+            kind,
             tokens: 1000,
             cost: 0.01,
-            task: task.map(str::to_string),
             note: Some("Tidied the inbox".into()),
+            ..Pass::now(why, Outcome::Note)
         };
-        log.append(&pass(600, Some("t-dmn"))).unwrap();
-        log.append(&pass(60, None)).unwrap();
+        // An idle pass of before, which started a task; a timed goal review of before, found by
+        // the activation that began near it; and a review of now, long after its activation was
+        // queued, which names it.
+        log.append(&Pass { task: Some("t-dmn".into()), ..pass(600, PassKind::Dmn, Why::Idle) }).unwrap();
+        log.append(&pass(60, PassKind::GoalReview, Why::GoalReview)).unwrap();
+        log.append(&Pass { activation: Some("a-late".into()), ..pass(30, PassKind::GlobalReview, Why::Periodic) })
+            .unwrap();
         home.task(TaskSpec {
             id: "t-dmn",
             goal: "Tidy",
@@ -594,32 +601,51 @@ mod tests {
             origin: "dmn",
             ..Default::default()
         });
+        let review = |why: &str| nypi_core::principal::Trigger::Idle { why: why.into(), digest: String::new() };
         home.activation(
             "a-idle",
             &[
-                created(
-                    &home,
-                    61,
-                    Priority::P2,
-                    "Idle pass",
-                    nypi_core::principal::Trigger::Idle { why: "idle".into(), digest: String::new() },
-                ),
+                created(&home, 61, Priority::P2, "Goal review", review("goalReview")),
                 finished(&home, 55, "Nothing", 0.0),
             ],
         );
+        home.activation(
+            "a-late",
+            &[
+                created(&home, 3000, Priority::P2, "Global review (hourly)", review("periodic")),
+                finished(&home, 31, "Nothing", 0.0),
+            ],
+        );
         let mut settings = Settings::default();
-        settings.dmn.enabled = true;
-        settings.dmn.max_passes_per_day = 4;
         let view = dmn(&ReadCache::new(), &home.paths, &settings, home.now);
-        assert!(view.enabled);
-        assert_eq!(view.budget_per_day, Some(4));
-        // Both passes are today unless the test runs in the first minutes after midnight.
-        assert!(view.used_today >= 1 && view.cost_today >= 0.01);
-        assert_eq!(view.passes.len(), 2);
-        assert_eq!((view.passes[0].why.as_str(), view.passes[0].outcome.as_str()), ("idle", "note"));
-        assert_eq!(view.passes[0].trace_id.as_deref(), Some("a-idle"), "the idle activation near it");
-        assert_eq!(view.passes[1].trace_id.as_deref(), Some("t-dmn"), "the task it started");
-        assert_eq!(summary(&home.paths, &settings, home.now).dmn_budget, Some(4));
+        assert!(view.enabled, "on unless the user turned it off");
+        let limit = nypi_core::global_review::MAX_PASSES_PER_DAY as u32;
+        assert_eq!(view.budget_per_day, Some(limit), "the limit is code's, not a setting");
+        // Those of the local day count, whatever hour the test runs at (the minutes after
+        // midnight included, when the earlier ones are yesterday's).
+        let day = |at: DateTime<Utc>| at.with_timezone(&chrono::Local).date_naive();
+        let of_today =
+            [600, 60, 30].into_iter().filter(|ago| day(home.now - chrono::Duration::seconds(*ago)) == day(home.now));
+        let of_today = of_today.count();
+        assert_eq!(view.used_today as usize, of_today, "{view:?}");
+        assert!((view.cost_today - 0.01 * of_today as f64).abs() < 1e-9, "{view:?}");
+        assert_eq!(view.passes.len(), 3);
+        let shown: Vec<(&str, &str, Option<&str>)> = view
+            .passes
+            .iter()
+            .map(|pass| (pass.why.as_str(), pass.outcome.as_str(), pass.trace_id.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("periodic", "note", Some("a-late")),
+                ("goalReview", "note", Some("a-idle")),
+                ("idle", "note", Some("t-dmn")),
+            ]
+        );
+        assert_eq!(summary(&home.paths, &settings, home.now).dmn_budget, Some(limit));
+        settings.global_review.enabled = false;
+        assert!(!dmn(&ReadCache::new(), &home.paths, &settings, home.now).enabled);
     }
 
     #[test]

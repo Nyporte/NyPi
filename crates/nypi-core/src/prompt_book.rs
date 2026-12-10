@@ -311,8 +311,8 @@ pub const PROMPTS: &[PromptInfo] = &[
     },
     PromptInfo {
         name: "principal-idle",
-        title: "Principal: idle activation",
-        reads: "Opening message of a Principal P2 idle activation.",
+        title: "Principal: Global Duty Review",
+        reads: "Opening message of a Global Duty Review, the Principal's own look at her duties (P2).",
         builtin: include_str!("../prompts/principal-idle.md"),
         placeholders: &["{{why}}", "{{digest}}"],
     },
@@ -346,11 +346,11 @@ pub const PROMPTS: &[PromptInfo] = &[
         builtin: include_str!("../prompts/webhook-filing.md"),
         placeholders: &["{{note}}", "{{files}}", "{{from}}"],
     },
-    // --- Goals, reflection, portrait, DMN, observer, compaction ---
+    // --- Global Duty Review, reflection, portrait, observer, compaction ---
     PromptInfo {
         name: "goal-review",
-        title: "Goal review",
-        reads: "The message that starts a timed review of your goals.",
+        title: "Global Duty Review: goals first",
+        reads: "What nypi goals review adds to a Global Duty Review: the goals are taken first.",
         builtin: include_str!("../prompts/goal-review.md"),
         placeholders: &[],
     },
@@ -384,16 +384,16 @@ pub const PROMPTS: &[PromptInfo] = &[
     },
     PromptInfo {
         name: "idle",
-        title: "Idle time",
-        reads: "Worker-only mode (no conversation model set): what Lucia does with time nobody asked her for. With \
-                one, `principal-idle` is used instead.",
+        title: "Global Duty Review (no chat)",
+        reads: "Worker-only mode (no conversation model set): a Global Duty Review you start by hand (nypi dmn \
+                run, nypi goals review). With one, `principal-idle` is used instead.",
         builtin: include_str!("../prompts/idle.md"),
         placeholders: &[],
     },
     PromptInfo {
         name: "idle-notes",
-        title: "Idle time: notes",
-        reads: "How she tidies her notes in idle time.",
+        title: "Global Duty Review: notes",
+        reads: "How she tidies her notes during a Global Duty Review.",
         builtin: include_str!("../prompts/idle-notes.md"),
         placeholders: &[],
     },

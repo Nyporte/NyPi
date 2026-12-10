@@ -113,8 +113,20 @@ never edit that tree.
   actions take only what it offers. `nypi eval` pins it to `native`.
 - A goal's campaign is `10-projects/<slug>/plan.md` in the vault (decision D85). What the Principal starts or sets for
   a goal carries it (`goal` on `TaskBrief` and `start_task`, `goal_id` in the ledger, `goal` on a schedule), with
-  the activation that started it. Idle time, timed goal reviews, fired schedules, and webhook material reach the
+  the activation that started it. A Global Duty Review, fired schedules, and webhook material reach the
   Principal as activations when chat is in front; nothing posts a note to the user beside chat.
+- One thing starts work nobody asked for (decision D145): the Global Duty Review (`nypi-core/src/global_review.rs`),
+  the Principal's `P2` activation in which Lucia looks over her duties (the tasks at work, what she promised, the
+  goals, the vault). The Principal's runner alone starts it, by two clocks (ten minutes after work goes quiet, an hour
+  after the last review whatever is working) and one switch (`globalReview.enabled`, on unless the user turned it
+  off, in `USER_ONLY_SETTINGS`). Never add a second trigger for unasked work (not in the scheduler, the supervisor,
+  the shell, or a job), a setting beside the switch (the clocks and the day's limit are constants in code), or a
+  budget of its own. The clocks are given every instant they use: tests inject them and nothing sleeps. A review asked
+  for by hand (`nypi dmn run`, `nypi goals review`) is the same activation (`principal::handed`), there is one at a
+  time, and a hub being moved starts none. One Principal of a home runs the clocks: it holds the round lock
+  `run/review.lock` for its life, and another process's Principal (a terminal's own session beside the hub) starts
+  none. Every review is a line in `dmn/passes.jsonl`, whose older kinds and reasons must keep reading, and `nypi eval`
+  keeps reviews off in its isolated settings.
 - What the planes run on stays steady and honest (decision D104): a task the Principal starts runs in a session of
   its own; a failed review is never taken as accepted (one review again, then the user is told); no failed reply is
   kept in chat's history; the leading system prompt never changes mid-run on any provider (updates go into the
@@ -146,7 +158,7 @@ never edit that tree.
   a plane writes reaches the board as its flight (`PlaneReporter`), whole when a board connects mid-turn; a running
   command's `output_tail` is scrubbed whole before it is kept or sent. The board's page (decision D107) is mission
   control for the three planes: it names them as they are (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Evidence
-  Manifest, Cache Hit, Vault, Memory, Portrait, DMN), keeps one live stream at its root, and keeps its deep links
+  Manifest, Cache Hit, Vault, Memory, Portrait; the Global Duty Review is 全局履职复盘), keeps one live stream at its root, and keeps its deep links
   (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/trace/`) and every older address working. Traces,
   Brain, and telemetry are read from what the planes already log (`board/traces.rs`, `brain.rs`, `telemetry.rs`),
   and so are the attachments beneath a chat reply (`planes::attachments`: a task's report and evidence by the ledger

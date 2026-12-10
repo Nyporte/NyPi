@@ -25,9 +25,7 @@ export type Action =
   | { "action": "setPrincipalFallback", enabled: boolean, }
   | { "action": "savePrompt", name: string, text: string, }
   | { "action": "resetPrompt", name: string, }
-  | { "action": "setDmn", dmn: DmnSetting, }
-  | { "action": "setGoals", goals: GoalsSetting, }
-  | { "action": "setAutopilot", autopilot: AutopilotSetting, };
+  | { "action": "setGlobalReview", enabled: boolean, };
 
 export type ActionResult = {
   ok: boolean,
@@ -50,7 +48,7 @@ export type ActivationCard = {
 /** `/api/activation/:id`: one activation, step by step. */
 export type ActivationDetail = {
   row: ActivationRow,
-  /** What woke it, as indented JSON: chat's hand-over, the settled task, the material, the schedule, or the digest of idle time. */
+  /** What woke it, as indented JSON: chat's hand-over, the settled task, the material, the schedule, or the state digest of a Global Duty Review. */
   trigger: string,
   started: string | null,
   steps: Array<ActivationStep>,
@@ -131,15 +129,6 @@ export type AssetsView = {
   specialists: Array<SpecialistItem>,
 };
 
-/** Continuous autonomous goal progression configuration (`autopilot`, decision D142). */
-export type AutopilotSetting = {
-  enabled: boolean,
-  cooldownSecs: number,
-  maxConsecutivePasses: number,
-  maxConsecutiveNoops: number,
-  maxTokensPerDay: number,
-};
-
 /** `/api/brain/summary`: how much each store holds, and when it last changed. */
 export type BrainSummary = {
   agent: string,
@@ -153,8 +142,9 @@ export type BrainSummary = {
   selfUpdated: string | null,
   reflections: number,
   reflectionsUpdated: string | null,
+  /** Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`). */
   dmnToday: number,
-  /** Passes a day the settings allow; None when there is no limit. */
+  /** The most reviews the clocks start in a day: a limit in code, not a setting (decision D145). */
   dmnBudget: number | null,
   assets: number,
   outboxPending: number,
@@ -164,7 +154,7 @@ export type BrainSummary = {
 };
 
 export type BriefingItemView = {
-  /** `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`, `digest`, `inbox`, `budget`. */
+  /** `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`, `digest`, `inbox`, `reviews`. */
   kind: string,
   title: string,
   path: string | null,
@@ -303,7 +293,9 @@ export type DeviceCard = {
 
 export type DmnPass = {
   at: string,
+  /** `quiet` (ten minutes after work stopped), `periodic` (the hourly look), `manual` (asked for), or what an older line says: `idle`, `interval`, `goalReview`, `autopilot`. */
   why: string,
+  /** `nothing`, `note` (it acted), or `failed`. */
   outcome: string,
   tokens: number,
   cost: number,
@@ -313,22 +305,13 @@ export type DmnPass = {
   traceId: string | null,
 };
 
-/** DMN idle-pass configuration exposed on the Settings page (decision D142). */
-export type DmnSetting = {
-  enabled: boolean,
-  idleMinutes: number,
-  /** Minimum gap between DMN passes in minutes (maps cleanly to/from `dmn.minGapHours`). */
-  minIntervalMinutes: number,
-  /** Forced interval fallback in hours (0 disables the fallback). */
-  everyHours: number,
-  maxPassesPerDay: number,
-  maxTokensPerDay: number,
-};
-
-/** `/api/brain/dmn`: idle time's daily budget and its passes, newest first. */
+/** `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: whether it is on, today's reviews against the day's limit, and the passes, newest first. The address and these names are the log's (`dmn/passes.jsonl`), which holds the older engines' passes too. */
 export type DmnView = {
+  /** `globalReview.enabled`. */
   enabled: boolean,
+  /** The most reviews the clocks start in a day: a limit in code, not a setting. */
   budgetPerDay: number | null,
+  /** Passes since local midnight, of every kind and those asked for by hand among them. */
   usedToday: number,
   costToday: number,
   passes: Array<DmnPass>,
@@ -344,6 +327,24 @@ export type EvidenceQuote = {
 export type Fact = {
   label: string,
   value: string,
+};
+
+/** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. */
+export type GlobalReviewSetting = {
+  /** `globalReview.enabled`: on unless the user turned it off. */
+  enabled: boolean,
+  /** What comes of the switch as things are. */
+  standing: ReviewStanding,
+  /** Minutes after work goes quiet before a review starts. */
+  quietMinutes: number,
+  /** Minutes from one review to the next while tasks keep running. */
+  periodicMinutes: number,
+  /** Reviews so far today, those asked for by hand among them. */
+  reviewsToday: number,
+  /** When the last review ended (RFC 3339); None when there was none yet. */
+  lastAt?: string,
+  /** What came of it: `nothing`, `note`, or `failed`. */
+  lastOutcome?: string,
 };
 
 export type GoalCard = {
@@ -370,14 +371,6 @@ export type GoalGroup = {
   /** None for the tasks that serve no goal. */
   goal: GoalCard | null,
   tasks: Array<TaskNode>,
-};
-
-/** Periodic GoalReview configuration with its own daily budget decoupled from DMN (decision D142). */
-export type GoalsSetting = {
-  /** Hours between scheduled goal reviews (0 disables periodic reviews). */
-  reviewEveryHours: number,
-  maxReviewsPerDay: number,
-  maxTokensPerDay: number,
 };
 
 /** A coding agent a device hosts, and whether it can start there now (decision D111). */
@@ -702,6 +695,9 @@ export type ReliabilityMetrics = {
   fabricErrors: number,
 };
 
+/** Whether reviews start by themselves as the settings and the day are. */
+export type ReviewStanding = "off" | "running" | "noPrincipal" | "capped";
+
 /** Something the Principal may be set to run on. */
 export type RunnerChoice = {
   /** What `setPrincipalRunner` takes. */
@@ -756,12 +752,8 @@ export type SettingsView = {
   levels: Array<string>,
   prompts: Array<PromptSetting>,
   principal: PrincipalSetting,
-  /** Idle-time reflection settings (`dmn`, decision D142). */
-  dmn: DmnSetting,
-  /** Timed goal review cadence and independent daily budget (`goals`, decision D142). */
-  goals: GoalsSetting,
-  /** Continuous autonomous progression settings (`autopilot`, decision D142). */
-  autopilot: AutopilotSetting,
+  /** The Global Duty Review (`globalReview`, decision D145): its one switch, and what it does. */
+  globalReview: GlobalReviewSetting,
 };
 
 /** What chat handed up, and the activation it became. */
@@ -1056,7 +1048,7 @@ export type TraceSummary = {
   /** URL-safe; `/api/trace/<id>` and `/trace/<id>` take it as it is. */
   id: string,
   title: string,
-  /** `user` (a chat turn), `schedule`, `webhook`, `dmn` (idle time), or `direct` (a task started from a terminal, with no activation above it). */
+  /** `user` (a chat turn), `schedule`, `webhook`, `dmn` (a Global Duty Review), or `direct` (a task started from a terminal, with no activation above it). */
   origin: string,
   /** `running`, `ok`, `error`, `waiting` (on the user or a schedule), `cancelled`. */
   status: string,

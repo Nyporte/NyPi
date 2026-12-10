@@ -24,7 +24,7 @@ use nypi_node::lines::read_line;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-pub use nypi_hub::link::{Left, Link, deliver, hub_running, message, new_id, thread_session, to_daemon};
+pub use nypi_hub::link::{Left, Link, ask_review, hub_running, message, new_id, thread_session, to_daemon};
 pub use nypi_hub::records::{settled_note, show};
 
 use crate::conversation::{Answering, Conversation, Typed};

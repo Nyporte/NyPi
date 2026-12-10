@@ -14,7 +14,7 @@ import { SpanDetail } from "@/components/detail/SpanDetail";
 import { ErrorNote, PLANE_NAME, PlaneDot, Skeleton, StatusTag } from "@/components/ui";
 import { Waterfall } from "@/components/waterfall/Waterfall";
 
-const ORIGIN: Record<string, string> = { user: "由你发起", schedule: "由定时任务发起", webhook: "由 Webhook 发起", dmn: "空闲时发起 (DMN)", direct: "直接启动" };
+const ORIGIN: Record<string, string> = { user: "由你发起", schedule: "由定时任务发起", webhook: "由 Webhook 发起", dmn: "由履职复盘发起", direct: "直接启动" };
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (

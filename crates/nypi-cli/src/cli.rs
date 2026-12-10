@@ -107,7 +107,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: Option<MemoryCommand>,
     },
-    /// Lucia's idle-time reflection (the DMN): whether a pass is due, recent passes, or run one now.
+    /// The Global Duty Review, Lucia's own look at her duties: its switch and recent reviews, or
+    /// run one now.
     Dmn {
         #[command(subcommand)]
         action: Option<DmnCommand>,
@@ -169,7 +170,7 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Show or edit the goals Lucia keeps advancing, or run a goal review now.
+    /// Show or edit the goals Lucia keeps advancing, or run a review now that takes them first.
     Goals {
         #[command(subcommand)]
         action: Option<GoalsCommand>,
@@ -457,10 +458,10 @@ pub(crate) enum DevicesAction {
 
 #[derive(Subcommand)]
 pub(crate) enum DmnCommand {
-    /// Run one pass now, whatever the schedule says.
+    /// Run one review now, whatever the clocks say.
     Run {
-        /// Why this pass runs (the scheduler says idle or interval).
-        #[arg(long, default_value = "manual")]
+        /// Kept so older invocations still parse; a review started here is always asked for by hand.
+        #[arg(long, default_value = "manual", hide = true)]
         why: String,
     },
 }
@@ -582,7 +583,7 @@ pub(crate) enum GoalsCommand {
     Reopen {
         id: String,
     },
-    /// Let Lucia advance the most valuable goal she can move without you, then report.
+    /// Run a Global Duty Review now that takes the goals first.
     Review,
 }
 

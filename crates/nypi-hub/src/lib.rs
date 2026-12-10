@@ -19,7 +19,6 @@ pub mod bridge;
 pub mod channels;
 pub mod commands;
 pub mod daemon;
-pub mod idle_pass;
 pub mod jobs;
 pub mod link;
 pub mod mesh;

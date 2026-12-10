@@ -149,7 +149,7 @@ impl Planes for WorkerOnly {
                     shell.records.emit(event_record(event));
                 }
                 let result = result.map_err(|error| format!("{error:#}"));
-                shell.records.emit(Outgoing::settled(settled_record(&result), result.ok()));
+                shell.records.emit(settled_record(&result));
                 for id in run.aborts {
                     shell.records.success(&id, "abort", None);
                 }

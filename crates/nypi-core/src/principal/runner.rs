@@ -155,17 +155,12 @@ const SIBLING_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 const SIBLING_HOLDS: u32 = 5;
 /// A review that failed runs again after at least this long, however short the retry delay.
 const REVIEW_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(100);
-/// While an Autopilot cooldown is armed, re-evaluate hot-reloaded settings at least this often so
-/// out-of-process edits (e.g. toggling `autopilot.enabled` off) cancel the cooldown promptly.
-const AUTOPILOT_COOLDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-/// While idle with Autopilot stopped (disabled or tripped), re-check out-of-process edits to
-/// `settings.json` or `goals.md` at this cadence; in-process saves wake immediately via `Notify`.
-const AUTOPILOT_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Result of checking whether Autopilot should launch a P2 pass or schedule a timer wakeup.
-enum AutopilotNext {
-    Launch(Box<Activation>),
-    WakeAt(tokio::time::Instant),
+/// What the Global Duty Review's clocks say while the Principal has nothing to do (decision D145).
+enum ReviewNext {
+    /// One is due: this is it.
+    Start(Box<Activation>),
+    /// None before then; the clocks are asked again at that instant, or when something happens.
+    LookAt(tokio::time::Instant),
 }
 
 impl Activation {
@@ -243,8 +238,19 @@ pub(super) struct Runner {
     pub(super) warm: Option<super::acp::WarmAgent>,
     pub(super) standing: Arc<Mutex<super::fallback::Standing>>,
     pub(super) unmet_said: super::fallback::Said,
-    /// Continuous autonomous progression state machine (decision D142).
-    pub(super) autopilot: crate::autopilot::AutopilotController,
+    /// The Global Duty Review's clocks (decision D145), which the handle tells of every run that
+    /// begins or ends.
+    pub(super) review: Arc<super::ReviewWatch>,
+    /// Whether reviews were on when the settings were last read: turning them on starts the clocks.
+    pub(super) review_on: bool,
+    /// Whether the day's cap was reached when a review was last due, so it is recorded once.
+    pub(super) review_capped: bool,
+    /// This Principal's hold on the home's reviews (decision D145): one Principal of a home
+    /// reviews by the clocks, so a terminal's own session beside the hub, which has a Principal
+    /// too, leaves them to the hub. Taken when the clocks are first asked, kept for its life.
+    pub(super) review_turn: Option<nypi_vault::round_lock::RoundLock>,
+    /// Whether the reviews were found to be another process's, so taking them over is a start.
+    pub(super) review_waited: bool,
     /// Process-local wakeup notified immediately by `Settings::save_global` / board Save.
     pub(super) settings_changed: Arc<tokio::sync::Notify>,
 }
@@ -262,40 +268,46 @@ impl Runner {
                     break;
                 }
                 self.publish(None);
-                // Register settings change notification before reading LiveSettings so an
-                // in-process save racing right after `evaluate_autopilot` is never missed.
+                // Listened for before the settings and the clocks are read, so a save or a run's
+                // end racing right after is not missed.
                 let settings_changed = self.settings_changed.clone();
                 let settings_notify = settings_changed.notified();
                 tokio::pin!(settings_notify);
                 settings_notify.as_mut().enable();
+                let review = self.review.clone();
+                let work_notify = review.changed.notified();
+                tokio::pin!(work_notify);
+                work_notify.as_mut().enable();
 
-                let autopilot_until = if open && self.held.is_empty() {
-                    match self.evaluate_autopilot() {
-                        AutopilotNext::Launch(activation) => {
+                // Nothing waits: the Global Duty Review's turn, when one is due (decision D145).
+                let review_until = if open {
+                    match self.review_next() {
+                        ReviewNext::Start(activation) => {
                             self.activate(*activation, &mut waking, &mut open).await;
                             continue;
                         }
-                        AutopilotNext::WakeAt(deadline) => Some(deadline),
+                        ReviewNext::LookAt(at) => Some(at),
                     }
                 } else {
                     None
                 };
 
                 let held_until = self.held.iter().map(|held| held.until).min();
-                let until = match (held_until, autopilot_until) {
+                let until = match (held_until, review_until) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
                 tokio::select! {
-                    // Strict P0/P1 preemption: always accept external wakes ahead of Autopilot timers.
+                    // What wakes the Principal goes ahead of a review that falls due.
                     biased;
                     wake = waking.recv(), if open => match wake {
                         Some(wake) => self.enqueue(wake),
                         None => open = false,
                     },
                     _ = &mut settings_notify, if open => {}
+                    _ = &mut work_notify, if open => {}
                     _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => {}
                 }
                 continue;
@@ -304,126 +316,95 @@ impl Runner {
         }
     }
 
-    /// Evaluate the Autopilot state machine against live hot-reloaded settings, pool activity,
-    /// active goals, and daily budgets (decision D142). Emits audit events on transitions.
-    fn evaluate_autopilot(&mut self) -> AutopilotNext {
+    /// Ask the Global Duty Review's clocks (decision D145), under the settings as they are now:
+    /// the review to start when one is due, else when to ask again. Called only while nothing
+    /// waits and nothing runs, so there is never a second one, and whatever wakes the Principal
+    /// goes first.
+    fn review_next(&mut self) -> ReviewNext {
+        use crate::global_review::{LOOK_EVERY, Next, PERIODIC, Seen};
         let settings = self.parts.live_settings.settings();
-        let pool_busy = self.parts.pool.running() > 0
-            || !self.parts.pool.views().is_empty()
-            || !self.parts.pool.waiting_approvals().is_empty();
-        let now_instant = tokio::time::Instant::now();
-        let now_utc = chrono::Utc::now();
-        let eval = self.autopilot.evaluate(&self.parts.paths, &settings.autopilot, pool_busy, now_instant, now_utc);
-        if eval.cancelled_cooldown {
-            self.parts.inspector.record(
-                PRINCIPAL_MODULE,
-                json!({
-                    "autopilot": {
-                        "event": "cooldown_cancelled",
-                        "reason": match &eval.decision {
-                            crate::autopilot::Decision::Stop(stop) => stop.code(),
-                            _ => "rearmed",
-                        }
-                    }
-                }),
-            );
-        }
-        if eval.recovered {
-            self.parts.inspector.record(
-                PRINCIPAL_MODULE,
-                json!({
-                    "autopilot": {
-                        "event": "recovered",
-                        "detail": "goals or autopilot settings changed"
-                    }
-                }),
-            );
-        }
-        if let Some(stop) = eval.new_stop {
-            self.parts.inspector.record(
-                PRINCIPAL_MODULE,
-                json!({
-                    "autopilot": {
-                        "event": "stopped",
-                        "reason": stop.code(),
-                        "detail": stop.summary(),
-                        "consecutivePasses": self.autopilot.consecutive_passes(),
-                        "consecutiveNoops": self.autopilot.consecutive_noops(),
-                    }
-                }),
-            );
-        }
-        match eval.decision {
-            crate::autopilot::Decision::Ready => {
-                let consolidated =
-                    crate::dmn::consolidate(&self.parts.paths, settings.vault.archive_after_days, now_utc);
-                let digest = format!(
-                    "{}\n\n{}",
-                    crate::campaign::goal_digest(&self.parts.paths, now_utc),
-                    crate::dmn::state_digest(&self.parts.paths, now_utc, &consolidated)
-                );
-                let id = new_activation_id();
-                let wake =
-                    Wake { id: id.clone(), trigger: Trigger::Idle { why: "autopilot".into(), digest }, cause: None };
-                let activation = Activation::of(wake);
-                self.logs.event(
-                    &activation.id,
-                    &ActivationEvent::Created {
-                        at: now(),
-                        priority: activation.priority,
-                        topic: activation.topic.clone(),
-                        trigger: Box::new(activation.trigger.clone()),
-                        trace_id: Some(activation.trace_id.clone()),
-                    },
-                );
-                self.index(&activation, "created", "");
-                self.autopilot.record_started(&id);
-                self.parts.inspector.record(
-                    PRINCIPAL_MODULE,
-                    json!({
-                        "autopilot": {
-                            "event": "started",
-                            "activation": id,
-                            "consecutivePasses": self.autopilot.consecutive_passes(),
-                        }
-                    }),
-                );
-                AutopilotNext::Launch(Box::new(activation))
+        let now = tokio::time::Instant::now();
+        let on = settings.global_review.enabled;
+        let review = self.review.clone();
+        let mut clocks = review.clocks.lock().unwrap();
+        if on != self.review_on {
+            self.review_on = on;
+            if on {
+                clocks.switched_on(now);
             }
-            crate::autopilot::Decision::WaitUntil(deadline) => {
-                AutopilotNext::WakeAt(deadline.min(now_instant + AUTOPILOT_COOLDOWN_POLL))
-            }
-            crate::autopilot::Decision::Stop(_) => AutopilotNext::WakeAt(now_instant + AUTOPILOT_IDLE_POLL),
+            let event = if on { "on" } else { "off" };
+            self.parts.inspector.record(PRINCIPAL_MODULE, json!({ "globalReview": { "event": event } }));
         }
+        // Asked as well as told: a task sent back for another round works before its run says so.
+        clocks.work(self.parts.pool.running() > 0, now);
+        // One Principal of a home reviews by the clocks: where another process has them (the hub,
+        // beside a terminal's own session), this one starts none, and takes them over only once
+        // that process is gone, as a start. A review asked for by hand is not held back by this.
+        if self.review_turn.is_none() {
+            let lock = self.parts.paths.home.join("run").join("review.lock");
+            self.review_turn = nypi_vault::round_lock::RoundLock::try_take(&lock);
+            if self.review_turn.is_none() {
+                if !std::mem::replace(&mut self.review_waited, true) {
+                    self.parts.inspector.record(PRINCIPAL_MODULE, json!({ "globalReview": { "event": "elsewhere" } }));
+                }
+                return ReviewNext::LookAt(now + LOOK_EVERY);
+            }
+            if std::mem::take(&mut self.review_waited) {
+                clocks.switched_on(now);
+                self.parts.inspector.record(PRINCIPAL_MODULE, json!({ "globalReview": { "event": "takenOver" } }));
+            }
+        }
+        if !on {
+            // A save in this process wakes the loop at once; another process's is seen at a look.
+            return ReviewNext::LookAt(now + LOOK_EVERY);
+        }
+        // A hub on its way to another machine starts nothing of its own (decision D95); the hub
+        // that takes over reviews by its own clocks.
+        if self.parts.handing_over.has_begun() {
+            return ReviewNext::LookAt(now + LOOK_EVERY);
+        }
+        clocks.look(|| Seen::of(&self.parts.paths), now);
+        let why = match clocks.next(now) {
+            Next::Due(why) => why,
+            // While the quiet clock rests, the stores are looked at for what another process wrote.
+            Next::At(at) if clocks.resting() => return ReviewNext::LookAt(at.min(now + LOOK_EVERY)),
+            Next::At(at) => return ReviewNext::LookAt(at),
+        };
+        drop(clocks);
+        // A review of a task that failed and waits to run again goes first: it is let out of its
+        // hold in a moment, and the clocks are asked again after it.
+        if self.held.iter().any(|held| matches!(held.why, HoldReason::ReviewRetry)) {
+            return ReviewNext::LookAt(now + LOOK_EVERY);
+        }
+        let log = crate::dmn::PassLog::new(self.parts.paths.dmn_passes());
+        if let Some(spent) = crate::global_review::capped(&log, chrono::Utc::now()) {
+            if !self.review_capped {
+                self.review_capped = true;
+                let record = json!({ "globalReview": { "event": "capped", "detail": spent } });
+                self.parts.inspector.record(PRINCIPAL_MODULE, record);
+            }
+            return ReviewNext::LookAt(now + PERIODIC);
+        }
+        self.review_capped = false;
+        let digest =
+            crate::dmn::review_digest(&self.parts.paths, settings.vault.archive_after_days, chrono::Utc::now());
+        let id = new_activation_id();
+        let wake = Wake { id: id.clone(), trigger: Trigger::Idle { why: why.word().into(), digest }, cause: None };
+        let activation = self.created(wake);
+        let record = json!({ "globalReview": { "event": "started", "activation": id, "why": why.word() } });
+        self.parts.inspector.record(PRINCIPAL_MODULE, record);
+        ReviewNext::Start(Box::new(activation))
     }
 
-    /// Notify Autopilot of an incoming external wake (P0/P1/DMN/GoalReview) so any pending
-    /// cooldown is cancelled immediately and counters reset appropriately.
-    fn notify_autopilot_wake(&mut self, trigger: &Trigger) {
-        if self.autopilot.on_external_wake(trigger) {
-            self.parts.inspector.record(
-                PRINCIPAL_MODULE,
-                json!({
-                    "autopilot": {
-                        "event": "preempted",
-                        "by": trigger.kind(),
-                        "priority": trigger.priority().label(),
-                    }
-                }),
-            );
-        }
+    /// Whether a Global Duty Review runs or waits: there is one at a time (decision D145).
+    fn reviewing(&self) -> bool {
+        let waits = |activation: &Activation| matches!(activation.trigger, Trigger::Idle { .. });
+        self.status.lock().unwrap().active.as_ref().is_some_and(|active| active.kind == "idle")
+            || self.queued.iter().chain(&self.suspended).chain(self.held.iter().map(|held| &held.activation)).any(waits)
     }
 
-    /// Take a wake into the queue, by priority, as long as there is room.
-    pub(super) fn enqueue(&mut self, wake: Wake) {
-        self.notify_autopilot_wake(&wake.trigger);
-        // A `direct` task's Done needs no review: chat tells the user now (decision D105).
-        if let Trigger::TaskSettled(settled) = &wake.trigger
-            && settled.brief.review_policy == crate::task_pool::ReviewPolicy::Direct
-            && settled.done()
-        {
-            return self.deliver_direct(&wake.id, settled);
-        }
+    /// The activation of `wake`, in its log and the index from its first moment.
+    fn created(&self, wake: Wake) -> Activation {
         let activation = Activation::of(wake);
         self.logs.event(
             &activation.id,
@@ -436,6 +417,30 @@ impl Runner {
             },
         );
         self.index(&activation, "created", "");
+        activation
+    }
+
+    /// Take a wake into the queue, by priority, as long as there is room.
+    pub(super) fn enqueue(&mut self, wake: Wake) {
+        let review = matches!(wake.trigger, Trigger::Idle { .. });
+        if !review {
+            // Something happened: after a review that did nothing, the quiet clock runs again.
+            self.review.clocks.lock().unwrap().stir(tokio::time::Instant::now());
+        }
+        // A `direct` task's Done needs no review: chat tells the user now (decision D105).
+        if let Trigger::TaskSettled(settled) = &wake.trigger
+            && settled.brief.review_policy == crate::task_pool::ReviewPolicy::Direct
+            && settled.done()
+        {
+            return self.deliver_direct(&wake.id, settled);
+        }
+        // One Global Duty Review at a time (decision D145): one asked for while another runs or
+        // waits is let go, and whoever asked is told through its end.
+        let second = review && self.reviewing();
+        let activation = self.created(wake);
+        if second {
+            return self.finish_unrun(&activation, "dropped: a Global Duty Review is already under way");
+        }
         // A task's Done that goes with others still working waits for them (decision D87).
         if let Trigger::TaskSettled(settled) = &activation.trigger
             && settled.brief.review_policy == crate::task_pool::ReviewPolicy::BatchUnlessFailed
@@ -556,7 +561,7 @@ impl Runner {
 
     pub(super) fn insert(&mut self, activation: Activation) {
         if self.queued.len() >= self.parts.max_queued.max(1) {
-            // Full: idle time gives way first, then the newest event.
+            // Full: a review gives way first, then the newest event.
             let drop_at = self
                 .queued
                 .iter()
@@ -832,14 +837,10 @@ impl Runner {
 
     /// The briefing pack for an activation (decision D88's third ring), logged for the board.
     pub(super) fn briefing(&self, activation: &Activation, dossiers: &[crate::evidence::Dossier]) -> Option<String> {
-        let settings = self.parts.live_settings.settings();
         let sources = crate::briefing::Sources {
             paths: &self.parts.paths,
             vault: self.parts.vault.as_deref(),
             valve: self.parts.valve.as_ref(),
-            dmn: &settings.dmn,
-            goals: &settings.goals,
-            autopilot: &settings.autopilot,
         };
         let pack = crate::briefing::pack(&sources, &activation.trigger, dossiers, chrono::Utc::now());
         let pack = crate::briefing::BriefingPack {
@@ -1286,7 +1287,7 @@ impl Runner {
     }
 
     pub(super) fn join(&mut self, activation: &Activation, wake: Wake, handle: &nypi_agent::AgentHandle) {
-        self.notify_autopilot_wake(&wake.trigger);
+        self.review.clocks.lock().unwrap().stir(tokio::time::Instant::now());
         let topic = wake.trigger.topic();
         let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let text = match &wake.trigger {
@@ -1431,43 +1432,8 @@ impl Runner {
             joined_trace: None,
         };
         let seq = self.journal.append(decision.clone()).unwrap_or_default();
-        if self.autopilot.is_autopilot_activation(&activation.id) {
-            let outcome = if failed.is_some() {
-                crate::dmn::Outcome::Failed
-            } else if made_progress {
-                crate::dmn::Outcome::Note
-            } else {
-                crate::dmn::Outcome::Nothing
-            };
-            let pass = crate::dmn::Pass {
-                at: now(),
-                kind: crate::dmn::PassKind::Autopilot,
-                why: crate::dmn::Why::Autopilot,
-                outcome,
-                tokens: activation.tokens,
-                cost: activation.cost,
-                task: decision.tasks_touched.first().cloned(),
-                note: stimulated.then(|| decision.summary.clone()),
-            };
-            let _ = crate::dmn::PassLog::new(self.parts.paths.dmn_passes()).append(&pass);
-            let settings = self.parts.live_settings.settings();
-            if let Some(stop) =
-                self.autopilot.record_finished(&self.parts.paths, &settings.autopilot, made_progress, failed.is_some())
-            {
-                self.parts.inspector.record(
-                    PRINCIPAL_MODULE,
-                    json!({
-                        "autopilot": {
-                            "event": "stopped",
-                            "activation": activation.id,
-                            "reason": stop.code(),
-                            "detail": stop.summary(),
-                            "consecutivePasses": self.autopilot.consecutive_passes(),
-                            "consecutiveNoops": self.autopilot.consecutive_noops(),
-                        }
-                    }),
-                );
-            }
+        if let Trigger::Idle { why, .. } = &activation.trigger {
+            self.review_passed(&activation, why, &decision, made_progress, failed.is_some());
         }
         (self.parts.finished)(Decision { seq, ..decision });
         self.logs.event(
@@ -1513,6 +1479,44 @@ impl Runner {
             let round = if sent_back { settled.round + 1 } else { settled.round };
             (self.parts.reviewed)(&settled, !sent_back, said, round);
         }
+    }
+
+    /// A Global Duty Review ended (decision D145), by a clock or asked for by hand: it is kept in
+    /// `dmn/passes.jsonl` with what it spent, and the clocks run on from here. One that acted
+    /// (started or steered a task, changed a store, had chat tell the user) is followed by the
+    /// next ten quiet minutes later; one that did nothing, or failed, by the hourly one alone
+    /// until something happens.
+    fn review_passed(&self, activation: &Activation, why: &str, decision: &Decision, acted: bool, failed: bool) {
+        use crate::dmn::{Outcome, Pass, PassLog, Why};
+        let outcome = match (failed, acted) {
+            (true, _) => Outcome::Failed,
+            (false, true) => Outcome::Note,
+            (false, false) => Outcome::Nothing,
+        };
+        // What it had chat tell the user, so the next review does not say it again.
+        let told = activation.work.lock().unwrap().headlines.join("; ");
+        let note = decision
+            .stimulated_chat
+            .then(|| if told.trim().is_empty() { decision.summary.clone() } else { self.logs.scrubber.scrub(&told) });
+        let pass = Pass {
+            tokens: activation.tokens,
+            cost: activation.cost,
+            task: decision.tasks_touched.first().cloned(),
+            note,
+            activation: Some(activation.id.clone()),
+            ..Pass::now(Why::of_word(why), outcome)
+        };
+        if let Err(error) = PassLog::new(self.parts.paths.dmn_passes()).append(&pass) {
+            let message = format!("A Global Duty Review could not be recorded: {error}");
+            self.parts.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, message));
+        }
+        let paths = &self.parts.paths;
+        let seen = || crate::global_review::Seen::of(paths);
+        self.review.clocks.lock().unwrap().passed(outcome == Outcome::Note, seen, tokio::time::Instant::now());
+        let record = json!({
+            "globalReview": { "event": "finished", "activation": activation.id, "why": why, "outcome": outcome }
+        });
+        self.parts.inspector.record(PRINCIPAL_MODULE, record);
     }
 
     /// A review whose model call failed (decision D104): a task reviewed for the first time stays

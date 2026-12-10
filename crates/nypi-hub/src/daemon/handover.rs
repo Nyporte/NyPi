@@ -2,12 +2,13 @@
 //! its epoch says which is the current one.
 //!
 //! A planned move (`nypi hub here` on a personal node, a `move` link): the hub stops taking new
-//! work (the scheduler, idle passes, and goal reviews pause), lets the Principal's activation
-//! finish for up to `hub.handoverWaitSeconds`, and stops what runs at its next tool boundary,
-//! leaving it in the ledger as interrupted. It sends the last difference on top of the target's
-//! standby copy at epoch N; when the target has applied it, the old hub becomes a node at N+1,
-//! tells every linked node where the hub is now, stops its board, and only then says
-//! `released`. Anything that fails before that leaves the old hub to start again at epoch N.
+//! work (the scheduler and the watchdog pause, and no Global Duty Review starts), lets the
+//! Principal's activation finish for up to `hub.handoverWaitSeconds`, and stops what runs at its
+//! next tool boundary, leaving it in the ledger as interrupted. It sends the last difference on
+//! top of the target's standby copy at epoch N; when the target has applied it, the old hub
+//! becomes a node at N+1, tells every linked node where the hub is now, stops its board, and
+//! only then says `released`. Anything that fails before that leaves the old hub to start again
+//! at epoch N.
 //!
 //! Stepping down: a hub shown a higher epoch by its own key (`higher.rs`, decision D133) stops at
 //! once, sets its state aside under `diverged/`, becomes a node at that epoch, and tells the user,
@@ -60,7 +61,7 @@ pub(crate) enum Mode {
 
 #[derive(Default)]
 pub struct Handover {
-    /// The scheduler, idle passes, and goal reviews stop.
+    /// The scheduler and the watchdog stop.
     pub(crate) pause: CancellationToken,
     /// All work stops.
     pub(crate) stop: CancellationToken,
@@ -231,6 +232,8 @@ async fn principal_idle(paths: &Paths, wait: Duration) {
 async fn stop_work(remote: &Arc<remote::Remote>) {
     let handover = &remote.handover;
     handover.pause.cancel();
+    // The Principal starts no review from here on (decision D145).
+    handover.flag.begin();
     let settings = nypi_core::config::Settings::load(&remote.paths, &remote.paths.home).unwrap_or_default();
     principal_idle(&remote.paths, Duration::from_secs(settings.hub.handover_wait_seconds)).await;
     handover.flag.set(true);

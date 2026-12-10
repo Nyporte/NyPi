@@ -32,7 +32,7 @@ Format: - [ ] goal · next: next step · due: YYYY-MM-DD · dir: project folder 
 ## Long term (a year or more)
 ";
 
-/// The prompt for a goal review run (`nypi goals review`, or the bridge on a schedule).
+/// What `nypi goals review` adds to a Global Duty Review (decision D145): the goals first.
 /// Built-in default; runtime callers read `goal-review` through `PromptBook` for hot reload.
 pub const REVIEW_PROMPT: &str = crate::prompt_book::trim_end_newlines(include_str!("../prompts/goal-review.md"));
 

@@ -1,13 +1,13 @@
-//! Work that nobody asked for in a conversation: a fired schedule's prompt, a task a dead
-//! process left unfinished, an idle pass (decision D67, part 3). The scheduler's and the
-//! watchdog's rounds find such work and hand it over as an `Order`; `Jobs` carries it out in
-//! this process, as a thread of the hub. No second `nypi` is started for it.
+//! Work that nobody asked for in a conversation: a fired schedule's prompt, and a task a dead
+//! process left unfinished (decision D67, part 3). The scheduler's and the watchdog's rounds find
+//! such work and hand it over as an `Order`; `Jobs` carries it out in this process, as a thread
+//! of the hub. No second `nypi` is started for it.
 //!
 //! Where the daemon's conversations are at hand, a fired prompt joins its folder's conversation
 //! and an interrupted task is taken up by the conversation it belongs to. Anything else runs as
 //! a job: a thread of its own on a runtime of its own, closed when its run has settled. A job is
 //! not a conversation, so nobody attaches to it; its result reaches the owner as a notice, as
-//! every run nobody watches does. An idle pass is a quiet job: it says only its note.
+//! every run nobody watches does.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,13 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use nypi_core::config::{Paths, Settings};
-use nypi_core::dmn::Why;
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::TaskRecord;
 use nypi_core::place::{DeviceFolder, Remote};
 use nypi_core::pulse::{PulseBus, PulseId, PulseSource};
-use nypi_core::runtime::{HandingOver, RunOutcome};
-use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
+use nypi_core::runtime::{HandingOver, Runtime, RuntimeOptions, SessionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 
@@ -44,10 +42,6 @@ pub enum Order {
     },
     /// A task a dead process left unfinished.
     Resume(Box<TaskRecord>),
-    /// An idle pass is due.
-    IdlePass(Why),
-    /// A review of the goals is due (`goals.reviewEveryHours`, principle B4).
-    GoalReview,
 }
 
 impl Order {
@@ -55,8 +49,6 @@ impl Order {
         match self {
             Order::Prompt { schedule, .. } => format!("scheduled task {schedule}"),
             Order::Resume(task) => format!("resuming task {}", task.id),
-            Order::IdlePass(_) => "an idle pass".into(),
-            Order::GoalReview => "a goal review".into(),
         }
     }
 }
@@ -99,7 +91,6 @@ struct Inner {
     bus: PulseBus,
     /// Session files a job is working in, so two orders never open one session twice.
     sessions: Mutex<HashSet<PathBuf>>,
-    idle_pass: AtomicBool,
     running: AtomicUsize,
     settled: Notify,
     /// The job threads working now, so a hub handed over stops them where they are.
@@ -112,9 +103,6 @@ struct Inner {
     handing_over: HandingOver,
 }
 
-/// How a job's last run ended: the run's own outcome, or why there was none.
-pub(crate) type Ended = Result<RunOutcome, String>;
-
 impl Jobs {
     pub(crate) fn new(paths: Paths, threads: Option<Arc<PrimaryStream>>, make: MakeRuntime, bus: PulseBus) -> Jobs {
         Jobs(Arc::new(Inner {
@@ -123,7 +111,6 @@ impl Jobs {
             make,
             bus: bus.root(),
             sessions: Mutex::new(HashSet::new()),
-            idle_pass: AtomicBool::new(false),
             running: AtomicUsize::new(0),
             settled: Notify::new(),
             live: Mutex::new(Vec::new()),
@@ -258,7 +245,7 @@ impl Jobs {
                     anyhow::bail!("it works at {remote}, which only the hub reaches, and the hub is not running");
                 }
                 let runtime = self.runtime("timer", cwd, SessionMode::New).await?;
-                self.job(runtime, Role::Job { origin: "timer", quiet: false }, Some(command), Some(1)).await;
+                self.job(runtime, Role::Job { origin: "timer" }, Some(command), Some(1)).await;
                 Ok(())
             }
             Order::Resume(task) => {
@@ -285,92 +272,20 @@ impl Jobs {
                         Some(remote) => self.runtime_at("resume", task.cwd.clone(), remote, opened).await?,
                         None => self.runtime("resume", task.cwd.clone(), opened).await?,
                     };
-                    self.job(runtime, Role::Job { origin: "resume", quiet: false }, None, None).await;
+                    self.job(runtime, Role::Job { origin: "resume" }, None, None).await;
                     anyhow::Ok(())
                 }
                 .await;
                 inner.sessions.lock().unwrap().remove(&session);
                 ran
             }
-            // Handed to the conversation like any prompt that is not the user's words, so one
-            // waits behind a task under way; with chat in front it is the Principal's (D85).
-            Order::GoalReview => {
-                let Some(primary) = &inner.threads else { return Ok(()) };
-                let command = json!({
-                    "type": "prompt",
-                    "message": nypi_core::prompt_book::PromptBook::new(&inner.paths).get("goal-review"),
-                    "source": PulseSource::module("goals"),
-                    "origin": "goals",
-                });
-                anyhow::ensure!(primary.thread().send(command.to_string()), "the conversation is closed");
-                Ok(())
-            }
-            Order::IdlePass(why) => {
-                // A pass that takes longer than the gap between rounds is not started twice.
-                if inner.idle_pass.swap(true, Ordering::SeqCst) {
-                    return Ok(());
-                }
-                let ran = self.idle_pass(why).await;
-                inner.idle_pass.store(false, Ordering::SeqCst);
-                ran
-            }
         }
-    }
-
-    /// One idle pass (nypi-core/src/dmn.rs): a quiet job in the user's home folder, recorded
-    /// with what it cost, whose note, if it has one, is all the owner hears.
-    async fn idle_pass(&self, why: Why) -> anyhow::Result<()> {
-        let paths = &self.0.paths;
-        // With chat in front of the conversation, idle time is the Principal's (decision D85):
-        // it gets the two clocks of the goals and the state, and decides; its activation is
-        // recorded as the pass when it finishes (shell/three_planes.rs).
-        if let Some(primary) = &self.0.threads
-            && primary.thread().has_chat()
-        {
-            let now = chrono::Utc::now();
-            let settings = Settings::load(paths, &paths.home).unwrap_or_default();
-            let vault = nypi_core::dmn::consolidate(paths, settings.vault.archive_after_days, now);
-            for (from, to) in &vault.archived {
-                crate::daemon::log(&format!("vault: {from} archived to {to}"));
-            }
-            let digest = format!(
-                "{}\n\n{}",
-                nypi_core::campaign::goal_digest(paths, now),
-                nypi_core::dmn::state_digest(paths, now, &vault)
-            );
-            let why = serde_json::to_value(why)?;
-            let command = json!({
-                "type": "prompt", "message": digest, "source": PulseSource::Dmn, "origin": "dmn", "why": why,
-            });
-            anyhow::ensure!(primary.thread().send(command.to_string()), "the conversation is closed");
-            return Ok(());
-        }
-        let home = dirs::home_dir().unwrap_or_else(|| paths.home.clone());
-        let mut runtime = self.runtime("dmn", home, SessionMode::New).await?;
-        if let Some(warning) = crate::idle_pass::use_own_model(&mut runtime) {
-            crate::daemon::log(&warning);
-        }
-        let notifier = Notifier::of_hub(&runtime, &self.0.outlets);
-        let agent = runtime.settings.agent_name.clone();
-        // The vault's upkeep is part of a pass (decision D81): what needs no judgement is done
-        // now, and the rest is in the pass's prompt.
-        let now = chrono::Utc::now();
-        let vault = nypi_core::dmn::consolidate(paths, runtime.settings.vault.archive_after_days, now);
-        for (from, to) in &vault.archived {
-            crate::daemon::log(&format!("vault: {from} archived to {to}"));
-        }
-        let text = nypi_core::dmn::build_prompt_with(paths, now, &vault);
-        let command = json!({ "type": "prompt", "message": text, "source": PulseSource::Dmn, "origin": "dmn" });
-        let ended = self.job(runtime, Role::Job { origin: "dmn", quiet: true }, Some(command), Some(1)).await;
-        let ran = crate::idle_pass::Ran::of(ended);
-        crate::idle_pass::record(paths, &agent, Some(&notifier), why, ran).await
     }
 
     /// Run `runtime` as a job thread: give it `command`, if there is one, wait for `settles`
     /// runs to end (without a number: the runs the thread began by itself, the tasks its session
-    /// left unfinished), and close it. Returns how the last run ended, as the thread's typed
-    /// records say (decision D128).
-    async fn job(&self, runtime: Runtime, role: Role, command: Option<Value>, settles: Option<usize>) -> Option<Ended> {
+    /// left unfinished), as the thread's typed records say (decision D128), and close it.
+    async fn job(&self, runtime: Runtime, role: Role, command: Option<Value>, settles: Option<usize>) {
         let thread = Arc::new(Thread::start(runtime, role, &self.0.outlets));
         {
             let mut live = self.0.live.lock().unwrap();
@@ -386,7 +301,6 @@ impl Jobs {
         {
             left = 0;
         }
-        let mut last = None;
         while left > 0 {
             let out = match records.recv().await {
                 Ok(out) => out,
@@ -394,24 +308,13 @@ impl Jobs {
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             match &out.record.body {
-                FromHub::AgentSettled(settled) => {
-                    left -= 1;
-                    last = Some(match (&out.outcome, &settled.error) {
-                        (Some(outcome), _) => Ok(outcome.clone()),
-                        (None, Some(error)) => Err(error.clone()),
-                        (None, None) => Err("the run ended without an outcome".into()),
-                    });
-                }
+                FromHub::AgentSettled(_) => left -= 1,
                 // The command was refused: no run will follow.
-                FromHub::Response(response) if !response.success => {
-                    last = Some(Err(response.error.clone().unwrap_or_else(|| "the job was refused".into())));
-                    break;
-                }
+                FromHub::Response(response) if !response.success => break,
                 _ => {}
             }
         }
         thread.close().await;
-        last
     }
 }
 
@@ -478,11 +381,18 @@ mod tests {
         std::fs::write(home.path().join("settings.json"), r#"{ "notify": { "channels": [] } }"#).unwrap();
         let broken: MakeRuntime = Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("no model is set up") }));
         let jobs = Jobs::new(paths.clone(), None, broken, PulseBus::new());
-        jobs.take(Order::IdlePass(Why::Idle));
+        jobs.take(Order::Prompt {
+            schedule: "s-1".into(),
+            cwd: home.path().to_path_buf(),
+            remote: None,
+            text: "run the backup".into(),
+            source: PulseSource::Timer { schedule: "s-1".into() },
+            cause: None,
+        });
         tokio::time::timeout(std::time::Duration::from_secs(20), jobs.wait()).await.expect("it ended");
         let told = Outbox::new(paths.outbox()).load();
         assert_eq!(told.len(), 1);
-        assert_eq!(told[0].text, "Failed: an idle pass could not run: no model is set up.");
+        assert_eq!(told[0].text, "Failed: scheduled task s-1 could not run: no model is set up.");
         assert_eq!(jobs.running(), 0);
     }
 
@@ -611,30 +521,5 @@ mod tests {
         assert_eq!(faux.requests().len(), 2, "the task ran once more, not twice");
         let told = Outbox::new(paths.outbox()).load();
         assert!(told.iter().any(|notice| notice.text == "Done: the report is built."), "{told:?}");
-    }
-
-    #[tokio::test]
-    async fn an_idle_pass_is_recorded_with_its_cost_and_says_only_its_note() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths { home: home.path().to_path_buf() };
-        let faux = FauxProvider::new(vec![
-            FauxResponse::text("The tax form is due on Friday and nothing is started.\n\nDone: looked over the goals."),
-            FauxResponse::text("nothing\n\nDone: nothing needs you."),
-        ]);
-        let jobs = Jobs::new(paths.clone(), None, faux_runtimes(home.path(), &faux), PulseBus::new());
-        jobs.take(Order::IdlePass(Why::Idle));
-        jobs.wait().await;
-        jobs.take(Order::IdlePass(Why::Interval));
-        jobs.wait().await;
-
-        let passes = nypi_core::dmn::PassLog::new(paths.dmn_passes()).load();
-        let outcomes: Vec<_> = passes.iter().map(|pass| (pass.why, pass.outcome, pass.task.is_some())).collect();
-        use nypi_core::dmn::Outcome;
-        assert_eq!(outcomes, [(Why::Idle, Outcome::Note, true), (Why::Interval, Outcome::Nothing, true)]);
-        // The pass with something to say says it, once; its status line is not also a notice.
-        let told: Vec<String> = Outbox::new(paths.outbox()).load().into_iter().map(|notice| notice.text).collect();
-        assert_eq!(told, ["Lucia (while idle): The tax form is due on Friday and nothing is started."]);
-        let tasks = Ledger::new(paths.ledger()).load();
-        assert!(tasks.values().all(|task| task.origin == "dmn" && task.state == TaskState::Done), "{tasks:?}");
     }
 }

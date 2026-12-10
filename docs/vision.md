@@ -25,8 +25,8 @@ sessions.
     hears of it. Its only way to the user is through chat; it has no shell, device, or network tool.
   - **The task pool's workers** act: files, the shell, the network, each task under its brief, keeping its workspace
     notes in the vault, with an observer that steers a run going wrong.
-- **Activations, not polling.** The user's messages, fired schedules, goal reviews, idle time, and webhook material
-  reach the Principal as activations. Each starts from four rings of context (a cache-stable system prompt, a
+- **Activations, not polling.** The user's messages, fired schedules, webhook material, and her own Global Duty
+  Review reach the Principal as activations. Each starts from four rings of context (a cache-stable system prompt, a
   situational radar, a briefing pack made from words and the vault's index before the first model call, and its own
   transcript) and ends disposed of: a task, a store change, a word to the user through chat, or a recorded conclusion.
 - **Pulses for causality.** Modules coordinate through typed, causation-linked pulses, so any action traces back to

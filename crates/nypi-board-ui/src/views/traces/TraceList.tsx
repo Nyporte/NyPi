@@ -35,7 +35,7 @@ export const ORIGINS: { id: string; label: string }[] = [
   { id: "autonomous", label: "自主" },
 ];
 
-const ORIGIN: Record<string, string> = { user: "你", schedule: "定时任务", webhook: "Webhook", dmn: "DMN", direct: "直接" };
+const ORIGIN: Record<string, string> = { user: "你", schedule: "定时任务", webhook: "Webhook", dmn: "履职复盘", direct: "直接" };
 
 const PAGE = 200;
 /** A new trace the search may match is asked for at most this often. */

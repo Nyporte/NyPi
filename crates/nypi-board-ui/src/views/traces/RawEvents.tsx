@@ -23,7 +23,7 @@ const KINDS: [string, string][] = [
 ];
 
 /** An event's kind as the row's corner names it. */
-const KIND_NAME: Record<string, string> = { task: "任务", alert: "警报", approval: "审批", trigger: "定时任务", reflection: "反思", dmn: "DMN", board: "你的操作" };
+const KIND_NAME: Record<string, string> = { task: "任务", alert: "警报", approval: "审批", trigger: "定时任务", reflection: "反思", dmn: "履职复盘", board: "你的操作" };
 
 const DOT: Record<string, string> = { task: "bg-worker", alert: "bg-err", approval: "bg-spark", trigger: "bg-principal", reflection: "bg-accent", dmn: "bg-principal", board: "bg-ink-3" };
 

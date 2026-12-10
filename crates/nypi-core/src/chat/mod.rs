@@ -348,6 +348,7 @@ pub fn start(
     let channel = runtime.channel().to_string();
     let bus = runtime.pulses().clone();
     let inspector = runtime.inspector();
+    let handing_over = runtime.handing_over();
     let valve = runtime.valve();
     let portrait = runtime.portrait();
     let board = runtime.board_link();
@@ -470,6 +471,7 @@ pub fn start(
         retry: settings.retry.clone(),
         inspector: inspector.clone(),
         reads: reads_cache.clone(),
+        handing_over,
     });
     // The first reply has no tools (decision D114); the lookup has every read.
     let mut lookup_tools: Vec<Arc<dyn Tool>> = crate::observe::tools(crate::observe::Sources {
@@ -517,6 +519,11 @@ pub fn start(
                     }
                     _ => (None, None),
                 };
+                // Every run's beginning and end, the pool's and the worker's own: the Global Duty
+                // Review comes ten minutes after the last of them stops (decision D145).
+                if matches!(event, WorkerEvent::Started { .. } | WorkerEvent::Settled { .. }) {
+                    principal.work_changed(pool.running() > 0);
+                }
                 if forward.send(ModuleEvent::Worker(event)).is_err() {
                     break;
                 }

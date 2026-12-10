@@ -574,17 +574,9 @@ pub enum Action {
     ResetPrompt {
         name: String,
     },
-    /// Update DMN idle-pass settings; hot-reloaded on the next scheduler tick (decision D142).
-    SetDmn {
-        dmn: DmnSetting,
-    },
-    /// Update GoalReview cadence and independent daily budget; hot-reloaded immediately (decision D142).
-    SetGoals {
-        goals: GoalsSetting,
-    },
-    /// Update Autopilot continuous progression settings; disabling cancels any armed cooldown immediately (decision D142).
-    SetAutopilot {
-        autopilot: AutopilotSetting,
+    /// Turn the Global Duty Review on or off (decision D145); followed at once, with no restart.
+    SetGlobalReview {
+        enabled: bool,
     },
 }
 

@@ -432,9 +432,6 @@ pub async fn serve_hub(
     home.share_handover(handover.flag.clone());
     let paths = home.paths.clone();
     let cwd = home.cwd.clone();
-    // Shared hot-reloading handle so the scheduler reads live `dmn` and `goals.reviewEveryHours`
-    // on every tick and settings change without restarting the hub (decision D142).
-    let live_settings = home.live_settings();
     // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when
     // it is turned on. Made first, so every notifier of this hub offers its notices to them
     // (decision D128); they take what comes in once the conversation is open.
@@ -456,7 +453,7 @@ pub async fn serve_hub(
         threads.with_nodes(nodes);
     }
     // The scheduler and the watchdog are modules of the hub: what they find to do, the hub does
-    // in its own threads (jobs.rs). Goal reviews (principle B4) are the scheduler's too.
+    // in its own threads (jobs.rs).
     let bus = threads.bus();
     let jobs = crate::jobs::Jobs::new(paths.clone(), Some(threads.clone()), crate::jobs::real_runtimes(), bus.clone())
         .with_outlets(&outlets)
@@ -466,7 +463,6 @@ pub async fn serve_hub(
         crate::watchdog::spawn(paths.clone(), watchdog, inspector.clone(), Some(for_watchdog), None, jobs.clone());
     let scheduling = crate::scheduler::spawn_with(
         paths.clone(),
-        live_settings,
         inspector,
         Some(for_scheduler),
         Some(bus),
@@ -561,7 +557,7 @@ pub async fn serve_hub(
                 if let Some(task) = watching.take() {
                     task.abort();
                 }
-                log("handing over: the scheduler, idle passes, and goal reviews are paused");
+                log("handing over: the scheduler and the watchdog are paused, and no review starts");
             }
         }
     };

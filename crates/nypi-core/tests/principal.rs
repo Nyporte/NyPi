@@ -1,7 +1,7 @@
 //! The Principal's scheduling of its activations (decision D84), with scripted models: the
 //! owner's signal suspends an event's activation with the steps it has done, runs first, and the
 //! suspended one resumes told what was decided meanwhile; waiting activations run by priority,
-//! the owner's first and idle time last. And what keeps the chain whole (decision D104): a reply
+//! the owner's first and a review last. And what keeps the chain whole (decision D104): a reply
 //! that failed for a moment is retried, a review that failed is held and run again and never
 //! ends in silence, each task the Principal starts begins with a clean transcript, and a steer
 //! can stop the command a worker is stuck on.
@@ -208,7 +208,7 @@ async fn waiting_activations_run_by_priority() {
             let opened = first_said(ctx);
             Some(if opened.contains("User: first") {
                 held(&hold, "Handled the first.")
-            } else if opened.starts_with("[Idle") {
+            } else if opened.starts_with("[Global Duty Review") {
                 FauxResponse::text("NOTHING")
             } else {
                 FauxResponse::text("Handled the event.")
@@ -221,7 +221,7 @@ async fn waiting_activations_run_by_priority() {
     let signal = |topic: &str| Trigger::user_signal(topic, "normal", format!("User: {topic}"), String::new(), None);
     let first = principal.wake(signal("first"));
     until("the first activation", || principal.status().active.is_some()).await;
-    // Idle time, then an event, while the owner's runs: neither preempts it.
+    // A review, then an event, while the user's runs: neither preempts it.
     let idle = principal.wake(Trigger::Idle { why: "quiet".into(), digest: "Nothing open.".into() });
     let fired = principal.wake(Trigger::SchedulePrompt {
         schedule: "s-2".into(),
@@ -285,7 +285,7 @@ async fn a_schedule_the_principal_sets_for_a_goal_records_both() {
 /// owner's portrait, and who Lucia is, the same for every activation and turn, while what
 /// changes (the date, the goals, the tasks) opens each activation. And nothing wakes the
 /// Principal for nothing: an owner's request it ended doing nothing about is nudged once, and
-/// `conclude_activation` disposes of it with a reason; idle time is not nudged.
+/// `conclude_activation` disposes of it with a reason; a review is not nudged.
 #[tokio::test]
 async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_nudged_once() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -311,7 +311,7 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
     let principal_model = FauxProvider::answering(|ctx| {
         let opened = first_said(ctx);
         let nudged = last_said(ctx).starts_with("[NyPi harness] You ended this activation");
-        Some(if opened.starts_with("[Idle") {
+        Some(if opened.starts_with("[Global Duty Review") {
             FauxResponse::text("NOTHING")
         } else if nudged && tool_results(ctx) == 0 {
             FauxResponse::tool_call(
@@ -336,12 +336,12 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
         String::new(),
         None,
     ));
-    let idle = principal.wake(Trigger::Idle { why: "idle pass".into(), digest: "Nothing is due.".into() });
+    let idle = principal.wake(Trigger::Idle { why: "manual".into(), digest: "Nothing is due.".into() });
     until("both decisions", || DecisionJournal::new(&paths).load().len() == 2).await;
 
     let requests = principal_model.requests();
     // conclude_activation ends the activation: no reply after it is asked for (decision D113).
-    assert_eq!(requests.len(), 3, "the owner's: the reply, then the nudge answered by the conclusion; idle time: one");
+    assert_eq!(requests.len(), 3, "the owner's: the reply, then the nudge answered by the conclusion; the review: one");
     let system = &requests[0].system_prompt;
     assert!(requests.iter().all(|request| &request.system_prompt == system), "one system prompt for all");
     assert!(system.contains("<portrait>") && system.contains("Wants answers short"), "{system}");

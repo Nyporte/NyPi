@@ -2,7 +2,7 @@
 //! model call, looked up by what woke it, by words, without waiting. The owner's request gets
 //! the matching campaign's plan whole, the matching chunks of entity notes with the notes one
 //! link away, what is remembered, and the assets it names by handle; a review gets the plan of
-//! the goal its task served, the task's findings, and the last chat turns; idle time gets the
+//! the goal its task served, the task's findings, and the last chat turns; a review gets the
 //! inbox and the budget left.
 
 use std::sync::Arc;
@@ -68,17 +68,7 @@ fn the_owners_request_is_briefed_with_its_plan_notes_memories_and_assets() {
             ..Default::default()
         })
         .unwrap();
-    let dmn = nypi_core::dmn::DmnSettings::default();
-    let goals = nypi_core::config::GoalSettings::default();
-    let autopilot = nypi_core::autopilot::AutopilotSettings::default();
-    let sources = Sources {
-        paths: &paths,
-        vault: Some(&vault),
-        valve: Some(&valve),
-        dmn: &dmn,
-        goals: &goals,
-        autopilot: &autopilot,
-    };
+    let sources = Sources { paths: &paths, vault: Some(&vault), valve: Some(&valve) };
     // The pack is looked up by the user's own words (decision D114), not by the line-long topic.
     let trigger = Trigger::user_signal(
         "When does the Atlas contract renew, and is the shop's checkout ready?",
@@ -123,11 +113,7 @@ fn a_review_and_idle_time_are_briefed_for_what_they_are() {
         ),
     )
     .unwrap();
-    let dmn = nypi_core::dmn::DmnSettings::default();
-    let goals = nypi_core::config::GoalSettings::default();
-    let autopilot = nypi_core::autopilot::AutopilotSettings::default();
-    let sources =
-        Sources { paths: &paths, vault: Some(&vault), valve: None, dmn: &dmn, goals: &goals, autopilot: &autopilot };
+    let sources = Sources { paths: &paths, vault: Some(&vault), valve: None };
     let settled = Settled {
         task: "t-1".into(),
         ledger_task: None,
@@ -149,11 +135,20 @@ fn a_review_and_idle_time_are_briefed_for_what_they_are() {
     assert!(briefed.items[2].text.contains("User: is the checkout done?\nYou: A task is on it."));
 
     vault.write("00-inbox/2611-invoice.md", "An invoice.", WriteMode::Replace).unwrap();
-    let idle = Trigger::Idle { why: "idle pass".into(), digest: "Nothing is due.".into() };
-    let briefed = pack(&sources, &idle, &[], chrono::Utc::now());
+    // A Global Duty Review (decision D145): the goals, the inbox, and what the reviews before it
+    // came to. There is no budget to show: the day's cap is the harness's own.
+    let review = Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
+    let now = chrono::Utc::now();
+    let briefed = pack(&sources, &review, &[], now);
     let kinds: Vec<&str> = briefed.items.iter().map(|item| item.kind.as_str()).collect();
-    assert_eq!(kinds, ["digest", "inbox", "budget"], "{briefed:#?}");
+    assert_eq!(kinds, ["digest", "inbox", "reviews"], "{briefed:#?}");
     assert!(briefed.items[0].text.contains("g-a71a50"), "the goals by their clocks");
     assert!(briefed.items[1].text.contains("00-inbox/2611-invoice.md"));
-    assert!(briefed.items[2].text.contains(&format!("of {} idle passes", dmn.max_passes_per_day)));
+    assert_eq!(briefed.items[2].text, "None yet: this is the first.");
+    use nypi_core::dmn::{Outcome, Pass, PassLog, Why};
+    let ended = Pass { at: now.to_rfc3339(), ..Pass::now(Why::Periodic, Outcome::Nothing) };
+    PassLog::new(paths.dmn_passes()).append(&ended).unwrap();
+    let briefed = pack(&sources, &review, &[], now);
+    let said = &briefed.items[2].text;
+    assert!(said.starts_with("1 so far today. The last one (") && said.ends_with(") found nothing to do."), "{said}");
 }
