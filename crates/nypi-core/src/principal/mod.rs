@@ -443,6 +443,84 @@ pub struct Stimulus {
     /// by ids, never by time or headline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct: Option<String>,
+    /// What the user may pick from, when the Principal needs a decision with a few clear answers
+    /// (decision D144): two to four, each with the words sent as the user's reply when it is
+    /// picked. The board shows them as buttons beneath chat's message; a reply in words works
+    /// everywhere.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<DecisionChoice>,
+}
+
+/// The most choices a stimulus offers, and the fewest that make a choice (decision D144).
+pub const MAX_CHOICES: usize = 4;
+pub const MIN_CHOICES: usize = 2;
+/// How long each part of a choice may be, in characters.
+const CHOICE_LABEL_CHARS: usize = 80;
+const CHOICE_DESCRIPTION_CHARS: usize = 240;
+const CHOICE_REPLY_CHARS: usize = 600;
+
+/// One answer the user may pick (decision D144).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DecisionChoice {
+    /// A few words on its button: "Merge the branch", "Plan B", "Not now".
+    pub label: String,
+    /// What is sent as the user's message when it is picked, whole in itself, since it is all the
+    /// next turn reads of the choice: "Merge nypi/fix-importer into main."
+    pub reply: String,
+    /// Its trade-off or effect, in one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The Principal's recommendation; one choice at most.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
+}
+
+impl DecisionChoice {
+    /// The choices a `stimulate_chat` call gave, made tidy: each part trimmed and cut to its
+    /// length, entries without a label dropped, the same label kept once, the reply the label
+    /// when none was given, one recommendation at most, and `MAX_CHOICES` at most. Empty when
+    /// none were given; an error the model can read when fewer than `MIN_CHOICES` are left.
+    pub fn from_args(value: &serde_json::Value) -> Result<Vec<DecisionChoice>, String> {
+        let items = match value {
+            serde_json::Value::Null => return Ok(Vec::new()),
+            serde_json::Value::Array(items) => items,
+            _ => return Err("`choices` is a list of objects with `label` and `reply`".into()),
+        };
+        let field = |item: &serde_json::Value, key: &str, chars: usize| {
+            let text = one_line(item[key].as_str().unwrap_or_default(), chars);
+            (!text.is_empty()).then_some(text)
+        };
+        let mut choices: Vec<DecisionChoice> = Vec::new();
+        for item in items {
+            let Some(label) = field(item, "label", CHOICE_LABEL_CHARS) else { continue };
+            if choices.iter().any(|known| known.label.eq_ignore_ascii_case(&label)) {
+                continue;
+            }
+            // A reply keeps its lines: it is the user's whole message.
+            let reply = item["reply"].as_str().map(str::trim).filter(|reply| !reply.is_empty());
+            let reply = reply.map(|reply| reply.chars().take(CHOICE_REPLY_CHARS).collect());
+            let recommended =
+                item["recommended"].as_bool().unwrap_or(false) && !choices.iter().any(|known| known.recommended);
+            choices.push(DecisionChoice {
+                reply: reply.unwrap_or_else(|| label.clone()),
+                label,
+                description: field(item, "description", CHOICE_DESCRIPTION_CHARS),
+                recommended,
+            });
+        }
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if choices.len() < MIN_CHOICES {
+            return Err(format!(
+                "`choices` needs {MIN_CHOICES} to {MAX_CHOICES} entries with distinct labels; leave it out for an \
+                 open question (ask_user)"
+            ));
+        }
+        choices.truncate(MAX_CHOICES);
+        Ok(choices)
+    }
 }
 
 /// A note, file, or link beneath chat's message (decision D114).
@@ -477,6 +555,11 @@ pub struct PrincipalStatus {
     pub suspended: Vec<ActivationView>,
     /// In the order they will run.
     pub queued: Vec<ActivationView>,
+    /// What its last activation ran on (`agy/<model>`, or NyPi's own `provider/model`), and
+    /// how its agent is doing when it failed (decision D144). Filled in as the status is read
+    /// (`PrincipalHandle::status`), never kept in the saved status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<String>,
 }
 
 impl PrincipalStatus {
@@ -494,6 +577,10 @@ impl PrincipalStatus {
         }
         for view in &self.queued {
             lines.push(format!("Queued: {}", line(view)));
+        }
+        if let Some(on) = &self.runs_on {
+            let when = if self.active.is_some() { "Runs on" } else { "Last ran on" };
+            lines.push(format!("{when}: {on}"));
         }
         lines.join("\n")
     }
@@ -563,8 +650,11 @@ impl PrincipalHandle {
         id
     }
 
+    /// What it is doing, and what it runs on (decision D144).
     pub fn status(&self) -> PrincipalStatus {
-        self.status.lock().unwrap().clone()
+        let mut status = self.status.lock().unwrap().clone();
+        status.runs_on = self.standing.lock().unwrap().runs_on();
+        status
     }
 
     pub fn journal(&self) -> &DecisionJournal {

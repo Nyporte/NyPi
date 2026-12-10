@@ -67,6 +67,25 @@ impl Standing {
         self.failures == 1
     }
 
+    /// What the last activation ran on, with the agent's failures in a row when it has some
+    /// (decision D144): `agy/<model>`, or `provider/model (agy failed 2 time(s) in a row: …)`
+    /// when NyPi's own loop took over. None before the first activation.
+    pub(super) fn runs_on(&self) -> Option<String> {
+        if self.on.is_empty() {
+            return None;
+        }
+        Some(match &self.failed {
+            Some((_, why)) if self.failures > 0 => format!(
+                "{} ({} failed {} time(s) in a row: {})",
+                self.on,
+                self.agent,
+                self.failures,
+                one_line(why, 160)
+            ),
+            _ => self.on.clone(),
+        })
+    }
+
     /// `agent` did its work. True when it had failed before.
     fn worked(&mut self, agent: &str) -> bool {
         let recovered = self.agent == agent && self.failures > 0;
@@ -318,6 +337,29 @@ mod tests {
     use super::*;
 
     const BASE: Duration = Duration::from_secs(300);
+
+    /// What the Principal runs on is named as its status is read (decision D144), with its
+    /// agent's failures when NyPi's own loop took over.
+    #[test]
+    fn the_status_names_what_the_last_activation_ran_on_and_the_agents_failures() {
+        let mut standing = Standing::default();
+        assert_eq!(standing.runs_on(), None, "no activation yet");
+        standing.on = "agy/gemini-4-neon-xhigh".into();
+        assert_eq!(standing.runs_on().as_deref(), Some("agy/gemini-4-neon-xhigh"));
+        standing.failed("agy", "the agent did not start".into(), Instant::now());
+        standing.on = "openai/gpt-x".into();
+        assert_eq!(
+            standing.runs_on().as_deref(),
+            Some("openai/gpt-x (agy failed 1 time(s) in a row: the agent did not start)")
+        );
+        standing.worked("agy");
+        standing.on = "agy/gemini-4-neon-xhigh".into();
+        assert_eq!(standing.runs_on().as_deref(), Some("agy/gemini-4-neon-xhigh"));
+        let status = super::super::PrincipalStatus { runs_on: standing.runs_on(), ..Default::default() };
+        assert_eq!(status.describe(), "Idle.\nLast ran on: agy/gemini-4-neon-xhigh");
+        let saved = serde_json::to_value(super::super::PrincipalStatus::default()).unwrap();
+        assert!(saved.get("runsOn").is_none(), "the saved status keeps no carrier: {saved}");
+    }
 
     #[test]
     fn an_agent_that_failed_is_left_alone_longer_each_time_and_reset_once_it_works() {

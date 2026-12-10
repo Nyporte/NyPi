@@ -351,6 +351,29 @@ pub struct StimulusView {
     /// The ledger tasks it tells of (decision D114).
     pub task_ids: Vec<String>,
     pub artifacts: Vec<ArtifactView>,
+    /// What the user may pick from (decision D144): two to four, left out when there are none.
+    #[cfg_attr(test, ts(as = "Option<Vec<DecisionChoiceView>>", optional))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<DecisionChoiceView>,
+}
+
+/// One answer the user may pick, beneath chat's message (decision D144).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DecisionChoiceView {
+    /// A few words on its button.
+    pub label: String,
+    /// What is sent as the user's message when it is picked.
+    pub reply: String,
+    /// Its trade-off or effect, in one line.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The one the Principal recommends.
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
 }
 
 /// A note, file, or link the Principal attached to what chat tells the user.

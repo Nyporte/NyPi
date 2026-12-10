@@ -1263,6 +1263,46 @@ async fn a_question_for_the_user_is_never_skipped() {
     assert_eq!(replied(&mut events).await, "Two flights fit\n\nWhich one?");
 }
 
+/// A decision with choices is never skipped (decision D144): a `SKIP` of it is told in the
+/// Principal's words with the choices named, and the turn keeps them for the board.
+#[tokio::test]
+async fn a_decision_with_choices_is_never_skipped_and_its_turn_keeps_them() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let chat_model = FauxProvider::answering(|ctx| {
+        Some(match last_said(ctx).starts_with("[The Principal asks you") {
+            true => FauxResponse::text("SKIP"),
+            false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
+        })
+    });
+    let principal_model = principal_that_tells(json!({
+        "kind": "question", "headline": "The fix is ready", "must_convey": ["Tests pass on nypi/fix."],
+        "choices": [
+            { "label": "Merge it", "reply": "Merge nypi/fix into main.", "description": "Tests pass.", "recommended": true },
+            { "label": "Not now", "reply": "Keep nypi/fix for now." }
+        ],
+    }));
+    let worker_model = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
+    chat.say("fix the importer");
+    assert_eq!(replied(&mut events).await, "On it.");
+    assert_eq!(
+        replied(&mut events).await,
+        "The fix is ready\n\nTests pass on nypi/fix.\n\n- Merge it (recommended): Tests pass.\n- Not now"
+    );
+    let note = format!("{:?}", chat_model.requests().last().unwrap().messages);
+    assert!(note.contains("shown as buttons beneath your message"), "chat was told of the buttons: {note}");
+    let turns = std::fs::read_to_string(Paths { home: home.path().to_path_buf() }.chat_turns()).unwrap();
+    let told = turns
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|turn| turn["origin"] == "principalStimulus")
+        .expect("the stimulus turn");
+    assert_eq!(told["skipped"], false);
+    assert_eq!(told["stimulus"]["choices"][0]["reply"], "Merge nypi/fix into main.");
+    assert_eq!(told["stimulus"]["choices"][1], json!({ "label": "Not now", "reply": "Keep nypi/fix for now." }));
+}
+
 /// What the Principal asked chat to tell outlives a clean stop (decision D133): the one being
 /// phrased and the one behind it are told at the next start, once each, and no more after that.
 #[tokio::test]

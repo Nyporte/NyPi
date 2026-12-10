@@ -133,8 +133,16 @@ pub(super) fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name
     let facts: String =
         stimulus.must_convey.iter().map(|fact| format!("- {}", without_citations(fact))).collect::<Vec<_>>().join("\n");
     let headline = without_citations(&stimulus.headline);
-    let ask =
+    let mut ask =
         stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {}", without_citations(ask))).unwrap_or_default();
+    // The choices ride with the question (decision D144): `chat-stimulus` keeps the placeholders
+    // a version of the user's was saved with.
+    if !stimulus.choices.is_empty() {
+        ask.push_str("\nThe choices the user picks from, shown as buttons beneath your message:");
+        for choice in &stimulus.choices {
+            ask.push_str(&format!("\n- {}", choice_line(choice)));
+        }
+    }
     let attached = !stimulus.task_ids.is_empty() || !stimulus.artifacts.is_empty() || stimulus.vault_ref.is_some();
     let vault_note = if attached {
         "\nThe full report, notes, and evidence are attached beneath your message for the user to open.".to_string()
@@ -169,15 +177,32 @@ pub(super) fn stimulus_text(stimulus: &Stimulus) -> String {
         several => several.iter().map(|fact| format!("- {fact}")).collect::<Vec<_>>().join("\n"),
     };
     let ask = stimulus.ask_user.as_deref().map(without_citations).unwrap_or_default();
-    let parts = [without_citations(&stimulus.headline), facts, ask];
+    let choices: Vec<String> = stimulus.choices.iter().map(|choice| format!("- {}", choice_line(choice))).collect();
+    let parts = [without_citations(&stimulus.headline), facts, ask, choices.join("\n")];
     let parts: Vec<&str> = parts.iter().map(|part| part.trim()).filter(|part| !part.is_empty()).collect();
     parts.join("\n\n")
 }
 
+/// A choice in a line, as chat's note and the plain fallback name it: its label, whether it is
+/// the one recommended, and its trade-off.
+fn choice_line(choice: &crate::principal::DecisionChoice) -> String {
+    let mut line = without_citations(&choice.label);
+    if choice.recommended {
+        line.push_str(" (recommended)");
+    }
+    if let Some(description) = choice.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        line.push_str(&format!(": {}", without_citations(description)));
+    }
+    line
+}
+
 /// Whether the user has to hear it whatever the conversation says already: a question only they
-/// can answer, or the answer of a task nobody reviews, which comes to them nowhere else.
+/// can answer, a decision with choices to pick from (decision D144), or the answer of a task
+/// nobody reviews, which comes to them nowhere else.
 pub(super) fn must_be_told(stimulus: &Stimulus) -> bool {
-    stimulus.direct.is_some() || stimulus.ask_user.as_deref().is_some_and(|ask| !ask.trim().is_empty())
+    stimulus.direct.is_some()
+        || !stimulus.choices.is_empty()
+        || stimulus.ask_user.as_deref().is_some_and(|ask| !ask.trim().is_empty())
 }
 
 /// What chat read in a turn, in brief, for the Principal.
@@ -320,6 +345,57 @@ mod tests {
         assert!(
             busy.contains("## Tasks\n- t-1 working") && busy.ends_with("active: a-1 (user signal)\n</runtime_status>")
         );
+    }
+
+    fn with_choices() -> Stimulus {
+        Stimulus {
+            activation: "a-1".into(),
+            kind: "question".into(),
+            headline: "The importer fix is ready [t2]".into(),
+            must_convey: vec!["Tests pass on nypi/fix-importer [t4].".into()],
+            choices: vec![
+                crate::principal::DecisionChoice {
+                    label: "Merge it".into(),
+                    reply: "Merge nypi/fix-importer into main.".into(),
+                    description: Some("All 212 tests pass [t4].".into()),
+                    recommended: true,
+                },
+                crate::principal::DecisionChoice {
+                    label: "Not now".into(),
+                    reply: "Keep the branch for now.".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Chat is told the choices show as buttons beneath its message (decision D144), with each
+    /// one named and the recommendation marked, and never `[tN]`.
+    #[test]
+    fn a_stimulus_with_choices_tells_chat_they_are_buttons() {
+        let home = tempfile::tempdir().unwrap();
+        let book = crate::prompt_book::PromptBook::new(&crate::config::Paths { home: home.path().to_path_buf() });
+        let note = stimulus_note(&book, "Lucia", &with_choices());
+        assert!(note.contains("The choices the user picks from, shown as buttons beneath your message:"), "{note}");
+        assert!(note.contains("\n- Merge it (recommended): All 212 tests pass.\n- Not now"), "{note}");
+        assert!(!note.contains("[t2]") && !note.contains("[t4]"), "{note}");
+        let plain = stimulus_note(&book, "Lucia", &Stimulus { choices: Vec::new(), ..with_choices() });
+        assert!(!plain.contains("The choices the user picks from"), "{plain}");
+    }
+
+    /// The plain words, for a channel with no buttons or a phrasing that failed, name the choices,
+    /// and a decision is never skipped (decision D144).
+    #[test]
+    fn a_decision_is_told_plainly_with_its_choices_and_never_skipped() {
+        let stimulus = with_choices();
+        assert_eq!(
+            stimulus_text(&stimulus),
+            "The importer fix is ready\n\nTests pass on nypi/fix-importer.\n\n- Merge it (recommended): All 212 \
+             tests pass.\n- Not now"
+        );
+        assert!(must_be_told(&stimulus));
+        assert!(!must_be_told(&Stimulus { choices: Vec::new(), ..stimulus }));
     }
 
     #[test]

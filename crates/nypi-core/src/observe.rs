@@ -651,6 +651,17 @@ fn config(sources: &Sources) -> String {
             false => "the activation fails (principal.fallbackToNative is off)".into(),
         }
     );
+    // What it and each task run on now, beside what the settings say (decision D144).
+    let _ = write!(text, "\nThe Principal now: {}", sources.principal.describe_runner(&settings));
+    let carried: Vec<String> = sources
+        .pool
+        .views()
+        .into_iter()
+        .map(|view| format!("- {} ({}): {}", view.task, view.name, view.runs_on.as_deref().unwrap_or("not known yet")))
+        .collect();
+    if !carried.is_empty() {
+        let _ = write!(text, "\nWhat the tasks in the pool run on:\n{}", carried.join("\n"));
+    }
     text
 }
 

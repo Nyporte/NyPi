@@ -290,6 +290,16 @@ fn stimulus_view(stimulus: &principal::Stimulus) -> StimulusView {
                 target: artifact.target.clone(),
             })
             .collect(),
+        choices: stimulus
+            .choices
+            .iter()
+            .map(|choice| nypi_board_proto::DecisionChoiceView {
+                label: choice.label.clone(),
+                reply: choice.reply.clone(),
+                description: choice.description.clone(),
+                recommended: choice.recommended,
+            })
+            .collect(),
     }
 }
 

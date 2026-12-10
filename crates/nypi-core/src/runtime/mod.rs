@@ -46,6 +46,7 @@ mod controls;
 mod mcp;
 mod preparation;
 mod run;
+mod runs_on;
 mod sessions;
 mod tasks;
 
@@ -54,6 +55,8 @@ use assembly::{folder_fingerprint, resolve_model_scope};
 use compactor::report_retry;
 use preparation::{TurnPreparation, TurnSettings};
 pub use run::{RunRequest, RunThinking};
+pub use runs_on::RunsOn;
+pub(crate) use runs_on::agent_on;
 
 /// Whether the hub these runtimes work for is handing over to another machine (decision D95),
 /// shared by the hub with every runtime it makes (decision D128). While it is, a run stopped
@@ -395,6 +398,8 @@ pub struct Runtime {
     board: Option<Arc<crate::board_link::BoardLink>>,
     /// What its turns run on (decision D124).
     engine: Engine,
+    /// What its runs are carried out on, for status reports (decision D144).
+    runs_on: RunsOn,
 }
 
 /// The run under way: its request, and what it learned as it went.
@@ -427,6 +432,19 @@ impl Runtime {
 
     pub fn model(&self) -> &Model {
         &self.agent.config.model
+    }
+
+    /// What this runtime's runs are carried out on (decision D144): a copy that follows it.
+    pub fn runs_on(&self) -> RunsOn {
+        self.runs_on.clone()
+    }
+
+    /// Say that NyPi's own loop runs on the model and the level set now.
+    pub(super) fn note_runs_on(&self) {
+        if matches!(self.driver, Driver::Model) {
+            let config = &self.agent.config;
+            self.runs_on.model(config.model.reference(), config.thinking);
+        }
     }
 
     pub fn session_path(&self) -> PathBuf {

@@ -198,6 +198,46 @@ mod tests {
         assert_eq!(back.reply_text, "got [REDACTED:cred://tls/key]");
     }
 
+    /// A decision's choices are kept with the turn (decision D144), scrubbed like the rest of
+    /// it; a turn logged before has none and reads as before.
+    #[test]
+    fn a_turns_choices_are_kept_scrubbed_and_older_turns_read_without_them() {
+        use nypi_vault::secrets::{Handle, LiveScrubber, Secret, SecretScrubber};
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths { home: home.path().to_path_buf() };
+        let scrubber = LiveScrubber::fixed(SecretScrubber::new([(
+            Handle::parse("cred://shop/key").unwrap(),
+            Secret::new("tok-4f9a-very-secret"),
+        )]));
+        let choice = |label: &str, reply: &str| crate::principal::DecisionChoice {
+            label: label.into(),
+            reply: reply.into(),
+            ..Default::default()
+        };
+        let record = TurnRecord {
+            turn_id: "c-1".into(),
+            origin: "principalStimulus".into(),
+            stimulus: Some(Stimulus {
+                headline: "Pick one".into(),
+                choices: vec![choice("Use the key", "Use tok-4f9a-very-secret."), choice("Not now", "Not now.")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        append(&paths, &scrubber, &record);
+        let text = std::fs::read_to_string(paths.chat_turns()).unwrap();
+        assert!(!text.contains("tok-4f9a"), "{text}");
+        let back: TurnRecord = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let choices = back.stimulus.unwrap().choices;
+        assert_eq!(choices[0].reply, "Use [REDACTED:cred://shop/key].");
+        assert_eq!(choices[1].label, "Not now");
+        let old: TurnRecord = serde_json::from_str(
+            r#"{"turnId":"c-0","origin":"principalStimulus","stimulus":{"activation":"a-1","kind":"result","headline":"Done","mustConvey":["x"]}}"#,
+        )
+        .unwrap();
+        assert!(old.stimulus.unwrap().choices.is_empty());
+    }
+
     /// A turn logged before decision D107 reads with its spending at zero; a new one keeps
     /// the model, the time, and the tokens as the provider billed them.
     #[test]

@@ -150,6 +150,8 @@ pub struct WorkerHandle {
     /// Where the runtime's runs come from (its channel) when it was moved into the worker: a
     /// run beside it is recorded as coming from the same place.
     origin: String,
+    /// What the runtime's runs are carried out on (decision D144).
+    runs_on: crate::runtime::RunsOn,
 }
 
 impl WorkerHandle {
@@ -160,6 +162,12 @@ impl WorkerHandle {
 
     pub fn describe(&self) -> String {
         self.current().map(|t| t.describe()).unwrap_or_else(|| "Idle.".into())
+    }
+
+    /// What its runs are carried out on, in a few words (decision D144): `provider/model, thinking
+    /// high`, or a coding agent as `agy/<model>`. None before its runtime said.
+    pub fn runs_on(&self) -> Option<String> {
+        self.runs_on.describe()
     }
 
     /// The id of the worker's session (the conversation the chat module's history belongs to).
@@ -434,6 +442,7 @@ pub fn spawn_then(
         inspector: runtime.inspector(),
         template: Arc::new(runtime.beside("")),
         origin: runtime.channel().to_string(),
+        runs_on: runtime.runs_on(),
     };
     let lane = task;
     tokio::spawn(async move {

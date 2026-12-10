@@ -31,7 +31,10 @@ impl Tool for StimulateChat {
             description: "Have the chat module tell the user something. You never speak to the user yourself: chat \
                           does, in Lucia's one voice, keeping every fact you put in must_convey (results, numbers, \
                           options, [tN] citations, links). Use it for an answer, a result, a question only the user \
-                          can answer, or something they must know now."
+                          can answer, or something they must know now. When the user has to decide between a few \
+                          clear answers (apply a finished draft or branch, plan A or plan B, not now), give them as \
+                          `choices`: the user picks one with a click on the board, so chat explains the context and \
+                          your recommendation without asking them to type a letter."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -55,6 +58,22 @@ impl Tool for StimulateChat {
                             }
                         }
                     },
+                    "choices": {
+                        "type": "array",
+                        "minItems": MIN_CHOICES,
+                        "maxItems": MAX_CHOICES,
+                        "description": "Two to four answers the user may pick from, when the decision has a few clear ones; leave it out for an open question. Each reply is sent as the user's own message when picked, so make it whole in itself",
+                        "items": {
+                            "type": "object",
+                            "required": ["label", "reply"],
+                            "properties": {
+                                "label": { "type": "string", "description": "A few words on its button: \"Merge the branch\", \"Plan B\", \"Not now\"" },
+                                "reply": { "type": "string", "description": "The user's message when picked, naming what it decides: \"Merge nypi/fix-importer into main.\"" },
+                                "description": { "type": "string", "description": "Its trade-off or effect, in one line" },
+                                "recommended": { "type": "boolean", "description": "True for the one you recommend" }
+                            }
+                        }
+                    },
                     "done": { "type": "boolean", "description": DONE_DESCRIPTION }
                 }
             }),
@@ -63,6 +82,10 @@ impl Tool for StimulateChat {
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         let text = |key: &str| args[key].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let choices = match DecisionChoice::from_args(&args["choices"]) {
+            Ok(choices) => choices,
+            Err(error) => return Ok(ToolOutput::error(error)),
+        };
         let must_convey: Vec<String> = args["must_convey"]
             .as_array()
             .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
@@ -98,6 +121,7 @@ impl Tool for StimulateChat {
             artifacts,
             trace_id: Some(current.trace_id.clone()).filter(|trace| !trace.is_empty()),
             direct: None,
+            choices,
         };
         {
             let mut work = current.work.lock().unwrap();
@@ -177,9 +201,13 @@ impl Tool for TaskTool {
                 "Hand a task to a worker, which has a strong model and every tool (files, the shell, the network, \
                  devices). Give it in one sentence as `topic`: with `topic` alone, the user's conversation handed \
                  to you is attached verbatim, with where they are. A self-contained `instruction` goes without the \
-                 conversation unless `include_conversation` is true. Match the brief to the work: a quick lookup \
-                 needs a one- or two-sentence instruction and `review_policy: direct`; multi-step or risky work \
-                 needs `workspace: true`, `done_when`, and `bounds`. Give `folder` and `device` only when needed. \
+                 conversation unless `include_conversation` is true. Match the brief to the work. The fast lane, for \
+                 what the user asks now that one worker run can carry out, check, and answer (a lookup, a \
+                 diagnosis, an explanation, a small self-contained change): `workspace: false`, `review_policy: \
+                 direct`, and `done: true`, with the check it must pass in `done_when` when it changes something. \
+                 Multi-step, cross-cutting, risky, or unasked background work needs `workspace: true`, \
+                 `done_when`, `bounds`, and a review; in a git repository it works on a branch of its own in a \
+                 separate worktree, and elsewhere in a draft beside the user's files. Give `folder` and `device` only when needed. \
                  The files the user attached to their message go with the task unless `attachments` names \
                  others. Several tasks may work at once. Returns the task's id.",
                 json!({
@@ -191,7 +219,7 @@ impl Tool for TaskTool {
                         "done_when": { "type": "string", "description": "The proof needed before it counts as done; optional" },
                         "workspace": {
                             "type": "boolean",
-                            "description": "Create a 10-workspaces/ folder in the vault for working notes on multi-step research or engineering work. Omit or set false for quick lookups and short tasks. Without it, a task with done_when gets one."
+                            "description": "Create a 10-workspaces/ folder in the vault for working notes on multi-step research or engineering work. Set false for the fast lane (lookups, diagnoses, small self-checking changes). Left out, a task with done_when gets one."
                         },
                         "include_conversation": {
                             "type": "boolean",
@@ -213,13 +241,13 @@ impl Tool for TaskTool {
                         "thinking": {
                             "type": "string",
                             "enum": ["off", "minimal", "low", "medium", "high", "xhigh"],
-                            "description": "How hard NyPi's own worker thinks on this task; the settings' level when left out. Use low or minimal for a quick lookup, high for hard analysis. A quick lookup with workspace false and review_policy direct thinks at most low unless you say otherwise"
+                            "description": "How hard NyPi's own worker thinks on this task; the settings' level when left out. Use low or minimal for a quick lookup, high for hard analysis. A fast-lane task (workspace false, review_policy direct) without done_when is a lookup and thinks at most low unless you say otherwise; one with done_when (a diagnosis or a change that checks itself) thinks at the settings' level"
                         },
                         "done": { "type": "boolean", "description": DONE_DESCRIPTION },
                         "review_policy": {
                             "type": "string",
                             "enum": ["immediate", "batch_unless_failed", "direct"],
-                            "description": "immediate: review it as soon as it settles (the default, except for a task with workspace false, no done_when, and no goal, which defaults to direct). batch_unless_failed: when it settles Done while tasks for the same goal (or started by this activation) still work, review it with them (a Blocked or Failed one is reviewed at once). direct: for a quick lookup whose answer needs no review; when it settles Done, its answer goes straight to chat to tell the user, and you are not woken (a Blocked or Failed one is reviewed at once)"
+                            "description": "immediate: review it as soon as it settles (the default, except for a task with workspace false, no done_when, and no goal, which defaults to direct). batch_unless_failed: when it settles Done while tasks for the same goal (or started by this activation) still work, review it with them (a Blocked or Failed one is reviewed at once). direct: the fast lane, for a lookup, a diagnosis, or a small change one worker run carries out and checks itself; when it settles Done, its answer goes straight to chat to tell the user, and you are not woken (a Blocked or Failed one is reviewed at once)"
                         }
                     }
                 }),
@@ -683,6 +711,85 @@ impl Tool for InspectTaskEvidence {
 mod tests {
     use super::*;
     use crate::task_pool::ReviewPolicy;
+
+    /// The choices a call gives are made tidy (decision D144): trimmed and cut, unlabelled and
+    /// repeated ones dropped, the reply the label when none was given, one recommendation, four
+    /// at most; one choice alone is no choice, and the model is told so.
+    #[test]
+    fn choices_are_tidied_capped_and_refused_when_fewer_than_two() {
+        let given = json!([
+            { "label": "  Merge the branch ", "reply": " Merge nypi/fix into main.\nThen delete it. ", "description": " Tests pass. ", "recommended": true },
+            { "label": "", "reply": "nothing" },
+            { "label": "merge the branch", "reply": "again" },
+            { "label": "Not now", "recommended": true, "description": "   " },
+            { "label": "Plan B" },
+            { "label": "Plan C" },
+            { "label": "Plan D" }
+        ]);
+        let choices = DecisionChoice::from_args(&given).unwrap();
+        assert_eq!(choices.len(), MAX_CHOICES);
+        assert_eq!(
+            choices[0],
+            DecisionChoice {
+                label: "Merge the branch".into(),
+                reply: "Merge nypi/fix into main.\nThen delete it.".into(),
+                description: Some("Tests pass.".into()),
+                recommended: true,
+            }
+        );
+        assert_eq!(
+            choices[1],
+            DecisionChoice { label: "Not now".into(), reply: "Not now".into(), description: None, recommended: false },
+            "one recommendation at most; the reply is the label when none was given"
+        );
+        let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["Merge the branch", "Not now", "Plan B", "Plan C"]);
+        assert_eq!(DecisionChoice::from_args(&Value::Null).unwrap(), Vec::new());
+        assert_eq!(DecisionChoice::from_args(&json!([])).unwrap(), Vec::new());
+        let one = DecisionChoice::from_args(&json!([{ "label": "Yes" }, { "label": " " }])).unwrap_err();
+        assert!(one.contains("2 to 4"), "{one}");
+        assert!(DecisionChoice::from_args(&json!("Yes or no")).is_err());
+    }
+
+    /// `stimulate_chat` puts the choices on the stimulus chat is given, and an older stimulus
+    /// without them reads and writes as before.
+    fn ctx() -> ToolContext {
+        let (sink, _) = tokio::sync::mpsc::unbounded_channel();
+        ToolContext::new("c1".into(), "stimulate_chat".into(), tokio_util::sync::CancellationToken::new(), sink)
+    }
+
+    #[tokio::test]
+    async fn stimulate_chat_carries_its_choices_and_old_stimuli_read_without_them() {
+        let told: Arc<Mutex<Vec<Stimulus>>> = Arc::default();
+        let tool = StimulateChat {
+            stimulate: {
+                let told = told.clone();
+                Arc::new(move |stimulus| told.lock().unwrap().push(stimulus))
+            },
+            current: Arc::default(),
+        };
+        let args = json!({
+            "kind": "question", "headline": "The fix is ready", "must_convey": ["Tests pass on nypi/fix."],
+            "choices": [{ "label": "Merge", "reply": "Merge nypi/fix.", "recommended": true }, { "label": "Drop", "reply": "Drop nypi/fix." }]
+        });
+        let output = tool.execute(args, ctx()).await.unwrap();
+        assert!(!output.is_error);
+        let stimulus = told.lock().unwrap().pop().unwrap();
+        assert_eq!(stimulus.choices.len(), 2);
+        let written = serde_json::to_value(&stimulus).unwrap();
+        assert_eq!(written["choices"][0], json!({ "label": "Merge", "reply": "Merge nypi/fix.", "recommended": true }));
+        assert_eq!(written["choices"][1], json!({ "label": "Drop", "reply": "Drop nypi/fix." }));
+        let refused = tool
+            .execute(json!({ "headline": "One", "must_convey": [], "choices": [{ "label": "Only" }] }), ctx())
+            .await
+            .unwrap();
+        assert!(refused.is_error && told.lock().unwrap().is_empty(), "nothing is told with a broken choice list");
+
+        let old: Stimulus =
+            serde_json::from_value(json!({ "activation": "a-1", "kind": "result", "headline": "Done" })).unwrap();
+        assert!(old.choices.is_empty());
+        assert!(serde_json::to_value(&old).unwrap().get("choices").is_none(), "an empty list is not written");
+    }
 
     /// A task named without a review policy is reviewed unless it is plainly a quick lookup
     /// (decision D113).

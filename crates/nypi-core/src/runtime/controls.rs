@@ -66,6 +66,7 @@ impl Runtime {
             self.agent.config.thinking = level;
             self.session.lock().unwrap().append_thinking_change(level.as_str())?;
         }
+        self.note_runs_on();
         Ok(level)
     }
 

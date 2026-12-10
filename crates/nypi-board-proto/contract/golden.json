@@ -1220,12 +1220,24 @@
         "mustConvey": [
           "It took a minute."
         ],
-        "askUser": null,
+        "askUser": "Merge it now?",
         "vaultRef": null,
         "taskIds": [
           "t1"
         ],
-        "artifacts": []
+        "artifacts": [],
+        "choices": [
+          {
+            "label": "Merge the branch",
+            "reply": "Merge nypi/clean-build into main.",
+            "description": "The build and the tests passed on the branch.",
+            "recommended": true
+          },
+          {
+            "label": "Not now",
+            "reply": "Keep the branch; do not merge it yet."
+          }
+        ]
       },
       "recalledMemories": [],
       "thinking": "",

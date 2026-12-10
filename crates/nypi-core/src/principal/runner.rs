@@ -492,6 +492,7 @@ impl Runner {
             artifacts: Vec::new(),
             trace_id: Some(trace_id.clone()),
             direct: Some(id.to_string()),
+            choices: Vec::new(),
         });
         (self.parts.reviewed)(settled, true, true, settled.round);
         let decision = Decision {
@@ -704,6 +705,8 @@ impl Runner {
                 .chain(self.held.iter().map(|held| &held.activation))
                 .map(Activation::view)
                 .collect(),
+            // Read live from the standing as the status is read (`PrincipalHandle::status`).
+            runs_on: None,
         };
         self.logs.status(&status);
         *self.status.lock().unwrap() = status;
@@ -1581,6 +1584,7 @@ impl Runner {
             artifacts: Vec::new(),
             trace_id: Some(activation.trace_id.clone()),
             direct: None,
+            choices: Vec::new(),
         });
         for settled in tasks {
             self.parts.pool.release(&settled.task);

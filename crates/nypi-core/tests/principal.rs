@@ -237,6 +237,9 @@ async fn waiting_activations_run_by_priority() {
     until("all three decided", || DecisionJournal::new(&paths).load().len() == 3).await;
     let order: Vec<String> = DecisionJournal::new(&paths).load().into_iter().map(|d| d.activation_id).collect();
     assert_eq!(order, [first, fired, idle]);
+    // What it ran on is in the status chat and `inspect_task` read (decision D144).
+    let described = principal.status().describe();
+    assert!(described.contains("Last ran on: faux/"), "{described}");
 }
 
 /// What the Principal sets for a goal says so (decision D85): a schedule records its goal and

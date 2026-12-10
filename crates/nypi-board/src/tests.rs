@@ -1298,6 +1298,57 @@ async fn a_passive_stream_brings_the_same_events_without_counting_as_a_viewer() 
     assert_eq!(board.hub.viewers(), 0, "closed, the active one counts no more; the passive one never did");
 }
 
+/// A decision's choices reach the page with the stimulus they came with (decision D144), scrubbed
+/// like the rest of the answer; a stimulus logged before has none, and none are written.
+#[tokio::test]
+async fn a_stimulus_carries_its_choices_to_the_page_scrubbed() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (_board, client) = board_looking_every(home.path(), Duration::from_secs(600)).await;
+    let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://shop/key").unwrap(), "tok-4f9a-very-secret").unwrap();
+    let at = chrono::Utc::now().to_rfc3339();
+    append_line(
+        &paths.chat_turns(),
+        &json!({ "turnId": "c-0", "at": at, "origin": "principalStimulus", "replyText": "Done.",
+            "stimulus": { "activation": "a-0", "kind": "result", "headline": "Done", "mustConvey": ["Done."] } }),
+    );
+    append_line(
+        &paths.chat_turns(),
+        &json!({ "turnId": "c-1", "at": at, "origin": "principalStimulus", "replyText": "The fix is ready.",
+            "stimulus": { "activation": "a-1", "kind": "question", "headline": "The fix is ready", "mustConvey": [],
+                "choices": [
+                    { "label": "Merge it", "reply": "Merge with tok-4f9a-very-secret.", "description": "Tests pass.", "recommended": true },
+                    { "label": "Not now", "reply": "Not now." }
+                ] } }),
+    );
+    let body = client.get("/api/chat").send().await.unwrap().text().await.unwrap();
+    assert!(!body.contains("tok-4f9a"), "{body}");
+    let view: nypi_board_proto::ChatView = serde_json::from_str(&body).unwrap();
+    let stimulus = |id: &str| view.turns.iter().find(|turn| turn.turn_id == id).unwrap().stimulus.clone().unwrap();
+    assert!(stimulus("c-0").choices.is_empty());
+    assert_eq!(
+        stimulus("c-1").choices,
+        [
+            nypi_board_proto::DecisionChoiceView {
+                label: "Merge it".into(),
+                reply: "Merge with [REDACTED:cred://shop/key].".into(),
+                description: Some("Tests pass.".into()),
+                recommended: true,
+            },
+            nypi_board_proto::DecisionChoiceView {
+                label: "Not now".into(),
+                reply: "Not now.".into(),
+                ..Default::default()
+            },
+        ]
+    );
+    let raw: Value = serde_json::from_str(&body).unwrap();
+    let turns = raw["turns"].as_array().unwrap();
+    let old = turns.iter().find(|turn| turn["turnId"] == "c-0").unwrap();
+    assert!(old["stimulus"].get("choices").is_none(), "{old}");
+}
+
 /// Decision D86 with D101: every answer and event is scrubbed as a value, before it is written as
 /// JSON. A secret holding a newline, quotes, a backslash, and a tab is escaped in JSON text
 /// (`\n`, `\"`), where scrubbing the text would no longer find it.

@@ -378,7 +378,9 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     let task_brief = TaskBrief { done_when: "a.txt exists".into(), ..brief("Write a.txt") };
     let started = s.pool.start(task_brief, PulseSource::module("test"), None).await.unwrap();
     assert_eq!(started.runner, WorkerRunner::Acp("agy".into()), "the default runner takes it");
-    assert!(s.pool.describe(Some(&started.task.0)).contains("(carried out by agy)"));
+    // The agent and the model its session named (decision D144).
+    let described = s.pool.describe(Some(&started.task.0));
+    assert!(described.contains("(carried out by agy/played-model)"), "{described}");
     let (task, outcome) = settled(&mut s.events).await;
     let outcome = outcome.unwrap();
     assert_eq!(outcome.status.kind, StatusKind::Done, "{:?}", outcome.status);

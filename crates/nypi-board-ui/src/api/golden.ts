@@ -372,7 +372,19 @@ export const golden = {
       "stimulus": {
         "activation": "a-7",
         "artifacts": [],
-        "askUser": null,
+        "askUser": "Merge it now?",
+        "choices": [
+          {
+            "description": "The build and the tests passed on the branch.",
+            "label": "Merge the branch",
+            "recommended": true,
+            "reply": "Merge nypi/clean-build into main."
+          },
+          {
+            "label": "Not now",
+            "reply": "Keep the branch; do not merge it yet."
+          }
+        ],
         "headline": "The build is clean",
         "kind": "taskSettled",
         "mustConvey": [

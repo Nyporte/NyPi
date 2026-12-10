@@ -310,6 +310,8 @@ impl Runtime {
             let context = self.place.remote_context(scope.focus.as_ref()).await;
             self.run.lock().unwrap().place_context = context;
             self.changed = self.apply_run();
+            // The model and level this run goes on are fixed now (decision D144).
+            self.note_runs_on();
             self.refresh_system_prompt();
             // As in Pi, an abort during this compaction is an abort of the prompt: the run's
             // scope is cancelled, and its request ends aborted.

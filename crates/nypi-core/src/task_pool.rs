@@ -36,8 +36,10 @@ use crate::runtime::{RunOutcome, RunRequest, RunThinking, Runtime};
 use crate::status::{RunStatus, StatusKind};
 use crate::worker::WorkerHandle;
 
-/// The most a lean task's run thinks when the Principal chose no level (decision D113): a
-/// two-command lookup does not need the settings' default effort to summarize what it read.
+/// The most a quick lookup's run thinks when the Principal chose no level (decision D113): a
+/// two-command lookup does not need the settings' default effort to summarize what it read. A
+/// direct task that states what counts as done is a focused change that checks itself (decision
+/// D144) and thinks at the settings' level.
 pub const LEAN_THINKING: nypi_ai::ThinkingLevel = nypi_ai::ThinkingLevel::Low;
 
 /// A task's contract, as the principal writes it when handing the task over.
@@ -133,8 +135,8 @@ pub fn done_when_in(brief: &str) -> Option<String> {
 }
 
 impl TaskBrief {
-    /// A quick lookup (decision D113): no workspace, and its Done answer goes to the user with
-    /// no review.
+    /// A lean task (decisions D113, D144): no workspace, and its Done answer goes to the user
+    /// with no review; a quick lookup, or a focused request a single run carries out and checks.
     pub fn is_lean(&self) -> bool {
         self.review_policy == ReviewPolicy::Direct && self.workspace == Some(false)
     }
@@ -157,10 +159,12 @@ impl TaskBrief {
         }
     }
 
-    /// How its run sets its thinking level (decision D113): the level chosen, else at most
-    /// `LEAN_THINKING` for a quick lookup, else the settings'.
+    /// How its run sets its thinking level (decisions D113, D144): the level chosen, else at
+    /// most `LEAN_THINKING` for a quick lookup (lean, with nothing to prove), else the settings'.
+    /// A lean task with `done_when` carries a change and its check, and is not held down.
     pub fn run_thinking(&self) -> Option<RunThinking> {
-        match (self.thinking, self.is_lean()) {
+        let lookup = self.is_lean() && self.done_when.trim().is_empty();
+        match (self.thinking, lookup) {
             (Some(level), _) => Some(RunThinking::Set(level)),
             (None, true) => Some(RunThinking::AtMost(LEAN_THINKING)),
             (None, false) => None,
@@ -356,6 +360,8 @@ pub struct TaskView {
     pub round: u32,
     /// None while it runs.
     pub settled: Option<StatusKind>,
+    /// What it runs on (decision D144): `provider/model, thinking …`, or `agy/<model>`.
+    pub runs_on: Option<String>,
     pub describe: String,
 }
 
@@ -875,7 +881,8 @@ impl TaskPool {
         }
         let mut lines: Vec<String> = runs.iter().map(|(id, run)| describe(&id.0, run)).collect();
         if self.0.own.current().is_some() {
-            lines.insert(0, self.0.own.describe());
+            let on = self.0.own.runs_on().map(|on| format!("\nOn: {on}")).unwrap_or_default();
+            lines.insert(0, format!("{}{on}", self.0.own.describe()));
         }
         if lines.is_empty() { "Idle.".into() } else { lines.join("\n\n") }
     }
@@ -890,6 +897,7 @@ impl TaskPool {
                 workspace: run.workspace.clone(),
                 round: run.round,
                 settled: run.settled.as_ref().map(|settled| settled.status.kind),
+                runs_on: run.worker.runs_on(),
                 describe: describe(&id.0, run),
             })
             .collect()
@@ -1108,12 +1116,16 @@ pub struct Review {
     pub settlement: Settlement,
 }
 
+/// A task in a few lines: its name, what it runs on (decision D144: the model and level, or the
+/// coding agent and its session's model), and how it stands.
 fn describe(id: &str, run: &Run) -> String {
-    let by = match &run.runner {
-        WorkerRunner::Acp(agent) => format!(" (carried out by {agent})"),
-        _ => String::new(),
+    let on = match (run.worker.runs_on(), &run.runner) {
+        (Some(on), WorkerRunner::Acp(_)) => format!(" (carried out by {on})"),
+        (None, WorkerRunner::Acp(agent)) => format!(" (carried out by {agent})"),
+        (Some(on), _) => format!(" (on {on})"),
+        (None, _) => String::new(),
     };
-    let head = format!("Task {id}: {}{by}", run.brief.name());
+    let head = format!("Task {id}: {}{on}", run.brief.name());
     let workspace = run.workspace.as_deref().map(|w| format!("\nWorkspace: {w}/")).unwrap_or_default();
     match &run.settled {
         Some(settled) => format!("{head}\nSettled ({}), waiting for review.{workspace}", settled.status),
@@ -1161,6 +1173,81 @@ fn warn_once(agent: &str, warn: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quick lookup thinks at most `LEAN_THINKING` unless a level was chosen; a fast-lane task
+    /// that says what counts as done carries a change and its check, and is not held down
+    /// (decision D144).
+    #[test]
+    fn only_a_lookup_is_held_to_lean_thinking() {
+        let lean = TaskBrief {
+            instruction: "Look up the time in Tokyo.".into(),
+            workspace: Some(false),
+            review_policy: ReviewPolicy::Direct,
+            ..Default::default()
+        };
+        assert_eq!(lean.run_thinking(), Some(RunThinking::AtMost(LEAN_THINKING)));
+        let change = TaskBrief { done_when: "cargo test passes".into(), ..lean.clone() };
+        assert!(change.is_lean());
+        assert_eq!(change.run_thinking(), None, "the settings' level");
+        let chosen = TaskBrief { thinking: Some(nypi_ai::ThinkingLevel::High), ..change };
+        assert_eq!(chosen.run_thinking(), Some(RunThinking::Set(nypi_ai::ThinkingLevel::High)));
+        let reviewed = TaskBrief { review_policy: ReviewPolicy::Immediate, ..lean };
+        assert_eq!(reviewed.run_thinking(), None);
+    }
+
+    /// What a task runs on is in what chat's status and `inspect_task` read (decision D144):
+    /// NyPi's own worker's model and level, while it works and once it settled.
+    #[tokio::test]
+    async fn a_task_says_what_it_runs_on_while_it_works_and_once_it_settled() {
+        use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let held = FauxResponse { steps: vec![FauxStep::Hold(hold.clone())], ..FauxResponse::text("Done: three.") };
+        let faux = FauxProvider::new(vec![held]);
+        let runtime = Runtime::new(crate::runtime::RuntimeOptions {
+            cwd: work.path().to_path_buf(),
+            paths: Some(crate::config::Paths { home: home.path().to_path_buf() }),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(faux_model()),
+            stream_fn: Some(faux.stream_fn()),
+            session: crate::runtime::SessionMode::Ephemeral,
+            ..Default::default()
+        })
+        .unwrap();
+        let (own, mut events) = crate::worker::spawn(runtime);
+        let pool = TaskPool::new(own, 2, None);
+        let brief = TaskBrief {
+            instruction: "count the files".into(),
+            title: "Count files".into(),
+            workspace: Some(false),
+            review_policy: ReviewPolicy::Direct,
+            ..Default::default()
+        };
+        let started = pool.start(brief, PulseSource::module("test"), None).await.unwrap();
+        // The lookup's level is set as its run begins.
+        let working = loop {
+            let described = pool.describe(None);
+            if described.contains("thinking ") && pool.views()[0].runs_on.is_some() {
+                break described;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert!(
+            working.contains(&format!("Task {}: Count files (on faux/faux-1, thinking ", started.task)),
+            "{working}"
+        );
+        let view = pool.views().remove(0);
+        assert!(view.runs_on.as_deref().is_some_and(|on| on.starts_with("faux/faux-1, thinking ")), "{view:?}");
+        hold.notify_one();
+        let outcome = loop {
+            if let crate::worker::WorkerEvent::Settled { outcome, .. } = events.recv().await.unwrap() {
+                break outcome;
+            }
+        };
+        pool.settled(&started.task, &outcome).unwrap();
+        let settled = pool.describe(Some(&started.task.0));
+        assert!(settled.contains("(on faux/faux-1, thinking ") && settled.contains("Settled ("), "{settled}");
+    }
 
     /// A send-back whose round cannot start leaves the task as it was: settled, with its report
     /// under its own name (decision D135).

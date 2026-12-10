@@ -497,7 +497,7 @@ impl AcpSession {
 
     /// The agent and its model, as the board and the journal name them: `agy/<model>`.
     pub(super) fn reference(&self) -> String {
-        format!("{}/{}", self.daemon.agent, self.model)
+        crate::runtime::agent_on(&self.daemon.agent, &self.model)
     }
 
     /// The name of the MCP server its tools are on.

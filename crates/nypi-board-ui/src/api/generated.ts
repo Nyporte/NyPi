@@ -270,6 +270,18 @@ export type DailyBucket = {
   errors: number,
 };
 
+/** One answer the user may pick, beneath chat's message (decision D144). */
+export type DecisionChoiceView = {
+  /** A few words on its button. */
+  label: string,
+  /** What is sent as the user's message when it is picked. */
+  reply: string,
+  /** Its trade-off or effect, in one line. */
+  description?: string,
+  /** The one the Principal recommends. */
+  recommended?: boolean,
+};
+
 export type DeviceCard = {
   name: string,
   /** `computer`, `android`, `iphone`. */
@@ -804,6 +816,8 @@ export type StimulusView = {
   /** The ledger tasks it tells of (decision D114). */
   taskIds: Array<string>,
   artifacts: Array<ArtifactView>,
+  /** What the user may pick from (decision D144): two to four, left out when there are none. */
+  choices?: Array<DecisionChoiceView>,
 };
 
 /** One step of a task's story. */

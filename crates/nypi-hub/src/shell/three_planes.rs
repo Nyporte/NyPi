@@ -1080,7 +1080,8 @@ mod tests {
             steps: 0,
             created: String::new(),
         };
-        let holds = PrincipalStatus { active: None, suspended: Vec::new(), queued: vec![view("a-held")] };
+        let holds =
+            PrincipalStatus { active: None, suspended: Vec::new(), queued: vec![view("a-held")], runs_on: None };
         assert_eq!(vanished(&idle, &holds, now), ["a-gone".to_string()]);
         let holds = PrincipalStatus { active: Some(view("a-gone")), ..holds };
         assert!(vanished(&idle, &holds, now).is_empty(), "still running");

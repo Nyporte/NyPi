@@ -910,7 +910,9 @@ impl Runtime {
             made_from: options,
             observing: false,
             engine,
+            runs_on: RunsOn::default(),
         };
+        runtime.note_runs_on();
         let handle = runtime.agent.handle();
         handle.steering.set_mode(runtime.settings.steering_mode);
         handle.follow_up.set_mode(runtime.settings.follow_up_mode);

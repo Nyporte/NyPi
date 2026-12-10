@@ -128,6 +128,7 @@ impl Runtime {
             wants,
         }));
         self.driver = Driver::Acp(worker.clone());
+        self.runs_on.acp(worker.clone());
         self.settings.compaction.enabled = false;
         self.inspector.record("harness", serde_json::json!({ "acpAgent": name }));
         worker
