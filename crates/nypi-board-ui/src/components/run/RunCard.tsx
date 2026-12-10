@@ -131,8 +131,7 @@ function RunCardView({ process, flight, large }: RunCardProps) {
         ) : step.kind === "approval" ? (
           <Link
             to={`/?approval=${encodeURIComponent(step.id)}`}
-            className="flex items-center gap-2 rounded-md px-3 py-2.5 text-sm transition-colors hover:brightness-[0.98]"
-            style={{ background: "rgb(var(--spark-fill) / 0.1)" }}
+            className="flex items-center gap-2 rounded-md bg-spark-fill/10 px-3 py-2.5 text-sm transition-colors hover:brightness-[0.98]"
           >
             <Hand className="h-3.5 w-3.5 text-spark" />
             <span className="text-ink">

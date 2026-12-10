@@ -116,8 +116,8 @@ pub struct Settings {
     pub memory: MemorySettings,
     /// The user portrait: lasting traits learned from the user's words (decision D35).
     pub portrait: crate::portrait::PortraitSettings,
-    /// The Global Duty Review (decision D145): the Principal looks over Lucia's duties ten minutes
-    /// after work goes quiet and every hour whatever is working. One switch, on unless turned off.
+    /// The Global Duty Review (decision D145): the Principal looks over Lucia's duties every ten
+    /// minutes while no task runs and every hour while tasks run. One switch, on unless turned off.
     pub global_review: crate::global_review::GlobalReviewSettings,
     /// The observer of working runs, which steers one that goes wrong (decision D78); off by default.
     pub thinking: crate::thinking::ThinkingSettings,

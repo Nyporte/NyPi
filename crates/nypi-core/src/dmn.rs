@@ -20,9 +20,9 @@ pub const NOTHING: &str = "NOTHING";
 const RECENT_TASKS: usize = 10;
 const RECENT_MEMORIES: usize = 10;
 
-/// Which engine a pass was of. Since decision D145 there is one, and every pass counts against
-/// the one daily cap; the older names stay so that every line of `dmn/passes.jsonl` still reads
-/// (a line from before D142 has no `kind` and is a `Dmn` pass).
+/// Which engine a pass was of. Since decision D145 there is one, and every pass counts among the
+/// day's reviews; the older names stay so that every line of `dmn/passes.jsonl` still reads (a
+/// line from before D142 has no `kind` and is a `Dmn` pass).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PassKind {
@@ -167,7 +167,8 @@ impl PassLog {
         self.passes().as_ref().clone()
     }
 
-    /// Passes and tokens since local midnight, of every kind: the day has one cap (decision D145).
+    /// Passes and tokens since local midnight, of every kind. A count to show, never a limit:
+    /// nothing holds a review back for what the day already holds (decision D146).
     pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
         let midnight = now.with_timezone(&chrono::Local).date_naive();
         let passes = self.passes();
@@ -405,7 +406,7 @@ mod tests {
 
     /// Every line `dmn/passes.jsonl` ever held still reads (decision D145): one from before D142
     /// without a kind, D142's three kinds with their reasons, and what is written now. Each keeps
-    /// its tokens and cost, and all of them count against the one daily cap.
+    /// its tokens and cost, and all of them count among the day's reviews.
     #[test]
     fn every_older_pass_still_reads_and_counts_once() {
         let home = tempfile::tempdir().unwrap();

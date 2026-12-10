@@ -236,8 +236,20 @@ impl Board {
         let graph = records::graph(&tasks, now, ledger::process_alive, |task| self.hub.running(task));
         Now {
             inbox: {
-                let mut inbox =
-                    records::inbox(&self.hub.approvals(), &tasks, &day.alerts, &acknowledged, ledger::process_alive);
+                // With chat in front, what a task asks is the Principal's to decide or to ask in
+                // the conversation: the turns are read for what it asked and nobody answered, and
+                // no task's own note is put before the user (decision D146). Only the turns the
+                // conversation shows (`/api/chat`) are read, so a decision that waits is always
+                // a bubble of the page.
+                let turns = nypi_core::chat::turns(&self.paths);
+                let waiting = records::Waiting {
+                    approvals: &self.hub.approvals(),
+                    tasks: &tasks,
+                    alerts: &day.alerts,
+                    turns: &turns[turns.len().saturating_sub(planes::CHAT_TURNS)..],
+                    chat_in_front: settings.chat.model.is_some(),
+                };
+                let mut inbox = records::inbox(&waiting, &acknowledged, ledger::process_alive);
                 // Join requests first: someone is waiting at a screen for them (decision D93).
                 let joins = nypi_mesh::pairing::pending(&self.paths).into_iter().map(|request| {
                     nypi_board_proto::InboxItem::Join {

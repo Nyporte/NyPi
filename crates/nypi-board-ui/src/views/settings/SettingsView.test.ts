@@ -47,9 +47,11 @@ describe("the Global Duty Review card", () => {
     const html = card(review);
     expect(html).toContain("全局履职复盘");
     expect(pressed(html)).toEqual(["关闭:false", "开启:true"]);
-    expect(html).toContain("任务全部停下 10 分钟后复盘一次；任务持续运行时，每 1 小时复盘一次。");
+    expect(html).toContain("没有任务运行时，每 10 分钟复盘一次；任务持续运行时，每 1 小时复盘一次。");
     expect(html.match(/<article/g)).toHaveLength(1);
     for (const gone of ["<input", "<select", "Autopilot", "DMN", "GoalReview", "保存", "maxTokens", "cooldown"]) expect(html).not.toContain(gone);
+    // Decision D146: the day's reviews are counted and never limited.
+    for (const gone of ["上限", "明天恢复", "capped"]) expect(html).not.toContain(gone);
     expect(html).not.toContain("style");
   });
 
@@ -60,7 +62,7 @@ describe("the Global Duty Review card", () => {
   });
 
   it("reads the clocks from the wire, never from the page", () => {
-    expect(cadenceLine({ quietMinutes: 15, periodicMinutes: 90 })).toBe("任务全部停下 15 分钟后复盘一次；任务持续运行时，每 90 分钟复盘一次。");
+    expect(cadenceLine({ quietMinutes: 15, periodicMinutes: 90 })).toBe("没有任务运行时，每 15 分钟复盘一次；任务持续运行时，每 90 分钟复盘一次。");
     expect(cadenceLine({ quietMinutes: 10, periodicMinutes: 120 })).toContain("每 2 小时复盘一次");
   });
 
@@ -74,9 +76,11 @@ describe("the Global Duty Review card", () => {
     expect(at("off")).toEqual({ text: "已关闭：不会自动复盘。需要时运行 nypi dmn run，可手动复盘一次。", tone: "plain" });
     expect(at("noPrincipal").tone).toBe("warn");
     expect(at("noPrincipal").text).toContain("尚未设置 Chat 模型");
-    expect(at("capped")).toEqual({ text: "今日已复盘 3 次，已达当日安全上限，明天恢复；手动复盘不受影响。", tone: "warn" });
-    // Every standing the wire may carry has a line of its own.
+    // However many there were today, it is said as a count and nothing more (decision D146).
+    expect(at("running", { reviewsToday: 144 })).toEqual({ text: "今日已复盘 144 次，上次 20 分钟前（已处理）。", tone: "plain" });
+    // Every standing the wire may carry has a line of its own, and there are only these three.
     for (const standing of golden.ReviewStanding) expect(at(standing).text.length).toBeGreaterThan(0);
+    expect([...golden.ReviewStanding].sort()).toEqual(["noPrincipal", "off", "running"]);
   });
 
   it("saves the switch as one action the moment it is pressed", async () => {

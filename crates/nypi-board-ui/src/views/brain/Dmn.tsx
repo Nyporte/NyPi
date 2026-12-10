@@ -1,18 +1,18 @@
-// The Global Duty Review (decision D145) as its pass log tells it: today's reviews against the
-// day's safety limit, and each review with why it ran, what came of it, and the trace it is in.
-// The file, the tab's id, and the address keep the log's older name (`dmn`).
+// The Global Duty Review (decision D145) as its pass log tells it: how many reviews today and what
+// they cost (a count, with no limit beside it: decision D146), and each review with why it ran, what
+// came of it, and the trace it is in. The file, the tab's id, and the address keep the log's older
+// name (`dmn`).
 import { ArrowUpRight, Moon } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { BrainSummary, DmnView } from "@/api/types";
+import type { DmnView } from "@/api/types";
 import { cost, stamp, tokens } from "@/lib/format";
 import { outcomeLabel, outcomeTag, whyLabel } from "@/lib/review";
 import { useApi } from "@/lib/useApi";
-import { Empty, ErrorNote, Meter, Skeleton } from "@/components/ui";
+import { Empty, ErrorNote, Skeleton } from "@/components/ui";
 
-export function Dmn({ summary }: { summary: BrainSummary | null }) {
+export function Dmn() {
   const { data, error, reload } = useApi<DmnView>("/api/brain/dmn", 60_000);
   if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />;
-  const budget = data.budgetPerDay ?? summary?.dmnBudget ?? null;
   return (
     <div className="max-w-[860px] space-y-8">
       {error && <ErrorNote stale error={error} onRetry={reload} />}
@@ -22,7 +22,7 @@ export function Dmn({ summary }: { summary: BrainSummary | null }) {
             <p className="label">今日履职复盘</p>
             <p className="figure mt-1">
               {data.usedToday}
-              <span className="text-2xl text-ink-3"> / {budget ?? "∞"}</span>
+              <span className="text-2xl text-ink-3"> 次</span>
             </p>
           </div>
           <div className="text-right text-sm">
@@ -30,9 +30,8 @@ export function Dmn({ summary }: { summary: BrainSummary | null }) {
             <p className="num text-xs text-ink-3">今日 {cost(data.costToday)}</p>
           </div>
         </div>
-        {budget != null && <Meter className="mt-5" value={budget ? data.usedToday / budget : 0} warnAt={0.999} />}
         <p className="mt-3 text-xs text-ink-3">
-          任务停下后和长时间运行期间，Lucia 会自查一遍职责：在跑的任务、许下的承诺、目标、收件箱与知识库。上限是内置的安全阈值；开关在
+          没有任务运行时和任务长时间运行期间，Lucia 都会逐项履职：在跑的任务、许下的承诺、目标、更深一层的排查与准备，以及收件箱与知识库。次数只是记录，没有每日上限；节奏与开关在
           <Link to="/settings" className="link mx-0.5">
             设置
           </Link>
@@ -41,7 +40,7 @@ export function Dmn({ summary }: { summary: BrainSummary | null }) {
       </section>
       {data.passes.length === 0 ? (
         <Empty icon={<Moon />} title="还没有复盘记录">
-          {data.enabled ? "任务停下一段时间后会进行第一次。" : "履职复盘已在设置中关闭。"}
+          {data.enabled ? "没有任务运行一段时间后会进行第一次。" : "履职复盘已在设置中关闭。"}
         </Empty>
       ) : (
         <ol className="relative space-y-3">

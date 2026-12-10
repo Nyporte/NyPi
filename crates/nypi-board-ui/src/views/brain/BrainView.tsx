@@ -39,7 +39,7 @@ export function BrainView() {
           {tab === "memory" && <Memory />}
           {tab === "portrait" && <Portrait />}
           {tab === "self" && <SelfReflections />}
-          {tab === "dmn" && <Dmn summary={sum} />}
+          {tab === "dmn" && <Dmn />}
           {tab === "assets" && <Assets />}
         </div>
       )}

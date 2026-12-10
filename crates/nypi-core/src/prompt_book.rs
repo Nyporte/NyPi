@@ -831,6 +831,156 @@ mod tests {
         assert!(book.save("scheduled-task", "Do {{text}}.").unwrap_err().contains("{{trigger}}"));
     }
 
+    /// The words of `text`, lowercased, to look for one without matching a part of another.
+    fn words(text: &str) -> BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
+    }
+
+    /// Decision D146: a Global Duty Review goes down five duties and has no way out through "the
+    /// goals wait on the user". When the listed items are done or wait, it goes on to deeper work,
+    /// and `NOTHING` is the rare case, in the Principal's charter, its review's opening, and the
+    /// review run with no chat alike.
+    #[test]
+    fn a_review_goes_down_five_duties_and_does_not_end_because_a_list_ran_out() {
+        let text = |name: &str| info(name).unwrap().builtin_text();
+        for name in ["principal", "principal-idle", "idle"] {
+            let prompt = text(name);
+            for way_out in [
+                "when every duty is in order",
+                "waiting on the user alone",
+                "no upkeep remains",
+                "Skip a milestone whose decision already waits on the user",
+            ] {
+                assert!(!prompt.contains(way_out), "{name} still says {way_out:?}");
+            }
+            for kept in [
+                "never ends because a list ran out",
+                "Deeper work. When the listed `[ ]` items are done or wait on the user, do not stop",
+                "tested on a patch branch",
+                "tougher interview drills",
+                "`20-playbooks/`",
+                "`30-entities/`",
+                "a draft proposal, backed by evidence, for the next stage",
+                "Choose something new each time",
+                "only in the rare case",
+                "is not that case",
+            ] {
+                assert!(prompt.contains(kept), "{name} does not say {kept:?}");
+            }
+            assert!(prompt.contains("check-in"), "{name} keeps the review quiet");
+        }
+        // The Principal's two say when `NOTHING` is right, and that is all.
+        for name in ["principal", "principal-idle"] {
+            let prompt = text(name);
+            assert!(
+                prompt.contains(
+                    "Reply with exact `NOTHING` only in the rare case where the tasks already running are the most \
+                     valuable work there is, as many as can run at once, and every duty above is truly on course."
+                ),
+                "{name}"
+            );
+            assert!(prompt.contains("`task_status`") && prompt.contains("`interrupt_current_tool: true`"), "{name}");
+        }
+        assert!(
+            text("principal")
+                .contains("It comes every ten minutes while no task runs, once an hour while tasks are running")
+        );
+        // Asked for with the goals first, a goal waiting on the user is not left alone either.
+        let goals_first = text("goal-review");
+        assert!(!goals_first.contains("Leave alone a goal"), "{goals_first}");
+        assert!(goals_first.contains("its goal is not left alone for that"), "{goals_first}");
+        assert!(goals_first.trim_end().ends_with("Then go on with the rest of your duties."));
+    }
+
+    /// Decision D146: what a worker reports as blocked is decided by the Principal unless it is
+    /// at one of the four things that are the user's alone, and a worker does not report local
+    /// trouble as Blocked in the first place. In plain words: a prompt names no "gate".
+    #[test]
+    fn only_the_four_boundaries_and_real_preferences_reach_the_user() {
+        let text = |name: &str| info(name).unwrap().builtin_text();
+        let boundaries = [
+            "spending money",
+            "credentials or two-factor codes",
+            "proving identity",
+            "cannot be undone",
+            "overwriting",
+        ];
+        for name in ["principal", "principal-review-verdict", "principal-review-batch", "principal-idle"] {
+            let prompt = text(name);
+            for boundary in boundaries {
+                assert!(prompt.contains(boundary), "{name} does not name {boundary:?}");
+            }
+        }
+        for name in ["principal", "principal-review-verdict", "principal-review-batch"] {
+            let prompt = text(name);
+            assert!(
+                prompt.contains("personal preference with real stakes that cannot be tried in a draft first"),
+                "{name}"
+            );
+            assert!(prompt.contains("Blocked"), "{name}");
+        }
+        let charter = text("principal");
+        for decided in [
+            "never hand a worker's question to the user unexamined",
+            "a claim to check, not a message to forward",
+            "Everything else you decide yourself, at once, and the user is not asked",
+            "has made out of date",
+            "removing a temporary worktree or branch of {{agent_name}}'s own that holds no changes",
+            "choosing between ordinary engineering approaches",
+            "do not call `stimulate_chat` with a question or `choices` for it",
+        ] {
+            assert!(charter.contains(decided), "the charter does not say {decided:?}");
+        }
+        let verdict = text("principal-review-verdict");
+        assert!(verdict.contains("never pass it on as it stands"), "{verdict}");
+        assert!(
+            verdict.contains("Do not call stimulate_chat with a question or `choices` for any of these"),
+            "{verdict}"
+        );
+        assert!(
+            !verdict.contains("or Blocked at something only the user can do, with the options laid out"),
+            "a Blocked report is no longer settled as it stands"
+        );
+        assert!(text("principal-review-task").contains("not a message to pass on"));
+
+        // The worker's side: one rule to a line, and local trouble is not Blocked.
+        let rules = text("worker-rules");
+        let rule =
+            rules.lines().find(|rule| rule.starts_with("Do not report Blocked for local trouble")).expect("the rule");
+        for named in [
+            "uncommitted changes in the user's checkout",
+            "a refactor under way that makes your task out of date",
+            "a stale temporary worktree or branch",
+            "an ordinary tool or build error",
+            "remove any temporary worktree or branch you made yourself that holds no changes",
+            "report what you found as Done with the facts",
+            "Blocked is only for what the user alone can do",
+        ] {
+            assert!(rule.contains(named), "the worker's rule does not say {named:?}");
+        }
+        assert_eq!(rules.lines().filter(|rule| rule.contains("Blocked")).count(), 1, "one rule, on one line");
+
+        // Plain words (AGENTS.md): none of these prompts names a gate, a parrot, or leverage tiers.
+        for name in [
+            "principal",
+            "principal-idle",
+            "idle",
+            "goal-review",
+            "worker-rules",
+            "principal-review-verdict",
+            "principal-review-batch",
+            "principal-review-task",
+        ] {
+            let said = words(text(name));
+            for jargon in
+                ["gate", "gates", "parrot", "parroting", "tier", "tiers", "orthogonal", "escalate", "escalated"]
+            {
+                assert!(!said.contains(jargon), "{name} says {jargon:?}");
+            }
+            assert!(!text(name).to_lowercase().contains("the owner"), "{name}");
+        }
+    }
+
     #[test]
     fn render_template_is_single_pass_and_immune_to_injected_placeholders() {
         let rendered = render_template(

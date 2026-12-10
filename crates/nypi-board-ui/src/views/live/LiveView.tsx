@@ -1,11 +1,16 @@
-// Live (`/`): the conversation with Lucia, centred and quiet, with what needs the user just above
-// the box to talk to her. While the reader is at the bottom (within 60px) it follows what the
-// conversation writes (turns, the reply being written, messages sent, what needs the user), never
-// what the reader opens; scrolling up lets go, and a pill leads back. `?turn=`, `?approval=`, `?join=` focus their item,
-// and fall back to the latest words when it is not here. Files dropped anywhere on it are attached
-// to the message being written (decision D141), and an image the user attached opens in the
-// lightbox, from a bubble or from the composer. A reply's choices (decision D144) are sent, or put in
-// the composer to be changed, through the composer itself, so a pick is a message like any other.
+// Live (`/`): the conversation with Lucia, centred and quiet. What waits on the user is part of it
+// (decision D146), each thing once: a decision Lucia asked for is the bubble of its own turn, marked
+// while it waits, and an approval, a join request, an alert (and a task's own question where no chat
+// is in front) is an entity of hers at the conversation's tail (Waiting.tsx). There is no box of
+// them beside the conversation. While the reader is at the bottom (within 60px) the view follows
+// what the conversation writes (turns, the reply being written, messages sent, what waits), never
+// what the reader opens; scrolling up lets go, and a pill leads back. `?turn=`, `?approval=`, and
+// `?join=` lead to their entity at a glide and mark it for a moment, falling back to the latest
+// words when it is not here; the top bar's capsule leads to the next entity that waits each time it
+// is pressed. Files dropped anywhere on the view are attached to the message being written
+// (decision D141), and an image the user attached opens in the lightbox, from a bubble or from the
+// composer. A reply's choices (decision D144) are sent, or put in the composer to be changed,
+// through the composer itself, so a pick is a message like any other.
 //
 // What streams re-draws only itself: the conversation's settled turns are one memoized list, and
 // the reply being written subscribes to its own flight, so a piece of text never re-draws the rest.
@@ -19,25 +24,38 @@ import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
 import { type Decision, decisions } from "@/lib/decisions";
 import { isFlying } from "@/lib/flight";
 import { dayLabel } from "@/lib/format";
+import { linkedNeed, needOrder, nextNeed, settledNeeds, tailNeeds, turnAnchor, type Visit, waitingDecisions } from "@/lib/needs";
 import { useApi } from "@/lib/useApi";
 import { type Claims, reconcile } from "@/lib/pending";
 import { useProgressive } from "@/lib/useProgressive";
 import { useBoard } from "@/store";
-import { NeedsYou } from "@/components/needs/NeedsYou";
 import { ErrorNote, Skeleton } from "@/components/ui";
 import { Composer, type ComposerHandle, type Pending } from "./Composer";
 import { choiceSender, type Decide, DecideProvider } from "./decide";
+import { DismissedProvider } from "./dismiss";
 import { FollowProvider } from "./follow";
 import { Lightbox, LightboxProvider, type Shown } from "./Lightbox";
 import { LiveReply } from "./LiveReply";
 import { Turn, UserBubble } from "./Turn";
+import { WaitingTail } from "./Waiting";
 import { Welcome } from "./Welcome";
 
 const PIN_PX = 60;
+/** How long an entity the reader was led to stays marked. */
+const LIT_MS = 2600;
 
-/** The settled conversation: drawn again only when a turn, the traces (`rev`), or the highlight
- * changes, and then each turn only when its own trace's summary is another object. */
-const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided }: { turns: ChatTurn[]; byTurn: Map<string, TraceSummary>; rev: number; lit: string | null; decided: Map<string, Decision> }) {
+/** The settled conversation: drawn again only when a turn, the traces (`rev`), the highlight (`lit`,
+ * an entity's DOM id), or what waits changes, and then each turn only when its own trace's summary,
+ * its decision's standing, or its place in what waits is another. */
+const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided, waiting }: {
+  turns: ChatTurn[];
+  byTurn: Map<string, TraceSummary>;
+  rev: number;
+  lit: string | null;
+  decided: Map<string, Decision>;
+  /** The turns that wait on the user, each with its key in the inbox (decision D146). */
+  waiting: ReadonlyMap<string, string>;
+}) {
   // A reply and the lookup that follows it are one exchange: one trace card, on the lookup.
   // `byTurn` changes in place; `rev` counts its changes.
   const traceHidden = useMemo(() => tracesShownOnce(turns, (id) => byTurn.get(id)?.id), [turns, byTurn, rev]);
@@ -61,11 +79,12 @@ const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided }: { 
             <Turn
               turn={turn}
               trace={byTurn.get(turn.turnId)}
-              highlight={lit === turn.turnId}
+              highlight={lit === turnAnchor(turn.turnId)}
               followUp={!divider && isFollowUp(turns, i)}
               hideTrace={traceHidden.has(turn.turnId)}
               answeredLater={isFollowUp(turns, i + 1)}
               decision={decided.get(turn.turnId)}
+              waiting={waiting.get(turn.turnId)}
             />
           </Fragment>
         );
@@ -178,6 +197,7 @@ export function LiveView() {
   const claims = useRef<Claims>(new Map());
   const [away, setAway] = useState(false);
   const [pending, setPending] = useState<Pending[]>([]);
+  // The entity the reader was led to, by its DOM id: marked for a moment.
   const [lit, setLit] = useState<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const drop = useFileDrop(root, useCallback((files: File[]) => composer.current?.attach(files), []));
@@ -187,11 +207,32 @@ export function LiveView() {
   const moveImage = useCallback((index: number) => setShown((s) => (s ? { ...s, index } : s)), []);
 
   const turns = chat?.turns ?? EMPTY;
+  // Whether each thing Lucia was asked to tell is still open: answered by anything the user said
+  // after it (a turn, or a message on its way).
+  const decided = useMemo(() => decisions(turns, pending), [turns, pending]);
+  // What waits on the user (decision D146), placed. The inbox is the board's; the page only knows
+  // sooner what is settled already (dismissed here, or a decision answered since), and says so to
+  // the store, whose count every badge reads. The turns that wait are marked where they stand, and
+  // everything else is an entity at the tail.
+  const held = useBoard((s) => s.settledNeeds);
+  const setSettledNeeds = useBoard((s) => s.setSettledNeeds);
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => useBoard.getState().settledNeeds);
+  const dismiss = useCallback((key: string) => setDismissed((was) => new Set(was).add(key)), []);
+  const settled = useMemo(() => settledNeeds(inbox, decided, dismissed, held), [inbox, decided, dismissed, held]);
+  useEffect(() => {
+    if (settled !== held) setSettledNeeds(settled);
+  }, [settled, held, setSettledNeeds]);
+  const waiting = useMemo(() => waitingDecisions(inbox, settled), [inbox, settled]);
+  const tail = useMemo(() => tailNeeds(inbox, settled), [inbox, settled]);
+  const order = useMemo(() => needOrder(turns, waiting, tail), [turns, waiting, tail]);
+
   // The newest turns are drawn at once and the older ones above them while the page is idle: two
   // hundred replies, each its own Markdown, drawn in one frame held the page for a moment on
-  // opening. A linked turn is drawn at once, however old.
+  // opening. A linked turn is drawn at once, however old, and so is one the reader is led to (`reach`,
+  // counted from the newest).
   const focusIndex = focusTurn ? turns.findIndex((t) => t.turnId === focusTurn) : -1;
-  const drawn = useProgressive(turns.length, focusIndex >= 0 ? turns.length - 1 - focusIndex : 0, 10, 20);
+  const [reach, setReach] = useState(0);
+  const drawn = useProgressive(turns.length, Math.max(reach, focusIndex >= 0 ? turns.length - 1 - focusIndex : 0), 10, 20);
   const shownTurns = useMemo(() => turns.slice(Math.max(0, turns.length - drawn)), [turns, drawn]);
   // A message sent is dropped once the conversation's record of it arrives, one for one
   // (lib/pending.ts): two "好" sent in a row are two bubbles until both are recorded.
@@ -225,13 +266,12 @@ export function LiveView() {
     if (traces.data) loadTraces(traces.data.traces);
   }, [traces.data, loadTraces]);
   const byTurn = traceIndex.byTurn;
-  // Whether each reply's choices are still open: answered by anything the user said after it.
-  const decided = useMemo(() => decisions(turns, pending), [turns, pending]);
   // A choice picked goes out through the composer; one at a time, so a double click sends once.
   const [sendingChoice, setSendingChoice] = useState<string | null>(null);
   const [pickChoice] = useState(() => choiceSender((reply) => composer.current?.say(reply) ?? Promise.resolve(false), setSendingChoice));
   const editChoice = useCallback((reply: string) => composer.current?.fill(reply, { keep: true }), []);
   const decide = useMemo<Decide>(() => ({ pick: pickChoice, edit: editChoice, sending: sendingChoice }), [pickChoice, editChoice, sendingChoice]);
+  const fillComposer = useCallback((text: string) => composer.current?.fill(text), []);
 
   const toBottom = useCallback((smooth = false) => {
     const el = scroller.current;
@@ -250,6 +290,53 @@ export function LiveView() {
     if (deepLink) pinned.current = false;
   }, [deepLink, params]);
 
+  /** Brings an entity into view at a glide: centred, or its top just under the view's when it is
+   * taller than the view. Where it ends decides whether the reader stays with the latest words. */
+  const glideTo = useCallback((el: HTMLElement) => {
+    const box = scroller.current;
+    if (!box) return;
+    const top = box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    const room = box.clientHeight - el.offsetHeight;
+    const target = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, room > 0 ? top - room / 2 : top - 24));
+    const atBottom = box.scrollHeight - box.clientHeight - target < PIN_PX;
+    pinned.current = atBottom;
+    setAway(!atBottom);
+    // A glide across a long history takes seconds: it starts a screen away from where it ends.
+    const gap = target - box.scrollTop;
+    if (Math.abs(gap) > box.clientHeight * 1.5) {
+      box.scrollTop = target - Math.sign(gap) * box.clientHeight;
+      lastTop.current = box.scrollTop;
+    }
+    box.scrollTo({ top: target, behavior: "smooth" });
+  }, []);
+
+  // Where the reader is being led: an entity's DOM id, shown once it is drawn.
+  const [leading, setLeading] = useState<string | null>(null);
+  const lead = useCallback((anchor: string) => {
+    const all = useBoard.getState().chat?.turns ?? EMPTY;
+    const at = all.findIndex((turn) => turnAnchor(turn.turnId) === anchor);
+    // A turn further back than what is drawn so far is drawn at once.
+    if (at >= 0) setReach((was) => Math.max(was, all.length - 1 - at));
+    setLeading(anchor);
+  }, []);
+  useEffect(() => {
+    if (!leading) return;
+    const el = document.getElementById(leading);
+    if (!el) {
+      // Not drawn yet: `drawn` brings it. With everything drawn it is gone (answered meanwhile).
+      if (drawn >= turns.length) setLeading(null);
+      return;
+    }
+    glideTo(el);
+    setLit(leading);
+    setLeading(null);
+  }, [leading, drawn, turns.length, glideTo]);
+  useEffect(() => {
+    if (!lit) return;
+    const timer = window.setTimeout(() => setLit(null), LIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [lit]);
+
   /** Down to the bottom, if the reader is pinned there. */
   const follow = useCallback(() => {
     if (pinned.current) toBottom();
@@ -267,9 +354,10 @@ export function LiveView() {
   }, [drawn]);
 
   // What the conversation writes moves a pinned reader down with it: its turns (and older ones
-  // drawn above), their traces, the messages just sent, and what needs the user. The reply being
-  // written says so itself (`useFollowOutput`), so its every piece does not draw this view again.
-  useLayoutEffect(follow, [follow, shownTurns, traceRev, pending, inbox]);
+  // drawn above), their traces, the messages just sent, and the entities that wait at its tail. The
+  // reply being written says so itself (`useFollowOutput`), so its every piece does not draw this
+  // view again.
+  useLayoutEffect(follow, [follow, shownTurns, traceRev, pending, tail]);
 
   // The window, or the box to talk in, changing the conversation's height keeps a pinned reader at
   // the bottom; and so does the type face arriving after the first words were laid out. Observed
@@ -308,38 +396,47 @@ export function LiveView() {
     return () => observer.disconnect();
   }, [toBottom]);
 
-  // A deep link to a turn: bring it into view and mark it; a turn not loaded falls back to the
-  // latest words, said so.
+  // A deep link to a turn: lead to it and mark it; a turn not loaded falls back to the latest
+  // words, said so. (The linked turn is drawn at once, so it is on the page when this looks.)
   useEffect(() => {
     if (!focusTurn || !chat) return;
-    const el = document.getElementById(`turn-${focusTurn}`);
-    if (!el) {
+    const anchor = turnAnchor(focusTurn);
+    if (!document.getElementById(anchor)) {
       pinned.current = true;
       toBottom();
       toast(false, "这条消息早于当前显示的对话，可在 Trace 中查看。");
       return;
     }
-    pinned.current = false;
-    el.scrollIntoView({ block: "center" });
-    setLit(focusTurn);
-    const t = window.setTimeout(() => setLit(null), 2600);
-    return () => window.clearTimeout(t);
+    lead(anchor);
   }, [focusTurn, !!chat]);
 
-  // An approval or join link whose card is gone (already answered): the latest words instead.
-  // Decided once for each link, when both the conversation and what waits (`now`) are here, and
-  // not again as the inbox changes: answering the card must not move the reader.
+  // An approval's or a join request's link leads to its entity; one that is gone (already
+  // answered) gives the latest words instead. Decided once for each link, when both the
+  // conversation and what waits (`now`) are here, and not again as the inbox changes: answering
+  // the entity must not move the reader.
   useEffect(() => {
     if (!hasChat || !hasNow || focusTurn) return;
     const approval = params.get("approval");
     const join = params.get("join");
     if (!approval && !join) return;
-    const there = inbox.some((item) => (item.kind === "approval" && item.id === approval) || (item.kind === "join" && (item.code === join || item.id === join)));
-    if (!there) {
-      pinned.current = true;
-      toBottom();
-    }
+    const anchor = linkedNeed(inbox, approval, join);
+    if (anchor) return lead(anchor);
+    pinned.current = true;
+    toBottom();
   }, [hasChat, hasNow, params]);
+
+  // The top bar's capsule (the phone's tab) leads to what waits: the first open entity, then the
+  // next each time it is pressed, round again after the last. A request is taken once, with the
+  // entities as they stand then.
+  const needJump = useBoard((s) => s.needJump);
+  const visited = useRef<Visit | null>(null);
+  useEffect(() => {
+    if (needJump === null || !hasChat || !hasNow || useBoard.getState().needJump === null) return;
+    useBoard.getState().takeNeedJump();
+    const next = nextNeed(order, visited.current);
+    visited.current = next;
+    if (next) lead(next.anchor);
+  }, [needJump, hasChat, hasNow]);
 
   // Only the reader scrolling up lets go of the bottom: a smooth jump down passes through gaps
   // wider than PIN_PX, and text that grows meanwhile moves the bottom away from where it aimed.
@@ -423,25 +520,29 @@ export function LiveView() {
                   <Skeleton lines={4} />
                 </div>
               )
-            ) : empty ? (
-              <Welcome onPick={(t) => composer.current?.fill(t)} />
             ) : (
-              // Spaced by a gap, not space-y: its sibling selector made every turn drawn above the
-              // others (older turns filling in) restyle all of them, some 25 ms each time.
-              <div className="mt-auto flex flex-col gap-9">
-                {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
-                <FollowProvider value={follow}>
-                  <DecideProvider value={decide}>
-                    <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} decided={decided} />
-                  </DecideProvider>
-                  <Tail pending={pending} />
-                </FollowProvider>
-              </div>
+              <DismissedProvider value={dismiss}>
+                {empty && <Welcome onPick={fillComposer} />}
+                {/* Spaced by a gap, not space-y: its sibling selector made every turn drawn above the
+                    others (older turns filling in) restyle all of them, some 25 ms each time. Empty
+                    (a new conversation with nothing waiting), it takes no room under the welcome. */}
+                <div className={clsx("flex flex-col gap-9", !empty && "mt-auto")}>
+                  {!empty && (
+                    <>
+                      {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
+                      <FollowProvider value={follow}>
+                        <DecideProvider value={decide}>
+                          <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} decided={decided} waiting={waiting} />
+                        </DecideProvider>
+                        <Tail pending={pending} />
+                      </FollowProvider>
+                    </>
+                  )}
+                  {/* What waits and is not a turn of its own: Lucia's entities, nearest the box. */}
+                  <WaitingTail items={tail} lit={lit} onAnswer={fillComposer} />
+                </div>
+              </DismissedProvider>
             )}
-            {/* Hidden while Needs You draws nothing, so its margin leaves no gap below the words. */}
-            <div className={clsx("empty:hidden", !empty && "mt-10")}>
-              <NeedsYou items={inbox} onAnswer={(t) => composer.current?.fill(t)} />
-            </div>
           </div>
         </div>
         {shown && <Lightbox shown={shown} onIndex={moveImage} onClose={closeImage} />}

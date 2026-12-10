@@ -243,8 +243,6 @@ pub(super) struct Runner {
     pub(super) review: Arc<super::ReviewWatch>,
     /// Whether reviews were on when the settings were last read: turning them on starts the clocks.
     pub(super) review_on: bool,
-    /// Whether the day's cap was reached when a review was last due, so it is recorded once.
-    pub(super) review_capped: bool,
     /// This Principal's hold on the home's reviews (decision D145): one Principal of a home
     /// reviews by the clocks, so a terminal's own session beside the hub, which has a Principal
     /// too, leaves them to the hub. Taken when the clocks are first asked, kept for its life.
@@ -316,12 +314,13 @@ impl Runner {
         }
     }
 
-    /// Ask the Global Duty Review's clocks (decision D145), under the settings as they are now:
-    /// the review to start when one is due, else when to ask again. Called only while nothing
-    /// waits and nothing runs, so there is never a second one, and whatever wakes the Principal
-    /// goes first.
+    /// Ask the Global Duty Review's clocks (decisions D145, D146), under the settings as they are
+    /// now: the review to start when one is due, else when to ask again. Called only while
+    /// nothing waits and nothing runs, so there is never a second one, and whatever wakes the
+    /// Principal goes first. That, and the clocks, are all that pace a review: nothing counts a
+    /// day's reviews or what they spent.
     fn review_next(&mut self) -> ReviewNext {
-        use crate::global_review::{LOOK_EVERY, Next, PERIODIC, Seen};
+        use crate::global_review::{LOOK_EVERY, Next};
         let settings = self.parts.live_settings.settings();
         let now = tokio::time::Instant::now();
         let on = settings.global_review.enabled;
@@ -363,11 +362,8 @@ impl Runner {
         if self.parts.handing_over.has_begun() {
             return ReviewNext::LookAt(now + LOOK_EVERY);
         }
-        clocks.look(|| Seen::of(&self.parts.paths), now);
         let why = match clocks.next(now) {
             Next::Due(why) => why,
-            // While the quiet clock rests, the stores are looked at for what another process wrote.
-            Next::At(at) if clocks.resting() => return ReviewNext::LookAt(at.min(now + LOOK_EVERY)),
             Next::At(at) => return ReviewNext::LookAt(at),
         };
         drop(clocks);
@@ -376,16 +372,6 @@ impl Runner {
         if self.held.iter().any(|held| matches!(held.why, HoldReason::ReviewRetry)) {
             return ReviewNext::LookAt(now + LOOK_EVERY);
         }
-        let log = crate::dmn::PassLog::new(self.parts.paths.dmn_passes());
-        if let Some(spent) = crate::global_review::capped(&log, chrono::Utc::now()) {
-            if !self.review_capped {
-                self.review_capped = true;
-                let record = json!({ "globalReview": { "event": "capped", "detail": spent } });
-                self.parts.inspector.record(PRINCIPAL_MODULE, record);
-            }
-            return ReviewNext::LookAt(now + PERIODIC);
-        }
-        self.review_capped = false;
         let digest =
             crate::dmn::review_digest(&self.parts.paths, settings.vault.archive_after_days, chrono::Utc::now());
         let id = new_activation_id();
@@ -423,10 +409,6 @@ impl Runner {
     /// Take a wake into the queue, by priority, as long as there is room.
     pub(super) fn enqueue(&mut self, wake: Wake) {
         let review = matches!(wake.trigger, Trigger::Idle { .. });
-        if !review {
-            // Something happened: after a review that did nothing, the quiet clock runs again.
-            self.review.clocks.lock().unwrap().stir(tokio::time::Instant::now());
-        }
         // A `direct` task's Done needs no review: chat tells the user now (decision D105).
         if let Trigger::TaskSettled(settled) = &wake.trigger
             && settled.brief.review_policy == crate::task_pool::ReviewPolicy::Direct
@@ -1287,7 +1269,6 @@ impl Runner {
     }
 
     pub(super) fn join(&mut self, activation: &Activation, wake: Wake, handle: &nypi_agent::AgentHandle) {
-        self.review.clocks.lock().unwrap().stir(tokio::time::Instant::now());
         let topic = wake.trigger.topic();
         let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let text = match &wake.trigger {
@@ -1482,10 +1463,10 @@ impl Runner {
     }
 
     /// A Global Duty Review ended (decision D145), by a clock or asked for by hand: it is kept in
-    /// `dmn/passes.jsonl` with what it spent, and the clocks run on from here. One that acted
-    /// (started or steered a task, changed a store, had chat tell the user) is followed by the
-    /// next ten quiet minutes later; one that did nothing, or failed, by the hourly one alone
-    /// until something happens.
+    /// `dmn/passes.jsonl` with what it spent and what came of it (`acted`: it started or steered
+    /// a task, changed a store, or had chat tell the user), and the clocks run on from here. The
+    /// clocks are not told what came of it (decision D146): the next one is due as after any
+    /// other, ten minutes on while nothing runs.
     fn review_passed(&self, activation: &Activation, why: &str, decision: &Decision, acted: bool, failed: bool) {
         use crate::dmn::{Outcome, Pass, PassLog, Why};
         let outcome = match (failed, acted) {
@@ -1510,9 +1491,7 @@ impl Runner {
             let message = format!("A Global Duty Review could not be recorded: {error}");
             self.parts.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, message));
         }
-        let paths = &self.parts.paths;
-        let seen = || crate::global_review::Seen::of(paths);
-        self.review.clocks.lock().unwrap().passed(outcome == Outcome::Note, seen, tokio::time::Instant::now());
+        self.review.clocks.lock().unwrap().passed(tokio::time::Instant::now());
         let record = json!({
             "globalReview": { "event": "finished", "activation": activation.id, "why": why, "outcome": outcome }
         });

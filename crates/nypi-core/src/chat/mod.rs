@@ -520,7 +520,7 @@ pub fn start(
                     _ => (None, None),
                 };
                 // Every run's beginning and end, the pool's and the worker's own: the Global Duty
-                // Review comes ten minutes after the last of them stops (decision D145).
+                // Review's clocks follow whether any of them works (decisions D145, D146).
                 if matches!(event, WorkerEvent::Started { .. } | WorkerEvent::Settled { .. }) {
                     principal.work_changed(pool.running() > 0);
                 }

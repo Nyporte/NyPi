@@ -144,8 +144,6 @@ export type BrainSummary = {
   reflectionsUpdated: string | null,
   /** Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`). */
   dmnToday: number,
-  /** The most reviews the clocks start in a day: a limit in code, not a setting (decision D145). */
-  dmnBudget: number | null,
   assets: number,
   outboxPending: number,
   outboxSent: number,
@@ -293,7 +291,7 @@ export type DeviceCard = {
 
 export type DmnPass = {
   at: string,
-  /** `quiet` (ten minutes after work stopped), `periodic` (the hourly look), `manual` (asked for), or what an older line says: `idle`, `interval`, `goalReview`, `autopilot`. */
+  /** `quiet` (ten minutes on, while nothing ran), `periodic` (the hourly look while tasks ran), `manual` (asked for), or what an older line says: `idle`, `interval`, `goalReview`, `autopilot`. */
   why: string,
   /** `nothing`, `note` (it acted), or `failed`. */
   outcome: string,
@@ -305,12 +303,10 @@ export type DmnPass = {
   traceId: string | null,
 };
 
-/** `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: whether it is on, today's reviews against the day's limit, and the passes, newest first. The address and these names are the log's (`dmn/passes.jsonl`), which holds the older engines' passes too. */
+/** `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: whether it is on, today's reviews (a count, set against no limit: decision D146), and the passes, newest first. The address and these names are the log's (`dmn/passes.jsonl`), which holds the older engines' passes too. */
 export type DmnView = {
   /** `globalReview.enabled`. */
   enabled: boolean,
-  /** The most reviews the clocks start in a day: a limit in code, not a setting. */
-  budgetPerDay: number | null,
   /** Passes since local midnight, of every kind and those asked for by hand among them. */
   usedToday: number,
   costToday: number,
@@ -329,13 +325,13 @@ export type Fact = {
   value: string,
 };
 
-/** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. */
+/** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. The day's count is a count and no more: no limit stands beside it (decision D146). */
 export type GlobalReviewSetting = {
   /** `globalReview.enabled`: on unless the user turned it off. */
   enabled: boolean,
   /** What comes of the switch as things are. */
   standing: ReviewStanding,
-  /** Minutes after work goes quiet before a review starts. */
+  /** Minutes from work going quiet, and from one review to the next, while no task runs. */
   quietMinutes: number,
   /** Minutes from one review to the next while tasks keep running. */
   periodicMinutes: number,
@@ -382,6 +378,7 @@ export type HarnessBadge = {
 /** Something that waits on the user. */
 export type InboxItem = { key: string, } & (
   | { "kind": "approval", id: string, process: string, agent: string, tool: string, summary: string, reason: string, task: TaskRef | null, since: string, }
+  | { "kind": "decision", turnId: string, headline: string, question: string | null, choices: Array<string>, since: string, }
   | { "kind": "blocked", task: TaskRef, question: string, since: string, }
   | { "kind": "stuck", task: TaskRef, state: string, note: string, since: string, }
   | { "kind": "alert", record: string, level: string, message: string, since: string, }
@@ -695,8 +692,8 @@ export type ReliabilityMetrics = {
   fabricErrors: number,
 };
 
-/** Whether reviews start by themselves as the settings and the day are. */
-export type ReviewStanding = "off" | "running" | "noPrincipal" | "capped";
+/** Whether reviews start by themselves as the settings are. */
+export type ReviewStanding = "off" | "running" | "noPrincipal";
 
 /** Something the Principal may be set to run on. */
 export type RunnerChoice = {

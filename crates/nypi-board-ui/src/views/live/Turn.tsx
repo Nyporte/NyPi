@@ -2,10 +2,12 @@
 // on the left as written (an update the Principal had her give is marked; a lookup that follows a
 // reply is a second bubble under it, decision D114), the chips of what the reply points at, its
 // trace's quiet line, and its actions. Older replies' `[tN]` citations still open the cited tool call in the drawer.
-// A reply that asks the user to decide carries its choices beneath it (decision D144).
+// A reply that asks the user to decide carries its choices beneath it (decision D144), and while it
+// waits on them it is the one thing that says so (decision D146): the mark of what waits beside
+// Lucia's name, and a quiet 忽略. Both go the moment the user picks, replies, or dismisses.
 import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
-import { memo, useCallback } from "react";
+import { memo, useCallback, useState } from "react";
 import { Link } from "react-router-dom";
 import type { ChatTurn, TraceSummary, UserAttachment } from "@/api/types";
 import type { Decision } from "@/lib/decisions";
@@ -13,11 +15,14 @@ import { clock } from "@/lib/format";
 import { failureOf } from "@/lib/replies";
 import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
+import { WaitingMark } from "@/components/needs/Needs";
 import { CopyButton } from "@/components/ui";
 import { DecisionCards } from "./DecisionCards";
+import { useDismiss } from "./dismiss";
 import { InlineTrace } from "./InlineTrace";
 import { TurnAttachments } from "./TurnAttachments";
 import { BubbleFiles } from "./UserFiles";
+import { LIT } from "./Waiting";
 
 const STATUS_TEXT = { sending: "发送中…", sent: "已发送", unanswered: "未回复：尚未设置 Chat 模型（见设置）" } as const;
 
@@ -67,7 +72,28 @@ function Failure({ what, why }: { what: string; why: string }) {
   );
 }
 
-export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater, decision }: {
+/** 忽略 on a reply that waits on the user: it stops counting as waiting, and can still be answered. */
+function Dismiss({ itemKey }: { itemKey: string }) {
+  const dismiss = useDismiss();
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      title="不再提醒这一条；之后仍可直接回复"
+      className="ml-auto shrink-0 rounded-sm px-1.5 py-0.5 text-2xs font-medium text-ink-3 transition-colors hover:bg-ink/[0.05] hover:text-ink disabled:opacity-50"
+      onClick={async () => {
+        setBusy(true);
+        // Taken: the button goes with the mark. Refused: it is there to press again.
+        if (!(await dismiss(itemKey))) setBusy(false);
+      }}
+    >
+      忽略
+    </button>
+  );
+}
+
+export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater, decision, waiting }: {
   turn: ChatTurn;
   trace?: TraceSummary;
   highlight?: boolean;
@@ -79,6 +105,8 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
   answeredLater?: boolean;
   /** Whether the choices it offers are still open (decision D144). */
   decision?: Decision;
+  /** While it waits on the user (decision D146): its key in the inbox, which 忽略 dismisses. */
+  waiting?: string;
 }) {
   const inspect = useBoard((s) => s.inspect);
   const onCite = useCallback((ref: string) => inspect({ kind: "cite", ref, turn }), [inspect, turn]);
@@ -96,7 +124,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
         "scroll-mt-24 space-y-5 rounded-lg transition-[background-color,box-shadow] duration-700",
         // 16px under its reply: the list's 36px gap, less 20.
         followUp && "-mt-5",
-        highlight && "bg-accent/[0.04] shadow-[0_0_0_10px_rgb(var(--accent)/0.04)]",
+        highlight && LIT,
       )}
     >
       {userSaid && <UserBubble text={turn.userText ?? ""} files={turn.userAttachments} place={turn.focus} />}
@@ -113,6 +141,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
                 更新
               </span>
             )}
+            {waiting && <WaitingMark />}
             {lookup && (
               <span className="inline-flex items-center gap-1 text-2xs font-medium text-ink-3">
                 <Search className="h-2.5 w-2.5" />
@@ -126,6 +155,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
               </Link>
             )}
             <span className="num text-ink-3">{clock(turn.at)}</span>
+            {waiting && <Dismiss itemKey={waiting} />}
           </div>
           {failure ? <Failure {...failure} /> : <Markdown text={turn.replyText} onCite={onCite} />}
           {decision && !!turn.stimulus?.choices?.length && <DecisionCards turnId={turn.turnId} choices={turn.stimulus.choices} decision={decision} />}

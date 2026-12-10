@@ -1,7 +1,8 @@
 // The Global Duty Review on the Settings page (decision D145): one card with one switch, 关闭 or
 // 开启, saved the moment it is pressed (there is no draft and nothing else to set), and beside it
 // what the review does by itself, as the board reports it. The two clocks are read from the wire,
-// never written here. No inline `style` (the board's Content-Security-Policy).
+// never written here; the day's count is a count, with no limit beside it (decision D146). No
+// inline `style` (the board's Content-Security-Policy).
 import clsx from "clsx";
 import { useEffect, useState } from "react";
 import { act } from "@/api/client";
@@ -17,7 +18,7 @@ function span(minutes: number): string {
 
 /** The rule of the two clocks, in one sentence. */
 export function cadenceLine(review: Pick<GlobalReviewSetting, "quietMinutes" | "periodicMinutes">): string {
-  return `任务全部停下 ${span(review.quietMinutes)}后复盘一次；任务持续运行时，每 ${span(review.periodicMinutes)}复盘一次。`;
+  return `没有任务运行时，每 ${span(review.quietMinutes)}复盘一次；任务持续运行时，每 ${span(review.periodicMinutes)}复盘一次。`;
 }
 
 /** What comes of the switch as things are, and whether it deserves a second look. */
@@ -28,7 +29,6 @@ export function standingLine(review: GlobalReviewSetting, now: number = Date.now
     off: { text: "已关闭：不会自动复盘。需要时运行 nypi dmn run，可手动复盘一次。", tone: "plain" },
     running: { text: `${today}${last}。`, tone: "plain" },
     noPrincipal: { text: "尚未设置 Chat 模型：复盘由 Principal 执行，现在不会自动开始。运行 nypi dmn run 可手动复盘一次。", tone: "warn" },
-    capped: { text: `${today}，已达当日安全上限，明天恢复；手动复盘不受影响。`, tone: "warn" },
   };
   return lines[review.standing];
 }
@@ -70,7 +70,7 @@ function ReviewCard({ review, reload }: { review: GlobalReviewSetting; reload: (
         </div>
       </div>
       <p className="mt-2 max-w-[640px] text-sm text-ink-2">
-        Lucia 以幕僚长的身份自查一遍职责：盯住进行中的任务，核对承诺是否兑现，推进目标并先交出可验证的草稿，整理收件箱与知识库。没有值得你看的结果，就不打扰你。
+        Lucia 以幕僚长的身份逐项履职：盯住进行中的任务，核对承诺是否兑现，推进目标并先交出可验证的草稿；清单上的事做完了或正在等你时，继续做更深一层的排查、准备与沉淀。没有值得你看的结果，就不打扰你。
       </p>
       <p className={clsx("mt-4 text-sm", shown ? "text-ink" : "text-ink-3")}>{cadenceLine(review)}</p>
       <p className={clsx("mt-2 flex items-start gap-2 text-xs", standing.tone === "warn" ? "text-warn" : "text-ink-3")} role="status">

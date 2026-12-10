@@ -404,6 +404,27 @@ export const golden = {
       "tool": "bash"
     },
     {
+      "choices": [
+        "Merge",
+        "Not now"
+      ],
+      "headline": "The importer fix is ready",
+      "key": "decision:c-9",
+      "kind": "decision",
+      "question": "Merge it now?",
+      "since": "2026-11-30T09:00:30Z",
+      "turnId": "c-9"
+    },
+    {
+      "choices": [],
+      "headline": "A name is needed",
+      "key": "decision:c-12",
+      "kind": "decision",
+      "question": "What should the release be called?",
+      "since": "2026-11-30T09:00:40Z",
+      "turnId": "c-12"
+    },
+    {
       "key": "blocked:t2@2026-11-30T09:01:00Z",
       "kind": "blocked",
       "question": "Which date?",
@@ -974,6 +995,27 @@ export const golden = {
           "tool": "bash"
         },
         {
+          "choices": [
+            "Merge",
+            "Not now"
+          ],
+          "headline": "The importer fix is ready",
+          "key": "decision:c-9",
+          "kind": "decision",
+          "question": "Merge it now?",
+          "since": "2026-11-30T09:00:30Z",
+          "turnId": "c-9"
+        },
+        {
+          "choices": [],
+          "headline": "A name is needed",
+          "key": "decision:c-12",
+          "kind": "decision",
+          "question": "What should the release be called?",
+          "since": "2026-11-30T09:00:40Z",
+          "turnId": "c-12"
+        },
+        {
           "key": "blocked:t2@2026-11-30T09:01:00Z",
           "kind": "blocked",
           "question": "Which date?",
@@ -1153,8 +1195,7 @@ export const golden = {
   ReviewStanding: [
     "off",
     "running",
-    "noPrincipal",
-    "capped"
+    "noPrincipal"
   ] satisfies wire.ReviewStanding[],
   SettingsView: [
     {

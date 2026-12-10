@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, Today, Upcoming, VaultNote};
+use nypi_core::chat::TurnRecord;
 use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::{AlertNote, AuditScan, Note};
 use nypi_core::read_model::story::{capitalized, compact};
@@ -92,15 +93,26 @@ pub fn today_across(
     today
 }
 
-/// What waits on the owner: approvals first, then blocked and stuck tasks, then alerts.
-pub fn inbox(
-    approvals: &[Approval],
-    tasks: &BTreeMap<TaskId, TaskRecord>,
-    alerts: &[AlertNote],
-    acknowledged: &HashSet<String>,
-    alive: impl Fn(u32) -> bool,
-) -> Vec<InboxItem> {
-    let mut items: Vec<InboxItem> = approvals
+/// What the inbox is read from.
+pub struct Waiting<'a> {
+    pub approvals: &'a [Approval],
+    pub tasks: &'a BTreeMap<TaskId, TaskRecord>,
+    pub alerts: &'a [AlertNote],
+    /// Chat's turns, oldest first (`chat/turns.jsonl`).
+    pub turns: &'a [TurnRecord],
+    /// Whether chat is in front (a chat model is set, decision D84). Then what a task asks is
+    /// the Principal's to decide, or to ask the user as a decision in the conversation, and a
+    /// task's own note is never put before the user raw (decision D146). Without it there is no
+    /// Principal to have asked, or to hear an answer: the tasks' own questions wait instead.
+    pub chat_in_front: bool,
+}
+
+/// What waits on the user (decision D146): approvals first; then, with chat in front, what
+/// Lucia asked in the conversation and nobody answered, and where no chat is in front blocked
+/// and stuck tasks instead; then alerts. Nothing `acknowledged` is in it.
+pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>, alive: impl Fn(u32) -> bool) -> Vec<InboxItem> {
+    let mut items: Vec<InboxItem> = waiting
+        .approvals
         .iter()
         .map(|a| InboxItem::Approval {
             id: a.id.clone(),
@@ -113,37 +125,41 @@ pub fn inbox(
             since: a.since.clone(),
         })
         .collect();
-    let mut tasks: Vec<&TaskRecord> = tasks.values().collect();
-    tasks.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
-    for task in tasks {
-        let task_ref = TaskRef { id: task.id.0.clone(), goal: task.title() };
-        let item = match task.standing(&alive) {
-            Standing::Recorded(TaskState::BlockedOnUser) => Some(InboxItem::Blocked {
-                task: task_ref,
-                question: task.note.clone(),
-                since: task.heartbeat_at.clone(),
-            }),
-            Standing::Recorded(TaskState::Stalled) => Some(InboxItem::Stuck {
-                task: task_ref,
-                state: "stalled".into(),
-                note: task.note.clone(),
-                since: task.heartbeat_at.clone(),
-            }),
-            Standing::Interrupted => Some(InboxItem::Stuck {
-                task: task_ref,
-                state: "interrupted".into(),
-                note: "Its process ended before the task did.".into(),
-                since: task.heartbeat_at.clone(),
-            }),
-            _ => None,
-        };
-        if let Some(item) = item.filter(|i| !acknowledged.contains(&i.key())) {
-            items.push(item);
+    if waiting.chat_in_front {
+        items.extend(open_decisions(waiting.turns).into_iter().filter(|item| !acknowledged.contains(&item.key())));
+    } else {
+        let mut tasks: Vec<&TaskRecord> = waiting.tasks.values().collect();
+        tasks.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
+        for task in tasks {
+            let task_ref = TaskRef { id: task.id.0.clone(), goal: task.title() };
+            let item = match task.standing(&alive) {
+                Standing::Recorded(TaskState::BlockedOnUser) => Some(InboxItem::Blocked {
+                    task: task_ref,
+                    question: task.note.clone(),
+                    since: task.heartbeat_at.clone(),
+                }),
+                Standing::Recorded(TaskState::Stalled) => Some(InboxItem::Stuck {
+                    task: task_ref,
+                    state: "stalled".into(),
+                    note: task.note.clone(),
+                    since: task.heartbeat_at.clone(),
+                }),
+                Standing::Interrupted => Some(InboxItem::Stuck {
+                    task: task_ref,
+                    state: "interrupted".into(),
+                    note: "Its process ended before the task did.".into(),
+                    since: task.heartbeat_at.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(item) = item.filter(|i| !acknowledged.contains(&i.key())) {
+                items.push(item);
+            }
         }
     }
     // The same alert raised again shows once, at its newest.
     let mut seen = HashSet::new();
-    for alert in alerts.iter().rev() {
+    for alert in waiting.alerts.iter().rev() {
         if alert.level == "notice" || !seen.insert(alert.message.as_str()) {
             continue;
         }
@@ -158,6 +174,40 @@ pub fn inbox(
         }
     }
     items
+}
+
+/// Whether a turn is the user saying something: words or files of theirs. The page's rule too
+/// (`lib/decisions.ts`), so a decision settles in the inbox and in its bubble by the same turn.
+fn user_said(turn: &TurnRecord) -> bool {
+    turn.origin == "userSay"
+        && (turn.user_text.as_deref().is_some_and(|text| !text.trim().is_empty()) || !turn.user_attachments.is_empty())
+}
+
+/// What Lucia asked the user in the conversation that is still unanswered (decision D146),
+/// oldest first: each turn in which the Principal had chat ask for a decision (answers to pick
+/// from, or a question in words) and that the user was shown, with nothing said by the user
+/// after it. Whatever they say next answers every one before it, in a choice's words or their
+/// own: the conversation moved on, and what is still open then is the Principal's to ask again.
+pub fn open_decisions(turns: &[TurnRecord]) -> Vec<InboxItem> {
+    let mut open: Vec<InboxItem> = turns
+        .iter()
+        .rev()
+        .take_while(|turn| !user_said(turn))
+        .filter(|turn| turn.origin == "principalStimulus" && !turn.skipped && !turn.reply_text.trim().is_empty())
+        .filter_map(|turn| {
+            let stimulus = turn.stimulus.as_ref()?;
+            let question = stimulus.ask_user.as_deref().map(str::trim).filter(|asked| !asked.is_empty());
+            (!stimulus.choices.is_empty() || question.is_some()).then(|| InboxItem::Decision {
+                turn_id: turn.turn_id.clone(),
+                headline: stimulus.headline.clone(),
+                question: question.map(str::to_string),
+                choices: stimulus.choices.iter().map(|choice| choice.label.clone()).collect(),
+                since: turn.at.clone(),
+            })
+        })
+        .collect();
+    open.reverse();
+    open
 }
 
 /// An alert record's level, message, and time, whichever way it was recorded.
@@ -481,6 +531,38 @@ mod tests {
         assert_eq!(headline("Count the files.\n\nDone when: listed"), "Count the files");
     }
 
+    fn alert_note(seq: u32, message: &str) -> AlertNote {
+        AlertNote { key: format!("s1:{seq}"), level: "warning".into(), message: message.into(), since: "x".into() }
+    }
+
+    /// A turn of chat's as its log keeps it.
+    fn turn(value: Value) -> TurnRecord {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn user_turn(id: &str, at: &str, text: &str) -> TurnRecord {
+        turn(
+            serde_json::json!({ "turnId": id, "at": at, "origin": "userSay", "userText": text, "replyText": "On it." }),
+        )
+    }
+
+    /// A turn in which the Principal had chat tell or ask the user something.
+    fn stimulus_turn(id: &str, at: &str, stimulus: Value) -> TurnRecord {
+        turn(serde_json::json!({ "turnId": id, "at": at, "origin": "principalStimulus", "stimulus": stimulus,
+            "replyText": "The fix is ready. Merge it, or keep it for later?" }))
+    }
+
+    fn merge_or_keep() -> Value {
+        serde_json::json!({ "kind": "question", "headline": "The importer fix is ready",
+            "askUser": "Merge it now?",
+            "choices": [
+                { "label": "Merge", "reply": "Merge nypi/fix-importer into main.", "recommended": true },
+                { "label": "Not now", "reply": "Keep nypi/fix-importer for now." },
+            ] })
+    }
+
+    /// Where no chat is in front (the single worker), a task's own question and a stuck task are
+    /// in the inbox as they always were.
     #[test]
     fn the_inbox_holds_what_waits_and_forgets_what_was_acknowledged() {
         let mut tasks = BTreeMap::new();
@@ -488,14 +570,9 @@ mod tests {
         let mut running = task("t2", TaskState::Running, None, "s1");
         running.pid = 999_999;
         tasks.insert(TaskId("t2".into()), running);
-        let alert = |seq: u32, message: &str| AlertNote {
-            key: format!("s1:{seq}"),
-            level: "warning".into(),
-            message: message.into(),
-            since: "x".into(),
-        };
-        let day = [alert(1, "disk"), alert(2, "disk"), alert(3, "network")];
-        let items = inbox(&[], &tasks, &day, &HashSet::new(), |_| false);
+        let day = [alert_note(1, "disk"), alert_note(2, "disk"), alert_note(3, "network")];
+        let waiting = Waiting { approvals: &[], tasks: &tasks, alerts: &day, turns: &[], chat_in_front: false };
+        let items = inbox(&waiting, &HashSet::new(), |_| false);
         let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
         let (t1, t2) = (&tasks[&TaskId("t1".into())].heartbeat_at, &tasks[&TaskId("t2".into())].heartbeat_at);
         assert_eq!(
@@ -503,7 +580,137 @@ mod tests {
             [format!("blocked:t1@{t1}"), format!("stuck:t2@{t2}"), "alert:s1:3".into(), "alert:s1:2".into()]
         );
         let acknowledged = HashSet::from(["alert:s1:2".to_string(), format!("stuck:t2@{t2}")]);
-        assert_eq!(inbox(&[], &tasks, &day, &acknowledged, |_| false).len(), 2);
+        assert_eq!(inbox(&waiting, &acknowledged, |_| false).len(), 2);
+    }
+
+    /// Decision D146: with chat in front, a task's own note never reaches the inbox raw. A
+    /// blocked or stuck task is the Principal's to decide; what the user is asked is the
+    /// decision the Principal put in the conversation, once, and alerts and approvals stay.
+    #[test]
+    fn with_chat_in_front_a_tasks_raw_question_is_left_out_and_the_decision_asked_in_chat_waits() {
+        let mut blocked = task("t1", TaskState::BlockedOnUser, None, "s1");
+        blocked.note = "Blocked: the main checkout has 52 uncommitted changes, so the user must decide".into();
+        let mut interrupted = task("t2", TaskState::Running, None, "s1");
+        interrupted.pid = 999_999;
+        let stalled = task("t3", TaskState::Stalled, None, "s1");
+        let tasks: BTreeMap<TaskId, TaskRecord> =
+            [blocked, interrupted, stalled].into_iter().map(|task| (task.id.clone(), task)).collect();
+        let day = [alert_note(1, "disk")];
+        let approvals = [Approval {
+            id: "ap-1".into(),
+            process: "p1".into(),
+            agent: "lucia".into(),
+            tool: "bash".into(),
+            summary: "rm -rf build/".into(),
+            reason: "deletes files".into(),
+            task: None,
+            since: "2026-12-10T09:00:00Z".into(),
+        }];
+        let turns = [
+            user_turn("c-1", "2026-12-10T08:00:00Z", "Fix the importer"),
+            stimulus_turn("c-2", "2026-12-10T09:30:00Z", merge_or_keep()),
+        ];
+        let chat = Waiting { approvals: &approvals, tasks: &tasks, alerts: &day, turns: &turns, chat_in_front: true };
+        let items = inbox(&chat, &HashSet::new(), |_| false);
+        let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
+        assert_eq!(keys, ["approval:ap-1", "decision:c-2", "alert:s1:1"]);
+        let wire = serde_json::to_string(&items).unwrap();
+        assert!(!wire.contains("52 uncommitted") && !wire.contains("blocked") && !wire.contains("stuck"), "{wire}");
+        assert_eq!(
+            items[1],
+            InboxItem::Decision {
+                turn_id: "c-2".into(),
+                headline: "The importer fix is ready".into(),
+                question: Some("Merge it now?".into()),
+                choices: vec!["Merge".into(), "Not now".into()],
+                since: "2026-12-10T09:30:00Z".into(),
+            }
+        );
+
+        // The single worker keeps its fallback: the same stores without chat show the tasks.
+        let alone = Waiting { chat_in_front: false, ..chat };
+        let keys: Vec<String> = inbox(&alone, &HashSet::new(), |_| false).iter().map(|i| i.key()).collect();
+        assert_eq!(keys.iter().filter(|key| key.starts_with("blocked:")).count(), 1, "{keys:?}");
+        assert_eq!(keys.iter().filter(|key| key.starts_with("stuck:")).count(), 2, "{keys:?}");
+        // And no decision: with no chat there is no Principal to have asked it or to hear of it.
+        assert!(!keys.iter().any(|key| key.starts_with("decision:")), "{keys:?}");
+    }
+
+    /// Decision D146: a decision waits from the turn that asked it until the user says anything
+    /// after it (the page's rule, `lib/decisions.ts`) or dismisses it, and only a turn that asks
+    /// (choices, or a question) and that the user was shown is one.
+    #[test]
+    fn a_decision_waits_until_the_user_says_anything_after_it_or_dismisses_it() {
+        let asked = |id: &str, at: &str| stimulus_turn(id, at, merge_or_keep());
+        let keys = |turns: &[TurnRecord]| -> Vec<String> { open_decisions(turns).iter().map(|i| i.key()).collect() };
+        let first = [user_turn("c-1", "2026-12-10T08:00:00Z", "Fix it"), asked("c-2", "2026-12-10T09:00:00Z")];
+        assert_eq!(keys(&first), ["decision:c-2"]);
+
+        // Another update of Lucia's after it does not answer it, and a second question waits too,
+        // oldest first.
+        let update = stimulus_turn(
+            "c-3",
+            "2026-12-10T09:10:00Z",
+            serde_json::json!({ "kind": "update", "headline": "Tests are green" }),
+        );
+        let words_only = stimulus_turn(
+            "c-4",
+            "2026-12-10T09:20:00Z",
+            serde_json::json!({ "kind": "question", "headline": "A name is needed", "askUser": "What should it be called?" }),
+        );
+        let mut turns: Vec<TurnRecord> = first.to_vec();
+        turns.extend([update, words_only]);
+        assert_eq!(keys(&turns), ["decision:c-2", "decision:c-4"]);
+        let Some(InboxItem::Decision { question, choices, headline, .. }) = open_decisions(&turns).pop() else {
+            panic!("the question in words is a decision")
+        };
+        assert_eq!((question.as_deref(), choices.len()), (Some("What should it be called?"), 0));
+        assert_eq!(headline, "A name is needed");
+
+        // Dismissed: out of the inbox, and the other one stays.
+        let waiting = |turns: &'_ [TurnRecord]| -> Vec<String> {
+            let none = BTreeMap::new();
+            let waiting = Waiting { approvals: &[], tasks: &none, alerts: &[], turns, chat_in_front: true };
+            let acknowledged = HashSet::from(["decision:c-2".to_string()]);
+            inbox(&waiting, &acknowledged, |_| true).iter().map(|i| i.key()).collect()
+        };
+        assert_eq!(waiting(&turns), ["decision:c-4"]);
+
+        // A lookup of chat's own is not the user speaking; the user's next words answer every
+        // decision before them, whether they are a choice's words or their own.
+        let lookup = turn(serde_json::json!({ "turnId": "c-5", "at": "2026-12-10T09:25:00Z", "origin": "chatLookup",
+            "parentTurnId": "c-1", "replyText": "Found it." }));
+        turns.push(lookup);
+        assert_eq!(keys(&turns), ["decision:c-2", "decision:c-4"]);
+        turns.push(user_turn("c-6", "2026-12-10T09:30:00Z", "Let me think about it."));
+        assert!(keys(&turns).is_empty(), "the conversation moved on");
+        assert!(waiting(&turns).is_empty());
+        // A later question waits anew, and files alone are the user saying something.
+        turns.push(asked("c-7", "2026-12-10T10:00:00Z"));
+        assert_eq!(keys(&turns), ["decision:c-7"]);
+        turns.push(turn(serde_json::json!({ "turnId": "c-8", "at": "2026-12-10T10:05:00Z", "origin": "userSay",
+            "userAttachments": [{ "path": "attachments/shot.png", "name": "shot.png", "mimeType": "image/png",
+                "bytes": 10 }],
+            "replyText": "Got it." })));
+        assert!(keys(&turns).is_empty());
+        // A user turn with neither words nor files (a blank line) answers nothing.
+        let blank = [asked("c-9", "2026-12-10T11:00:00Z"), user_turn("c-10", "2026-12-10T11:01:00Z", "  ")];
+        assert_eq!(keys(&blank), ["decision:c-9"]);
+
+        // Never one: a turn chat skipped or whose reply never came (the user was shown nothing),
+        // one that only tells, and one whose question is blank.
+        let mut skipped = asked("c-11", "2026-12-10T12:00:00Z");
+        skipped.skipped = true;
+        let mut unsaid = asked("c-12", "2026-12-10T12:01:00Z");
+        unsaid.reply_text = String::new();
+        let told =
+            stimulus_turn("c-13", "2026-12-10T12:02:00Z", serde_json::json!({ "kind": "result", "headline": "Done" }));
+        let blank_ask = stimulus_turn(
+            "c-14",
+            "2026-12-10T12:03:00Z",
+            serde_json::json!({ "kind": "question", "headline": "h", "askUser": "  " }),
+        );
+        assert!(keys(&[skipped, unsaid, told, blank_ask]).is_empty());
     }
 
     #[test]

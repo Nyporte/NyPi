@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { hello } from "./api/client";
 import { openRootStream } from "./api/live";
+import { useNeeds } from "./components/shell/pulse";
 import { Shell } from "./components/shell/Shell";
 import { legacyRedirect } from "./lib/routes";
 import { useBoard } from "./store";
@@ -63,9 +64,9 @@ function useGlobalKeys() {
   }, [navigate, location.pathname]);
 }
 
-/** The window's title carries how many things wait on the user. */
+/** The window's title carries how many things wait on the user: the count every badge shows. */
 function useTitle() {
-  const needs = useBoard((s) => s.now?.inbox.length ?? 0);
+  const needs = useNeeds();
   useEffect(() => {
     document.title = needs ? `(${needs}) NyPi` : "NyPi";
   }, [needs]);

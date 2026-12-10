@@ -3,6 +3,9 @@
 // question), Lucia's proactive replies in the conversation, and the desktop notices `nypi` hands
 // the app in `run/app-notices/`. An approval's banner approves or denies, and a join request's
 // admits or refuses, from the banner itself; clicking a banner opens the window at the item.
+// The menu's count is the inbox's own (decision D146): every item of it, as the page's badge
+// counts them. A decision Lucia asked for in the conversation is counted there and has no banner
+// of its own, since the reply that asked it is one of her proactive replies and has one.
 import AppKit
 import UserNotifications
 
@@ -19,13 +22,11 @@ enum ActionID {
     static let refuse = "REFUSE"
 }
 
-/// What the live stream said waits on the user, and what Lucia said on her own.
+/// What the live stream said waits on the user: the items of the home screen's inbox, of every
+/// kind, which is the one count the page's badges show too (decision D146).
 struct Waiting {
-    var approvals = 0
-    var joins = 0
-    var blocked = 0
+    var total = 0
     var devicesLinked = 0
-    var total: Int { approvals + joins + blocked }
 }
 
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
@@ -127,26 +128,26 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let before = notified
         let looking = userIsLooking()
         for entry in inboxEntries(now) {
+            waiting.total += 1
             let key = entry.key
             switch entry.need {
             case .approval(let id, let tool, let summary, let reason, let task):
-                waiting.approvals += 1
                 current.insert(key)
                 if notified.insert(key).inserted && !looking {
                     postApproval(id: id, tool: tool, summary: summary, reason: reason, task: task, key: key)
                 }
             case .join(_, let code, let name, let asker, let from):
-                waiting.joins += 1
                 current.insert(key)
                 if notified.insert(key).inserted && !looking { postJoin(code: code, name: name, asker: asker, from: from, key: key) }
             case .blocked(let task, let goal, let question):
-                waiting.blocked += 1
                 current.insert(key)
                 if notified.insert(key).inserted && !looking {
                     post(key: key, title: "A task asks you something", body: question.isEmpty ? goal : question,
                          info: ["path": "/task/\(pathPart(task))"])
                 }
-            case .other:
+            case .decision, .other:
+                // Counted, with no banner of its own: a decision's is the banner of the reply
+                // that asked it (`turns`), and an alert or a stuck task has none.
                 continue
             }
         }

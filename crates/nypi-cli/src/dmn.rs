@@ -1,6 +1,7 @@
 //! `nypi dmn` and `nypi goals review`: the Global Duty Review by hand (decision D145,
-//! nypi-core/src/global_review.rs). `nypi dmn` shows the switch, the two clocks, the day's count,
-//! and what recent reviews cost and came to. `nypi dmn run` asks for a review now, and `nypi goals
+//! nypi-core/src/global_review.rs). `nypi dmn` shows the switch, the two clocks, the day's count
+//! (a count only: no day's limit holds a review back, decision D146), and what recent reviews
+//! cost and came to. `nypi dmn run` asks for a review now, and `nypi goals
 //! review` for one that takes the goals first. Where the hub runs with chat in front, the review
 //! is the Principal's (`asked`): the same activation its clocks start, recorded by it, and what it
 //! has to say comes through chat. Where no Principal is, it runs here as a task (`run`), recorded
@@ -10,7 +11,7 @@ use chrono::Utc;
 use nypi_ai::Message;
 use nypi_core::config::{Paths, Settings};
 use nypi_core::dmn::{Outcome, Pass, PassLog, Why, read_answer};
-use nypi_core::global_review::{MAX_PASSES_PER_DAY, MAX_TOKENS_PER_DAY, cadence, capped};
+use nypi_core::global_review::cadence;
 use nypi_core::inspector::AlertLevel;
 use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::PulseSource;
@@ -63,12 +64,9 @@ fn status_at(paths: &Paths, settings: &Settings, now: chrono::DateTime<Utc>) -> 
     nypi_hub::outln!("Global Duty Review: {} ({}).", if on { "on" } else { "off" }, cadence());
     let log = PassLog::new(paths.dmn_passes());
     let (passes, tokens) = log.today(now);
-    nypi_hub::outln!(
-        "Today: {passes} of at most {MAX_PASSES_PER_DAY} reviews, {tokens} of at most {MAX_TOKENS_PER_DAY} tokens."
-    );
-    if let Some(spent) = capped(&log, now) {
-        nypi_hub::outln!("None starts by itself for the rest of today ({spent}); `nypi dmn run` still runs one.");
-    }
+    let reviews = if passes == 1 { "review" } else { "reviews" };
+    let spent = if tokens == 1 { "token" } else { "tokens" };
+    nypi_hub::outln!("Today: {passes} {reviews}, {tokens} {spent}.");
     for pass in log.load().iter().rev().take(5) {
         let note =
             pass.note.as_deref().map(|n| format!(": {}", n.lines().next().unwrap_or_default())).unwrap_or_default();
@@ -279,15 +277,17 @@ mod tests {
         }
     }
 
-    /// `nypi dmn` reads the one switch and the one day's count, and starts nothing.
+    /// `nypi dmn` reads the one switch and the one day's count, and starts nothing. The count is
+    /// what the day holds and is set against no limit (decision D146), however high it goes.
     #[tokio::test]
-    async fn the_status_is_of_the_one_review() {
+    async fn the_status_is_of_the_one_review_and_counts_the_day_against_no_limit() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         // One instant for the pass and the status, so the day is the same whenever the test runs.
         let now = Utc::now();
         let pass = Pass { at: now.to_rfc3339(), ..Pass::now(Why::Quiet, Outcome::Nothing) };
-        PassLog::new(paths.dmn_passes()).append(&pass).unwrap();
+        let log = PassLog::new(paths.dmn_passes());
+        log.append(&pass).unwrap();
         let ((), said) = nypi_hub::output::capture(async {
             status_at(&paths, &Settings::default(), now).unwrap();
             let mut off = Settings::default();
@@ -295,9 +295,26 @@ mod tests {
             status_at(&paths, &off, now).unwrap();
         })
         .await;
-        assert!(said.contains("Global Duty Review: on (10 minutes after work goes quiet"), "{said}");
-        assert!(said.contains("Today: 1 of at most 72 reviews"), "{said}");
+        assert!(
+            said.contains(
+                "Global Duty Review: on (every 10 minutes while no task runs, and every hour while tasks run)."
+            ),
+            "{said}"
+        );
+        assert!(said.contains("Today: 1 review, 0 tokens."), "{said}");
         assert!(said.contains("quiet → nothing to do"), "{said}");
         assert!(said.contains("Global Duty Review: off") && said.contains("\"globalReview\""), "{said}");
+
+        // A day of many reviews and tokens reads as what it is, with nothing said to have stopped.
+        for _ in 0..150 {
+            log.append(&Pass { tokens: 40_000, ..pass.clone() }).unwrap();
+        }
+        let (code, busy) =
+            nypi_hub::output::capture(async { status_at(&paths, &Settings::default(), now).unwrap() }).await;
+        assert_eq!(code, 0);
+        assert!(busy.contains("Today: 151 reviews, 6000000 tokens."), "{busy}");
+        for gone in ["at most", "rest of today", "limit", "capped"] {
+            assert!(!said.contains(gone) && !busy.contains(gone), "{gone:?} in:\n{said}\n{busy}");
+        }
     }
 }

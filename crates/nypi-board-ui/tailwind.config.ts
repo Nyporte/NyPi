@@ -24,7 +24,8 @@ export default {
         ink: { DEFAULT: token("ink"), 2: token("ink-2"), 3: token("ink-3") },
         line: token("line"),
         accent: token("accent"),
-        spark: token("spark"),
+        // The spark as text and tint, and as the filled dot and badge of what waits on the user.
+        spark: { DEFAULT: token("spark"), fill: token("spark-fill") },
         chat: token("chat"),
         principal: token("principal"),
         worker: token("worker"),

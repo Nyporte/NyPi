@@ -2,9 +2,10 @@
 // its tools), join requests on top with their answers, and the NyPi processes connected now.
 import clsx from "clsx";
 import { Laptop, MonitorSmartphone, Server, Smartphone } from "lucide-react";
+import type { InboxItem } from "@/api/types";
 import { useBoard } from "@/store";
 import { ago, shortModel } from "@/lib/format";
-import { NeedsYou } from "@/components/needs/NeedsYou";
+import { JoinRequests } from "@/components/needs/Needs";
 import { Empty, SectionTitle, Skeleton } from "@/components/ui";
 import { stepWords } from "@/lib/derive";
 
@@ -20,7 +21,7 @@ export function Devices() {
   const devices = useBoard((s) => s.now?.devices);
   const inbox = useBoard((s) => s.now?.inbox);
   const processes = useBoard((s) => s.now?.processes);
-  const joins = (inbox ?? []).filter((i) => i.kind === "join");
+  const joins = (inbox ?? []).filter((i): i is Extract<InboxItem, { kind: "join" }> => i.kind === "join");
   // Before the live stream's first word, nothing is known: not "only this computer".
   const known = useBoard((s) => s.now !== null);
   if (!known) return <Skeleton lines={8} />;
@@ -28,7 +29,7 @@ export function Devices() {
     <div className="space-y-10">
       {joins.length > 0 && (
         <div className="max-w-[720px]">
-          <NeedsYou items={joins} />
+          <JoinRequests items={joins} />
         </div>
       )}
       <section>

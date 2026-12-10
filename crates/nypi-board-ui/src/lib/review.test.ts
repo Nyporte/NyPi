@@ -3,7 +3,7 @@ import { outcomeLabel, outcomeTag, whyLabel } from "./review";
 
 describe("the words of a Global Duty Review", () => {
   it("names the two clocks and a review asked for by hand", () => {
-    expect([whyLabel("quiet"), whyLabel("periodic"), whyLabel("manual")]).toEqual(["任务停下后", "任务运行期间的定时复盘", "手动发起"]);
+    expect([whyLabel("quiet"), whyLabel("periodic"), whyLabel("manual")]).toEqual(["没有任务运行时", "任务运行期间的定时复盘", "手动发起"]);
   });
   it("still reads the reasons of the engines it replaced, and shows an unknown one as it is", () => {
     for (const older of ["idle", "interval", "goalReview", "autopilot"]) expect(whyLabel(older)).toContain("（旧）");

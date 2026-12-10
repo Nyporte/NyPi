@@ -56,12 +56,16 @@ only through the actions in `nypi-board-proto`.
   many activations are suspended, 挂起, and queued, 排队), *Worker* while tasks run (how many, and how many retry), and
   *待你处理* (Needs You: how many wait on the user, in the spark colour). Idle planes and the day's spend are not here
   (the spend is on Health). On Live a plane's capsule opens Live Flight in the drawer, elsewhere it leads to Work; the
-  Needs You capsule leads to the cards on Live. At its end, whether the page is live and the drawer's switch, which
-  carries a dot while something runs that the shut drawer would show.
+  Needs You capsule leads, from any view, to the conversation on Live and to the next thing that waits there, gliding
+  to it and lighting it for a moment, one after the other on each press and round again (decision D146). At its end,
+  whether the page is live and the drawer's switch, which carries a dot while something runs that the shut drawer
+  would show.
 - **Navigation.** On a wide screen a sidebar: *实时* (Live), *Trace*, *工作* (Work), *大脑* (Brain), *健康* (Health),
   and *设置* (Settings) below. Live carries the Needs You count; Work a pulse while a Worker runs. On a phone a compact
-  bar at the top with the running planes' dots (none while all is idle) and Settings, and five tabs at the bottom. The
-  window's title carries the Needs You count.
+  bar at the top with the running planes' dots (none while all is idle) and Settings, and five tabs at the bottom,
+  where 实时 carries the count and, while it does, leads to the next thing that waits as the capsule does. The
+  window's title carries the count too. It is one number everywhere (decision D146): the length of the home screen's
+  inbox, less what the page already knows is settled, and NyPi.app's menu shows the same.
 - **The drawer** (on Live, ⌘\ to open or close): *Live Flight*, the Principal's current activation as it is written
   and every running task (its step, the command's output tail, its Context gauge, *Steer*, *Interrupt Tool*, and
   *Stop*, asked twice); and the *Inspector*, which shows whatever span, turn, or step was selected. It opens and
@@ -82,7 +86,9 @@ only through the actions in `nypi-board-proto`.
   the page's canvas colour (`#FAF9F6`, `#0B0C0F` in dark), so nothing flashes white while the page loads. The
   composer is the page's first text area, where the app's *New message* puts the cursor. Its notifications answer an
   approval (*Approve*, *Deny*) or a join request (*Admit (Personal)*, *Admit (Exec-Only)*, *Refuse*) from the banner
-  through the same actions, and a click on a banner opens the page on its deep link (§2.7). While its window is in
+  through the same actions, and a click on a banner opens the page on its deep link (§2.7). Its menu-bar count is the
+  inbox's length, every kind counted, as the page's badges count it (decision D146); a decision Lucia asked for is
+  counted and gets no banner of its own, since the reply that asked it already has one. While its window is in
   front it posts nothing the page already shows. What it follows from the menu bar comes over a passive stream
   (`/api/live?chat=1&passive=1`), and a closed, minimized, or hidden window leaves the page hidden, so neither counts
   as the user watching. A board that answers 401 (it started again with a new token) makes the app read
@@ -93,7 +99,7 @@ only through the actions in `nypi-board-proto`.
 
 ### 2.2 Live (`/`)
 
-The conversation with Chat, what needs the user, and the box to talk to her.
+The conversation with Chat, with everything that waits on the user in it, and the box to talk to her.
 
 - **The conversation.** The user's words on the right, with where they spoke from; Lucia's on the left, set as
   prose. What the user sends shows at once, until the conversation's record of it arrives (and goes back into the
@@ -112,11 +118,23 @@ The conversation with Chat, what needs the user, and the box to talk to her.
   marked *推荐*: a click sends the choice's words as the user's message (once, however often it is clicked), the
   pencil beside it puts them in the box to be changed first. Once the user has said anything after it, they settle
   into one quiet line with the choice taken marked.
-- **Needs You,** just above the box: one card per item, each with its answer on it: a tool call to *Allow* or
-  *Don't allow* (with a reason Lucia reads), a computer asking to join (*Personal*, *Exec-Only*, *Refuse*, with its
-  six-digit code as six large tiles) or a browser (*Let it in*, *Refuse*), a task that asked something (*See the
-  task*); alerts are grouped in one card, each with *Dismiss*. The button pressed says what is happening and then
-  what was done.
+- **What waits on the user is in the conversation, once** (decision D146). There is no box of cards beside the
+  conversation: every item of the inbox is one entity of Lucia's in it.
+  - *A decision she asked for* (with choices, or a question in words) is the bubble of the turn that asked it and
+    nothing else. While it waits, its header carries a small *待你处理* mark with the capsule's orange dot and a quiet
+    *忽略* (Dismiss) at its end; its choices are the cards beneath its words. A choice clicked, any message sent, or
+    *忽略* takes the mark off in place and one from the count, at once.
+  - *An approval, a join request, and alerts* stand at the end of the conversation, just above the box, in the
+    bubbles' shape: Lucia's name, a pill for the kind (*权限*, *设备加入*, *提醒*), the same mark, and the answer on
+    it: a tool call to *允许* or *拒绝* (with a reason Lucia reads), a computer asking to join (*作为我的电脑接纳*,
+    *仅执行任务*, *拒绝*, with its six-digit code as six large tiles) or a browser (*允许访问*, *拒绝*); several alerts are
+    one entity with a row each, each with *忽略*. The button pressed says what is happening and then what was done.
+    Alerts stand first, approvals and join requests last, nearest the box, since a paused tool call or a person at
+    another screen waits on those.
+  - *A task that asked something or stopped* (*任务在问你*, *任务停滞*; *回答* puts its name in the box) is shown this way
+    only where no chat model is set. With chat in front, what becomes of a task's question is the Principal's to
+    decide, and the user is asked, as a decision, only when it is theirs.
+  - The capsule, the phone's tab, and a deep link (§2.7) lead to an entity by its own id and light it for a moment.
 - **The box.** Enter sends (not while an input method is composing), Shift+Enter is a new line, `/` or ⌘K puts the
   cursor there. *Anywhere* chooses where the user speaks from: the hub, or a connected device, a folder, a place of
   their last messages, or a goal's project folder (the `say` action's `device` and `folder`); the place chosen is kept
@@ -178,10 +196,10 @@ What Lucia knows and believes, read only (`/api/brain/*`):
   rests on.
 - **Self & Reflections:** her Self prompt as it reads now, and the Reflections written after finished tasks with
   the changes they propose.
-- **履职复盘** (the Global Duty Review, decision D145; the tab's address is still `?tab=dmn`): today's reviews
-  against the day's safety limit, whether the switch is on, and each review with why it ran (work went quiet, the
-  hourly look, asked for by hand), what came of it, its tokens and cost, and its trace. Passes the older engines
-  wrote are listed with them.
+- **履职复盘** (the Global Duty Review, decision D145; the tab's address is still `?tab=dmn`): how many reviews the
+  day has had and what they cost (a count only: nothing limits them, decision D146), whether the switch is on, and
+  each review with why it ran (no task was running, the hourly look while tasks ran, asked for by hand), what came
+  of it, its tokens and cost, and its trace. Passes the older engines wrote are listed with them.
 - **Assets:** the asset registry (credentials as `cred://` handles only, never a value). On a phone Brain's tabs
   scroll sideways in one bar.
 
@@ -213,14 +231,15 @@ prompt by its plain name and who reads it, folded; open, it is an editor with Sa
 text, and, for one the user changed, Restore the default (asked twice). Each says that a change applies from the next
 turn, planning step, or task, and that what is under way finishes as it began. Between them, *自主推进*: the Global
 Duty Review's one card (decision D145), with a two-state switch (关闭, 开启) that saves the moment it is pressed and
-is followed at once, a sentence for the rule of its two clocks (ten minutes after every task has stopped; every hour
-while tasks keep running), and one line of standing (today's reviews and the last one; or that it is off, that no
-chat model is set so nothing reviews by itself, or that the day's limit is reached). There is no number to set. Then
+is followed at once, a sentence for the rule of its two clocks (every ten minutes while no task runs; every hour
+while tasks run), and one line of standing (today's reviews and the last one; or that it is off, or that no chat
+model is set so nothing reviews by itself). There is no number to set and no limit to reach (decision D146). Then
 *Specialists*: who Lucia can hand work to, each with its own model and tools, as configured (read only).
 
 ### 2.7 Deep links
 
-`/?approval=<id>`, `/?join=<code>`, and `/?turn=<id>` open Live on that card or turn; `/task/<id>`,
+`/?approval=<id>`, `/?join=<code>`, and `/?turn=<id>` open Live on that entity of the conversation (the approval,
+the join request, or the turn's bubble, each by an id of its own), gliding to it and lighting it; `/task/<id>`,
 `/activation/<id>`, and `/trace/<id>` (with `?span=<id>`) open those. NyPi.app's notifications and the notices link
 here. Every earlier address still leads on: `/chat` to Live, `/vault` and `/notes` (with `?path=`) to Brain's Vault,
 `/vault?goal=` to the goal under Work, `/principal` to Traces, `/activity` to the raw events there (`/traces?tab=raw`,
@@ -258,6 +277,15 @@ why. Since D87 that scrubber follows
 the store (`LiveScrubber`): a secret set while the board runs is taken out of the next answer. Since D85 a task's record and a schedule
 name the goal they serve and the activation that started them (`goalId`, `spawnedByActivation`), and a goal names
 its project folder (`vault`), which is what ties goals to tasks on the board. The screens that show them are D86's.
+
+**What waits on the user** (the home screen's inbox, decision D146) is read the same way and kept nowhere: the
+approvals that wait now, the join requests, the alerts of the day not yet acknowledged, and, where a chat model is
+set, each decision Lucia asked for in the conversation that nobody answered: a turn of `chat/turns.jsonl` the
+Principal had her give with `choices` or a question (`ask_user`), among the turns the page is sent, until a later
+turn holds the user's words or files, or its key (`decision:<turn_id>`) is acknowledged. With chat in front a task
+that ended asking the user, stalled, or lost its process is not listed (its note is a worker's words before any
+review, and the Principal decides what becomes of it); without a chat model those tasks are listed instead, since
+nobody else would ask. The inbox's length is the one count the page's badges and NyPi.app's menu show.
 
 **What the program is made of** (the System screen) is written out in the board service
 (`crates/nypi-board/src/topology.rs`): the modules, their regions, and their connections. That structure lives
@@ -354,8 +382,9 @@ works in temporary homes of its own and never shows on the board.
 
 ## 7. What phase 1 left out, and what became of it
 
-- Replying to a blocked task: Answer in Needs You puts it in the message box, for the conversation, and Dismiss clears
-  it (decision D120). Resume and cancel are still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
+- Replying to a blocked task: without a chat model its entity in the conversation has *回答*, which puts it in the
+  message box, and *忽略*, which clears it (decisions D120, D146); with one, the Principal decides or asks. Resume and
+  cancel are still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
 - The Evidence tab: a task's page shows its Evidence Manifest beside its report (decision D87), and the raw events are
   under Traces (`/traces?tab=raw`). The story keeps tool output up to 20,000 characters.
 - Notices link to the board: NyPi.app's notifications and the notices open their card by its deep link (§2.7).

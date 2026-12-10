@@ -136,7 +136,7 @@ fn a_review_and_idle_time_are_briefed_for_what_they_are() {
 
     vault.write("00-inbox/2611-invoice.md", "An invoice.", WriteMode::Replace).unwrap();
     // A Global Duty Review (decision D145): the goals, the inbox, and what the reviews before it
-    // came to. There is no budget to show: the day's cap is the harness's own.
+    // came to. There is no budget to show: no day's limit holds a review back (decision D146).
     let review = Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
     let now = chrono::Utc::now();
     let briefed = pack(&sources, &review, &[], now);

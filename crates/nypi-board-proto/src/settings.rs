@@ -21,7 +21,8 @@ pub struct SettingsView {
 }
 
 /// The Global Duty Review on the Settings page (decision D145): the one switch there is to set,
-/// and beside it what the review does by itself, to read and never to set.
+/// and beside it what the review does by itself, to read and never to set. The day's count is a
+/// count and no more: no limit stands beside it (decision D146).
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +31,7 @@ pub struct GlobalReviewSetting {
     pub enabled: bool,
     /// What comes of the switch as things are.
     pub standing: ReviewStanding,
-    /// Minutes after work goes quiet before a review starts.
+    /// Minutes from work going quiet, and from one review to the next, while no task runs.
     pub quiet_minutes: u32,
     /// Minutes from one review to the next while tasks keep running.
     pub periodic_minutes: u32,
@@ -46,7 +47,7 @@ pub struct GlobalReviewSetting {
     pub last_outcome: Option<String>,
 }
 
-/// Whether reviews start by themselves as the settings and the day are.
+/// Whether reviews start by themselves as the settings are.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,8 +59,6 @@ pub enum ReviewStanding {
     Running,
     /// On, with no chat model set: the Principal reviews, and there is none without chat in front.
     NoPrincipal,
-    /// On, and the day's safety limit is reached: the clocks rest until tomorrow.
-    Capped,
 }
 
 /// Who runs the Principal (decision D137): a coding agent over ACP, or NyPi's own loop on the

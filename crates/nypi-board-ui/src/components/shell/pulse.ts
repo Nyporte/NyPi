@@ -1,6 +1,7 @@
 // What the top bar says, derived once for the wide strip and the phone's compact one. It speaks only
 // when there is something to see: the Principal while it works or holds work back, the Workers while
-// they run, and what waits for the user. Idle planes and the day's spend are not here (the spend is
+// they run, and what waits for the user (the board's inbox, less what the page knows is settled
+// already: `openCount`). Idle planes and the day's spend are not here (the spend is
 // on Health). The store's selector reads it as a flat row of words and numbers, compared item by
 // item (`useShallow`), so the bar draws again only when what it says changes, not with every
 // snapshot or every word of a reply, and nothing is serialized to find that out.
@@ -9,6 +10,7 @@ import { useShallow } from "zustand/react/shallow";
 import { flightStepWords } from "@/lib/derive";
 import { isFlying } from "@/lib/flight";
 import { priorityCode } from "@/lib/format";
+import { openCount } from "@/lib/needs";
 import type { Now, PlaneLive } from "@/api/types";
 import { useBoard } from "@/store";
 
@@ -31,14 +33,22 @@ export interface Pulse {
 }
 
 export function usePulse(): Pulse {
-  const flat = useBoard(useShallow((s) => flatPulse(s.now, s.principalLive)));
+  const flat = useBoard(useShallow((s) => flatPulse(s.now, s.principalLive, s.settledNeeds)));
   return useMemo(() => nest(flat), [flat]);
 }
 
-/** The pulse a snapshot and the Principal's flight give: pure, so it is tested without a store. */
-export function pulseOf(now: BoardNow, principalLive: PlaneLive | null): Pulse {
-  return nest(flatPulse(now, principalLive));
+/** How many things wait on the user: the one number behind every badge of it. */
+export function useNeeds(): number {
+  return useBoard((s) => openCount(s.now?.inbox, s.settledNeeds));
 }
+
+/** The pulse a snapshot and the Principal's flight give: pure, so it is tested without a store.
+ * `settled`: the inbox keys the page knows are settled already. */
+export function pulseOf(now: BoardNow, principalLive: PlaneLive | null, settled: ReadonlySet<string> = NOTHING_SETTLED): Pulse {
+  return nest(flatPulse(now, principalLive, settled));
+}
+
+const NOTHING_SETTLED: ReadonlySet<string> = new Set();
 
 /** The pulse as one level of words and numbers: what `useShallow` can compare. */
 interface Flat {
@@ -52,7 +62,7 @@ interface Flat {
   needs: number;
 }
 
-function flatPulse(now: BoardNow, principalLive: PlaneLive | null): Flat {
+function flatPulse(now: BoardNow, principalLive: PlaneLive | null, settled: ReadonlySet<string>): Flat {
   const principal = now?.planes?.principal;
   let active = 0;
   let retrying = 0;
@@ -70,7 +80,7 @@ function flatPulse(now: BoardNow, principalLive: PlaneLive | null): Flat {
     pQueued: principal?.queued.length ?? 0,
     active,
     retrying,
-    needs: now?.inbox.length ?? 0,
+    needs: openCount(now?.inbox, settled),
   };
 }
 

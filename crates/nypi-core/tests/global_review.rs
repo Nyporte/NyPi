@@ -1,10 +1,11 @@
-//! The Global Duty Review as the Principal runs it (decision D145), with scripted models and the
-//! test clock: no test waits, the clock is moved. A process that just started reviews ten quiet
-//! minutes later and never at once; a review that did nothing is followed by the hourly one
-//! until something changes; work that never stops is reviewed every hour while it goes on, and
-//! ten minutes after it stops; the switch is followed as the settings change, with no restart;
-//! there is one review at a time, behind whatever else wakes the Principal; a hub on its way to
-//! another machine starts none; and one Principal of a home reviews by the clocks.
+//! The Global Duty Review as the Principal runs it (decisions D145, D146), with scripted models
+//! and the test clock: no test waits, the clock is moved. A process that just started reviews ten
+//! quiet minutes later and never at once; while nothing runs a review is followed by the next ten
+//! minutes on, whatever it did; work that never stops is reviewed every hour while it goes on,
+//! and ten minutes after it stops; no count of the day's reviews or tokens holds one back; the
+//! switch is followed as the settings change, with no restart; there is one review at a time,
+//! behind whatever else wakes the Principal; a hub on its way to another machine starts none; and
+//! one Principal of a home reviews by the clocks.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,6 +92,17 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("{what} never happened");
 }
 
+/// Move the clock on a second at a time until `done`, and say how long that took: for what is
+/// timed from the moment the last thing was seen.
+async fn waited(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
+    let from = tokio::time::Instant::now();
+    while !done() {
+        assert!(from.elapsed() <= limit, "{what} did not happen within {limit:?}");
+        tokio::time::sleep(SECOND).await;
+    }
+    from.elapsed()
+}
+
 /// The reviews recorded so far: why each ran and what it came to.
 fn reviews(paths: &Paths) -> Vec<(Why, Outcome)> {
     PassLog::new(paths.dmn_passes()).load().iter().map(|pass| (pass.why, pass.outcome)).collect()
@@ -102,10 +114,10 @@ fn asked(model: &FauxProvider) -> usize {
 }
 
 /// A process that just started never reviews at once: ten quiet minutes later. A review that
-/// did nothing is not repeated ten minutes on: the hourly clock has it while nothing changes,
-/// and a change (here to `goals.md`, by another program) brings one ten minutes after it is seen.
+/// did nothing is followed ten minutes on like any other (decision D146): the quiet clock never
+/// rests and never falls back to the hour, and each review reads the goals as they are then.
 #[tokio::test(start_paused = true)]
-async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_waits_for_the_hour() {
+async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_followed_ten_minutes_on() {
     let nobody = FauxProvider::new(vec![]);
     let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
     assert!(Settings::load(&paths, &paths.home).unwrap().global_review.enabled, "on unless turned off");
@@ -135,28 +147,33 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_waits_for
     assert_eq!((decisions.len(), decisions[0].priority.as_str()), (1, "P2 Idle"));
     assert_eq!(decisions[0].topic, "Global review (work went quiet)");
 
-    // It did nothing, and nothing changes: no review ten, twenty, or fifty minutes on.
-    pass(PERIODIC - SECOND * 10).await;
-    assert_eq!(asked(&principal_model), 1, "the same nothing is not found again every ten minutes");
-    pass(SECOND * 20).await;
-    until("the hourly review", || reviews(&paths).len() == 2).await;
-    assert_eq!(reviews(&paths)[1], (Why::Periodic, Outcome::Nothing));
-    let hourly = principal_model.requests().pop().unwrap();
-    assert!(opened(&hourly).starts_with("[Global Duty Review (an hour has passed since the last review)."));
+    // It did nothing, and nothing changes: the next one comes ten minutes after it all the same.
+    pass(QUIET - SECOND * 10).await;
+    assert_eq!(asked(&principal_model), 1, "ten minutes after the last one, not sooner");
+    waited("the second review", SECOND * 30, || reviews(&paths).len() == 2).await;
+    assert_eq!(reviews(&paths)[1], (Why::Quiet, Outcome::Nothing));
+    let second = principal_model.requests().pop().unwrap();
+    assert!(opened(&second).starts_with("[Global Duty Review (work has been quiet for ten minutes)."));
     // The pack says what the one before came to.
     assert!(
-        opening(&hourly).contains("1 so far today.") || opening(&hourly).contains("The last one ("),
+        opening(&second).contains("1 so far today.") || opening(&second).contains("The last one ("),
         "{}",
-        opening(&hourly)
+        opening(&second)
     );
 
-    // The user edits goals.md in their editor: seen at the next look, and reviewed ten minutes on.
+    // And so on while nothing runs: ten minutes after each, never put off to the hour.
+    let slack = SECOND * 3;
+    for count in 3..=7 {
+        let took = waited("the next review", QUIET + slack, || reviews(&paths).len() == count).await;
+        assert!(took >= QUIET - slack, "review {count} came {took:?} after the one before it");
+    }
+    assert!(reviews(&paths).iter().all(|review| *review == (Why::Quiet, Outcome::Nothing)), "{:?}", reviews(&paths));
+    assert_eq!(asked(&principal_model), 7);
+
+    // The user edits goals.md in their editor: the next review reads it as it is.
     std::fs::write(paths.goals(), "# Goals\n\n## Short term\n- [ ] g-1 Ship the release\n").unwrap();
-    pass(QUIET - SECOND).await;
-    assert_eq!(asked(&principal_model), 2, "ten minutes from when it was seen, not sooner");
-    pass(LOOK_EVERY + SECOND * 2).await;
-    until("the review after the change", || reviews(&paths).len() == 3).await;
-    assert_eq!(reviews(&paths)[2], (Why::Quiet, Outcome::Nothing));
+    waited("the review after the change", QUIET + slack, || reviews(&paths).len() == 8).await;
+    assert_eq!(reviews(&paths)[7], (Why::Quiet, Outcome::Nothing));
     assert!(opened(&principal_model.requests().pop().unwrap()).contains("g-1 Ship the release"));
 }
 
@@ -188,8 +205,8 @@ async fn the_switch_is_followed_without_a_restart() {
     until("the review after it was turned on", || reviews(&paths).len() == 1).await;
     assert_eq!(reviews(&paths), [(Why::Quiet, Outcome::Nothing)]);
 
-    // Off again, before the hourly one: it never comes.
-    pass(PERIODIC - QUIET).await;
+    // Off again, before the next one: it never comes.
+    pass(QUIET / 2).await;
     switch(false);
     pass(PERIODIC * 2).await;
     assert_eq!(asked(&principal_model), 1);
@@ -288,7 +305,7 @@ async fn work_that_never_stops_is_reviewed_hourly_and_ten_minutes_after_it_stops
 
 /// One review at a time (decision D145), and it gives way: one asked for by hand while another
 /// runs is let go and not run twice; the user's request suspends a review under way and goes
-/// first; and a review that acted (here: it had chat tell the user) is followed ten minutes on.
+/// first; and the next review comes ten quiet minutes after it ended, as after any other.
 #[tokio::test(start_paused = true)]
 async fn one_review_at_a_time_and_the_user_goes_first() {
     let nobody = FauxProvider::new(vec![]);
@@ -359,7 +376,7 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
     let order: Vec<String> = DecisionJournal::new(&paths).load().into_iter().map(|d| d.activation_id).collect();
     assert_eq!(order, [users, first], "the user's first");
 
-    // It acted, so the quiet clock goes on: the next one comes ten minutes after it, not an hour.
+    // The next one comes ten minutes after it ended, however long it had been held.
     pass(QUIET - SECOND * 10).await;
     assert_eq!(reviews(&paths).len(), 1);
     pass(SECOND * 20).await;
@@ -367,31 +384,27 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
     assert_eq!(reviews(&paths)[1], (Why::Quiet, Outcome::Nothing));
 }
 
-/// The day's cap is the harness's own (decision D145): once today's reviews reach it, the clocks
-/// start no more, and one asked for by hand still runs.
+/// No count of the day holds a review back (decision D146): with far more reviews and tokens
+/// already in today's log than any day's limit once allowed, the clocks start the next one ten
+/// quiet minutes on, and the one after it.
 #[tokio::test(start_paused = true)]
-async fn the_days_cap_stops_the_clocks_and_not_a_review_asked_for() {
+async fn no_count_of_the_days_reviews_or_tokens_holds_one_back() {
     let nobody = FauxProvider::new(vec![]);
     let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
     let log = PassLog::new(paths.dmn_passes());
-    // The cap is of the calendar day, which the test clock does not move.
-    let day = chrono::Local::now().date_naive();
-    for _ in 0..nypi_core::global_review::MAX_PASSES_PER_DAY {
-        log.append(&Pass::now(Why::Quiet, Outcome::Note)).unwrap();
+    let spent = 200;
+    for _ in 0..spent {
+        log.append(&Pass { tokens: 50_000, ..Pass::now(Why::Quiet, Outcome::Note) }).unwrap();
     }
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
-    pass(PERIODIC * 3).await;
-    if chrono::Local::now().date_naive() != day {
-        // Midnight fell inside the test: yesterday's reviews no longer count, and nothing is shown.
-        return;
-    }
-    assert!(principal_model.requests().is_empty(), "the day is spent");
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
 
-    chat.principal().wake(Trigger::Idle { why: Why::Manual.word().into(), digest: "Open goals: (none)".into() });
-    until("the review asked for", || asked(&principal_model) == 1).await;
-    until("its pass", || log.load().len() == nypi_core::global_review::MAX_PASSES_PER_DAY + 1).await;
-    assert_eq!(log.load().pop().map(|pass| (pass.why, pass.outcome)), Some((Why::Manual, Outcome::Nothing)));
+    pass(QUIET + SECOND).await;
+    until("the review after a full day's worth", || log.load().len() == spent + 1).await;
+    assert_eq!(log.load().pop().map(|pass| (pass.why, pass.outcome)), Some((Why::Quiet, Outcome::Nothing)));
+    pass(QUIET + SECOND * 10).await;
+    until("and the one after it", || log.load().len() == spent + 2).await;
+    assert_eq!(asked(&principal_model), 2);
 }
 
 /// One Principal of a home reviews by the clocks (decision D145). A terminal's own session beside

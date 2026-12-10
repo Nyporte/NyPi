@@ -475,10 +475,9 @@ fn health(sources: &Sources, hours: i64) -> String {
         let (reviews, tokens) = crate::dmn::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
         let _ = write!(
             text,
-            "\n\nGlobal Duty Review: {} ({}); today: {reviews} of at most {} review(s), {tokens} token(s)",
+            "\n\nGlobal Duty Review: {} ({}); today: {reviews} review(s), {tokens} token(s)",
             if settings.global_review.enabled { "on" } else { "off" },
             crate::global_review::cadence(),
-            crate::global_review::MAX_PASSES_PER_DAY,
         );
     }
     let now = chrono::Utc::now().timestamp_millis();

@@ -115,18 +115,32 @@ never edit that tree.
   a goal carries it (`goal` on `TaskBrief` and `start_task`, `goal_id` in the ledger, `goal` on a schedule), with
   the activation that started it. A Global Duty Review, fired schedules, and webhook material reach the
   Principal as activations when chat is in front; nothing posts a note to the user beside chat.
-- One thing starts work nobody asked for (decision D145): the Global Duty Review (`nypi-core/src/global_review.rs`),
-  the Principal's `P2` activation in which Lucia looks over her duties (the tasks at work, what she promised, the
-  goals, the vault). The Principal's runner alone starts it, by two clocks (ten minutes after work goes quiet, an hour
-  after the last review whatever is working) and one switch (`globalReview.enabled`, on unless the user turned it
-  off, in `USER_ONLY_SETTINGS`). Never add a second trigger for unasked work (not in the scheduler, the supervisor,
-  the shell, or a job), a setting beside the switch (the clocks and the day's limit are constants in code), or a
-  budget of its own. The clocks are given every instant they use: tests inject them and nothing sleeps. A review asked
-  for by hand (`nypi dmn run`, `nypi goals review`) is the same activation (`principal::handed`), there is one at a
-  time, and a hub being moved starts none. One Principal of a home runs the clocks: it holds the round lock
-  `run/review.lock` for its life, and another process's Principal (a terminal's own session beside the hub) starts
-  none. Every review is a line in `dmn/passes.jsonl`, whose older kinds and reasons must keep reading, and `nypi eval`
-  keeps reviews off in its isolated settings.
+- One thing starts work nobody asked for (decisions D145, D146): the Global Duty Review
+  (`nypi-core/src/global_review.rs`), the Principal's `P2` activation in which Lucia goes down her five duties (the
+  tasks at work, what she promised, the goals, deeper work that serves them, quiet). The Principal's runner alone
+  starts it, by two clocks, each in its own state of the pool (every ten minutes while no task runs; an hour after the
+  last review while tasks run), and one switch (`globalReview.enabled`, on unless the user turned it off, in
+  `USER_ONLY_SETTINGS`). Never add a second trigger for unasked work (not in the scheduler, the supervisor, the shell,
+  or a job), a setting beside the switch (the clocks are constants in code), or anything else that holds a review
+  back: no limit on a day's reviews or tokens, no budget of its own, and no rest after a review that did nothing. The
+  clocks are never told what a review came to, and the day's count is shown as a record only. The clocks are given
+  every instant they use: tests inject them and nothing sleeps. A review asked for by hand (`nypi dmn run`, `nypi
+  goals review`) is the same activation (`principal::handed`), there is one at a time, and a hub being moved starts
+  none. One Principal of a home runs the clocks: it holds the round lock `run/review.lock` for its life, and another
+  process's Principal (a terminal's own session beside the hub) starts none. Every review is a line in
+  `dmn/passes.jsonl`, whose older kinds and reasons must keep reading, and `nypi eval` keeps reviews off in its
+  isolated settings.
+- What a review does, and what of a worker's trouble reaches the user, is said in the prompts and held by
+  `prompt_book`'s tests (decision D146; `principal.md`, `principal-idle`, `idle`, `goal-review`, `worker-rules`, the
+  `principal-review-*` prompts). A review never ends because a list ran out: when the listed `[ ]` items are done or
+  wait on the user it goes on to deeper work for the user's goals, and `NOTHING` is only for the rare case where the
+  running tasks are already the best use of every slot. A worker reports `Blocked` only for what the user alone can
+  do, and works around local trouble that can be undone or reports the facts as `Done`. The Principal decides a
+  worker's `Blocked`, conflict, or question itself unless it meets one of the four boundaries (spending money;
+  credentials or two-factor codes; proving identity; an outside action that cannot be undone, or overwriting the
+  user's own files) or a choice of personal preference with real stakes that no draft can try first. Never write a
+  prompt that lets a review stop because a goal waits on the user, or that has the Principal pass a worker's question
+  on unexamined, and never enforce either with a counter or a filter in code (decision D78).
 - What the planes run on stays steady and honest (decision D104): a task the Principal starts runs in a session of
   its own; a failed review is never taken as accepted (one review again, then the user is told); no failed reply is
   kept in chat's history; the leading system prompt never changes mid-run on any provider (updates go into the
@@ -180,6 +194,18 @@ never edit that tree.
   somebody reading). A live stream counts as the user watching (and holds back notices elsewhere) unless it is opened
   with `passive=1` (decision D125): NyPi.app's menu-bar stream always is, and the page's streams are while it is hidden.
   `[tN]` stays between a worker's report and the Principal's review, and is kept out of chat's bubbles.
+- What waits on the user is one list, drawn once (decision D146). `Now.inbox` (`nypi-board/src/records.rs`) is the
+  only list and the only count of it: the page's badges, the window's title, and NyPi.app's menu-bar item read its
+  length, and NyPi.app posts no banner for a `Decision`, since the reply that asked it has one. With chat in front the
+  inbox never holds a task's raw note (`InboxItem::Blocked` and `Stuck` are listed only where no chat model is set).
+  What Lucia asked in the conversation and nobody answered is an `InboxItem::Decision` (`decision:<turn_id>`): read
+  from the turns the page is sent, and gone once a later turn holds the user's words or files or the key is
+  acknowledged, by the one rule `records::open_decisions` and the page's `lib/decisions.ts` share. On the page every
+  item is one entity of the conversation (`views/live/`, `lib/needs.ts`): a decision is its own turn's bubble,
+  anything else an entity at the conversation's tail, each with the id `needAnchor` gives it, which deep links and the
+  top bar's capsule lead to. Never add a second place that lists or counts what waits (a box beside the conversation,
+  a badge with a count of its own), never draw an item twice, and never work out on the page what waits: the page only
+  places the inbox's items and takes off at once what it knows is settled (`settledNeeds`).
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a
   `Port`. What a channel takes from outside the user (the inbound webhook) is saved as material and given to the

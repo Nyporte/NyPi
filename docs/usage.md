@@ -453,6 +453,16 @@ chat's answer when she answers herself, and the worker's report when she hands t
   Principal sends it back with what is missing, without telling you, at most `tasks.maxReviewRounds` (2) times;
   after that you hear the report with what stays open said plainly. While a report is under review the interfaces
   say so. `{ "chat": { "review": "off" } }` shows every report verbatim instead.
+- **A worker's question is not passed on to you as it stands.** A worker says `Blocked` only for what you alone can
+  do; trouble it can undo or work around (uncommitted changes in your checkout, a refactor of yours under way, a
+  stale temporary worktree, a build error) it works around, or reports as the facts. When a report does come back
+  `Blocked`, or with a conflict or a question, the Principal checks first whether it truly needs you. It does at four
+  things that are yours alone (spending money, a password or second factor, proving who you are, and anything that
+  cannot be undone: sending, publishing, merging, pushing, or overwriting your own files) and at a choice of personal
+  preference with real stakes that cannot be tried in a draft first. Then she finishes everything up to that point
+  and asks you once, with the options and what she recommends. Everything else she decides herself and you are not
+  asked: a task your own work in progress made out of date is put off or dropped, a clean temporary worktree of her
+  own is removed, an ordinary engineering choice is made, an error is tried another way.
 - A task with a real goal gets a folder in the vault, `10-workspaces/<date>-<name>/`: `brief.md` is what was asked,
   `findings.md` is what the worker has found and ruled out. It is the worker's memory for the task (it sees both on
   every turn, so a long task does not repeat what already failed), and yours to read. Before it ends Done or
@@ -1006,22 +1016,35 @@ when the text shows up. `--when-file` with `--repeat` fires on every write.
 
 ### The Global Duty Review
 
-Nobody has to ask Lucia to keep things moving. When work goes quiet, and every hour while it goes on, she looks over
-her duties to you as a chief of staff would, in this order, and acts where something is not in order:
+Nobody has to ask Lucia to keep things moving. Every ten minutes while no task runs, and every hour while tasks run,
+she goes down her duties to you as a chief of staff would, in this order. Where something is not in order she acts on
+it; where a duty is in order she goes on to the next and does more there. You never stop having goals to move, so a
+review does not end because a list ran out:
 
 1. **The tasks at work.** Is each one getting somewhere? One that hangs on a command is interrupted and told what to
    do instead; one that went off course is steered back or stopped early.
-2. **What she promised.** Whatever she said would happen, and whatever a finished task left open, is picked up.
+2. **What she promised.** Whatever she said would happen, whatever a finished task left open, and whatever was
+   decided and never acted on is picked up, and your goals and their plans are brought back in line with what is true.
 3. **Your goals.** The next step of a goal that can move without you is done as a draft you can look at: in a git
    repository, in a `git worktree` of its own on a branch `nypi/<short-name>` with the build, lint, and tests run
    there; elsewhere, as a checked `<name>.draft.<ext>` beside the original. Your checked-out branch and your files
-   are not touched, and nothing is pushed or merged. A goal whose decision already waits on you is not gone over
-   again while it waits, and neither is one where nothing changed.
-4. **The vault.** Notes waiting in `00-inbox/` are filed, and what proved itself is written into `20-playbooks/` and
-   `30-entities/`.
-5. **Quiet.** You hear of a review only through chat, and only when there is a checked result or draft, a real risk,
-   or a question that is yours alone, with the answers to choose from. A review that finds everything in order says
-   nothing.
+   are not touched, and nothing is pushed or merged. A step whose decision already waits on you is not asked about
+   again; she takes another step, another goal, or the next duty.
+4. **Deeper work.** When the listed steps are done or wait on you, she does not stop: she picks the piece of work
+   that would put you furthest ahead and does it as a draft like any other. A close look at performance, structure,
+   or edge cases in a codebase you care about, with the fixes tested on a patch branch; harder practice for what you
+   are preparing for (tougher interview drills, the questions you would least like to be asked, your claims checked
+   against the literature); a hard-won way of working written into `20-playbooks/` and lasting facts into
+   `30-entities/`; a draft proposal, backed by evidence, for the next stage of what you are working toward. Notes
+   waiting in `00-inbox/` are filed too. She picks something new each time, and does not do again what is already
+   done.
+5. **Quiet.** All of it goes on in the background without check-ins. You hear of a review only through chat, and only
+   when there is a checked result or a finished draft, a real risk, or something that is yours alone, with the
+   answers to choose from.
+
+A review ends having done nothing only in the rare case where the tasks already running are the most valuable work
+there is and every duty is on course. A goal that waits on your answer is not that case: it sends her on to the
+fourth duty.
 
 It is on unless you turn it off, and the switch is all there is to set:
 
@@ -1034,21 +1057,21 @@ with no restart of the hub. It is yours alone: a project's `.nypi/settings.json`
 
 **When a review comes.** Two clocks, both built in:
 
-- **Ten minutes after work goes quiet.** No task is running, the last one stopped at least ten minutes ago, and the
-  last review ended at least ten minutes ago. A hub that has just started waits its ten minutes too, and so does the
-  switch when you turn it on.
-- **Every hour, whatever is working.** An hour after the last review (or after the hub started) one comes even while
-  tasks run, so a task that goes on for hours, or hangs, is looked at while it does.
+- **Every ten minutes while no task runs.** No task is running, the last one stopped at least ten minutes ago, and
+  the last review ended at least ten minutes ago. A hub that has just started waits its ten minutes too, and so does
+  the switch when you turn it on. This clock does not slow down after a review that did nothing: the next one still
+  comes ten minutes later.
+- **Every hour while tasks run.** An hour after the last review (or after the hub started) one comes while tasks are
+  running, so a task that goes on for hours, or hangs, is looked at while it does.
 
-A review that found nothing to do is not repeated every ten minutes. Only the hourly one comes until something
-happens: a task starts or ends, you say something, a schedule fires, something is handed in, or `goals.md` or the
-vault's `00-inbox/` changes. The next review is then ten minutes after that. When a review starts a task, the next one
-comes ten minutes after that task stops. There is one review at a time and it is last in line: your message and the
-review of a finished task go first, and your message sets a review that is running aside until you are answered. The
-clocks count the time the machine was awake, so a night asleep is not quiet time.
+When a review starts a task, the next one comes ten minutes after that task stops, or an hour on if it is still
+running then. There is one review at a time and it is last in line: your message and the review of a finished task go
+first, and your message sets a review that is running aside until you are answered. The clocks count the time the
+machine was awake, so a night asleep is not quiet time.
 
-A day holds at most 72 reviews and 3,000,000 tokens of them; past that none starts by itself until the next day.
-These are not settings: they are there so that a review which keeps finding work cannot run away with your budget.
+Nothing else holds a review back. There is no limit on a day's reviews or on the tokens they use, and no number to
+set: the two clocks, one review at a time, and the switch are all that pace them. `nypi dmn` and the board show how
+many reviews the day has had and what they cost, as a record.
 
 The reviews are the Principal's, so they need a chat model (see Chat mode) and the hub. Where a terminal has a session
 of its own beside the hub, the hub reviews and that session does not. Without a chat model nothing starts a review by
@@ -1056,15 +1079,14 @@ itself, and you can still ask for one:
 
 | Command | What it does |
 |---|---|
-| `nypi dmn` | the switch, the two clocks, today's reviews against the day's limit, and what the last ones cost and came to |
+| `nypi dmn` | the switch, the two clocks, today's count of reviews and tokens, and what the last ones cost and came to |
 | `nypi dmn run` | one review now |
 | `nypi goals review` | one review now that takes your goals first |
 
 Where the hub runs with chat in front, both commands hand the review to its Principal and what it has to tell you
 comes through chat; a second one asked for while one is under way is refused. Anywhere else the review runs in the
 command's own process as a task (on `globalReview.model` if you set one, else the default model), and its note of two
-to four lines, when it has one, goes to your notification channels. A review you ask for is never held back by the
-day's limit.
+to four lines, when it has one, goes to your notification channels.
 
 A review also keeps her vault in order. Before it starts, the workspace of a task that has been settled for a week is
 moved to `90-archive/<year>-<month>/` (`{ "vault": { "archiveAfterDays": 7 } }`; a task that is open or waits for you
@@ -1184,7 +1206,8 @@ nypi goals review
 
 It asks for a Global Duty Review that takes your goals first (see The Global Duty Review): she picks the goal that
 matters most and can move without you, does the step as a checked draft (or starts a task for it), records what moved
-and the next step, and goes on with the rest of her duties; if nothing can move without you, she says what she needs.
+and the next step, and goes on with the rest of her duties. A step that already waits on your answer is not asked
+about again: she takes another step of that goal, or the deeper work that would put you ahead on it.
 Where the hub runs with chat in front the review is the Principal's, and you hear of it through chat. Anywhere else
 it runs as a task of its own and can change files in the goal's `dir`, like any task. Nothing has to be set for your
 goals to be looked at regularly: every Global Duty Review does, urgent and overdue deadlines first, then the goal left
@@ -1508,12 +1531,14 @@ both links pointing there; `nypi update` replaces the whole app and `nypi update
 **NyPi.app.** Open it once. On a new Mac it asks whether this Mac is your hub (`nypi hub up`) or joins an existing
 one (`nypi node up`, with your entry or an invite code), and shows what that says, the six-digit code included; after
 that it starts the services quietly whenever they are not running. It lives in the menu bar: the icon gets an orange
-dot when something waits for you, and the menu says what this Mac is, how many devices are linked, and what waits,
-with *Open NyPi* (⌘O), *New Message*, the global shortcut (⌃⌥Space, on or off), *Check for Updates…*, *Close Window*
+dot when something waits for you, and the menu says what this Mac is, how many devices are linked, and how many
+things wait (the board's own 待你处理 count: steps to allow, machines asking to join, alerts, and what she asked you
+in the conversation), with *Open NyPi* (⌘O), *New Message*, the global shortcut (⌃⌥Space, on or off), *Check for Updates…*, *Close Window*
 (it keeps running), *Quit Menu Bar*, and *Stop All NyPi Services*. While its window is open NyPi is in the Dock and
 ⌘Tab; the window is the board's workspace, with ⌘R, zoom, and copy and paste, and links elsewhere open in your
 browser. Its notifications carry the answer: *Approve* or *Deny* a step, *Admit (Personal)*, *Admit (Exec-Only)*, or
-*Refuse* a machine, without opening anything; a click on one opens the window on what it is about. While the window
+*Refuse* a machine, without opening anything; a click on one opens the window on what it is about. A decision she
+asks you for comes as the notification of her message and gets no second one. While the window
 is in front it does not repeat what you are looking at. Notices that used to come from Script Editor come from NyPi,
 and System Settings lists NyPi with its icon among the items allowed in the background.
 
@@ -1566,10 +1591,16 @@ and Settings. Across the top of a wide view a quiet bar shows only what is happe
 holds work back, the Workers while they run, and how many things wait for you (待你处理), each leading to where it is
 shown in full. The day's spend is under 健康 (Health), not there.
 
-- **实时 (Live)** opens on what needs you, just above the box: a step to allow or not (with a reason she reads), a
-  computer or browser asking to join (compare its six-digit code first), a task that asked you something or stopped,
-  an alert. Then the conversation: her reply appears as she writes it, drawn as the words arrive, her thinking a quiet
-  pulse you can open, each lookup one line. Under a reply that looked something up or went to the Principal is one
+- **实时 (Live)** is one conversation, and everything that waits for you is in it, once. A decision she asks you for
+  is her own message, marked 待你处理 while it is open, with its answers as cards beneath it: one click sends an
+  answer, the pencil puts it in the box to change first, and 忽略 sets it aside. It closes by itself as soon as you
+  say anything after it. A step to allow or not (权限, with a reason she reads), a computer or browser asking to join
+  (设备加入; compare its six-digit code first), and alerts (提醒) are entries of hers at the end of the conversation,
+  just above the box, each with its buttons in place. Without a chat model, a task that asked you something or
+  stopped is shown the same way; with one, she decides what becomes of it and asks you herself only when it is yours
+  to decide. The 待你处理 count in the top bar (the badge on 实时 on a phone) is the number of these, and pressing it
+  leads to each in turn, from any view. In the conversation her reply appears as she writes it, drawn as the words
+  arrive, her thinking a quiet pulse you can open, each lookup one line. Under a reply that looked something up or went to the Principal is one
   quiet line of its trace (the planes it went through, how long, whether it went wrong); open it for the cost, Cache
   Hit, the steps, and *Waterfall*. Scrolled up, the page leaves you where you are and 回到最新 leads back. The panel on
   the right (its switch at the end of the top bar, or `⌘\`) follows what runs (Live Flight: the Principal and each task,
@@ -1583,8 +1614,8 @@ shown in full. The day's spend is under 健康 (Health), not there.
   stands; while it runs, its one run card sits under the header with *Steer*, *Interrupt Tool*, and *Stop*. Its report
   is shown beside the evidence behind it, and *Step by step* is the whole story, growing while it runs.
 - **大脑 (Brain)**: what Lucia knows, read only: the Vault (notes by folder, a note beside the list), Memory, the
-  Portrait, her Self prompt and reflections, the day's reviews (履职复盘), and Assets (secrets only as `cred://`
-  handles).
+  Portrait, her Self prompt and reflections, the day's reviews (履职复盘: how many and what they cost, with no limit
+  to set them against), and Assets (secrets only as `cred://` handles).
 - **健康 (Health)**: cost and Cache Hit by plane and model, tool health, reliability, the Outbox (notices waiting to
   reach you and how each went), your devices and requests to join, and the System map: every module in its region, the
   connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow dot is not

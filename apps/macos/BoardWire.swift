@@ -1,6 +1,6 @@
 // What NyPi.app reads and writes of the board's wire types (crates/nypi-board-proto, decision
 // D123): the actions a notification's buttons send, the parts of the live stream the app follows,
-// the inbox items it posts banners for, and the conversation's turns. Foundation only, so that
+// the inbox items it counts and posts banners for, and the conversation's turns. Foundation only, so that
 // scripts/check-macos-contract.sh compiles it with a check against the golden contract fixture
 // (crates/nypi-board-proto/contract/golden.json) that the Rust types and the page are held to.
 import Foundation
@@ -53,6 +53,11 @@ struct InboxEntry {
         case approval(id: String, tool: String, summary: String, reason: String, task: String?)
         case join(id: String, code: String, name: String, asker: String, from: String)
         case blocked(task: String, goal: String, question: String)
+        /// Something Lucia asked in the conversation that nobody answered yet (decision D146),
+        /// named by the turn that asked it. The app counts it and posts no banner of its own:
+        /// that turn is one of Lucia's own replies, which has its banner already
+        /// (`ChatTurnEntry.proactive`).
+        case decision(turn: String)
         /// A kind the app posts no banner for (`stuck`, `alert`), or one it does not know yet.
         case other(kind: String)
     }
@@ -77,6 +82,9 @@ struct InboxEntry {
             guard let task = item["task"] as? [String: Any], let id = task["id"] as? String,
                   let goal = task["goal"] as? String, let question = item["question"] as? String else { return nil }
             need = .blocked(task: id, goal: goal, question: question)
+        case "decision":
+            guard let turn = item["turnId"] as? String else { return nil }
+            need = .decision(turn: turn)
         default:
             need = .other(kind: kind)
         }

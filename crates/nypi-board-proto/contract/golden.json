@@ -18,6 +18,27 @@
           "since": "2026-11-30T09:00:00Z"
         },
         {
+          "key": "decision:c-9",
+          "kind": "decision",
+          "turnId": "c-9",
+          "headline": "The importer fix is ready",
+          "question": "Merge it now?",
+          "choices": [
+            "Merge",
+            "Not now"
+          ],
+          "since": "2026-11-30T09:00:30Z"
+        },
+        {
+          "key": "decision:c-12",
+          "kind": "decision",
+          "turnId": "c-12",
+          "headline": "A name is needed",
+          "question": "What should the release be called?",
+          "choices": [],
+          "since": "2026-11-30T09:00:40Z"
+        },
+        {
           "key": "blocked:t2@2026-11-30T09:01:00Z",
           "kind": "blocked",
           "task": {
@@ -274,6 +295,27 @@
       "since": "2026-11-30T09:00:00Z"
     },
     {
+      "key": "decision:c-9",
+      "kind": "decision",
+      "turnId": "c-9",
+      "headline": "The importer fix is ready",
+      "question": "Merge it now?",
+      "choices": [
+        "Merge",
+        "Not now"
+      ],
+      "since": "2026-11-30T09:00:30Z"
+    },
+    {
+      "key": "decision:c-12",
+      "kind": "decision",
+      "turnId": "c-12",
+      "headline": "A name is needed",
+      "question": "What should the release be called?",
+      "choices": [],
+      "since": "2026-11-30T09:00:40Z"
+    },
+    {
       "key": "blocked:t2@2026-11-30T09:01:00Z",
       "kind": "blocked",
       "task": {
@@ -487,8 +529,7 @@
   "ReviewStanding": [
     "off",
     "running",
-    "noPrincipal",
-    "capped"
+    "noPrincipal"
   ],
   "LiveEvent": [
     {

@@ -113,7 +113,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "dmn",
         "always",
         "Global Duty Review",
-        "Ten minutes after work goes quiet, and every hour while it goes on, she looks over the tasks at work, what she promised, the goals, and the vault, and acts on what is not in order.",
+        "Every ten minutes while no task runs, and every hour while tasks run, she goes down her duties (the tasks at work, what she promised, the goals, deeper work that serves them, and the vault) and acts on what she finds.",
         "crates/nypi-core/src/global_review.rs",
     ),
     (

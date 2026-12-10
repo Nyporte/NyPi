@@ -1,5 +1,6 @@
 // The board's one store (spec §4.1): what the live stream and the reads bring in, the drawer, the
-// inspector's target, and the toasts. Every view reads from here; nothing keeps a second copy.
+// inspector's target, the toasts, and what the page knows of what waits on the user ahead of the
+// board (decision D146). Every view reads from here; nothing keeps a second copy.
 import { create } from "zustand";
 import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
 import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
@@ -57,6 +58,13 @@ interface BoardState {
   /** When flights were last heard from and when they ended: kept by the store, changed in place,
    * and never drawn from. */
   flightTimes: FlightTimes;
+  /** Inbox keys the page knows are settled before the board's next snapshot says so (decision
+   * D146): an item dismissed here, a decision answered since. The count of what waits leaves them
+   * out at once; a snapshot without a key lets go of it. The Live view works it out (lib/needs.ts). */
+  settledNeeds: ReadonlySet<string>;
+  /** A request to be led to the next thing that waits (the top bar's capsule, the phone's tab):
+   * a number of its own each time, null once the Live view took it. */
+  needJump: number | null;
 
   /** The list `/api/traces` answered, put in whole. */
   loadTraces(traces: TraceSummary[]): void;
@@ -83,9 +91,17 @@ interface BoardState {
   inspect(target: InspectorTarget): void;
   toast(ok: boolean, text: string): void;
   dropToast(id: number): void;
+  setSettledNeeds(keys: ReadonlySet<string>): void;
+  /** Ask the Live view to bring the next thing that waits into view. */
+  jumpToNeed(): void;
+  /** The Live view took the request. */
+  takeNeedJump(): void;
 }
 
 let toastSeq = 0;
+let jumpSeq = 0;
+
+const NO_KEYS: ReadonlySet<string> = new Set();
 
 /** What a `now` snapshot, or the chat view's flight, may do to the flight held in a slot. A
  * snapshot is built a moment before it arrives, so it may only start a flight the page has not
@@ -222,6 +238,8 @@ export const useBoard = create<BoardState>((set, get) => ({
   traceRev: 0,
   traceSync: 0,
   flightTimes: new FlightTimes(),
+  settledNeeds: NO_KEYS,
+  needJump: null,
   onGap: () => {},
 
   loadTraces(traces) {
@@ -253,6 +271,12 @@ export const useBoard = create<BoardState>((set, get) => ({
     const busy = new Set(now.processes.filter((p) => p.task && p.step.kind !== "idle").map((p) => p.id));
     const workers = Object.fromEntries(Object.entries(s.workers).filter(([id]) => busy.has(id)));
     if (Object.keys(workers).length !== Object.keys(s.workers).length) patch.workers = workers;
+    // What was settled here and is out of the inbox now needs no remembering.
+    if (s.settledNeeds.size) {
+      const held = new Set(now.inbox.map((item) => item.key));
+      const still = [...s.settledNeeds].filter((key) => held.has(key));
+      if (still.length !== s.settledNeeds.size) patch.settledNeeds = still.length ? new Set(still) : NO_KEYS;
+    }
     set(patch);
   },
   setChat(chat) {
@@ -365,6 +389,15 @@ export const useBoard = create<BoardState>((set, get) => ({
   },
   dropToast(id) {
     set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
+  },
+  setSettledNeeds(keys) {
+    if (get().settledNeeds !== keys) set({ settledNeeds: keys });
+  },
+  jumpToNeed() {
+    set({ needJump: ++jumpSeq });
+  },
+  takeNeedJump() {
+    if (get().needJump !== null) set({ needJump: null });
   },
 }));
 

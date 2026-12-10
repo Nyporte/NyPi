@@ -794,10 +794,6 @@ html[data-hidden] *::after {
   will-change: opacity;
 }
 
-.ring-spark {
-  --tw-ring-color: rgb(var(--spark-fill) / 0.55);
-}
-
 /* Plane names in text wear the plane's text step, which keeps AA where the mark colour would not. */
 .text-chat {
   color: rgb(var(--chat-ink));

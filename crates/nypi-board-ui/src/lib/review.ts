@@ -3,7 +3,7 @@
 // three engines it replaced are still read.
 
 const WHY: Record<string, string> = {
-  quiet: "任务停下后",
+  quiet: "没有任务运行时",
   periodic: "任务运行期间的定时复盘",
   manual: "手动发起",
   // Written before decision D145.

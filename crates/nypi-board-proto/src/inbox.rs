@@ -1,6 +1,8 @@
 //! What waits on the user (the home screen's inbox), and the one key each item is known by
 //! (decision D123). On the wire every item carries that key as `key`, so the page and NyPi.app
-//! read it instead of working it out again; what is acknowledged is named by it.
+//! read it instead of working it out again; what is acknowledged is named by it. The inbox is
+//! the one count of what waits (decision D146): the page's badges and NyPi.app's menu-bar item
+//! all read its length, and each item is drawn once, in the conversation.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -21,9 +23,18 @@ pub enum InboxItem {
         task: Option<TaskRef>,
         since: String,
     },
-    /// A task ended asking the user something.
+    /// Lucia asked the user something in the conversation and nobody has answered (decision
+    /// D146): chat's turn `turn_id`, in which the Principal asked for a decision, with answers
+    /// to pick from (`choices`, their labels in order) or a question in words (`question`). It
+    /// is that turn and no copy of it: the page marks the turn's own bubble, and the item goes
+    /// once the user says anything after the turn, or dismisses it. Only where chat is in front,
+    /// and only while the conversation as the page is sent it still holds the turn.
+    Decision { turn_id: String, headline: String, question: Option<String>, choices: Vec<String>, since: String },
+    /// A task ended asking the user something. Only where no chat is in front (decision D146):
+    /// with one, a task's question is the Principal's to decide or to ask as a `Decision`.
     Blocked { task: TaskRef, question: String, since: String },
-    /// A task stopped making progress, or its process died before it finished.
+    /// A task stopped making progress, or its process died before it finished. Only where no
+    /// chat is in front, like `Blocked`.
     Stuck { task: TaskRef, state: String, note: String, since: String },
     /// An alert the user has not acknowledged; `record` names the record that raised it.
     Alert { record: String, level: String, message: String, since: String },
@@ -37,6 +48,7 @@ impl InboxItem {
     pub fn key(&self) -> String {
         match self {
             InboxItem::Approval { id, .. } => format!("approval:{id}"),
+            InboxItem::Decision { turn_id, .. } => format!("decision:{turn_id}"),
             // With when it began: a task that is answered and blocks again asks anew, even after
             // the user dismissed its last question.
             InboxItem::Blocked { task, since, .. } => format!("blocked:{}@{since}", task.id),
@@ -106,6 +118,14 @@ mod wire {
             task: Option<TaskRef>,
             since: String,
         },
+        Decision {
+            turn_id: String,
+            headline: String,
+            question: Option<String>,
+            #[serde(default)]
+            choices: Vec<String>,
+            since: String,
+        },
         Blocked {
             task: TaskRef,
             question: String,
@@ -167,6 +187,33 @@ mod tests {
         let lying = serde_json::json!({ "key": "join:x", "kind": "join", "id": "j1", "asker": "machine", "name": "n",
             "system": "s", "from": "f", "code": "123456", "expires": "e" });
         assert_eq!(serde_json::from_value::<InboxItem>(lying).unwrap().key(), "join:j1");
+    }
+
+    /// Decision D146: a decision is named by the turn that asked it, so acknowledging it and
+    /// finding its bubble need nothing else.
+    #[test]
+    fn a_decision_is_keyed_by_its_turn() {
+        let decision = InboxItem::Decision {
+            turn_id: "c-7f3a".into(),
+            headline: "The importer fix is ready".into(),
+            question: Some("Merge it?".into()),
+            choices: vec!["Merge".into(), "Not now".into()],
+            since: "2026-12-10T09:00:00Z".into(),
+        };
+        let wire = serde_json::to_value(&decision).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({ "key": "decision:c-7f3a", "kind": "decision", "turnId": "c-7f3a",
+                "headline": "The importer fix is ready", "question": "Merge it?", "choices": ["Merge", "Not now"],
+                "since": "2026-12-10T09:00:00Z" })
+        );
+        assert_eq!(serde_json::from_value::<InboxItem>(wire).unwrap(), decision);
+        // A question in words alone: no choices, and none need be sent.
+        let asked = serde_json::json!({ "kind": "decision", "turnId": "c-1", "headline": "h", "question": "Which?",
+            "since": "t" });
+        let asked = serde_json::from_value::<InboxItem>(asked).unwrap();
+        assert_eq!(asked.key(), "decision:c-1");
+        assert!(matches!(asked, InboxItem::Decision { ref choices, .. } if choices.is_empty()));
     }
 
     #[test]

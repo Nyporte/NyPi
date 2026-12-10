@@ -1758,6 +1758,96 @@ async fn the_limits_asked_for_are_clamped() {
     assert_eq!(limit("limit=999999999"), traces::TRACES_SHOWN);
 }
 
+/// Decision D146: the inbox is the one list of what waits on the user. With chat in front a
+/// task's own question is never in it raw: what waits is the decision the Principal asked in the
+/// conversation, from its turn until the user says anything after it or dismisses it, scrubbed
+/// like every answer. Where no chat is in front, a blocked task waits there as before.
+#[tokio::test]
+async fn the_inbox_holds_the_decision_asked_in_chat_and_a_tasks_raw_question_only_without_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::write(paths.settings(), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
+    let at = |minutes: i64| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    // A worker ended blocked on what it took for the user's call.
+    let raw = "Blocked: the main checkout has 52 uncommitted changes, so the user must decide";
+    append_line(
+        &paths.ledger(),
+        &json!({ "event": "created", "task": "t-raw", "at": at(30), "goal": "Fix the importer", "prompt": "Fix the importer",
+            "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1", "sessionPath": null,
+            "cwd": "/work", "pid": 0, "pulse": "p-1" }),
+    );
+    append_line(
+        &paths.ledger(),
+        &json!({ "event": "state", "task": "t-raw", "at": at(20), "state": "blockedOnUser", "note": raw }),
+    );
+    let asked = |id: &str, minutes: i64, headline: &str| {
+        json!({ "turnId": id, "at": at(minutes), "origin": "principalStimulus",
+            "stimulus": { "activation": "a-1", "kind": "question", "headline": headline, "askUser": "Merge it now?",
+                "choices": [{ "label": "Merge", "reply": "Merge nypi/fix-importer into main.", "recommended": true },
+                            { "label": "Not now", "reply": "Keep nypi/fix-importer for now." }] },
+            "replyText": "The importer fix is ready on its own branch. Merge it now, or keep it for later?" })
+    };
+    append_line(&paths.chat_turns(), &user_turn("c-1"));
+    append_line(&paths.chat_turns(), &asked("c-2", 10, &format!("The fix is ready (deployed with {DEPLOY_SECRET})")));
+    let (_board, client) = board_looking_every(home.path(), LOOK_HOSTED).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap().to_string();
+
+    let now: Now = client.json("/api/now").await;
+    assert!(now.planes.chat.on);
+    let keys = |now: &Now| -> Vec<String> { now.inbox.iter().map(InboxItem::key).collect() };
+    assert_eq!(keys(&now), ["decision:c-2"], "the decision asked in chat, and not the task's own note");
+    let InboxItem::Decision { turn_id, headline, question, choices, since } = &now.inbox[0] else { unreachable!() };
+    assert_eq!((turn_id.as_str(), question.as_deref()), ("c-2", Some("Merge it now?")));
+    assert_eq!(choices, &["Merge", "Not now"]);
+    assert!(headline.starts_with("The fix is ready") && !headline.contains(DEPLOY_SECRET), "{headline}");
+    assert!(chrono::DateTime::parse_from_rfc3339(since).is_ok());
+    let wire = client.get("/api/now").send().await.unwrap().text().await.unwrap();
+    assert!(wire.contains(r#""key":"decision:c-2""#), "the wire carries its key: {wire}");
+    assert!(!wire.contains("52 uncommitted") && !wire.contains(DEPLOY_SECRET), "{wire}");
+    // The conversation holds the same turn, by the same id: the page marks that bubble.
+    let chat: nypi_board_proto::ChatView = client.json("/api/chat").await;
+    assert!(
+        chat.turns
+            .iter()
+            .any(|turn| turn.turn_id == "c-2" && turn.stimulus.as_ref().is_some_and(|s| s.choices.len() == 2))
+    );
+
+    // Dismissed: it is out, and stays out.
+    let cleared = client.act(&csrf, json!({ "action": "acknowledge", "key": "decision:c-2" })).await;
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    let now: Now = client.json("/api/now").await;
+    assert!(now.inbox.is_empty(), "{:?}", now.inbox);
+
+    // Asked again later: it waits anew, until the user says anything after it.
+    append_line(&paths.chat_turns(), &asked("c-3", 5, "The importer fix still waits"));
+    let now = client.now_until("the new decision", |now| !now.inbox.is_empty()).await;
+    assert_eq!(keys(&now), ["decision:c-3"]);
+    append_line(&paths.chat_turns(), &user_turn("c-4"));
+    client.now_until("the decision answered", |now| now.inbox.is_empty()).await;
+
+    // What waits is always a bubble of the conversation: a decision nobody answered leaves with
+    // its turn, once the conversation as the page is sent it no longer holds that turn.
+    append_line(&paths.chat_turns(), &asked("c-5", 4, "An old question"));
+    client.now_until("the old question", |now| keys(now) == ["decision:c-5"]).await;
+    for n in 0..planes::CHAT_TURNS {
+        let update = json!({ "turnId": format!("c-u{n}"), "at": at(3), "origin": "principalStimulus",
+            "stimulus": { "activation": "a-2", "kind": "result", "headline": "An update" }, "replyText": "An update." });
+        append_line(&paths.chat_turns(), &update);
+    }
+    client.now_until("the question past the conversation's turns", |now| now.inbox.is_empty()).await;
+
+    // No chat in front (the single worker): the task's question is what waits, as before, and a
+    // decision of the Principal's is not (nobody is there to hear an answer to it).
+    append_line(&paths.chat_turns(), &asked("c-6", 1, "Asked before chat was turned off"));
+    client.now_until("the last question", |now| keys(now) == ["decision:c-6"]).await;
+    std::fs::write(paths.settings(), "{}").unwrap();
+    let now = client.now_until("the blocked task", |now| !now.inbox.is_empty()).await;
+    assert!(!now.planes.chat.on);
+    let [InboxItem::Blocked { task, question, .. }] = now.inbox.as_slice() else { panic!("{:?}", now.inbox) };
+    assert_eq!((task.id.as_str(), question.as_str()), ("t-raw", raw));
+}
+
 /// Decision D135: what was acknowledged is written whole and owner-only, and of many taken out at
 /// once none is lost.
 #[test]

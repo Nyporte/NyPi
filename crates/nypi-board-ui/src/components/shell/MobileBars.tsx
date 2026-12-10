@@ -1,12 +1,14 @@
 // The phone's bars (below 900px): a compact top bar with the running planes' dots (none while all is
 // idle) and Settings in its right 56px (clear of NyPi.app's drag strip), and the tabs at the bottom.
+// The Live tab carries the count of what waits on the user; while it does, a tap on it leads to the
+// next thing that waits (decision D146), as the wide bar's capsule does.
 import clsx from "clsx";
 import { Activity, Brain, Layers, MessageCircle, Settings, Waypoints } from "lucide-react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { inApp } from "@/lib/media";
 import { useBoard } from "@/store";
 import { ConnState } from "./ConnState";
-import { usePulse } from "./pulse";
+import { useNeeds, usePulse } from "./pulse";
 
 const TITLES: [string, string][] = [
   ["/traces", "Trace"],
@@ -76,7 +78,8 @@ export function MobileTopBar() {
 }
 
 export function BottomTabs() {
-  const needs = useBoard((s) => s.now?.inbox.length ?? 0);
+  const needs = useNeeds();
+  const jumpToNeed = useBoard((s) => s.jumpToNeed);
   const location = useLocation();
   const tabs = [
     { to: "/", label: "实时", icon: MessageCircle, also: [] as string[] },
@@ -93,6 +96,7 @@ export function BottomTabs() {
             key={to}
             to={to}
             end={to === "/"}
+            onClick={to === "/" && needs > 0 ? jumpToNeed : undefined}
             className={({ isActive }) =>
               clsx(
                 "relative flex flex-col items-center justify-center gap-1 text-2xs font-medium transition-colors",
@@ -103,7 +107,7 @@ export function BottomTabs() {
             <Icon className="h-[21px] w-[21px] stroke-[1.6]" />
             {label}
             {to === "/" && needs > 0 && (
-              <span className="num absolute left-1/2 top-1.5 ml-2 grid h-4 min-w-4 place-items-center rounded-full px-1 text-2xs font-semibold on-fill" style={{ background: "rgb(var(--spark-fill))" }}>
+              <span className="num absolute left-1/2 top-1.5 ml-2 grid h-4 min-w-4 place-items-center rounded-full bg-spark-fill px-1 text-2xs font-semibold on-fill" aria-label={`待你处理 ${needs}`}>
                 {needs}
               </span>
             )}

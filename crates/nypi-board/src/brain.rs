@@ -107,7 +107,6 @@ pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainS
         reflections: reflections.len() as u32,
         reflections_updated: reflections.iter().filter_map(|path| modified(path)).max(),
         dmn_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0 as u32,
-        dmn_budget: Some(nypi_core::global_review::MAX_PASSES_PER_DAY as u32),
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).list().len() as u32,
         outbox_pending: notices.iter().filter(|notice| notice.is_open()).count() as u32,
         outbox_sent: notices.iter().filter(|notice| !notice.is_open()).count() as u32,
@@ -229,9 +228,10 @@ pub fn self_view(paths: &Paths, settings: &Settings) -> Result<SelfView, ReadErr
 }
 
 /// `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: the switch,
-/// today's reviews of every kind against the day's limit, and the passes with the traces they
-/// are in. A pass names the Principal's activation it was; an older one, or one run by hand where
-/// no Principal is, is found by the task it started or the review activation that began near it.
+/// today's reviews of every kind (a count: no limit stands beside it, decision D146), and the
+/// passes with the traces they are in. A pass names the Principal's activation it was; an older
+/// one, or one run by hand where no Principal is, is found by the task it started or the review
+/// activation that began near it.
 pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> DmnView {
     let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
     let mut passes = log.load();
@@ -239,7 +239,7 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
     let is_today = |at: &str| {
         DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&chrono::Local).date_naive() == midnight)
     };
-    // Every kind counts: the day has one limit, and an older engine's pass spent of it too.
+    // Every kind counts: an older engine's pass was a review of the day too.
     let used_today = passes.iter().filter(|pass| is_today(&pass.at)).count() as u32;
     let cost_today = passes.iter().filter(|pass| is_today(&pass.at)).map(|pass| pass.cost).sum();
     passes.reverse();
@@ -275,13 +275,7 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
             }
         })
         .collect();
-    DmnView {
-        enabled: settings.global_review.enabled,
-        budget_per_day: Some(nypi_core::global_review::MAX_PASSES_PER_DAY as u32),
-        used_today,
-        cost_today,
-        passes,
-    }
+    DmnView { enabled: settings.global_review.enabled, used_today, cost_today, passes }
 }
 
 /// `/api/brain/assets`: the registry (secrets by handle only), the outbox, the specialists.
@@ -571,7 +565,7 @@ mod tests {
     /// it, and each is linked to its trace: by the activation it names, else the task it
     /// started, else the review activation that began near it.
     #[test]
-    fn reviews_count_against_the_days_limit_and_link_their_trace() {
+    fn reviews_are_counted_for_the_day_and_link_their_trace() {
         use nypi_core::dmn::{Outcome, Pass, PassKind, Why};
         let home = Home::new();
         let log = nypi_core::dmn::PassLog::new(home.paths.dmn_passes());
@@ -619,8 +613,10 @@ mod tests {
         let mut settings = Settings::default();
         let view = dmn(&ReadCache::new(), &home.paths, &settings, home.now);
         assert!(view.enabled, "on unless the user turned it off");
-        let limit = nypi_core::global_review::MAX_PASSES_PER_DAY as u32;
-        assert_eq!(view.budget_per_day, Some(limit), "the limit is code's, not a setting");
+        // Decision D146: the day's reviews are counted and set against no limit, so the wire
+        // carries none.
+        let wire = serde_json::to_value(&view).unwrap();
+        assert!(wire.get("budgetPerDay").is_none() && wire.get("usedToday").is_some(), "{wire}");
         // Those of the local day count, whatever hour the test runs at (the minutes after
         // midnight included, when the earlier ones are yesterday's).
         let day = |at: DateTime<Utc>| at.with_timezone(&chrono::Local).date_naive();
@@ -643,7 +639,9 @@ mod tests {
                 ("idle", "note", Some("t-dmn")),
             ]
         );
-        assert_eq!(summary(&home.paths, &settings, home.now).dmn_budget, Some(limit));
+        let brief = serde_json::to_value(summary(&home.paths, &settings, home.now)).unwrap();
+        assert_eq!(brief["dmnToday"], view.used_today);
+        assert!(brief.get("dmnBudget").is_none(), "{brief}");
         settings.global_review.enabled = false;
         assert!(!dmn(&ReadCache::new(), &home.paths, &settings, home.now).enabled);
     }

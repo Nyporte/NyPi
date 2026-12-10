@@ -44,7 +44,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   gaps.length = 0;
-  useBoard.setState({ now: null, chat: null, chatLive: null, chatSettling: [], principalLive: null, workers: {}, flightTimes: new FlightTimes(), onGap: (live) => gaps.push(live) });
+  useBoard.setState({ now: null, chat: null, chatLive: null, chatSettling: [], principalLive: null, workers: {}, flightTimes: new FlightTimes(), settledNeeds: new Set(), needJump: null, onGap: (live) => gaps.push(live) });
 });
 
 describe("a brief flight and a whole one (decision D120)", () => {
@@ -281,6 +281,42 @@ describe("a home snapshot", () => {
     expect(now.processes[0]).toBe(held.processes[0]);
     expect(now.processes[1]).not.toBe(held.processes[1]);
     expect(now.processes[1].runCost).toBe(0.5);
+  });
+});
+
+describe("what waits on the user (decision D146)", () => {
+  const items = (...keys: string[]) => keys.map((key) => ({ kind: "alert", key })) as unknown as InboxItem[];
+
+  it("remembers what was settled here only while the inbox still holds it", () => {
+    const board = useBoard.getState();
+    board.setNow(nowWith(null, { inbox: items("decision:c-1", "alert:a", "approval:1") }));
+    const settled = new Set(["decision:c-1", "alert:a"]);
+    board.setSettledNeeds(settled);
+    expect(useBoard.getState().settledNeeds).toBe(settled);
+    // A snapshot that still holds them (made a moment before the answer) changes nothing.
+    board.setNow(nowWith(null, { inbox: items("decision:c-1", "alert:a", "approval:1", "alert:b") }));
+    expect(useBoard.getState().settledNeeds).toBe(settled);
+    // The board caught up with one of them: it is let go, the other kept.
+    board.setNow(nowWith(null, { inbox: items("alert:a", "approval:1") }));
+    expect([...useBoard.getState().settledNeeds]).toEqual(["alert:a"]);
+    board.setNow(nowWith(null, { inbox: items("approval:1") }));
+    expect(useBoard.getState().settledNeeds.size).toBe(0);
+  });
+
+  it("asks once to be led to the next thing that waits, each press a request of its own", () => {
+    const board = useBoard.getState();
+    expect(useBoard.getState().needJump).toBeNull();
+    board.jumpToNeed();
+    const first = useBoard.getState().needJump;
+    expect(first).not.toBeNull();
+    board.jumpToNeed();
+    expect(useBoard.getState().needJump).not.toBe(first);
+    board.takeNeedJump();
+    expect(useBoard.getState().needJump).toBeNull();
+    // Taken already: nothing changes, and nothing is drawn again.
+    const held = useBoard.getState();
+    board.takeNeedJump();
+    expect(useBoard.getState()).toBe(held);
   });
 });
 

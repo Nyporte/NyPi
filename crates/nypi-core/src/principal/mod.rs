@@ -663,8 +663,8 @@ impl PrincipalHandle {
     }
 
     /// A run began or ended, the pool's or the conversation's own worker's, and `executing` says
-    /// whether any works now. The Global Duty Review comes ten minutes after the last one stops
-    /// (decision D145).
+    /// whether any works now. The Global Duty Review's clocks follow it: every ten minutes while
+    /// none works, every hour while one does (decisions D145, D146).
     pub fn work_changed(&self, executing: bool) {
         self.review.clocks.lock().unwrap().work(executing, tokio::time::Instant::now());
         self.review.changed.notify_one();
@@ -847,7 +847,6 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         standing,
         unmet_said: Default::default(),
         review_on: parts.live_settings.settings().global_review.enabled,
-        review_capped: false,
         review_turn: None,
         review_waited: false,
         review,

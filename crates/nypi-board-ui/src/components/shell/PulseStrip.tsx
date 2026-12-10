@@ -1,7 +1,9 @@
 // Floating top-right controls over wide views (spec §4.3): no permanent empty bar while idle.
 // Active capsules (Principal working/holding, running Workers, Needs You) appear in a frosted pill
 // only when present, beside the Live view's drawer toggle (when the drawer is shut). Connection
-// state sits quietly in the sidebar beside the NyPi mark.
+// state sits quietly in the sidebar beside the NyPi mark. The Needs You capsule leads to the
+// conversation, to the next thing that waits there, and round all of them when pressed again
+// (decision D146).
 import clsx from "clsx";
 import { PanelRight } from "lucide-react";
 import type { ReactNode } from "react";
@@ -43,6 +45,7 @@ export function PulseStrip() {
   const pulse = usePulse();
   const navigate = useNavigate();
   const send = useBoard((s) => s.drawerSend);
+  const jumpToNeed = useBoard((s) => s.jumpToNeed);
   const open = useBoard((s) => s.drawer.open);
   const onLive = useLocation().pathname === "/";
   const shown = open && onLive;
@@ -90,13 +93,13 @@ export function PulseStrip() {
           )}
           {pulse.needs > 0 && (
             <Capsule
-              dot={<span className="dot" style={{ background: "rgb(var(--spark-fill))" }} />}
+              dot={<span className="dot bg-spark-fill" />}
               label="待你处理"
               spark
-              title="有事等你处理"
+              title={pulse.needs > 1 ? "有事等你处理：再按一次看下一项" : "有事等你处理：在对话中查看"}
               onClick={() => {
                 if (!onLive) navigate("/");
-                scrollSoon("needs-you");
+                jumpToNeed();
               }}
             >
               <span className="text-spark">{pulse.needs}</span>

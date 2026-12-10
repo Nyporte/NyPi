@@ -15,12 +15,35 @@ function update(turnId: string, at: string): DecisionTurn {
   return { turnId, at, origin: "principalStimulus", userText: null, userAttachments: [], stimulus: { choices: [] } };
 }
 
+/** A turn that asks in words: its stimulus offers no choices (the wire leaves them out). */
+function asked(turnId: string, at: string): DecisionTurn {
+  return { turnId, at, origin: "principalStimulus", userText: null, userAttachments: [], stimulus: {} };
+}
+
 describe("decisions", () => {
   it("leaves a decision open while the user has said nothing since", () => {
     const out = decisions([said("u1", "2026-12-10T09:00:00Z", "fix it"), offer("d1", "2026-12-10T10:00:00Z")]);
     expect(out.get("d1")).toEqual({ state: "open" });
-    // Only turns with choices are in it.
+    // Only turns that tell a stimulus are in it.
     expect([...out.keys()]).toEqual(["d1"]);
+  });
+
+  it("follows a turn that asks in words, or only reports, the same way (decision D146)", () => {
+    const turns = [asked("q1", "2026-12-10T10:00:00Z"), update("x", "2026-12-10T10:05:00Z")];
+    expect(decisions(turns).get("q1")).toEqual({ state: "open" });
+    expect(decisions(turns).get("x")).toEqual({ state: "open" });
+    const after = decisions([...turns, said("u2", "2026-12-10T10:06:00Z", "Yes, go ahead.")]);
+    expect(after.get("q1")).toEqual({ state: "answered", picked: null });
+    expect(after.get("x")).toEqual({ state: "answered", picked: null });
+    // A message on its way answers it before the record has it.
+    expect(decisions(turns, [{ text: "ok", sentAt: "2026-12-10T10:05:30Z" }]).get("q1")).toEqual({ state: "answered", picked: null });
+  });
+
+  it("gives each standing as the same object every time, so a turn drawn from it is not drawn again", () => {
+    const turns = [offer("d1", "2026-12-10T10:00:00Z"), said("u2", "2026-12-10T10:01:00Z", "Keep nypi/fix for now."), offer("d2", "2026-12-10T10:02:00Z"), asked("q3", "2026-12-10T10:03:00Z")];
+    const [once, again] = [decisions(turns), decisions(turns)];
+    for (const id of ["d1", "d2", "q3"]) expect(once.get(id)).toBe(again.get(id));
+    expect(once.get("d1")).toEqual({ state: "answered", picked: 1 });
   });
 
   it("stays open past another of Lucia's updates", () => {

@@ -56,4 +56,12 @@ describe("the top bar's pulse", () => {
   it("counts what waits for the user", () => {
     expect(pulseOf(now({ inbox: 3 }), null).needs).toBe(3);
   });
+
+  it("leaves out at once what the page knows is settled (decision D146)", () => {
+    // A decision answered or an item dismissed here, before the board's next snapshot.
+    expect(pulseOf(now({ inbox: 3 }), null, new Set(["k1"])).needs).toBe(2);
+    expect(pulseOf(now({ inbox: 1 }), null, new Set(["k0"])).needs).toBe(0);
+    // A key the inbox does not hold takes nothing off.
+    expect(pulseOf(now({ inbox: 2 }), null, new Set(["gone"])).needs).toBe(2);
+  });
 });

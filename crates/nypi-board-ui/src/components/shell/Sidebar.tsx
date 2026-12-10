@@ -8,6 +8,7 @@ import { NavLink, useLocation } from "react-router-dom";
 import { useBoard } from "@/store";
 import { inApp } from "@/lib/media";
 import { ConnState } from "./ConnState";
+import { useNeeds } from "./pulse";
 
 function Item({ to, icon, label, badge, pulse, match }: { to: string; icon: ReactNode; label: string; badge?: number; pulse?: boolean; match?: string[] }) {
   const location = useLocation();
@@ -27,7 +28,7 @@ function Item({ to, icon, label, badge, pulse, match }: { to: string; icon: Reac
       <span className="flex-1">{label}</span>
       {pulse && <span className="dot breathe bg-worker text-worker" aria-label="运行中" />}
       {badge ? (
-        <span className="num grid h-[18px] min-w-[18px] place-items-center rounded-full px-1.5 text-2xs font-semibold on-fill" style={{ background: "rgb(var(--spark-fill))" }}>
+        <span className="num grid h-[18px] min-w-[18px] place-items-center rounded-full bg-spark-fill px-1.5 text-2xs font-semibold on-fill" aria-label={`待你处理 ${badge}`}>
           {badge}
         </span>
       ) : null}
@@ -36,7 +37,7 @@ function Item({ to, icon, label, badge, pulse, match }: { to: string; icon: Reac
 }
 
 export function Sidebar() {
-  const needs = useBoard((s) => s.now?.inbox.length ?? 0);
+  const needs = useNeeds();
   const running = useBoard((s) => !!s.now?.processes.some((p) => p.task && p.step.kind !== "idle"));
   return (
     <aside className="flex w-[218px] shrink-0 flex-col px-3 pb-3" style={{ paddingTop: inApp ? "var(--titlebar-h)" : undefined }}>

@@ -23,8 +23,6 @@ pub struct BrainSummary {
     pub reflections_updated: Option<String>,
     /// Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`).
     pub dmn_today: u32,
-    /// The most reviews the clocks start in a day: a limit in code, not a setting (decision D145).
-    pub dmn_budget: Option<u32>,
     pub assets: u32,
     pub outbox_pending: u32,
     pub outbox_sent: u32,
@@ -120,16 +118,15 @@ pub struct ReflectionItem {
 }
 
 /// `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: whether it
-/// is on, today's reviews against the day's limit, and the passes, newest first. The address and
-/// these names are the log's (`dmn/passes.jsonl`), which holds the older engines' passes too.
+/// is on, today's reviews (a count, set against no limit: decision D146), and the passes, newest
+/// first. The address and these names are the log's (`dmn/passes.jsonl`), which holds the older
+/// engines' passes too.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DmnView {
     /// `globalReview.enabled`.
     pub enabled: bool,
-    /// The most reviews the clocks start in a day: a limit in code, not a setting.
-    pub budget_per_day: Option<u32>,
     /// Passes since local midnight, of every kind and those asked for by hand among them.
     pub used_today: u32,
     pub cost_today: f64,
@@ -141,8 +138,9 @@ pub struct DmnView {
 #[serde(rename_all = "camelCase", default)]
 pub struct DmnPass {
     pub at: String,
-    /// `quiet` (ten minutes after work stopped), `periodic` (the hourly look), `manual` (asked
-    /// for), or what an older line says: `idle`, `interval`, `goalReview`, `autopilot`.
+    /// `quiet` (ten minutes on, while nothing ran), `periodic` (the hourly look while tasks
+    /// ran), `manual` (asked for), or what an older line says: `idle`, `interval`, `goalReview`,
+    /// `autopilot`.
     pub why: String,
     /// `nothing`, `note` (it acted), or `failed`.
     pub outcome: String,

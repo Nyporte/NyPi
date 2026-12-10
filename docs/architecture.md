@@ -564,6 +564,12 @@ status is derived from the stop reason and marked `synthesized`, with no extra m
 `enforceStatusLine` on (off by default) does such a reply get one fixed nudge (`STATUS_NUDGE`) and a synthesized Done
 raise a warning. A run that ended in an error, abort, or the token limit is derived the same way. The worker is asked
 for a status line when it is Blocked, Failed, or Continuing; `Done:` is welcome on multi-step work and never forced.
+`Blocked` is only for what the user alone can do (`worker-rules.md`, decision D146): spending money, credentials or
+two-factor codes, proving identity, an action that cannot be undone, or a choice that is truly theirs. Local trouble
+that can be undone or worked around is not that (uncommitted changes in the user's checkout, a refactor under way that
+makes the task out of date, a stale temporary worktree or branch, an ordinary tool or build error): the worker works
+around an error by another approach, and when its task no longer applies it removes a temporary worktree or branch it
+made itself that holds no changes and reports what it found as `Done`, with the facts, for its principal to decide.
 
 **Continuing needs a way back** (decision D59). A run that ends `Continuing` is over unless something brings the agent
 back, so the status stands only when the run set a schedule that is still active; its task then goes to `Waiting` in
@@ -1133,14 +1139,27 @@ way; everything below holds for both.
   sent back, or cancelled; a store changed (any store call but the reading ones, `introspect::reads_only`); chat told;
   or `conclude_activation { disposition: already_handled | waiting_on_running_task | noted_only, reason }`. A user's
   signal, a review, material, or a schedule's prompt that ends with none of these is told once (`[NyPi harness] You
-  ended this activation without ...`, logged as `nudged`); a review is not (`NOTHING` is its answer).
+  ended this activation without ...`, logged as `nudged`); a Global Duty Review is not (`NOTHING` is its answer,
+  §4.2.6).
   `principal.enforceDisposition` is `auto` (real models only), `always`, or `off`.
 - **Reviews.** A settled task the Principal started is its `P1` activation with the review note (§4.2.4). It accepts by
   having chat tell the user (`task_reviewed` with `said: true`), lets the report stand (`said: false`, the report
   shown as written), or sends it back with `continue_task`; after `tasks.maxReviewRounds` (2) the report goes out as
-  it is, with candour about what stays open. A report `Blocked` at a boundary only the user may cross (a payment, a
-  credential, an irreversible send) is accepted as such. `chat.review` is `auto` (reviews unless the chat model is a
-  scripted test model), `always`, or `off` (reports shown verbatim).
+  it is, with candour about what stays open. `chat.review` is `auto` (reviews unless the chat model is a scripted
+  test model), `always`, or `off` (reports shown verbatim).
+- **A worker's question is the Principal's to decide** (decision D146; `principal.md`'s working method 10,
+  `principal-review-task`, `principal-review-verdict`, `principal-review-batch`). A report that ends `Blocked`, or
+  tells of a conflict, a question, or a task that no longer applies, is a claim to check and never a message to pass
+  on. The Principal asks first whether it truly needs the user, and only two things do: the four that are theirs
+  alone (spending money; credentials or two-factor codes; proving identity; an outside action that cannot be undone,
+  or overwriting their own files), and a choice of personal preference with real stakes that cannot be tried in a
+  draft first. Then it finishes everything up to that point and has chat ask once, with the options and its
+  recommendation. Everything else it decides at once and the user is not asked, with no `stimulate_chat` question and
+  no `choices`: a task that the user's own uncommitted work or a refactor under way made out of date is put off or
+  dropped (a note in the plan, `conclude_activation` with the reason); a temporary worktree or branch of Lucia's own
+  that holds no changes is removed; an ordinary engineering choice is made; an error is worked around another way
+  (`continue_task`). This is what the prompts say and `prompt_book`'s tests hold them to; no counter or filter in
+  code judges a report (decision D78).
 - **Delivered without a review** (decision D105). With `review_policy: "direct"`, a task that settles Done is released,
   its `report.md` (else its answer) scrubbed and cut at 6,000 characters, and handed to chat as a `result` stimulus at
   once, with `Reviewed { accepted, said }` and a `taskDelivered` line in the decision journal, and no activation; one
@@ -1166,11 +1185,12 @@ way; everything below holds for both.
   that fails is never taken as accepted: the task stays in the pool and the same settlement is reviewed again after a
   short hold (`review_attempts`); when that fails too, the task is released and chat gets an update with the task's
   status, the start of its reply, and the error, so the user is told either way.
-- **Working method** (decision D89). Beside its nine rules, `principal.md` has a `<working_method>`: check before
+- **Working method** (decision D89). Beside its rules, `principal.md` has a `<working_method>`: check before
   asking (two or three readings checked with quick read-only tasks in parallel, then one word with a recommendation);
   inspect an unfamiliar system before planning changes; run independent work in parallel; pass known notes,
   playbooks, entities, and `cred://` handles into briefs; move freely on reversible work and stop before what is the
-  user's alone; work around ordinary snags; write lessons down.
+  user's alone; work around ordinary snags; write lessons down; and decide what is the Principal's to decide, never
+  handing a worker's question to the user unexamined (decision D146, above).
 - **Logs** (all through the secret store's `LiveScrubber`, §4.4). `principal/activations/<id>.jsonl`: the story
   (`created`, `started`, `briefed`, `assistantTurn` with thinking and tool calls, `toolResult`, `joined`,
   `suspended` with its step count and journal number, `resumed` with the delta, `nudged`, `stimulatedChat`,
@@ -1389,31 +1409,46 @@ user's messages.
 
 #### 4.2.6 The Global Duty Review
 
-A Global Duty Review (decision D145; `global_review.rs`, `dmn.rs`) is the Principal's `P2` activation in which Lucia
-looks over her duties as the user's chief of staff and acts on what is not in order. It is the one thing that wakes
+A Global Duty Review (decisions D145, D146; `global_review.rs`, `dmn.rs`) is the Principal's `P2` activation in which
+Lucia goes down her duties as the user's chief of staff and acts on what she finds. It is the one thing that wakes
 the Principal for work nobody asked for just now: there are no idle passes, timed goal reviews, or Autopilot beside
 it, and one switch, `globalReview.enabled`, on unless the user turned it off.
 
-- **Five duties, in this order** (`principal.md`, `principal-idle`, `idle`): the tasks at work (`task_status`; one
-  that hangs on a command is steered with `interrupt_current_tool`, one off course steered back or cancelled early);
-  what was promised and what finished work left open (principles B1, B6); the goals, advanced draft-first (§4.6);
-  the vault's inbox, playbooks, and entity pages (principle A8); and quiet: the user is told, through
-  `stimulate_chat` with `choices`, only of a checked result or draft, a real risk, or a question that is theirs
-  alone, never that a review took place. A review that finds every duty in order answers `NOTHING`.
+- **Five duties, in this order** (`principal.md`'s rule 8, `principal-idle`, `idle`). The user never stops having
+  goals to move, so a review never ends because a list ran out: what is not in order is acted on, and where a duty is
+  in order the review goes on to the next and does more there (principles B1, B4, B6). (1) The tasks at work
+  (`task_status`; one that hangs on a command is steered with `interrupt_current_tool`, one off course steered back
+  or cancelled early). (2) Commitments and chains: what was promised and not done, and what finished work left open,
+  read from the recent decisions, tasks, and memories, with `plan.md` and `goals.md` brought back in line. (3) The
+  goals, advanced draft-first (§4.6); a milestone whose decision already waits on the user is not asked about again,
+  and the review takes another milestone, another goal, or the next duty instead. (4) Deeper work, when the listed
+  `[ ]` items are done or wait on the user: from the user's open goals, `<portrait>`, the codebases and the research
+  or preparation workspaces they are active in, and the vault, the reversible piece of work that would help them
+  most, started as a draft like any other (a close audit of performance, structure, or edge cases with the fixes
+  tested on a patch branch; harder practice for what they are preparing for; a hard-won way of working written into
+  `20-playbooks/` and lasting facts into `30-entities/`; a draft proposal, backed by evidence, for the next stage of
+  what they work toward), something new each time, with the vault's inbox filed too (principle A8). (5) Quiet: the
+  work goes on in the background without check-ins, and the user is told, through `stimulate_chat`, only of a
+  verified result or a finished draft, a real risk, or something that is theirs alone (§4.2.3), never that a review
+  took place. A review answers `NOTHING` only in the rare case where the tasks already running are the most valuable
+  work there is, as many as can run at once, and every duty is truly on course; a goal that waits on the user, or a
+  plan with no open `[ ]` item, is not that case and sends it on to the fourth duty. That is the prompts' rule: no
+  code counts reviews that did nothing or turns one away (decision D78).
 - **Two clocks** (`global_review::Clocks`), kept by the Principal's runner and given every instant they use, so they
   are tested without waiting. They count the time the process was awake (`tokio::time::Instant`), so a laptop's sleep
-  is not quiet time (decision D143). *Quiet*: ten minutes after the pool's last task stopped, and no sooner than ten
-  minutes after the last review and after the process started, so a hub that has just started never reviews at once.
-  *Periodic*: an hour after the last review, or after the start when there was none, whatever is working, so a task
-  that runs for hours or hangs is looked at while it does. A review that did nothing, or failed, puts the quiet clock
-  to rest, so the same `NOTHING` is not found every ten minutes: only the hourly clock runs until something happens
-  (a task starts or ends, anything else wakes the Principal, or `goals.md`, `chat/turns.jsonl`, or the vault's
-  `00-inbox/` changes, looked at every 30 s for what another process wrote), and the next review comes ten minutes
-  after that. A review that acted is followed ten minutes after work is quiet again, so what it started is looked at
-  once it has stopped.
-- **One at a time, last in line.** The runner asks the clocks only while nothing waits and nothing runs, so a review
-  never stands before a `P0` or a `P1`, and the user's signal suspends one that runs as it does any `P2`. A second
-  review while one runs or waits is let go unrun. A hub on its way to another machine starts none (§4.9).
+  is not quiet time (decision D143). Each runs in its own state of the pool, which the runner tells them of whenever
+  it asks (`TaskPool::running`). *Quiet*, while no task runs: ten minutes after the pool's last task stopped, after
+  the last review ended, and after the process started, whichever is latest, so a hub that has just started never
+  reviews at once, and while nothing runs a review comes every ten minutes. *Periodic*, while a task runs: an hour
+  after the last review ended, or after the start when there was none, so a task that runs for hours or hangs is
+  looked at while it does. The clocks are not told what a review did (decision D146): one that answered `NOTHING`, or
+  failed, is followed like any other, ten minutes on while nothing runs, and never at the hour for that.
+- **Nothing else holds a review back** (decision D146). There is no day's limit on reviews or tokens and no rest
+  after a quiet one: what paces reviews is the two clocks, one review at a time, and whatever wakes the Principal
+  going first. The day's reviews and what they spent are counted and shown, as a record only.
+- **One at a time, last in line.** The runner asks the clocks only while none of its activations waits or runs, so a
+  review never stands before a `P0` or a `P1`, and the user's signal suspends one that runs as it does any `P2`. A
+  second review while one runs or waits is let go unrun. A hub on its way to another machine starts none (§4.9).
 - **One Principal of a home reviews.** A terminal's own session beside the hub has a Principal too (§4.7), over the
   same goals, vault, and pass log. So the runner takes the home's round lock `run/review.lock` (decision D83) when it
   first asks the clocks, and keeps it for its life. A Principal that finds it taken starts no review by the clocks,
@@ -1427,9 +1462,6 @@ it, and one switch, `globalReview.enabled`, on unless the user turned it off.
   file still reads (`config::fold_review`): `globalReview.enabled` stands where it is written; else an older engine
   that was on (`dmn.enabled`, `autopilot.enabled`, `goals.reviewEveryHours` above 0) means on; else an older engine
   explicitly off means off; else on. `dmn.model` is read as `globalReview.model`.
-- **A day's limit, in code**: at most 72 reviews and 3,000,000 tokens a local day (`MAX_PASSES_PER_DAY`,
-  `MAX_TOKENS_PER_DAY`), counted from the pass log; past it the clocks rest until the next day. They are not
-  settings: a review that keeps finding something to do every ten minutes around the clock has gone wrong.
 - **What a review opens with** (`dmn::review_digest`). The vault's upkeep is done first (decision D81,
   `dmn::consolidate`): a workspace under `10-workspaces/` moves to `90-archive/YYYY-MM/` once every ledger task that
   names it has been settled for `vault.archiveAfterDays` (7); one whose task is open or waits on the user, and one no
@@ -1439,18 +1471,18 @@ it, and one switch, `globalReview.enabled`, on unless the user turned it off.
 - **What it leaves**: one line in `~/.nypi/dmn/passes.jsonl` (`PassKind::GlobalReview`; why it ran, `quiet`,
   `periodic`, or `manual`; what came of it, `nothing`, `note` when it started or steered a task, changed a store, or
   had chat tell the user, or `failed`; its tokens and cost; the activation it was), beside its activation's story
-  and its decision. Lines the three older engines wrote still read, with their tokens and cost, and count against the
-  day. Nothing is posted from a review: what the user should hear, the Principal has chat say.
+  and its decision. Lines the three older engines wrote still read, with their tokens and cost, and are counted in
+  the day's totals. Nothing is posted from a review: what the user should hear, the Principal has chat say.
 - **By hand.** `nypi dmn run` asks for a review now, and `nypi goals review` for one that takes the goals first (the
   `goal-review` prompt follows the digest). With chat in front the command hands it to the hub's Principal
   (`link::ask_review`): which prompt that is not the user's words is the Principal's, and the trigger it wakes with,
   are the Principal's own policy (`principal::handed`, decision D128), and a review asked for is the same `P2`
-  activation, why `manual`, never held back by the day's limit; the hub's shell only hands the prompt over, parsed
-  whole (`Sourced`), and refuses a second one while one runs or waits. Where no Principal is (no hub, no chat model,
-  or `--standalone`) the review runs in the command's own process as a task on `globalReview.model` (`idle`, with
-  the digest), is recorded the same way, and its two-to-four-line note, when it has one, goes out through the
-  notification channels. `nypi dmn` shows the switch, the clocks, today's reviews against the limit, and the last
-  passes. Without chat in front nothing starts a review by itself: the clocks are the Principal's (§4.2.7).
+  activation, why `manual`; the hub's shell only hands the prompt over, parsed whole (`Sourced`), and refuses a
+  second one while one runs or waits. Where no Principal is (no hub, no chat model, or `--standalone`) the review
+  runs in the command's own process as a task on `globalReview.model` (`idle`, with the digest), is recorded the
+  same way, and its two-to-four-line note, when it has one, goes out through the notification channels. `nypi dmn`
+  shows the switch, the clocks, today's count of reviews and tokens, and the last passes. Without chat in front
+  nothing starts a review by itself: the clocks are the Principal's (§4.2.7).
 
 #### 4.2.7 Without a chat model
 
@@ -1851,7 +1883,10 @@ with optional ` · next: … · due: YYYY-MM-DD · dir: … · vault: 10-project
 - The goals are advanced, unasked, by the Global Duty Review (§4.2.6, decision D145), whose third duty they are;
   nothing reviews them on a timer of its own. `nypi goals review` asks for a review now that takes the goals first:
   the `goal-review` prompt follows the review's digest (deadlines first, then the goal untouched longest; one
-  milestone advanced as a finished, checked draft).
+  milestone advanced as a finished, checked draft). A milestone whose decision already waits on the user is not asked
+  about again, and its goal is not left alone for that (decision D146): the review takes another milestone of it, or
+  the deeper work that would put the user ahead on it (a harder check, a tested patch branch, a draft for its next
+  stage).
 
 **Campaigns** (decision D85, `campaign.rs`). A goal may name its project folder, ` · vault: 10-projects/<slug>` (the
 `goals` tool takes only one folder under `10-projects/` that `Vault::resolve` accepts). Its `plan.md` is the campaign:
@@ -1873,10 +1908,11 @@ a milestone only by leaving something finished and checked, never by another rea
 they say yes. In a git repository that is a branch of its own (`nypi/<short-name>`) in a separate git worktree beside
 the user's checkout, with the full build, lint, and tests run there, never the checked-out branch, the working tree,
 or `main`, and never a push or a merge; elsewhere, a draft beside the original (`<name>.draft.<ext>`, or `drafts/`).
-The finished draft is reported with `choices` (merge it, keep it, drop it). What has not changed since its last check
-(no new commits or files) and a decision already waiting on the user are left alone. `worker-rules` says the same
-from the worker's side: no push, merge, or switch of the user's branch unless the brief asks, and a change reported
-done only with the checks that prove it.
+The finished draft is reported with `choices` (merge it, keep it, drop it). Work already done is not done again while
+nothing has changed since (no new commits or files), and a decision already waiting on the user is not asked about
+again; neither ends a review, which goes on to another milestone, another goal, or its fourth duty (decision D146).
+`worker-rules` says the same from the worker's side: no push, merge, or switch of the user's branch unless the brief
+asks, and a change reported done only with the checks that prove it.
 
 **A goal's place on disk** (decision D144). The board's `GoalCard.spot` is the goal's project folder as a chat turn's
 focus reads (`folder`, or `folder on device`): the `dir:` the goal names, else where the newest task that served it
@@ -2237,8 +2273,9 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   fingerprint || TLS exporter value)` (RFC 5705, label `nypi join`); the machine prints it and waits. The hub records a
   join request in `devices/requests.json` (id, kind, name, system, address, code, expiry) and asks the user wherever
   approvals go: a `join_request` record to every attached interface, a notice through the outbox (and so Telegram),
-  and an inbox card on the board. The first answer counts: `/admit <code> [exec-only]` or `/refuse <code>` in any
-  conversation or Telegram, `nypi devices admit|refuse` on the hub, the board's buttons. Admitted, the hub records the
+  and an inbox item on the board, drawn in the conversation (§4.10). The first answer counts: `/admit <code>
+  [exec-only]` or `/refuse <code>` in any conversation or Telegram, `nypi devices admit|refuse` on the hub, the
+  board's buttons. Admitted, the hub records the
   peer and answers `Welcome { name, trust, epoch, direct }`; the machine writes its instance. A machine in the middle
   that swaps a key makes the two codes differ. Requests last ten minutes; an answered one stays until its machine
   takes the answer or it expires (decision D131); at most three unanswered ones wait, ten a day come from one
@@ -2461,8 +2498,9 @@ the hub's heartbeat it reads itself.
   Portrait), in one sans-serif family (Inter beside the system's CJK sans) with every other word in concise
   Chinese (decision D138); the Global Duty Review is 全局履职复盘 there (decision D145). A *Plane Pulse Strip* runs along the top, quiet while nothing happens: a capsule appears
   only for the Principal while it works or holds work, the Workers while they run, and what waits for the user (the
-  day's spend is on Health), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): what needs
-  the user, the conversation streaming (a lookup's answer as a second bubble right under the reply that promised it,
+  day's spend is on Health), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): the
+  conversation streaming, with everything that waits on the user in it, each thing once (decision D146, below; a
+  lookup's answer as a second bubble right under the reply that promised it,
   decision D114), beneath each reply the things it can open (decision D114: chips for a task's Report and Evidence,
   a vault note, an artifact, and the lookups it made, drawn by `planes::attachments` from what the planes keep and
   opened in the inspector drawer), and under each turn that looked something up or signalled the Principal its causal
@@ -2548,9 +2586,38 @@ the hub's heartbeat it reads itself.
   objects, and the waterfall's tooltip follows the mouse without drawing the rows again. A flight the page follows is
   never set back by a snapshot that names it in brief; a whole one (the chat view's) fills in a brief the page holds
   (`lib/flight.ts`, `isFresher`). A draft passed on as `typing` is cut to 2,000 characters and passed at most once in
-  250 ms. A task in Needs You can be answered (Answer
-  puts its name and id in the message box, for the conversation) or dismissed through `acknowledge`; its key carries
-  when it blocked (`blocked:<id>@<since>`), so a task that asks again shows again.
+  250 ms.
+- **What waits on the user, once** (decision D146, `records::inbox`, `nypi-board-proto`'s `inbox.rs`). The home
+  screen's inbox (`Now.inbox`) is the one list and the one count of it: the capsule in the top bar, the badge on the
+  sidebar's and the phone's 实时, and NyPi.app's menu-bar item all read its length. It holds the approvals that
+  wait, the machines and browsers asking to join, the alerts not yet acknowledged, and, where chat is in front, what
+  Lucia asked in the conversation that nobody answered (`InboxItem::Decision`, key `decision:<turn_id>`): a
+  `principalStimulus` turn of `chat/turns.jsonl` that was told, with `choices` or a question in words (`ask_user`),
+  among the turns the page is sent (the newest `planes::CHAT_TURNS`), carrying the turn's id, the headline, the
+  question, the choices' labels, and when it was asked. A decision leaves the inbox once any later turn holds the
+  user's words or files (`records::open_decisions`: whatever they say next answers every one before it, the rule
+  `lib/decisions.ts` draws by), or once `decision:<turn_id>` is acknowledged. With chat in front a task that ends
+  asking the user, stalls, or lost its process is not in the inbox: its note is the worker's raw words, and what
+  becomes of it is the Principal's to decide or to ask as a decision (§4.2.3). `InboxItem::Blocked` and `Stuck` are
+  listed only where no chat model is set (§4.2.7), where there is no Principal to ask or to hear an answer; a blocked
+  task's key carries when it blocked (`blocked:<id>@<since>`), so one that asks again shows again.
+- **One conversation, nothing drawn twice** (decision D146, `views/live/`, `lib/needs.ts`). The Live view has no box
+  of its own for what waits. A decision is the bubble of the turn that asked it and no copy: while it is in the inbox
+  the bubble's header carries a `待你处理` mark (the capsule's orange dot) and a quiet `忽略` (`acknowledge` on its
+  key), with its decision cards beneath its words. Everything else is an entity of Lucia's at the conversation's
+  tail, in the bubbles' shape (`views/live/Waiting.tsx`): her name, a pill for its kind (`权限`, `设备加入`, `提醒`,
+  and without chat `任务在问你` and `任务停滞`), the same mark, and its controls in place (允许 and 拒绝; 作为我的电脑接纳,
+  仅执行任务, and 拒绝 under the six digits; 忽略 for an alert; for a task 回答 (告诉 Lucia for one that stalled),
+  which puts its name and id in the message box, and 忽略). They stand alerts first (several as one entity with a row each), then tasks, then
+  approvals and join requests nearest the message box, since a paused tool call or a person at another screen waits
+  on those. Every entity has an id of its own (`needAnchor`: a decision's is its turn's, `turn-<id>`; any other
+  `need-<key>`), so `/?turn=`, `/?approval=`, and `/?join=` lead the reader to that entity, gliding to it and
+  lighting it for a moment, and the capsule (and, while it has a badge, the phone's 实时 tab) goes to `/` from any
+  view and leads to the next open one, top to bottom and round again (`nextNeed`). What the page knows is settled
+  goes at once, in place, ahead of the board's next snapshot (`settledNeeds`, kept in the store for the badges): an
+  item dismissed here, and a decision answered by a choice, by a message on its way, or by a turn the stream
+  brought. The page never works out what waits, only where it is drawn. Health's Devices keeps its own card for a
+  machine asking to join (`components/needs/Needs.tsx`, the same card), and nothing here writes a `style` attribute.
 - **Causal traces** (decisions D107, D121, `traces.rs`). `/api/traces` and `/api/trace/:id` follow one piece of
   work across the planes as the read model's causal graph has it (§4.12), with no store of their own; the board only
   draws it as spans, and stitches nothing itself. A `direct` task's answer (decision D105) hangs under its worker
@@ -2572,7 +2639,7 @@ the hub's heartbeat it reads itself.
   it asks. Tool spans name a call by its telling argument whatever the agent calls it (`CommandLine`, `AbsolutePath`).
 - **Brain, schedules, and economics** (decision D107, `brain.rs`, `telemetry.rs`). `/api/brain/*` reads
   Memory (a sensitive memory without its text), the Portrait with the user's quotes, the Self prompt and Reflections,
-  the Global Duty Review's passes of every kind against the day's limit (each linked to its trace by the activation it names), Assets with secrets as `cred://` handles only (the secret store is never
+  the Global Duty Review's passes of every kind with the day's count of them and what they cost (a record: nothing limits it, decision D146; each linked to its trace by the activation it names), Assets with secrets as `cred://` handles only (the secret store is never
   opened), the Outbox, and Specialists; `/api/schedules` every schedule with its next time and the trace it last
   started. `/api/telemetry` adds up the workers' audit logs, chat's turns, the decision journal, and the ledger by
   day, plane, model, and tool (calls, cost, the token split and cache hit rate, latency, errors and timeouts,
@@ -2632,7 +2699,9 @@ the hub's heartbeat it reads itself.
   pencil beside each that puts the reply in the composer, after a draft already there, to be changed first. Once the
   user said anything after the reply (a recorded turn, or a message sent since it arrived and not yet recorded), the
   choices settle into one quiet line, the choice the answer's words were marked (`lib/decisions.ts`), each still
-  able to fill the composer, so old decisions do not call for a click as the reader scrolls back.
+  able to fill the composer, so old decisions do not call for a click as the reader scrolls back. That same moment
+  takes the turn's `待你处理` mark off and one from every badge (decision D146): `decisions` covers every turn with a
+  stimulus, with choices or with a question in words alone.
 - **The place, kept** (decision D144, `lib/stickyPlace.ts`). The composer's place (device and folder) is kept in
   `localStorage` when the user changes it, beside the tab's draft in `sessionStorage`: a tab's own draft wins inside
   it, and a tab opened afresh (or NyPi.app started again) takes the place last chosen anywhere instead of `不限位置`; a
@@ -2665,14 +2734,16 @@ the hub's heartbeat it reads itself.
   The page has both on the Planning card, whose model is called the fallback model while an agent runs.
 - **The Global Duty Review's switch** (decision D145). `globalReview` on `/api/settings` (`GlobalReviewSetting`) holds
   the one thing there is to set, `enabled`, and beside it what is only read: what comes of the switch as things are
-  (`standing`: `off`, `running`, `noPrincipal` when no chat model is set, `capped` when the day's limit is reached),
-  the two clocks in minutes as `nypi-core` has them, today's reviews, and when the last one ended and what came of
+  (`standing`: `off`, `running`, or `noPrincipal` when no chat model is set),
+  the two clocks in minutes as `nypi-core` has them, today's count of reviews (a count only: there is no day's limit
+  to stand against, decision D146), and when the last one ended and what came of
   it. `setGlobalReview { enabled }` is the one action: it writes `globalReview.enabled` into the user's own
   `settings.json`, leaves whatever an older file says under `dmn`, `autopilot`, and `goals` as it is (the explicit
   switch stands over it), and wakes the Principal's runner in the same process, so the switch is followed at once
   with no restart. The page draws one card with a two-state control (关闭, 开启) that saves as it is pressed, the
-  rule of the two clocks in a sentence, and one line of standing; there is no number to set, and the three cards
-  and thirteen numbers of the engines it replaced are gone.
+  rule of the two clocks in a sentence (every ten minutes while no task runs, every hour while tasks run), and one
+  line of standing; there is no number to set, and the three cards and thirteen numbers of the engines it replaced
+  are gone.
 - **Scrubbed.** Every answer of the API and event of the stream goes through `Board::scrub` (the home's
   `LiveScrubber`); a new endpoint must too. It scrubs the value before it becomes JSON text (`scrub_json`, decision
   D125), so a secret holding a newline, a quote, or a backslash is caught; `Board::scrub_text` is for the entry's
@@ -2724,7 +2795,9 @@ the hub's heartbeat it reads itself.
   `src/api/golden.ts` (`satisfies` the generated types) makes `tsc` check it; vitest runs it through the page's own
   code; and `scripts/check-macos-contract.sh` runs NyPi.app's Foundation-only reading and writing
   (`apps/macos/BoardWire.swift`) against it. An inbox item carries its key (`key`, from `InboxItem::key`, read back
-  without it), so the page acknowledges and NyPi.app notifies by the one key; an alert names its record `record`. The
+  without it), so the page acknowledges and NyPi.app notifies by the one key; an alert names its record `record`.
+  NyPi.app's menu-bar count is the inbox's length too (decision D146), and it posts no banner for a decision: the
+  turn that asked it is one of Lucia's own replies, which has its banner already. The
   policy allows only the page's own scripts, styles, and fonts (`font-src 'self'`), so nothing it uses may inject a
   `<style>` element or evaluate code.
 
@@ -2991,3 +3064,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D143 | A laptop's sleep is not a hang (§4.5, §4.7). *Two clocks*: `nypi_core::awake::AwakeClock` reads the wall clock and the monotonic one together at each look; what the wall clock ran ahead of the monotonic one (more than 5 s) is a sleep, remembered as a gap placed last in its span (so something written inside it is never taken for older than it is), and a wall clock set back is a jump with no gap. *The supervisor*: every round looks; `Health::Hung` carries the beat; a running hub seen with a stale beat is killed only after another 60 s of awake time (`HUNG_CONFIRM`) with the same pid and beat and no jump between, a jump starting it again; a hub whose process is gone is started at once under the old startup-grace and crash rules; the fallback rounds run only while no hub answers (none, gone, or confirmed hung, `answering`), never on the round that sees a wake or while a hang is confirmed; a round that sees a wake gives no verdict on a pending update. *The hub*: its beat loop looks every 5 s (`MissedTickBehavior::Skip`) and beats every 15 s of awake time and at once on a jump. *The watchdog*: a running task's silence is its awake time since its heartbeat, and none is found stalled within 90 s of a wake (`WAKE_GRACE`); interrupted tasks are judged by the wall clock as before; the hub's loop and the supervisor keep a clock each, a one-off round has none. *Alerts*: a watchdog alert names a task by `TaskRecord::title`, at most 160 characters, cut at a character | On a Mac running NyPi around the clock, the supervisor killed a healthy hub 22 times in 18 hours, 1 to 12 s after each wake: `Instant` and every Tokio timer stop while macOS sleeps (`CLOCK_UPTIME_RAW`) while `Utc::now()` jumps, so the supervisor's round (every 30 s) often came before the hub's next beat (every 15 s) and read a 90-second-old beat on a live pid as a hang on its first look. Each kill interrupted every task, and the restarts used up their five attempts until they failed. The watchdog's wall-clock silence marked live tasks stalled after a wake the same way, and its alerts quoted a coding agent's preamble (`Goal: You are carrying out a task…`) where the task's title was recorded. Principles B6, A2, A3 | Reading the system's sleep and wake notifications (`IORegisterForSystemPower`, logind's `PrepareForSleep`): platform code in a process with no UI, and a wake is still seen only after it; `CLOCK_MONOTONIC_RAW`/`mach_continuous_time` for the beat: the beat is read by other processes as a wall-clock time, and a clock that counts sleep would hide nothing; a longer stale time alone: a sleep of any length still outruns it, and a real hang would wait longer; skipping only the first round after a wake without a confirmation window: a hub that hangs while awake would still be killed on one look; keeping the wall clock for the watchdog with a wake grace alone: after any sleep longer than `stallSeconds`, a task would be found stalled at the end of the grace however little of the time it was silent awake. Revisit when the hub's beat is read from another machine |
 | D144 | Exact runtimes, the fast lane, draft-first work, and decisions the user picks with one click (§4.2, §4.6, §4.10), Stages 1 and 2. *What runs on what*: `runtime::RunsOn` is set per run (`provider/model, thinking <level>`, or `agy/<model>` once the ACP session names it) and read by the worker's handle and the task pool, so `TaskPool::describe`, chat's `<runtime_status>`, `inspect_task`, and `inspect_system` name it, and `PrincipalStatus::runs_on` says what the Principal runs on now (from the fallback's standing, never saved). *Fast lane*: a request the user makes now that one worker run can do and check is one `direct` task with `workspace: false` and `done: true`, `done_when` holding the check for a change; only a lookup with no `done_when` is held to `LEAN_THINKING`. *Draft-first*: unasked work leaves a finished, checked draft (a `nypi/<short-name>` branch in a separate git worktree, or a sibling draft file), never touching the user's branch or files and never pushing or merging, and does not audit again what has not changed. *Choices*: `stimulate_chat` takes two to four `{ label, reply, description?, recommended? }` (`DecisionChoice::from_args`), always told, carried on `Stimulus`, `chat/turns.jsonl`, and `StimulusView`; chat names each by its label and never points at a button, since the terminal and Telegram show only its words. *Board*: decision cards beneath the reply send a choice's `reply` through the composer's own send (`ComposerHandle::say`) or put it in the composer, and settle into a quiet line once the user said anything after; the composer's place is kept in `localStorage` (the tab's draft wins inside it) with a one-click `×`; the picker and an `@` menu offer goals' project folders (`GoalCard.spot`: the goal's `dir:`, else its newest task's project folder), tasks, and vault notes, `/api/vault` read only when one opens and kept a minute | Status named a worker or an agent where judging a run needs its model and level; quick requests paid for a workspace and a review they did not need; unasked passes ended in read-only audit notes rather than finished work, and asked the same question again; a decision with a few clear answers had to be answered by typing one; on the board, every new tab or start of NyPi.app put the place back to "anywhere", and naming a goal, task, or note meant copying it from another view. Principles A1, A2, A5, B1, B4 | A record of the pick of its own (a `decide` action): the user's words already are the record, and a second one could disagree with them; buttons in Telegram (inline keyboards): a channel's own UI, for later; a goal's folder kept in `goals.md` only (`dir:`): most goals were set without one, and the folder a task worked in is known; matching an `@` inside a word (CJK text without spaces): an address would open the menu. Revisit when Telegram or the terminal can show choices, or a goal has several folders |
 | D145 | One Global Duty Review in place of three engines (§4.2.6, §4.6, §4.7, §4.10). Idle passes (D37, D81, D85), timed goal reviews (D26, D128), and Autopilot each woke the Principal with the same `P2` `idle` activation, from three places (the hub's scheduler twice, the Principal's runner once), with three daily budgets and thirteen numbers on three Settings cards. (Autopilot and the hot reload of all three were decision D142, which was kept in code and usage.md and never had a row here: after the queue emptied and a cooldown passed, the runner started a budgeted pass, stopped by a count of passes that did nothing.) They are one engine now. `global_review.rs` holds the one switch (`globalReview.enabled`, on unless the user turned it off, in `USER_ONLY_SETTINGS`), two clocks that are given every instant they use and count awake time (*quiet*: ten minutes after the pool's last task stopped, after the last review, and after the start; *periodic*: an hour after the last review or the start, whatever is working), and the day's limit in code (72 reviews, 3,000,000 tokens). The Principal's runner is the one driver and asks the clocks only while nothing waits and nothing runs, so there is one review at a time and it is last in line. One Principal of a home runs the clocks: it holds the round lock `run/review.lock` for its life, so a terminal's own session beside the hub starts none and takes them over only once the hub's process is gone, as a start. A review that did nothing, or failed, rests the quiet clock until a task starts or ends, something else wakes the Principal, or `goals.md`, the chat turns, or the vault's inbox change. The review is a chief of staff's look at five duties in order (the tasks at work, commitments, the goals draft-first, the vault, quiet), said once across `principal.md`, `principal-idle`, `idle`, and `goal-review`. `nypi dmn run` and `nypi goals review` ask for the same review (the hub's Principal with chat in front, else a task in the command's own process), and a worker-only hub refuses one handed to it; the scheduler, the supervisor's rounds, and `nypi schedule tick` start none; a hub being moved starts none (`HandingOver::begin`); `nypi eval` turns it off in its isolated settings. An older settings file folds to the one switch (`fold_review`), every older line of `dmn/passes.jsonl` still reads and counts against the day, and a pass names the activation it was. The board has one `GlobalReviewSetting` and one action, `setGlobalReview { enabled }`, in place of three types and three actions, and the page one card with a two-state switch. Removed: `autopilot.rs`, `idle_pass.rs`, `GoalReviewSchedule`, `Order::IdlePass` and `Order::GoalReview`, quiet jobs, the shell's own idle bookkeeping, `dmn::due`, and every number under `dmn`, `goals`, and `autopilot` | Principles A1, B1, B4, and B6, and the user's own diagnosis: three mechanisms for one act meant three budgets that starved or doubled each other, thirteen numbers nobody could set with confidence, and three places to look when nothing happened. The gravest gap was in the rule itself: `dmn::due` refused to run while any task ran, so a task that worked for hours, or hung, was looked at by nobody exactly when a look was worth most; and with idle passes and timed reviews opt-in, a fresh install did none of it. Ten quiet minutes lets a finished task's own review settle and still follows while the work is fresh; an hour is the longest a run should go unlooked at. A review that found nothing would find it again every ten minutes, at a cost, so the quiet clock rests on what could change the answer. Clocks on awake time keep a night's sleep from reading as quiet (D143). The limits are code because a number the user must choose is a number the user must understand, and the switch is the user's alone because a project's file must not grant itself autonomy (D125) | Keeping the hub's scheduler as what starts a review (it cannot see the Principal's queue, so one-at-a-time needed a second handshake, the shell's idle map, which could wedge and had a timeout to unwedge it); a clock of its own for the goals (a third cadence for what is the third duty); intervals or budgets as settings (the numbers this removes); renaming `dmn/passes.jsonl`, `nypi dmn`, and `/api/brain/dmn` (older logs, scripts, and addresses would break for a name's sake); reviews by themselves without chat in front (a second driver beside the Principal's, for a mode with nobody to decide). Revisit when daily use shows reviews too frequent or too costly (then change the constants, not add settings), when a worker-only hub should review by itself, or when the scorecard should count what a review started (its self-started line still reads the ledger's origin) |
+| D146 | The review never rests, a worker's question is the Principal's to decide, and what waits on the user is one entity of the conversation (§3.6, §4.2.3, §4.2.6, §4.6, §4.10). *No limit, no rest*: the day's limit on reviews (`MAX_PASSES_PER_DAY`, `MAX_TOKENS_PER_DAY`, `capped`, `ReviewStanding::Capped`, the board's `budgetPerDay` and `dmnBudget`) and the rest after a review that did nothing (`resting`, `Seen`, `look`, `stir`) are gone. The two clocks each run in their own state of the pool and are not told what a review did: *quiet*, while no task runs, ten minutes after work stopped, after the last review ended, and after the start or the switch being turned on, so a review comes every ten minutes while nothing runs; *periodic*, while a task runs, an hour after the last review or the start. What paces reviews is the clocks, one review at a time, and a `P0` or `P1` going first; the day's reviews and tokens are still counted and shown (`nypi dmn`: `Today: N reviews, M tokens`; Settings and Brain), as a record. *Five duties*: `principal.md`'s rule 8, `principal-idle`, `idle`, and `goal-review` name them in order (the tasks at work; commitments and chains; the goals, draft-first; deeper work; quiet) and say that a review goes down them: when the listed `[ ]` items are done or wait on the user it goes on to the fourth, the reversible piece of work that would help the user most, drawn from their goals, `<portrait>`, the codebases and workspaces they are active in, and the vault, started as a draft, something new each time. `NOTHING` is right only in the rare case where the running tasks are the most valuable work there is, as many as can run at once, and every duty is on course; a goal that waits on the user is not that case. *The four boundaries*: `worker-rules.md` keeps `Blocked` for what the user alone can do, and has a worker work around local trouble that can be undone (uncommitted changes in the user's checkout, a refactor under way, a stale temporary worktree or branch, a tool or build error), remove a clean temporary worktree or branch it made itself when its task no longer applies, and report the facts as `Done`. `principal.md`'s working method 10 and the review prompts (`principal-review-task`, `-verdict`, `-batch`) have the Principal treat a worker's `Blocked`, conflict, or question as a claim to check: the user is asked only at spending money, credentials or two-factor codes, proving identity, an outside action that cannot be undone or overwriting their own files, or a choice of personal preference with real stakes that cannot be tried in a draft first; everything else it decides and disposes of with no `stimulate_chat` question and no `choices`. *One inbox, one entity*: `Now.inbox` is the one list and count of what waits. With chat in front it no longer holds a task's raw note (`InboxItem::Blocked` and `Stuck` are listed only where no chat model is set) and holds `InboxItem::Decision` (`decision:<turn_id>`) for each told `principalStimulus` turn with `choices` or `ask_user` among the turns the page is sent, until any later turn holds the user's words or files, or the key is acknowledged. The page's Live view has no box for what waits (`NeedsYou.tsx` is gone): a decision is its own turn's bubble, marked `待你处理` with a quiet `忽略` while it is in the inbox, and approvals, join requests, alerts (and tasks without chat) are entities of Lucia's at the conversation's tail with their controls in place, each with an id of its own (`needAnchor`) that deep links and the top bar's capsule lead to, one after the other; what the page knows is settled goes at once (`settledNeeds`). NyPi.app's menu-bar count is the inbox's length, and a decision gets no banner beside its reply's | Principles A1, A5, B1, B3, B4, and B6, and the user's own diagnosis. A person never runs out of goals to move, so a chief of staff that stops because a list ran out, or because every open item waits on an answer, has stopped doing the job: the rest after a quiet review and the prompts' `NOTHING` for "every goal waits on the user" together made days in which nothing moved exactly when there was room to get ahead. A day's limit stops work on the day there is most of it and hides behind a number nobody chose; the clocks already bound a day to what ten minutes apart allows, and the switch is the user's. In use, a worker in a temporary worktree met uncommitted work of a refactor in the user's checkout, reported `Blocked` with "the user must decide", and the Principal passed it on as three choices: a question that was never the user's, asked because nobody had judged it. On the board the same thing then stood twice or three times (the task's raw note in a box of its own, the Principal's question as a bubble, the cards beneath it), with a count that followed the box and not the conversation, and answering in the conversation cleared nothing in the box. One list and one drawing of each item makes the count true and an answer final wherever it is given | A lower limit or a limit as a setting (a number the user must choose and understand, D145, and still a stop on the busiest day); keeping the rest and widening what ends it (code would still decide that nothing is worth doing, which is the model's call); a nudge in code when a review answers `NOTHING`, or a filter that drops a question asked after a `Blocked` report (rules of the "after N do X" kind, D78: code cannot tell a boundary from friction); keeping a blocked task in the inbox with chat in front, marked as the Principal's to decide (the note is a worker's words before any review, and it would be a second place for one question); a store or an `answered` record of decisions written by the page (the board reads what the planes keep, D86, and the user's words are the record, D144); keeping the box and linking each card to its bubble (two things to answer for one question); a banner of NyPi.app's for a decision (its reply has one). Revisit when daily use shows the reviews' cost needs a bound (then the clocks' constants, not a hidden count), when the terminal or Telegram should show what waits as the board does, or when a hub without chat should have decisions of its own |

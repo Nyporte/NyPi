@@ -127,8 +127,8 @@ export function useApi<T>(path: string | null, refreshMs?: number, opts: ApiOpti
 }
 
 /** The current time, ticking every `ms` on the page's one clock of that pace (`lib/clock`), for
- * clocks and "4 min ago". */
+ * clocks and "4 min ago". Drawn to text (a test), it is the time the clock reads then. */
 export function useNowTick(ms = 15_000): number {
   const clock = clockOf(ms);
-  return useSyncExternalStore(clock.subscribe, clock.read);
+  return useSyncExternalStore(clock.subscribe, clock.read, clock.read);
 }

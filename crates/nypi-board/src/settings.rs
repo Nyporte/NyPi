@@ -100,10 +100,10 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
 }
 
 /// The Global Duty Review as the settings and its pass log say at `now` (decision D145): the
-/// switch, and what comes of it. The two clocks and the day's limit are `nypi-core`'s own
-/// (`global_review`), read here and never set.
+/// switch, and what comes of it. The two clocks are `nypi-core`'s own (`global_review`), read
+/// here and never set, and the day's reviews are counted, never held to a limit (decision D146).
 pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> GlobalReviewSetting {
-    use nypi_core::global_review::{PERIODIC, QUIET, capped};
+    use nypi_core::global_review::{PERIODIC, QUIET};
     let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
     let enabled = settings.global_review.enabled;
     let standing = if !enabled {
@@ -111,8 +111,6 @@ pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> 
     } else if settings.chat.model.is_none() {
         // The clocks are the Principal's, and there is none without chat in front.
         ReviewStanding::NoPrincipal
-    } else if capped(&log, now).is_some() {
-        ReviewStanding::Capped
     } else {
         ReviewStanding::Running
     };
@@ -303,7 +301,7 @@ fn save_section(
 /// they are. The Principal follows it at once: turned on, its clocks run from that moment.
 pub fn set_global_review(paths: &Paths, enabled: bool) -> ActionResult {
     let message = if enabled {
-        "Global Duty Review is on: ten minutes after work goes quiet, and every hour while it goes on."
+        "Global Duty Review is on: every ten minutes while no task runs, and every hour while tasks run."
     } else {
         "Global Duty Review is off. `nypi dmn run` still runs one when you ask."
     };
@@ -662,11 +660,16 @@ mod tests {
         assert_eq!(shown.last_outcome.as_deref(), Some("failed"));
         assert_eq!(shown.standing, ReviewStanding::Running);
 
-        // The day's limit is code's: once it is reached the clocks rest until tomorrow.
-        for _ in 0..nypi_core::global_review::MAX_PASSES_PER_DAY {
-            log.append(&pass(now - minutes(1), Outcome::Nothing)).unwrap();
+        // No day's limit (decision D146): however many reviews and tokens the day holds, the
+        // clocks run and the count is what it is.
+        for _ in 0..200 {
+            log.append(&nypi_core::dmn::Pass { tokens: 50_000, ..pass(now - minutes(1), Outcome::Nothing) }).unwrap();
         }
-        assert_eq!(global_review(&paths, &settings, now).standing, ReviewStanding::Capped);
+        let busy = global_review(&paths, &settings, now);
+        assert_eq!((busy.standing, busy.reviews_today), (ReviewStanding::Running, 205));
+        let standings =
+            serde_json::to_value([ReviewStanding::Off, ReviewStanding::Running, ReviewStanding::NoPrincipal]);
+        assert_eq!(standings.unwrap(), serde_json::json!(["off", "running", "noPrincipal"]), "and no fourth");
         let mut off = settings.clone();
         off.global_review.enabled = false;
         assert_eq!(global_review(&paths, &off, now).standing, ReviewStanding::Off, "off comes first");
