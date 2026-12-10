@@ -1,13 +1,15 @@
 //! The watchdog's rules (docs/architecture.md §4.5, principle B6): given the ledger and the time,
 //! which tasks have gone silent, which a dead process left to resume, and which to give up on.
 //! The decisions are pure so they can be tested; front ends run them periodically and act
-//! (nypi-hub/src/watchdog.rs).
+//! (nypi-hub/src/watchdog.rs). A running task's silence is counted in the machine's awake time
+//! (decision D143, `awake.rs`): a laptop that slept is not a task that hung.
 
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::awake::AwakeClock;
 use crate::ledger::{RESTART_LIMIT, TaskRecord, TaskState};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +45,12 @@ const DISPATCH_TIMEOUT_SECONDS: i64 = 600;
 /// Background resumes that never took the task over before it is given up: the resume itself
 /// cannot start (a broken binary, a missing model, a session that no longer opens).
 pub const DISPATCH_LIMIT: u32 = 3;
+/// After the machine wakes (or its clock is set), a running task has this much awake time to
+/// write its next heartbeat before it can be found stalled: three of its heartbeats (decision
+/// D143). Its own timer stood still through the sleep, as the watchdog's did, and either may
+/// come first.
+pub const WAKE_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(3 * crate::runtime::HEARTBEAT_INTERVAL.as_secs());
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Finding {
@@ -116,8 +124,20 @@ fn age_seconds(at: &str, now: DateTime<Utc>) -> i64 {
     DateTime::parse_from_rfc3339(at).map(|t| (now - t.with_timezone(&Utc)).num_seconds()).unwrap_or(0)
 }
 
-/// What to do about one task now, if anything.
-pub fn check(task: &TaskRecord, now: DateTime<Utc>, settings: &WatchdogSettings) -> Option<Finding> {
+/// How long the machine was awake since `at`, as `awake` saw it (decision D143).
+fn awake_seconds(at: &str, now: DateTime<Utc>, awake: &AwakeClock) -> i64 {
+    DateTime::parse_from_rfc3339(at).map(|t| awake.awake_between(t.with_timezone(&Utc), now).num_seconds()).unwrap_or(0)
+}
+
+/// What to do about one task now, if anything. `awake` is the caller's clock, looked at just
+/// before `now` was read (`AwakeClock::observe`); a clock that has seen no sleep (a one-off
+/// round's) leaves the wall clock as it is.
+pub fn check(
+    task: &TaskRecord,
+    now: DateTime<Utc>,
+    settings: &WatchdogSettings,
+    awake: &AwakeClock,
+) -> Option<Finding> {
     // Finished tasks need nothing; a blocked one waits for the user, who was told; a waiting
     // one is judged by its schedules (`check_waiting`).
     if task.state.is_terminal() || matches!(task.state, TaskState::BlockedOnUser | TaskState::Waiting) {
@@ -130,8 +150,12 @@ pub fn check(task: &TaskRecord, now: DateTime<Utc>, settings: &WatchdogSettings)
     // resume holds the agent to its word (the runtime's continuation rule).
     let promised = task.note.starts_with("Continuing");
     if !task.is_interrupted() {
-        return (task.state == TaskState::Running && silent >= settings.stall_seconds as i64)
-            .then_some(Finding::Stalled { silent_seconds: silent, promised });
+        // Its process lives: only time it was awake and wrote nothing counts, and none until it
+        // has had its grace since the machine woke.
+        let quiet = awake_seconds(&task.heartbeat_at, now, awake);
+        let woke = awake.since_jump().is_some_and(|since| since < WAKE_GRACE);
+        return (task.state == TaskState::Running && !woke && quiet >= settings.stall_seconds as i64)
+            .then_some(Finding::Stalled { silent_seconds: quiet, promised });
     }
     if task.dispatched_at.as_deref().is_some_and(|at| age_seconds(at, now) < DISPATCH_TIMEOUT_SECONDS) {
         return None;
@@ -188,62 +212,146 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let session = Some(file.path());
 
-        assert_eq!(check(&task(me, TaskState::Running, 30, "", session), now, &settings), None, "heartbeat is fresh");
+        assert_eq!(
+            check(&task(me, TaskState::Running, 30, "", session), now, &settings, &AwakeClock::default()),
+            None,
+            "heartbeat is fresh"
+        );
         assert!(matches!(
-            check(&task(me, TaskState::Running, 400, "", session), now, &settings),
+            check(&task(me, TaskState::Running, 400, "", session), now, &settings, &AwakeClock::default()),
             Some(Finding::Stalled { promised: false, .. })
         ));
-        assert_eq!(check(&task(me, TaskState::Stalled, 4000, "", session), now, &settings), None, "flagged once");
-        assert_eq!(check(&task(dead, TaskState::Done, 4000, "", session), now, &settings), None);
-        assert_eq!(check(&task(dead, TaskState::BlockedOnUser, 4000, "", session), now, &settings), None);
+        assert_eq!(
+            check(&task(me, TaskState::Stalled, 4000, "", session), now, &settings, &AwakeClock::default()),
+            None,
+            "flagged once"
+        );
+        assert_eq!(
+            check(&task(dead, TaskState::Done, 4000, "", session), now, &settings, &AwakeClock::default()),
+            None
+        );
+        assert_eq!(
+            check(&task(dead, TaskState::BlockedOnUser, 4000, "", session), now, &settings, &AwakeClock::default()),
+            None
+        );
 
-        assert_eq!(check(&task(dead, TaskState::Running, 60, "", session), now, &settings), None, "grace period");
-        assert_eq!(check(&task(dead, TaskState::Running, 200, "", session), now, &settings), Some(Finding::Resume));
+        assert_eq!(
+            check(&task(dead, TaskState::Running, 60, "", session), now, &settings, &AwakeClock::default()),
+            None,
+            "grace period"
+        );
+        assert_eq!(
+            check(&task(dead, TaskState::Running, 200, "", session), now, &settings, &AwakeClock::default()),
+            Some(Finding::Resume)
+        );
         let mut dispatched = task(dead, TaskState::Running, 200, "", session);
         dispatched.dispatched_at = Some(Utc::now().to_rfc3339());
-        assert_eq!(check(&dispatched, now, &settings), None, "a resume is already on its way");
+        assert_eq!(check(&dispatched, now, &settings, &AwakeClock::default()), None, "a resume is already on its way");
         let mut looping = task(dead, TaskState::Running, 200, "", session);
         looping.attempts = RESTART_LIMIT;
         assert!(
-            matches!(check(&looping, now, &settings), Some(Finding::GiveUp { reason }) if reason.contains("restart limit"))
+            matches!(check(&looping, now, &settings, &AwakeClock::default()), Some(Finding::GiveUp { reason }) if reason.contains("restart limit"))
         );
         assert!(matches!(
-            check(&task(dead, TaskState::Running, 200, "", None), now, &settings),
+            check(&task(dead, TaskState::Running, 200, "", None), now, &settings, &AwakeClock::default()),
             Some(Finding::GiveUp { .. })
         ));
         assert!(matches!(
-            check(&task(dead, TaskState::Running, 90_000, "", session), now, &settings),
+            check(&task(dead, TaskState::Running, 90_000, "", session), now, &settings, &AwakeClock::default()),
             Some(Finding::GiveUp { .. })
         ));
 
         // Sent back, a task is judged by what interrupted this round alone (decision D135).
         let mut sent_back = task(dead, TaskState::Running, 200, "", session);
         (sent_back.round, sent_back.attempts) = (1, RESTART_LIMIT - 2);
-        assert_eq!(check(&sent_back, now, &settings), Some(Finding::Resume));
+        assert_eq!(check(&sent_back, now, &settings, &AwakeClock::default()), Some(Finding::Resume));
         sent_back.attempts += 1;
         assert!(
-            matches!(check(&sent_back, now, &settings), Some(Finding::GiveUp { reason }) if reason.contains("interrupted 5 times")),
+            matches!(check(&sent_back, now, &settings, &AwakeClock::default()), Some(Finding::GiveUp { reason }) if reason.contains("interrupted 5 times")),
             "as many processes as a task never sent back"
         );
 
         let mut unstartable = task(dead, TaskState::Running, 900, "", session);
         unstartable.dispatches = DISPATCH_LIMIT;
         assert!(
-            matches!(check(&unstartable, now, &settings), Some(Finding::GiveUp { reason }) if reason.contains("did not start")),
+            matches!(check(&unstartable, now, &settings, &AwakeClock::default()), Some(Finding::GiveUp { reason }) if reason.contains("did not start")),
             "a resume that cannot start is not dispatched forever"
         );
 
         // A promise without a way back: the user hears while its process lives, and it is
         // resumed (and held to its word) once the process is gone.
         let promised = task(me, TaskState::Running, 400, "Continuing: waiting on CI", session);
-        assert!(matches!(check(&promised, now, &settings), Some(Finding::Stalled { promised: true, .. })));
+        assert!(matches!(
+            check(&promised, now, &settings, &AwakeClock::default()),
+            Some(Finding::Stalled { promised: true, .. })
+        ));
         let orphaned = task(dead, TaskState::Running, 400, "Continuing: waiting on CI", session);
-        assert_eq!(check(&orphaned, now, &settings), Some(Finding::Resume));
+        assert_eq!(check(&orphaned, now, &settings, &AwakeClock::default()), Some(Finding::Resume));
         let manual = WatchdogSettings { resume: false, ..settings };
         assert!(matches!(
-            check(&task(dead, TaskState::Running, 200, "", session), now, &manual),
+            check(&task(dead, TaskState::Running, 200, "", session), now, &manual, &AwakeClock::default()),
             Some(Finding::Stalled { .. })
         ));
+    }
+
+    /// Decision D143: a laptop that slept is not a task that hung. The clocks are made up, so the
+    /// test waits for nothing: the watchdog looked a minute before the machine slept for an hour,
+    /// and the task had beaten 20 s before it did.
+    #[test]
+    fn a_machine_that_slept_is_not_a_task_that_hung() {
+        use std::time::{Duration, Instant};
+        let settings = WatchdogSettings::default();
+        let me = std::process::id();
+        let dead = i32::MAX as u32 - 9;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let session = Some(file.path());
+        let secs = chrono::Duration::seconds;
+        let (wall, mono) = (Utc::now() - secs(7200), Instant::now());
+        let beaten = |pid: u32| {
+            let mut running = task(pid, TaskState::Running, 0, "", session);
+            running.heartbeat_at = (wall + secs(40)).to_rfc3339();
+            running
+        };
+        let mut awake = AwakeClock::default();
+        awake.observe(wall, mono);
+        // It woke, and the watchdog's own timer, which stood still with the task's, came first,
+        // 5 s after the wake.
+        let mut now = wall + secs(3665);
+        awake.observe(now, mono + Duration::from_secs(65));
+        assert_eq!(check(&beaten(me), now, &settings, &awake), None, "just woke: the task has its grace");
+        assert!(
+            matches!(
+                check(&beaten(me), now, &settings, &AwakeClock::default()),
+                Some(Finding::Stalled { silent_seconds: 3625, .. })
+            ),
+            "what the wall clock alone made of it"
+        );
+        // Past the grace, the hour asleep is still not silence.
+        now += secs(100);
+        awake.observe(now, mono + Duration::from_secs(165));
+        assert!(awake.since_jump().unwrap() > WAKE_GRACE);
+        assert_eq!(check(&beaten(me), now, &settings, &awake), None, "awake for 125 s of it");
+        // A task silent for five minutes of the machine's awake time has stalled.
+        now += secs(200);
+        awake.observe(now, mono + Duration::from_secs(365));
+        assert!(matches!(
+            check(&beaten(me), now, &settings, &awake),
+            Some(Finding::Stalled { silent_seconds: 325, promised: false })
+        ));
+        // A task whose process died is taken up again, slept or not.
+        assert_eq!(check(&beaten(dead), now, &settings, &awake), Some(Finding::Resume));
+
+        // A night of Power Naps, ten seconds awake every quarter of an hour, the watchdog
+        // looking at each: the task is never found stalled.
+        let mut naps = AwakeClock::default();
+        naps.observe(wall, mono);
+        let (mut w, mut m) = (wall + secs(60), mono + Duration::from_secs(60));
+        for _ in 0..20 {
+            w += secs(900 + 10);
+            m += Duration::from_secs(10);
+            naps.observe(w, m);
+            assert_eq!(check(&beaten(me), w, &settings, &naps), None);
+        }
     }
 
     #[test]
@@ -252,7 +360,11 @@ mod tests {
         let dead = i32::MAX as u32 - 9;
         let mut waiting = task(dead, TaskState::Waiting, 90_000, "Continuing: back at 18:00", None);
         waiting.wake = vec!["s-1".into(), "s-2".into()];
-        assert_eq!(check(&waiting, Utc::now(), &settings), None, "no process and old: still not interrupted");
+        assert_eq!(
+            check(&waiting, Utc::now(), &settings, &AwakeClock::default()),
+            None,
+            "no process and old: still not interrupted"
+        );
         assert_eq!(check_waiting(&waiting, &[Wake::Pending, Wake::Gone]), None, "one way back is enough");
         assert_eq!(
             check_waiting(&waiting, &[Wake::Gone, Wake::Fired]),

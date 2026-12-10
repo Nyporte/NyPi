@@ -335,8 +335,15 @@ async fn the_supervisor_rolls_back_an_update_whose_service_stays_down() {
     let mut pending = update::pending(&paths).unwrap();
     pending.started_at = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
     update::save_pending(&paths, &pending);
-    let mut state = crate::supervisor::State::default();
     let wanted = crate::supervisor::Services { node: true, ..Default::default() };
+    // The round that sees the machine wake gives no verdict: the update's time ran on while it
+    // slept, and a service catching up on its beat has not failed (decision D143).
+    let mut woken = crate::supervisor::State::default();
+    woken.woke = true;
+    let raised = crate::supervisor::watch_update(&paths, &Settings::default(), wanted, &mut woken, &pending).await;
+    assert!(raised.is_none() && !woken.exit && update::pending(&paths).is_some(), "no verdict as it wakes");
+    assert_eq!(installed(&paths), stub("0.4.1"), "still in place");
+    let mut state = crate::supervisor::State::default();
     let raised = crate::supervisor::watch_update(&paths, &Settings::default(), wanted, &mut state, &pending).await;
     let (source, level, text) = raised.expect("an alert");
     assert_eq!((source, level), ("update", nypi_core::inspector::AlertLevel::Error));

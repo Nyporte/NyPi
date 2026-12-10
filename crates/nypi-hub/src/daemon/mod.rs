@@ -517,9 +517,20 @@ pub async fn serve_hub(
         let (threads, home, paths) = (threads.clone(), home.clone(), paths.clone());
         let started = Utc::now().to_rfc3339();
         async move {
-            let mut ticks = tokio::time::interval(BEAT_EVERY);
+            // Looked at more often than it beats, so a wake is answered within `BEAT_LOOK` of the
+            // machine's awake time rather than at the next beat (decision D143): the timers stood
+            // still while it slept, and the supervisor's may come first.
+            let mut ticks = tokio::time::interval(BEAT_LOOK);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut awake = nypi_core::awake::AwakeClock::default();
+            let mut last_beat: Option<Instant> = None;
             loop {
                 ticks.tick().await;
+                let jumped = awake.observe(Utc::now(), Instant::now()).is_some();
+                if !beat_due(last_beat, jumped, Instant::now()) {
+                    continue;
+                }
+                last_beat = Some(Instant::now());
                 let (clients, busy, open) = threads.totals();
                 let beat = Heartbeat {
                     pid: std::process::id(),

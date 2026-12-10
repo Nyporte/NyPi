@@ -427,7 +427,14 @@ mod tests {
     fn passes_wait_for_idle_and_respect_the_budget() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
-        let now = Utc::now();
+        let now = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
         let mut settings = DmnSettings::default();
         assert!(due(&settings, &paths, now).is_err(), "off by default");
         settings.enabled = true;
@@ -458,7 +465,14 @@ mod tests {
     fn pass_kinds_are_isolated_and_legacy_lines_default_to_dmn() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
-        let now = Utc::now();
+        let now = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
         let log = PassLog::new(paths.dmn_passes());
 
         // Pre-D142 passes.jsonl line without a `kind` field deserializes as PassKind::Dmn.
@@ -525,7 +539,14 @@ mod tests {
         use crate::ledger::{LedgerEvent, TaskId};
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
-        let now = Utc::now();
+        let now = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
         assert_eq!(consolidate(&paths, 7, now), Consolidation::default(), "no vault: nothing is made for this");
         assert!(!paths.vault().exists());
 

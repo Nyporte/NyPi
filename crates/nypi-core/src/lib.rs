@@ -6,6 +6,7 @@ pub mod active_tasks;
 pub mod attachments;
 pub mod audit_log;
 pub mod autopilot;
+pub mod awake;
 pub mod board_link;
 pub mod briefing;
 pub mod campaign;

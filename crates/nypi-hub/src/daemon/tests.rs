@@ -1236,3 +1236,17 @@ async fn an_interface_whose_line_never_ends_is_told_and_let_go() {
     assert!(streaming.await.unwrap() < 1 << 20, "nothing more was taken");
     assert_eq!(primary.thread().hub.attached(), 0);
 }
+
+/// Decision D143: the hub beats on its first look, every `BEAT_EVERY` of awake time, and at once
+/// when the machine woke, without waiting out the rest of an interval that stood still in sleep.
+#[test]
+fn the_hub_beats_at_once_on_a_wake() {
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    assert!(beat_due(None, false, start), "the first look beats");
+    assert!(!beat_due(Some(start), false, at(5)));
+    assert!(!beat_due(Some(start), false, at(10)));
+    assert!(beat_due(Some(start), false, at(15)), "every fifteen seconds awake");
+    assert!(beat_due(Some(start), true, at(5)), "a wake beats at once");
+    assert!(BEAT_LOOK < BEAT_EVERY && BEAT_EVERY.as_secs() as i64 * 4 < STALE_SECONDS);
+}

@@ -99,7 +99,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
             let paths = Paths::discover();
             let settings = settings_with_keys(&paths, &cwd)?;
             let notifier = notify::Notifier::from_settings(&settings, &paths, &cwd, true);
-            let round = watchdog::run_once(&paths, &settings.watchdog).await;
+            let round = watchdog::run_once(&paths, &settings.watchdog, &nypi_core::awake::AwakeClock::default()).await;
             if round.reports.is_empty() {
                 println!("Nothing needs attention (or another NyPi process is checking right now).");
             }

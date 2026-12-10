@@ -1268,6 +1268,9 @@ mod tests {
             // Budgeted, circuit-broken continuous progression owned by the Principal's runner:
             // part of the Principal and Idle passes.
             "autopilot.rs",
+            // The machine's awake time, from the wall clock and the monotonic one (D143): part of
+            // the Watchdog, the Supervisor, and the Hub's beat.
+            "awake.rs",
         ];
         let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
         for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {

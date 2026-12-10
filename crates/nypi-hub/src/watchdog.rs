@@ -5,11 +5,15 @@
 //! The watchdog is a module of the hub; the supervisor runs it while no daemon does. An
 //! exclusive lock on `~/.nypi/run/watchdog.lock` lets one process act per round, so findings
 //! are not reported twice when more than one hub is running. What it finds goes through the
-//! outbox (decision D57), so it is never only printed.
+//! outbox (decision D57), so it is never only printed, and names a task by its title
+//! (`TaskRecord::title`), never by the text it was handed. Whoever runs the rounds keeps an
+//! `AwakeClock` and looks at it before each, so a laptop that slept is not taken for a task that
+//! hung (decision D143).
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use nypi_core::awake::AwakeClock;
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
 use nypi_core::ledger::{self, Ledger, LedgerEvent, RESTART_LIMIT, TaskRecord, TaskState, process_alive};
@@ -41,9 +45,13 @@ pub fn spawn(
     }
     Some(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(settings.interval_seconds.max(5)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut awake = AwakeClock::default();
         loop {
             interval.tick().await;
-            let round = tokio::time::timeout(ROUND_LIMIT, run_once(&paths, &settings)).await.unwrap_or_default();
+            awake.observe(chrono::Utc::now(), std::time::Instant::now());
+            let round =
+                tokio::time::timeout(ROUND_LIMIT, run_once(&paths, &settings, &awake)).await.unwrap_or_default();
             for (level, message) in round.reports {
                 inspector.alert(Alert::new(level, message.clone()));
                 let notice = Notice { source: "watchdog", level, text: &message, task: None, shown_in };
@@ -58,7 +66,8 @@ pub fn spawn(
 }
 
 /// One round: act on every finding. Empty when another process holds the lock this round.
-pub async fn run_once(paths: &Paths, settings: &WatchdogSettings) -> Round {
+/// `awake` is the caller's clock, looked at just before (a one-off round's has seen no sleep).
+pub async fn run_once(paths: &Paths, settings: &WatchdogSettings, awake: &AwakeClock) -> Round {
     let lock_path = paths.home.join("run").join("watchdog.lock");
     let Some(lock) = nypi_vault::round_lock::RoundLock::try_take(&lock_path) else {
         return Round::default();
@@ -102,7 +111,7 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings) -> Round {
             let wakes: Vec<Wake> = task.wake.iter().map(wake).collect();
             check_waiting(task, &wakes)
         } else {
-            check(task, now, settings)
+            check(task, now, settings, awake)
         };
         let Some(finding) = finding else { continue };
         if matches!(finding, Finding::Resume) {
@@ -120,9 +129,21 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings) -> Round {
     Round { reports, orders }
 }
 
+/// How an alert names a task: its title (decision D116), the Principal's or the one made of its
+/// text past any preamble the harness put before it, on one line and at most `TITLE_CHARS`
+/// characters (cut at a character, never inside one).
+fn alert_title(task: &TaskRecord) -> String {
+    const TITLE_CHARS: usize = 160;
+    let title = task.title().split_whitespace().collect::<Vec<_>>().join(" ");
+    match title.char_indices().nth(TITLE_CHARS) {
+        Some((at, _)) => format!("{}…", &title[..at]),
+        None => title,
+    }
+}
+
 /// Record a finding in the ledger, and return what to tell the user, if anything.
 fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<Option<(AlertLevel, String)>> {
-    let goal: String = task.goal.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+    let goal = alert_title(task);
     let state = |state, note: String| LedgerEvent::State { task: task.id.clone(), at: ledger::now(), state, note };
     Ok(Some(match finding {
         Finding::Continued { schedule } => {
@@ -234,14 +255,22 @@ mod tests {
     use nypi_core::ledger::{TaskId, new_task_id};
 
     fn add(ledger: &Ledger, pid: u32, minutes_ago: i64, session: Option<std::path::PathBuf>) -> TaskId {
+        added(ledger, pid, minutes_ago, session, "build the report")
+    }
+
+    fn add_with_goal(ledger: &Ledger, pid: u32, minutes_ago: i64, goal: &str) -> TaskId {
+        added(ledger, pid, minutes_ago, None, goal)
+    }
+
+    fn added(ledger: &Ledger, pid: u32, minutes_ago: i64, session: Option<std::path::PathBuf>, goal: &str) -> TaskId {
         let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
         let task = new_task_id();
         ledger
             .append(&LedgerEvent::Created {
                 task: task.clone(),
                 at: at.clone(),
-                goal: "build the report".into(),
-                prompt: "build the report".into(),
+                goal: goal.into(),
+                prompt: goal.into(),
                 owner: "lucia".into(),
                 origin: "cli".into(),
                 parent: None,
@@ -286,10 +315,10 @@ mod tests {
         };
         let settings = WatchdogSettings::default();
         end(&first, TaskState::Done).unwrap();
-        run_once(&paths, &settings).await;
+        run_once(&paths, &settings, &AwakeClock::default()).await;
         assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Waiting, "one of two is not through");
         end(&second, TaskState::Done).unwrap();
-        run_once(&paths, &settings).await;
+        run_once(&paths, &settings, &AwakeClock::default()).await;
         assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Done);
 
         // An old line's race of background delegations: nobody runs them now.
@@ -303,7 +332,7 @@ mod tests {
         std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
         drop(file);
         assert_eq!(ledger.get(&old).unwrap().state, TaskState::Waiting, "the old line reads");
-        let reports = run_once(&paths, &settings).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
         assert!(reports.iter().any(|(_, m)| m.contains(&old.0) && m.starts_with("Blocked:")), "{reports:?}");
         assert_eq!(ledger.get(&old).unwrap().state, TaskState::BlockedOnUser);
     }
@@ -317,7 +346,7 @@ mod tests {
         let lost = add(&ledger, i32::MAX as u32 - 3, 10, None);
         let settings = WatchdogSettings::default();
 
-        let reports = run_once(&paths, &settings).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert!(reports.iter().any(|(_, m)| m.contains(&hung.0) && m.contains("stalled")));
         assert!(
@@ -327,7 +356,10 @@ mod tests {
         );
         assert_eq!(ledger.get(&hung).unwrap().state, TaskState::Stalled);
         assert_eq!(ledger.get(&lost).unwrap().state, TaskState::Failed);
-        assert!(run_once(&paths, &settings).await.reports.is_empty(), "each finding is reported once");
+        assert!(
+            run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(),
+            "each finding is reported once"
+        );
 
         // Life after a stall puts the task back to running.
         ledger.append(&LedgerEvent::Heartbeat { task: hung.clone(), at: ledger::now() }).unwrap();
@@ -338,10 +370,76 @@ mod tests {
         let waiting = add(&ledger, i32::MAX as u32 - 4, 10, Some(session));
         let manual = WatchdogSettings { resume: false, ..settings.clone() };
         let held = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/watchdog.lock")).unwrap();
-        assert!(run_once(&paths, &manual).await.reports.is_empty(), "another round holds the lock");
+        assert!(
+            run_once(&paths, &manual, &AwakeClock::default()).await.reports.is_empty(),
+            "another round holds the lock"
+        );
         drop(held);
-        let reports = run_once(&paths, &manual).await.reports;
+        let reports = run_once(&paths, &manual, &AwakeClock::default()).await.reports;
         assert!(reports.iter().any(|(_, m)| m.contains(&waiting.0)), "{reports:?}");
+    }
+
+    /// Decision D143: an alert names a task by its title, never by the coding agent's preamble
+    /// its text begins with; the Principal's title wins when there is one, and a long one is cut
+    /// at a character.
+    #[tokio::test]
+    async fn alerts_name_a_task_by_its_title_not_its_preamble() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let framed = "You are carrying out a task for the user on behalf of NyPi, the user's own agent. NyPi \
+                      handed this task to you, watches what you do, and reviews your report.\n\nTopic: Fix the \
+                      login redirect\n\nThe page loops after sign-in.";
+        let hung = add_with_goal(&ledger, std::process::id(), 10, framed);
+        let lost = add_with_goal(&ledger, i32::MAX as u32 - 3, 10, framed);
+        let titled = add_with_goal(&ledger, i32::MAX as u32 - 4, 10, framed);
+        ledger
+            .append(&LedgerEvent::Titled { task: titled.clone(), at: ledger::now(), title: "Login loop fix".into() })
+            .unwrap();
+        let wide = add_with_goal(&ledger, i32::MAX as u32 - 5, 10, "x");
+        let long: String = "长".repeat(200);
+        ledger.append(&LedgerEvent::Titled { task: wide.clone(), at: ledger::now(), title: long }).unwrap();
+
+        let reports = run_once(&paths, &WatchdogSettings::default(), &AwakeClock::default()).await.reports;
+        assert_eq!(reports.len(), 4, "{reports:?}");
+        let said = |task: &TaskId| reports.iter().find(|(_, m)| m.contains(&task.0)).unwrap().1.clone();
+        for task in [&hung, &lost] {
+            let message = said(task);
+            assert!(message.contains("Goal: Fix the login redirect."), "{message}");
+            assert!(!message.contains("You are carrying out"), "{message}");
+        }
+        assert!(said(&titled).contains("Goal: Login loop fix."), "{}", said(&titled));
+        let cut = said(&wide);
+        let named = cut.split("Goal: ").nth(1).unwrap().split('.').next().unwrap();
+        assert!(named.chars().count() <= 161 && named.ends_with('…'), "{named}");
+    }
+
+    /// Decision D143: a running task is not found stalled because the laptop slept. The hub's
+    /// clock just saw a ten-minute sleep: nothing is said. Once the task has been silent for the
+    /// stall time awake, it is. A dead process's task is taken up whatever the clock saw.
+    #[tokio::test]
+    async fn a_wake_is_not_a_stall() {
+        use std::time::Instant;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let live = add(&ledger, std::process::id(), 10, None);
+        let settings = WatchdogSettings::default();
+        let (wall, mono) = (chrono::Utc::now(), Instant::now());
+        let mut awake = AwakeClock::default();
+        awake.observe(wall - chrono::Duration::seconds(605), mono);
+        awake.observe(wall, mono + Duration::from_secs(5));
+        assert!(run_once(&paths, &settings, &awake).await.reports.is_empty(), "it woke: the task has its grace");
+        assert_eq!(ledger.get(&live).unwrap().state, TaskState::Running);
+
+        let lost = add(&ledger, i32::MAX as u32 - 3, 10, None);
+        let reports = run_once(&paths, &settings, &awake).await.reports;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].1.contains(&lost.0) && reports[0].1.contains("not saved"), "{reports:?}");
+
+        // Awake all along: ten minutes of silence is a stall.
+        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
+        assert!(reports.iter().any(|(_, m)| m.contains(&live.0) && m.contains("has stalled")), "{reports:?}");
     }
 
     #[tokio::test]
@@ -372,7 +470,7 @@ mod tests {
         let (cancelled, cancelled_schedule) = wait("Continuing: back after the review");
         let settings = WatchdogSettings::default();
         assert!(
-            run_once(&paths, &settings).await.reports.is_empty(),
+            run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(),
             "every schedule is pending: the scheduler owns it"
         );
 
@@ -380,7 +478,7 @@ mod tests {
         store.record_fired(&Firing { schedule, observed: None, at: chrono::Utc::now() }).unwrap();
         let gone = ScheduleEvent::Cancelled { id: cancelled_schedule.clone(), at: ledger::now(), by: "user".into() };
         store.append(&gone).unwrap();
-        let reports = run_once(&paths, &settings).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
         assert_eq!(
             reports.len(),
             1,
@@ -393,7 +491,10 @@ mod tests {
         assert_eq!(done.state, TaskState::Done);
         assert!(done.note.contains(&fired_schedule), "{}", done.note);
         assert_eq!(ledger.get(&cancelled).unwrap().state, TaskState::BlockedOnUser);
-        assert!(run_once(&paths, &settings).await.reports.is_empty(), "each finding is reported once");
+        assert!(
+            run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(),
+            "each finding is reported once"
+        );
     }
 
     /// A task of a ledger from before decision D129 that waits on a specialist working in the
@@ -413,10 +514,10 @@ mod tests {
         };
         ledger.append(&waiting).unwrap();
         let settings = WatchdogSettings::default();
-        let reports = run_once(&paths, &settings).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].1.starts_with("Blocked:") && reports[0].1.contains(&task.0), "{reports:?}");
         assert_eq!(ledger.get(&task).unwrap().state, TaskState::BlockedOnUser);
-        assert!(run_once(&paths, &settings).await.reports.is_empty(), "said once");
+        assert!(run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(), "said once");
     }
 }

@@ -1,5 +1,7 @@
 //! The hub's heartbeat file (`run/hub.json`): written every few seconds, read by the supervisor and
-//! `nypi status` to tell a hub that is there from one that is hung or gone.
+//! `nypi status` to tell a hub that is there from one that is hung or gone. Its `beat` is wall-clock
+//! time, which runs on while the machine sleeps: the hub beats again as soon as it sees the machine
+//! woke, and the supervisor never takes a stale beat right after a wake for a hang (decision D143).
 
 use super::*;
 
@@ -7,6 +9,16 @@ use super::*;
 pub const STALE_SECONDS: i64 = 90;
 
 pub(super) const BEAT_EVERY: Duration = Duration::from_secs(15);
+/// How often the beat loop looks at the clocks: a wake is answered with a beat within this much
+/// of the machine's awake time (decision D143).
+pub(super) const BEAT_LOOK: Duration = Duration::from_secs(5);
+
+/// Whether the hub beats at this look: the first, every `BEAT_EVERY` of awake time, and at once
+/// when the clocks jumped (the machine woke, or its clock was set), so the `beat` the supervisor
+/// reads is fresh again as soon as can be.
+pub(super) fn beat_due(last: Option<Instant>, jumped: bool, now: Instant) -> bool {
+    jumped || last.is_none_or(|at| now.saturating_duration_since(at) + BEAT_LOOK / 2 >= BEAT_EVERY)
+}
 
 /// What the hub writes every few seconds, for the supervisor and `nypi status`.
 #[derive(Clone, Debug, Serialize, Deserialize)]

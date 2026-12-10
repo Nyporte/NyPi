@@ -9,7 +9,10 @@
 //! keeps `nypi node run` there and does no rounds: they are the hub's. When the mode changes
 //! between rounds, what the old mode ran is stopped before the new mode's services start.
 //! `nypi hub up` and `nypi node up` install it as a service (a macOS LaunchAgent, or a systemd
-//! user unit on Linux); the last `down` removes it.
+//! user unit on Linux); the last `down` removes it. A laptop sleeps (decision D143): every round
+//! looks at the wall clock and the monotonic one together (`nypi_core::awake`), a hub whose beat is
+//! stale only because the machine slept is never killed, and a running one is killed only once it
+//! has been silent for `HUNG_CONFIRM` of awake time on top of its stale beat.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use nypi_core::awake::AwakeClock;
 use nypi_core::config::{Paths, Settings};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::{self, process_alive};
@@ -85,14 +89,19 @@ const CRASH_STARTS: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
 /// How long to leave a daemon that keeps stopping before trying again.
 const CRASH_PAUSE: Duration = Duration::from_secs(300);
+/// How long a running service seen hung (its process there, its beat stale) must stay so, in
+/// the machine's awake time and with no wake between, before it is killed (decision D143): four
+/// of the hub's beats, three rounds' looks. Killing a live hub cuts off every task it runs, so a
+/// look is confirmed before it is acted on; a process that is gone is started again at once.
+const HUNG_CONFIRM: Duration = Duration::from_secs(60);
 
 /// What the supervisor sees of the daemon in one look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
     /// Beating.
     Alive,
-    /// Its process is there but has not beaten for too long.
-    Hung { pid: u32 },
+    /// Its process is there but has not beaten for too long; `beat` is its last, as it wrote it.
+    Hung { pid: u32, beat: Option<DateTime<Utc>> },
     /// No process.
     Down,
 }
@@ -246,16 +255,44 @@ pub struct Kept {
     not_before: Option<Instant>,
     /// It was seen alive since the last start.
     seen_alive: bool,
+    /// Its running process seen hung, and since when in awake time (decision D143).
+    silent: Option<Silent>,
+}
+
+/// A running process seen not beating: which, at which beat, and since when (`Instant`, which
+/// stands still while the machine sleeps). A new pid, a beat that moved, or a wake starts it
+/// again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Silent {
+    pid: u32,
+    beat: Option<DateTime<Utc>>,
+    since: Instant,
 }
 
 impl Kept {
-    /// Decide from one look at the service. The first start is not news; a start after it was
+    /// Decide from one look at the service, `woke` when the clocks jumped since the last look (the
+    /// machine slept, or its clock was set). The first start is not news; a start after it was
     /// seen running is; a service that keeps stopping is an error, and is then left alone for a
-    /// while so a broken setup does not spin.
-    pub fn decide(&mut self, service: Service, health: Health, now: Instant, log: &Path) -> Step {
-        if health == Health::Alive {
-            self.seen_alive = true;
-            return Step::Nothing;
+    /// while so a broken setup does not spin. A process that is gone is started again at once; one
+    /// that runs and does not beat is killed only once that has lasted `HUNG_CONFIRM` awake, with
+    /// no wake between (decision D143).
+    pub fn decide(&mut self, service: Service, health: Health, woke: bool, now: Instant, log: &Path) -> Step {
+        match health {
+            Health::Alive => {
+                self.seen_alive = true;
+                self.silent = None;
+                return Step::Nothing;
+            }
+            Health::Hung { pid, beat } => {
+                let same = self.silent.is_some_and(|silent| silent.pid == pid && silent.beat == beat);
+                if woke || !same {
+                    self.silent = Some(Silent { pid, beat, since: now });
+                }
+                if !self.hang_confirmed(now) {
+                    return Step::Nothing;
+                }
+            }
+            Health::Down => self.silent = None,
         }
         let starting = self.starts.last().is_some_and(|at| now.duration_since(*at) < STARTUP_GRACE);
         if (starting && !self.seen_alive) || self.not_before.is_some_and(|at| now < at) {
@@ -263,7 +300,7 @@ impl Kept {
         }
         self.starts.retain(|at| now.duration_since(*at) < CRASH_WINDOW);
         let kill = match health {
-            Health::Hung { pid } => Some(pid),
+            Health::Hung { pid, .. } => Some(pid),
             _ => None,
         };
         let what = if kill.is_some() { "stopped responding" } else { "stopped" };
@@ -288,7 +325,19 @@ impl Kept {
         };
         self.starts.push(now);
         self.seen_alive = false;
+        self.silent = None;
         Step::Start { kill, say }
+    }
+
+    /// Its process has been seen hung for `HUNG_CONFIRM` awake, with no wake between.
+    fn hang_confirmed(&self, now: Instant) -> bool {
+        self.silent.is_some_and(|silent| now.saturating_duration_since(silent.since) >= HUNG_CONFIRM)
+    }
+
+    /// Its process was seen hung, and that is not confirmed yet: it may only be catching up on a
+    /// beat the machine's sleep made stale.
+    fn hang_unconfirmed(&self, now: Instant) -> bool {
+        self.silent.is_some() && !self.hang_confirmed(now)
     }
 
     /// A process this supervisor started is still within its startup grace: it has not been
@@ -306,9 +355,20 @@ fn in_startup_grace(running: bool, last_start: Option<Instant>, seen_alive: bool
 /// Whether the supervisor does the scheduler's and the watchdog's rounds itself: on the hub,
 /// while no daemon is there to. A daemon it has just started is not beating yet but will do
 /// them, and doing them here too would fire a schedule or raise a notice twice in its first
-/// minute (round 1, above all).
-fn fallback_rounds(hub: bool, daemon_alive: bool, daemon_starting: bool) -> bool {
-    hub && !daemon_alive && !daemon_starting
+/// minute (round 1, above all). `daemon_answering` is `answering`'s.
+fn fallback_rounds(hub: bool, daemon_answering: bool, daemon_starting: bool) -> bool {
+    hub && !daemon_answering && !daemon_starting
+}
+
+/// Whether a hub is there to do its own rounds (decision D143): one beating, and one whose
+/// process runs and whose stale beat may only be the machine's sleep: the round that sees the
+/// wake, and until its hang is confirmed. A hub that is gone, or confirmed hung, is not.
+fn answering(health: Health, kept: &Kept, woke: bool, now: Instant) -> bool {
+    match health {
+        Health::Alive => true,
+        Health::Hung { .. } => woke || kept.hang_unconfirmed(now),
+        Health::Down => false,
+    }
 }
 
 /// What a background check of `update.mode` came to.
@@ -379,6 +439,10 @@ pub struct State {
     jobs: Option<crate::jobs::Jobs>,
     /// The background check of `update.mode` under way, if one is (decision D98).
     update_check: OneAtATime<UpdateCheck>,
+    /// The wall clock and the monotonic one as each round last looked at them (decision D143).
+    clock: AwakeClock,
+    /// The clocks jumped at this round's look: the machine has just woken (or its clock was set).
+    pub(crate) woke: bool,
 }
 
 impl State {
@@ -392,7 +456,10 @@ fn daemon_health(paths: &Paths, now: DateTime<Utc>) -> Health {
         return Health::Alive;
     }
     match daemon::running_heartbeat(paths) {
-        Some(beat) => Health::Hung { pid: beat.pid },
+        Some(beat) => Health::Hung {
+            pid: beat.pid,
+            beat: DateTime::parse_from_rfc3339(&beat.beat).ok().map(|at| at.with_timezone(&Utc)),
+        },
         None => Health::Down,
     }
 }
@@ -556,6 +623,7 @@ async fn keep(
     paths: &Paths,
     settings: &Settings,
     wanted: Services,
+    woke: bool,
 ) -> Option<(AlertLevel, String)> {
     let service = one.service();
     let name = service.name;
@@ -568,10 +636,13 @@ async fn keep(
     if !one.enabled(wanted, settings) {
         return None;
     }
-    let step = kept.decide(service, one.health(paths), Instant::now(), &one.log_file(paths));
+    let step = kept.decide(service, one.health(paths), woke, Instant::now(), &one.log_file(paths));
     let Step::Start { kill, say } = step else { return None };
     if let Some(pid) = kill {
-        log(&format!("{name} (pid {pid}) is not responding; killing it"));
+        let awake = HUNG_CONFIRM.as_secs();
+        log(&format!(
+            "{name} (pid {pid}) is not responding (its beat stale, and still after {awake} s awake); killing it"
+        ));
         if !kill_and_wait(kept, pid, KILL_WAIT).await {
             log(&format!("{name} (pid {pid}) is still there after SIGKILL; starting anyway"));
         }
@@ -613,8 +684,9 @@ async fn keep_services(
     state: &mut State,
 ) -> Vec<(AlertLevel, String)> {
     let mut said = Vec::new();
+    let woke = state.woke;
     for (one, kept) in state.each() {
-        said.extend(keep(one, kept, paths, settings, wanted).await);
+        said.extend(keep(one, kept, paths, settings, wanted, woke).await);
     }
     said
 }
@@ -637,9 +709,18 @@ pub(crate) async fn watch_update(
         true => Some(state.healthy_since.unwrap_or(now)),
         false => None,
     };
+    // The machine has just woken: the update's wall-clock time ran on while it slept, and a hub
+    // still catching up on its beat is not one that failed to come up (decision D143).
+    if state.woke {
+        return None;
+    }
     let crashed = state.kept.iter().any(|kept| kept.starts.len() >= CRASH_STARTS);
     let up = state.healthy_since.map(|since| now.duration_since(since));
-    let verdict = crate::update::verdict(pending, Utc::now(), up, crashed);
+    let wall = Utc::now();
+    let slept = DateTime::parse_from_rfc3339(&pending.started_at)
+        .map(|at| state.clock.slept_between(at.with_timezone(&Utc), wall))
+        .unwrap_or_default();
+    let verdict = crate::update::verdict(pending, wall - slept, up, crashed);
     if verdict == crate::update::Verdict::Wait {
         return None;
     }
@@ -753,6 +834,10 @@ pub async fn round(
     state: &mut State,
 ) -> Vec<(&'static str, AlertLevel, String)> {
     let mut raised = Vec::new();
+    state.woke = state.clock.observe(Utc::now(), Instant::now()).is_some();
+    if state.woke {
+        log("the clocks jumped since the last round (the machine slept, or its clock was set)");
+    }
     raised.extend(take_update_check(paths, state).await);
     if state.exit {
         // A new binary is in place and everything is stopped: nothing more is started or fired
@@ -787,11 +872,13 @@ pub async fn round(
         }
     }
     // The scheduler and the watchdog are modules of the daemon. The supervisor does their rounds
-    // only on the hub, while no daemon is there (it is off, down, or hung) and none it started is
-    // still starting, and then carries out here what they find to do. A node does none: the
-    // stores are the hub's.
-    let daemon_alive = daemon::alive(paths, Utc::now());
-    if fallback_rounds(wanted.hub, daemon_alive, state.kept[Managed::Hub as usize].starting(Instant::now())) {
+    // only on the hub, while no daemon is there (it is off, down, or confirmed hung) and none it
+    // started is still starting, and then carries out here what they find to do. A node does
+    // none: the stores are the hub's.
+    let now = Instant::now();
+    let hub = &state.kept[Managed::Hub as usize];
+    let daemon_answering = answering(daemon_health(paths, Utc::now()), hub, state.woke, now);
+    if fallback_rounds(wanted.hub, daemon_answering, hub.starting(now)) {
         let jobs =
             state.jobs.get_or_insert_with(|| crate::jobs::Jobs::here(paths, nypi_core::pulse::PulseBus::new())).clone();
         let fired = scheduler::run_once(paths, &settings.dmn, &mut state.checked, None);
@@ -801,7 +888,7 @@ pub async fn round(
         let interval = Duration::from_secs(settings.watchdog.interval_seconds.max(5));
         if settings.watchdog.enabled && state.last_watchdog.is_none_or(|at| at.elapsed() >= interval) {
             state.last_watchdog = Some(Instant::now());
-            let found = watchdog::run_once(paths, &settings.watchdog);
+            let found = watchdog::run_once(paths, &settings.watchdog, &state.clock);
             let found = tokio::time::timeout(watchdog::ROUND_LIMIT, found).await.unwrap_or_default();
             raised.extend(found.reports.into_iter().map(|(level, message)| ("watchdog", level, message)));
             found.orders.into_iter().for_each(|order| jobs.take(order));
@@ -853,6 +940,7 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
     let _ = write_heartbeat(paths, &beat);
     let mut state = State::default();
     let mut ticks = tokio::time::interval(scheduler::CHECK_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
@@ -1046,6 +1134,159 @@ mod tests {
         assert!(fallback_rounds(true, false, false), "no daemon: the supervisor does them");
         assert!(!fallback_rounds(true, true, false), "a daemon beating does them");
         assert!(!fallback_rounds(false, false, false), "a node does none");
+    }
+
+    /// A hub's beat as `nypi hub run` writes it, for this very process, at the wall-clock `at`.
+    fn beat_at(paths: &Paths, at: DateTime<Utc>) {
+        std::fs::create_dir_all(paths.home.join("run")).unwrap();
+        let beat = daemon::Heartbeat {
+            pid: std::process::id(),
+            started: at.to_rfc3339(),
+            beat: at.to_rfc3339(),
+            clients: 0,
+            busy: true,
+            cwd: "/".into(),
+            channels: Vec::new(),
+            threads: 1,
+        };
+        ProcessStatus::at(paths.hub_status()).write(&beat).unwrap();
+    }
+
+    /// One of the supervisor's rounds for the hub, at made-up clocks: look at them, read the
+    /// hub's beat, decide, and say whether the supervisor would do the hub's rounds itself.
+    fn hub_round(
+        paths: &Paths,
+        clock: &mut AwakeClock,
+        kept: &mut Kept,
+        wall: DateTime<Utc>,
+        mono: Instant,
+    ) -> (Step, bool) {
+        let woke = clock.observe(wall, mono).is_some();
+        let health = daemon_health(paths, wall);
+        let step = kept.decide(DAEMON, health, woke, mono, Path::new("hub.log"));
+        let fallback = fallback_rounds(true, answering(health, kept, woke, mono), kept.starting(mono));
+        (step, fallback)
+    }
+
+    /// Decision D143, what was seen in production: a laptop that sleeps longer than the hub's
+    /// stale time, and wakes for moments through the night, with the supervisor's timer firing
+    /// before the hub's next beat each time. The hub is never killed, and the supervisor never does
+    /// its rounds beside it. The clocks are made up, so nothing here waits.
+    #[test]
+    fn a_wake_never_kills_a_live_hub_nor_doubles_its_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let (w0, m0) = (Utc::now() - chrono::Duration::days(1), Instant::now());
+        let (mut clock, mut kept) = (AwakeClock::default(), Kept::default());
+        beat_at(&paths, w0 - chrono::Duration::seconds(5));
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, w0, m0), (Step::Nothing, false), "beating");
+        // It beat once more, then the machine slept ten minutes; the supervisor's next round
+        // comes 30 s of awake time after the last, before the hub's beat loop looks again.
+        beat_at(&paths, w0 + chrono::Duration::seconds(10));
+        let (mut wall, mut mono) = (w0 + chrono::Duration::seconds(630), m0 + Duration::from_secs(30));
+        assert!(matches!(daemon_health(&paths, wall), Health::Hung { .. }), "its beat is ten minutes old");
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono), (Step::Nothing, false), "it just woke");
+        // A night of Power Naps: fifteen minutes asleep, then a round on each wake, the hub's
+        // beat never caught up in between (as bad as it can be).
+        for nap in 0..40 {
+            wall += chrono::Duration::seconds(900 + 30);
+            mono += Duration::from_secs(30);
+            assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono), (Step::Nothing, false), "nap {nap}");
+        }
+        // The first look after a wake: confirmation starts there, and the next round, still
+        // within it, leaves the hub its rounds too.
+        wall += chrono::Duration::seconds(30);
+        mono += Duration::from_secs(30);
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono), (Step::Nothing, false), "still confirming");
+        // It beats again: alive, and nothing of the hang is left.
+        beat_at(&paths, wall + chrono::Duration::seconds(2));
+        wall += chrono::Duration::seconds(30);
+        mono += Duration::from_secs(30);
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono), (Step::Nothing, false));
+        assert!(kept.silent.is_none() && kept.starts.is_empty(), "never started again");
+    }
+
+    /// Decision D143: a hub that runs and does not beat while the machine stays awake is killed and
+    /// started again, once it has stayed so for `HUNG_CONFIRM`: not at the first look. A wake in
+    /// between, or a beat that moves, starts the confirmation again.
+    #[test]
+    fn a_hub_hung_while_awake_is_killed_once_that_is_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        let (w0, m0) = (Utc::now() - chrono::Duration::days(1), Instant::now());
+        let (mut clock, mut kept) = (AwakeClock::default(), Kept::default());
+        beat_at(&paths, w0 - chrono::Duration::seconds(5));
+        hub_round(&paths, &mut clock, &mut kept, w0, m0);
+        let at = |secs: u64| (w0 + chrono::Duration::seconds(secs as i64), m0 + Duration::from_secs(secs));
+        let round = |clock: &mut AwakeClock, kept: &mut Kept, secs: u64| {
+            let (wall, mono) = at(secs);
+            hub_round(&paths, clock, kept, wall, mono)
+        };
+        // Its beat goes stale at 85 s; the rounds every 30 s awake.
+        assert_eq!(round(&mut clock, &mut kept, 30), (Step::Nothing, false));
+        assert_eq!(round(&mut clock, &mut kept, 60), (Step::Nothing, false));
+        assert_eq!(round(&mut clock, &mut kept, 90), (Step::Nothing, false), "first seen hung: not confirmed");
+        assert_eq!(round(&mut clock, &mut kept, 120), (Step::Nothing, false), "30 s of it");
+        // The machine slept a minute between two rounds: the confirmation starts again.
+        let (wall, mono) = at(150);
+        let slept = wall + chrono::Duration::seconds(60);
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, slept, mono), (Step::Nothing, false), "woke");
+        let later = |secs: u64| (slept + chrono::Duration::seconds(secs as i64), mono + Duration::from_secs(secs));
+        let (wall, mono2) = later(30);
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono2), (Step::Nothing, false));
+        // Its beat moved and is still stale (as a clock set back would leave it): again from here.
+        beat_at(&paths, slept - chrono::Duration::seconds(100));
+        let (wall, mono3) = later(60);
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono3), (Step::Nothing, false), "a new beat");
+        let (wall, mono4) = later(90);
+        assert_eq!(hub_round(&paths, &mut clock, &mut kept, wall, mono4), (Step::Nothing, false));
+        // A minute awake with no beat and no wake: killed, said, and its rounds are the
+        // supervisor's until the new hub is up.
+        let (wall, mono5) = later(120);
+        let (step, _) = hub_round(&paths, &mut clock, &mut kept, wall, mono5);
+        let me = std::process::id();
+        assert_eq!(
+            step,
+            Step::Start {
+                kill: Some(me),
+                say: Some((
+                    AlertLevel::Warning,
+                    "The hub had stopped responding and was started again. Any task it was on is resumed.".into()
+                )),
+            }
+        );
+        assert!(kept.silent.is_none());
+        assert!(!answering(daemon_health(&paths, wall), &kept, false, mono5), "a confirmed hang does no rounds");
+    }
+
+    /// A hub whose process is gone is started again at the first look, a wake or not, under the
+    /// rules it always had: its startup grace, and a pause for one that keeps stopping.
+    #[test]
+    fn a_hub_that_is_gone_is_started_again_at_once() {
+        let log = Path::new("hub.log");
+        let m0 = Instant::now();
+        let mut kept = Kept::default();
+        assert_eq!(kept.decide(DAEMON, Health::Down, false, m0, log), Step::Start { kill: None, say: None }, "first");
+        let at = |secs: u64| m0 + Duration::from_secs(secs);
+        assert_eq!(kept.decide(DAEMON, Health::Down, false, at(30), log), Step::Nothing, "still starting");
+        assert_eq!(kept.decide(DAEMON, Health::Alive, false, at(40), log), Step::Nothing);
+        let restarted = Step::Start {
+            kill: None,
+            say: Some((
+                AlertLevel::Warning,
+                "The hub had stopped and was started again. Any task it was on is resumed.".into(),
+            )),
+        };
+        assert_eq!(kept.decide(DAEMON, Health::Down, true, at(50), log), restarted, "gone, after a wake too");
+        assert_eq!(kept.decide(DAEMON, Health::Alive, false, at(60), log), Step::Nothing);
+        let Step::Start { say: Some((level, said)), .. } = kept.decide(DAEMON, Health::Down, false, at(70), log) else {
+            panic!("started again")
+        };
+        assert_eq!(level, AlertLevel::Error, "three starts in ten minutes: {said}");
+        assert_eq!(kept.decide(DAEMON, Health::Down, false, at(200), log), Step::Nothing, "left alone for a while");
+        assert!(matches!(kept.decide(DAEMON, Health::Down, false, at(400), log), Step::Start { .. }));
+        assert!(!answering(Health::Down, &kept, true, at(400)), "nobody to do the rounds");
+        assert!(fallback_rounds(true, answering(Health::Down, &kept, true, at(400)), false));
     }
 
     /// A hung child killed with SIGKILL is reaped before anything takes its place, so its socket
