@@ -189,7 +189,8 @@ stitches them from the planes' logs (§3).
 What Lucia knows and believes, read only (`/api/brain/*`):
 
 - **Vault:** notes by folder with a filter; a note opens beside the list (`?path=`), its `[[links]]` followed in
-  place.
+  place. With none asked for, a wide window opens the note changed last, found in the list the view reads (of each
+  folder, the 200 notes changed last).
 - **Memory:** what Lucia remembers, searched and sorted by when, how important, or how often recalled; a sensitive
   one shows that it exists, not its text.
 - **Portrait:** what Lucia has learned about the user, by category, each trait with the user's own words it
@@ -279,8 +280,9 @@ name the goal they serve and the activation that started them (`goalId`, `spawne
 its project folder (`vault`), which is what ties goals to tasks on the board. The screens that show them are D86's.
 
 **What waits on the user** (the home screen's inbox, decision D146) is read the same way and kept nowhere: the
-approvals that wait now, the join requests, the alerts of the day not yet acknowledged, and, where a chat model is
-set, each decision Lucia asked for in the conversation that nobody answered: a turn of `chat/turns.jsonl` the
+approvals that wait now, the join requests, the alerts of the day not yet acknowledged (taken from the audit log
+as its lines are read, so a look at a log nothing was appended to reads none of it again, decision D147), and, where
+a chat model is set, each decision Lucia asked for in the conversation that nobody answered: a turn of `chat/turns.jsonl` the
 Principal had her give with `choices` or a question (`ask_user`), among the turns the page is sent, until a later
 turn holds the user's words or files, or its key (`decision:<turn_id>`) is acknowledged. With chat in front a task
 that ended asking the user, stalled, or lost its process is not listed (its note is a worker's words before any
@@ -290,9 +292,10 @@ nobody else would ask. The inbox's length is the one count the page's badges and
 **What the program is made of** (the System screen) is written out in the board service
 (`crates/nypi-board/src/topology.rs`): the modules, their regions, and their connections. That structure lives
 in the code, so it is kept honest by a test, not by discovery: every module names a source file that must exist,
-every file of the core crate must be a module or be listed as part of one, and every connection must join two
-modules. The state of each module is read fresh from the runtimes that report, the supervisor's and the hub's
-heartbeats, the settings, the stores, and the last day of the audit log.
+and every connection must join two modules (decision D147: a new file of the core crate is no longer held to a
+list). The state of each module is read fresh from the runtimes that report, the supervisor's and the hub's
+heartbeats, the settings, the stores, the conversation's turns, and the last day of the audit log; how many things
+wait on the user it takes from the inbox, and of approvals it says only that one waits.
 
 **What only exists inside a running process** (the current step, the reply being generated, a pending approval, the
 steering queue, context usage, a retry wait) is published directly in process (decision D127):
@@ -310,10 +313,16 @@ steering queue, context usage, a retry wait) is published directly in process (d
   `board_host::Voice` (`say`/`typing` straight into `PrimaryStream`, never counted as somebody reading). Tasks of a dead
   process are resumed or cancelled through the ledger, as `nypi tasks` does.
 
-**The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`, `/api/principal`,
+**Only what is read (decision D147).** A field, a type, or an endpoint is there for a reader, the page or NyPi.app,
+and goes with its last one. The home screen (`/api/now`, and the stream's `now` event) is made again every two
+seconds while a stream follows it, so it carries only what is drawn from it: the inbox, the runtimes that report,
+the tree of tasks and the goals they serve, the devices, and the two planes in brief. What one view shows, that view
+reads where it is shown (the Vault its list, Health its telemetry, the System map its own counts).
+
+**The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`,
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
-verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks), `/api/system`
-(the map; `/api/topology` is the same), `/api/activity`, `/api/settings` (every model setting, the models there
+verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks), `/api/topology`
+(the System map), `/api/activity`, `/api/settings` (every model setting, the models there
 are, who runs the Principal, and every prompt; decisions D106, D137, changed by the `setModel`, `setThinking`,
 `setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
@@ -328,7 +337,7 @@ passive after it has been hidden for 20 seconds, and at once for one opened whil
 seen; NyPi.app's menu-bar stream is always passive. The
 `say` action puts the user's words straight into the hub's conversation, in the process (`Voice`, D127). Since D88 every
 stream also carries `plane` events (what chat or the Principal is doing, as it reports it to the desk, `idle` when
-it ends), `/api/now` and `/api/principal` put the current one on the planes' cards (`live`), `/api/task/:id` adds
+it ends), `/api/now` puts the current one on the planes' cards (`live`), `/api/task/:id` adds
 `report`, `manifest`, `verifiedRefs`, `unknownRefs`, and `uncheckedChange`, and `/api/activation/:id` adds
 `briefing`, `disposition` on its row, and `nudged` steps. Since D89 `/api/chat` and the `chat` event carry `live` too, so the Chat
 screen opened in the middle of a turn shows it at once. Since D101 that is everything the turn wrote: `live` (and a

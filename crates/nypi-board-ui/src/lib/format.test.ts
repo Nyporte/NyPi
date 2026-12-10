@@ -1,6 +1,6 @@
 // How money, tokens, Cache Hit, durations, and dates read.
 import { describe, expect, it } from "vitest";
-import { ago, cacheHit, clock, cost, dayLabel, dueDay, dueOver, duration, durationShort, isPast, localDay, moneyTick, pct, plural, priorityCode, shortDate, shortModel, stamp, tokens, until, usageLine, withoutFrontMatter } from "./format";
+import { ago, cacheHit, clock, cost, dayLabel, dueDay, dueOver, duration, isPast, localDay, moneyTick, pct, plural, priorityCode, shortDate, shortModel, stamp, tokens, until, usageLine, withoutFrontMatter } from "./format";
 
 describe("format", () => {
   it("cost: two significant digits below a dollar, cents above, whole dollars from a thousand", () => {
@@ -61,10 +61,9 @@ describe("format", () => {
     expect(duration(86_380_000)).toBe("1d");
     expect(duration(95_791_900)).toBe("1d 3h");
     expect(duration(null)).toBe("—");
-    expect(durationShort(410)).toBe("410ms");
-    expect(durationShort(1900)).toBe("1.9s");
-    expect(durationShort(1_202_100)).toBe(duration(1_202_100));
-    expect(durationShort(1_202_100)).toBe("20m 2s");
+    expect(duration(410)).toBe("410ms");
+    expect(duration(1900)).toBe("1.9s");
+    expect(duration(1_202_100)).toBe("20m 2s");
   });
   it("ago", () => {
     const now = Date.parse("2026-11-22T12:00:00Z");

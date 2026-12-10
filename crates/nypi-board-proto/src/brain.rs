@@ -5,29 +5,19 @@
 
 use serde::{Deserialize, Serialize};
 
-/// `/api/brain/summary`: how much each store holds, and when it last changed.
+/// `/api/brain/summary`: how much each store holds, for the Brain view's tabs.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrainSummary {
     pub agent: String,
     pub vault_notes: u32,
-    pub vault_updated: Option<String>,
     pub memories: u32,
-    pub memory_updated: Option<String>,
     pub portrait_traits: u32,
-    pub portrait_updated: Option<String>,
-    pub self_bytes: u64,
-    pub self_updated: Option<String>,
     pub reflections: u32,
-    pub reflections_updated: Option<String>,
     /// Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`).
     pub dmn_today: u32,
     pub assets: u32,
-    pub outbox_pending: u32,
-    pub outbox_sent: u32,
-    pub specialists: u32,
-    pub schedules: u32,
 }
 
 /// `/api/brain/memories?q=&sort=recent|importance|recalls&limit=`.

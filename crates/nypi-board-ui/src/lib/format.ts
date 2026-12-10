@@ -88,11 +88,6 @@ export function duration(ms: number | null | undefined): string {
   return hours % 24 ? `${d}d ${hours % 24}h` : `${d}d`;
 }
 
-/** The same form as `duration`, for the places that used to have a shorter one. */
-export function durationShort(ms: number): string {
-  return duration(ms);
-}
-
 function toDate(at: string | Date): Date {
   return at instanceof Date ? at : new Date(at);
 }

@@ -30,8 +30,8 @@ type Props = { principal: Principal | null; live: PlaneLive | null; large?: bool
 export const PrincipalCard = memo(function PrincipalCard({ principal, live, large }: Props) {
   const flying = isFlying(live);
   const active = principal?.active ?? null;
-  // A Principal's flight is one activation; older boards named it only by the flight's id.
-  const id = (flying ? (live!.activationId ?? live!.id) : null) ?? active?.id ?? null;
+  // A Principal's flight is one activation, which it names.
+  const id = (flying ? live!.activationId : null) ?? active?.id ?? null;
   const busy = flying || !!active;
   const suspended = principal?.suspended ?? [];
   const queued = principal?.queued ?? [];

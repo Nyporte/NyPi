@@ -345,16 +345,6 @@ export async function copyText(value: string): Promise<boolean> {
   }
 }
 
-/** A key and value in a definition grid. */
-export function Fact({ label, children, className }: { label: ReactNode; children: ReactNode; className?: string }) {
-  return (
-    <div className={clsx("min-w-0", className)}>
-      <dt className="label">{label}</dt>
-      <dd className="num mt-0.5 truncate text-sm text-ink">{children}</dd>
-    </div>
-  );
-}
-
 /** A section title inside a page. */
 export function SectionTitle({ children, aside, className }: { children: ReactNode; aside?: ReactNode; className?: string }) {
   return (

@@ -424,32 +424,6 @@ impl Row {
     }
 }
 
-/// Every activation, newest first.
-pub fn rows(reads: &ReadCache, paths: &Paths) -> Vec<Row> {
-    let lines = principal::activation_index(paths);
-    let alive = alive(paths);
-    let mut rows: Vec<Row> = Vec::new();
-    let mut at: HashMap<&str, usize> = HashMap::new();
-    for line in lines.iter() {
-        let index = *at.entry(&line.id).or_insert_with(|| {
-            rows.push(Row::new(&line.id));
-            rows.len() - 1
-        });
-        rows[index].line(line);
-    }
-    for decision in DecisionJournal::new(paths).snapshot().iter() {
-        if let Some(index) = at.get(decision.activation_id.as_str()) {
-            rows[*index].decision(decision);
-        }
-    }
-    rows.reverse();
-    rows.iter_mut().for_each(|row| {
-        let id = row.id.clone();
-        row.settle(|| act(reads, paths, &id), &alive);
-    });
-    rows
-}
-
 /// The one activation `act`, from what a reader already holds: a trace's detail asks this of
 /// every activation in it without reading the logs again.
 pub fn row_of(act: &Arc<Act>, lines: &[ActivationLine], decisions: &[Decision], alive: &HashSet<String>) -> Row {
@@ -577,14 +551,19 @@ mod tests {
         home.created("a-2", 5000);
         home.said("a-2", 10, 5, 1.0);
         assert_eq!(home.spent(40, -1), (1, 5, 1.0));
-        let rows = rows(&home.reads, &home.paths);
-        assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["a-2", "a-1"]);
+        let lines = principal::activation_index(&home.paths);
+        let decisions = DecisionJournal::new(&home.paths).snapshot();
+        let row = |id: &str| {
+            let act = act(&home.reads, &home.paths, id).unwrap();
+            row_of(&act, &lines, &decisions, &alive(&home.paths))
+        };
+        let (cut_off, ended) = (row("a-2"), row("a-1"));
         assert_eq!(
-            (rows[0].state.as_str(), rows[0].cost, rows[0].tokens),
+            (cut_off.state.as_str(), cut_off.cost, cut_off.tokens),
             ("stopped", 1.0, 6),
             "spent, with no decision"
         );
-        assert_eq!((rows[1].state.as_str(), rows[1].cost), ("finished", 0.75));
+        assert_eq!((ended.state.as_str(), ended.cost), ("finished", 0.75));
     }
 
     /// Before D107 only the end said what was spent, and a log may be gone: the journal's line

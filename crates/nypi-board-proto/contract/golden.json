@@ -87,7 +87,6 @@
           "agent": "lucia",
           "model": "provider/model-a",
           "cwd": "~/site",
-          "sessionId": "s-1",
           "connectedAt": "2026-11-30T08:00:00Z",
           "task": {
             "id": "t1",
@@ -112,7 +111,6 @@
           "agent": "lucia",
           "model": "provider/model-a",
           "cwd": "~",
-          "sessionId": "s-2",
           "connectedAt": "2026-11-30T08:30:00Z",
           "task": null,
           "step": {
@@ -123,33 +121,6 @@
           "runCost": 0.0,
           "runStarted": null,
           "dropped": 2
-        }
-      ],
-      "today": {
-        "done": 4,
-        "blocked": 1,
-        "failed": 0,
-        "continuing": 1,
-        "toolCalls": 52,
-        "toolFailures": 2,
-        "retries": 1,
-        "retriesRecovered": 1,
-        "tokensIn": 40000,
-        "tokensOut": 3000,
-        "cacheReadTokens": 120000,
-        "cacheWriteTokens": 8000,
-        "cost": 0.42,
-        "chatCost": 0.05,
-        "principalCost": 0.12,
-        "workerCost": 0.25,
-        "cacheHitPct": 71.42857142857143,
-        "errors": 2,
-        "costWeekAverage": 0.38
-      },
-      "upcoming": [
-        {
-          "at": "2026-11-30T18:00:00Z",
-          "label": "Daily review"
         }
       ],
       "graph": [
@@ -197,23 +168,9 @@
           ]
         }
       ],
-      "vault": [
-        {
-          "path": "00-inbox/idea.md",
-          "modified": "2026-11-30T08:55:00Z"
-        }
-      ],
       "planes": {
         "chat": {
           "on": true,
-          "model": "provider/model-a",
-          "lastAt": "2026-11-30T09:00:00Z",
-          "lastSaid": "clean the build",
-          "lastReply": "On it.",
-          "turnsToday": 6,
-          "readsToday": 3,
-          "timeoutsToday": 0,
-          "signalsToday": 1,
           "live": null
         },
         "principal": {
@@ -262,7 +219,6 @@
             "project": "10-projects/site",
             "plan": "10-projects/site/plan.md",
             "tasks": 3,
-            "lastTask": "t1",
             "spot": "~/projects/site"
           },
           "tasks": [
@@ -537,42 +493,11 @@
       "now": {
         "inbox": [],
         "processes": [],
-        "today": {
-          "done": 0,
-          "blocked": 0,
-          "failed": 0,
-          "continuing": 0,
-          "toolCalls": 0,
-          "toolFailures": 0,
-          "retries": 0,
-          "retriesRecovered": 0,
-          "tokensIn": 0,
-          "tokensOut": 0,
-          "cacheReadTokens": 0,
-          "cacheWriteTokens": 0,
-          "cost": 0.0,
-          "chatCost": 0.0,
-          "principalCost": 0.0,
-          "workerCost": 0.0,
-          "cacheHitPct": null,
-          "errors": 0,
-          "costWeekAverage": 0.0
-        },
-        "upcoming": [],
         "graph": [],
         "devices": [],
-        "vault": [],
         "planes": {
           "chat": {
             "on": false,
-            "model": "",
-            "lastAt": null,
-            "lastSaid": "",
-            "lastReply": "",
-            "turnsToday": 0,
-            "readsToday": 0,
-            "timeoutsToday": 0,
-            "signalsToday": 0,
             "live": null
           },
           "principal": {
@@ -597,7 +522,6 @@
         "prompt": "Clean the build folder.",
         "state": "running",
         "note": "",
-        "owner": "lucia",
         "origin": "principal",
         "created": "2026-11-30T09:00:00Z",
         "updated": "2026-11-30T09:00:18Z",
@@ -630,7 +554,6 @@
         "activation": "a-7",
         "place": "~/site",
         "plan": null,
-        "workspace": "20-tasks/t1",
         "brief": null,
         "findings": null,
         "rounds": 1,
@@ -1244,11 +1167,9 @@
           "It took a minute."
         ],
         "askUser": "Merge it now?",
-        "vaultRef": null,
         "taskIds": [
           "t1"
         ],
-        "artifacts": [],
         "choices": [
           {
             "label": "Merge the branch",
@@ -1375,16 +1296,8 @@
           "It took a minute."
         ],
         "askUser": null,
-        "vaultRef": null,
         "taskIds": [
           "t1"
-        ],
-        "artifacts": [
-          {
-            "kind": "vault",
-            "label": "report",
-            "target": "20-tasks/t1/report.md"
-          }
         ]
       }
     },

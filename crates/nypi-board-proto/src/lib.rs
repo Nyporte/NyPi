@@ -19,24 +19,20 @@ pub use settings::*;
 pub use telemetry::*;
 pub use traces::*;
 
-/// The home screen: what needs the owner, what runs, and the day so far.
+/// The home screen: what waits on the user, and what runs. It is made again every two seconds
+/// while a stream follows it, so it holds only what the page or NyPi.app reads (decision D147).
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Now {
     pub inbox: Vec<InboxItem>,
     pub processes: Vec<Process>,
-    pub today: Today,
-    pub upcoming: Vec<Upcoming>,
     /// What is being worked on, as a tree: a task under the task it works for (decision D80).
     #[serde(default)]
     pub graph: Vec<TaskNode>,
     /// The hub's devices: the computers and phones whose nodes carry out calls.
     #[serde(default)]
     pub devices: Vec<DeviceCard>,
-    /// What changed last in Lucia's vault: the inbox and the workspaces of tasks.
-    #[serde(default)]
-    pub vault: Vec<VaultNote>,
     /// Chat and the Principal (decision D86).
     #[serde(default)]
     pub planes: Planes,
@@ -111,6 +107,7 @@ pub struct HarnessBadge {
     pub available: bool,
 }
 
+/// A note of the vault, as `/api/vault` lists it.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -141,7 +138,6 @@ pub struct Process {
     pub agent: String,
     pub model: String,
     pub cwd: String,
-    pub session_id: String,
     pub connected_at: String,
     /// The task it works on; None when idle.
     pub task: Option<TaskRef>,
@@ -198,45 +194,6 @@ pub enum Step {
     },
 }
 
-/// The day so far, across all three planes (decision D107): the workers' audit logs, chat's
-/// turns, and the Principal's decisions.
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Today {
-    pub done: u32,
-    pub blocked: u32,
-    pub failed: u32,
-    pub continuing: u32,
-    pub tool_calls: u32,
-    pub tool_failures: u32,
-    pub retries: u32,
-    pub retries_recovered: u32,
-    /// Input not read from the provider's cache; what was is `cache_read_tokens`.
-    pub tokens_in: u64,
-    pub tokens_out: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub cost: f64,
-    pub chat_cost: f64,
-    pub principal_cost: f64,
-    pub worker_cost: f64,
-    /// `cache_read / (tokens_in + cache_read + cache_write)`, as a percentage (decision D121).
-    pub cache_hit_pct: Option<f64>,
-    /// Model calls and tool calls that failed today, on any plane.
-    pub errors: u32,
-    /// The average daily cost over the seven days before today.
-    pub cost_week_average: f64,
-}
-
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Upcoming {
-    pub at: String,
-    pub label: String,
-}
-
 /// One task as a story: its header and its steps, oldest first.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -248,7 +205,6 @@ pub struct TaskDetail {
     /// done, blocked, failed, continuing, running, stalled, cancelled, planned.
     pub state: String,
     pub note: String,
-    pub owner: String,
     pub origin: String,
     pub created: String,
     pub updated: String,
@@ -272,12 +228,10 @@ pub struct TaskDetail {
     /// Where it works: the folder, and the device when it is another.
     #[serde(default)]
     pub place: String,
-    /// What the worker works under, as it reads now: the goal's plan, and the workspace's
+    /// What the worker works under, as it reads now: the goal's plan, and its workspace's
     /// brief and findings (decision D86).
     #[serde(default)]
     pub plan: Option<PinnedNote>,
-    #[serde(default)]
-    pub workspace: Option<String>,
     #[serde(default)]
     pub brief: Option<String>,
     #[serde(default)]
@@ -711,8 +665,6 @@ mod tests {
         // What a board before D107 sent reads with the new fields empty.
         let tool: ToolLive = serde_json::from_str(r#"{"callId":"c","name":"bash","status":"running"}"#).unwrap();
         assert_eq!(tool.output_tail, "");
-        let today: Today = serde_json::from_str(r#"{"done":1,"tokensIn":5,"cost":0.5}"#).unwrap();
-        assert_eq!((today.done, today.cache_read_tokens, today.cache_hit_pct), (1, 0, None));
         let turn: ChatTurn = serde_json::from_str(r#"{"turnId":"t","tokens":9}"#).unwrap();
         assert_eq!((turn.tokens, turn.trace_id, turn.duration_ms), (9, None, 0));
     }

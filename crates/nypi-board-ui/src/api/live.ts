@@ -46,8 +46,8 @@ const resyncing = new Set<string>();
  * joined to it, and the whole flight read replaces it, as it is further on (`acceptSnapshot`).
  * - Chat and the Principal: `/api/now`, which (unlike the stream's `now`) carries their flights whole.
  * - A worker: its task's page, `/api/task/<taskId>`, whose `flight` is whole (`/api/now` carries
- *   no worker's). A worker's flight that names no task (a board before D127) cannot be read
- *   again: it is dropped, and the run's next whole `plane` event brings it back. */
+ *   no worker's). A flight of a run that is no task's (a terminal's own session) names none and
+ *   cannot be read again: it is dropped, and the run's next whole `plane` event brings it back. */
 export function recoverFlight(live: PlaneLive): void {
   const board = useBoard.getState();
   if (live.plane === "worker" && !live.taskId) {

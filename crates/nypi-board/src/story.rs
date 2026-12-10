@@ -118,7 +118,6 @@ pub fn detail(
         prompt: task.prompt.clone(),
         state: task.standing(&alive).label().into(),
         note: task.note.clone(),
-        owner: task.owner.clone(),
         origin: task.origin.clone(),
         created: task.created.clone(),
         updated: task.heartbeat_at.clone(),
@@ -223,7 +222,6 @@ fn beside(
     };
     detail.plan =
         task.goal_id.as_deref().and_then(|goal| nypi_core::campaign::plan_path(paths, goal)).and_then(&mut note);
-    detail.workspace = task.workspace.clone();
     if let Some(workspace) = &task.workspace {
         let mut text = |name: &str| note(format!("{workspace}/{name}")).map(|note| note.text);
         detail.brief = text("brief.md");

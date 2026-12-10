@@ -34,7 +34,6 @@ pub struct DailyBucket {
     pub output_tokens: u64,
     pub cache_hit_pct: Option<f64>,
     pub turns: u32,
-    pub activations: u32,
     pub tasks_done: u32,
     pub tasks_failed: u32,
     pub errors: u32,

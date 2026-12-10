@@ -8,7 +8,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { TraceDetail, TraceSummary } from "@/api/types";
 import { useApi } from "@/lib/useApi";
-import { cost, durationShort, pct } from "@/lib/format";
+import { cost, duration, pct } from "@/lib/format";
 import { useBoard } from "@/store";
 import { Reveal } from "@/components/detail/parts";
 import { PLANE_NAME, PlaneDot, Skeleton, Spinner } from "@/components/ui";
@@ -33,7 +33,7 @@ function Steps({ id, running }: { id: string; running: boolean }) {
             {s.isError && <CircleAlert className="h-3 w-3 shrink-0 text-err" />}
             {s.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
             <span className="flex-1" />
-            <span className="num shrink-0 text-2xs text-ink-3">{durationShort(s.durationMs)}</span>
+            <span className="num shrink-0 text-2xs text-ink-3">{duration(s.durationMs)}</span>
           </button>
         </li>
       ))}
@@ -70,7 +70,7 @@ export function InlineTrace({ summary }: { summary: TraceSummary }) {
           ))}
         </span>
         <span className="truncate" title={chain}>{chain}</span>
-        <span className="num shrink-0">{durationShort(summary.durationMs)}</span>
+        <span className="num shrink-0">{duration(summary.durationMs)}</span>
         {summary.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
         {summary.hasError && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="错误" />}
         {summary.hasRetry && <RotateCw className="h-3 w-3 shrink-0 text-warn" aria-label="重试" />}

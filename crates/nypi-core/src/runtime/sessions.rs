@@ -99,7 +99,6 @@ impl Runtime {
         if let Some(board) = &self.board {
             let model = &self.agent.config.model;
             board.model(&model.reference(), model.context_window);
-            board.session(&session.header.id);
         }
         *self.session.lock().unwrap() = session;
     }
@@ -197,9 +196,6 @@ impl Runtime {
         session.append_model_change(&model.provider, &model.id)?;
         self.inspector.set_session(&session.header.id);
         self.agent.config.session_id = Some(session.header.id.clone());
-        if let Some(board) = &self.board {
-            board.session(&session.header.id);
-        }
         *self.session.lock().unwrap() = session;
         self.agent.messages.clear();
         *self.citations.lock().unwrap() = crate::citations::CitationIndex::from_messages(&[]);

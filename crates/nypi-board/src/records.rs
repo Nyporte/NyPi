@@ -1,18 +1,18 @@
-//! What the board reads from NyPi's stores (decision D56): the task ledger, the audit log, and
-//! the schedules, turned into the page's types. Read-only; nothing here writes.
+//! What the board reads from NyPi's stores (decision D56): the task ledger, the audit log, the
+//! conversation's turns, and the hub's register, turned into the page's types. Read-only;
+//! nothing here writes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, Today, Upcoming, VaultNote};
+use nypi_board_proto::{ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, VaultNote};
 use nypi_core::chat::TurnRecord;
 use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
-use nypi_core::read_model::audit::{AlertNote, AuditScan, Note};
+use nypi_core::read_model::audit::AlertNote;
 use nypi_core::read_model::story::{capitalized, compact};
-use nypi_core::schedule::{Schedule, parse_time};
+use nypi_core::schedule::parse_time;
+use nypi_vault::vault::NoteFile;
 use serde_json::Value;
-
-use nypi_vault::vault::{INBOX, NoteFile, Vault, WORKSPACES};
 
 use super::hub::Approval;
 
@@ -21,76 +21,6 @@ fn pulse_kind(record: &Value) -> &str {
         return "";
     }
     record["payload"]["payload"]["kind"].as_str().unwrap_or_default()
-}
-
-/// The day so far as the read model's scan of the audit log has it (decision D127): what the
-/// workers did and how it went, from the same records every view reads. What any plane spent is
-/// not counted here: `today_across` takes it from the read model's economics.
-pub fn today(day: &AuditScan) -> Today {
-    let mut today = Today::default();
-    today.errors += day.calls.iter().filter(|call| call.error).count() as u32;
-    for pulse in &day.pulse_notes {
-        match pulse.kind.as_str() {
-            "runSettled" => match pulse.settled.as_deref().unwrap_or_default() {
-                "done" => today.done += 1,
-                "blocked" => today.blocked += 1,
-                "failed" => today.failed += 1,
-                _ => today.continuing += 1,
-            },
-            "toolFinished" => {
-                today.tool_calls += 1;
-                if pulse.is_error {
-                    today.tool_failures += 1;
-                    today.errors += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    for note in day.harness.iter().filter(|note| note.plane == "worker") {
-        match &note.note {
-            Note::Retry { attempt: 1, .. } => today.retries += 1,
-            Note::RetryEnd { success: true, .. } => today.retries_recovered += 1,
-            _ => {}
-        }
-    }
-    today
-}
-
-/// The day so far across the three planes (decision D107): the read model's scan of the last 24
-/// hours (`day`) for what the workers did, chat's failed reads, and what every plane spent in
-/// those hours and the seven days before, as the read model counts it (decision D121), so the
-/// strip and `inspect_system` say the same.
-pub fn today_across(
-    reads: &nypi_core::read_model::ReadCache,
-    paths: &nypi_core::config::Paths,
-    day: &AuditScan,
-    now: DateTime<Utc>,
-) -> Today {
-    use nypi_core::read_model::{Economics, Plane};
-    let mut today = today(day);
-    let since = now - chrono::Duration::hours(24);
-    let at = |text: &str| DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc));
-    for turn in nypi_core::chat::turns(paths).iter() {
-        if at(&turn.at).is_some_and(|at| at >= since) {
-            today.errors += turn.tool_calls.iter().filter(|call| call.is_error).count() as u32;
-        }
-    }
-    let spent = Economics::over(reads, paths, since.timestamp_millis(), now.timestamp_millis() + 1);
-    let total = spent.total.usage;
-    today.tokens_in = total.input_tokens;
-    today.cache_read_tokens = total.cache_read_tokens;
-    today.cache_write_tokens = total.cache_write_tokens;
-    today.tokens_out = total.output_tokens;
-    today.chat_cost = spent.plane(Plane::Chat).usage.cost;
-    today.principal_cost = spent.plane(Plane::Principal).usage.cost;
-    today.worker_cost = spent.plane(Plane::Worker).usage.cost;
-    today.cost = total.cost;
-    today.cache_hit_pct = total.cache_hit_pct();
-    let now_ms = now.timestamp_millis();
-    let week = Economics::over(reads, paths, now_ms - 8 * 86_400_000, now_ms - 86_400_000);
-    today.cost_week_average = week.total.usage.cost / 7.0;
-    today
 }
 
 /// What the inbox is read from.
@@ -222,26 +152,6 @@ fn alert(record: &Value) -> Option<(String, &str, &str)> {
     Some((level, alert["message"].as_str()?, at))
 }
 
-/// The next firings, soonest first. Conditions have no time; they are listed after.
-pub fn upcoming(schedules: &[Schedule], now: DateTime<Utc>, limit: usize) -> Vec<Upcoming> {
-    let mut timed = Vec::new();
-    let mut waiting = Vec::new();
-    for schedule in schedules {
-        let next = schedule.next_fire(now);
-        let label = format!("{} — {}", schedule.trigger.describe(), schedule.action.text());
-        match next {
-            Some(at) => timed.push((at, label)),
-            None => waiting.push(Upcoming { at: String::new(), label }),
-        }
-    }
-    timed.sort();
-    let mut list: Vec<Upcoming> =
-        timed.into_iter().map(|(at, label)| Upcoming { at: at.to_rfc3339(), label }).collect();
-    list.extend(waiting);
-    list.truncate(limit);
-    list
-}
-
 /// Tasks ended longer ago than this are not in the tree.
 const GRAPH_RECENT_MINUTES: i64 = 60;
 const GRAPH_SHOWN: usize = 40;
@@ -365,16 +275,6 @@ pub fn devices(
         card.paired.dedup();
     }
     cards
-}
-
-/// The notes of the vault's inbox and of its task workspaces that changed last; none where there
-/// is no vault yet.
-pub fn vault_activity(vault: &std::path::Path, limit: usize) -> Vec<VaultNote> {
-    let Ok(vault) = Vault::open_existing(vault) else { return Vec::new() };
-    let mut found: Vec<NoteFile> =
-        [INBOX, WORKSPACES].into_iter().flat_map(|folder| vault.note_files(folder)).collect();
-    found.sort_by_key(|note| std::cmp::Reverse(note.modified));
-    found.into_iter().take(limit).map(vault_note).collect()
 }
 
 /// A note of the vault's as a listing shows it.
@@ -532,7 +432,8 @@ mod tests {
     }
 
     fn alert_note(seq: u32, message: &str) -> AlertNote {
-        AlertNote { key: format!("s1:{seq}"), level: "warning".into(), message: message.into(), since: "x".into() }
+        let (level, message, since) = ("warning".into(), message.into(), "x".into());
+        AlertNote { at: 0, key: format!("s1:{seq}"), level, message, since }
     }
 
     /// A turn of chat's as its log keeps it.
@@ -714,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_at_a_look_is_a_tree_of_tasks_its_devices_and_the_vaults_last_notes() {
+    fn the_hub_at_a_look_is_a_tree_of_tasks_and_its_devices() {
         let now = Utc::now();
         let at = |minutes: i64| (now - chrono::Duration::minutes(minutes)).to_rfc3339();
         let mut parent = task("t-parent", TaskState::Waiting, None, "s1");
@@ -793,16 +694,5 @@ mod tests {
         assert_eq!(wire["harnesses"][0], serde_json::json!({ "name": "agy", "available": true }));
         assert!(cards[1].harnesses.is_empty());
         assert!(!devices(&register, &peers, false)[0].connected, "a register nobody keeps is not believed");
-
-        let vault = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(vault.path().join("00-inbox")).unwrap();
-        std::fs::create_dir_all(vault.path().join("10-workspaces/261119-deploy")).unwrap();
-        std::fs::create_dir_all(vault.path().join("20-playbooks")).unwrap();
-        std::fs::write(vault.path().join("00-inbox/note.md"), "x").unwrap();
-        std::fs::write(vault.path().join("10-workspaces/261119-deploy/findings.md"), "x").unwrap();
-        std::fs::write(vault.path().join("20-playbooks/deploy.md"), "x").unwrap();
-        let mut notes: Vec<String> = vault_activity(vault.path(), 6).into_iter().map(|note| note.path).collect();
-        notes.sort();
-        assert_eq!(notes, ["00-inbox/note.md", "10-workspaces/261119-deploy/findings.md"]);
     }
 }

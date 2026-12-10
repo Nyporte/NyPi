@@ -94,7 +94,6 @@ pub struct RunCard {
     pub model: String,
     pub context_window: u64,
     pub cwd: String,
-    pub session_id: String,
     pub task: Option<LinkTask>,
 }
 
@@ -345,11 +344,6 @@ impl BoardLink {
             card.model = model.to_string();
             card.context_window = context_window;
         }
-        self.tell_card();
-    }
-
-    pub fn session(&self, session_id: &str) {
-        self.card.lock().unwrap().session_id = session_id.to_string();
         self.tell_card();
     }
 

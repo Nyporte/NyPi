@@ -492,7 +492,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             json(&board, StatusCode::OK, &now)
         }
         (&Method::GET, "/api/activity") => activity(&board, &query).await,
-        (&Method::GET, "/api/topology" | "/api/system") => topology(&board).await,
+        (&Method::GET, "/api/topology") => topology(&board).await,
         (&Method::GET, "/api/chat") => {
             // As many as the page follows, whatever was asked: the conversation may be years long.
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
@@ -502,19 +502,6 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             })
             .await;
             answer(&board, view.map(|view| ChatView { live: board.hub.plane("chat"), ..view }))
-        }
-        (&Method::GET, "/api/principal") => {
-            let view = read_through(&board, |reads, paths, settings| {
-                Ok(planes::principal_view(reads, paths, settings, chrono::Utc::now()))
-            })
-            .await;
-            answer(
-                &board,
-                view.map(|mut view| {
-                    view.card.live = board.hub.plane("principal");
-                    view
-                }),
-            )
         }
         (&Method::GET, "/api/vault") => match param(&query, "path") {
             Some(path) => {
@@ -1451,8 +1438,9 @@ async fn planes_event(
         let (paths, settings) = (&board.paths, board.settings_kept().0);
         let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, &settings, CHAT_FOLLOWED));
         let detail = activation.and_then(|id| planes::activation_detail(&board.reads, paths, &id)).map(|detail| {
-            let principal = planes::principal_view(&board.reads, paths, &settings, chrono::Utc::now()).card;
-            (detail, nypi_board_proto::PrincipalCard { live: live.clone(), ..principal })
+            let mut principal = planes::principal_card(&board.reads, paths, &settings, chrono::Utc::now());
+            principal.live = live.clone();
+            (detail, principal)
         });
         (view, detail)
     })

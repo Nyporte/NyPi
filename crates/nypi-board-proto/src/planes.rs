@@ -1,6 +1,6 @@
 //! The three planes on the board (decision D86): chat, the Principal and its activations, the
 //! tasks under the goals they serve, and the vault. What the service sends for `/api/chat`,
-//! `/api/principal`, `/api/activation/:id`, `/api/vault`, and the planes on the home screen.
+//! `/api/activation/:id`, `/api/vault`, and the planes on the home screen.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,16 +21,6 @@ pub struct Planes {
 pub struct ChatCard {
     /// A chat model is set, so the planes are in use.
     pub on: bool,
-    pub model: String,
-    /// The newest turn: when, what the owner said (or the stimulus's headline), and the reply.
-    pub last_at: Option<String>,
-    pub last_said: String,
-    pub last_reply: String,
-    pub turns_today: u32,
-    /// Lookups chat made today (its read-only tool calls), and how many ran out of time.
-    pub reads_today: u32,
-    pub timeouts_today: u32,
-    pub signals_today: u32,
     /// The turn in flight, when there is one (decision D88).
     pub live: Option<PlaneLive>,
 }
@@ -259,9 +249,8 @@ pub struct GoalCard {
     pub project: Option<String>,
     /// Its `plan.md`, when there is one.
     pub plan: Option<String>,
-    /// Tasks that served it, and the newest of them.
+    /// Tasks that served it.
     pub tasks: u32,
-    pub last_task: Option<String>,
     /// Its project folder on disk, as a chat turn's `focus` reads (`folder`, or `folder on device`;
     /// decision D144): the folder the goal names (`dir:`), else where its newest task worked in a
     /// project folder. The board's composer takes it as its place when the user picks the goal.
@@ -353,10 +342,8 @@ pub struct StimulusView {
     pub headline: String,
     pub must_convey: Vec<String>,
     pub ask_user: Option<String>,
-    pub vault_ref: Option<String>,
     /// The ledger tasks it tells of (decision D114).
     pub task_ids: Vec<String>,
-    pub artifacts: Vec<ArtifactView>,
     /// What the user may pick from (decision D144): two to four, left out when there are none.
     #[cfg_attr(test, ts(as = "Option<Vec<DecisionChoiceView>>", optional))]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,17 +369,6 @@ pub struct DecisionChoiceView {
     pub recommended: bool,
 }
 
-/// A note, file, or link the Principal attached to what chat tells the user.
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ArtifactView {
-    /// `vault`, `file`, or `url`.
-    pub kind: String,
-    pub label: String,
-    pub target: String,
-}
-
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -416,15 +392,8 @@ pub struct SignalPill {
     pub activation: String,
 }
 
-/// `/api/principal`: the stack and queue now, and every activation, newest first.
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PrincipalView {
-    pub card: PrincipalCard,
-    pub activations: Vec<ActivationRow>,
-}
-
+/// One activation in brief, at the head of its page: what it was, how it stands, and what it came
+/// to.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

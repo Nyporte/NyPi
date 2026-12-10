@@ -1,7 +1,9 @@
 //! The audit log as the read model reads it (decisions D115, D117, D121): records told apart by
 //! their raw text before any is parsed, each kept only as far as a scan reads it (`slim`), and
 //! one scan of the workers' model and tool calls and of what the harness did around every
-//! plane's (`scan`), shared by traces, telemetry, the board's day, and `inspect_system`.
+//! plane's (`scan`), shared by traces, telemetry, the System map, and `inspect_system`. The alerts
+//! are not a scan's: the inbox asks for them at every look, so each is taken from its record once,
+//! as the record is read (`alert_of`, decision D147).
 
 use std::collections::HashMap;
 
@@ -281,8 +283,6 @@ pub struct AuditScan {
     pub alert_errors: u32,
     /// The pulses since `since`, in brief: what the day's counts read (decision D127).
     pub pulse_notes: Vec<PulseNote>,
-    /// The alerts since `since`, oldest first, as the inbox shows them.
-    pub alerts: Vec<AlertNote>,
     /// The records since `since` a scan read.
     pub records: u32,
 }
@@ -300,7 +300,10 @@ pub struct PulseNote {
 }
 
 /// An alert, however it was recorded (an `alert` record, or a pulse of kind `alert`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct AlertNote {
+    /// When its record was written (ms): what a window of alerts is told by.
+    pub at: i64,
     /// The record's key (`<session>:<seq>`), which the inbox item names.
     pub key: String,
     pub level: String,
@@ -350,14 +353,10 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             }
             if at >= since {
                 audit.records += 1;
-                let kind = inner["kind"].as_str().unwrap_or_default().to_string();
-                if kind == "alert" {
-                    audit.alerts.extend(alert_note(record, &inner["alert"]));
-                }
                 audit.pulse_notes.push(PulseNote {
                     at,
                     module: payload["module"].as_str().unwrap_or_default().to_string(),
-                    kind,
+                    kind: inner["kind"].as_str().unwrap_or_default().to_string(),
                     settled: inner["status"].as_str().map(str::to_string),
                     is_error: inner["isError"] == true,
                 });
@@ -381,10 +380,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             audit.fabric_errors += u32::from(payload["result"]["isError"] == true);
         }
         match source {
-            "alert" => {
-                audit.alert_errors += u32::from(payload["level"] == "error");
-                audit.alerts.extend(alert_note(record, payload));
-            }
+            "alert" => audit.alert_errors += u32::from(payload["level"] == "error"),
             "agent" if payload["type"] == "message_end" => {
                 let message = &payload["message"];
                 match message["role"].as_str().unwrap_or_default() {
@@ -509,9 +505,17 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
     audit
 }
 
-/// An alert as the inbox shows it, from its record and the alert itself.
-fn alert_note(record: &Value, alert: &Value) -> Option<AlertNote> {
+/// The alert a kept record holds, as the inbox shows it; None for every other record, and for an
+/// alert whose record has no time to tell its day by.
+pub(super) fn alert_of(record: &Value) -> Option<AlertNote> {
+    let payload = &record["payload"];
+    let alert = match record["source"].as_str()? {
+        "alert" => payload,
+        "pulse" if payload["payload"]["kind"] == "alert" => &payload["payload"]["alert"],
+        _ => return None,
+    };
     Some(AlertNote {
+        at: record["ts"].as_str().and_then(ms_of)?,
         key: format!("{}:{}", record["session"].as_str().unwrap_or_default(), record["seq"]),
         level: alert["level"].as_str()?.to_lowercase(),
         message: alert["message"].as_str()?.to_string(),

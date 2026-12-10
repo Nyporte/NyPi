@@ -253,9 +253,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
 /// linked to each other, with no secret in any answer.
 #[tokio::test]
 async fn the_planes_are_shown_step_by_step_and_linked() {
-    use nypi_board_proto::{
-        ActivationDetail, ActivationStep, ChatView, GoalGroup, PrincipalView, Topology, VaultNoteText, VaultView,
-    };
+    use nypi_board_proto::{ActivationDetail, ActivationStep, ChatView, GoalGroup, Topology, VaultNoteText, VaultView};
     use nypi_core::chat::{self, ChatOptions, ModuleEvent};
 
     const SECRET: &str = "sk-board-test-0000-secret";
@@ -383,22 +381,25 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
         told.attachments
     );
 
-    // The Principal: two activations, the owner's and the review, both finished.
-    let principal: PrincipalView = serde_json::from_str(&fetch("/api/principal").await).unwrap();
-    assert!(principal.card.on && principal.card.active.is_none());
-    assert_eq!(principal.card.decisions_today, 2);
-    let kinds: Vec<(&str, &str)> =
-        principal.activations.iter().map(|row| (row.kind.as_str(), row.state.as_str())).collect();
+    // The Principal: two activations, the owner's and the review, both finished. Each is reached
+    // from the conversation: by the turn that signalled it, and by the turn it had chat tell.
+    let now: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
+    let principal = &now.planes.principal;
+    assert!(principal.on && principal.active.is_none(), "{principal:?}");
+    assert_eq!(principal.decisions_today, 2);
+    let reviewed = told.stimulus.as_ref().unwrap().activation.clone();
+    let detail: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{signalled}")).await).unwrap();
+    let review: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{reviewed}")).await).unwrap();
+    let kinds = [&review.row, &detail.row].map(|row| (row.kind.as_str(), row.state.as_str()));
     assert_eq!(kinds, [("taskSettled", "finished"), ("userSignal", "finished")]);
-    let owner_row = &principal.activations[1];
+    let owner_row = &detail.row;
     assert_eq!((owner_row.id.as_str(), owner_row.goals.clone()), (signalled.as_str(), vec![goal.clone()]));
     // How each was disposed of (decision D87).
     assert_eq!(owner_row.disposition, "tasks_touched");
-    assert!(principal.activations[0].disposition.contains("stimulated_chat"), "{:?}", principal.activations[0]);
+    assert!(review.row.disposition.contains("stimulated_chat"), "{:?}", review.row);
     let task_id = owner_row.tasks[0].clone();
 
     // The owner's activation, step by step: its model turn, the start_task linking the task.
-    let detail: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{signalled}")).await).unwrap();
     assert!(detail.trigger.contains("Please write the price list") && detail.started.is_some());
     assert!(detail.steps.iter().any(|step| matches!(
         step,
@@ -410,8 +411,6 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let plan = briefing.items.iter().find(|item| item.kind == "plan").expect("the shop's plan");
     assert_eq!(plan.path.as_deref(), Some("10-projects/shop/plan.md"));
     assert!(plan.text.contains("- [~] price list"));
-    let review: ActivationDetail =
-        serde_json::from_str(&fetch(&format!("/api/activation/{}", principal.activations[0].id)).await).unwrap();
     assert!(review.steps.iter().any(|step| matches!(step, ActivationStep::Stimulus { .. })));
     let missing = client.get("/api/activation/a-none").send().await.unwrap();
     assert_eq!(missing.status(), 404);
@@ -433,8 +432,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     assert!(task.verified_refs.is_empty() && !task.unchecked_change);
 
     // Now: the planes, and the task under its goal.
-    let now: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
-    assert!(now.planes.chat.on && now.planes.chat.signals_today == 1, "{:?}", now.planes.chat);
+    assert!(now.planes.chat.on, "{:?}", now.planes.chat);
     let group: &GoalGroup = now.campaigns.iter().find(|group| group.goal.is_some()).unwrap();
     let card = group.goal.as_ref().unwrap();
     assert_eq!((card.id.as_str(), card.plan.as_deref()), (goal.as_str(), Some("10-projects/shop/plan.md")));
@@ -450,10 +448,17 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let outside = client.get("/api/vault?path=../settings.json").send().await.unwrap();
     assert_eq!(outside.status(), 400, "only notes of the vault");
 
-    // The system map has the planes on it.
-    let map: Topology = serde_json::from_str(&fetch("/api/system").await).unwrap();
+    // The system map has the planes on it, and counts chat's day from its turns.
+    let map: Topology = serde_json::from_str(&fetch("/api/topology").await).unwrap();
     for id in ["chat", "principal", "worker", "thinking", "journal", "webhook", "devices", "inspector"] {
         assert!(map.nodes.iter().any(|node| node.id == id), "{id} is on the map");
+    }
+    let chat = map.nodes.iter().find(|node| node.id == "chat").unwrap();
+    let signals = chat.facts.iter().find(|fact| fact.label == "Signals today").unwrap();
+    assert_eq!(signals.value, "1", "{:?}", chat.facts);
+    // What no client reads is not served (decision D147).
+    for gone in ["/api/principal", "/api/system"] {
+        assert_eq!(client.get(gone).send().await.unwrap().status(), 404, "{gone}");
     }
 
     // The live stream sends the conversation and the activation.
@@ -891,8 +896,8 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     let thinking = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
     assert_eq!(thinking["ok"], true, "{thinking}");
     assert_eq!((view.principal.runner.as_str(), view.principal.fallback_to_native), ("agy", true));
-    let shown: Value = client.json("/api/principal").await;
-    assert_eq!(shown["card"]["model"], "agy", "the Principal's card names what it runs on: {shown}");
+    let shown: Now = client.json("/api/now").await;
+    assert_eq!(shown.planes.principal.model, "agy", "the Principal's card names what it runs on");
     let runner = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "native" })).await;
     assert_eq!(runner["ok"], true, "{runner}");
     let nobody = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "nobody" })).await;
@@ -1022,7 +1027,7 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     assert!(chat.turns.iter().all(|turn| turn.trace_id.as_deref() == Some("c-1")), "{:?}", chat.turns);
 
     let summary: BrainSummary = serde_json::from_str(&fetch("/api/brain/summary").await).unwrap();
-    assert_eq!((summary.agent.as_str(), summary.memories, summary.schedules), ("Lucia", 1, 1));
+    assert_eq!((summary.agent.as_str(), summary.memories), ("Lucia", 1));
     let list: MemoryList = serde_json::from_str(&fetch("/api/brain/memories?q=shop").await).unwrap();
     assert!(list.memories[0].text.starts_with("The shop's key is"));
     fetch("/api/brain/portrait").await;
@@ -1035,8 +1040,9 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     let telemetry: Telemetry = serde_json::from_str(&fetch("/api/telemetry?days=7").await).unwrap();
     assert_eq!(telemetry.daily.len(), 7);
     assert!(telemetry.tools.iter().any(|tool| tool.name == "bash"));
-    let now: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
-    assert!(now.today.cache_hit_pct.is_some() && now.today.principal_cost > 0.0, "{:?}", now.today);
+    let principal = telemetry.by_plane.iter().find(|plane| plane.plane == "principal").unwrap();
+    assert!(principal.cache_hit_pct.is_some() && principal.cost > 0.0, "{principal:?}");
+    let _: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
     let unknown = client.get("/api/brain/nothing").send().await.unwrap();
     assert_eq!(unknown.status(), 404);
 
@@ -1566,6 +1572,90 @@ fn the_board_token_is_owner_only() {
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
+/// Decision D147: the home screen is made again every two seconds, and a look at an audit log
+/// nothing was appended to reads none of it and goes over none of its records again. The alerts
+/// are taken from the log as its lines are read: one written since the last look is in the inbox
+/// at the next, none is lost between looks, a join request is still first, and a settings file
+/// that does not read still says so.
+#[test]
+fn a_quiet_look_reads_no_audit_log_and_a_new_alert_is_in_the_next() {
+    use nypi_mesh::pairing::{self, NewRequest, PeerKind};
+
+    use super::fixture::Home;
+
+    let home = Home::new();
+    let board = Board::new(home.paths.clone(), test_host(), TOKEN.into(), None);
+    let alert = |ago: i64, level: &str, message: &str| {
+        home.record(ago, "alert", "", "s-1", json!({ "level": level, "message": message }))
+    };
+    let alerts = |now: &Now| -> Vec<String> {
+        let message = |item: &InboxItem| match item {
+            InboxItem::Alert { message, .. } => Some(message.clone()),
+            _ => None,
+        };
+        now.inbox.iter().filter_map(message).collect()
+    };
+    let read = || board.reads.stats().audit_bytes_read;
+
+    assert!(board.compute_now().inbox.is_empty(), "no log yet, nothing waits");
+    home.audit(&[alert(40, "error", "The disk is nearly full"), alert(30, "notice", "Stretch your legs")]);
+    let first = board.compute_now();
+    assert_eq!(alerts(&first), ["The disk is nearly full"], "a notice is not the inbox's");
+    let once = read();
+    assert!(once > 0, "the log was read");
+
+    // Nothing appended: the next looks read none of the log, and the alert is still there.
+    for _ in 0..3 {
+        assert_eq!(board.compute_now().inbox, first.inbox);
+    }
+    assert_eq!(read(), once, "a quiet look read the audit log again");
+
+    // An alert raised since, as a module's pulse, is in the very next look, the newest first,
+    // and only its line was read.
+    let raised = home.pulse(
+        5,
+        "p-backup",
+        None,
+        json!({ "kind": "alert", "alert": { "level": "warning", "message": "A backup failed" } }),
+    );
+    home.audit(std::slice::from_ref(&raised));
+    let second = board.compute_now();
+    assert_eq!(alerts(&second), ["A backup failed", "The disk is nearly full"]);
+    let appended = raised.to_string().len() as u64 + 1;
+    assert_eq!(read() - once, appended, "only the appended line was read");
+
+    // A join request is first, whatever else waits: someone is at a screen for it (decision
+    // D93). And a settings file that does not read says so, before the log's alerts.
+    pairing::open_request(
+        &home.paths,
+        NewRequest {
+            kind: PeerKind::Machine,
+            name: "laptop".into(),
+            system: "linux x86_64".into(),
+            from: "192.168.1.31:51000".into(),
+            code: "112233".into(),
+            key: "cd".into(),
+            instance_id: "i".into(),
+        },
+    )
+    .unwrap();
+    std::fs::write(home.paths.settings(), r#"{ "envFiles": ["#).unwrap();
+    let third = board.compute_now();
+    assert!(matches!(third.inbox.first(), Some(InboxItem::Join { name, .. }) if name == "laptop"), "{:?}", third.inbox);
+    let said = alerts(&third);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[0].contains("settings.json"), "{said:?}");
+    assert_eq!(said[1..], ["A backup failed", "The disk is nearly full"]);
+    assert_eq!(third.inbox.len(), 4, "{:?}", third.inbox);
+    assert_eq!(read() - once, appended, "none of the log was read for them");
+
+    // Taken out, an alert stays out at the next look, and the others stay in.
+    let key = second.inbox.iter().find(|item| matches!(item, InboxItem::Alert { level, .. } if level == "error"));
+    board.acknowledge(key.unwrap().key()).unwrap();
+    let said = alerts(&board.compute_now());
+    assert!(said.len() == 2 && said[1] == "A backup failed", "{said:?}");
+}
+
 /// Decision D132: the home screen is read only while a stream follows it, so the first reader
 /// after a quiet spell reads it then: what changed on disk meanwhile is in its first answer.
 #[tokio::test]
@@ -1643,9 +1733,7 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
 
     let broken = r#"{ "envFiles": [], "chat": { "model": "faux/faux-1" "#;
     std::fs::write(paths.settings(), broken).unwrap();
-    for path in
-        ["/api/settings", "/api/chat", "/api/principal", "/api/brain/summary", "/api/brain/self", "/api/topology"]
-    {
+    for path in ["/api/settings", "/api/chat", "/api/brain/summary", "/api/brain/self", "/api/topology"] {
         let response = client.get(path).send().await.unwrap();
         assert_eq!(response.status(), 500, "{path}");
         let body: Value = response.json().await.unwrap();

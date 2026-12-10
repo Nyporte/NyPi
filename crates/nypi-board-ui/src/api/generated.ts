@@ -56,6 +56,7 @@ export type ActivationDetail = {
   briefing: BriefingView | null,
 };
 
+/** One activation in brief, at the head of its page: what it was, how it stands, and what it came to. */
 export type ActivationRow = {
   id: string,
   priority: string,
@@ -100,14 +101,6 @@ export type ActivityRow = {
   origin: string,
 };
 
-/** A note, file, or link the Principal attached to what chat tells the user. */
-export type ArtifactView = {
-  /** `vault`, `file`, or `url`. */
-  kind: string,
-  label: string,
-  target: string,
-};
-
 export type AssetItem = {
   id: string,
   kind: string,
@@ -129,26 +122,16 @@ export type AssetsView = {
   specialists: Array<SpecialistItem>,
 };
 
-/** `/api/brain/summary`: how much each store holds, and when it last changed. */
+/** `/api/brain/summary`: how much each store holds, for the Brain view's tabs. */
 export type BrainSummary = {
   agent: string,
   vaultNotes: number,
-  vaultUpdated: string | null,
   memories: number,
-  memoryUpdated: string | null,
   portraitTraits: number,
-  portraitUpdated: string | null,
-  selfBytes: number,
-  selfUpdated: string | null,
   reflections: number,
-  reflectionsUpdated: string | null,
   /** Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`). */
   dmnToday: number,
   assets: number,
-  outboxPending: number,
-  outboxSent: number,
-  specialists: number,
-  schedules: number,
 };
 
 export type BriefingItemView = {
@@ -170,16 +153,6 @@ export type BriefingView = {
 export type ChatCard = {
   /** A chat model is set, so the planes are in use. */
   on: boolean,
-  model: string,
-  /** The newest turn: when, what the owner said (or the stimulus's headline), and the reply. */
-  lastAt: string | null,
-  lastSaid: string,
-  lastReply: string,
-  turnsToday: number,
-  /** Lookups chat made today (its read-only tool calls), and how many ran out of time. */
-  readsToday: number,
-  timeoutsToday: number,
-  signalsToday: number,
   /** The turn in flight, when there is one (decision D88). */
   live: PlaneLive | null,
 };
@@ -252,7 +225,6 @@ export type DailyBucket = {
   outputTokens: number,
   cacheHitPct: number | null,
   turns: number,
-  activations: number,
   tasksDone: number,
   tasksFailed: number,
   errors: number,
@@ -355,9 +327,8 @@ export type GoalCard = {
   project: string | null,
   /** Its `plan.md`, when there is one. */
   plan: string | null,
-  /** Tasks that served it, and the newest of them. */
+  /** Tasks that served it. */
   tasks: number,
-  lastTask: string | null,
   /** Its project folder on disk, as a chat turn's `focus` reads (`folder`, or `folder on device`; decision D144): the folder the goal names (`dir:`), else where its newest task worked in a project folder. The board's composer takes it as its place when the user picks the goal. */
   spot?: string,
 };
@@ -464,18 +435,14 @@ export type ModelSetting = {
 /** How a module is right now. */
 export type NodeState = "active" | "ready" | "absent" | "off" | "down";
 
-/** The home screen: what needs the owner, what runs, and the day so far. */
+/** The home screen: what waits on the user, and what runs. It is made again every two seconds while a stream follows it, so it holds only what the page or NyPi.app reads (decision D147). */
 export type Now = {
   inbox: Array<InboxItem>,
   processes: Array<Process>,
-  today: Today,
-  upcoming: Array<Upcoming>,
   /** What is being worked on, as a tree: a task under the task it works for (decision D80). */
   graph: Array<TaskNode>,
   /** The hub's devices: the computers and phones whose nodes carry out calls. */
   devices: Array<DeviceCard>,
-  /** What changed last in Lucia's vault: the inbox and the workspaces of tasks. */
-  vault: Array<VaultNote>,
   /** Chat and the Principal (decision D86). */
   planes: Planes,
   /** The open tasks and the newest settled ones, under the goals they serve (decision D85). */
@@ -615,12 +582,6 @@ export type PrincipalSetting = {
   nativeModel?: string,
 };
 
-/** `/api/principal`: the stack and queue now, and every activation, newest first. */
-export type PrincipalView = {
-  card: PrincipalCard,
-  activations: Array<ActivationRow>,
-};
-
 /** A NyPi process connected to the board. */
 export type Process = {
   /** The board's name for the connection. */
@@ -631,7 +592,6 @@ export type Process = {
   agent: string,
   model: string,
   cwd: string,
-  sessionId: string,
   connectedAt: string,
   /** The task it works on; None when idle. */
   task: TaskRef | null,
@@ -803,10 +763,8 @@ export type StimulusView = {
   headline: string,
   mustConvey: Array<string>,
   askUser: string | null,
-  vaultRef: string | null,
   /** The ledger tasks it tells of (decision D114). */
   taskIds: Array<string>,
-  artifacts: Array<ArtifactView>,
   /** What the user may pick from (decision D144): two to four, left out when there are none. */
   choices?: Array<DecisionChoiceView>,
 };
@@ -830,7 +788,6 @@ export type TaskDetail = {
   /** done, blocked, failed, continuing, running, stalled, cancelled, planned. */
   state: string,
   note: string,
-  owner: string,
   origin: string,
   created: string,
   updated: string,
@@ -849,9 +806,8 @@ export type TaskDetail = {
   activation: string | null,
   /** Where it works: the folder, and the device when it is another. */
   place: string,
-  /** What the worker works under, as it reads now: the goal's plan, and the workspace's brief and findings (decision D86). */
+  /** What the worker works under, as it reads now: the goal's plan, and its workspace's brief and findings (decision D86). */
   plan: PinnedNote | null,
-  workspace: string | null,
   brief: string | null,
   findings: string | null,
   /** How many times the Principal sent it back. */
@@ -903,33 +859,6 @@ export type Telemetry = {
   /** The most called first. */
   tools: Array<ToolMetrics>,
   reliability: ReliabilityMetrics,
-};
-
-/** The day so far, across all three planes (decision D107): the workers' audit logs, chat's turns, and the Principal's decisions. */
-export type Today = {
-  done: number,
-  blocked: number,
-  failed: number,
-  continuing: number,
-  toolCalls: number,
-  toolFailures: number,
-  retries: number,
-  retriesRecovered: number,
-  /** Input not read from the provider's cache; what was is `cache_read_tokens`. */
-  tokensIn: number,
-  tokensOut: number,
-  cacheReadTokens: number,
-  cacheWriteTokens: number,
-  cost: number,
-  chatCost: number,
-  principalCost: number,
-  workerCost: number,
-  /** `cache_read / (tokens_in + cache_read + cache_write)`, as a percentage (decision D121). */
-  cacheHitPct: number | null,
-  /** Model calls and tool calls that failed today, on any plane. */
-  errors: number,
-  /** The average daily cost over the seven days before today. */
-  costWeekAverage: number,
 };
 
 export type Tone = "plain" | "good" | "warning" | "bad";
@@ -1084,11 +1013,6 @@ export type TurnAttachment =
   | { "kind": "artifact", artifactKind: string, label: string, target: string, }
   | { "kind": "lookups", count: number, tools: Array<string>, errors: number, timedOut: number, };
 
-export type Upcoming = {
-  at: string,
-  label: string,
-};
-
 /** The tokens a span or a trace spent, split the way the provider bills them. */
 export type Usage = {
   /** Input that was not read from the provider's cache. */
@@ -1114,6 +1038,7 @@ export type VaultFolder = {
   notes: Array<VaultNote>,
 };
 
+/** A note of the vault, as `/api/vault` lists it. */
 export type VaultNote = {
   /** Relative to the vault. */
   path: string,

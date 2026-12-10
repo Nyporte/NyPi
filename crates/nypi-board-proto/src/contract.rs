@@ -40,7 +40,7 @@ macro_rules! wire_types {
 
 wire_types! {
     // What the API answers and the live stream carries.
-    Now, TaskDetail, LiveEvent, ActivityRow, Topology, ChatView, PrincipalView, ActivationDetail, VaultView,
+    Now, TaskDetail, LiveEvent, ActivityRow, Topology, ChatView, ActivationDetail, VaultView,
     VaultNoteText, TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, DmnView, AssetsView,
     SchedulesView, Telemetry, SettingsView, ActionResult,
     // What the page and NyPi.app send.

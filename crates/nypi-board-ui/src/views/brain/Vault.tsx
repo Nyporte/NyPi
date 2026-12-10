@@ -1,17 +1,17 @@
 // The Vault: Lucia's notes by folder with a filter, and a note read beside the list (`?path=`);
 // a `[[wikilink]]` arrives as `?link=` and is resolved to its note here. The list keeps its place
-// while a phone reads a note, and a note opened by link is scrolled to in it.
+// while a phone reads a note, and a note opened by link is scrolled to in it. With no note asked
+// for, the wide reader opens the note changed last, found in the list this view already reads.
 import clsx from "clsx";
 import { ArrowLeft, FileText, Search } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import type { VaultNoteText, VaultView } from "@/api/types";
+import type { VaultFolder, VaultNote, VaultNoteText, VaultView } from "@/api/types";
 import { ago, stamp } from "@/lib/format";
 import { useWide } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
 import { keepScroll, recallScroll } from "@/lib/scroll";
 import { resolveWikilink } from "@/lib/wikilinks";
-import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
 import { CopyButton, Empty, ErrorNote, Skeleton } from "@/components/ui";
 
@@ -29,6 +29,20 @@ export const folderName = (name: string) => FOLDER[name] ?? name.replace(/^\d+-/
 
 function noteTitle(path: string): string {
   return path.split("/").pop()!.replace(/\.md$/, "").replace(/(?<!\d)[-_]|[-_](?!\d)/g, " ");
+}
+
+/** The note changed last among the folders `/api/vault` lists, or none while it lists no note. A
+ * note whose time the board could not read counts as the oldest. */
+export function newestNote(folders: VaultFolder[]): string | null {
+  // The times are RFC 3339 of one zone but not of one length, so they are compared as instants.
+  const changed = (note: VaultNote) => Date.parse(note.modified) || 0;
+  let newest: VaultNote | null = null;
+  for (const folder of folders) {
+    for (const note of folder.notes) {
+      if (!newest || changed(note) > changed(newest)) newest = note;
+    }
+  }
+  return newest?.path ?? null;
 }
 
 /** A workspace folder in words: `261121-fetch-beijing-weather` reads "fetch beijing weather", with
@@ -101,10 +115,11 @@ export function Vault() {
     else next.set("missing", link);
     setParams(next, { replace: true });
   }, [link, data, all, setParams]);
-  const recent = useBoard((s) => s.now?.vault?.[0]?.path ?? null);
-  // With no note asked for, the wide reader opens the newest one rather than standing empty.
-  const path = params.get("path") ?? (wide && !link && !params.get("missing") ? recent : null);
   const missing = params.get("missing");
+  // With no note asked for, the wide reader opens the newest one rather than standing empty.
+  const opensNewest = wide && !link && !missing && !params.get("path");
+  const newest = useMemo(() => (data ? newestNote(data.folders) : null), [data]);
+  const path = params.get("path") ?? (opensNewest ? newest : null);
   const clicked = useRef(false);
   const open = (p: string | null) => {
     clicked.current = true;
@@ -199,6 +214,9 @@ export function Vault() {
     <Empty icon={<FileText />} title="笔记尚不存在">
       Vault 中没有名为“{missing}”的笔记。wikilink 可以指向尚未写下的笔记。
     </Empty>
+  ) : opensNewest && !data && !error ? (
+    // Which note is the newest comes with the list: until then the reader waits with it.
+    <Skeleton lines={10} className="mx-auto max-w-[720px] px-6 pt-10 md:px-12" />
   ) : (
     <Empty icon={<FileText />} title="选择一篇笔记">
       Vault 是 Lucia 记录长期内容的地方：计划、操作手册、人与事物，以及每个任务的工作区。

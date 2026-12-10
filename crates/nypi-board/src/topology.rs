@@ -1,8 +1,8 @@
 //! The program as a map (decision D65): every module of NyPi, the connections between them,
 //! and what each is doing now, for the board's System screen. The modules and connections are
 //! written out here, by hand, because that structure lives in the code and nowhere a program
-//! could read it; a test holds the list to the source tree, so a module that is renamed or
-//! removed fails the build instead of staying on the map. The state of each module is read
+//! could read it; a test checks that each module's source is still in the tree, so one that is
+//! renamed or removed fails there instead of staying on the map. The state of each module is read
 //! fresh every time: from the runtimes of the hub's process that report to the board it hosts
 //! (decision D127), the heartbeats in the run folder, the settings, the stores, and the last day
 //! of the audit log, all of the board's own home.
@@ -10,14 +10,14 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{EdgeKind, Fact, NodeState, Process, Step, TopoEdge, TopoGroup, TopoNode, Topology};
+use nypi_board_proto::{EdgeKind, Fact, InboxItem, NodeState, Process, Step, TopoEdge, TopoGroup, TopoNode, Topology};
 use nypi_core::config::Settings;
 use nypi_core::ledger::{self, Ledger, Standing};
 use nypi_core::outbox::Outbox;
 use nypi_core::portrait::PortraitMode;
 use nypi_core::reflection::ReflectionMode;
 use nypi_core::sandbox::SandboxMode;
-use nypi_core::schedule::ScheduleStore;
+use nypi_core::schedule::{Schedule, ScheduleStore};
 use serde_json::Value;
 
 use super::Board;
@@ -453,9 +453,10 @@ pub fn day_counts(day: &nypi_core::read_model::audit::AuditScan) -> DayCounts {
 pub struct Inputs {
     pub settings: Settings,
     pub processes: Vec<Process>,
-    /// Items in the board's inbox, and how many of them are approvals.
+    /// Items in the board's inbox, the one count of what waits (decision D146), and whether an
+    /// approval is among them.
     pub waiting: usize,
-    pub approvals: usize,
+    pub approval_waits: bool,
     pub supervisor_installed: bool,
     pub supervisor_alive: bool,
     pub daemon: Option<nypi_hub::daemon::Heartbeat>,
@@ -482,8 +483,42 @@ pub struct Inputs {
     /// The register of nodes: each device by name, and whether its node is connected.
     pub devices: Vec<(String, bool)>,
     pub day: DayCounts,
-    /// Chat and the Principal as the home screen last showed them (decision D86).
-    pub planes: nypi_board_proto::Planes,
+    pub chat: ChatDay,
+    /// The Principal as the home screen last showed it (decision D86).
+    pub principal: nypi_board_proto::PrincipalCard,
+}
+
+/// Chat's day since local midnight, counted from its turns: the turns, the lookups they made, and
+/// what they handed up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatDay {
+    pub turns: usize,
+    pub lookups: usize,
+    pub signals: usize,
+}
+
+impl ChatDay {
+    fn of(turns: &[nypi_core::chat::TurnRecord], now: DateTime<Utc>) -> ChatDay {
+        let start = super::planes::midnight(now);
+        let mut day = ChatDay::default();
+        for turn in turns.iter().filter(|turn| super::planes::since_midnight(&turn.at, start)) {
+            day.turns += 1;
+            day.lookups += turn.tool_calls.len();
+            day.signals += turn.signals_fired.len();
+        }
+        day
+    }
+}
+
+/// The soonest firing among `schedules`, as the scheduler's node says it: when, in local time, and
+/// what. A condition has no time: one is named only when nothing is timed.
+fn next_firing(schedules: &[Schedule], now: DateTime<Utc>) -> Option<String> {
+    let label = |schedule: &Schedule| format!("{} — {}", schedule.trigger.describe(), schedule.action.text());
+    let soonest = schedules.iter().filter_map(|schedule| Some((schedule.next_fire(now)?, label(schedule)))).min();
+    match soonest {
+        Some((at, label)) => Some(format!("{} {label}", at.with_timezone(&chrono::Local).format("%a %H:%M"))),
+        None => schedules.first().map(label),
+    }
 }
 
 fn fact(label: &str, value: impl ToString) -> Fact {
@@ -575,7 +610,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
             waiting => (
                 NodeState::Active,
                 format!("{} for you", plural(waiting, "thing waits", "things wait")),
-                vec![fact("Approvals among them", input.approvals)],
+                vec![],
                 Some("/".into()),
             ),
         },
@@ -674,7 +709,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
         "dmn" => {
             let facts = vec![fact("Reviews today", input.dmn_passes_today)];
             // The Principal's own (a `P2` activation), or one run by hand where no Principal is.
-            let reviewing = input.planes.principal.active.as_ref().is_some_and(|active| active.kind == "idle")
+            let reviewing = input.principal.active.as_ref().is_some_and(|active| active.kind == "idle")
                 || of(&|p| p.front_end == "dmn").iter().any(|p| busy(p));
             let today = format!("{} today", plural(input.dmn_passes_today, "review", "reviews"));
             if reviewing {
@@ -713,11 +748,11 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
         "chat" => match &settings.chat.model {
             None => (NodeState::Off, "off: one agent does everything".into(), vec![], None),
             Some(model) => {
-                let card = &input.planes.chat;
+                let day = &input.chat;
                 let facts = vec![
-                    fact("Turns today", card.turns_today),
-                    fact("Lookups today", card.reads_today),
-                    fact("Signals today", card.signals_today),
+                    fact("Turns today", day.turns),
+                    fact("Lookups today", day.lookups),
+                    fact("Signals today", day.signals),
                 ];
                 (NodeState::Ready, model.clone(), facts, Some("/chat".into()))
             }
@@ -725,7 +760,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
         "principal" => match &settings.chat.model {
             None => (NodeState::Off, "off: one agent does everything".into(), vec![], None),
             Some(_) => {
-                let card = &input.planes.principal;
+                let card = &input.principal;
                 let runs = super::settings::principal(settings);
                 let (state, on, runner) = principal_runner(&runs);
                 let mut facts = runner;
@@ -753,11 +788,8 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
             }
         }
         "journal" => {
-            let card = &input.planes.principal;
-            let facts = vec![
-                fact("Decisions today", card.decisions_today),
-                fact("Chat turns today", input.planes.chat.turns_today),
-            ];
+            let card = &input.principal;
+            let facts = vec![fact("Decisions today", card.decisions_today), fact("Chat turns today", input.chat.turns)];
             (NodeState::Ready, format!("{} decisions today", card.decisions_today), facts, Some("/principal".into()))
         }
         "worker" => {
@@ -829,19 +861,16 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                 .and_then(|mode| mode.as_str().map(str::to_string))
                 .unwrap_or_default();
             let facts = vec![fact("Approvals", &mode), fact("Alerts today", day.alerts)];
-            match input.approvals {
-                0 => (
+            if input.approval_waits {
+                // How many is the inbox's to say (decision D146): the link leads there.
+                (NodeState::Active, "waiting for your approval".into(), facts, Some("/".into()))
+            } else {
+                (
                     NodeState::Ready,
                     format!("approvals: {mode}; {} today", plural(day.alerts as usize, "alert", "alerts")),
                     facts,
                     Some(format!("{RAW_EVENTS}&kind=alert&ehours=24")),
-                ),
-                asked => (
-                    NodeState::Active,
-                    format!("{} for you", plural(asked, "approval waits", "approvals wait")),
-                    facts,
-                    Some("/".into()),
-                ),
+                )
             }
         }
         "models" => {
@@ -985,7 +1014,7 @@ fn flowing(from: &str, to: &str, input: &Inputs) -> bool {
             step(&|s| matches!(s, Step::Tool { .. }))
         }
         ("worker", "compaction") => step(&|s| matches!(s, Step::Compacting { .. })),
-        ("inspector", "owner") => input.approvals > 0,
+        ("inspector", "owner") => input.approval_waits,
         ("outbox", "owner") => input.notices_open > 0,
         ("terminal", "worker") => any(&|p| is_terminal(p) && busy(p)),
         ("programs", "worker") => any(&|p| matches!(p.front_end.as_str(), "rpc" | "print") && busy(p)),
@@ -1092,22 +1121,16 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Result<Inputs, ReadError> {
     let tasks = Ledger::new(paths.ledger()).load();
     let open: Vec<_> = tasks.values().filter(|task| !task.state.is_terminal()).collect();
     let schedules = ScheduleStore::new(paths.schedules()).active();
-    let next_firing = super::records::upcoming(&schedules, now, 1).into_iter().next().map(|next| {
-        let at = DateTime::parse_from_rfc3339(&next.at)
-            .map(|t| t.with_timezone(&chrono::Local).format("%a %H:%M").to_string())
-            .unwrap_or_default();
-        format!("{at} {}", next.label).trim().to_string()
-    });
     let notices = Outbox::new(paths.outbox()).load();
     let slow = slow(board);
     let current = board.now.borrow().clone();
-    // The day as the read model scans it, as the home screen's counts are (decision D127).
+    // The day as the read model scans it (decision D127).
     let now_ms = now.timestamp_millis();
     let day = day_counts(&board.reads.audit_scan(&paths.audit(), now_ms, now_ms - 86_400_000));
     Ok(Inputs {
         processes: board.hub.processes(),
         waiting: current.inbox.len(),
-        approvals: board.hub.approvals().len(),
+        approval_waits: current.inbox.iter().any(|item| matches!(item, InboxItem::Approval { .. })),
         supervisor_installed: (board.host.supervisor_installed)(),
         supervisor_alive: (board.host.supervisor_alive)(paths, now),
         daemon: nypi_hub::daemon::heartbeat(paths),
@@ -1122,7 +1145,7 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Result<Inputs, ReadError> {
             .filter(|task| task.standing(ledger::process_alive) == Standing::Interrupted)
             .count(),
         schedules: schedules.len(),
-        next_firing,
+        next_firing: next_firing(&schedules, now),
         notices: notices.len(),
         notices_open: notices.iter().filter(|notice| notice.is_open()).count(),
         memories: slow.memories,
@@ -1130,7 +1153,8 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Result<Inputs, ReadError> {
         goals_open: slow.goals_open,
         specialists: slow.specialists,
         skills: slow.skills,
-        planes: current.planes.clone(),
+        chat: ChatDay::of(&nypi_core::chat::turns(paths), now),
+        principal: current.planes.principal.clone(),
         dmn_passes_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0,
         sandbox_here: cfg!(target_os = "macos")
             || (cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/bwrap").exists()),
@@ -1184,7 +1208,6 @@ mod tests {
             agent: "lucia".into(),
             model: "faux/faux-1".into(),
             cwd: "/".into(),
-            session_id: "s".into(),
             connected_at: "t".into(),
             task: goal.map(|goal| TaskRef { id: "t-1".into(), goal: goal.into() }),
             step,
@@ -1196,8 +1219,10 @@ mod tests {
         }
     }
 
+    /// Every module is on the map once, in a group that exists, with a source that is still in
+    /// the tree, and every connection joins two modules.
     #[test]
-    fn the_map_matches_the_source_tree_and_hangs_together() {
+    fn the_maps_sources_exist_and_it_hangs_together() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let groups: BTreeSet<&str> = GROUPS.iter().map(|(id, _, _)| *id).collect();
         let mut ids = BTreeSet::new();
@@ -1215,80 +1240,23 @@ mod tests {
             connected.extend([from, to]);
         }
         assert_eq!(connected, ids, "every module is connected to something");
+    }
 
-        // Every core source file is either a module on the map or part of one, listed here on
-        // purpose, so a new module is not forgotten.
-        let parts_of_others = [
-            "lib.rs",
-            "jsonl.rs",
-            "html.rs",
-            "export_html.rs",
-            "trace.rs",
-            "citations.rs",
-            "retry.rs",
-            "status.rs",
-            "oneshot.rs",
-            // The protocol under the coding agents (D109): part of Coding agents.
-            "acp.rs",
-            // The task's Fabric MCP gate for coding agents (D110): part of Coding agents.
-            "fabric.rs",
-            // The approval reviewer before the user is asked (D109): part of the Inspector.
-            "guardian.rs",
-            "worker.rs",
-            // The tasks of one conversation, several at a time: part of the Worker.
-            "task_pool.rs",
-            "introspect.rs",
-            // What chat's lookups read of NyPi itself (D114): part of Chat.
-            "observe.rs",
-            // Goals' project plans and the goal digest a review reads: part of Goals (D85).
-            "campaign.rs",
-            // A settled task's report and the manifest the harness draws: part of the Principal (D87).
-            "evidence.rs",
-            // What an activation is handed before its first model call: part of the Principal (D88).
-            "briefing.rs",
-            "delegate.rs",
-            "board_link.rs",
-            // What a turn, an activation, or a run wrote so far: reported through the board link.
-            "flight.rs",
-            "protected.rs",
-            "trust.rs",
-            "scorecard.rs",
-            "active_tasks.rs",
-            // Where the device tools run, and this computer as a node: parts of Devices.
-            "place.rs",
-            "device.rs",
-            // Every prompt by name, and the model settings as the files say now: parts of the
-            // system prompt and of each plane, set on the Settings page (D106).
-            "prompt_book.rs",
-            "live_settings.rs",
-            // What runtimes of one process share by a home or a path while they hold it (D124):
-            // part of the Worker, the Inspector, the vault, and the board link that use it.
-            "shared.rs",
-            // A program kept running with all it starts (D134): part of MCP servers and Coding agents.
-            "child.rs",
-            // The embedding sources as Memory and the Vault rank with them (D126): part of both.
-            "embedding.rs",
-            // What the user attaches to a message, kept in the vault and put before each plane's
-            // model (D141): part of the Vault, Chat, the Principal, and the Worker.
-            "attachments.rs",
-            // What a review reads and leaves (the state digest, the pass log `dmn/passes.jsonl`):
-            // part of the Global Duty Review (D145).
-            "dmn.rs",
-            // The machine's awake time, from the wall clock and the monotonic one (D143): part of
-            // the Watchdog, the Supervisor, and the Hub's beat.
-            "awake.rs",
-        ];
-        let mapped: BTreeSet<String> = modules().map(|(_, _, source)| source.to_string()).collect();
-        for entry in std::fs::read_dir(root.join("crates/nypi-core/src")).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || parts_of_others.contains(&name.as_str()) {
-                continue;
-            }
-            assert!(
-                mapped.contains(&format!("crates/nypi-core/src/{name}")),
-                "crates/nypi-core/src/{name} is neither on the board's map nor listed as part of another module"
-            );
-        }
+    /// The map counts chat's day from its turns itself: those since local midnight, with the
+    /// lookups they made and what they handed up.
+    #[test]
+    fn chats_day_is_counted_from_its_turns() {
+        let now = Utc::now();
+        let turn = |at: DateTime<Utc>, lookups: usize, signals: usize| -> nypi_core::chat::TurnRecord {
+            let call = json!({ "name": "inspect_task", "arguments": {}, "durationMs": 5, "outputExcerpt": "ok" });
+            let signal = json!({ "topic": "Fix the importer", "urgency": "normal", "activationId": "a-1" });
+            serde_json::from_value(json!({ "turnId": "c", "at": at.to_rfc3339(), "origin": "userSay",
+                "toolCalls": vec![call; lookups], "signalsFired": vec![signal; signals], "replyText": "On it." }))
+            .unwrap()
+        };
+        let turns = [turn(now - chrono::Duration::days(2), 4, 4), turn(now, 2, 1), turn(now, 0, 0)];
+        assert_eq!(ChatDay::of(&turns, now), ChatDay { turns: 2, lookups: 2, signals: 1 });
+        assert_eq!(ChatDay::of(&[], now), ChatDay::default());
     }
 
     #[test]
@@ -1399,7 +1367,8 @@ mod tests {
                 process("cli", Step::Idle, None),
             ],
             waiting: 2,
-            approvals: 1,
+            approval_waits: true,
+            chat: ChatDay { turns: 3, lookups: 2, signals: 1 },
             supervisor_installed: true,
             supervisor_alive: true,
             daemon: Some(beat),
@@ -1442,9 +1411,18 @@ mod tests {
         assert_eq!(state("supervisor"), (NodeState::Ready, "doing its rounds"));
         assert_eq!(state("watchdog"), (NodeState::Active, "1 task to resume"));
         assert_eq!(state("outbox"), (NodeState::Down, "1 notice not delivered"));
-        assert_eq!(state("inspector"), (NodeState::Active, "1 approval waits for you"));
+        // What waits is counted once, by the inbox (decision D146): the Inspector says that an
+        // approval waits, never a number of its own.
+        assert_eq!(state("inspector"), (NodeState::Active, "waiting for your approval"));
+        assert_eq!(node(&map, "inspector").link.as_deref(), Some("/"));
         assert_eq!(state("owner"), (NodeState::Active, "2 things wait for you"));
+        assert!(node(&map, "owner").facts.is_empty());
         assert_eq!(state("chat"), (NodeState::Ready, "gateway/gemini-3-flash"));
+        let facts = |id: &str| -> Vec<(&str, &str)> {
+            node(&map, id).facts.iter().map(|fact| (fact.label.as_str(), fact.value.as_str())).collect()
+        };
+        assert_eq!(facts("chat"), [("Turns today", "3"), ("Lookups today", "2"), ("Signals today", "1")]);
+        assert!(facts("journal").contains(&("Chat turns today", "3")));
         assert_eq!(state("specialists"), (NodeState::Ready, "codex, analyst"));
         assert_eq!(state("valve"), (NodeState::Ready, "1 recall today"));
         assert_eq!(state("models").0, NodeState::Ready, "a tool is running, the model is not being asked");

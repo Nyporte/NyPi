@@ -36,7 +36,6 @@ use nypi_board_proto::Now;
 use nypi_core::board_link::{Desk, Report};
 use nypi_core::config::{Paths, Settings};
 use nypi_core::ledger::{self, Ledger};
-use nypi_core::schedule::ScheduleStore;
 use nypi_hub::board_host::{Connection, HostedBoard, Voice};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -216,19 +215,19 @@ impl Board {
         (kept.clone(), error)
     }
 
-    /// The home screen as it is now.
+    /// The home screen as it is now. It is made again every `LOOK` while a stream follows it, so
+    /// it reads only what a client draws (decision D147).
     fn compute_now(&self) -> Now {
         let tasks = Ledger::new(self.paths.ledger()).load();
         let now = chrono::Utc::now();
-        // The day as the read model scans it (decision D127): the same records, kept by the
-        // board's `ReadCache` and read again only from where it was left, that every view reads.
+        // The day's alerts as the board's `ReadCache` keeps them: each was taken from the audit
+        // log as its line was read, so a look that finds nothing appended reads none of it again.
         let now_ms = now.timestamp_millis();
-        let day = self.reads.audit_scan(&self.paths.audit(), now_ms, now_ms - 86_400_000);
+        let alerts = self.reads.alerts(&self.paths.audit(), now_ms, now_ms - 86_400_000);
         let acknowledged: HashSet<String> =
             self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect();
         let mut processes = self.hub.processes();
         processes.sort_by(|a, b| b.run_started.is_some().cmp(&a.run_started.is_some()).then(a.id.cmp(&b.id)));
-        let schedules = ScheduleStore::new(self.paths.schedules()).active();
         let (settings, unread) = self.settings_kept();
         let unread = unread
             .map(|error| settings_alert(&self.paths, &error))
@@ -245,7 +244,7 @@ impl Board {
                 let waiting = records::Waiting {
                     approvals: &self.hub.approvals(),
                     tasks: &tasks,
-                    alerts: &day.alerts,
+                    alerts: &alerts,
                     turns: &turns[turns.len().saturating_sub(planes::CHAT_TURNS)..],
                     chat_in_front: settings.chat.model.is_some(),
                 };
@@ -268,10 +267,8 @@ impl Board {
                 joins.chain(unread).chain(inbox.drain(..)).collect()
             },
             processes,
-            today: records::today_across(&self.reads, &self.paths, &day, now),
-            upcoming: records::upcoming(&schedules, now, 3),
-            // The whole hub at a look (decision D80): the tree of tasks, the devices, and
-            // what last changed in the vault, read from where the hub keeps them.
+            // The whole hub at a look (decision D80): the tree of tasks and the devices, read
+            // from where the hub keeps them.
             campaigns: planes::campaigns(&self.paths, &graph, &tasks),
             planes: {
                 let mut planes = planes::planes(&self.reads, &self.paths, &settings, now);
@@ -288,7 +285,6 @@ impl Board {
                 &nypi_mesh::pairing::Peers::open(&self.paths).list(),
                 nypi_hub::daemon::alive(&self.paths, now),
             ),
-            vault: records::vault_activity(&self.paths.vault(), 6),
         }
     }
 

@@ -194,6 +194,16 @@ never edit that tree.
   somebody reading). A live stream counts as the user watching (and holds back notices elsewhere) unless it is opened
   with `passive=1` (decision D125): NyPi.app's menu-bar stream always is, and the page's streams are while it is hidden.
   `[tN]` stays between a worker's report and the Principal's review, and is kept out of chat's bubbles.
+- The board sends only what is read (decision D147). A field, a type, or an endpoint of its API comes with its reader
+  (the page or NyPi.app) and goes with its last one: search both clients (the page outside `api/generated.ts` and
+  `api/golden.ts`, and `apps/macos`) before adding or keeping one, and never add one for a reader that may come. The
+  home screen (`Now`) is made again every two seconds while a stream follows it, so it holds only what is drawn from
+  it, and what one view shows is read by that view (the Vault's newest note from the `/api/vault` list it reads, the
+  day's spend from `/api/telemetry`, the System map's counts by the map). A look costs what changed: the day's alerts
+  are `ReadCache::alerts`, taken from the audit log as its lines are read, so never go over the day's records again
+  for the home screen. The page ships inside the binary that serves it: write no branch for a board of another
+  version. The System map's test holds each module to a source that exists and each connection to two modules;
+  never hold every file of a crate to a list again.
 - What waits on the user is one list, drawn once (decision D146). `Now.inbox` (`nypi-board/src/records.rs`) is the
   only list and the only count of it: the page's badges, the window's title, and NyPi.app's menu-bar item read its
   length, and NyPi.app posts no banner for a `Decision`, since the reply that asked it has one. With chat in front the
@@ -204,7 +214,7 @@ never edit that tree.
   item is one entity of the conversation (`views/live/`, `lib/needs.ts`): a decision is its own turn's bubble,
   anything else an entity at the conversation's tail, each with the id `needAnchor` gives it, which deep links and the
   top bar's capsule lead to. Never add a second place that lists or counts what waits (a box beside the conversation,
-  a badge with a count of its own), never draw an item twice, and never work out on the page what waits: the page only
+  a badge or a node of the System map with a count of its own), never draw an item twice, and never work out on the page what waits: the page only
   places the inbox's items and takes off at once what it knows is settled (`settledNeeds`).
 - A way things reach Lucia that is not an interface is a channel (`nypi-hub/src/channels/`, decision D81): it
   implements `Channel`, holds no model, session, or tool, and hands what comes in to the conversation through a

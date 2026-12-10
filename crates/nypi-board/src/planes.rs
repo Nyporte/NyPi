@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     ActivationCard, ActivationDetail, ActivationRow, ActivationStep, BriefingItemView, BriefingView, ChatCard,
-    ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, Planes, PrincipalCard, PrincipalView, SignalPill,
-    StimulusView, TaskNode, TurnAttachment, VaultFolder, VaultNoteText, VaultView,
+    ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, Planes, PrincipalCard, SignalPill, StimulusView, TaskNode,
+    TurnAttachment, VaultFolder, VaultNoteText, VaultView,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::goals::{Goal, GoalsFile};
@@ -21,20 +21,21 @@ use nypi_core::read_model::activations::{self, Act};
 use nypi_core::read_model::traces::Store;
 use nypi_core::read_model::{Inputs, ReadCache, economics};
 use nypi_vault::secrets::SecretScrubber;
-use nypi_vault::vault::{ATTACHMENTS, LAYOUT, Vault, VaultError};
+use nypi_vault::vault::{ATTACHMENTS, LAYOUT, NoteFile, Vault, VaultError};
 
 use super::failure::ReadError;
 
 /// Turns `/api/chat` sends at most.
 pub const CHAT_TURNS: usize = 200;
-/// Notes listed per folder of the vault.
+/// Notes listed per folder of the vault (`listed`).
 const NOTES_PER_FOLDER: usize = 200;
 
-fn since_midnight(at: &str, midnight: DateTime<Utc>) -> bool {
+pub(super) fn since_midnight(at: &str, midnight: DateTime<Utc>) -> bool {
     DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&Utc) >= midnight)
 }
 
-fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+/// The local day's start.
+pub(super) fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
     let local = now.with_timezone(&chrono::Local).date_naive();
     local
         .and_hms_opt(0, 0, 0)
@@ -42,37 +43,13 @@ fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
         .map_or(now, |start| start.with_timezone(&Utc))
 }
 
-/// Chat and the Principal for the home screen.
+/// Chat and the Principal for the home screen. Of chat the page reads whether it is in use and
+/// its flight, which the caller puts in.
 pub fn planes(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Planes {
-    Planes { chat: chat_card(paths, settings, now), principal: principal_card(reads, paths, settings, now) }
-}
-
-fn chat_card(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> ChatCard {
-    let turns = nypi_core::chat::turns(paths);
-    let start = midnight(now);
-    let mut card = ChatCard {
-        on: settings.chat.model.is_some(),
-        model: settings.chat.model.clone().unwrap_or_default(),
-        ..Default::default()
-    };
-    for turn in turns.iter().filter(|turn| since_midnight(&turn.at, start)) {
-        card.turns_today += 1;
-        for call in &turn.tool_calls {
-            card.reads_today += 1;
-            card.timeouts_today += u32::from(call.timed_out);
-        }
-        card.signals_today += turn.signals_fired.len() as u32;
+    Planes {
+        chat: ChatCard { on: settings.chat.model.is_some(), live: None },
+        principal: principal_card(reads, paths, settings, now),
     }
-    if let Some(last) = turns.iter().rev().find(|turn| !turn.skipped) {
-        card.last_at = Some(last.at.clone());
-        card.last_said = last
-            .user_text
-            .clone()
-            .or_else(|| last.stimulus.as_ref().map(|stimulus| stimulus.headline.clone()))
-            .unwrap_or_default();
-        card.last_reply = last.reply_text.clone();
-    }
-    card
 }
 
 fn card_of(view: &principal::ActivationView) -> ActivationCard {
@@ -86,9 +63,14 @@ fn card_of(view: &principal::ActivationView) -> ActivationCard {
     }
 }
 
-/// What it decided today, and what its model calls of today spent, whether or not what they were
-/// for has ended.
-fn principal_card(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> PrincipalCard {
+/// The Principal's stack and queue now, what it decided today, and what its model calls of today
+/// spent, whether or not what they were for has ended.
+pub(super) fn principal_card(
+    reads: &ReadCache,
+    paths: &Paths,
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> PrincipalCard {
     let start = midnight(now);
     let status = principal::saved_status(paths).map(|saved| saved.status).unwrap_or_default();
     let decisions = DecisionJournal::new(paths).snapshot();
@@ -279,17 +261,7 @@ fn stimulus_view(stimulus: &principal::Stimulus) -> StimulusView {
         headline: stimulus.headline.clone(),
         must_convey: stimulus.must_convey.clone(),
         ask_user: stimulus.ask_user.clone(),
-        vault_ref: stimulus.vault_ref.clone(),
         task_ids: stimulus.task_ids.clone(),
-        artifacts: stimulus
-            .artifacts
-            .iter()
-            .map(|artifact| nypi_board_proto::ArtifactView {
-                kind: artifact.kind.clone(),
-                label: artifact.label.clone(),
-                target: artifact.target.clone(),
-            })
-            .collect(),
         choices: stimulus
             .choices
             .iter()
@@ -378,14 +350,6 @@ fn activation_row(row: activations::Row) -> ActivationRow {
         stimulated_chat: row.stimulated_chat,
         tokens: row.tokens,
         cost: row.cost,
-    }
-}
-
-/// `/api/principal`.
-pub fn principal_view(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> PrincipalView {
-    PrincipalView {
-        card: principal_card(reads, paths, settings, now),
-        activations: activations::rows(reads, paths).into_iter().map(activation_row).collect(),
     }
 }
 
@@ -522,7 +486,6 @@ fn goal_card(paths: &Paths, goal: &Goal, tasks: &BTreeMap<TaskId, TaskRecord>) -
         project,
         plan,
         tasks: served.len() as u32,
-        last_task: served.iter().max_by(|a, b| a.heartbeat_at.cmp(&b.heartbeat_at)).map(|task| task.id.0.clone()),
         // The folder the goal names (`dir:`) first; else where its newest task worked in one.
         spot: goal.attribute("dir").map(str::trim).filter(|dir| !dir.is_empty()).map(str::to_string).or_else(|| {
             let mut newest_first = served.clone();
@@ -586,6 +549,19 @@ pub fn campaigns(paths: &Paths, graph: &[TaskNode], tasks: &BTreeMap<TaskId, Tas
     groups
 }
 
+/// The notes of one folder a listing holds, by path: all of them up to `NOTES_PER_FOLDER`, and of
+/// more the ones changed last. The page opens the note changed last when none is asked for
+/// (decision D147), and a folder of task workspaces is named by date, so its first notes by path
+/// are its oldest.
+fn listed(mut notes: Vec<NoteFile>) -> Vec<NoteFile> {
+    if notes.len() > NOTES_PER_FOLDER {
+        notes.sort_by_key(|note| std::cmp::Reverse(note.modified));
+        notes.truncate(NOTES_PER_FOLDER);
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    notes
+}
+
 /// `/api/vault`: every goal (open first), and the notes of each folder of the vault. Before there
 /// is a vault its folders are empty, and looking makes none.
 pub fn vault_view(paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>) -> Result<VaultView, ReadError> {
@@ -602,7 +578,7 @@ pub fn vault_view(paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>) -> Result
         .filter(|folder| **folder != ATTACHMENTS)
         .map(|folder| {
             let notes = vault.as_ref().map(|vault| vault.note_files(folder)).unwrap_or_default();
-            let notes = notes.into_iter().take(NOTES_PER_FOLDER).map(super::records::vault_note).collect();
+            let notes = listed(notes).into_iter().map(super::records::vault_note).collect();
             VaultFolder { name: folder.to_string(), notes }
         })
         .collect();
@@ -627,6 +603,26 @@ mod tests {
 
     use super::super::fixture::{Home, task};
     use super::*;
+
+    /// A folder with more notes than a listing holds lists the ones changed last, so the note the
+    /// page opens when none is asked for (the newest, decision D147) is always among them; they
+    /// stay in path order, and a folder within the bound is listed whole.
+    #[test]
+    fn a_long_folder_lists_the_notes_changed_last() {
+        let at = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        // Task workspaces are named by date: the first by path are the oldest.
+        let mut notes: Vec<NoteFile> = (0..NOTES_PER_FOLDER as u64 + 5)
+            .map(|n| NoteFile { path: format!("10-workspaces/{n:04}/report.md"), modified: at(1000 + n) })
+            .collect();
+        notes.push(NoteFile { path: "10-workspaces/untimed.md".into(), modified: None });
+        let kept = listed(notes.clone());
+        assert_eq!(kept.len(), NOTES_PER_FOLDER);
+        assert_eq!(kept[0].path, "10-workspaces/0005/report.md", "the oldest five and the untimed one are left out");
+        assert_eq!(kept.last().unwrap().path, format!("10-workspaces/{:04}/report.md", NOTES_PER_FOLDER + 4));
+        assert!(kept.windows(2).all(|pair| pair[0].path < pair[1].path), "by path");
+        notes.truncate(NOTES_PER_FOLDER);
+        assert_eq!(listed(notes.clone()), notes, "within the bound, as it is");
+    }
 
     /// A goal's spot is where its newest task worked in a project folder: a remote one reads as
     /// a chat turn's focus does, and the user's home, the root, and NyPi's own home are no project

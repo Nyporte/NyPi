@@ -418,7 +418,6 @@ fn set_card(process: &mut Process, card: RunCard) {
     process.model = card.model;
     process.context_window = card.context_window;
     process.cwd = card.cwd;
-    process.session_id = card.session_id;
     process.task = task_ref(&card.task);
 }
 
@@ -434,7 +433,6 @@ fn apply(state: &mut State, report: Report, scrubber: &SecretScrubber) -> Vec<Ch
                 agent: String::new(),
                 model: String::new(),
                 cwd: String::new(),
-                session_id: String::new(),
                 connected_at: now(),
                 task: None,
                 step: Step::Idle,

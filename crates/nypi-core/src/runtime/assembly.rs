@@ -925,7 +925,6 @@ impl Runtime {
                 model: runtime.agent.config.model.reference(),
                 context_window: runtime.agent.config.model.context_window,
                 cwd: runtime.cwd.display().to_string(),
-                session_id: runtime.session_id(),
                 task: None,
             },
             agent: runtime.agent.handle(),

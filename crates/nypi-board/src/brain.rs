@@ -82,36 +82,17 @@ fn specialists(paths: &Paths) -> Vec<nypi_core::specialist::Specialist> {
     nypi_core::specialist::load_all(paths, &paths.home).0
 }
 
-/// `/api/brain/summary`.
+/// `/api/brain/summary`: how much of each kind Lucia keeps, for the Brain view's tabs.
 pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainSummary {
     let notes = Vault::open_existing(&paths.vault()).map(|vault| vault.note_files("")).unwrap_or_default();
-    let memories = nypi_vault::episodic::MemoryStore::new(paths.memory()).load();
-    let traits = nypi_core::portrait::Portrait::new(paths.portrait()).load();
-    let self_path = paths.self_prompt(&settings.agent_name);
-    let reflections = reflection_files(paths);
-    let notices = nypi_core::outbox::Outbox::new(paths.outbox()).load();
     BrainSummary {
         agent: settings.agent_name.clone(),
         vault_notes: notes.len() as u32,
-        vault_updated: notes
-            .iter()
-            .filter_map(|note| note.modified)
-            .max()
-            .map(|at| DateTime::<Utc>::from(at).to_rfc3339()),
-        memories: memories.len() as u32,
-        memory_updated: modified(&paths.memory()),
-        portrait_traits: traits.len() as u32,
-        portrait_updated: traits.iter().map(|t| t.updated.clone()).max().or_else(|| modified(&paths.portrait())),
-        self_bytes: std::fs::metadata(&self_path).map_or(0, |meta| meta.len()),
-        self_updated: modified(&self_path),
-        reflections: reflections.len() as u32,
-        reflections_updated: reflections.iter().filter_map(|path| modified(path)).max(),
+        memories: nypi_vault::episodic::MemoryStore::new(paths.memory()).load().len() as u32,
+        portrait_traits: nypi_core::portrait::Portrait::new(paths.portrait()).load().len() as u32,
+        reflections: reflection_files(paths).len() as u32,
         dmn_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0 as u32,
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).list().len() as u32,
-        outbox_pending: notices.iter().filter(|notice| notice.is_open()).count() as u32,
-        outbox_sent: notices.iter().filter(|notice| !notice.is_open()).count() as u32,
-        specialists: specialists(paths).len() as u32,
-        schedules: ScheduleStore::new(paths.schedules()).active().len() as u32,
     }
 }
 
@@ -510,7 +491,7 @@ mod tests {
         assert_eq!(reflection.task.as_deref(), Some("t-1"));
         assert_eq!(reflection.proposals, ["Run the tests first", "cargo: use --workspace"]);
         let summary = summary(&home.paths, &settings, home.now);
-        assert_eq!((summary.portrait_traits, summary.reflections, summary.self_bytes), (1, 1, 22));
+        assert_eq!((summary.portrait_traits, summary.reflections), (1, 1));
     }
 
     #[test]
@@ -556,9 +537,7 @@ mod tests {
             (view.specialists[0].kind.as_str(), view.specialists[0].tools.as_slice()),
             ("native", &["read".to_string()][..])
         );
-        let settings = Settings::default();
-        let summary = summary(&home.paths, &settings, home.now);
-        assert_eq!((summary.assets, summary.outbox_pending, summary.outbox_sent, summary.specialists), (1, 2, 1, 1));
+        assert_eq!(summary(&home.paths, &Settings::default(), home.now).assets, 1);
     }
 
     /// Decision D145: every pass of the day counts against the one limit, whichever engine wrote
@@ -702,6 +681,6 @@ mod tests {
             (condition.trigger_kind.as_str(), condition.next_fire.as_ref(), condition.last_activation.as_ref()),
             ("fileChanged", None, None)
         );
-        assert_eq!(summary(&home.paths, &Settings::default(), home.now).schedules, 1, "a one-shot that fired is over");
+        assert_eq!((timed.finished, condition.finished), (false, true), "a one-shot that fired is over");
     }
 }

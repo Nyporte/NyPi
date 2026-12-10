@@ -172,9 +172,8 @@ export function shareNow(before: Now | null, now: Now): Now {
   if (!before) return now;
   const inbox = same(before.inbox, now.inbox) ? before.inbox : now.inbox;
   const processes = shareById(before.processes, now.processes, (p) => p.id);
-  // A board before these were sent leaves them out: kept out here too.
-  const devices = now.devices && shareById(before.devices, now.devices, (d) => d.name);
-  const campaigns = now.campaigns && shareList(before.campaigns, now.campaigns);
+  const devices = shareById(before.devices, now.devices, (d) => d.name);
+  const campaigns = shareList(before.campaigns, now.campaigns);
   const planes = same(before.planes, now.planes) ? before.planes : now.planes;
   const shared = { ...now, inbox, processes, devices, campaigns, planes };
   return same(before, shared) ? before : shared;
@@ -187,7 +186,7 @@ function settleChat(state: BoardState, turns: ChatTurn[], live: PlaneLive | null
   const patch: Partial<BoardState> = {};
   const settling = state.chatSettling.filter((l) => !recorded(l, turns));
   if (settling.length !== state.chatSettling.length) patch.chatSettling = settling;
-  if (live && live.turnId && recorded(live, turns)) {
+  if (live && recorded(live, turns)) {
     state.flightTimes.ended(live.id);
     patch.chatLive = null;
   } else if (live !== state.chatLive) {
@@ -263,7 +262,7 @@ export const useBoard = create<BoardState>((set, get) => ({
     const patch: Partial<BoardState> = { now };
     // A brief keeps the turn it names: one whose record is here is over, however `now` saw it.
     const named = now.planes?.chat.live ?? null;
-    const chat = fromNow(s.flightTimes, "chatLive", s.chatLive, named?.turnId && recorded(named, s.chat?.turns ?? []) ? null : named);
+    const chat = fromNow(s.flightTimes, "chatLive", s.chatLive, named && recorded(named, s.chat?.turns ?? []) ? null : named);
     const principal = fromNow(s.flightTimes, "principalLive", s.principalLive, now.planes?.principal.live ?? null);
     if (chat !== s.chatLive) patch.chatLive = chat;
     if (principal !== s.principalLive) patch.principalLive = principal;
@@ -306,7 +305,7 @@ export const useBoard = create<BoardState>((set, get) => ({
     const slot = slotOf(live.plane);
     if (!slot) return;
     // A reply whose turn is already here is over, whatever its flight still says.
-    if (slot === "chatLive" && live.turnId && recorded(live, s.chat?.turns ?? [])) return;
+    if (slot === "chatLive" && recorded(live, s.chat?.turns ?? [])) return;
     s.flightTimes.heard(slot);
     s.flightTimes.resumed(live.id);
     set((state) => ({ [slot]: snapshot(state[slot], live) }));
@@ -354,7 +353,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       // turn is here already.
       const turns = state.chat?.turns ?? [];
       // A cancelled reply writes no turn of its own to wait for, and is not done: it goes now.
-      if (slot === "chatLive" && !cancelled && live && (live.text.trim() || live.tools.length) && !(live.turnId && recorded(live, turns))) {
+      if (slot === "chatLive" && !cancelled && live && (live.text.trim() || live.tools.length) && !recorded(live, turns)) {
         const done = { ...live, step: "Done", thinkingNow: false };
         window.setTimeout(() => {
           set((s) => (s.chatSettling.includes(done) ? { chatSettling: s.chatSettling.filter((l) => l !== done) } : {}));
@@ -404,14 +403,10 @@ export const useBoard = create<BoardState>((set, get) => ({
 /** How long a finished reply waits for its turn before it gives way anyway. */
 const SETTLE_MS = 8000;
 
-/** Whether a reply's turn is among `turns`: the turn of the id the flight writes (decision D127). A
- * flight from a board before D127 names none; for it, a turn of chat's that ended after it began. */
+/** Whether a reply's turn is among `turns`: the turn of the id its flight names (decision D127),
+ * which every flight of chat's does. */
 function recorded(live: PlaneLive, turns: ChatTurn[]): boolean {
-  if (live.turnId) return turns.some((turn) => turn.turnId === live.turnId);
-  const began = Date.parse(live.startedAt || live.at);
-  if (Number.isNaN(began)) return true;
-  // A turn is logged when it ends: one logged after the reply began is its record.
-  return turns.some((turn) => Date.parse(turn.at) >= began - 1000 && (turn.replyText || turn.skipped));
+  return turns.some((turn) => turn.turnId === live.turnId);
 }
 
 function snapshot(current: PlaneLive | null, next: PlaneLive | null): PlaneLive | null {

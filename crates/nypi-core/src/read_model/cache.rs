@@ -8,6 +8,9 @@
 //! - An audit file is read again only from where it was left, a line still being written waits,
 //!   and a file that is not the one read before (shrunk, or replaced by another, even a longer
 //!   one) is read whole again: its place is a `jsonl::Position`, the logs' own check (D115, D126).
+//! - The alerts among an audit file's records are taken out as its lines are read and kept beside
+//!   them, so the inbox, which asks at every look, reads only what was appended and looks through
+//!   no record twice (D147).
 //! - A window seeks to its start by marks taken from the raw lines as they are read, a mark every
 //!   `MARK_EVERY` lines counted across appends, each with the newest time before it, so lines
 //!   written out of order are never skipped (D120).
@@ -37,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use super::audit::{self, AuditScan, LoggedCall};
+use super::audit::{self, AlertNote, AuditScan, LoggedCall};
 
 /// A mark every this many lines of an audit file.
 const MARK_EVERY: usize = 256;
@@ -59,7 +62,7 @@ const SWEEP: Duration = Duration::from_secs(60);
 /// What the read model keeps between reads. Cheap to make; share it behind an `Arc`.
 #[derive(Default)]
 pub struct ReadCache {
-    records: Mutex<HashMap<PathBuf, Appended<Value>>>,
+    records: Mutex<HashMap<PathBuf, KeptRecords>>,
     marks: Mutex<HashMap<PathBuf, Marks>>,
     calls: Mutex<HashMap<PathBuf, Appended<LoggedCall>>>,
     files: Mutex<KeptFiles>,
@@ -134,6 +137,19 @@ impl<T> Appended<T> {
             self.chunks.pop();
         }
     }
+}
+
+/// One audit file's records as far as it was read, each as a scan reads it, and the alerts among
+/// them in the log's order.
+struct KeptRecords {
+    read: Appended<Value>,
+    alerts: Vec<AlertNote>,
+}
+
+/// How many audit files, one a day, a window from `since` to `now` (ms) may reach into: its whole
+/// days, and the part of a day at either end.
+fn files_of_window(now: i64, since: i64) -> usize {
+    ((now - since).max(0) / 86_400_000) as usize + 2
 }
 
 /// Let go of files gone from disk, of those no reader asked for in `IDLE`, and past `MOST_FILES`,
@@ -367,22 +383,22 @@ impl ReadCache {
         lock(&self.views).retain(|key, view| !idle(view.used) && key.0.exists());
     }
 
-    /// The audit records of the last `days` files, oldest file first, in the chunks they were read
-    /// in, each kept only as far as a scan reads it (`audit::slim`). A file read before is read
-    /// again only from where it was left.
-    pub fn audit_records(&self, dir: &Path, days: usize) -> Vec<Arc<Vec<Value>>> {
+    /// Bring what is kept of the last `days` audit files up to date, and hand each to `each`,
+    /// oldest file first. A file read before is read again only from where it was left.
+    fn kept_records(&self, dir: &Path, days: usize, mut each: impl FnMut(&KeptRecords)) {
         let mut files = crate::audit_log::audit_files(dir, days);
         files.reverse();
         // Held while reading: a request that comes meanwhile waits for this read rather than
         // parsing the same lines again.
         let mut kept = lock(&self.records);
-        evict(&mut kept, |file| file.used);
-        let mut out = Vec::new();
+        evict(&mut kept, |file| file.read.used);
         for file in files {
-            let entry = kept.entry(file.clone()).or_insert_with(Appended::new);
-            let appended = entry.position.advance(&file);
+            let entry =
+                kept.entry(file.clone()).or_insert_with(|| KeptRecords { read: Appended::new(), alerts: Vec::new() });
+            let appended = entry.read.position.advance(&file);
             if appended.as_ref().is_none_or(|appended| appended.restarted) {
-                entry.chunks.clear();
+                entry.read.chunks.clear();
+                entry.alerts.clear();
             }
             if let Some(bytes) = appended.map(|appended| appended.lines).filter(|bytes| !bytes.is_empty()) {
                 self.counters.audit_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -392,20 +408,38 @@ impl ReadCache {
                     .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
                     .filter_map(audit::slim)
                     .collect();
-                entry.take_in(fresh);
+                entry.alerts.extend(fresh.iter().filter_map(audit::alert_of));
+                entry.read.take_in(fresh);
             }
-            entry.used = Instant::now();
-            out.extend(entry.chunks.iter().cloned());
+            entry.read.used = Instant::now();
+            each(entry);
         }
+    }
+
+    /// The audit records of the last `days` files, oldest file first, in the chunks they were read
+    /// in, each kept only as far as a scan reads it (`audit::slim`).
+    pub fn audit_records(&self, dir: &Path, days: usize) -> Vec<Arc<Vec<Value>>> {
+        let mut out = Vec::new();
+        self.kept_records(dir, days, |file| out.extend(file.read.chunks.iter().cloned()));
         out
     }
 
     /// The workers' model and tool calls since `since` (ms), and what the harness did around
     /// every plane's, from the kept records of the days back to it.
     pub fn audit_scan(&self, dir: &Path, now: i64, since: i64) -> AuditScan {
-        let days = ((now - since).max(0) / 86_400_000) as usize + 2;
-        let files = self.audit_records(dir, days);
+        let files = self.audit_records(dir, files_of_window(now, since));
         audit::scan(files.iter().flat_map(|file| file.iter()), since)
+    }
+
+    /// The alerts recorded since `since` (ms), oldest first, as the inbox shows them. They were
+    /// taken out as their lines were read: a look that finds nothing appended reads nothing and
+    /// looks through no record, and an alert appended since the last look is in this one.
+    pub fn alerts(&self, dir: &Path, now: i64, since: i64) -> Vec<AlertNote> {
+        let mut out = Vec::new();
+        self.kept_records(dir, files_of_window(now, since), |file| {
+            out.extend(file.alerts.iter().filter(|alert| alert.at >= since).cloned());
+        });
+        out
     }
 
     /// Every model call the audit files of the last `days` hold, oldest file first, read once for
@@ -738,6 +772,83 @@ mod tests {
         assert!(appended > 0 && appended < 200, "only the appended line was read again: {appended} bytes");
         cache.audit_records(dir.path(), 2);
         assert_eq!(cache.stats().audit_bytes_read - read, appended, "nothing new, nothing read");
+    }
+
+    /// The alerts are taken from each audit line once, as it is read (decision D147): a look that
+    /// finds nothing appended reads nothing and still gives every alert; one appended since, as its
+    /// own record or as a pulse, is in the next look; a window leaves out what was recorded before
+    /// it; and a file replaced by another gives up the alerts of the one it replaced.
+    #[test]
+    fn alerts_are_kept_as_read_and_follow_what_is_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let file = dir.path().join("2026-11-25.jsonl");
+        let at = |minute: u32| format!("2026-11-25T10:{minute:02}:00+00:00");
+        let ms = |minute: u32| audit::ms_of(&at(minute)).unwrap();
+        let alert = |seq: u32, minute: u32, message: &str| {
+            let alert = json!({ "level": "warning", "message": message, "at": at(minute) });
+            format!(
+                "{}\n",
+                json!({ "payload": alert, "seq": seq, "session": "s1", "source": "alert", "ts": at(minute) })
+            )
+        };
+        let pulse = |seq: u32, minute: u32, message: &str| {
+            let alert = json!({ "level": "error", "message": message, "at": at(minute) });
+            let pulse = json!({ "id": format!("p-{seq}"), "causation": null, "source": { "module": "watchdog" },
+                "payload": { "kind": "alert", "alert": alert } });
+            format!(
+                "{}\n",
+                json!({ "payload": pulse, "seq": seq, "session": "s1", "source": "pulse", "ts": at(minute) })
+            )
+        };
+        let shown = |alerts: &[AlertNote]| -> Vec<(String, String)> {
+            alerts.iter().map(|alert| (alert.key.clone(), alert.message.clone())).collect()
+        };
+        let note = |key: &str, message: &str| (key.to_string(), message.to_string());
+        let (now, day) = (ms(30), ms(30) - 86_400_000);
+        assert!(cache.alerts(dir.path(), now, day).is_empty(), "no log yet");
+
+        std::fs::write(&file, format!("{}{}", timed(0, &at(0)), alert(1, 1, "The disk is nearly full"))).unwrap();
+        let first = cache.alerts(dir.path(), now, day);
+        assert_eq!(shown(&first), [note("s1:1", "The disk is nearly full")]);
+        assert_eq!((first[0].at, first[0].level.as_str(), first[0].since.as_str()), (ms(1), "warning", at(1).as_str()));
+
+        let read = cache.stats().audit_bytes_read;
+        for _ in 0..3 {
+            assert_eq!(cache.alerts(dir.path(), now, day), first, "nothing appended, no alert lost");
+        }
+        assert_eq!(cache.stats().audit_bytes_read, read, "nothing appended, nothing read");
+
+        let mut handle = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        let appended = pulse(2, 2, "A task stalled");
+        handle.write_all(appended.as_bytes()).unwrap();
+        let second = cache.alerts(dir.path(), now, day);
+        assert_eq!(shown(&second), [note("s1:1", "The disk is nearly full"), note("s1:2", "A task stalled")]);
+        assert_eq!(second[1].level, "error");
+        assert_eq!(cache.stats().audit_bytes_read - read, appended.len() as u64, "only the appended line was read");
+        // The scans share the records the alerts were taken from: they read no byte again.
+        assert_eq!(cache.audit_scan(dir.path(), now, day).alert_errors, 0, "a pulse is not an `alert` record");
+        assert_eq!(cache.stats().audit_bytes_read - read, appended.len() as u64);
+
+        assert_eq!(shown(&cache.alerts(dir.path(), now, ms(2))), [note("s1:2", "A task stalled")], "the window's own");
+        assert!(cache.alerts(dir.path(), now, ms(3)).is_empty());
+
+        // The next day's file is found as it appears, and the alerts come oldest first.
+        let next = dir.path().join("2026-11-26.jsonl");
+        std::fs::write(&next, alert(1, 20, "The relay is unreachable").replace("\"s1\"", "\"s2\"")).unwrap();
+        assert_eq!(shown(&cache.alerts(dir.path(), now, day)).last(), Some(&note("s2:1", "The relay is unreachable")));
+        assert_eq!(cache.alerts(dir.path(), now, day).len(), 3);
+
+        let draft = dir.path().join("draft");
+        std::fs::write(&draft, alert(7, 5, "Another log altogether")).unwrap();
+        std::fs::rename(&draft, &file).unwrap();
+        assert_eq!(
+            shown(&cache.alerts(dir.path(), now, day)),
+            [note("s1:7", "Another log altogether"), note("s2:1", "The relay is unreachable")]
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&next).unwrap();
+        assert!(cache.alerts(dir.path(), now, day).is_empty(), "a log that is gone has no alerts");
     }
 
     fn built(cache: &ReadCache, home: &Path, file: &Path, salt: &str, builds: &Cell<u32>) -> String {

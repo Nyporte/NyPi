@@ -92,9 +92,7 @@ describe("a decision Lucia asked for", () => {
       headline: "The importer fix is ready",
       mustConvey: [],
       askUser: "Merge it now?",
-      vaultRef: null,
       taskIds: [],
-      artifacts: [],
       choices: [
         { label: "Merge", reply: "Merge nypi/fix-importer into main.", recommended: true },
         { label: "Not now", reply: "Keep nypi/fix-importer for now." },

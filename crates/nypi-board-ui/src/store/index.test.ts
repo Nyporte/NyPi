@@ -22,7 +22,7 @@ function turn(turnId: string, at: string, over: Partial<ChatTurn> = {}): ChatTur
 }
 
 function process(id: string, over: Partial<Process> = {}): Process {
-  return { id, pid: 1, frontEnd: "hub", agent: "a", model: "m", cwd: "/", sessionId: "s", connectedAt: "", task: { id: "t1", goal: "g" }, step: { kind: "thinking", since: "" }, contextTokens: 0, contextWindow: 0, runCost: 0, runStarted: null, dropped: 0, ...over } as Process;
+  return { id, pid: 1, frontEnd: "hub", agent: "a", model: "m", cwd: "/", connectedAt: "", task: { id: "t1", goal: "g" }, step: { kind: "thinking", since: "" }, contextTokens: 0, contextWindow: 0, runCost: 0, runStarted: null, dropped: 0, ...over } as Process;
 }
 
 function nowWith(chat: PlaneLive | null, over: Partial<Now> = {}): Now {
@@ -155,16 +155,6 @@ describe("a reply and its record, by the turn it writes (decision D127)", () => 
     board.takePlane(flight({ id: "c-11", turnId: "turn-3", seq: 3, text: "Done." }));
     board.setNow(nowWith(brief("c-11")));
     expect(useBoard.getState().chatLive).toBeNull();
-    expect(useBoard.getState().chatSettling).toHaveLength(0);
-  });
-
-  it("goes by time only for a flight that names no turn (a board before D127)", () => {
-    const board = useBoard.getState();
-    board.setChat(chatWith(null, []));
-    board.takePlane(flight({ id: "c-12", originKind: "other", seq: 2, text: "Old", startedAt: "2026-11-30T10:00:00Z" }));
-    board.endPlane("chat", "c-12");
-    expect(useBoard.getState().chatSettling).toHaveLength(1);
-    board.takeChatTurns([turn("t-old", "2026-11-30T10:00:05Z")]);
     expect(useBoard.getState().chatSettling).toHaveLength(0);
   });
 });

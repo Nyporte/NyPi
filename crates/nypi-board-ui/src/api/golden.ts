@@ -173,13 +173,6 @@ export const golden = {
       "kind": "stimulus",
       "stimulus": {
         "activation": "a-7",
-        "artifacts": [
-          {
-            "kind": "vault",
-            "label": "report",
-            "target": "20-tasks/t1/report.md"
-          }
-        ],
         "askUser": null,
         "headline": "The build is clean",
         "kind": "taskSettled",
@@ -188,8 +181,7 @@ export const golden = {
         ],
         "taskIds": [
           "t1"
-        ],
-        "vaultRef": null
+        ]
       }
     },
     {
@@ -346,7 +338,6 @@ export const golden = {
       "skipped": false,
       "stimulus": {
         "activation": "a-7",
-        "artifacts": [],
         "askUser": "Merge it now?",
         "choices": [
           {
@@ -367,8 +358,7 @@ export const golden = {
         ],
         "taskIds": [
           "t1"
-        ],
-        "vaultRef": null
+        ]
       },
       "thinking": "",
       "tokens": 0,
@@ -475,16 +465,8 @@ export const golden = {
         "inbox": [],
         "planes": {
           "chat": {
-            "lastAt": null,
-            "lastReply": "",
-            "lastSaid": "",
             "live": null,
-            "model": "",
-            "on": false,
-            "readsToday": 0,
-            "signalsToday": 0,
-            "timeoutsToday": 0,
-            "turnsToday": 0
+            "on": false
           },
           "principal": {
             "active": null,
@@ -497,30 +479,7 @@ export const golden = {
             "suspended": []
           }
         },
-        "processes": [],
-        "today": {
-          "blocked": 0,
-          "cacheHitPct": null,
-          "cacheReadTokens": 0,
-          "cacheWriteTokens": 0,
-          "chatCost": 0.0,
-          "continuing": 0,
-          "cost": 0.0,
-          "costWeekAverage": 0.0,
-          "done": 0,
-          "errors": 0,
-          "failed": 0,
-          "principalCost": 0.0,
-          "retries": 0,
-          "retriesRecovered": 0,
-          "tokensIn": 0,
-          "tokensOut": 0,
-          "toolCalls": 0,
-          "toolFailures": 0,
-          "workerCost": 0.0
-        },
-        "upcoming": [],
-        "vault": []
+        "processes": []
       }
     },
     {
@@ -545,7 +504,6 @@ export const golden = {
         "manifest": null,
         "note": "",
         "origin": "principal",
-        "owner": "lucia",
         "parent": null,
         "place": "~/site",
         "plan": null,
@@ -573,8 +531,7 @@ export const golden = {
         },
         "verifiedRefs": [
           "t1"
-        ],
-        "workspace": "20-tasks/t1"
+        ]
       }
     },
     {
@@ -913,7 +870,6 @@ export const golden = {
             "done": false,
             "due": "2026-12-05",
             "id": "g1",
-            "lastTask": "t1",
             "next": "Clean the build",
             "plan": "10-projects/site/plan.md",
             "project": "10-projects/site",
@@ -1058,16 +1014,8 @@ export const golden = {
       ],
       "planes": {
         "chat": {
-          "lastAt": "2026-11-30T09:00:00Z",
-          "lastReply": "On it.",
-          "lastSaid": "clean the build",
           "live": null,
-          "model": "provider/model-a",
-          "on": true,
-          "readsToday": 3,
-          "signalsToday": 1,
-          "timeoutsToday": 0,
-          "turnsToday": 6
+          "on": true
         },
         "principal": {
           "active": {
@@ -1117,7 +1065,6 @@ export const golden = {
           "pid": 4242,
           "runCost": 0.02,
           "runStarted": "2026-11-30T09:00:00Z",
-          "sessionId": "s-1",
           "step": {
             "kind": "tool",
             "name": "bash",
@@ -1142,44 +1089,10 @@ export const golden = {
           "pid": 4243,
           "runCost": 0.0,
           "runStarted": null,
-          "sessionId": "s-2",
           "step": {
             "kind": "idle"
           },
           "task": null
-        }
-      ],
-      "today": {
-        "blocked": 1,
-        "cacheHitPct": 71.42857142857143,
-        "cacheReadTokens": 120000,
-        "cacheWriteTokens": 8000,
-        "chatCost": 0.05,
-        "continuing": 1,
-        "cost": 0.42,
-        "costWeekAverage": 0.38,
-        "done": 4,
-        "errors": 2,
-        "failed": 0,
-        "principalCost": 0.12,
-        "retries": 1,
-        "retriesRecovered": 1,
-        "tokensIn": 40000,
-        "tokensOut": 3000,
-        "toolCalls": 52,
-        "toolFailures": 2,
-        "workerCost": 0.25
-      },
-      "upcoming": [
-        {
-          "at": "2026-11-30T18:00:00Z",
-          "label": "Daily review"
-        }
-      ],
-      "vault": [
-        {
-          "modified": "2026-11-30T08:55:00Z",
-          "path": "00-inbox/idea.md"
         }
       ]
     }
