@@ -2,16 +2,19 @@
 // on the left as written (an update the Principal had her give is marked; a lookup that follows a
 // reply is a second bubble under it, decision D114), the chips of what the reply points at, its
 // trace's quiet line, and its actions. Older replies' `[tN]` citations still open the cited tool call in the drawer.
+// A reply that asks the user to decide carries its choices beneath it (decision D144).
 import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
 import { memo, useCallback } from "react";
 import { Link } from "react-router-dom";
 import type { ChatTurn, TraceSummary, UserAttachment } from "@/api/types";
+import type { Decision } from "@/lib/decisions";
 import { clock } from "@/lib/format";
 import { failureOf } from "@/lib/replies";
 import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
 import { CopyButton } from "@/components/ui";
+import { DecisionCards } from "./DecisionCards";
 import { InlineTrace } from "./InlineTrace";
 import { TurnAttachments } from "./TurnAttachments";
 import { BubbleFiles } from "./UserFiles";
@@ -64,7 +67,7 @@ function Failure({ what, why }: { what: string; why: string }) {
   );
 }
 
-export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater }: {
+export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater, decision }: {
   turn: ChatTurn;
   trace?: TraceSummary;
   highlight?: boolean;
@@ -74,6 +77,8 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
   hideTrace?: boolean;
   /** A lookup follows it: an empty first reply is not "no reply". */
   answeredLater?: boolean;
+  /** Whether the choices it offers are still open (decision D144). */
+  decision?: Decision;
 }) {
   const inspect = useBoard((s) => s.inspect);
   const onCite = useCallback((ref: string) => inspect({ kind: "cite", ref, turn }), [inspect, turn]);
@@ -123,6 +128,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
             <span className="num text-ink-3">{clock(turn.at)}</span>
           </div>
           {failure ? <Failure {...failure} /> : <Markdown text={turn.replyText} onCite={onCite} />}
+          {decision && !!turn.stimulus?.choices?.length && <DecisionCards turnId={turn.turnId} choices={turn.stimulus.choices} decision={decision} />}
           <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}
           {/* Faint at rest, so it is found without hunting, and sharp under the pointer or focus.

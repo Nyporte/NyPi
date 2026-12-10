@@ -107,14 +107,21 @@ The conversation with Chat, what needs the user, and the box to talk to her.
   (decision D138); its finished Markdown blocks keep what they drew and only the last is parsed again. The page follows
   what the conversation writes only while the user is at the bottom, never growth the user caused by opening
   something; scrolled up, *回到最新* (Jump to latest) leads back. An empty conversation offers a few ways to begin.
+  A reply that asks the user to decide (decision D144) carries its choices beneath it as cards, the recommended one
+  marked *推荐*: a click sends the choice's words as the user's message (once, however often it is clicked), the
+  pencil beside it puts them in the box to be changed first. Once the user has said anything after it, they settle
+  into one quiet line with the choice taken marked.
 - **Needs You,** just above the box: one card per item, each with its answer on it: a tool call to *Allow* or
   *Don't allow* (with a reason Lucia reads), a computer asking to join (*Personal*, *Exec-Only*, *Refuse*, with its
   six-digit code as six large tiles) or a browser (*Let it in*, *Refuse*), a task that asked something (*See the
   task*); alerts are grouped in one card, each with *Dismiss*. The button pressed says what is happening and then
   what was done.
 - **The box.** Enter sends (not while an input method is composing), Shift+Enter is a new line, `/` or ⌘K puts the
-  cursor there. *Anywhere* chooses where the user speaks from: the hub, or a connected device, a folder, or a place of
-  their last messages (the `say` action's `device` and `folder`). *Stop* stops what Chat is doing, asked twice.
+  cursor there. *Anywhere* chooses where the user speaks from: the hub, or a connected device, a folder, a place of
+  their last messages, or a goal's project folder (the `say` action's `device` and `folder`); the place chosen is kept
+  for the next tab and the next start, and the `×` on the chip goes back to *Anywhere* in one click (decision D144).
+  An `@` where a word begins opens a menu of goals, project folders, tasks, and vault notes, picked by the arrows and
+  Enter or Tab, closed by Escape; a goal or folder picked becomes the place when none is set. *Stop* stops what Chat is doing, asked twice.
 
 ### 2.3 Traces (`/traces`, `/trace/:id`)
 

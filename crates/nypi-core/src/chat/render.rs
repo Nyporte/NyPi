@@ -136,9 +136,11 @@ pub(super) fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name
     let mut ask =
         stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {}", without_citations(ask))).unwrap_or_default();
     // The choices ride with the question (decision D144): `chat-stimulus` keeps the placeholders
-    // a version of the user's was saved with.
+    // a version of the user's was saved with. The board draws them as cards beneath the reply, but
+    // the terminal and Telegram show the same words with nothing beneath: the reply names each one
+    // and never points at a button.
     if !stimulus.choices.is_empty() {
-        ask.push_str("\nThe choices the user picks from, shown as buttons beneath your message:");
+        ask.push_str(CHOICES_NOTE);
         for choice in &stimulus.choices {
             ask.push_str(&format!("\n- {}", choice_line(choice)));
         }
@@ -182,6 +184,11 @@ pub(super) fn stimulus_text(stimulus: &Stimulus) -> String {
     let parts: Vec<&str> = parts.iter().map(|part| part.trim()).filter(|part| !part.is_empty()).collect();
     parts.join("\n\n")
 }
+
+/// What heads the choices in chat's note (decision D144).
+const CHOICES_NOTE: &str = "\nThe choices the user picks from (the board shows them beneath your message; in the terminal \
+                            and Telegram your words are all they see, so name each one and never write \"click\", \
+                            \"tap\", or \"the buttons below\"):";
 
 /// A choice in a line, as chat's note and the plain fallback name it: its label, whether it is
 /// the one recommended, and its trade-off.
@@ -370,14 +377,16 @@ mod tests {
         }
     }
 
-    /// Chat is told the choices show as buttons beneath its message (decision D144), with each
-    /// one named and the recommendation marked, and never `[tN]`.
+    /// Chat is told the choices, each named and the recommendation marked, never `[tN]`, and that
+    /// its words must stand without the board's cards: no "click the button below" (decision D144).
     #[test]
-    fn a_stimulus_with_choices_tells_chat_they_are_buttons() {
+    fn a_stimulus_with_choices_names_them_and_never_points_at_buttons() {
         let home = tempfile::tempdir().unwrap();
         let book = crate::prompt_book::PromptBook::new(&crate::config::Paths { home: home.path().to_path_buf() });
         let note = stimulus_note(&book, "Lucia", &with_choices());
-        assert!(note.contains("The choices the user picks from, shown as buttons beneath your message:"), "{note}");
+        assert!(note.contains("The choices the user picks from (the board shows them beneath your message; in the terminal and Telegram your words are all they see"), "{note}");
+        assert!(note.contains("never write \"click\", \"tap\", or \"the buttons below\"):\n- Merge it"), "{note}");
+        assert!(note.contains("never tell them to click, tap, or use buttons"), "{note}");
         assert!(note.contains("\n- Merge it (recommended): All 212 tests pass.\n- Not now"), "{note}");
         assert!(!note.contains("[t2]") && !note.contains("[t4]"), "{note}");
         let plain = stimulus_note(&book, "Lucia", &Stimulus { choices: Vec::new(), ..with_choices() });

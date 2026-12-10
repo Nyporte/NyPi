@@ -921,6 +921,7 @@ export const golden = {
             "next": "Clean the build",
             "plan": "10-projects/site/plan.md",
             "project": "10-projects/site",
+            "spot": "~/projects/site",
             "tasks": 3,
             "term": "short",
             "text": "Ship the site"

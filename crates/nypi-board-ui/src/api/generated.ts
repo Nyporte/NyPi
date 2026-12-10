@@ -361,6 +361,8 @@ export type GoalCard = {
   /** Tasks that served it, and the newest of them. */
   tasks: number,
   lastTask: string | null,
+  /** Its project folder on disk, as a chat turn's `focus` reads (`folder`, or `folder on device`; decision D144): the folder the goal names (`dir:`), else where its newest task worked in a project folder. The board's composer takes it as its place when the user picks the goal. */
+  spot?: string,
 };
 
 /** A goal with the tasks that serve it, for the home screen's tree (decision D85). */

@@ -241,7 +241,8 @@
             "project": "10-projects/site",
             "plan": "10-projects/site/plan.md",
             "tasks": 3,
-            "lastTask": "t1"
+            "lastTask": "t1",
+            "spot": "~/projects/site"
           },
           "tasks": [
             {

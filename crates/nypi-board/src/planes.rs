@@ -523,7 +523,40 @@ fn goal_card(paths: &Paths, goal: &Goal, tasks: &BTreeMap<TaskId, TaskRecord>) -
         plan,
         tasks: served.len() as u32,
         last_task: served.iter().max_by(|a, b| a.heartbeat_at.cmp(&b.heartbeat_at)).map(|task| task.id.0.clone()),
+        // The folder the goal names (`dir:`) first; else where its newest task worked in one.
+        spot: goal.attribute("dir").map(str::trim).filter(|dir| !dir.is_empty()).map(str::to_string).or_else(|| {
+            let mut newest_first = served.clone();
+            newest_first.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
+            newest_first.into_iter().find_map(|task| project_spot(paths, task))
+        }),
     }
+}
+
+/// Where a task worked when that was a project folder (decision D144), as a chat turn's `focus`
+/// reads: not the user's own home or the filesystem's root (where a task given no folder runs),
+/// and not inside NyPi's home (a workspace in the vault is no place the user speaks from).
+fn project_spot(paths: &Paths, task: &TaskRecord) -> Option<String> {
+    let focus = match &task.remote {
+        Some(remote) => {
+            let folder = remote.folder.trim();
+            if folder.is_empty() || folder == "~" || folder == "~/" || folder == "/" {
+                return None;
+            }
+            nypi_core::place::Focus { device: Some(remote.device.clone()), folder: folder.to_string() }
+        }
+        None => {
+            let cwd = task.cwd.as_path();
+            let user_home = nypi_vault::home::expand_home("~/");
+            if cwd.as_os_str().is_empty() || cwd == std::path::Path::new("/") || cwd == user_home {
+                return None;
+            }
+            if cwd.starts_with(&paths.home) {
+                return None;
+            }
+            nypi_core::place::Focus::here(cwd)
+        }
+    };
+    Some(focus.to_string())
 }
 
 /// The tasks of the home screen's tree under the goals they serve, in the tree's order; a
@@ -592,8 +625,50 @@ mod tests {
     use nypi_board_proto::TurnAttachment;
     use serde_json::json;
 
-    use super::super::fixture::Home;
+    use super::super::fixture::{Home, task};
     use super::*;
+
+    /// A goal's spot is where its newest task worked in a project folder: a remote one reads as
+    /// a chat turn's focus does, and the user's home, the root, and NyPi's own home are no project
+    /// (decision D144).
+    #[test]
+    fn a_goal_spot_is_its_newest_project_folder() {
+        let home = Home::new();
+        let goal = |mut record: TaskRecord, heartbeat: &str| {
+            record.goal_id = Some("g-1".into());
+            record.heartbeat_at = heartbeat.into();
+            record
+        };
+        let mut tasks = BTreeMap::new();
+        let mut older = goal(task("t-old", TaskState::Done, None, "s1"), "2026-11-05T10:00:00+00:00");
+        older.cwd = "/srv/site".into();
+        let mut remote = goal(task("t-remote", TaskState::Done, None, "s2"), "2026-11-05T11:00:00+00:00");
+        remote.remote = Some(nypi_core::place::DeviceFolder { device: "mini".into(), folder: "~/code/app".into() });
+        let mut vault = goal(task("t-vault", TaskState::Done, None, "s3"), "2026-11-05T12:00:00+00:00");
+        vault.cwd = home.paths.vault().join("10-projects/shop");
+        let mut root = goal(task("t-root", TaskState::Done, None, "s4"), "2026-11-05T13:00:00+00:00");
+        root.cwd = "/".into();
+        for record in [older, remote, vault, root] {
+            tasks.insert(record.id.clone(), record);
+        }
+        let found = tasks.values().filter_map(|record| project_spot(&home.paths, record)).collect::<Vec<_>>();
+        assert_eq!(found, vec!["/srv/site".to_string(), "~/code/app on mini".to_string()]);
+        let mut shop = Goal {
+            id: "g-1".into(),
+            term: nypi_core::goals::Term::Short,
+            done: false,
+            text: "ship the shop".into(),
+            attributes: Vec::new(),
+            line: 0,
+        };
+        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot.as_deref(), Some("~/code/app on mini"));
+        // The folder the goal names comes first.
+        shop.attributes.push(("dir".into(), "~/code/shop".into()));
+        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot.as_deref(), Some("~/code/shop"));
+        shop.attributes.clear();
+        tasks.retain(|id, _| id.0 == "t-root");
+        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, None);
+    }
 
     /// A task's session with one command and its check, for the evidence manifest.
     fn session(home: &Home) -> std::path::PathBuf {

@@ -262,6 +262,12 @@ pub struct GoalCard {
     /// Tasks that served it, and the newest of them.
     pub tasks: u32,
     pub last_task: Option<String>,
+    /// Its project folder on disk, as a chat turn's `focus` reads (`folder`, or `folder on device`;
+    /// decision D144): the folder the goal names (`dir:`), else where its newest task worked in a
+    /// project folder. The board's composer takes it as its place when the user picks the goal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub spot: Option<String>,
 }
 
 /// `/api/chat`: the conversation as chat's turns, oldest first.

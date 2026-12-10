@@ -445,8 +445,8 @@ pub struct Stimulus {
     pub direct: Option<String>,
     /// What the user may pick from, when the Principal needs a decision with a few clear answers
     /// (decision D144): two to four, each with the words sent as the user's reply when it is
-    /// picked. The board shows them as buttons beneath chat's message; a reply in words works
-    /// everywhere.
+    /// picked. The board shows them as cards beneath chat's message; chat's words name them, so
+    /// a reply in words works everywhere.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<DecisionChoice>,
 }

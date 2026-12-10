@@ -4,7 +4,8 @@
 // what the reader opens; scrolling up lets go, and a pill leads back. `?turn=`, `?approval=`, `?join=` focus their item,
 // and fall back to the latest words when it is not here. Files dropped anywhere on it are attached
 // to the message being written (decision D141), and an image the user attached opens in the
-// lightbox, from a bubble or from the composer.
+// lightbox, from a bubble or from the composer. A reply's choices (decision D144) are sent, or put in
+// the composer to be changed, through the composer itself, so a pick is a message like any other.
 //
 // What streams re-draws only itself: the conversation's settled turns are one memoized list, and
 // the reply being written subscribes to its own flight, so a piece of text never re-draws the rest.
@@ -15,6 +16,7 @@ import { useSearchParams } from "react-router-dom";
 import type { ChatTurn, InboxItem, TraceList, TraceSummary, UserAttachment } from "@/api/types";
 import { hoursBack } from "@/lib/traceIndex";
 import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
+import { type Decision, decisions } from "@/lib/decisions";
 import { isFlying } from "@/lib/flight";
 import { dayLabel } from "@/lib/format";
 import { useApi } from "@/lib/useApi";
@@ -24,6 +26,7 @@ import { useBoard } from "@/store";
 import { NeedsYou } from "@/components/needs/NeedsYou";
 import { ErrorNote, Skeleton } from "@/components/ui";
 import { Composer, type ComposerHandle, type Pending } from "./Composer";
+import { choiceSender, type Decide, DecideProvider } from "./decide";
 import { FollowProvider } from "./follow";
 import { Lightbox, LightboxProvider, type Shown } from "./Lightbox";
 import { LiveReply } from "./LiveReply";
@@ -34,7 +37,7 @@ const PIN_PX = 60;
 
 /** The settled conversation: drawn again only when a turn, the traces (`rev`), or the highlight
  * changes, and then each turn only when its own trace's summary is another object. */
-const TurnList = memo(function TurnList({ turns, byTurn, rev, lit }: { turns: ChatTurn[]; byTurn: Map<string, TraceSummary>; rev: number; lit: string | null }) {
+const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided }: { turns: ChatTurn[]; byTurn: Map<string, TraceSummary>; rev: number; lit: string | null; decided: Map<string, Decision> }) {
   // A reply and the lookup that follows it are one exchange: one trace card, on the lookup.
   // `byTurn` changes in place; `rev` counts its changes.
   const traceHidden = useMemo(() => tracesShownOnce(turns, (id) => byTurn.get(id)?.id), [turns, byTurn, rev]);
@@ -62,6 +65,7 @@ const TurnList = memo(function TurnList({ turns, byTurn, rev, lit }: { turns: Ch
               followUp={!divider && isFollowUp(turns, i)}
               hideTrace={traceHidden.has(turn.turnId)}
               answeredLater={isFollowUp(turns, i + 1)}
+              decision={decided.get(turn.turnId)}
             />
           </Fragment>
         );
@@ -221,6 +225,13 @@ export function LiveView() {
     if (traces.data) loadTraces(traces.data.traces);
   }, [traces.data, loadTraces]);
   const byTurn = traceIndex.byTurn;
+  // Whether each reply's choices are still open: answered by anything the user said after it.
+  const decided = useMemo(() => decisions(turns, pending), [turns, pending]);
+  // A choice picked goes out through the composer; one at a time, so a double click sends once.
+  const [sendingChoice, setSendingChoice] = useState<string | null>(null);
+  const [pickChoice] = useState(() => choiceSender((reply) => composer.current?.say(reply) ?? Promise.resolve(false), setSendingChoice));
+  const editChoice = useCallback((reply: string) => composer.current?.fill(reply, { keep: true }), []);
+  const decide = useMemo<Decide>(() => ({ pick: pickChoice, edit: editChoice, sending: sendingChoice }), [pickChoice, editChoice, sendingChoice]);
 
   const toBottom = useCallback((smooth = false) => {
     const el = scroller.current;
@@ -420,7 +431,9 @@ export function LiveView() {
               <div className="mt-auto flex flex-col gap-9">
                 {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
                 <FollowProvider value={follow}>
-                  <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} />
+                  <DecideProvider value={decide}>
+                    <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} decided={decided} />
+                  </DecideProvider>
                   <Tail pending={pending} />
                 </FollowProvider>
               </div>

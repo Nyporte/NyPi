@@ -4,21 +4,28 @@
 // Files (decision D141) come by the paperclip, a paste, or a drop anywhere on the Live view, upload
 // at once, and wait in a strip above the words; a paste past 3,000 characters or 50 lines is folded
 // into a text file, which "展开" puts back as words. The draft, its files, and the place outlive a
-// visit to another view. It is the first <textarea> on the page, which NyPi.app's New Message focuses.
+// visit to another view; the place also outlives the tab (decision D144: lib/stickyPlace.ts), and its
+// × goes back to "不限位置" in one click. An `@` where a word begins opens a menu of goals, project
+// folders, tasks, and vault notes (lib/mentions.ts): picking one puts a reference in the words, and a
+// goal or folder with a place on disk becomes the place when none is set. It is the first <textarea>
+// on the page, which NyPi.app's New Message focuses.
 import clsx from "clsx";
-import { ArrowUp, Check, ChevronDown, MapPin, Monitor, Paperclip, Square } from "lucide-react";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { ArrowUp, Check, ChevronDown, CircleDot, FileText, FolderOpen, MapPin, Monitor, Paperclip, Square, Target, X, type LucideIcon } from "lucide-react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { act } from "@/api/client";
 import type { UserAttachment } from "@/api/types";
 import { chatProcess } from "@/lib/derive";
-import { isSendKey } from "@/lib/keys";
+import { isComposing, isSendKey } from "@/lib/keys";
 import { useMedia } from "@/lib/media";
-import { placeLabel, recentSpots } from "@/lib/places";
-import { attachmentUrl, parseDraft, serializeDraft, shouldFold, type Draft } from "@/lib/userAttachments";
+import { type MentionItem, type MentionKind, type MentionToken, mentionAt, mentionItems, rankMentions, replaceMention } from "@/lib/mentions";
+import { goalProjects, placeLabel, recentSpots, sayAction, spotOf } from "@/lib/places";
+import { loadDraft, pageStores, rememberPlace, saveDraft } from "@/lib/stickyPlace";
+import { attachmentUrl, shouldFold } from "@/lib/userAttachments";
 import { useBoard } from "@/store";
 import { Spinner, TwoStepButton } from "@/components/ui";
 import { ComposerFiles } from "./ComposerFiles";
 import { isReady, useAttachments } from "./useAttachments";
+import { useVaultIndex } from "./useVaultIndex";
 
 export interface Pending {
   id: number;
@@ -36,22 +43,8 @@ export interface Pending {
 let pendingSeq = 0;
 
 /** The draft, its files that are in, and the place, kept for the tab's life (a visit to Traces does
- * not lose them). */
-const DRAFT_KEY = "nypi.composer";
-function loadDraft(): Draft {
-  try {
-    return parseDraft(sessionStorage.getItem(DRAFT_KEY));
-  } catch {
-    return parseDraft(null);
-  }
-}
-function saveDraft(draft: Draft) {
-  try {
-    sessionStorage.setItem(DRAFT_KEY, serializeDraft(draft));
-  } catch {
-    // Storage refused (private mode): the draft lives as long as the view.
-  }
-}
+ * not lose them); the place is kept for the next tab and the next start too. */
+const STORES = pageStores();
 
 function Option({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
@@ -63,7 +56,12 @@ function Option({ on, onClick, children }: { on: boolean; onClick: () => void; c
 }
 
 export interface ComposerHandle {
-  fill(text: string): void;
+  /** Puts `text` in the box, the caret after it; with `keep`, after a draft already there. */
+  fill(text: string, opts?: { keep?: boolean }): void;
+  /** Sends `text` as the user's message, from the place set, as the send button does, leaving the
+   * draft as it is (decision D144: a choice picked beneath a reply). False when it did not go: a
+   * message already on its way, or the board refused it (its words are then put in the box). */
+  say(text: string): Promise<boolean>;
   /** Files dropped on the Live view. */
   attach(files: File[]): void;
 }
@@ -86,9 +84,14 @@ const TYPING_PAUSE_MS = 700;
 function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device: string | null; folder: string; setDevice: (d: string | null) => void; setFolder: (f: string) => void; onClose: () => void }) {
   const allDevices = useBoard((s) => s.now?.devices);
   const chatTurns = useBoard((s) => s.chat?.turns);
+  const campaigns = useBoard((s) => s.now?.campaigns);
+  // The vault's goals are read as the picker opens; until then (or if that fails) those the
+  // snapshot's campaigns carry.
+  const vault = useVaultIndex(true);
   const devices = (allDevices ?? []).filter((d) => d.connected).map((d) => d.name);
   const turns = chatTurns ?? [];
   const spots = recentSpots(turns);
+  const projects = goalProjects(vault?.goals ?? (campaigns ?? []).flatMap((g) => (g.goal ? [g.goal] : []))).filter((p) => !spots.some((s) => s.label === p.spot.label));
   const ref = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -145,6 +148,24 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
           ))}
         </>
       )}
+      {projects.length > 0 && (
+        <>
+          <p className="px-2.5 pb-1 pt-2.5 text-2xs font-medium text-ink-3">目标项目</p>
+          {projects.map((p) => (
+            <Option
+              key={p.spot.label}
+              on={device === p.spot.device && folder.trim() === p.spot.folder}
+              onClick={() => {
+                setDevice(p.spot.device);
+                setFolder(p.spot.folder);
+              }}
+            >
+              <span className="block truncate">{p.goal}</span>
+              <span className="block truncate font-mono text-2xs text-ink-3">{p.spot.label}</span>
+            </Option>
+          ))}
+        </>
+      )}
       <label className="block px-2.5 pb-1 pt-2.5">
         <span className="text-2xs font-medium text-ink-3">文件夹</span>
         <input ref={field} className="field mt-1 h-8 font-mono text-xs touch:text-base" placeholder="~/projects/site" value={folder} onChange={(e) => setFolder(e.target.value)} />
@@ -168,18 +189,70 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
   );
 }
 
+const MENTION_ICON: Record<MentionKind, LucideIcon> = { goal: Target, folder: FolderOpen, task: CircleDot, note: FileText };
+const MENTION_KIND: Record<MentionKind, string> = { goal: "目标", folder: "文件夹", task: "任务", note: "笔记" };
+
+/** The `@` menu, above the box: the box keeps the focus and the keys (the Composer reads them), so
+ * a row is picked by the pointer without taking the focus from it. */
+function MentionMenu({ items, active, onPick, onHover }: { items: MentionItem[]; active: number; onPick: (item: MentionItem) => void; onHover: (index: number) => void }) {
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    list.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
+  return (
+    <div className="in-up absolute bottom-full left-0 z-20 mb-2 w-full max-w-[460px] origin-bottom-left overflow-hidden rounded-lg border bg-raised shadow-float">
+      <ul ref={list} id="composer-mentions" role="listbox" aria-label="引用" className="max-h-[300px] overflow-y-auto p-1.5">
+        {items.map((item, i) => {
+          const Icon = MENTION_ICON[item.kind];
+          return (
+            <li
+              key={item.key}
+              id={`mention-${i}`}
+              data-index={i}
+              role="option"
+              aria-selected={i === active}
+              onMouseDown={(e) => {
+                // The box keeps the focus, and with it the caret the words go in at.
+                e.preventDefault();
+                onPick(item);
+              }}
+              onMouseMove={() => i !== active && onHover(i)}
+              className={clsx("flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5", i === active ? "bg-ink/[0.06]" : "")}
+            >
+              <Icon className={clsx("h-3.5 w-3.5 shrink-0", i === active ? "text-accent" : "text-ink-3")} />
+              <span className="min-w-0 flex-1">
+                <span className={clsx("block truncate text-sm text-ink", item.kind === "note" && "font-mono text-xs")}>{item.label}</span>
+                {item.detail && <span className="block truncate text-2xs text-ink-3">{item.detail}</span>}
+              </span>
+              <span className="shrink-0 text-2xs text-ink-3">{MENTION_KIND[item.kind]}</span>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="hidden border-t px-3 py-1.5 text-2xs text-ink-3 sm:block">
+        <span className="kbd">↑</span>
+        <span className="kbd">↓</span> 选择 · <span className="kbd">↵</span> 插入 · <span className="kbd">esc</span> 关闭
+      </p>
+    </div>
+  );
+}
+
+const NO_GOALS: never[] = [];
+
 export const Composer = forwardRef<
   ComposerHandle,
   { onSent: (p: Pending) => void; onSettled: (id: number, status: Pending["status"] | null) => void; className?: string }
 >(function Composer({ onSent, onSettled, className }, handle) {
   const area = useRef<HTMLTextAreaElement>(null);
   const chip = useRef<HTMLButtonElement>(null);
-  const [initial] = useState(loadDraft);
+  const [initial] = useState(() => loadDraft(STORES.session, STORES.local));
   const [text, setText] = useState(initial.text);
   // The words as they are now, for what finishes after an await.
   const latest = useRef(text);
   latest.current = text;
   const [busy, setBusy] = useState(false);
+  // Read at once by a second send in the same moment, before `busy` is drawn.
+  const sending = useRef(false);
   const [picking, setPicking] = useState(false);
   const [device, setDevice] = useState<string | null>(initial.device);
   const [folder, setFolder] = useState(initial.folder);
@@ -211,16 +284,110 @@ export const Composer = forwardRef<
     return () => window.clearTimeout(timer);
   }, [text]);
   useEffect(
-    () => saveDraft({ text, device, folder, attachments: files.items.filter(isReady).map((i) => ({ attachment: i.attachment, ...(i.pasted ? { pastedLines: i.pasted.lines } : {}) })) }),
+    () => saveDraft({ text, device, folder, attachments: files.items.filter(isReady).map((i) => ({ attachment: i.attachment, ...(i.pasted ? { pastedLines: i.pasted.lines } : {}) })) }, STORES.session),
     [text, device, folder, files.items],
   );
+  // The place the user chooses is remembered for the next tab and start; only when it changes, so
+  // a tab opening at its own place leaves the one chosen in another alone.
+  const keptPlace = useRef({ device: initial.device, folder: initial.folder.trim() });
+  useEffect(() => {
+    const now = { device, folder: folder.trim() };
+    if (now.device === keptPlace.current.device && now.folder === keptPlace.current.folder) return;
+    keptPlace.current = now;
+    rememberPlace(now, STORES.local);
+  }, [device, folder]);
   const closePicker = useCallback(() => {
     setPicking(false);
     chip.current?.focus();
   }, []);
+  const clearPlace = () => {
+    setDevice(null);
+    setFolder("");
+    setPicking(false);
+    area.current?.focus();
+  };
+
+  /** The caret in the box, followed for the `@` menu; null while the box is not focused. */
+  const [caret, setCaret] = useState<number | null>(null);
+  /** The `@` of a menu the user closed with Escape: it stays closed until another `@word` begins. */
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const [activeMention, setActiveMention] = useState({ query: "", index: 0 });
+  const token: MentionToken | null = caret === null ? null : mentionAt(text, caret);
+  const mentioning = !!token && token.start !== dismissed;
+  useEffect(() => {
+    if (dismissed !== null && token?.start !== dismissed) setDismissed(null);
+  }, [dismissed, token?.start]);
+  const campaigns = useBoard((s) => s.now?.campaigns);
+  const graph = useBoard((s) => s.now?.graph);
+  const chatTurns = useBoard((s) => s.chat?.turns);
+  const vault = useVaultIndex(mentioning);
+  // What may be named, made once the menu opens and again only when what it is made of changes.
+  const mentionPool = useMemo(() => {
+    if (!mentioning) return [];
+    const goals = vault?.goals ?? (campaigns ?? NO_GOALS).flatMap((g) => (g.goal ? [g.goal] : []));
+    const order = (state: string) => (state === "running" || state === "waiting" || state === "blocked" ? 0 : 1);
+    const tasks = [...(graph ?? [])].sort((a, b) => order(a.state) - order(b.state));
+    const notes = (vault?.folders ?? []).flatMap((f) => f.notes).sort((a, b) => b.modified.localeCompare(a.modified));
+    return mentionItems({ goals, spots: recentSpots(chatTurns ?? [], 6), tasks, notes });
+  }, [mentioning, vault, campaigns, graph, chatTurns]);
+  const mentions = mentioning ? rankMentions(mentionPool, token!.query) : [];
+  const menuOpen = mentions.length > 0;
+  const active = menuOpen && activeMention.query === token!.query ? Math.min(activeMention.index, mentions.length - 1) : 0;
+  const moveMention = (index: number) => setActiveMention({ query: token?.query ?? "", index });
+
+  /** The `@word` replaced by what `item` names; a goal or folder with a place on disk becomes the
+   * place when no folder is set. */
+  const chooseMention = (item: MentionItem) => {
+    if (!token) return;
+    const next = replaceMention(latest.current, token, item.insert);
+    setText(next.text);
+    if (item.spot && !folder.trim()) {
+      const spot = spotOf(item.spot);
+      setDevice(spot.device);
+      setFolder(spot.folder);
+    }
+    setCaret(next.caret);
+    window.setTimeout(() => {
+      area.current?.focus();
+      area.current?.setSelectionRange(next.caret, next.caret);
+    }, 0);
+  };
+
+  /** One message out: its waiting bubble at once, then the board's answer. `restore` puts back what
+   * a refused message took from the box. */
+  const deliver = async (said: string, attachments: UserAttachment[], restore: () => void): Promise<boolean> => {
+    if (sending.current) return false;
+    sending.current = true;
+    setBusy(true);
+    const userTurns = useBoard.getState().chat?.turns.filter((t) => t.origin === "userSay") ?? [];
+    const lastUserTurnId = userTurns[userTurns.length - 1]?.turnId ?? null;
+    const id = ++pendingSeq;
+    onSent({ id, text: said, attachments, place, lastUserTurnId, sentAt: new Date().toISOString(), status: "sending" });
+    try {
+      const result = await act(sayAction(said, attachments, device, folder), { quiet: true });
+      if (!result.ok) {
+        onSettled(id, null);
+        restore();
+        return false;
+      }
+      // Read as it stands now, not as it stood when the message was sent.
+      onSettled(id, useBoard.getState().now?.planes?.chat.on === false ? "unanswered" : "sent");
+      return true;
+    } catch {
+      onSettled(id, null);
+      restore();
+      return false;
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  };
+
   useImperativeHandle(handle, () => ({
-    fill(t: string) {
-      setText(t);
+    fill(t: string, opts?: { keep?: boolean }) {
+      const now = latest.current;
+      const next = opts?.keep && now.trim() ? `${now.replace(/\s+$/, "")}\n${t}` : t;
+      setText(next);
       // The caret after what was put in, ready for the user's words.
       window.setTimeout(() => {
         const el = area.current;
@@ -228,6 +395,12 @@ export const Composer = forwardRef<
         el.focus();
         el.setSelectionRange(el.value.length, el.value.length);
       }, 0);
+    },
+    say(t: string) {
+      const said = t.trim();
+      if (!said) return Promise.resolve(false);
+      // The words of a choice the board refused wait in the box, unless something is being written.
+      return deliver(said, [], () => setText((now) => (now.trim() ? now : said)));
     },
     attach(dropped: File[]) {
       if (files.attach(dropped)) area.current?.focus();
@@ -257,11 +430,11 @@ export const Composer = forwardRef<
     const [from, to] = el && document.activeElement === el ? [el.selectionStart, el.selectionEnd] : [now.length, now.length];
     const before = now.slice(0, from);
     const glue = before && !before.endsWith("\n") ? "\n" : "";
-    const caret = before.length + glue.length + words.length;
+    const caretAt = before.length + glue.length + words.length;
     setText(`${before}${glue}${words}${now.slice(to)}`);
     window.setTimeout(() => {
       area.current?.focus();
-      area.current?.setSelectionRange(caret, caret);
+      area.current?.setSelectionRange(caretAt, caretAt);
     }, 0);
   };
 
@@ -284,39 +457,50 @@ export const Composer = forwardRef<
 
   const send = async () => {
     const said = text.trim();
-    if (!canSend) return;
-    setBusy(true);
-    const userTurns = useBoard.getState().chat?.turns.filter((t) => t.origin === "userSay") ?? [];
-    const lastUserTurnId = userTurns[userTurns.length - 1]?.turnId ?? null;
-    const id = ++pendingSeq;
+    if (!canSend || sending.current) return;
     const sent = files.takeReady();
     const attachments = sent.map((i) => i.attachment);
-    onSent({ id, text: said, attachments, place, lastUserTurnId, sentAt: new Date().toISOString(), status: "sending" });
     setText("");
     area.current?.focus();
-    const f = folder.trim();
-    try {
-      const result = await act(
-        { action: "say", text: said, ...(attachments.length ? { attachments } : {}), ...(device ? { device } : {}), ...(f ? { folder: f } : {}) },
-        { quiet: true },
-      );
-      if (!result.ok) {
-        onSettled(id, null);
-        // The words and files go back into the box, unless something new was typed or attached meanwhile.
-        setText((now) => (now.trim() ? now : said));
-        files.restore(sent);
+    await deliver(said, attachments, () => {
+      // The words and files go back into the box, unless something new was typed or attached meanwhile.
+      setText((now) => (now.trim() ? now : said));
+      files.restore(sent);
+    });
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // The `@` menu has the arrows, Enter, Tab, and Escape while it is open; never while an input
+    // method is choosing a word, whose own keys these are.
+    if (menuOpen && !isComposing(e)) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        moveMention((active + step + mentions.length) % mentions.length);
         return;
       }
-      // Read as it stands now, not as it stood when the message was sent.
-      onSettled(id, useBoard.getState().now?.planes?.chat.on === false ? "unanswered" : "sent");
-    } finally {
-      setBusy(false);
+      if ((e.key === "Enter" && !e.shiftKey) || (e.key === "Tab" && !e.shiftKey)) {
+        e.preventDefault();
+        chooseMention(mentions[active]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDismissed(token!.start);
+        return;
+      }
+    }
+    if (!touch && isSendKey(e)) {
+      e.preventDefault();
+      void send();
     }
   };
 
   return (
     <div className={clsx("relative", className)}>
       {picking && <PlacePicker device={device} folder={folder} setDevice={setDevice} setFolder={setFolder} onClose={closePicker} />}
+      {menuOpen && !picking && <MentionMenu items={mentions} active={active} onPick={chooseMention} onHover={moveMention} />}
       <div className="rounded-xl border bg-raised shadow-lift transition-shadow focus-within:shadow-float">
         <ComposerFiles items={files.items} onRemove={files.remove} onRetry={files.retry} onExpand={(key) => void expand(key)} />
         {/* The box over an unseen copy of its words, in one grid cell: the copy's height (up to the
@@ -328,16 +512,20 @@ export const Composer = forwardRef<
             data-composer
             rows={1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
-            onPaste={onPaste}
-            onKeyDown={(e) => {
-              if (!touch && isSendKey(e)) {
-                e.preventDefault();
-                void send();
-              }
+            onChange={(e) => {
+              setText(e.target.value);
+              setCaret(e.target.selectionStart);
             }}
+            onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+            onFocus={(e) => setCaret(e.currentTarget.selectionStart)}
+            onBlur={() => setCaret(null)}
+            onPaste={onPaste}
+            onKeyDown={onKeyDown}
             placeholder="给 Lucia 发消息"
             aria-label="给 Lucia 发消息"
+            aria-autocomplete="list"
+            aria-controls={menuOpen ? "composer-mentions" : undefined}
+            aria-activedescendant={menuOpen ? `mention-${active}` : undefined}
             enterKeyHint={touch ? "enter" : "send"}
             className={clsx("col-start-1 row-start-1 block h-full w-full resize-none overflow-y-hidden bg-transparent text-ink outline-none placeholder:text-ink-3", TEXT)}
           />
@@ -369,21 +557,39 @@ export const Composer = forwardRef<
           >
             <Paperclip className="h-[15px] w-[15px]" />
           </button>
-          <button
-            ref={chip}
-            type="button"
-            data-place-chip
-            onClick={() => setPicking((p) => !p)}
-            aria-expanded={picking}
-            className={clsx("inline-flex h-7 max-w-[60%] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors", place ? "bg-accent/10 text-accent" : "text-ink-3 hover:bg-ink/[0.05] hover:text-ink-2")}
-          >
-            {device ? <Monitor className="h-3.5 w-3.5 shrink-0" /> : <MapPin className="h-3.5 w-3.5 shrink-0" />}
-            <span className="truncate">{place ?? "不限位置"}</span>
-            <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-          </button>
+          {/* The chip opens the picker; its × (a button of its own beside it, so clearing never
+              toggles the picker) goes back to "不限位置". */}
+          <div data-place-chip className={clsx("inline-flex h-7 min-w-0 max-w-[60%] items-center rounded-full transition-colors", place ? "bg-accent/10 text-accent" : "")}>
+            <button
+              ref={chip}
+              type="button"
+              onClick={() => setPicking((p) => !p)}
+              aria-expanded={picking}
+              title={place ? `位置：${place}` : "选择对话位置"}
+              className={clsx(
+                "inline-flex h-7 min-w-0 items-center gap-1.5 rounded-full text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
+                place ? "pl-2.5 pr-1 hover:bg-accent/[0.08]" : "px-2.5 text-ink-3 hover:bg-ink/[0.05] hover:text-ink-2",
+              )}
+            >
+              {device ? <Monitor className="h-3.5 w-3.5 shrink-0" /> : <MapPin className="h-3.5 w-3.5 shrink-0" />}
+              <span className="truncate">{place ?? "不限位置"}</span>
+              {!place && <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />}
+            </button>
+            {place && (
+              <button
+                type="button"
+                onClick={clearPlace}
+                aria-label="清除位置，改为不限位置"
+                title="不限位置"
+                className="mr-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full opacity-70 transition-[opacity,background-color] hover:bg-accent/15 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
           <span className="flex-1" />
           <span className="hidden text-2xs text-ink-3 lg:inline">
-            <span className="kbd">↵</span> 发送 · <span className="kbd">⇧↵</span> 换行
+            <span className="kbd">↵</span> 发送 · <span className="kbd">⇧↵</span> 换行 · <span className="kbd">@</span> 引用
           </span>
           {answering && (
             <TwoStepButton size="sm" icon={<Square className="h-3 w-3" />} armedLabel="确认停止？" onConfirm={() => act({ action: "stop", process: answering }, { done: "已停止" })}>

@@ -1291,7 +1291,10 @@ async fn a_decision_with_choices_is_never_skipped_and_its_turn_keeps_them() {
         "The fix is ready\n\nTests pass on nypi/fix.\n\n- Merge it (recommended): Tests pass.\n- Not now"
     );
     let note = format!("{:?}", chat_model.requests().last().unwrap().messages);
-    assert!(note.contains("shown as buttons beneath your message"), "chat was told of the buttons: {note}");
+    assert!(
+        note.contains("The choices the user picks from (the board shows them beneath your message;"),
+        "chat was told the choices: {note}"
+    );
     let turns = std::fs::read_to_string(Paths { home: home.path().to_path_buf() }.chat_turns()).unwrap();
     let told = turns
         .lines()
