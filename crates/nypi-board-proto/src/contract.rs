@@ -48,6 +48,10 @@ wire_types! {
     // What the fixture also holds on its own.
     InboxItem, Step, StoryStep, Tone, OriginKind, NodeState, EdgeKind, ReviewStanding, TraceSummary, ChatTurn,
     TurnAttachment, ActivationStep, SpanPayload, PlaneLive, ToolLive,
+    // The facts the page has words for (decision D148): every tag of each is in the fixture.
+    Plane, ToolStatus, TaskStanding, RunEnd, TurnOrigin, ActivationPriority, ActivationKind, ActivationState,
+    TraceOrigin, TraceStatus, SpanKind, OutboxStatus, ScheduleTrigger, ScheduleAction, Weekday, CommandWhen,
+    ModelSlot, AppliesFrom, RunnerProblem, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
 }
 
 /// The constants the page uses as the board does.
@@ -220,9 +224,10 @@ fn tidy(decl: &str) -> String {
 /// The tag field and the tags of a tagged union (`{ "kind": "idle" } | …`), or the members of a
 /// union of strings (`"plain" | "good"`, with no tag field), from its declaration.
 fn variants(decl: &str) -> Option<(Option<String>, BTreeSet<String>)> {
-    // A long union is written `=` and then one member to a line.
+    // A long union is written `=` and then one member to a line, each after its `|`.
     let body = decl.split_once(" =")?.1.trim().trim_end_matches(';').trim();
-    let members: Vec<&str> = split_top(body, " | ").into_iter().map(str::trim).collect();
+    let members = body.strip_prefix('|').unwrap_or(body);
+    let members: Vec<&str> = split_top(members, " | ").into_iter().map(str::trim).collect();
     if members.iter().all(|m| m.len() > 1 && m.starts_with('"') && m.ends_with('"') && !m[1..m.len() - 1].contains('"'))
     {
         return Some((None, members.iter().map(|m| m.trim_matches('"').to_string()).collect()));
@@ -466,6 +471,21 @@ fn ts_rs_output_is_read_as_it_is_written() {
         ))),
         Some((Some("kind".into()), ["a", "b", "c", "d", "e"].map(String::from).into())),
         "a union long enough to be written a member to a line"
+    );
+    assert_eq!(
+        variants(&tidy(&format!(
+            "type T = {};",
+            ["planned", "running", "waiting", "blocked", "done", "failed", "cancelled", "stalled", "interrupted"]
+                .map(|t| format!("\"{t}\""))
+                .join(" | ")
+        ))),
+        Some((
+            None,
+            ["planned", "running", "waiting", "blocked", "done", "failed", "cancelled", "stalled", "interrupted"]
+                .map(String::from)
+                .into()
+        )),
+        "a union of strings long enough to be written a member to a line"
     );
     assert_eq!(variants("export type T = { a: string };"), None);
 }

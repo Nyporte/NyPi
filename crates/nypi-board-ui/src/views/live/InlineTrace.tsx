@@ -11,7 +11,8 @@ import { useApi } from "@/lib/useApi";
 import { cost, duration, pct } from "@/lib/format";
 import { useBoard } from "@/store";
 import { Reveal } from "@/components/detail/parts";
-import { PLANE_NAME, PlaneDot, Skeleton, Spinner } from "@/components/ui";
+import { PLANE } from "@/lib/words";
+import { PlaneDot, Skeleton, Spinner } from "@/components/ui";
 
 function Steps({ id, running }: { id: string; running: boolean }) {
   const { data, error } = useApi<TraceDetail>(`/api/trace/${encodeURIComponent(id)}`, running ? 3000 : undefined);
@@ -44,7 +45,7 @@ function Steps({ id, running }: { id: string; running: boolean }) {
 export function InlineTrace({ summary }: { summary: TraceSummary }) {
   const [open, setOpen] = useState(false);
   const low = summary.cacheHitPct != null && summary.cacheHitPct < 50;
-  const chain = summary.planes.map((p) => PLANE_NAME[p] ?? p).join(" → ");
+  const chain = summary.planes.map((p) => PLANE[p]).join(" → ");
   return (
     // Bled out by its own padding, so shut its words line up with the reply's; open, the card
     // grows around them without moving them.

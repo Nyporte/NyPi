@@ -179,12 +179,27 @@ pub struct OutboxItem {
     pub source: String,
     pub text: String,
     pub task: Option<String>,
-    /// `pending`, `sent`, `seen`, `failed`.
-    pub status: String,
+    pub status: OutboxStatus,
     pub delivered: Vec<String>,
     pub failed: Vec<String>,
     pub attempts: u32,
     pub last_attempt: Option<String>,
+}
+
+/// How far a notice of the outbox got.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutboxStatus {
+    /// Not tried yet.
+    #[default]
+    Pending,
+    /// Delivered on a channel.
+    Sent,
+    /// The user saw it on an interface before it was sent anywhere.
+    Seen,
+    /// Tried, and delivered nowhere.
+    Failed,
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -192,12 +207,23 @@ pub struct OutboxItem {
 #[serde(rename_all = "camelCase", default)]
 pub struct SpecialistItem {
     pub name: String,
-    /// `native` or `external`.
-    pub kind: String,
+    pub kind: SpecialistKind,
     pub description: String,
     pub domain: String,
     pub model: Option<String>,
     pub tools: Vec<String>,
+}
+
+/// How a specialist runs.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpecialistKind {
+    /// In NyPi's own loop.
+    #[default]
+    Native,
+    /// An agent program of its own: no longer run (decision D129), and shown so the user sees it.
+    External,
 }
 
 /// `/api/schedules`: every schedule, the active ones first.
@@ -209,19 +235,19 @@ pub struct SchedulesView {
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScheduleItem {
     pub id: String,
-    /// `at`, `every`, `daily`, `fileChanged`, `command`, ...
-    pub trigger_kind: String,
-    /// The trigger in words: `every 30 min`, `daily 09:00 mon–fri`.
-    pub trigger: String,
-    /// `notify` or `prompt`.
-    pub action: String,
+    /// What sets it off, in its parts: the page says it in words (decision D148).
+    pub trigger: ScheduleTrigger,
+    pub action: ScheduleAction,
+    /// What it tells the user, or asks of Lucia.
     pub text: String,
     pub by: String,
     pub place: String,
+    /// Whether it fires again after it fired: a timer always does, a time named once never, and a
+    /// condition when it was set to.
     pub repeat: bool,
     pub finished: bool,
     pub created: String,
@@ -232,4 +258,69 @@ pub struct ScheduleItem {
     /// The newest activation it started, and its trace.
     pub last_activation: Option<String>,
     pub last_trace: Option<String>,
+}
+
+/// What sets a schedule off (`nypi_core::schedule::Trigger`): a time, or a condition.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ScheduleTrigger {
+    /// Once, at this instant.
+    At {
+        at: String,
+    },
+    Every {
+        minutes: u64,
+    },
+    /// Every day at `time` (`HH:MM`, the hub's local time), or only on `weekdays` when it names
+    /// some.
+    Daily {
+        time: String,
+        weekdays: Vec<Weekday>,
+    },
+    /// When the file at `path` changes.
+    FileChanged {
+        path: String,
+    },
+    /// A command run every `every_minutes`, and what of it sets the schedule off.
+    Command {
+        command: String,
+        every_minutes: u64,
+        when: CommandWhen,
+    },
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+/// What of a schedule's command sets it off.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandWhen {
+    /// It exits 0, and did not at the check before.
+    Succeeds,
+    /// Its output differs from the check before.
+    Changes,
+}
+
+/// What a schedule does when it fires.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduleAction {
+    /// Tells the user.
+    Notify,
+    /// Hands its text to Lucia as work.
+    Prompt,
 }

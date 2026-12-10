@@ -1,7 +1,9 @@
 // Settings (`/settings`, decision D106): the model and thinking level each part of Lucia runs on,
-// who runs the Principal (decision D137, on the Planning card), the specialists Lucia can hand work
-// to (read only), and every prompt she reads, editable with ⌘S, the built-in text one click away,
-// and Restore default asked twice. A change applies from the next turn, planning step, or task. An unsaved
+// who runs the Principal (decision D137, on the Principal's card), the specialists Lucia can hand
+// work to (read only), and every prompt she reads, editable with ⌘S, the built-in text one click
+// away, and Restore default asked twice. The board sends each card as facts (its slot, what runs
+// without a model of its own, from when a choice applies) and the page words them (decision D148,
+// lib/words.ts); a card is opened on by its address (`#model-chat`). An unsaved
 // draft is never overwritten by the board's own text and is not left behind without asking:
 // closing or reloading the page asks (beforeunload), and so does following a link inside the
 // board (the app uses a `BrowserRouter`, which has no navigation blocker; the browser's own Back
@@ -9,27 +11,39 @@
 import clsx from "clsx";
 import { ChevronRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { act } from "@/api/client";
 import type { Action, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, SettingsView as SettingsData } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { byProvider, modelLabel, offered } from "@/lib/models";
-import { planningWords, runnerLabel } from "@/lib/principal";
+import { principalWords, runnerLabel } from "@/lib/principal";
+import { modelCardId } from "@/lib/routes";
+import { APPLIES_FROM, SLOT, sameAs } from "@/lib/words";
 import { Reveal } from "@/components/detail/parts";
 import { Button, CopyButton, ErrorNote, PageHead, SectionTitle, Skeleton, TwoStepButton } from "@/components/ui";
 import { Specialists } from "./Specialists";
 import { AutonomySection } from "./Autonomy";
 
-/** `principal` is given to the Planning card alone: who runs the Principal is chosen there, beside
- * the model that NyPi's own loop plans on or falls back to. */
-export function ModelSlot({ setting, catalog, levels, all, reload, principal }: { setting: ModelSetting; catalog: ModelChoice[]; levels: string[]; all: boolean; reload: () => void; principal?: PrincipalSetting }) {
+/** The chip that says what a card's part runs on now. */
+const NOW = "mt-1 max-w-[50%] truncate rounded-sm bg-ink/[0.05] px-1.5 py-0.5 text-2xs";
+
+/** One part's card, worded by its slot. `principal` is given to the Principal's card alone: who
+ * runs the Principal is chosen there, beside the model that NyPi's own loop runs it on or falls
+ * back to. `lit` while the address names the card. */
+export function ModelSlot({ setting, catalog, levels, all, reload, principal, lit }: { setting: ModelSetting; catalog: ModelChoice[]; levels: string[]; all: boolean; reload: () => void; principal?: PrincipalSetting; lit?: boolean }) {
   const [busy, setBusy] = useState(false);
+  const words = SLOT[setting.slot];
   const chosen = setting.model ?? null;
   const groups = byProvider(offered(catalog, all, chosen));
-  const planning = principal && planningWords(principal);
-  const now = planning?.now ?? chosen ?? (setting.fallback ? `与 ${setting.fallback} 相同` : "未选择");
+  const planning = principal && principalWords(principal);
+  const inherits = setting.fallback ? sameAs(setting.fallback) : null;
+  // What it runs on now: a name (a runner, a model) as code, or the page's words for having none.
+  const named = planning?.now ?? chosen;
+  const now = named ?? inherits ?? "未选择";
   const choose = async (value: string) => {
     setBusy(true);
-    await act({ action: "setModel", key: setting.key, model: value || null }, { done: "已保存：下一轮起生效" });
+    // From when it applies is the slot's own fact: a turn, a lookup, an activation, a task.
+    await act({ action: "setModel", key: setting.key, model: value || null }, { done: `已保存：${APPLIES_FROM[setting.appliesFrom]}` });
     setBusy(false);
     reload();
   };
@@ -48,14 +62,24 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
     reload();
   };
   return (
-    <article className={clsx("flex flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70", principal && "md:col-span-2")} aria-busy={busy || undefined}>
+    <article
+      id={modelCardId(setting.slot)}
+      className={clsx("flex scroll-mt-6 flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70", principal && "md:col-span-2", lit && "ring-2 ring-accent/40")}
+      aria-busy={busy || undefined}
+    >
       <div className="flex items-start justify-between gap-3">
-        <h3 className="h-card">{setting.title}</h3>
-        <code className="mt-1 max-w-[50%] truncate rounded-sm bg-ink/[0.05] px-1.5 py-0.5 text-2xs text-ink-2" title={`当前：${now}`}>
-          {now}
-        </code>
+        <h3 className="h-card">{words.title}</h3>
+        {named ? (
+          <code className={clsx(NOW, "text-ink-2")} title={`当前：${now}`}>
+            {now}
+          </code>
+        ) : (
+          <span className={clsx(NOW, "text-ink-3")} title={`当前：${now}`}>
+            {now}
+          </span>
+        )}
       </div>
-      <p className="mt-1.5 text-sm text-ink-2">{setting.about}</p>
+      <p className="mt-1.5 text-sm text-ink-2">{words.about}</p>
       {planning && <p className="mt-2 text-sm text-ink">{planning.runs}</p>}
       {planning?.problem && (
         <p className="mt-2 flex items-center gap-2 text-xs text-warn" role="status">
@@ -79,7 +103,7 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
         <label className="min-w-[200px] flex-[3]">
           <span className="text-2xs font-medium text-ink-3">{planning?.modelLabel ?? "模型"}</span>
           <select className="field mt-1 text-sm touch:text-base" value={chosen ?? ""} disabled={busy} onChange={(e) => choose(e.target.value)}>
-            {setting.fallback ? <option value="">与 {setting.fallback} 相同</option> : !chosen && <option value="" disabled>选择模型</option>}
+            {inherits ? <option value="">{inherits}</option> : !chosen && <option value="" disabled>选择模型</option>}
             {groups.map(([provider, models]) => (
               <optgroup key={provider} label={provider}>
                 {models.map((m) => (
@@ -122,7 +146,7 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal }: 
   );
 }
 
-function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSetting; open: boolean; onToggle: () => void; reload: () => void; onDirty: (name: string, dirty: boolean) => void }) {
+export function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSetting; open: boolean; onToggle: () => void; reload: () => void; onDirty: (name: string, dirty: boolean) => void }) {
   const [draft, setDraft] = useState(prompt.text);
   const [busy, setBusy] = useState(false);
   const [builtin, setBuiltin] = useState(false);
@@ -152,17 +176,31 @@ function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: PromptSet
     <li className={clsx("rounded-lg border bg-raised transition-shadow", open && "shadow-lift")}>
       <button type="button" className="flex w-full items-center gap-3 px-5 py-3.5 text-left" onClick={onToggle} aria-expanded={open}>
         <ChevronRight className={clsx("h-4 w-4 shrink-0 text-ink-3 transition-transform duration-200", open && "rotate-90")} />
-        <span className="text-base font-medium text-ink">{prompt.title}</span>
+        {/* A prompt is its file: named by it, as `~/.nypi/prompt/<name>.md` and the docs name it. */}
+        <span className="shrink-0 font-mono text-sm font-medium text-ink">{prompt.name}.md</span>
         {prompt.edited && <span className="tag tag-accent">已修改</span>}
         {changed && <span className="tag tag-warn">未保存</span>}
         <span className="flex-1" />
-        <span className="hidden truncate text-xs text-ink-3 md:block">{prompt.reads}</span>
+        {!open && (
+          <span className="hidden min-w-0 truncate text-xs text-ink-3 md:block" lang="en">
+            {prompt.reads}
+          </span>
+        )}
       </button>
       <Reveal open={open}>
         <div className="border-t px-5 pb-5 pt-4">
-          <p className="mb-3 text-xs text-ink-3">
-            <span className="font-mono">{prompt.name}</span> · 读取方：{prompt.reads}
-            {ph.length > 0 && <> · 使用时填入 {ph.join("、")}</>}
+          {/* What reads it and when, in the prompts' own English: a line of its own, whole. */}
+          <p className="text-xs text-ink-3" lang="en">
+            {prompt.reads}
+          </p>
+          <p className="mb-3 mt-1 text-xs text-ink-3">
+            {ph.length > 0 ? (
+              <>
+                使用时填入 <span className="font-mono text-ink-2">{ph.join(" ")}</span>
+              </>
+            ) : (
+              "没有需要填入的占位符"
+            )}
           </p>
           <div className={clsx("grid gap-3", builtin && "lg:grid-cols-2")}>
             <textarea
@@ -245,9 +283,16 @@ export function SettingsView() {
     });
   }, []);
   useLeaveGuard(dirty.size > 0);
+  // The card the address names (`/settings#model-chat`): brought into view once the cards are drawn.
+  const { hash } = useLocation();
+  const named = hash.slice(1);
+  const drawn = !!data;
+  useEffect(() => {
+    if (drawn && named) document.getElementById(named)?.scrollIntoView({ block: "center" });
+  }, [drawn, named]);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <PageHead title="设置" lede="Lucia 各部分使用的模型和提示词。修改从下一轮、下一个规划步骤或任务起生效；进行中的工作按原设置完成。" />
+      <PageHead title="设置" lede="Lucia 各部分使用的模型和提示词。修改从下一轮对话、下一次激活或下一个任务起生效；进行中的工作按原设置完成。" />
       <div className="max-w-[1100px] px-6 pb-20 pt-6 md:px-10">
         {!data ? (
           error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />
@@ -275,7 +320,16 @@ export function SettingsView() {
               </SectionTitle>
               <div className="grid gap-3 md:grid-cols-2">
                 {data.models.map((m) => (
-                  <ModelSlot key={m.key} setting={m} catalog={data.catalog} levels={data.levels} all={all} reload={reload} principal={m.key === "principal.model" ? data.principal : undefined} />
+                  <ModelSlot
+                    key={m.key}
+                    setting={m}
+                    catalog={data.catalog}
+                    levels={data.levels}
+                    all={all}
+                    reload={reload}
+                    principal={m.slot === "principal" ? data.principal : undefined}
+                    lit={named === modelCardId(m.slot)}
+                  />
                 ))}
               </div>
             </section>

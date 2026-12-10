@@ -7,12 +7,12 @@ import { Link, useSearchParams } from "react-router-dom";
 import type { GoalCard, TaskNode, VaultNoteText, VaultView } from "@/api/types";
 import { dueDay, dueOver, plural, withoutFrontMatter } from "@/lib/format";
 import { useApi } from "@/lib/useApi";
+import { GOAL_TERM, STATUS } from "@/lib/words";
 import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
 import { Empty, ErrorNote, Skeleton, StatusTag } from "@/components/ui";
 import { useMedia } from "@/lib/media";
 
-const TERM: Record<string, string> = { short: "本周", medium: "本季度", long: "长期" };
 
 function Plan({ path }: { path: string }) {
   const { data, error, reload } = useApi<VaultNoteText>(`/api/vault?path=${encodeURIComponent(path)}`);
@@ -37,7 +37,7 @@ function GoalItem({ goal, tasks, on, onPick }: { goal: GoalCard; tasks: TaskNode
     <div className={clsx("rounded-lg border transition-[background-color,box-shadow]", on ? "bg-raised shadow-lift ring-1 ring-accent/20" : "bg-raised/60 hover:bg-raised hover:shadow-soft")}>
       <button type="button" onClick={onPick} aria-pressed={on} className="block w-full px-4 pb-3 pt-3.5 text-left">
         <div className="flex items-center gap-2 text-2xs">
-          <span className={clsx("font-medium", goal.done ? "text-ok" : "text-accent")}>{goal.done ? "已完成" : TERM[goal.term] ?? goal.term}</span>
+          <span className={clsx("font-medium", goal.done ? "text-ok" : "text-accent")}>{goal.done ? STATUS.done : GOAL_TERM[goal.term]}</span>
           {goal.due && <span className={clsx("num", !goal.done && dueOver(goal.due) ? "text-warn" : "text-ink-3")}>· {dueDay(goal.due)} 截止</span>}
           <span className="flex-1" />
           <span className="num text-ink-3">{plural(goal.tasks, "个任务")}</span>

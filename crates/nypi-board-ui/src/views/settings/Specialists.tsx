@@ -3,6 +3,7 @@
 import { Bot } from "lucide-react";
 import type { AssetsView } from "@/api/types";
 import { useApi } from "@/lib/useApi";
+import { SPECIALIST_KIND } from "@/lib/words";
 import { Empty, ErrorNote, SectionTitle, Skeleton } from "@/components/ui";
 
 export function Specialists({ className }: { className?: string }) {
@@ -33,7 +34,7 @@ export function Specialists({ className }: { className?: string }) {
                 <div className="min-w-0">
                   <p className="truncate text-sm font-medium text-ink">{s.name}</p>
                   <p className="text-2xs text-ink-3">
-                    {s.kind}
+                    {SPECIALIST_KIND[s.kind]}
                     {s.domain && ` · ${s.domain}`}
                   </p>
                 </div>

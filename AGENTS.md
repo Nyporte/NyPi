@@ -204,6 +204,22 @@ never edit that tree.
   for the home screen. The page ships inside the binary that serves it: write no branch for a board of another
   version. The System map's test holds each module to a source that exists and each connection to two modules;
   never hold every file of a crate to a list again.
+- The wire carries facts, the page carries words (decision D148). What the board says of a state is a typed set in
+  `nypi-board-proto` (a plane, a step, a standing, a trace's origin, a trigger in its parts, a model slot), never a
+  display sentence: send no label, title, or sentence for something enumerable, and parse none on the page. A new
+  state is a variant with its tag in `contract/golden.json` and its word in the page's one vocabulary,
+  `crates/nypi-board-ui/src/lib/words.ts`, whose tables are keyed by the wire's unions (`Record<Union, string>`, or
+  a `switch` over one), so a variant with no word fails `npm run typecheck`; never give a view a table of its own,
+  key one by `string`, or fall back to the raw tag. Tags stay as the logs and addresses hold them (`P2 Idle`,
+  `idle`, `dmn`): a set read from stored lines ends in `#[serde(other)]` and is read with `read_tag`, a set the
+  board works out is closed, and a filter in an address that names no tag matches nothing (`known_tag`). The planes
+  are Chat, Principal, and Worker on every surface; an approval is 审批, an alert 警报, the review 全局履职复盘. A
+  model's card is worded by its slot: `ModelSetting` carries the slot it falls back to and `applies_from`, never
+  copy (`MODEL_SLOTS` keeps its English for `inspect_system`, which a model reads). What is cut from a task's note
+  or brief for display is cut in Rust (`status::note_text`, `ledger::own_brief`). Free diagnostics (an alert's
+  message, an approval's reason, a read error) stay English and are drawn as technical lines, never joined into a
+  Chinese sentence; so are the sentences the board still composes (span labels, raw events, topics, action
+  answers), until they carry their parts.
 - What waits on the user is one list, drawn once (decision D146). `Now.inbox` (`nypi-board/src/records.rs`) is the
   only list and the only count of it: the page's badges, the window's title, and NyPi.app's menu-bar item read its
   length, and NyPi.app posts no banner for a `Decision`, since the reply that asked it has one. With chat in front the

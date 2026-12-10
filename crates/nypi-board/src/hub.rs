@@ -10,17 +10,16 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use nypi_board_proto::{OriginKind, PlaneLive, Process, Step, TaskRef, ToolLive};
+use nypi_board_proto::{OriginKind, Plane as WirePlane, PlaneLive, Process, Step, TaskRef, ToolLive, ToolStatus};
 use nypi_core::board_link::{
     CommittedLog, Desk, FlightReport, LinkTask, Report, RunCard, RunControl, RunState, RunStep,
 };
-use nypi_core::flight::{Flight, FlightChange as Change_, FlightKey, FlightOrigin, FlightTool, Plane};
+use nypi_core::flight::{
+    Flight, FlightChange as Change_, FlightKey, FlightOrigin, FlightStep, FlightTool, Plane, ToolState,
+};
 use nypi_core::inspector::ApprovalEvent;
 use nypi_vault::secrets::{LiveScrubber, SecretScrubber, StreamScrub};
 use tokio::sync::broadcast;
-
-/// How much of the reply being written a run's card keeps.
-const TAIL: usize = 1200;
 
 /// What changed, for the live streams.
 #[derive(Clone, Debug)]
@@ -31,9 +30,10 @@ pub enum Change {
     Stored,
     /// Something happened in a run that its task's story shows.
     Story { process: String },
-    /// A flight began, was told whole again, or (chat's, the Principal's) changed its step; `idle`
-    /// when it ended (decisions D88, D101).
-    Plane(PlaneLive),
+    /// A flight began, was told whole again, or (chat's, the Principal's) changed its step; its
+    /// step is `Step::Idle` when it ended (decisions D88, D101). Boxed: it is the whole flight,
+    /// several times the size of the changes sent far more often.
+    Plane(Box<PlaneLive>),
     /// A piece of what a flight is writing, scrubbed (decision D101).
     Flight(FlightChange),
     /// A plane wrote a record to one of its logs (decision D122): the streams that show that log
@@ -44,18 +44,18 @@ pub enum Change {
 /// What changed in a flight under way (decision D101).
 #[derive(Clone, Debug)]
 pub enum FlightChange {
-    Delta { plane: String, id: String, seq: u64, thinking: bool, text: String },
-    Tool { plane: String, id: String, seq: u64, tool: ToolLive },
-    End { plane: String, id: String, cancelled: bool },
+    Delta { plane: WirePlane, id: String, seq: u64, thinking: bool, text: String },
+    Tool { plane: WirePlane, id: String, seq: u64, tool: ToolLive },
+    End { plane: WirePlane, id: String, cancelled: bool },
 }
 
 impl FlightChange {
     /// The plane, and the activation, turn, or run it belongs to.
-    pub fn of(&self) -> (&str, &str) {
+    pub fn of(&self) -> (WirePlane, &str) {
         match self {
             FlightChange::Delta { plane, id, .. }
             | FlightChange::Tool { plane, id, .. }
-            | FlightChange::End { plane, id, .. } => (plane, id),
+            | FlightChange::End { plane, id, .. } => (*plane, id),
         }
     }
 }
@@ -66,6 +66,14 @@ struct Flying {
     live: PlaneLive,
     thinking: StreamScrub,
     text: StreamScrub,
+}
+
+fn wire_plane(plane: Plane) -> WirePlane {
+    match plane {
+        Plane::Chat => WirePlane::Chat,
+        Plane::Principal => WirePlane::Principal,
+        Plane::Worker => WirePlane::Worker,
+    }
 }
 
 fn origin_kind(origin: FlightOrigin) -> OriginKind {
@@ -84,14 +92,13 @@ impl Flying {
         let meta = &flight.meta;
         let mut flying = Flying {
             live: PlaneLive {
-                plane: meta.key.plane.as_str().into(),
+                plane: wire_plane(meta.key.plane),
                 id: meta.key.id.clone(),
                 origin: scrubber.scrub(&meta.origin),
                 origin_kind: origin_kind(meta.origin_kind),
                 model: meta.model.clone(),
                 started_at: flight.started_at.clone(),
-                at: now(),
-                step: "Thinking".into(),
+                step: Step::Thinking { since: now() },
                 turn_id: meta.turn_id.clone(),
                 task_id: meta.task_id.clone(),
                 activation_id: meta.activation_id.clone(),
@@ -113,15 +120,14 @@ impl Flying {
         let stream = if thinking { &mut self.thinking } else { &mut self.text };
         let text = stream.push(scrubber, piece);
         let seq = self.live.seq + 1;
-        self.live.take_delta(seq, thinking, &text);
-        self.live.at = now();
-        FlightChange::Delta { plane: self.live.plane.clone(), id: self.live.id.clone(), seq, thinking, text }
+        self.live.take_delta(seq, thinking, &text, &now());
+        FlightChange::Delta { plane: self.live.plane, id: self.live.id.clone(), seq, thinking, text }
     }
 
     fn tool(&mut self, tool: ToolLive) -> FlightChange {
         let seq = self.live.seq + 1;
         self.live.take_tool(seq, &tool);
-        FlightChange::Tool { plane: self.live.plane.clone(), id: self.live.id.clone(), seq, tool }
+        FlightChange::Tool { plane: self.live.plane, id: self.live.id.clone(), seq, tool }
     }
 
     /// A new reply that starts its text again: what the last one wrote is in the story now.
@@ -132,6 +138,28 @@ impl Flying {
         self.thinking = StreamScrub::default();
         self.text = StreamScrub::default();
     }
+
+    /// Put the flight in the step its last change says, when that is not the step it shows
+    /// already; returns whether it changed. A tool's step is told apart by its call, so one tool
+    /// called twice in a row shows the second call's summary.
+    fn step(&mut self, step: FlightStep, scrubber: &SecretScrubber) -> bool {
+        let next = match (&self.live.step, step) {
+            (Step::Thinking { .. }, FlightStep::Thinking) | (Step::Writing { .. }, FlightStep::Writing) => {
+                return false;
+            }
+            (_, FlightStep::Thinking) => Step::Thinking { since: now() },
+            (_, FlightStep::Writing) => Step::Writing { since: now() },
+            (shown, FlightStep::Tool { name, summary }) => {
+                let summary = scrubber.scrub(&summary);
+                if matches!(shown, Step::Tool { name: n, summary: s, .. } if *n == name && *s == summary) {
+                    return false;
+                }
+                Step::Tool { since: now(), name, summary }
+            }
+        };
+        self.live.step = next;
+        true
+    }
 }
 
 fn tool_live(tool: &FlightTool, scrubber: &SecretScrubber) -> ToolLive {
@@ -139,7 +167,11 @@ fn tool_live(tool: &FlightTool, scrubber: &SecretScrubber) -> ToolLive {
         call_id: tool.call_id.clone(),
         name: tool.name.clone(),
         summary: scrubber.scrub(&tool.summary),
-        status: tool.state.as_str().into(),
+        status: match tool.state {
+            ToolState::Running => ToolStatus::Running,
+            ToolState::Ok => ToolStatus::Ok,
+            ToolState::Failed => ToolStatus::Failed,
+        },
         duration_ms: tool.duration_ms,
         output_tail: scrubber.scrub(&tool.output_tail),
     }
@@ -241,12 +273,13 @@ impl Hub {
         self.desk.as_ref().map_or(0, |desk| desk.dropped())
     }
 
-    /// What a plane (`chat`, `principal`) is doing now, with all it wrote, while it is in flight.
-    pub fn plane(&self, plane: &str) -> Option<PlaneLive> {
+    /// What chat or the Principal is doing now, with all it wrote, while it is in flight. A
+    /// worker's flight is its run's (`flight`), and the harness has none.
+    pub fn plane(&self, plane: WirePlane) -> Option<PlaneLive> {
         let plane = match plane {
-            "chat" => Plane::Chat,
-            "principal" => Plane::Principal,
-            _ => return None,
+            WirePlane::Chat => Plane::Chat,
+            WirePlane::Principal => Plane::Principal,
+            WirePlane::Worker | WirePlane::Harness => return None,
         };
         self.state.lock().unwrap().planes.get(&plane).map(|flying| flying.live.clone())
     }
@@ -264,7 +297,7 @@ impl Hub {
 
     pub fn processes(&self) -> Vec<Process> {
         let state = self.state.lock().unwrap();
-        state.cards.values().map(|card| shown(card, state.workers.get(&card.process.id))).collect()
+        state.cards.values().map(shown).collect()
     }
 
     pub fn approvals(&self) -> Vec<Approval> {
@@ -380,18 +413,16 @@ fn task_ref(task: &Option<LinkTask>) -> Option<TaskRef> {
     task.as_ref().map(|task| TaskRef { id: task.id.clone(), goal: task.title.clone() })
 }
 
-/// A card's process as the page shows it: its run's step, with the end of what its flight is
-/// writing, and an approval waiting in front of it.
-fn shown(card: &Card, flight: Option<&Flying>) -> Process {
+/// A card's process as the page shows it: its run's step, and an approval waiting in front of
+/// it. What the run writes is its flight's.
+fn shown(card: &Card) -> Process {
     let mut process = card.process.clone();
     let since = card.run.since.clone();
     process.step = match &card.run.step {
         RunStep::Idle => Step::Idle,
         RunStep::Waiting => Step::Waiting { since },
         RunStep::Thinking => Step::Thinking { since },
-        RunStep::Writing => {
-            Step::Writing { since, tail: flight.map(|flying| tail_of(&flying.live.text, TAIL)).unwrap_or_default() }
-        }
+        RunStep::Writing => Step::Writing { since },
         RunStep::Tool { name, summary } => Step::Tool { since, name: name.clone(), summary: summary.clone() },
         RunStep::Retrying { attempt, max_attempts, delay_ms, error } => Step::Retrying {
             since,
@@ -514,7 +545,7 @@ fn apply_flight(state: &mut State, report: FlightReport, scrubber: &SecretScrubb
                 Plane::Worker => state.workers.insert(flight.meta.key.id.clone(), flying),
                 plane => state.planes.insert(plane, flying),
             };
-            vec![Change::Plane(live)]
+            vec![Change::Plane(Box::new(live))]
         }
         FlightReport::Changed { key, change } => {
             let worker = key.plane == Plane::Worker;
@@ -525,7 +556,7 @@ fn apply_flight(state: &mut State, report: FlightReport, scrubber: &SecretScrubb
                 Change_::Reply { cleared, separator } => {
                     if cleared {
                         flying.clear();
-                        changes.push(Change::Plane(flying.live.clone()));
+                        changes.push(Change::Plane(Box::new(flying.live.clone())));
                     }
                     if let Some(separator) = separator {
                         changes.push(Change::Flight(flying.delta(scrubber, false, &separator)));
@@ -538,17 +569,13 @@ fn apply_flight(state: &mut State, report: FlightReport, scrubber: &SecretScrubb
             }
             // Chat's and the Principal's cards show their step as it changes; a run's card has
             // its step from the run (`Report::Run`).
-            if let Some(step) = step.filter(|step| *step != flying.live.step) {
-                flying.live.step = step;
-                flying.live.at = now();
-                if !worker {
-                    changes.push(Change::Plane(flying.live.clone()));
-                }
+            if step.is_some_and(|step| flying.step(step, scrubber)) && !worker {
+                changes.push(Change::Plane(Box::new(flying.live.clone())));
             }
             changes
         }
         FlightReport::Ended { key, cancelled } => {
-            let plane = key.plane.as_str().to_string();
+            let plane = wire_plane(key.plane);
             let ended = match key.plane {
                 Plane::Worker => state.workers.remove(&key.id),
                 kind => match state.planes.get(&kind).is_some_and(|flying| flying.live.id == key.id) {
@@ -556,12 +583,11 @@ fn apply_flight(state: &mut State, report: FlightReport, scrubber: &SecretScrubb
                     false => None,
                 },
             };
-            let mut changes =
-                vec![Change::Flight(FlightChange::End { plane: plane.clone(), id: key.id.clone(), cancelled })];
+            let mut changes = vec![Change::Flight(FlightChange::End { plane, id: key.id.clone(), cancelled })];
             // The cards of chat and the Principal go back to idle.
             if key.plane != Plane::Worker {
                 let ended = ended.map(|flying| flying.live).unwrap_or_default();
-                changes.push(Change::Plane(PlaneLive { plane, id: key.id, step: "idle".into(), at: now(), ..ended }));
+                changes.push(Change::Plane(Box::new(PlaneLive { plane, id: key.id, step: Step::Idle, ..ended })));
             }
             changes
         }
@@ -570,7 +596,7 @@ fn apply_flight(state: &mut State, report: FlightReport, scrubber: &SecretScrubb
 
 #[cfg(test)]
 mod tests {
-    use nypi_core::flight::{FlightMeta, FlightTracker, Keeping, ToolState};
+    use nypi_core::flight::{FlightMeta, FlightTracker, Keeping};
 
     use super::*;
 
@@ -633,7 +659,7 @@ mod tests {
             "pulse-1",
             Change_::Tool(tool(ToolState::Running, "found tok-4f9a-very-secret")),
         ));
-        let live = hub.plane("chat").unwrap();
+        let live = hub.plane(WirePlane::Chat).unwrap();
         assert_eq!(
             (live.origin_kind, live.turn_id.as_deref(), live.brief),
             (OriginKind::UserSay, Some("turn-1"), false)
@@ -643,7 +669,7 @@ mod tests {
             ("the user", "fast", "Look it up.")
         );
         assert_eq!(live.text, "The key is [REDACTED:cred://api/main], rotate it.");
-        assert_eq!((live.seq, live.tools.len(), live.tools[0].status.as_str()), (4, 1, "running"));
+        assert_eq!((live.seq, live.tools.len(), live.tools[0].status), (4, 1, ToolStatus::Running));
         assert_eq!(live.tools[0].output_tail, "found [REDACTED:cred://api/main]");
         let streamed = pieces(&mut changes);
         let text: String = streamed
@@ -658,15 +684,65 @@ mod tests {
 
         // A flight told again whole replaces what was held; its end takes it away.
         hub.apply(began(Plane::Chat, "pulse-1"));
-        assert_eq!(hub.plane("chat").unwrap().seq, 0);
+        assert_eq!(hub.plane(WirePlane::Chat).unwrap().seq, 0);
         let key = FlightKey { plane: Plane::Chat, id: "pulse-1".into() };
         hub.apply(Report::Flight(FlightReport::Ended { key, cancelled: true }));
-        assert!(hub.plane("chat").is_none());
+        assert!(hub.plane(WirePlane::Chat).is_none());
         assert!(matches!(pieces(&mut changes).last(), Some(FlightChange::End { cancelled: true, .. })));
     }
 
-    /// A run reports like any runtime: its card shows its step with the end of its flight's text,
-    /// an approval waiting in front of it, and the user's actions reach it through its control.
+    /// Decision D148: a flight's step is what it does now, as a fact and never a sentence. It
+    /// thinks from its start, writes with its first words, runs the tool it calls (the summary
+    /// scrubbed), thinks again when the call is back, and is idle once it ended. A card is told
+    /// whole again only where no piece says the same.
+    #[test]
+    fn a_flights_step_is_what_it_does_now() {
+        let hub = secret_hub();
+        let mut changes = hub.subscribe();
+        let step = |hub: &Hub| hub.plane(WirePlane::Principal).map(|live| live.step);
+        let call = |state: ToolState, output: &str| {
+            let call = FlightTool { summary: "tok-4f9a-very-secret in keys".into(), ..tool(state, output) };
+            changed(Plane::Principal, "a-1", Change_::Tool(call))
+        };
+        hub.apply(began(Plane::Principal, "a-1"));
+        assert!(matches!(step(&hub), Some(Step::Thinking { .. })));
+        hub.apply(changed(Plane::Principal, "a-1", Change_::Delta { thinking: true, text: "Hm.".into() }));
+        assert!(matches!(step(&hub), Some(Step::Thinking { .. })));
+        hub.apply(changed(Plane::Principal, "a-1", Change_::Delta { thinking: false, text: "Looking.".into() }));
+        assert!(matches!(step(&hub), Some(Step::Writing { .. })));
+        hub.apply(call(ToolState::Running, ""));
+        let running = step(&hub).unwrap();
+        assert!(
+            matches!(&running, Step::Tool { name, summary, .. }
+                if name == "vault_search" && summary == "[REDACTED:cred://api/main] in keys"),
+            "{running:?}"
+        );
+        // What the command prints is no new step: the step keeps when it began.
+        hub.apply(call(ToolState::Running, "one note"));
+        assert_eq!(step(&hub), Some(running));
+        hub.apply(call(ToolState::Ok, "one note"));
+        assert!(matches!(step(&hub), Some(Step::Thinking { .. })));
+        let key = FlightKey { plane: Plane::Principal, id: "a-1".into() };
+        hub.apply(Report::Flight(FlightReport::Ended { key, cancelled: false }));
+        assert_eq!(step(&hub), None);
+
+        // The cards told whole: the flight as it began, the tool's step, thinking after it, and
+        // idle at its end. A piece of its thinking or its reply moves the step on its own.
+        let told: Vec<Step> = std::iter::from_fn(|| changes.try_recv().ok())
+            .filter_map(|change| match change {
+                Change::Plane(live) => Some(live.step),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(told.as_slice(), [Step::Thinking { .. }, Step::Tool { .. }, Step::Thinking { .. }, Step::Idle]),
+            "{told:?}"
+        );
+    }
+
+    /// A run reports like any runtime: its card shows its step, its flight the end of what it
+    /// writes, an approval waits in front of the step, and the user's actions reach it through its
+    /// control.
     struct Recorded(Mutex<Vec<String>>);
 
     impl RunControl for Recorded {
@@ -707,9 +783,10 @@ mod tests {
             "r3",
             Change_::Delta { thinking: false, text: "Checking tok-4f9a-very-secret".into() },
         ));
-        let process = &hub.processes()[0];
-        assert!(matches!(&process.step, Step::Writing { tail, .. } if tail == "Checking [REDACTED:cred://api/main]"));
+        assert!(matches!(hub.processes()[0].step, Step::Writing { .. }));
         let flight = hub.flight("r3").unwrap();
+        assert!(matches!(flight.step, Step::Writing { .. }), "{:?}", flight.step);
+        assert_eq!(flight.tail, "Checking [REDACTED:cred://api/main]");
         assert_eq!((flight.task_id.as_deref(), flight.origin_kind), (Some("t-1"), OriginKind::Task));
         hub.apply(Report::Approval {
             run: 3,

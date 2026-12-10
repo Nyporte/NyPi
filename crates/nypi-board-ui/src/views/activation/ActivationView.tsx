@@ -6,22 +6,15 @@ import { ArrowLeft, ArrowUpRight, Waypoints } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import { usePageStream } from "@/api/live";
 import type { ActivationDetail } from "@/api/types";
-import { cost, duration, plural, priorityCode, stamp, tokens } from "@/lib/format";
+import { cost, duration, plural, stamp, tokens } from "@/lib/format";
 import { useBackLink } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
+import { ACTIVATION_KIND, PRIORITY } from "@/lib/words";
 import { useBoard } from "@/store";
 import { ActivationSteps } from "@/components/detail/ActivationSteps";
 import { BriefingPack } from "@/components/detail/Briefing";
 import { PrincipalCard } from "@/components/run/PrincipalCard";
 import { CodeBlock, ErrorNote, SectionTitle, Skeleton, StatusTag } from "@/components/ui";
-
-const KIND: Record<string, string> = {
-  userSignal: "来自 Chat 的信号",
-  taskSettled: "任务已结束",
-  inbound: "收到外部材料",
-  schedulePrompt: "定时任务触发",
-  idle: "全局履职复盘",
-};
 
 export function ActivationView() {
   const { id = "" } = useParams();
@@ -56,8 +49,8 @@ function ActivationPage({ id }: { id: string }) {
             <span className="dot bg-principal" />
             Principal
           </span>
-          <span className="tag">{priorityCode(r.priority)}</span>
-          <span>{KIND[r.kind] ?? r.kind}</span>
+          <span className="tag">{PRIORITY[r.priority]}</span>
+          <span>{ACTIVATION_KIND[r.kind]}</span>
           <StatusTag status={r.state} />
           <span className="font-mono">{r.id}</span>
         </div>

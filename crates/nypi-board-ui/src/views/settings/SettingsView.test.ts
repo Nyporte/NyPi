@@ -1,29 +1,89 @@
-// The Planning card as it is drawn (the runner's selector, the model's name, and the fallback's
-// switch) and the Global Duty Review's one card. Drawn to text, so no browser is needed.
+// The model cards as they are drawn from the facts the board sends (decision D148), the
+// Principal's card (the runner's selector, the model's name, and the fallback's switch), a
+// prompt's row, and the Global Duty Review's one card. Drawn to text, so no browser is needed.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { Action, GlobalReviewSetting, PrincipalSetting, ReviewStanding, SettingsView } from "@/api/types";
-import { ModelSlot } from "./SettingsView";
+import type { Action, GlobalReviewSetting, ModelSetting, PrincipalSetting, ReviewStanding, SettingsView } from "@/api/types";
+import { modelCardHref } from "@/lib/routes";
+import { Prompt, ModelSlot } from "./SettingsView";
 import { AutonomySection, cadenceLine, saveReview, standingLine } from "./Autonomy";
 
 const view: SettingsView = golden.SettingsView[0];
-const draw = (key: string, principal?: PrincipalSetting) =>
-  renderToStaticMarkup(
-    createElement(ModelSlot, { setting: view.models.find((m) => m.key === key)!, catalog: view.catalog, levels: view.levels, all: false, reload: () => {}, principal }),
-  );
+const card = (setting: ModelSetting, principal?: PrincipalSetting, lit?: boolean) =>
+  renderToStaticMarkup(createElement(ModelSlot, { setting, catalog: view.catalog, levels: view.levels, all: false, reload: () => {}, principal, lit }));
+const draw = (key: string, principal?: PrincipalSetting) => card(view.models.find((m) => m.key === key)!, principal);
+/** The text a reader sees: no tags, no attributes. */
+const text = (html: string) => html.replace(/<[^>]+>/g, " ");
 
-describe("the Planning card", () => {
+describe("a model's card", () => {
+  it("is worded by its slot: the planes by their own names, the rest in the page's language", () => {
+    const html = draw("chat.model");
+    expect(html).toContain('<h3 class="h-card">Chat</h3>');
+    expect(html).toContain("Lucia 与你对话时用的模型。");
+    // Nothing of the board's former English copy is left to show.
+    for (const gone of ["Conversation", "Planning", "Applies from", "the Work model"]) expect(html).not.toContain(gone);
+  });
+  it("says what runs without a model of its own by that part's name, in the chip and the selector", () => {
+    const lookup: ModelSetting = { slot: "lookup", key: "chat.lookupModel", fallback: "chat", appliesFrom: "lookup" };
+    const html = card(lookup);
+    expect(html).toContain('title="当前：与 Chat 相同"');
+    expect(html).toContain('<option value="" selected="">与 Chat 相同</option>');
+    const guardian: ModelSetting = { slot: "guardian", key: "approval.guardian.model", fallback: "principal", appliesFrom: "request" };
+    expect(card(guardian)).toContain("与 Principal 相同");
+    for (const slot of golden.ModelSlot) {
+      const drawn = text(card({ slot, key: `${slot}.model`, fallback: "work", appliesFrom: "task" }));
+      expect(drawn).toContain("与 Worker 相同");
+      // No half-English sentence: "与 the Work model 相同" was the defect.
+      expect(drawn).not.toMatch(/\bthe\b|\bmodel\b/);
+    }
+  });
+  it("needs a model where nothing stands in for one", () => {
+    const work: ModelSetting = { slot: "work", key: "defaultModel", appliesFrom: "task" };
+    const html = card(work);
+    expect(html).toContain('title="当前：未选择"');
+    expect(html).toContain('<option value="" disabled="" selected="">选择模型</option>');
+  });
+  it("is at an address of its own, and marked while the address names it", () => {
+    expect(modelCardHref("chat")).toBe("/settings#model-chat");
+    expect(draw("chat.model")).toContain('<article id="model-chat"');
+    expect(draw("chat.model")).not.toContain("ring-accent");
+    expect(card(view.models[0], undefined, true)).toContain("ring-2 ring-accent/40");
+  });
+});
+
+describe("a prompt's row", () => {
+  const prompt = view.prompts[0];
+  const row = (open: boolean) => renderToStaticMarkup(createElement(Prompt, { prompt, open, onToggle: () => {}, reload: () => {}, onDirty: () => {} }));
+  it("is titled by its file, with what reads it as a line of its own", () => {
+    const html = row(true);
+    expect(html).toContain(`>${prompt.name}.md</span>`);
+    // The English description stands alone: no Chinese label is put before it.
+    expect(html).toContain(`<p class="text-xs text-ink-3" lang="en">${prompt.reads}</p>`);
+    expect(html).not.toContain("读取方");
+    for (const placeholder of prompt.placeholders ?? []) expect(html).toContain(placeholder);
+    expect(html).not.toContain("style=");
+  });
+  it("shows the description beside the name only while it is shut", () => {
+    expect(row(false).split(prompt.reads).length - 1).toBe(1);
+    expect(row(true).split(prompt.reads).length - 1).toBe(1);
+  });
+});
+
+describe("the Principal's card", () => {
   it("offers the runners, names the fallback model, and lets the fallback be turned off", () => {
     const html = draw("principal.model", view.principal);
+    expect(html).toContain('<h3 class="h-card">Principal</h3>');
     expect(html).toContain("运行方");
     expect(html).toContain('<option value="auto" selected="">与任务相同（other）· 无法运行</option>');
     expect(html).toContain('<option value="other" disabled="">');
     expect(html).toContain('<option value="agy">agy</option>');
     expect(html).toContain("备用模型");
     expect(html).toMatch(/<input type="checkbox"[^>]*checked=""/);
-    expect(html).toContain("is turned off");
+    // What is wrong is the page's words for the board's fact, never an English sentence in them.
+    expect(html).toContain("编码 Agent other 已关闭。在此之前，Principal 在备用模型上运行。");
+    expect(html).not.toContain("turned off");
   });
   it("has no fallback to switch while NyPi's own loop runs", () => {
     const html = draw("principal.model", golden.SettingsView[1].principal);

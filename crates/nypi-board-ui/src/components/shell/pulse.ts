@@ -7,10 +7,9 @@
 // snapshot or every word of a reply, and nothing is serialized to find that out.
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { flightStepWords } from "@/lib/derive";
 import { isFlying } from "@/lib/flight";
-import { priorityCode } from "@/lib/format";
 import { openCount } from "@/lib/needs";
+import { PRIORITY, STATUS, stepWords } from "@/lib/words";
 import type { Now, PlaneLive } from "@/api/types";
 import { useBoard } from "@/store";
 
@@ -74,8 +73,8 @@ function flatPulse(now: BoardNow, principalLive: PlaneLive | null, settled: Read
   const flying = isFlying(principalLive);
   return {
     pBusy: flying || !!principal?.active,
-    pStep: flying ? flightStepWords(principalLive!.step) : principal?.active ? "进行中" : "",
-    pPriority: principal?.active ? priorityCode(principal.active.priority) : null,
+    pStep: flying ? stepWords(principalLive!.step) : principal?.active ? STATUS.active : "",
+    pPriority: principal?.active ? PRIORITY[principal.active.priority] : null,
     pSuspended: principal?.suspended.length ?? 0,
     pQueued: principal?.queued.length ?? 0,
     active,

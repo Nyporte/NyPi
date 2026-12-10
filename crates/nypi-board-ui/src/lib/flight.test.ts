@@ -1,14 +1,17 @@
-// The seq rule of PlaneLive::take_delta and take_tool: a piece not above the flight's seq is already in it.
+// The seq rule of PlaneLive::take_delta and take_tool: a piece not above the flight's seq is already
+// in it. And the step a piece moves a flight to, as the board's own copy moves (decision D148).
 import { describe, expect, it } from "vitest";
-import { TAIL_CHARS, type PlaneLive, type ToolLive } from "@/api/types";
-import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool, toolTally } from "./flight";
+import { TAIL_CHARS, type PlaneLive, type ToolLive, type ToolStatus } from "@/api/types";
+import { acceptSnapshot, ended, isFlying, isFresher, isGap, takeDelta, takeTool, toolTally } from "./flight";
+
+const BEGAN = "2026-11-30T09:00:00Z";
+const NOW = "2026-11-30T09:00:05Z";
 
 const live = (over: Partial<PlaneLive> = {}): PlaneLive => ({
   plane: "chat",
   id: "p1",
-  step: "Thinking",
+  step: { kind: "thinking", since: BEGAN },
   tail: "",
-  at: "",
   origin: "",
   model: "",
   startedAt: "",
@@ -21,29 +24,36 @@ const live = (over: Partial<PlaneLive> = {}): PlaneLive => ({
   brief: false,
   ...over,
 });
-const tool = (callId: string, status: string): ToolLive => ({ callId, name: "bash", summary: "ls", status, durationMs: null, outputTail: "" });
+const tool = (callId: string, status: ToolStatus): ToolLive => ({ callId, name: "bash", summary: "ls", status, durationMs: null, outputTail: "" });
 
 describe("takeDelta", () => {
   it("takes a newer piece of text and moves seq", () => {
-    const next = takeDelta(live(), 4, false, "Hello");
+    const next = takeDelta(live(), 4, false, "Hello", NOW);
     expect(next.text).toBe("Hello");
     expect(next.tail).toBe("Hello");
-    expect(next.step).toBe("Writing");
+    expect(next.step).toEqual({ kind: "writing", since: NOW });
     expect(next.seq).toBe(4);
   });
   it("ignores a piece already taken in, returning the same object", () => {
     const before = live({ text: "Hi" });
-    expect(takeDelta(before, 3, false, "again")).toBe(before);
-    expect(takeDelta(before, 2, true, "old")).toBe(before);
+    expect(takeDelta(before, 3, false, "again", NOW)).toBe(before);
+    expect(takeDelta(before, 2, true, "old", NOW)).toBe(before);
   });
   it("puts reasoning apart from the reply", () => {
-    const next = takeDelta(live(), 4, true, "hmm");
+    const next = takeDelta(live({ step: { kind: "tool", since: BEGAN, name: "bash", summary: "ls" } }), 4, true, "hmm", NOW);
     expect(next.thinking).toBe("hmm");
     expect(next.thinkingNow).toBe(true);
     expect(next.text).toBe("");
+    expect(next.step).toEqual({ kind: "thinking", since: NOW });
+  });
+  it("keeps a step's own start while more of the same comes", () => {
+    const thinking = live();
+    expect(takeDelta(thinking, 4, true, "more", NOW).step).toBe(thinking.step);
+    const writing = takeDelta(thinking, 4, false, "He", NOW);
+    expect(takeDelta(writing, 5, false, "llo", "2026-11-30T09:00:09Z").step).toBe(writing.step);
   });
   it("keeps only the last TAIL_CHARS characters in the tail", () => {
-    const next = takeDelta(live({ tail: "x".repeat(TAIL_CHARS) }), 4, false, "yz");
+    const next = takeDelta(live({ tail: "x".repeat(TAIL_CHARS) }), 4, false, "yz", NOW);
     expect(Array.from(next.tail)).toHaveLength(TAIL_CHARS);
     expect(next.tail.endsWith("yz")).toBe(true);
   });
@@ -79,17 +89,23 @@ describe("snapshots", () => {
   });
   it("tells a fresher flight by the board's `brief`, not by what it lacks", () => {
     // A whole flight that has only just begun looks like a brief but is not one.
-    const begun = live({ seq: 0, at: "", text: "" });
-    const brief = live({ seq: 0, at: "", text: "", brief: true });
+    const begun = live({ seq: 0, text: "" });
+    const brief = live({ seq: 0, text: "", brief: true });
     expect(isFresher(brief, live({ seq: 3, text: "Hel" }))).toBe(false);
     expect(isFresher(begun, brief)).toBe(true);
     expect(isFresher(live({ seq: 2 }), live({ seq: 3 }))).toBe(false);
     expect(isFresher(live({ seq: 4 }), live({ seq: 3 }))).toBe(true);
   });
   it("treats an idle flight as none", () => {
-    expect(isFlying(live({ step: "idle" }))).toBe(false);
+    expect(isFlying(live({ step: { kind: "idle" } }))).toBe(false);
     expect(isFlying(null)).toBe(false);
     expect(isFlying(live())).toBe(true);
+  });
+  it("leaves an ended flight as it stood, with the board's own word for one that is over", () => {
+    const flying = live({ text: "Done.", thinkingNow: true, seq: 7 });
+    const over = ended(flying);
+    expect(over).toEqual({ ...flying, step: { kind: "idle" }, thinkingNow: false });
+    expect(isFlying(over)).toBe(false);
   });
 });
 

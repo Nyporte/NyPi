@@ -2,19 +2,23 @@
 // by id, replies settled by the turn they write, pieces that skip one, and snapshots that keep
 // what did not change.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, TaskDetail } from "@/api/types";
+import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, Step, TaskDetail, ToolLive } from "@/api/types";
 import { recoverFlight } from "@/api/live";
 import { CHAT_TURNS, upsertTurns, useBoard } from "./index";
 import { initialDrawer } from "./drawer";
 import { FlightTimes } from "./flightTimes";
 
+const WRITING: Step = { kind: "writing", since: "2026-11-30T10:00:00Z" };
+const THINKING: Step = { kind: "thinking", since: "2026-11-30T10:00:00Z" };
+
 function flight(over: Partial<PlaneLive>): PlaneLive {
-  return { plane: "chat", id: "f", step: "Writing", tail: "", at: "2026-11-30T10:00:00Z", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
+  return { plane: "chat", id: "f", step: WRITING, tail: "", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
 }
 
-/** A flight as `now` names it (the board's `in_brief`): no words, tools, sequence, or time. */
+/** A flight as `now` names it (the board's `in_brief`): who and at what step, with no words,
+ * tools, or sequence. */
 function brief(id: string): PlaneLive {
-  return flight({ id, at: "", step: "Thinking", brief: true });
+  return flight({ id, step: THINKING, brief: true });
 }
 
 function turn(turnId: string, at: string, over: Partial<ChatTurn> = {}): ChatTurn {
@@ -202,7 +206,7 @@ describe("a piece that skips one (isGap)", () => {
     board.takePlane(flight({ id: "c-20", seq: 3, text: "Hi" }));
     board.takePlane(flight({ plane: "principal", id: "a-20", originKind: "activation", activationId: "a-20", seq: 3 }));
     board.takePlane(flight({ plane: "worker", id: "r-20", originKind: "task", taskId: "t-20", seq: 3 }));
-    const tool = { callId: "k", name: "bash", summary: "ls", status: "running", durationMs: null, outputTail: "" };
+    const tool: ToolLive = { callId: "k", name: "bash", summary: "ls", status: "running", durationMs: null, outputTail: "" };
 
     board.takeDelta("chat", "c-20", 5, false, " there");
     board.takeTool("principal", "a-20", 6, tool);
@@ -324,7 +328,8 @@ describe("a reply the user stopped (planeEnd's cancelled)", () => {
     board.takePlane(flight({ id: "c-41", turnId: "turn-41", seq: 2, text: "A whole reply." }));
     board.endPlane("chat", "c-41", false);
     expect(useBoard.getState().chatLive).toBeNull();
-    expect(useBoard.getState().chatSettling.map((l) => [l.id, l.step])).toEqual([["c-41", "Done"]]);
+    // It stands with the board's own word for a flight that is over, and all it wrote.
+    expect(useBoard.getState().chatSettling.map((l) => [l.id, l.step, l.text])).toEqual([["c-41", { kind: "idle" }, "A whole reply."]]);
   });
 
   it("carries the stream's cancelled through takeLive", async () => {
@@ -363,9 +368,9 @@ describe("the drawer is the user's alone", () => {
 
   it("stays shut while the Principal and workers start, run, and end", () => {
     const board = useBoard.getState();
-    board.takePlane(flight({ plane: "principal", id: "p-1", step: "Thinking" }));
+    board.takePlane(flight({ plane: "principal", id: "p-1", step: THINKING }));
     board.setNow(nowWith(null, { processes: [process("w1")] }));
-    board.takePlane(flight({ plane: "worker", id: "w1", step: "Thinking" }));
+    board.takePlane(flight({ plane: "worker", id: "w1", step: THINKING }));
     expect(useBoard.getState().principalLive?.id).toBe("p-1");
     expect(useBoard.getState().drawer).toBe(initialDrawer);
     board.endPlane("principal", "p-1");
@@ -377,7 +382,7 @@ describe("the drawer is the user's alone", () => {
   it("stays open, on what the user chose, when everything goes idle", () => {
     const board = useBoard.getState();
     board.drawerSend({ type: "showFlight" });
-    board.takePlane(flight({ plane: "principal", id: "p-2", step: "Thinking" }));
+    board.takePlane(flight({ plane: "principal", id: "p-2", step: THINKING }));
     board.endPlane("principal", "p-2");
     board.setNow(nowWith(null));
     expect(useBoard.getState().drawer).toEqual({ open: true, mode: "flight" });

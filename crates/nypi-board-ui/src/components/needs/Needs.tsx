@@ -14,6 +14,7 @@ import type { Action, InboxItem } from "@/api/types";
 import { ago, until } from "@/lib/format";
 import { isComposing } from "@/lib/keys";
 import { useNowTick } from "@/lib/useApi";
+import { stuckWords } from "@/lib/words";
 import { Markdown } from "../Markdown";
 import { Button } from "../ui";
 
@@ -242,8 +243,8 @@ export function TaskCard({ item, onAnswer, onDismiss }: { item: Of<"blocked" | "
       <p className="truncate text-sm text-ink-3" title={item.task.goal}>
         {item.task.goal}
       </p>
-      {/* The worker's words, in Markdown; "Blocked:" is what the entity already says. */}
-      <Markdown className="mt-1.5" text={(blocked ? item.question : item.note || item.state).replace(/^Blocked:\s*/, "")} />
+      {/* The worker's words, in Markdown; where it left none, what its standing says. */}
+      <Markdown className="mt-1.5" text={blocked ? item.question : item.note || stuckWords(item.state)} />
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {onAnswer && (
           <Button variant={blocked ? "primary" : undefined} size="sm" onClick={() => onAnswer(`关于任务「${item.task.goal}」(${item.task.id})：`)}>

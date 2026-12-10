@@ -3,6 +3,17 @@
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import type { ModelSlot } from "@/api/types";
+
+/** A model's card on the Settings page: its id there, and the address that opens the page on it
+ * (where a notice that a part has no model leads). */
+export function modelCardId(slot: ModelSlot): string {
+  return `model-${slot}`;
+}
+
+export function modelCardHref(slot: ModelSlot): string {
+  return `/settings#${modelCardId(slot)}`;
+}
 
 /** Whether a link's `href` is one of the board's own pages, to be routed in place: a path from
  * the root. `//host/…` (and `/\host/…`, which browsers read the same way) names another site

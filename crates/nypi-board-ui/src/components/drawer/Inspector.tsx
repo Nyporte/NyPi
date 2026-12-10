@@ -9,12 +9,7 @@ import { UsageGrid, Block } from "../detail/parts";
 import { SpanDetail } from "../detail/SpanDetail";
 import { Empty } from "../ui";
 import { clock, duration } from "@/lib/format";
-
-const TURN_TITLE: Record<string, string> = {
-  userSay: "Lucia 如何回答",
-  chatLookup: "Lucia 查询了什么",
-  principalStimulus: "来自 Principal 的更新",
-};
+import { TURN_TITLE } from "@/lib/words";
 
 export function Inspector() {
   const target = useBoard((s) => s.inspector);
@@ -50,7 +45,7 @@ export function Inspector() {
   return (
     <div className="px-5 py-5">
       <p className="label">Chat · 轮次 {t.turnId}</p>
-      <h2 className="h-pane mt-1.5">{TURN_TITLE[t.origin] ?? "Lucia 如何回答"}</h2>
+      <h2 className="h-pane mt-1.5">{TURN_TITLE[t.origin]}</h2>
       <p className="num mt-1 text-xs text-ink-3">
         {clock(t.at)} · {duration(t.durationMs)}
         {t.ttftMs > 0 && ` · 首字 ${duration(t.ttftMs)}`}

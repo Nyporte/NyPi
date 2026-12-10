@@ -13,7 +13,7 @@ const approval = (id: string): Of<"approval"> => ({ kind: "approval", key: `appr
 const decision = (turnId: string): Of<"decision"> => ({ kind: "decision", key: `decision:${turnId}`, turnId, headline: "The fix is ready", question: "Merge it?", choices: ["Merge", "Not now"], since: "2026-12-10T10:00:00Z" });
 const alert = (record: string): Of<"alert"> => ({ kind: "alert", key: `alert:${record}`, record, level: "warning", message: `Alert ${record}`, since: "2026-12-10T09:00:00Z" });
 const join = (id: string, code: string): Of<"join"> => ({ kind: "join", key: `join:${id}`, id, asker: "computer", name: "studio", system: "macOS", from: "192.0.2.7", code, expires: "2026-12-10T10:10:00Z" });
-const blocked = (id: string): Of<"blocked"> => ({ kind: "blocked", key: `blocked:${id}@2026-12-10T09:30:00Z`, task: { id, goal: "Fix the importer" }, question: "Blocked: which branch?", since: "2026-12-10T09:30:00Z" });
+const blocked = (id: string): Of<"blocked"> => ({ kind: "blocked", key: `blocked:${id}@2026-12-10T09:30:00Z`, task: { id, goal: "Fix the importer" }, question: "Which branch?", since: "2026-12-10T09:30:00Z" });
 const stuck = (id: string): Of<"stuck"> => ({ kind: "stuck", key: `stuck:${id}@2026-12-10T09:40:00Z`, task: { id, goal: "Index the vault" }, state: "stalled", note: "", since: "2026-12-10T09:40:00Z" });
 
 const NONE: ReadonlySet<string> = new Set();

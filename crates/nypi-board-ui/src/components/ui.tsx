@@ -4,9 +4,11 @@ import clsx from "clsx";
 import { Check, Copy } from "lucide-react";
 import { forwardRef, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
+import type { Plane } from "@/api/types";
 import { useBoard } from "@/store";
 import { duration } from "@/lib/format";
 import { useNowTick } from "@/lib/useApi";
+import { PLANE, STATUS, type Status } from "@/lib/words";
 
 type ButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   /** May return a promise: the button is disabled until it settles. */
@@ -200,39 +202,37 @@ export function ErrorNote({ error, onRetry, compact, stale }: { error: string; o
   );
 }
 
-export const PLANE_COLOR: Record<string, string> = {
+export const PLANE_COLOR: Record<Plane, string> = {
   chat: "bg-chat",
   principal: "bg-principal",
   worker: "bg-worker",
   harness: "bg-harness",
 };
 
-export const PLANE_TEXT: Record<string, string> = {
+const PLANE_TEXT: Record<Plane, string> = {
   chat: "text-chat",
   principal: "text-principal",
   worker: "text-worker",
   harness: "text-harness",
 };
 
-export const PLANE_NAME: Record<string, string> = { chat: "Chat", principal: "Principal", worker: "Worker", harness: "Harness" };
-
-export function PlaneDot({ plane, className }: { plane: string; className?: string }) {
-  return <span className={clsx("dot", PLANE_COLOR[plane] ?? "bg-ink-3", className)} aria-hidden />;
+export function PlaneDot({ plane, className }: { plane: Plane; className?: string }) {
+  return <span className={clsx("dot", PLANE_COLOR[plane], className)} aria-hidden />;
 }
 
-export function PlaneTag({ plane }: { plane: string }) {
+export function PlaneTag({ plane }: { plane: Plane }) {
   return (
-    <span className={clsx("inline-flex items-center gap-1.5 text-xs font-medium", PLANE_TEXT[plane] ?? "text-ink-2")}>
+    <span className={clsx("inline-flex items-center gap-1.5 text-xs font-medium", PLANE_TEXT[plane])}>
       <PlaneDot plane={plane} />
-      {PLANE_NAME[plane] ?? plane}
+      {PLANE[plane]}
     </span>
   );
 }
 
-const STATUS_TONE: Record<string, string> = {
+/** How each status is drawn; its word is `STATUS` (lib/words.ts), keyed the same way. */
+const STATUS_TONE: Record<Status, string> = {
   ok: "tag-ok",
   done: "tag-ok",
-  accepted: "tag-ok",
   sent: "tag-ok",
   seen: "tag-ok",
   finished: "",
@@ -244,43 +244,22 @@ const STATUS_TONE: Record<string, string> = {
   pending: "tag-warn",
   suspended: "tag-warn",
   stalled: "tag-warn",
+  interrupted: "tag-warn",
+  planned: "",
   queued: "",
+  joined: "",
   error: "tag-err",
   failed: "tag-err",
   cancelled: "",
   stopped: "",
+  other: "",
 };
 
-/** What each status reads as; one the page does not know is shown as it came. */
-export const STATUS_LABEL: Record<string, string> = {
-  ok: "正常",
-  done: "已完成",
-  accepted: "已通过",
-  sent: "已发送",
-  seen: "已读",
-  finished: "已结束",
-  running: "运行中",
-  active: "进行中",
-  idle: "空闲",
-  waiting: "等待中",
-  continuing: "继续中",
-  blocked: "受阻",
-  pending: "待定",
-  suspended: "已挂起",
-  stalled: "停滞",
-  queued: "排队中",
-  error: "错误",
-  failed: "失败",
-  cancelled: "已取消",
-  stopped: "已停止",
-};
-
-export function StatusTag({ status, className }: { status: string; className?: string }) {
-  const tone = STATUS_TONE[status] ?? "";
+export function StatusTag({ status, className }: { status: Status; className?: string }) {
   return (
-    <span className={clsx("tag", tone, className)}>
+    <span className={clsx("tag", STATUS_TONE[status], className)}>
       {(status === "running" || status === "active") && <span className="dot breathe h-[5px] w-[5px] bg-current" />}
-      {status ? STATUS_LABEL[status] ?? status : "—"}
+      {STATUS[status]}
     </span>
   );
 }

@@ -6,26 +6,17 @@ import clsx from "clsx";
 import { Search, ScrollText } from "lucide-react";
 import { Fragment } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import type { ActivityRow } from "@/api/types";
+import type { ActivityKind, ActivityRow } from "@/api/types";
 import { clock, dayLabel } from "@/lib/format";
 import { useDebouncedParam, withParam } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
+import { ACTIVITY_KIND } from "@/lib/words";
 import { Empty, ErrorNote, Skeleton, Spinner, StatusTag } from "@/components/ui";
 
-const KINDS: [string, string][] = [
-  ["", "全部"],
-  ["task", "任务"],
-  ["alert", "警报"],
-  ["approval", "审批"],
-  ["trigger", "定时任务"],
-  ["reflection", "反思"],
-  ["board", "你的操作"],
-];
+/** The filter's chips: every kind, then each kind there is, in the order its words are kept. */
+const KINDS: [string, string][] = [["", "全部"], ...Object.entries(ACTIVITY_KIND)];
 
-/** An event's kind as the row's corner names it. */
-const KIND_NAME: Record<string, string> = { task: "任务", alert: "警报", approval: "审批", trigger: "定时任务", reflection: "反思", dmn: "履职复盘", board: "你的操作" };
-
-const DOT: Record<string, string> = { task: "bg-worker", alert: "bg-err", approval: "bg-spark", trigger: "bg-principal", reflection: "bg-accent", dmn: "bg-principal", board: "bg-ink-3" };
+const DOT: Record<ActivityKind, string> = { task: "bg-worker", alert: "bg-err", approval: "bg-spark", trigger: "bg-principal", reflection: "bg-accent", board: "bg-ink-3" };
 
 export function RawEvents() {
   const [params, setParams] = useSearchParams();
@@ -83,11 +74,11 @@ export function RawEvents() {
                       <span className="num pt-px text-xs text-ink-3">{clock(row.at)}</span>
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className={`dot ${DOT[row.kind] ?? "bg-ink-3"}`} />
+                          <span className={`dot ${DOT[row.kind]}`} />
                           <span className="truncate text-sm font-medium text-ink">{row.title}</span>
                           {row.state && <StatusTag status={row.state} />}
                           <span className="flex-1" />
-                          <span className="hidden text-2xs text-ink-3 sm:inline">{KIND_NAME[row.kind] ?? row.kind}</span>
+                          <span className="hidden text-2xs text-ink-3 sm:inline">{ACTIVITY_KIND[row.kind]}</span>
                         </div>
                         {row.detail && <p className="mt-0.5 line-clamp-2 pl-[15px] text-sm text-ink-2">{row.detail}</p>}
                         {row.task && (

@@ -1,6 +1,6 @@
 // What waits on the user, set in the conversation (decision D146): each thing is one entity of
-// Lucia's at the conversation's tail, under her name like a reply of hers, with what it is (权限,
-// 设备加入, 提醒, and without chat 任务在问你 or 任务停滞), the mark of what waits while it does, and its
+// Lucia's at the conversation's tail, under her name like a reply of hers, with what it is (审批,
+// 设备加入, 警报, and without chat 任务在问你 or 任务停滞), the mark of what waits while it does, and its
 // answer on it. A decision she asked for is not here: it is the bubble of its own turn (Turn.tsx),
 // so nothing is drawn twice. Every entity has a DOM id of its own (`needAnchor`), which a link
 // (`/?approval=`, `/?join=`) and the top bar's capsule lead to; `lit` is the one being shown.
@@ -10,6 +10,7 @@ import { memo, type ReactNode } from "react";
 import type { InboxItem } from "@/api/types";
 import { ago } from "@/lib/format";
 import { needAnchor, type TailNeed } from "@/lib/needs";
+import { NEED_KIND } from "@/lib/words";
 import { AlertRows, ApprovalCard, JoinCard, TaskCard, useAnswer, WaitingMark } from "@/components/needs/Needs";
 import { useDismiss } from "./dismiss";
 
@@ -41,7 +42,7 @@ const ICON = "h-2.5 w-2.5";
 function ApprovalEntity({ item, lit }: { item: Of<"approval">; lit: boolean }) {
   const [answered, answer] = useAnswer();
   return (
-    <Entity id={needAnchor(item)} lit={lit} kind="权限" icon={<ShieldCheck className={ICON} />} since={item.since} waiting={!answered}>
+    <Entity id={needAnchor(item)} lit={lit} kind={NEED_KIND.approval} icon={<ShieldCheck className={ICON} />} since={item.since} waiting={!answered}>
       <ApprovalCard item={item} answered={answered} answer={answer} />
     </Entity>
   );
@@ -50,7 +51,7 @@ function ApprovalEntity({ item, lit }: { item: Of<"approval">; lit: boolean }) {
 function JoinEntity({ item, lit }: { item: Of<"join">; lit: boolean }) {
   const [answered, answer] = useAnswer();
   return (
-    <Entity id={needAnchor(item)} lit={lit} kind="设备加入" icon={<Laptop className={ICON} />} waiting={!answered}>
+    <Entity id={needAnchor(item)} lit={lit} kind={NEED_KIND.join} icon={<Laptop className={ICON} />} waiting={!answered}>
       <JoinCard item={item} answered={answered} answer={answer} />
     </Entity>
   );
@@ -59,7 +60,7 @@ function JoinEntity({ item, lit }: { item: Of<"join">; lit: boolean }) {
 function TaskEntity({ item, lit, onAnswer }: { item: Of<"blocked" | "stuck">; lit: boolean; onAnswer: (text: string) => void }) {
   const dismiss = useDismiss();
   return (
-    <Entity id={needAnchor(item)} lit={lit} kind={item.kind === "blocked" ? "任务在问你" : "任务停滞"} icon={<ListTodo className={ICON} />} since={item.since} waiting>
+    <Entity id={needAnchor(item)} lit={lit} kind={NEED_KIND[item.kind]} icon={<ListTodo className={ICON} />} since={item.since} waiting>
       <TaskCard item={item} onAnswer={onAnswer} onDismiss={() => dismiss(item.key)} />
     </Entity>
   );
@@ -70,7 +71,7 @@ function TaskEntity({ item, lit, onAnswer }: { item: Of<"blocked" | "stuck">; li
 function AlertsEntity({ items, lit }: { items: Of<"alert">[]; lit: string | null }) {
   const dismiss = useDismiss();
   return (
-    <Entity kind={items.length === 1 ? "提醒" : `提醒 ${items.length}`} icon={<TriangleAlert className={ICON} />} waiting>
+    <Entity kind={items.length === 1 ? NEED_KIND.alert : `${NEED_KIND.alert} ${items.length}`} icon={<TriangleAlert className={ICON} />} waiting>
       <AlertRows items={items} anchor={needAnchor} lit={lit} onDismiss={dismiss} />
     </Entity>
   );

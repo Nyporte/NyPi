@@ -6,6 +6,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { TraceSpan } from "@/api/types";
 import { cost, duration, stamp } from "@/lib/format";
+import { ACTIVATION_KIND, APPROVAL, APPROVAL_DECISION, PRIORITY, SPAN_KIND } from "@/lib/words";
 import { Markdown } from "../Markdown";
 import { CodeBlock, PlaneTag, StatusTag } from "../ui";
 import { ActivationSteps } from "./ActivationSteps";
@@ -76,7 +77,7 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
       <header className="pb-3">
         <div className="flex items-center gap-2">
           <PlaneTag plane={span.plane} />
-          <span className="text-2xs text-ink-3">· {span.kind}</span>
+          <span className="text-2xs text-ink-3">· {SPAN_KIND[span.kind]}</span>
           <span className="flex-1" />
           <StatusTag status={span.status} />
         </div>
@@ -99,7 +100,7 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
         {d.kind === "chat" && <ChatTurnDetail turn={d} />}
         {d.kind === "principal" && (
           <>
-            <Block title="触发" aside={`${d.priority} · ${d.triggerKind}`}>
+            <Block title="触发" aside={`${PRIORITY[d.priority]} · ${ACTIVATION_KIND[d.triggerKind]}`}>
               <CodeBlock text={d.trigger} maxHeight={220} />
             </Block>
             {(d.summary || d.disposition) && (
@@ -170,10 +171,10 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
           </Block>
         )}
         {d.kind === "approval" && (
-          <Block title="审批">
+          <Block title={APPROVAL} aside={APPROVAL_DECISION[d.decision]}>
             <p className="font-mono text-sm text-ink">{d.tool}</p>
             <p className="mt-1 text-sm text-ink-2">{d.summary}</p>
-            <p className="mt-1.5 text-xs text-ink-3">决定：{d.decision || "—"}</p>
+            {d.note && <p className="mt-1.5 text-xs text-ink-3">{d.note}</p>}
           </Block>
         )}
         {hasUsage && (

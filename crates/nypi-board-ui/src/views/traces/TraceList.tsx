@@ -14,6 +14,7 @@ import { traceListQuery, useDebouncedParam, withParam, withoutKeys } from "@/lib
 import { keepScroll, recallScroll } from "@/lib/scroll";
 import { applyToList, type ListFilter } from "@/lib/traceIndex";
 import { useApi } from "@/lib/useApi";
+import { TRACE_ORIGIN } from "@/lib/words";
 import { useBoard } from "@/store";
 import { Button, Empty, ErrorNote, PlaneDot, Skeleton, Spinner } from "@/components/ui";
 
@@ -34,8 +35,6 @@ export const ORIGINS: { id: string; label: string }[] = [
   { id: "user", label: "你发起" },
   { id: "autonomous", label: "自主" },
 ];
-
-const ORIGIN: Record<string, string> = { user: "你", schedule: "定时任务", webhook: "Webhook", dmn: "履职复盘", direct: "直接" };
 
 const PAGE = 200;
 /** A new trace the search may match is asked for at most this often. */
@@ -142,7 +141,7 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
                     {t.uncheckedChange && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-warn" aria-label="未校验的改动" />}
                   </div>
                   <div className="num mt-1 flex items-center gap-1.5 overflow-hidden whitespace-nowrap pl-[30px] text-2xs text-ink-3">
-                    <span>{ORIGIN[t.origin] ?? t.origin}</span>·<span>{ago(t.startedAt)}</span>·<span>{duration(t.durationMs)}</span>·<span>{cost(t.totalCost)}</span>
+                    <span>{TRACE_ORIGIN[t.origin]}</span>·<span>{ago(t.startedAt)}</span>·<span>{duration(t.durationMs)}</span>·<span>{cost(t.totalCost)}</span>
                     {t.cacheHitPct != null && (
                       <>
                         ·<span className={t.cacheHitPct < 50 ? "text-warn" : undefined}>{pct(t.cacheHitPct)}</span>

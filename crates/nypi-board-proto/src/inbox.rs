@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::TaskRef;
+use crate::{TaskRef, TaskStanding};
 
 /// Something that waits on the user.
 #[cfg_attr(test, derive(ts_rs::TS), ts(as = "wire::Keyed"))]
@@ -33,9 +33,9 @@ pub enum InboxItem {
     /// A task ended asking the user something. Only where no chat is in front (decision D146):
     /// with one, a task's question is the Principal's to decide or to ask as a `Decision`.
     Blocked { task: TaskRef, question: String, since: String },
-    /// A task stopped making progress, or its process died before it finished. Only where no
-    /// chat is in front, like `Blocked`.
-    Stuck { task: TaskRef, state: String, note: String, since: String },
+    /// A task stopped making progress (`stalled`), or its process died before it finished
+    /// (`interrupted`). Only where no chat is in front, like `Blocked`.
+    Stuck { task: TaskRef, state: TaskStanding, note: String, since: String },
     /// An alert the user has not acknowledged; `record` names the record that raised it.
     Alert { record: String, level: String, message: String, since: String },
     /// A machine or browser asks to join the hub (decision D93): admit it if its code is the one
@@ -100,7 +100,7 @@ mod wire {
     use serde::{Deserialize, Serialize};
 
     use super::InboxItem;
-    use crate::TaskRef;
+    use crate::{TaskRef, TaskStanding};
 
     /// An item's fields as the wire has them, without its key: serde's `remote` keeps these
     /// variants and fields checked against `InboxItem`'s at compile time.
@@ -133,7 +133,7 @@ mod wire {
         },
         Stuck {
             task: TaskRef,
-            state: String,
+            state: TaskStanding,
             note: String,
             since: String,
         },

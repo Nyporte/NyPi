@@ -37,8 +37,13 @@ describe("the top bar's pulse", () => {
     const active = pulseOf(now({ active: card("a") }), null);
     expect(active.principal).toMatchObject({ shown: true, busy: true, step: "进行中", priority: "P1" });
     expect(active.running).toBe(true);
-    const flying = pulseOf(now(), { plane: "principal", id: "p", step: "Thinking", brief: true } as PlaneLive);
-    expect(flying.principal).toMatchObject({ shown: true, busy: true });
+    const at = (step: PlaneLive["step"]) => pulseOf(now(), { plane: "principal", id: "p", step, brief: true } as PlaneLive).principal;
+    expect(at({ kind: "thinking", since: "" })).toMatchObject({ shown: true, busy: true, step: "思考中" });
+    // A flight's step is the fact a worker's is (decision D148): said by the same words, never parsed.
+    expect(at({ kind: "tool", since: "", name: "start_task", summary: "" }).step).toBe("调用 start_task");
+    expect(at({ kind: "retrying", since: "", attempt: 2, maxAttempts: 3, delayMs: 4000, error: "overloaded" }).step).toBe("重试 2/3");
+    // One that ended is no flight.
+    expect(at({ kind: "idle" })).toMatchObject({ shown: false, busy: false, step: "" });
   });
 
   it("shows the Principal holding suspended or queued work, without calling it running", () => {

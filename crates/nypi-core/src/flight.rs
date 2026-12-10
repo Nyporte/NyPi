@@ -270,40 +270,34 @@ impl FlightTracker {
     }
 }
 
-/// What a plane is doing in a step, as the board's card says it: `Thinking`, `Writing`,
-/// `Reading <tool>`, or `Calling <tool>` (decision D88).
-pub fn step_of(change: &FlightChange) -> Option<String> {
-    Some(match change {
-        FlightChange::Reply { .. } => "Thinking".into(),
-        FlightChange::Delta { thinking: true, .. } => "Thinking".into(),
-        FlightChange::Delta { thinking: false, .. } => "Writing".into(),
-        FlightChange::Tool(tool) if tool.state == ToolState::Running && tool.output_tail.is_empty() => {
-            looking(&tool.name)
-        }
-        FlightChange::Tool(tool) if tool.state != ToolState::Running => "Thinking".into(),
-        FlightChange::Tool(_) => return None,
-    })
+/// What a flight is doing, as its last change says (decisions D88, D148): a fact the board
+/// puts on a plane's card, which the page words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlightStep {
+    Thinking,
+    Writing,
+    /// A tool call began, named with the argument that says what it does (`argument_summary`),
+    /// not yet scrubbed.
+    Tool {
+        name: String,
+        summary: String,
+    },
 }
 
-/// Tools that only look: a plane "reads" with them and "calls" the rest.
-const LOOKS: [&str; 13] = [
-    "read",
-    "grep",
-    "find",
-    "ls",
-    "vault_read",
-    "vault_search",
-    "vault_list",
-    "inspect_task",
-    "inspect_system",
-    "task_status",
-    "inspect_task_evidence",
-    "memory",
-    "web_fetch",
-];
-
-fn looking(name: &str) -> String {
-    if LOOKS.contains(&name) { format!("Reading {name}") } else { format!("Calling {name}") }
+/// The step a change puts its flight in; None for one that leaves it where it was (a running
+/// command printed more).
+pub fn step_of(change: &FlightChange) -> Option<FlightStep> {
+    Some(match change {
+        FlightChange::Reply { .. } => FlightStep::Thinking,
+        FlightChange::Delta { thinking: true, .. } => FlightStep::Thinking,
+        FlightChange::Delta { thinking: false, .. } => FlightStep::Writing,
+        FlightChange::Tool(tool) if tool.state == ToolState::Running && tool.output_tail.is_empty() => {
+            FlightStep::Tool { name: tool.name.clone(), summary: tool.summary.clone() }
+        }
+        // Its result goes back to the model, which thinks next.
+        FlightChange::Tool(tool) if tool.state != ToolState::Running => FlightStep::Thinking,
+        FlightChange::Tool(_) => return None,
+    })
 }
 
 /// The end of a command's output so far: its last `OUTPUT_TAIL_LINES` lines, within
@@ -410,7 +404,10 @@ mod tests {
         };
         let Some(FlightChange::Tool(begun)) = worker.observe(&call) else { panic!("a tool call") };
         assert_eq!((begun.summary.as_str(), begun.state), ("make…", ToolState::Running));
-        assert_eq!(step_of(&FlightChange::Tool(begun)), Some("Calling bash".into()));
+        assert_eq!(
+            step_of(&FlightChange::Tool(begun)),
+            Some(FlightStep::Tool { name: "bash".into(), summary: "make…".into() })
+        );
         let output: String = (1..=40).map(|n| format!("step {n}\n")).collect::<String>() + "50%\r100%\n";
         let Some(FlightChange::Tool(printed)) = worker.observe(&update(&output)) else { panic!("its output") };
         assert_eq!(printed.output_tail.lines().count(), OUTPUT_TAIL_LINES);

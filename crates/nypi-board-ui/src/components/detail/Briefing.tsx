@@ -1,11 +1,13 @@
 // An activation's Briefing Pack: what was looked up for it before its first model call.
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import type { BriefingItemView } from "@/api/types";
+import type { BriefingItemView, BriefingKind } from "@/api/types";
 import { wikiHref } from "@/lib/wikilinks";
+import { BRIEFING_KIND } from "@/lib/words";
 import { Reveal } from "./parts";
 
-const KIND_TONE: Record<string, string> = {
+/** The kinds that stand out; the rest are a plain tag. */
+const KIND_TONE: Partial<Record<BriefingKind, string>> = {
   plan: "tag-accent",
   memory: "tag-spark",
   asset: "tag-warn",
@@ -17,7 +19,7 @@ function Item({ item }: { item: BriefingItemView }) {
   return (
     <li className="rounded-md border bg-raised">
       <button type="button" className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-        <span className={`tag mt-px shrink-0 ${KIND_TONE[item.kind] ?? ""}`}>{item.kind}</span>
+        <span className={`tag mt-px shrink-0 ${KIND_TONE[item.kind] ?? ""}`}>{BRIEFING_KIND[item.kind]}</span>
         <span className="min-w-0 flex-1">
           <span className="block text-sm font-medium text-ink">{item.title}</span>
           {item.path && <span className="mt-0.5 block truncate font-mono text-2xs text-ink-3">{item.path}</span>}

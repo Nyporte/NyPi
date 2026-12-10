@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, VaultNote};
+use nypi_board_proto::{ActivityKind, ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, TaskStanding, VaultNote};
 use nypi_core::chat::TurnRecord;
 use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::AlertNote;
 use nypi_core::read_model::story::{capitalized, compact};
 use nypi_core::schedule::parse_time;
+use nypi_core::status::note_text;
 use nypi_vault::vault::NoteFile;
 use serde_json::Value;
 
@@ -65,19 +66,20 @@ pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>, alive: impl 
             let item = match task.standing(&alive) {
                 Standing::Recorded(TaskState::BlockedOnUser) => Some(InboxItem::Blocked {
                     task: task_ref,
-                    question: task.note.clone(),
+                    question: note_text(&task.note).to_string(),
                     since: task.heartbeat_at.clone(),
                 }),
                 Standing::Recorded(TaskState::Stalled) => Some(InboxItem::Stuck {
                     task: task_ref,
-                    state: "stalled".into(),
-                    note: task.note.clone(),
+                    state: TaskStanding::Stalled,
+                    note: note_text(&task.note).to_string(),
                     since: task.heartbeat_at.clone(),
                 }),
+                // Its state says what happened; the page has the words for it (decision D148).
                 Standing::Interrupted => Some(InboxItem::Stuck {
                     task: task_ref,
-                    state: "interrupted".into(),
-                    note: "Its process ended before the task did.".into(),
+                    state: TaskStanding::Interrupted,
+                    note: String::new(),
                     since: task.heartbeat_at.clone(),
                 }),
                 _ => None,
@@ -177,7 +179,7 @@ pub fn graph(
     let node = |task: &TaskRecord, depth: u32| TaskNode {
         id: task.id.0.clone(),
         goal: task.title(),
-        state: task.standing(&alive).label().to_string(),
+        state: standing(task.standing(&alive)),
         depth,
         place: match &task.remote {
             Some(remote) => format!("{} on {}", folder(std::path::Path::new(&remote.folder)), remote.device),
@@ -288,8 +290,11 @@ pub fn vault_note(note: NoteFile) -> VaultNote {
 pub struct ActivityFilter {
     pub text: Option<String>,
     pub origin: Option<String>,
-    pub state: Option<String>,
-    pub kind: Option<String>,
+    /// Rows of tasks that stand so; `Some(None)` when the address names no standing there is,
+    /// which no row has.
+    pub state: Option<Option<TaskStanding>>,
+    /// Rows of one kind; `Some(None)` likewise, for a kind there is not.
+    pub kind: Option<Option<ActivityKind>>,
 }
 
 impl ActivityFilter {
@@ -300,8 +305,8 @@ impl ActivityFilter {
             match key.as_str() {
                 "q" => filter.text = value.map(|v| v.to_lowercase()),
                 "origin" => filter.origin = value,
-                "state" => filter.state = value,
-                "kind" => filter.kind = value,
+                "state" => filter.state = value.map(|tag| nypi_board_proto::known_tag(&tag)),
+                "kind" => filter.kind = value.map(|tag| nypi_board_proto::known_tag(&tag)),
                 _ => {}
             }
         }
@@ -314,8 +319,8 @@ impl ActivityFilter {
             .as_ref()
             .is_none_or(|t| row.title.to_lowercase().contains(t) || row.detail.to_lowercase().contains(t));
         let origin = self.origin.as_ref().is_none_or(|o| row.origin.contains(o.as_str()));
-        let state = self.state.as_ref().is_none_or(|s| row.state.as_deref() == Some(s.as_str()));
-        let kind = self.kind.as_ref().is_none_or(|k| row.kind == *k);
+        let state = self.state.is_none_or(|state| state.is_some() && row.state == state);
+        let kind = self.kind.is_none_or(|kind| kind == Some(row.kind));
         text && origin && state && kind
     }
 }
@@ -333,11 +338,11 @@ pub fn activity(
     for task in tasks.values().filter(|t| t.heartbeat_at.as_str() >= oldest) {
         rows.push(ActivityRow {
             at: task.heartbeat_at.clone(),
-            kind: "task".into(),
+            kind: ActivityKind::Task,
             title: task.goal.clone(),
-            detail: task.note.clone(),
+            detail: note_text(&task.note).to_string(),
             task: Some(TaskRef { id: task.id.0.clone(), goal: task.title() }),
-            state: Some(task_state(task, &alive)),
+            state: Some(standing(task.standing(&alive))),
             agent: task.owner.clone(),
             origin: task.origin.clone(),
         });
@@ -351,9 +356,9 @@ pub fn activity(
         let task = named
             .or_else(|| record["cause"].as_str().and_then(|cause| by_pulse.get(cause).copied()))
             .map(|t| TaskRef { id: t.id.0.clone(), goal: t.title() });
-        let row = |kind: &str, title: String, detail: String, origin: &str| ActivityRow {
+        let row = |kind: ActivityKind, title: String, detail: String, origin: &str| ActivityRow {
             at: at.clone(),
-            kind: kind.into(),
+            kind,
             title,
             detail,
             task: task.clone(),
@@ -363,7 +368,7 @@ pub fn activity(
         };
         let payload = &record["payload"];
         if let Some((level, message, _)) = alert(record) {
-            rows.push(row("alert", format!("{} alert", capitalized(&level)), message.to_string(), ""));
+            rows.push(row(ActivityKind::Alert, format!("{} alert", capitalized(&level)), message.to_string(), ""));
             continue;
         }
         match record["source"].as_str().unwrap_or_default() {
@@ -375,12 +380,17 @@ pub fn activity(
                     request["summary"].as_str().unwrap_or_default(),
                     request["reason"].as_str().unwrap_or_default()
                 );
-                rows.push(row("approval", title, detail, ""));
+                rows.push(row(ActivityKind::Approval, title, detail, ""));
             }
             "approval" if payload["decision"].is_object() => {
                 let decision = &payload["decision"];
                 let title = if decision["approved"] == true { "Approved" } else { "Denied" };
-                rows.push(row("approval", title.into(), decision["note"].as_str().unwrap_or_default().into(), ""));
+                rows.push(row(
+                    ActivityKind::Approval,
+                    title.into(),
+                    decision["note"].as_str().unwrap_or_default().into(),
+                    "",
+                ));
             }
             "board" => {
                 let title = if payload["stop"] == true {
@@ -392,15 +402,25 @@ pub fn activity(
                     format!("You {} from the board", if approved { "approved" } else { "denied" })
                 };
                 let detail = payload["steer"].as_str().or(payload["reason"].as_str()).unwrap_or_default();
-                rows.push(row("board", title, detail.into(), "board"));
+                rows.push(row(ActivityKind::Board, title, detail.into(), "board"));
             }
             "reflection" if payload["reflection"].is_object() => {
-                rows.push(row("reflection", "Reflected on a task".into(), compact(&payload["reflection"]), ""));
+                rows.push(row(
+                    ActivityKind::Reflection,
+                    "Reflected on a task".into(),
+                    compact(&payload["reflection"]),
+                    "",
+                ));
             }
             "pulse" if pulse_kind(record) == "triggered" => {
                 let inner = &payload["payload"];
                 let title = format!("Schedule {} fired", inner["schedule"].as_str().unwrap_or_default());
-                rows.push(row("trigger", title, inner["text"].as_str().unwrap_or_default().into(), "schedule"));
+                rows.push(row(
+                    ActivityKind::Trigger,
+                    title,
+                    inner["text"].as_str().unwrap_or_default().into(),
+                    "schedule",
+                ));
             }
             _ => {}
         }
@@ -411,9 +431,19 @@ pub fn activity(
     rows
 }
 
-/// How a task stands now, as every view of the board says it (`TaskRecord::standing`).
-fn task_state(task: &TaskRecord, alive: impl Fn(u32) -> bool) -> String {
-    task.standing(alive).label().into()
+/// How a task stands (`TaskRecord::standing`), as every view of the board says it on the wire.
+pub(super) fn standing(standing: Standing) -> TaskStanding {
+    match standing {
+        Standing::Running | Standing::Recorded(TaskState::Running) => TaskStanding::Running,
+        Standing::Interrupted => TaskStanding::Interrupted,
+        Standing::Recorded(TaskState::Planned) => TaskStanding::Planned,
+        Standing::Recorded(TaskState::BlockedOnUser) => TaskStanding::Blocked,
+        Standing::Recorded(TaskState::Waiting) => TaskStanding::Waiting,
+        Standing::Recorded(TaskState::Stalled) => TaskStanding::Stalled,
+        Standing::Recorded(TaskState::Done) => TaskStanding::Done,
+        Standing::Recorded(TaskState::Failed) => TaskStanding::Failed,
+        Standing::Recorded(TaskState::Cancelled) => TaskStanding::Cancelled,
+    }
 }
 
 #[cfg(test)]

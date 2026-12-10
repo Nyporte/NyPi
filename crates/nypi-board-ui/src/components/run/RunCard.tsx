@@ -7,7 +7,8 @@ import { Link } from "react-router-dom";
 import { act } from "@/api/client";
 import type { PlaneLive, Process, ToolLive } from "@/api/types";
 import { cost, duration, fill, shortModel, tokens } from "@/lib/format";
-import { stepSince, stepWords } from "@/lib/derive";
+import { stepSince } from "@/lib/derive";
+import { stepWords } from "@/lib/words";
 import { isComposing } from "@/lib/keys";
 import { useNowTick } from "@/lib/useApi";
 import { Reveal } from "../detail/parts";
@@ -154,7 +155,7 @@ function RunCardView({ process, flight, large }: RunCardProps) {
           <Activity
             large={large}
             output={current?.outputTail || undefined}
-            writing={flight && !flight.thinkingNow && flight.step === "Writing" ? flight.tail : undefined}
+            writing={flight && !flight.thinkingNow && flight.step.kind === "writing" ? flight.tail : undefined}
             thinking={flight?.thinkingNow ? flight.thinking : undefined}
           />
         )}

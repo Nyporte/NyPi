@@ -4,7 +4,8 @@ import { ArrowDown, ArrowUp, Wrench } from "lucide-react";
 import { useState } from "react";
 import type { Telemetry, ToolMetrics } from "@/api/types";
 import { duration } from "@/lib/format";
-import { Empty, PLANE_NAME, PlaneDot } from "@/components/ui";
+import { PLANE } from "@/lib/words";
+import { Empty, PlaneDot } from "@/components/ui";
 
 type Key = "name" | "calls" | "errorPct" | "timeoutPct" | "p50Ms" | "p95Ms" | "maxMs";
 
@@ -60,7 +61,7 @@ export function ToolHealth({ t }: { t: Telemetry }) {
             <tr key={r.name} className="row-hover">
               <td className="py-2.5 pl-5 pr-3 font-mono text-xs font-medium text-ink">{r.name}</td>
               <td className="px-3 py-2.5">
-                <span className="flex gap-1" title={r.planes.map((p) => PLANE_NAME[p] ?? p).join("、")}>
+                <span className="flex gap-1" title={r.planes.map((p) => PLANE[p]).join("、")}>
                   {r.planes.map((p) => (
                     <PlaneDot key={p} plane={p} />
                   ))}

@@ -2,17 +2,21 @@
 //! prompt say now, who runs the Principal (decision D137), the Global Duty Review's one switch
 //! (decision D145), and the actions that change them. A choice is written into `settings.json`
 //! and a prompt into `~/.nypi/prompt/<name>.md`; the hub's planes read both again at the start of
-//! their next turn, planning step, or task (`LiveSettings`, `PromptBook`), so nothing needs a
+//! their next turn, activation, or task (`LiveSettings`, `PromptBook`), so nothing needs a
 //! restart. The board writes these as the user: it is the user's interface, and nothing the agent
 //! can call reaches either file (`Protected`).
+//!
+//! A model's card goes out as facts (decision D148): which slot it is, the slot whose model runs
+//! without one, and what a choice first applies to. The page has the words for each; nothing
+//! here writes a title or a description for it.
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    ActionResult, GlobalReviewSetting, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, ReviewStanding,
-    RunnerChoice, SettingsView,
+    ActionResult, AppliesFrom, GlobalReviewSetting, ModelChoice, ModelSetting, ModelSlot, PrincipalSetting,
+    PromptSetting, ReviewStanding, RunnerChoice, RunnerProblem, SettingsView,
 };
 use nypi_core::config::{Paths, Settings, TaskSettings, WorkerRunner};
-use nypi_core::live_settings::{MODEL_SLOTS, value_at};
+use nypi_core::live_settings::{self, MODEL_SLOTS, SlotId, value_at};
 use nypi_core::prompt_book::{PROMPTS, PromptBook};
 
 use super::failure::ReadError;
@@ -38,6 +42,37 @@ pub fn load(paths: &Paths) -> Result<Settings, ReadError> {
         .map_err(|_| ReadError::Failed("settings.json holds a value NyPi cannot read as a setting".into()))
 }
 
+/// A slot, on the wire.
+fn slot(id: SlotId) -> ModelSlot {
+    match id {
+        SlotId::Chat => ModelSlot::Chat,
+        SlotId::Lookup => ModelSlot::Lookup,
+        SlotId::Principal => ModelSlot::Principal,
+        SlotId::Work => ModelSlot::Work,
+        SlotId::Reflection => ModelSlot::Reflection,
+        SlotId::Portrait => ModelSlot::Portrait,
+        SlotId::Idle => ModelSlot::Idle,
+        SlotId::Observer => ModelSlot::Observer,
+        SlotId::Guardian => ModelSlot::Guardian,
+    }
+}
+
+/// What a model chosen for `id` now first runs, as the settings stand.
+fn applies_from(id: SlotId, settings: &Settings) -> AppliesFrom {
+    match id.applies_from() {
+        live_settings::AppliesFrom::Turn => AppliesFrom::Turn,
+        live_settings::AppliesFrom::Lookup => AppliesFrom::Lookup,
+        // While a coding agent runs the Principal, this model only stands in when that fails.
+        live_settings::AppliesFrom::Activation if settings.principal.runner_for(&settings.tasks).is_some() => {
+            AppliesFrom::Takeover
+        }
+        live_settings::AppliesFrom::Activation => AppliesFrom::Activation,
+        live_settings::AppliesFrom::Task => AppliesFrom::Task,
+        live_settings::AppliesFrom::Request => AppliesFrom::Request,
+        live_settings::AppliesFrom::Pass => AppliesFrom::Pass,
+    }
+}
+
 fn registry(paths: &Paths) -> nypi_ai::models::ModelRegistry {
     nypi_ai::models::ModelRegistry::load(&paths.models()).unwrap_or_else(|_| nypi_ai::models::ModelRegistry::builtin())
 }
@@ -51,14 +86,14 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
     let text = |key: &str| value_at(&value, key).as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     let models = MODEL_SLOTS
         .iter()
-        .map(|slot| ModelSetting {
-            key: slot.key.into(),
-            title: slot.title.into(),
-            about: slot.about.into(),
-            model: text(slot.key),
-            fallback: slot.fallback.map(str::to_string),
-            thinking_key: slot.thinking.map(str::to_string),
-            thinking: slot.thinking.and_then(text),
+        .map(|known| ModelSetting {
+            slot: slot(known.id),
+            key: known.key.into(),
+            model: text(known.key),
+            fallback: known.id.falls_back_to().map(slot),
+            applies_from: applies_from(known.id, &settings),
+            thinking_key: known.thinking.map(str::to_string),
+            thinking: known.thinking.and_then(text),
         })
         .collect();
     let auth = nypi_ai::auth::AuthSnapshot::read(&paths.auth());
@@ -80,7 +115,6 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
         .iter()
         .map(|prompt| PromptSetting {
             name: prompt.name.into(),
-            title: prompt.title.into(),
             reads: prompt.reads.into(),
             text: book.text(prompt),
             builtin: prompt.builtin_text().into(),
@@ -130,11 +164,20 @@ pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> 
 }
 
 /// Why the settings do not let the coding agent `name` run; None when they do.
-fn agent_problem(tasks: &TaskSettings, name: &str) -> Option<String> {
+fn agent_problem(tasks: &TaskSettings, name: &str) -> Option<RunnerProblem> {
     match tasks.acp_agent(name) {
-        None => Some(format!("No coding agent named {name} is set up (tasks.acpAgents).")),
-        Some(profile) if !profile.enabled => Some(format!("The coding agent {name} is turned off.")),
+        None => Some(RunnerProblem::NotSetUp),
+        Some(profile) if !profile.enabled => Some(RunnerProblem::Off),
         Some(_) => None,
+    }
+}
+
+/// A problem in the board's own English, for an action's answer and the System map; the Settings
+/// page has its own words for the fact (decision D148).
+pub fn problem_words(problem: RunnerProblem, agent: &str) -> String {
+    match problem {
+        RunnerProblem::NotSetUp => format!("No coding agent named {agent} is set up (tasks.acpAgents)."),
+        RunnerProblem::Off => format!("The coding agent {agent} is turned off."),
     }
 }
 
@@ -218,19 +261,10 @@ pub fn set_model(paths: &Paths, key: &str, model: Option<&str>) -> ActionResult 
         ),
         Some(reference) => match registry(paths).find(reference) {
             None => refused(format!("NyPi does not know the model {reference}.")),
+            // When it applies is the card's `applies_from`, which the page words.
             Some(found) => {
                 let reference = found.reference();
-                let when = match key {
-                    "chat.model" => "from the next turn",
-                    "principal.model"
-                        if load(paths).is_ok_and(|now| now.principal.runner_for(&now.tasks).is_some()) =>
-                    {
-                        "when NyPi's own loop takes over from the coding agent"
-                    }
-                    "principal.model" => "from the next planning step",
-                    _ => "from the next task",
-                };
-                save(paths, key, serde_json::json!(reference), &format!("{} uses {reference} {when}.", slot.title))
+                save(paths, key, serde_json::json!(reference), &format!("{} uses {reference}.", slot.title))
             }
         },
     }
@@ -256,7 +290,10 @@ pub fn set_principal_runner(paths: &Paths, runner: &str) -> ActionResult {
     let runner = runner.trim();
     let choice = principal(&settings).choices.into_iter().find(|choice| choice.runner == runner);
     let problem = match &choice {
-        Some(choice) => choice.agent.as_deref().and_then(|agent| agent_problem(&settings.tasks, agent)),
+        Some(choice) => choice
+            .agent
+            .as_deref()
+            .and_then(|agent| agent_problem(&settings.tasks, agent).map(|problem| problem_words(problem, agent))),
         None => Some(format!("There is no runner {runner:?} for the Principal.")),
     };
     if let Some(problem) = problem {
@@ -359,6 +396,33 @@ mod tests {
         assert!(view.levels.contains(&"high".to_string()));
         let chat = view.models.iter().find(|slot| slot.key == "chat.model").unwrap();
         assert_eq!((chat.model.as_deref(), chat.thinking.as_deref()), (None, Some("off")));
+        // Each card's facts, which the page has the words for (decision D148): which part it is,
+        // whose model runs when it has none of its own, and what a model chosen now first runs. A
+        // new home's Principal runs on a coding agent, so its model only stands in.
+        let facts: Vec<_> = view.models.iter().map(|slot| (slot.slot, slot.fallback, slot.applies_from)).collect();
+        assert_eq!(
+            facts,
+            [
+                (ModelSlot::Chat, None, AppliesFrom::Turn),
+                (ModelSlot::Lookup, Some(ModelSlot::Chat), AppliesFrom::Lookup),
+                (ModelSlot::Principal, Some(ModelSlot::Work), AppliesFrom::Takeover),
+                (ModelSlot::Work, None, AppliesFrom::Task),
+                (ModelSlot::Reflection, Some(ModelSlot::Work), AppliesFrom::Task),
+                (ModelSlot::Portrait, Some(ModelSlot::Work), AppliesFrom::Pass),
+                (ModelSlot::Idle, Some(ModelSlot::Work), AppliesFrom::Pass),
+                (ModelSlot::Observer, Some(ModelSlot::Work), AppliesFrom::Pass),
+                (ModelSlot::Guardian, Some(ModelSlot::Principal), AppliesFrom::Request),
+            ]
+        );
+        // The same parts as the settings keep them, and a fallback only where core names one.
+        for (card, known) in view.models.iter().zip(MODEL_SLOTS) {
+            assert_eq!((card.key.as_str(), card.fallback.is_some()), (known.key, known.fallback.is_some()));
+        }
+        // No words for the page to show come with a card or a prompt: only what they are.
+        let wire = serde_json::to_value(&view).unwrap();
+        for field in ["title", "about"] {
+            assert!(wire["models"][0].get(field).is_none() && wire["prompts"][0].get(field).is_none(), "{field}");
+        }
     }
 
     #[test]
@@ -443,11 +507,15 @@ mod tests {
         assert_eq!(file["principal"]["thinking"], "low", "the rest of the section is kept");
         assert_eq!(file["principal"]["fallbackToNative"], false);
 
-        // The Planning model's answer says what it is for.
-        let known = registry(&paths).all()[0].reference();
-        assert!(set_model(&paths, "principal.model", Some(&known)).message.contains("takes over"));
+        // The Principal's card says what a model chosen now first runs: under a coding agent only
+        // what NyPi's own loop takes over, and in NyPi's own loop the next activation.
+        let applies = || {
+            let view = view(&paths).unwrap();
+            view.models.iter().find(|slot| slot.key == "principal.model").unwrap().applies_from
+        };
+        assert_eq!(applies(), AppliesFrom::Takeover);
         assert!(set_principal_runner(&paths, "native").ok);
-        assert!(set_model(&paths, "principal.model", Some(&known)).message.contains("next planning step"));
+        assert_eq!(applies(), AppliesFrom::Activation);
     }
 
     /// A runner written by hand that names nobody is shown as it is, with what is wrong.
@@ -457,13 +525,18 @@ mod tests {
         std::fs::write(paths.settings(), r#"{ "principal": { "runner": "ghost" } }"#).unwrap();
         let now = view(&paths).unwrap().principal;
         assert_eq!((now.runner.as_str(), now.agent.as_deref()), ("ghost", Some("ghost")));
-        assert!(now.problem.unwrap().contains("ghost"));
+        assert_eq!(now.problem, Some(RunnerProblem::NotSetUp));
         assert_eq!(now.choices.last().map(|choice| (choice.runner.as_str(), choice.available)), Some(("ghost", false)));
         assert!(!set_principal_runner(&paths, "ghost").ok);
         // `auto` that leads to nobody is refused as that agent is.
         std::fs::write(paths.settings(), r#"{ "tasks": { "defaultRunner": "ghost" } }"#).unwrap();
         assert!(!set_principal_runner(&paths, "auto").ok);
         assert!(set_principal_runner(&paths, "agy").ok);
+        // One that is set up and turned off is that fact, which the page words.
+        let asleep =
+            r#"{ "principal": { "runner": "asleep" }, "tasks": { "acpAgents": { "asleep": { "enabled": false } } } }"#;
+        std::fs::write(paths.settings(), asleep).unwrap();
+        assert_eq!(view(&paths).unwrap().principal.problem, Some(RunnerProblem::Off));
         // A model named by nothing is none.
         let empty = r#"{ "defaultModel": "a/work", "principal": { "model": " ", "acpModel": "" } }"#;
         std::fs::write(paths.settings(), empty).unwrap();

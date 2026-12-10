@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{EdgeKind, Fact, InboxItem, NodeState, Process, Step, TopoEdge, TopoGroup, TopoNode, Topology};
+use nypi_board_proto::{
+    ActivationKind, EdgeKind, Fact, InboxItem, NodeState, Process, Step, TopoEdge, TopoGroup, TopoNode, Topology,
+};
 use nypi_core::config::Settings;
 use nypi_core::ledger::{self, Ledger, Standing};
 use nypi_core::outbox::Outbox;
@@ -576,7 +578,7 @@ fn principal_runner(runs: &nypi_board_proto::PrincipalSetting) -> (NodeState, St
     };
     let mut facts = vec![fact("Runs on", format!("{agent} (principal.runner {})", runs.runner))];
     facts.extend(runs.agent_model.iter().map(|model| fact("Its model", model)));
-    facts.extend(runs.problem.iter().map(|problem| fact("Problem", problem)));
+    facts.extend(runs.problem.iter().map(|problem| fact("Problem", super::settings::problem_words(*problem, agent))));
     let fails = if runs.fallback_to_native {
         format!("NyPi's own loop takes over on {own}")
     } else {
@@ -709,7 +711,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
         "dmn" => {
             let facts = vec![fact("Reviews today", input.dmn_passes_today)];
             // The Principal's own (a `P2` activation), or one run by hand where no Principal is.
-            let reviewing = input.principal.active.as_ref().is_some_and(|active| active.kind == "idle")
+            let reviewing = input.principal.active.as_ref().is_some_and(|active| active.kind == ActivationKind::Idle)
                 || of(&|p| p.front_end == "dmn").iter().any(|p| busy(p));
             let today = format!("{} today", plural(input.dmn_passes_today, "review", "reviews"));
             if reviewing {
@@ -772,7 +774,7 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                 match &card.active {
                     Some(active) => {
                         let topic: String = active.topic.chars().take(60).collect();
-                        let status = format!("{}: {topic}", active.priority);
+                        let status = format!("{}: {topic}", super::brain::label(&active.priority));
                         (NodeState::Active, status, facts, Some(format!("/activation/{}", active.id)))
                     }
                     None => (state, format!("idle; {on}"), facts, Some("/principal".into())),

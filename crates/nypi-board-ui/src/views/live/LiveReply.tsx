@@ -8,6 +8,7 @@ import { useState } from "react";
 import type { OriginKind, PlaneLive, ToolLive } from "@/api/types";
 import { toolTally } from "@/lib/flight";
 import { duration, plural } from "@/lib/format";
+import { stepWords } from "@/lib/words";
 import { StreamingMarkdown } from "@/components/Markdown";
 import { Reveal } from "@/components/detail/parts";
 import { Spinner } from "@/components/ui";
@@ -23,13 +24,14 @@ function kindOf(kind: OriginKind): "reply" | "lookup" | "update" {
 
 export function LiveReply({ live }: { live: PlaneLive }) {
   const [open, setOpen] = useState(false);
-  const done = live.step === "Done";
+  // A reply that ended and waits for its turn stands as it was, with no step to say.
+  const done = live.step.kind === "idle";
   const writing = live.text.length > 0;
   // What it writes (and what it shows of its steps) is new output: a reader at the bottom stays there.
   useFollowOutput([live.text, live.step, live.thinking, live.thinkingNow, live.tools]);
   const kind = kindOf(live.originKind);
-  // The board names a step in English (`live.step`); the two of chat's own read in the page's words.
-  const state = done ? "" : writing && !live.thinkingNow ? "撰写中" : live.step === "Thinking" || live.thinkingNow ? "思考中" : live.step;
+  // What it has written tells more than its last step does: text on the page is being written.
+  const state = done ? "" : writing && !live.thinkingNow ? "撰写中" : live.thinkingNow ? "思考中" : stepWords(live.step);
   return (
     <div className={clsx(kind === "lookup" && "-mt-4")}>
       <div className="mb-1.5 flex items-center gap-2 text-xs">

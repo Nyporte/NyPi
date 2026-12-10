@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nypi_board_proto::TraceSummary;
+use nypi_board_proto::{Plane, TraceSummary};
 use nypi_core::config::Paths;
 use tokio::sync::{Notify, broadcast};
 
@@ -93,8 +93,8 @@ fn moved(change: &Change, ids: &mut HashSet<String>) -> bool {
             !named.is_empty()
         }
         // Chat's turn for the user is a trace of its own while in flight (`traces::live_traces`).
-        Change::Plane(live) => live.plane == "chat",
-        Change::Flight(FlightChange::End { plane, .. }) => plane == "chat",
+        Change::Plane(live) => live.plane == Plane::Chat,
+        Change::Flight(FlightChange::End { plane, .. }) => *plane == Plane::Chat,
         _ => false,
     }
 }
@@ -264,16 +264,12 @@ fn changed(
 
 #[cfg(test)]
 mod tests {
+    use nypi_board_proto::TraceStatus;
+
     use super::*;
 
-    fn trace(id: &str, started: &str, duration_ms: u64, status: &str) -> TraceSummary {
-        TraceSummary {
-            id: id.into(),
-            started_at: started.into(),
-            duration_ms,
-            status: status.into(),
-            ..Default::default()
-        }
+    fn trace(id: &str, started: &str, duration_ms: u64, status: TraceStatus) -> TraceSummary {
+        TraceSummary { id: id.into(), started_at: started.into(), duration_ms, status, ..Default::default() }
     }
 
     /// Decision D127: a read of the traces a hint named changes only those; the rest are kept as
@@ -281,10 +277,10 @@ mod tests {
     #[test]
     fn a_read_of_a_few_traces_changes_only_those() {
         let mut known = HashMap::new();
-        let one = trace("c-1", "2026-11-30T11:00:00Z", 5_000, "running");
-        let two = trace("c-2", "2026-11-30T11:05:00Z", 5_000, "ok");
+        let one = trace("c-1", "2026-11-30T11:00:00Z", 5_000, TraceStatus::Running);
+        let two = trace("c-2", "2026-11-30T11:05:00Z", 5_000, TraceStatus::Ok);
         diff(&mut known, vec![one.clone(), two.clone()], 0);
-        let done = trace("c-1", "2026-11-30T11:00:00Z", 9_000, "ok");
+        let done = trace("c-1", "2026-11-30T11:00:00Z", 9_000, TraceStatus::Ok);
         let update = changed(&mut known, vec![done.clone(), two.clone()], &HashSet::new());
         assert_eq!(update, TraceUpdate { traces: vec![done], removed: Vec::new() });
         assert_eq!(known.len(), 2, "the trace not read again is kept");
@@ -297,8 +293,8 @@ mod tests {
     #[test]
     fn a_turn_in_flight_that_went_without_a_record_is_removed() {
         let mut known = HashMap::new();
-        let flying = trace("tr-9", "2026-11-30T11:00:00Z", 2_000, "running");
-        let other = trace("c-2", "2026-11-30T11:05:00Z", 5_000, "ok");
+        let flying = trace("tr-9", "2026-11-30T11:00:00Z", 2_000, TraceStatus::Running);
+        let other = trace("c-2", "2026-11-30T11:05:00Z", 5_000, TraceStatus::Ok);
         diff(&mut known, vec![flying.clone(), other.clone()], 0);
         let gone: HashSet<String> = ["tr-9".to_string()].into();
         let update = changed(&mut known, Vec::new(), &gone);
@@ -306,7 +302,7 @@ mod tests {
         assert!(!known.contains_key("tr-9") && known.contains_key("c-2"));
 
         diff(&mut known, vec![flying, other], 0);
-        let settled = trace("tr-9", "2026-11-30T11:00:00Z", 4_000, "ok");
+        let settled = trace("tr-9", "2026-11-30T11:00:00Z", 4_000, TraceStatus::Ok);
         let update = changed(&mut known, vec![settled.clone()], &gone);
         assert_eq!(update, TraceUpdate { traces: vec![settled], removed: Vec::new() });
     }
@@ -315,8 +311,8 @@ mod tests {
     fn only_what_changed_is_sent_and_only_what_ended_recently_is_removed() {
         let cutoff = super::super::traces::ms_of("2026-11-30T10:00:00Z").unwrap();
         let mut known = HashMap::new();
-        let old = trace("tr-old", "2026-11-30T09:00:00Z", 60_000, "ok");
-        let live = trace("live-c1", "2026-11-30T11:00:00Z", 5_000, "running");
+        let old = trace("tr-old", "2026-11-30T09:00:00Z", 60_000, TraceStatus::Ok);
+        let live = trace("live-c1", "2026-11-30T11:00:00Z", 5_000, TraceStatus::Running);
         let first = diff(&mut known, vec![old.clone(), live.clone()], cutoff);
         assert_eq!(first.traces.len(), 2, "a first read against nothing is all new");
 
@@ -324,7 +320,7 @@ mod tests {
         assert_eq!(same, TraceUpdate::default(), "nothing changed, nothing sent");
 
         // The turn in flight became its record; the old trace left the window.
-        let done = trace("tr-1", "2026-11-30T11:00:00Z", 9_000, "ok");
+        let done = trace("tr-1", "2026-11-30T11:00:00Z", 9_000, TraceStatus::Ok);
         let next = diff(&mut known, vec![done.clone()], cutoff);
         assert_eq!(next.traces, vec![done]);
         assert_eq!(next.removed, vec!["live-c1".to_string()], "the old one only grew old");

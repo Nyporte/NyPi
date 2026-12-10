@@ -3,6 +3,12 @@
 //! NyPi.app are held to them by the contract test (`contract.rs`, decision D123), which renders the
 //! page's TypeScript from them and checks the golden fixture all three read. Times are RFC 3339
 //! strings.
+//!
+//! The wire carries facts, and the page carries the words for them (decision D148): a state, a
+//! kind, or an origin with a closed set of values is an enum here, which the page reads as a
+//! union and words in one table that must name every member. An enum whose values are read back
+//! from logs written long ago ends in a catch-all (`#[serde(other)]`), so a tag no version knows
+//! is still read (`read_tag`).
 
 use serde::{Deserialize, Serialize};
 
@@ -48,8 +54,7 @@ pub struct Now {
 pub struct TaskNode {
     pub id: String,
     pub goal: String,
-    /// `running`, `waiting`, `blocked`, `done`, ...
-    pub state: String,
+    pub state: TaskStanding,
     /// How deep under the task it works for: 0 for a task of its own.
     pub depth: u32,
     /// Where it works: a folder's name, and the device when it is another.
@@ -107,6 +112,57 @@ pub struct HarnessBadge {
     pub available: bool,
 }
 
+/// How a task stands now (`TaskRecord::standing` in nypi-core): what its ledger says, or that the
+/// process that ran it is gone.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskStanding {
+    #[default]
+    Planned,
+    Running,
+    /// On other tasks, a schedule, or an approval.
+    Waiting,
+    /// On something only the user can do.
+    Blocked,
+    Done,
+    Failed,
+    Cancelled,
+    /// It wrote nothing for too long.
+    Stalled,
+    /// Its ledger says it runs, and the process that ran it is gone.
+    Interrupted,
+}
+
+/// How one run of a task ended, as its record says. A task runs again when it is sent back or
+/// goes on, so this is the run's end, not the task's standing.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunEnd {
+    Done,
+    Blocked,
+    Failed,
+    /// It stopped with more to do, and goes on in another run.
+    Continuing,
+    /// A status this version does not know.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Read a tag as a log keeps it or a URL names it (`taskSettled`, `P2 Idle`) into its wire enum.
+/// One the enum does not know is its catch-all where it has one (`#[serde(other)]`), and its
+/// default otherwise.
+pub fn read_tag<'a, T: Deserialize<'a> + Default>(tag: &'a str) -> T {
+    known_tag(tag).unwrap_or_default()
+}
+
+/// The same, for an enum with no catch-all: None for a tag it does not know.
+pub fn known_tag<'a, T: Deserialize<'a>>(tag: &'a str) -> Option<T> {
+    T::deserialize(serde::de::value::BorrowedStrDeserializer::<serde::de::value::Error>::new(tag)).ok()
+}
+
 /// A note of the vault, as `/api/vault` lists it.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -152,7 +208,8 @@ pub struct Process {
     pub dropped: u64,
 }
 
-/// What a process is doing at this moment.
+/// What a process is doing at this moment, and what a flight is (`PlaneLive::step`): one set of
+/// steps for a worker's card, chat's turn, and the Principal's activation (decision D148).
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -166,10 +223,9 @@ pub enum Step {
     Thinking {
         since: String,
     },
-    /// The end of the reply so far (only while someone watches; else empty).
+    /// Writing its reply; the words are its flight's (`PlaneLive::text`, `tail`).
     Writing {
         since: String,
-        tail: String,
     },
     Tool {
         since: String,
@@ -201,9 +257,11 @@ pub enum Step {
 pub struct TaskDetail {
     pub id: String,
     pub goal: String,
+    /// What it was asked, without a coding agent's standing first paragraph.
     pub prompt: String,
-    /// done, blocked, failed, continuing, running, stalled, cancelled, planned.
-    pub state: String,
+    pub state: TaskStanding,
+    /// What its last state came with, without the `Blocked:`, `Done:`, or `Failed:` it began with:
+    /// `state` says that.
     pub note: String,
     pub origin: String,
     pub created: String,
@@ -296,9 +354,9 @@ pub enum StoryStep {
     /// Something the harness did or saw: a retry, a compaction, an approval, a steering message.
     Note { at: String, tone: Tone, title: String, detail: String },
     /// Work handed to a specialist, as a child task.
-    Child { at: String, task: TaskRef, state: String },
+    Child { at: String, task: TaskRef, state: TaskStanding },
     /// How the run ended.
-    Ended { at: String, status: String, text: String, answer: String },
+    Ended { at: String, status: RunEnd, text: String, answer: String },
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -318,14 +376,32 @@ pub enum Tone {
 #[serde(rename_all = "camelCase")]
 pub struct ActivityRow {
     pub at: String,
-    /// task, alert, approval, trigger, reflection, dmn.
-    pub kind: String,
+    pub kind: ActivityKind,
     pub title: String,
     pub detail: String,
     pub task: Option<TaskRef>,
-    pub state: Option<String>,
+    /// How the row's task stands, for a row that is of one.
+    pub state: Option<TaskStanding>,
     pub agent: String,
     pub origin: String,
+}
+
+/// What a row of the activity list is of.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityKind {
+    /// A task, as it stands.
+    Task,
+    Alert,
+    /// An approval asked for, or answered.
+    Approval,
+    /// A schedule fired.
+    Trigger,
+    /// The look back on a finished task.
+    Reflection,
+    /// Something the user did on the board.
+    Board,
 }
 
 /// The whole program as a map (decision D65): every module, how they connect, and what each
@@ -580,7 +656,7 @@ pub enum LiveEvent {
     },
     /// A piece of reasoning (`thinking`) or reply it just wrote, scrubbed (decision D101).
     PlaneDelta {
-        plane: String,
+        plane: Plane,
         id: String,
         seq: u64,
         thinking: bool,
@@ -588,14 +664,14 @@ pub enum LiveEvent {
     },
     /// A tool call it began or finished.
     PlaneTool {
-        plane: String,
+        plane: Plane,
         id: String,
         seq: u64,
         tool: ToolLive,
     },
     /// It ended; `cancelled` when it was stopped and what it wrote is not its reply.
     PlaneEnd {
-        plane: String,
+        plane: Plane,
         id: String,
         cancelled: bool,
     },
@@ -615,11 +691,13 @@ pub enum LiveEvent {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn changed_traces_go_out_as_the_page_reads_them() {
-        let summary = TraceSummary { id: "tr-1".into(), status: "running".into(), ..Default::default() };
+        let summary = TraceSummary { id: "tr-1".into(), status: TraceStatus::Running, ..Default::default() };
         let event = LiveEvent::Traces { traces: vec![summary], removed: vec!["live-c1".into()], resync: false };
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["event"], "traces");
@@ -667,6 +745,77 @@ mod tests {
         assert_eq!(tool.output_tail, "");
         let turn: ChatTurn = serde_json::from_str(r#"{"turnId":"t","tokens":9}"#).unwrap();
         assert_eq!((turn.tokens, turn.trace_id, turn.duration_ms), (9, None, 0));
+    }
+
+    /// Decision D148: a tag kept in a log from before a variant had it, or written by a version
+    /// after this one, reads as the catch-all and never fails the record it is in; a set the
+    /// board works out itself has no catch-all, and a tag it has not names nothing.
+    #[test]
+    fn a_tag_no_variant_has_reads_as_the_catch_all() {
+        assert_eq!(read_tag::<ActivationPriority>("P2 Idle"), ActivationPriority::P2);
+        assert_eq!(read_tag::<ActivationPriority>("P9 Later"), ActivationPriority::Other);
+        assert_eq!(read_tag::<ActivationKind>("idle"), ActivationKind::Idle);
+        assert_eq!(read_tag::<ActivationKind>("taskDelivered"), ActivationKind::Other);
+        assert_eq!(read_tag::<ActivationState>("stopped"), ActivationState::Stopped);
+        assert_eq!(read_tag::<ActivationState>("created"), ActivationState::Other);
+        assert_eq!(read_tag::<TurnOrigin>("chatLookup"), TurnOrigin::ChatLookup);
+        assert_eq!(read_tag::<TurnOrigin>(""), TurnOrigin::Other);
+        assert_eq!(read_tag::<RunEnd>("continuing"), RunEnd::Continuing);
+        assert_eq!(read_tag::<RunEnd>(""), RunEnd::Other);
+        // In a whole record too, and what was caught goes out under one tag.
+        let row: ActivationRow =
+            serde_json::from_str(r#"{"id":"a-1","priority":"P1 Event","kind":"taskDelivered","state":"created"}"#)
+                .unwrap();
+        assert_eq!(
+            (row.priority, row.kind, row.state),
+            (ActivationPriority::P1, ActivationKind::Other, ActivationState::Other)
+        );
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            (&wire["priority"], &wire["kind"], &wire["state"]),
+            (&json!("P1 Event"), &json!("other"), &json!("other"))
+        );
+        assert_eq!(serde_json::to_value(ActivationPriority::Other).unwrap(), "other");
+        let turn: ChatTurn = serde_json::from_str(r#"{"turnId":"t","origin":"somethingNew"}"#).unwrap();
+        assert_eq!(turn.origin, TurnOrigin::Other);
+
+        assert_eq!(known_tag::<TraceOrigin>("dmn"), Some(TraceOrigin::Dmn));
+        assert_eq!(known_tag::<TraceOrigin>("autonomous"), None);
+        assert_eq!(known_tag::<TaskStanding>("interrupted"), Some(TaskStanding::Interrupted));
+        assert_eq!(known_tag::<TaskStanding>("Interrupted"), None);
+        assert_eq!(known_tag::<TraceStatus>("ok"), Some(TraceStatus::Ok));
+        assert!(serde_json::from_str::<TraceStatus>(r#""settled""#).is_err(), "a closed set catches nothing");
+    }
+
+    /// A flight's step follows the pieces that arrive: the first of its thinking or of its reply
+    /// begins the step, the ones after leave when it began alone, and a piece taken already
+    /// changes nothing. The page keeps the same rule (`lib/flight.ts`).
+    #[test]
+    fn a_piece_of_a_flight_moves_its_step() {
+        let tool = Step::Tool { since: "t0".into(), name: "bash".into(), summary: "make".into() };
+        let mut live = PlaneLive { step: tool, ..Default::default() };
+        assert!(live.take_delta(1, true, "Hm", "t1"));
+        assert!(live.take_delta(2, true, "m", "t2"));
+        assert_eq!(live.step, Step::Thinking { since: "t1".into() });
+        assert_eq!((live.thinking.as_str(), live.thinking_now, live.text.as_str()), ("Hmm", true, ""));
+        assert!(live.take_delta(3, false, "On ", "t3"));
+        assert!(live.take_delta(4, false, "it.", "t4"));
+        assert_eq!(live.step, Step::Writing { since: "t3".into() });
+        assert_eq!((live.text.as_str(), live.tail.as_str(), live.thinking_now), ("On it.", "On it.", false));
+        assert!(!live.take_delta(4, false, "it.", "t5"), "a piece already taken");
+        assert_eq!((live.text.as_str(), live.seq), ("On it.", 4));
+        assert!(live.take_delta(5, false, &"é".repeat(TAIL_CHARS + 20), "t6"));
+        assert_eq!(live.tail.chars().count(), TAIL_CHARS, "the tail keeps the last of the reply");
+        // A flight sent only to say it is there holds its step and nothing of its words.
+        let brief = live.in_brief();
+        assert_eq!(
+            (brief.step, brief.brief, brief.text.as_str(), brief.tail.as_str()),
+            (live.step.clone(), true, "", "")
+        );
+        assert_eq!(
+            serde_json::to_value(Step::Writing { since: "t".into() }).unwrap(),
+            json!({ "kind": "writing", "since": "t" })
+        );
     }
 
     #[test]

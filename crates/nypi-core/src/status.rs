@@ -58,6 +58,22 @@ impl std::fmt::Display for RunStatus {
     }
 }
 
+/// What a task's note says past the status word it begins with: `Blocked: which branch?` is
+/// `which branch?`. A note is a run's status as `RunStatus` writes it, or words of the harness's
+/// that begin the same way; whoever shows how the task stands beside the note shows this, so the
+/// state is said once (decision D148). A note that begins with no status word is all of it.
+pub fn note_text(note: &str) -> &str {
+    let note = note.trim();
+    for kind in [StatusKind::Done, StatusKind::Blocked, StatusKind::Failed, StatusKind::Continuing] {
+        match note.strip_prefix(kind.label()) {
+            Some("") => return "",
+            Some(rest) if rest.starts_with(':') => return rest[1..].trim_start(),
+            _ => {}
+        }
+    }
+    note
+}
+
 /// Sent when a reply ends without a status line. One nudge per run, so a model that ignores
 /// it cannot cause a loop. Built-in default; runtime reads `status-nudge` through `PromptBook`.
 pub const STATUS_NUDGE: &str = crate::prompt_book::trim_end_newlines(include_str!("../prompts/status-nudge.md"));
@@ -184,6 +200,21 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A note is shown without the status word a run's status begins with; other words stay whole.
+    #[test]
+    fn a_notes_text_is_what_follows_its_status_word() {
+        let status = |kind, text: &str| RunStatus { kind, text: text.into(), synthesized: false }.to_string();
+        for kind in [StatusKind::Done, StatusKind::Blocked, StatusKind::Failed, StatusKind::Continuing] {
+            assert_eq!(note_text(&status(kind, "which branch?")), "which branch?");
+            assert_eq!(note_text(&status(kind, "")), "", "a status with nothing after it says nothing more");
+        }
+        assert_eq!(note_text("Blocked:   two  spaces"), "two  spaces");
+        assert_eq!(note_text("Doneness: high"), "Doneness: high", "a word that only begins like one");
+        assert_eq!(note_text("Failed tests: 3"), "Failed tests: 3");
+        assert_eq!(note_text("the hub restarted"), "the hub restarted");
+        assert_eq!(note_text(""), "");
+    }
 
     #[test]
     fn finds_status_lines_in_common_shapes() {

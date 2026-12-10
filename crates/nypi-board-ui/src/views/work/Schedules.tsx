@@ -1,15 +1,14 @@
 // Schedules: every timed or conditional trigger, when it fires next, when it last did, and the
-// trace that firing began.
+// trace that firing began. The board sends a trigger in its parts (decision D148); what it reads as
+// is lib/words.ts.
 import clsx from "clsx";
 import { ArrowUpRight, CalendarClock, Repeat } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { SchedulesView } from "@/api/types";
 import { ago, isPast, until } from "@/lib/format";
 import { useApi } from "@/lib/useApi";
+import { SCHEDULE_ACTION, STATUS, triggerWords } from "@/lib/words";
 import { Empty, ErrorNote, Skeleton } from "@/components/ui";
-
-const KIND: Record<string, string> = { at: "单次", every: "周期", daily: "每日", fileChanged: "文件变化", command: "条件" };
-const ACTION: Record<string, string> = { notify: "提醒", prompt: "提示" };
 
 export function Schedules() {
   const { data, error, reload } = useApi<SchedulesView>("/api/schedules", 30_000);
@@ -34,24 +33,25 @@ export function Schedules() {
         </div>
         <ul className="divide-y divide-ink/[0.06]">
           {data.schedules.map((s) => {
-            // A condition is a shell command: named in words, the command beneath it in small.
-            const check = s.triggerKind === "command" ? s.trigger.replace(/^when\s+`?/i, "").replace(/`$/, "") : null;
+            // What sets it off, in words; the command or the path a condition watches beneath them.
+            const words = triggerWords(s.trigger);
             return (
             <li key={s.id} className={clsx("grid gap-x-4 gap-y-1.5 px-5 py-4 lg:grid-cols-[1.4fr_2fr_1fr_1fr_88px] lg:items-start", s.finished && "opacity-60")}>
               <div className="min-w-0">
                 <p className="flex items-center gap-1.5 text-sm font-medium text-ink">
                   {s.repeat && <Repeat className="h-3.5 w-3.5 shrink-0 text-ink-3" />}
-                  <span className="truncate">{check ? "检查通过时" : s.trigger}</span>
+                  <span className="truncate">{words.title}</span>
                 </p>
-                {check && (
-                  <code className="mt-0.5 block truncate font-mono text-2xs text-ink-3" title={check}>
-                    {check}
+                {words.code && (
+                  <code className="mt-0.5 block truncate font-mono text-2xs text-ink-3" title={words.code}>
+                    {words.code}
                   </code>
                 )}
                 <p className="mt-1 flex flex-wrap gap-1.5 text-2xs text-ink-3">
-                  {!check && <span className="tag">{KIND[s.triggerKind] ?? s.triggerKind}</span>}
-                  <span className={clsx("tag", s.action === "prompt" ? "tag-accent" : "")}>{ACTION[s.action] ?? s.action}</span>
-                  {s.finished && <span className="tag">已结束</span>}
+                  <span className={clsx("tag", s.action === "prompt" ? "tag-accent" : "")}>{SCHEDULE_ACTION[s.action]}</span>
+                  {!s.repeat && <span className="tag">单次</span>}
+                  {words.note && <span className="tag">{words.note}</span>}
+                  {s.finished && <span className="tag">{STATUS.finished}</span>}
                 </p>
               </div>
               <div className="min-w-0">

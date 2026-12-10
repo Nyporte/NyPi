@@ -10,12 +10,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    AssetItem, AssetsView, BrainSummary, DmnPass, DmnView, EvidenceQuote, MemoryItem, MemoryList, OutboxItem,
-    PortraitTrait, PortraitView, ReflectionItem, ScheduleItem, SchedulesView, SelfView, SpecialistItem,
+    AssetItem, AssetsView, BrainSummary, CommandWhen, DmnPass, DmnView, EvidenceQuote, MemoryItem, MemoryList,
+    OutboxItem, OutboxStatus, PortraitTrait, PortraitView, ReflectionItem, ScheduleAction, ScheduleItem,
+    ScheduleTrigger, SchedulesView, SelfView, SpecialistItem, SpecialistKind, Weekday,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::read_model::{ReadCache, activations};
-use nypi_core::schedule::ScheduleStore;
+use nypi_core::schedule::{self, ScheduleStore};
 use nypi_vault::vault::Vault;
 
 use super::failure::ReadError;
@@ -58,7 +59,8 @@ fn modified(path: &Path) -> Option<String> {
     Some(DateTime::<Utc>::from(at).to_rfc3339())
 }
 
-fn label<T: serde::Serialize>(value: &T) -> String {
+/// A value's tag as it is written (`P0 User`, `native`), for a line of the board's own English.
+pub(super) fn label<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default()
 }
 
@@ -284,13 +286,13 @@ pub fn assets(paths: &Paths) -> AssetsView {
         .into_iter()
         .map(|notice| {
             let status = if !notice.delivered.is_empty() {
-                "sent"
+                OutboxStatus::Sent
             } else if notice.seen_by.is_some() {
-                "seen"
+                OutboxStatus::Seen
             } else if notice.attempts > 0 {
-                "failed"
+                OutboxStatus::Failed
             } else {
-                "pending"
+                OutboxStatus::Pending
             };
             OutboxItem {
                 id: notice.id,
@@ -299,7 +301,7 @@ pub fn assets(paths: &Paths) -> AssetsView {
                 source: notice.source,
                 text: notice.text,
                 task: notice.task.map(|task| task.0),
-                status: status.into(),
+                status,
                 delivered: notice.delivered,
                 failed: notice.failed,
                 attempts: notice.attempts,
@@ -311,7 +313,10 @@ pub fn assets(paths: &Paths) -> AssetsView {
         .into_iter()
         .map(|specialist| SpecialistItem {
             name: specialist.name,
-            kind: label(&specialist.profile.kind),
+            kind: match specialist.profile.kind {
+                nypi_core::specialist::SpecialistKind::Native => SpecialistKind::Native,
+                nypi_core::specialist::SpecialistKind::External => SpecialistKind::External,
+            },
             description: specialist.profile.description,
             domain: specialist.profile.domain,
             model: specialist.profile.model,
@@ -319,6 +324,45 @@ pub fn assets(paths: &Paths) -> AssetsView {
         })
         .collect();
     AssetsView { assets, outbox, specialists }
+}
+
+/// A schedule's trigger in its parts (decision D148): the page says them in words, so the board
+/// makes no sentence of them.
+fn trigger(trigger: &schedule::Trigger) -> ScheduleTrigger {
+    match trigger {
+        // The instant it names, as every time on the wire is; as it was written if it reads as none.
+        schedule::Trigger::At { at } => ScheduleTrigger::At {
+            at: schedule::parse_time(at).map_or_else(|| at.clone(), |instant| instant.to_rfc3339()),
+        },
+        schedule::Trigger::Every { minutes } => ScheduleTrigger::Every { minutes: *minutes },
+        // The days as the scheduler reads them (`schedule::next_daily`): a name it cannot read counts
+        // for nothing, there as here, and no day named is every day.
+        schedule::Trigger::Daily { time, weekdays } => ScheduleTrigger::Daily {
+            time: time.clone(),
+            weekdays: weekdays.iter().filter_map(|day| schedule::weekday(day)).map(weekday).collect(),
+        },
+        schedule::Trigger::FileChanged { path } => ScheduleTrigger::FileChanged { path: path.clone() },
+        schedule::Trigger::Command { command, every_minutes, when } => ScheduleTrigger::Command {
+            command: command.clone(),
+            every_minutes: *every_minutes,
+            when: match when {
+                schedule::CommandWhen::Succeeds => CommandWhen::Succeeds,
+                schedule::CommandWhen::Changes => CommandWhen::Changes,
+            },
+        },
+    }
+}
+
+fn weekday(day: chrono::Weekday) -> Weekday {
+    match day {
+        chrono::Weekday::Mon => Weekday::Mon,
+        chrono::Weekday::Tue => Weekday::Tue,
+        chrono::Weekday::Wed => Weekday::Wed,
+        chrono::Weekday::Thu => Weekday::Thu,
+        chrono::Weekday::Fri => Weekday::Fri,
+        chrono::Weekday::Sat => Weekday::Sat,
+        chrono::Weekday::Sun => Weekday::Sun,
+    }
 }
 
 /// `/api/schedules`: every schedule, the active ones first, with the activation each last
@@ -358,19 +402,16 @@ pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Schedu
             let last_trace =
                 last_activation.as_deref().and_then(|id| roots.of_activation(id)).or(last_activation.clone());
             let action = match &schedule.action {
-                nypi_core::schedule::Action::Notify { .. } => "notify",
-                nypi_core::schedule::Action::Prompt { .. } => "prompt",
+                schedule::Action::Notify { .. } => ScheduleAction::Notify,
+                schedule::Action::Prompt { .. } => ScheduleAction::Prompt,
             };
             let folder = |path: &Path| {
                 path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
             };
             ScheduleItem {
-                trigger_kind: serde_json::to_value(&schedule.trigger)
-                    .ok()
-                    .and_then(|value| value["kind"].as_str().map(str::to_string))
-                    .unwrap_or_default(),
-                trigger: schedule.trigger.describe(),
-                action: action.into(),
+                trigger: trigger(&schedule.trigger),
+                action,
+                repeat: !schedule.is_one_shot(),
                 text: schedule.action.text().to_string(),
                 place: match &schedule.remote {
                     Some(remote) => format!("{} on {}", folder(Path::new(&remote.folder)), remote.device),
@@ -378,7 +419,6 @@ pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Schedu
                 },
                 id: schedule.id,
                 by: schedule.by,
-                repeat: schedule.repeat,
                 finished: schedule.finished,
                 created: schedule.created,
                 last_fired: schedule.last_fired,
@@ -526,16 +566,16 @@ mod tests {
         let asset = &view.assets[0];
         assert_eq!((asset.kind.as_str(), asset.steward.as_str()), ("domain", "user"));
         assert_eq!(asset.secret_refs, ["cred://dns/api"]);
-        let states: Vec<&str> = view.outbox.iter().map(|notice| notice.status.as_str()).collect();
-        assert_eq!(states, ["pending", "failed", "sent"], "newest first");
+        let states: Vec<OutboxStatus> = view.outbox.iter().map(|notice| notice.status).collect();
+        assert_eq!(states, [OutboxStatus::Pending, OutboxStatus::Failed, OutboxStatus::Sent], "newest first");
         assert_eq!(
             (view.outbox[2].level.as_str(), view.outbox[2].delivered.as_slice()),
             ("warning", &["telegram".to_string()][..])
         );
         assert_eq!(view.specialists.len(), 1);
         assert_eq!(
-            (view.specialists[0].kind.as_str(), view.specialists[0].tools.as_slice()),
-            ("native", &["read".to_string()][..])
+            (view.specialists[0].kind, view.specialists[0].tools.as_slice()),
+            (SpecialistKind::Native, &["read".to_string()][..])
         );
         assert_eq!(summary(&home.paths, &Settings::default(), home.now).assets, 1);
     }
@@ -666,10 +706,7 @@ mod tests {
         let view = schedules(&ReadCache::new(), &home.paths, home.now);
         let by_id = |id: &str| view.schedules.iter().find(|schedule| schedule.id == id).unwrap();
         let timed = by_id(&every);
-        assert_eq!(
-            (timed.trigger_kind.as_str(), timed.trigger.as_str(), timed.action.as_str()),
-            ("every", "every 30 min", "prompt")
-        );
+        assert_eq!((&timed.trigger, timed.action), (&ScheduleTrigger::Every { minutes: 30 }, ScheduleAction::Prompt));
         assert_eq!(timed.place, "shop");
         let next = DateTime::parse_from_rfc3339(timed.next_fire.as_deref().unwrap()).unwrap();
         let fired = DateTime::parse_from_rfc3339(timed.last_fired.as_deref().unwrap()).unwrap();
@@ -678,9 +715,65 @@ mod tests {
         assert_eq!(timed.last_trace.as_deref(), Some("a-sched"));
         let condition = by_id(&file);
         assert_eq!(
-            (condition.trigger_kind.as_str(), condition.next_fire.as_ref(), condition.last_activation.as_ref()),
-            ("fileChanged", None, None)
+            (&condition.trigger, condition.action, condition.next_fire.as_ref(), condition.last_activation.as_ref()),
+            (
+                &ScheduleTrigger::FileChanged { path: "/work/shop/orders.csv".into() },
+                ScheduleAction::Notify,
+                None,
+                None
+            )
         );
         assert_eq!((timed.finished, condition.finished), (false, true), "a one-shot that fired is over");
+        // Whether it fires again is the schedule's own rule, not the flag it was added with: a timer
+        // added without it still repeats, and a time named once never does.
+        let notify = || nypi_core::schedule::Action::Notify { text: "Stand up".into() };
+        let daily = store.add(Trigger::Daily { time: "09:00".into(), weekdays: vec![] }, notify(), "user", cwd, false);
+        let once = store.add(Trigger::At { at: "2099-01-01T09:00:00Z".into() }, notify(), "user", cwd, true);
+        let view = schedules(&ReadCache::new(), &home.paths, home.now);
+        let repeats = |id: &str| view.schedules.iter().find(|schedule| schedule.id == id).unwrap().repeat;
+        assert_eq!(
+            (repeats(&every), repeats(&file), repeats(&daily.unwrap()), repeats(&once.unwrap())),
+            (true, false, true, false)
+        );
+    }
+
+    /// Decision D148: a trigger goes out in its parts, for the page to say in words: the instant a
+    /// one-shot names, the days the scheduler reads, and a command as it is, with no sentence
+    /// around it.
+    #[test]
+    fn a_trigger_goes_out_in_its_parts() {
+        use chrono::TimeZone;
+        use nypi_core::schedule::CommandWhen as When;
+        let instant = |written: &str| match trigger(&Trigger::At { at: written.into() }) {
+            ScheduleTrigger::At { at } => DateTime::parse_from_rfc3339(&at).map(|at| at.with_timezone(&Utc)).ok(),
+            other => panic!("a one-shot stays one: {other:?}"),
+        };
+        assert_eq!(instant("2026-12-24T08:30:00+08:00"), Some(Utc.with_ymd_and_hms(2026, 12, 24, 0, 30, 0).unwrap()));
+        assert!(instant("2026-12-24 08:30").is_some(), "a local time goes out as its instant");
+        assert_eq!(
+            trigger(&Trigger::At { at: "next spring".into() }),
+            ScheduleTrigger::At { at: "next spring".into() },
+            "what reads as no time is kept as written"
+        );
+        assert_eq!(
+            trigger(&Trigger::Daily {
+                time: "09:00".into(),
+                weekdays: vec!["Mon".into(), "friday".into(), "??".into()]
+            }),
+            ScheduleTrigger::Daily { time: "09:00".into(), weekdays: vec![Weekday::Mon, Weekday::Fri] }
+        );
+        assert_eq!(
+            trigger(&Trigger::Daily { time: "07:15".into(), weekdays: Vec::new() }),
+            ScheduleTrigger::Daily { time: "07:15".into(), weekdays: Vec::new() }
+        );
+        let command = "test -f `date +%F`.done".to_string();
+        assert_eq!(
+            trigger(&Trigger::Command { command: command.clone(), every_minutes: 5, when: When::Succeeds }),
+            ScheduleTrigger::Command { command: command.clone(), every_minutes: 5, when: CommandWhen::Succeeds }
+        );
+        assert_eq!(
+            trigger(&Trigger::Command { command: command.clone(), every_minutes: 15, when: When::Changes }),
+            ScheduleTrigger::Command { command, every_minutes: 15, when: CommandWhen::Changes }
+        );
     }
 }

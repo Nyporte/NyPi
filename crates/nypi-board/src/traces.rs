@@ -8,7 +8,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{ChatTurn, OriginKind, PlaneLive, SpanPayload, TraceDetail, TraceList, TraceSpan, TraceSummary};
+use nypi_board_proto::{
+    ApprovalDecision, ChatTurn, OriginKind, Plane, PlaneLive, SpanKind, SpanPayload, Step, ToolStatus, TraceDetail,
+    TraceList, TraceOrigin, TraceSpan, TraceStatus, TraceSummary, TurnOrigin, known_tag, read_tag,
+};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Standing, TaskRecord, TaskState};
 use nypi_core::principal::ActivationEvent;
@@ -16,7 +19,7 @@ use nypi_core::read_model::activations::Act;
 pub(super) use nypi_core::read_model::audit::ms_of;
 use nypi_core::read_model::audit::{AuditScan, HarnessNote, Note};
 use nypi_core::read_model::story::LEAD;
-use nypi_core::read_model::traces::{Graph, Node, Store, Work, assign, turn_end, turn_start};
+use nypi_core::read_model::traces::{self as model, Graph, Node, Store, Work, assign, turn_end, turn_start};
 use nypi_core::read_model::{Inputs, ReadCache, Usage};
 
 use super::story::{self, Known};
@@ -34,13 +37,25 @@ const DETAIL_DAYS: i64 = 30;
 /// more at a time.
 pub const TRACES_SHOWN: usize = 2000;
 
-/// What `/api/traces` was asked for.
+/// The traces `?origin=` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginAsked {
+    /// `autonomous`: everything no user turn began.
+    Autonomous,
+    /// One origin by its tag (`dmn`, `schedule`); None for a tag that names none, which no trace
+    /// has.
+    Is(Option<TraceOrigin>),
+}
+
+/// What `/api/traces` was asked for. An origin or a status is named by its tag on the wire, as an
+/// address kept from before the tags were typed names it (decision D148).
 #[derive(Clone, Debug, Default)]
 pub struct TraceQuery {
     pub hours: u32,
     pub q: Option<String>,
-    pub origin: Option<String>,
-    pub status: Option<String>,
+    pub origin: Option<OriginAsked>,
+    /// `Some(None)` for a tag that names no status, which no trace has.
+    pub status: Option<Option<TraceStatus>>,
     pub anomaly: Option<String>,
     pub turn: Option<String>,
     pub limit: usize,
@@ -54,8 +69,11 @@ impl TraceQuery {
         TraceQuery {
             hours: get("hours").and_then(|n| n.parse().ok()).unwrap_or(72),
             q: get("q"),
-            origin: get("origin"),
-            status: get("status"),
+            origin: get("origin").map(|tag| match tag.as_str() {
+                "autonomous" => OriginAsked::Autonomous,
+                tag => OriginAsked::Is(known_tag(tag)),
+            }),
+            status: get("status").map(|tag| known_tag(&tag)),
             anomaly: get("anomaly"),
             turn: get("turn"),
             limit: get("limit").and_then(|n| n.parse().ok()).unwrap_or(120).clamp(1, TRACES_SHOWN),
@@ -64,20 +82,19 @@ impl TraceQuery {
 
     fn admits(&self, summary: &TraceSummary, text: &str) -> bool {
         let q = self.q.as_ref().is_none_or(|q| text.contains(&q.to_lowercase()));
-        let origin = self.origin.as_ref().is_none_or(|origin| match origin.as_str() {
-            // Everything no user turn began.
-            "autonomous" => summary.origin != "user",
-            origin => summary.origin == origin,
+        let origin = self.origin.is_none_or(|origin| match origin {
+            OriginAsked::Autonomous => summary.origin != TraceOrigin::User,
+            OriginAsked::Is(origin) => origin == Some(summary.origin),
         });
-        let status = self.status.as_ref().is_none_or(|status| summary.status == *status);
+        let status = self.status.is_none_or(|status| status == Some(summary.status));
         let turn = self.turn.as_ref().is_none_or(|turn| summary.turn_ids.contains(turn));
         let anomaly = self.anomaly.as_ref().is_none_or(|anomaly| match anomaly.as_str() {
-            "error" => summary.has_error || summary.status == "error",
+            "error" => summary.has_error || summary.status == TraceStatus::Error,
             "retry" => summary.has_retry,
             "slow" => summary.slow,
             "low_cache" | "lowCache" => summary.cache_hit_pct.is_some_and(|pct| pct < LOW_CACHE_PCT),
             "unchecked" => summary.unchecked_change,
-            "running" => summary.status == "running",
+            "running" => summary.status == TraceStatus::Running,
             _ => true,
         });
         q && origin && status && turn && anomaly
@@ -247,13 +264,29 @@ struct Draft {
     span: TraceSpan,
 }
 
+/// Whether a flight is under way: one that ended is kept a moment with its step idle.
+fn flying(flight: &PlaneLive) -> bool {
+    flight.step != Step::Idle
+}
+
+/// Where a trace began (`read_model::traces::TraceOrigin`), on the wire.
+fn origin(origin: model::TraceOrigin) -> TraceOrigin {
+    match origin {
+        model::TraceOrigin::User => TraceOrigin::User,
+        model::TraceOrigin::Schedule => TraceOrigin::Schedule,
+        model::TraceOrigin::Webhook => TraceOrigin::Webhook,
+        model::TraceOrigin::Dmn => TraceOrigin::Dmn,
+        model::TraceOrigin::Direct => TraceOrigin::Direct,
+    }
+}
+
 /// Chat's turn under way for the user, and the id of the trace it is shown as until its record
 /// is written: under the trace id that record will carry (decision D127), so the trace in flight
 /// becomes the settled one in place; a flight of a board before D127 has none.
 fn live_user_turn(live: &[PlaneLive]) -> Option<(&PlaneLive, String)> {
     let live = live
         .iter()
-        .find(|flight| flight.plane == "chat" && flight.step != "idle" && flight.origin_kind == OriginKind::UserSay)?;
+        .find(|flight| flight.plane == Plane::Chat && flying(flight) && flight.origin_kind == OriginKind::UserSay)?;
     let id = match &live.trace_id {
         Some(trace) => trace.clone(),
         None => format!("live-{}", live.id),
@@ -301,13 +334,14 @@ impl<'s, 'p> Built<'s, 'p> {
     ) -> Self {
         let graph = Graph::new(store, cutoff);
         let work = assign(audit, &store.tasks);
-        let workers = live.iter().filter(|flight| flight.plane == "worker");
+        let workers = live.iter().filter(|flight| flight.plane == Plane::Worker);
         let mut flying_calls = HashSet::new();
         let mut flying_tasks = HashSet::new();
         // A run's flight names its task (decision D127): nothing is matched by its tool calls.
         for flight in workers {
-            flying_calls
-                .extend(flight.tools.iter().filter(|tool| tool.status == "running").map(|tool| tool.call_id.clone()));
+            flying_calls.extend(
+                flight.tools.iter().filter(|tool| tool.status == ToolStatus::Running).map(|tool| tool.call_id.clone()),
+            );
             flying_tasks.extend(flight.task_id.clone());
         }
         Built {
@@ -330,28 +364,31 @@ impl<'s, 'p> Built<'s, 'p> {
         self.graph.roots.iter().filter_map(|root| self.trace(root)).collect()
     }
 
-    fn live_of(&self, plane: &str) -> Option<&PlaneLive> {
-        self.live.iter().find(|flight| flight.plane == plane && flight.step != "idle")
+    fn live_of(&self, plane: Plane) -> Option<&PlaneLive> {
+        self.live.iter().find(|flight| flight.plane == plane && flying(flight))
     }
 
     fn act_running(&self, act: &Act) -> bool {
         act.finished.is_none()
-            && (self.store.alive.contains(&act.id) || self.live_of("principal").is_some_and(|live| live.id == act.id))
+            && (self.store.alive.contains(&act.id)
+                || self.live_of(Plane::Principal).is_some_and(|live| live.id == act.id))
     }
 
     /// How a task's span stands, from the one reading every view shares (`TaskRecord::standing`,
     /// decision D127), with a run in flight counted as running whatever the ledger says yet.
-    fn task_status(&self, task: &TaskRecord) -> &'static str {
+    fn task_status(&self, task: &TaskRecord) -> TraceStatus {
         if self.flying_tasks.contains(&task.id.0) {
-            return "running";
+            return TraceStatus::Running;
         }
         match task.standing(ledger::process_alive) {
-            Standing::Running => "running",
-            Standing::Interrupted => "interrupted",
-            Standing::Recorded(TaskState::Done) => "ok",
-            Standing::Recorded(TaskState::Failed | TaskState::Stalled) => "error",
-            Standing::Recorded(TaskState::BlockedOnUser | TaskState::Waiting | TaskState::Planned) => "waiting",
-            Standing::Recorded(TaskState::Cancelled | TaskState::Running) => "cancelled",
+            Standing::Running => TraceStatus::Running,
+            Standing::Interrupted => TraceStatus::Interrupted,
+            Standing::Recorded(TaskState::Done) => TraceStatus::Ok,
+            Standing::Recorded(TaskState::Failed | TaskState::Stalled) => TraceStatus::Error,
+            Standing::Recorded(TaskState::BlockedOnUser | TaskState::Waiting | TaskState::Planned) => {
+                TraceStatus::Waiting
+            }
+            Standing::Recorded(TaskState::Cancelled | TaskState::Running) => TraceStatus::Cancelled,
         }
     }
 
@@ -378,18 +415,26 @@ impl<'s, 'p> Built<'s, 'p> {
             Node::Turn(index) => Some(self.store.turns[*index].turn_id.clone()),
             _ => None,
         };
-        Some(self.finish(self.store.trace_id(root), self.store.origin(root), drafts, root_turn))
+        Some(self.finish(self.store.trace_id(root), origin(self.store.origin(root)), drafts, root_turn))
     }
 
-    fn span(&self, id: String, parent: Option<&str>, depth: u32, plane: &str, kind: &str, label: String) -> TraceSpan {
+    fn span(
+        &self,
+        id: String,
+        parent: Option<&str>,
+        depth: u32,
+        plane: Plane,
+        kind: SpanKind,
+        label: String,
+    ) -> TraceSpan {
         TraceSpan {
             id,
             parent_id: parent.map(str::to_string),
             depth,
-            plane: plane.into(),
-            kind: kind.into(),
+            plane,
+            kind,
             label,
-            status: "ok".into(),
+            status: TraceStatus::Ok,
             ..Default::default()
         }
     }
@@ -450,15 +495,15 @@ impl<'s, 'p> Built<'s, 'p> {
                 format!("live:{}", live.id),
                 Some(&own_id),
                 depth + 1,
-                "chat",
-                "turn",
+                Plane::Chat,
+                SpanKind::Turn,
                 one_line(&live.origin, 120),
             );
-            span.status = "running".into();
+            span.status = TraceStatus::Running;
             span.model = live.model.clone();
             if self.full {
                 span.detail = SpanPayload::Chat {
-                    origin: "principalStimulus".into(),
+                    origin: TurnOrigin::PrincipalStimulus,
                     focus: None,
                     user_text: None,
                     stimulus: None,
@@ -478,7 +523,7 @@ impl<'s, 'p> Built<'s, 'p> {
     /// log yet. Told by what the flight says it is (decision D127: its kind and its activation),
     /// never by the words of its origin, which two stimuli may share.
     fn live_turn_for(&self, id: &str) -> Option<&PlaneLive> {
-        let live = self.live_of("chat").filter(|live| {
+        let live = self.live_of(Plane::Chat).filter(|live| {
             live.origin_kind == OriginKind::PrincipalStimulus && live.activation_id.as_deref() == Some(id)
         })?;
         let answered = live.turn_id.as_deref().is_some_and(|turn| self.store.node_of(turn).is_some());
@@ -495,7 +540,7 @@ impl<'s, 'p> Built<'s, 'p> {
             _ => "Chat turn".to_string(),
         };
         let id = format!("turn:{}", turn.turn_id);
-        let mut span = self.span(id.clone(), parent, depth, "chat", "turn", label);
+        let mut span = self.span(id.clone(), parent, depth, Plane::Chat, SpanKind::Turn, label);
         span.at = rfc(start);
         span.model = turn.model.clone();
         span.cost = turn.cost;
@@ -529,9 +574,9 @@ impl<'s, 'p> Built<'s, 'p> {
             } else {
                 format!("{}: {}", call.name, one_line(&summary, 80))
             };
-            let mut tool = self.span(format!("{id}/tool{n}"), Some(&id), depth + 1, "chat", "tool", label);
+            let mut tool = self.span(format!("{id}/tool{n}"), Some(&id), depth + 1, Plane::Chat, SpanKind::Tool, label);
             tool.is_error = call.is_error || call.timed_out;
-            tool.status = if tool.is_error { "error" } else { "ok" }.into();
+            tool.status = if tool.is_error { TraceStatus::Error } else { TraceStatus::Ok };
             if self.full {
                 tool.detail = SpanPayload::Tool {
                     name: call.name.clone(),
@@ -552,13 +597,13 @@ impl<'s, 'p> Built<'s, 'p> {
 
     /// The step under way of a running activation or task, open from `from` to now: the tools
     /// its live flight shows running that have no result yet, or else the model call it waits
-    /// on (`model_label`, with the flight's step, "Thinking" or "Writing", when there is one).
+    /// on (`model_label`, with whether the flight thinks or writes, when there is one).
     #[allow(clippy::too_many_arguments)]
     fn in_flight(
         &self,
         id: &str,
         depth: u32,
-        plane: &str,
+        plane: Plane,
         live: Option<&PlaneLive>,
         done: &HashSet<&str>,
         from: i64,
@@ -568,15 +613,16 @@ impl<'s, 'p> Built<'s, 'p> {
         let tools: Vec<Draft> = live
             .into_iter()
             .flat_map(|live| live.tools.iter())
-            .filter(|tool| tool.status == "running" && !done.contains(tool.call_id.as_str()))
+            .filter(|tool| tool.status == ToolStatus::Running && !done.contains(tool.call_id.as_str()))
             .map(|tool| {
                 let label = if tool.summary.is_empty() {
                     tool.name.clone()
                 } else {
                     format!("{}: {}", tool.name, one_line(&tool.summary, 80))
                 };
-                let mut span = self.span(format!("{id}/tool:{}", tool.call_id), Some(id), depth, plane, "tool", label);
-                span.status = "running".into();
+                let mut span =
+                    self.span(format!("{id}/tool:{}", tool.call_id), Some(id), depth, plane, SpanKind::Tool, label);
+                span.status = TraceStatus::Running;
                 span.at = rfc(from);
                 span.ref_id = Some(tool.call_id.clone());
                 Draft { start: from, end: now, span }
@@ -585,12 +631,14 @@ impl<'s, 'p> Built<'s, 'p> {
         if !tools.is_empty() {
             return tools;
         }
-        let label = match live.map(|live| live.step.as_str()).filter(|step| !step.is_empty() && *step != "idle") {
-            Some(step) => format!("{model_label} · {step}"),
-            None => model_label.to_string(),
+        // A span's label is the board's own line of English still; the step it names is a fact.
+        let label = match live.map(|live| &live.step) {
+            Some(Step::Thinking { .. }) => format!("{model_label} · Thinking"),
+            Some(Step::Writing { .. }) => format!("{model_label} · Writing"),
+            _ => model_label.to_string(),
         };
-        let mut span = self.span(format!("{id}/now"), Some(id), depth, plane, "model", label);
-        span.status = "running".into();
+        let mut span = self.span(format!("{id}/now"), Some(id), depth, plane, SpanKind::Model, label);
+        span.status = TraceStatus::Running;
         span.at = rfc(from);
         span.model = live.map(|live| live.model.clone()).unwrap_or_default();
         vec![Draft { start: from, end: now, span }]
@@ -602,27 +650,26 @@ impl<'s, 'p> Built<'s, 'p> {
         let short = act.priority.split_whitespace().next().unwrap_or_default();
         let label = if short.is_empty() { act.topic.clone() } else { format!("{short} {}", one_line(&act.topic, 120)) };
         let id = format!("act:{}", act.id);
-        let mut span = self.span(id.clone(), parent, depth, "principal", "activation", label);
+        let mut span = self.span(id.clone(), parent, depth, Plane::Principal, SpanKind::Activation, label);
         span.at = rfc(act.created);
         span.model = act.model.clone();
         span.status = if running {
-            "running"
+            TraceStatus::Running
         } else if act.finished.is_none() {
-            "cancelled"
+            TraceStatus::Cancelled
         } else if act.error {
-            "error"
+            TraceStatus::Error
         } else {
-            "ok"
-        }
-        .into();
+            TraceStatus::Ok
+        };
         span.is_error = act.error;
         set_usage(&mut span, &act.usage);
         span.ref_id = Some(act.id.clone());
         let detail = self.full.then(|| super::planes::activation_detail_in(self.store, &act.id)).flatten();
         if let Some(detail) = &detail {
             span.detail = SpanPayload::Principal {
-                priority: act.priority.clone(),
-                trigger_kind: act.kind.clone(),
+                priority: read_tag(&act.priority),
+                trigger_kind: read_tag(&act.kind),
                 topic: act.topic.clone(),
                 trigger: detail.trigger.clone(),
                 summary: detail.row.summary.clone(),
@@ -640,8 +687,8 @@ impl<'s, 'p> Built<'s, 'p> {
                         format!("{id}/briefing"),
                         Some(&id),
                         depth + 1,
-                        "principal",
-                        "briefing",
+                        Plane::Principal,
+                        SpanKind::Briefing,
                         format!("Briefing pack · {} items", pack.items.len()),
                     );
                     briefing.at = rfc(at - pack.took_ms as i64);
@@ -671,18 +718,23 @@ impl<'s, 'p> Built<'s, 'p> {
                     } else {
                         format!("Model call {turns} → {}", calls.join(", "))
                     };
-                    let mut call =
-                        self.span(format!("{id}/m{turns}"), Some(&id), depth + 1, "principal", "model", label);
+                    let mut call = self.span(
+                        format!("{id}/m{turns}"),
+                        Some(&id),
+                        depth + 1,
+                        Plane::Principal,
+                        SpanKind::Model,
+                        label,
+                    );
                     call.model = model.clone();
                     call.is_error = stop_reason == "error";
                     call.status = if call.is_error {
-                        "error"
+                        TraceStatus::Error
                     } else if stop_reason == "aborted" {
-                        "cancelled"
+                        TraceStatus::Cancelled
                     } else {
-                        "ok"
-                    }
-                    .into();
+                        TraceStatus::Ok
+                    };
                     set_usage(
                         &mut call,
                         &Usage {
@@ -703,10 +755,16 @@ impl<'s, 'p> Built<'s, 'p> {
                     let summary = nypi_core::flight::argument_summary(arguments);
                     let label =
                         if summary.is_empty() { tool.clone() } else { format!("{tool}: {}", one_line(&summary, 80)) };
-                    let mut span =
-                        self.span(format!("{id}/tool:{call_id}"), Some(&id), depth + 1, "principal", "tool", label);
+                    let mut span = self.span(
+                        format!("{id}/tool:{call_id}"),
+                        Some(&id),
+                        depth + 1,
+                        Plane::Principal,
+                        SpanKind::Tool,
+                        label,
+                    );
                     span.is_error = *is_error;
-                    span.status = if *is_error { "error" } else { "ok" }.into();
+                    span.status = if *is_error { TraceStatus::Error } else { TraceStatus::Ok };
                     span.at = rfc(start);
                     span.ref_id = super::planes::task_of(tool, arguments, output).or_else(|| Some(call_id.clone()));
                     if self.full {
@@ -732,7 +790,7 @@ impl<'s, 'p> Built<'s, 'p> {
         }
         // What it is doing now has no event yet: a row for it, open to now, so the waterfall shows
         // the step under way and not only the activation growing.
-        let live = self.live_of("principal").filter(|live| live.id == act.id);
+        let live = self.live_of(Plane::Principal).filter(|live| live.id == act.id);
         if running && (live.is_some() || self.store.active.as_deref() == Some(act.id.as_str())) {
             let from = steps.iter().map(|draft| draft.end).max().unwrap_or(act.created).min(self.store.now);
             let done: HashSet<&str> = act
@@ -746,7 +804,7 @@ impl<'s, 'p> Built<'s, 'p> {
             steps.extend(self.in_flight(
                 &id,
                 depth + 1,
-                "principal",
+                Plane::Principal,
                 live,
                 &done,
                 from,
@@ -761,7 +819,8 @@ impl<'s, 'p> Built<'s, 'p> {
             } else {
                 format!("Review: sent back {}", sent_back.join(", "))
             };
-            let mut review = self.span(format!("{id}/review"), Some(&id), depth + 1, "principal", "review", label);
+            let mut review =
+                self.span(format!("{id}/review"), Some(&id), depth + 1, Plane::Principal, SpanKind::Review, label);
             let at = act.finished.unwrap_or(act.last);
             review.at = rfc(at);
             if self.full {
@@ -779,13 +838,13 @@ impl<'s, 'p> Built<'s, 'p> {
     fn task_span(&self, task: &TaskRecord, parent: Option<&str>, depth: u32) -> (Draft, Vec<Draft>) {
         let start = ms_of(&task.created).unwrap_or(self.store.now);
         let status = self.task_status(task);
-        let end =
-            if status == "running" { self.store.now } else { ms_of(&task.heartbeat_at).unwrap_or(start).max(start) };
+        let running = status == TraceStatus::Running;
+        let end = if running { self.store.now } else { ms_of(&task.heartbeat_at).unwrap_or(start).max(start) };
         let id = format!("task:{}", task.id.0);
-        let mut span = self.span(id.clone(), parent, depth, "worker", "task", task.title());
+        let mut span = self.span(id.clone(), parent, depth, Plane::Worker, SpanKind::Task, task.title());
         span.at = rfc(start);
-        span.status = status.into();
-        span.is_error = status == "error";
+        span.status = status;
+        span.is_error = status == TraceStatus::Error;
         span.ref_id = Some(task.id.0.clone());
         let empty = Work::default();
         let work = self.work.get(&task.id.0).unwrap_or(&empty);
@@ -797,8 +856,8 @@ impl<'s, 'p> Built<'s, 'p> {
             span.detail = SpanPayload::Worker {
                 task_id: task.id.0.clone(),
                 goal: story.goal.clone(),
-                state: story.state.clone(),
-                prompt: story.prompt.clone(),
+                state: story.state,
+                prompt: task.prompt.clone(),
                 place: story.place.clone(),
                 brief: story.brief.clone(),
                 findings: story.findings.clone(),
@@ -816,9 +875,15 @@ impl<'s, 'p> Built<'s, 'p> {
             } else {
                 format!("{}: {}", tool.name, one_line(&summary, 80))
             };
-            let mut call =
-                self.span(format!("{id}/tool:{}", tool.call_id), Some(&id), depth + 1, "worker", "tool", label);
-            let running = tool.output.is_none() && (self.flying_calls.contains(&tool.call_id) || status == "running");
+            let mut call = self.span(
+                format!("{id}/tool:{}", tool.call_id),
+                Some(&id),
+                depth + 1,
+                Plane::Worker,
+                SpanKind::Tool,
+                label,
+            );
+            let running = tool.output.is_none() && (self.flying_calls.contains(&tool.call_id) || running);
             let finish = match (tool.duration_ms, tool.ended) {
                 (Some(ms), _) => tool.at + ms as i64,
                 (None, Some(ended)) => ended,
@@ -828,13 +893,12 @@ impl<'s, 'p> Built<'s, 'p> {
             call.at = rfc(tool.at);
             call.is_error = tool.is_error || tool.timed_out;
             call.status = if running {
-                "running"
+                TraceStatus::Running
             } else if call.is_error {
-                "error"
+                TraceStatus::Error
             } else {
-                "ok"
-            }
-            .into();
+                TraceStatus::Ok
+            };
             call.ref_id = Some(tool.call_id.clone());
             if self.full {
                 call.detail = SpanPayload::Tool {
@@ -849,9 +913,9 @@ impl<'s, 'p> Built<'s, 'p> {
             steps.push(Draft { start: tool.at, end: finish.max(tool.at), span: call });
         }
         // A running task between tool calls is waiting on its model: a row for that, open to now.
-        if status == "running" && !steps.iter().any(|draft| draft.span.status == "running") {
+        if running && !steps.iter().any(|draft| draft.span.status == TraceStatus::Running) {
             let from = steps.iter().map(|draft| draft.end).max().unwrap_or(start).min(self.store.now);
-            steps.extend(self.in_flight(&id, depth + 1, "worker", None, &HashSet::new(), from, "Model call"));
+            steps.extend(self.in_flight(&id, depth + 1, Plane::Worker, None, &HashSet::new(), from, "Model call"));
         }
         for &index in &work.harness {
             steps.extend(self.harness_span(&self.audit.harness[index], &format!("{id}/h{index}"), &id, depth + 1));
@@ -866,8 +930,8 @@ impl<'s, 'p> Built<'s, 'p> {
                 format!("{id}/batch:{review}"),
                 Some(&id),
                 depth + 1,
-                "principal",
-                "review",
+                Plane::Principal,
+                SpanKind::Review,
                 format!("Reviewed with other tasks in {review}"),
             );
             span.at = rfc(at);
@@ -892,8 +956,14 @@ impl<'s, 'p> Built<'s, 'p> {
                 self.unchecked.borrow_mut().insert(task.id.0.clone(), true);
             }
             let label = if unchecked { "Evidence: a change nothing checked" } else { "Evidence" };
-            let mut evidence =
-                self.span(format!("{id}/evidence"), Some(&id), depth + 1, "worker", "evidence", label.into());
+            let mut evidence = self.span(
+                format!("{id}/evidence"),
+                Some(&id),
+                depth + 1,
+                Plane::Worker,
+                SpanKind::Evidence,
+                label.into(),
+            );
             evidence.at = rfc(end);
             evidence.is_error = false;
             if let Some(story) = &story {
@@ -920,11 +990,11 @@ impl<'s, 'p> Built<'s, 'p> {
     fn harness_span(&self, note: &HarnessNote, id: &str, parent: &str, depth: u32) -> Option<Draft> {
         let (kind, label, end, mut is_error, status, detail) = match &note.note {
             Note::Retry { attempt, max_attempts, delay_ms, error } => (
-                "retry",
+                SpanKind::Retry,
                 format!("Retry {attempt}/{max_attempts} in {:.0} s", *delay_ms as f64 / 1000.0),
                 note.at + *delay_ms as i64,
                 false,
-                "ok",
+                TraceStatus::Ok,
                 SpanPayload::Retry {
                     attempt: *attempt,
                     max_attempts: *max_attempts,
@@ -934,48 +1004,52 @@ impl<'s, 'p> Built<'s, 'p> {
             ),
             Note::RetryEnd { success: true, .. } => return None,
             Note::RetryEnd { attempt, error, .. } => (
-                "retry",
+                SpanKind::Retry,
                 format!("Gave up after {attempt} retries"),
                 note.at,
                 true,
-                "error",
+                TraceStatus::Error,
                 SpanPayload::Retry { attempt: *attempt, max_attempts: *attempt, delay_ms: 0, error: error.clone() },
             ),
             Note::Compaction { reason, tokens_before } => (
-                "compaction",
+                SpanKind::Compaction,
                 format!("Compacted about {tokens_before} tokens"),
                 note.at,
                 false,
-                "ok",
+                TraceStatus::Ok,
                 SpanPayload::Compaction {
                     reason: reason.clone(),
                     detail: format!("about {tokens_before} tokens before"),
                 },
             ),
             Note::Approval { tool, summary, decided } => {
-                let (end, decision, status) = match decided {
-                    Some((at, true, _)) => (*at, "approved".to_string(), "ok"),
-                    Some((at, false, note)) if note.is_empty() => (*at, "denied".to_string(), "ok"),
-                    Some((at, false, note)) => (*at, format!("denied: {note}"), "ok"),
-                    None => (self.store.now, "waiting".to_string(), "waiting"),
+                let (end, decision, said, status) = match decided {
+                    Some((at, true, _)) => (*at, ApprovalDecision::Approved, "", TraceStatus::Ok),
+                    Some((at, false, note)) => (*at, ApprovalDecision::Denied, note.as_str(), TraceStatus::Ok),
+                    None => (self.store.now, ApprovalDecision::Waiting, "", TraceStatus::Waiting),
                 };
                 (
-                    "approval",
+                    SpanKind::Approval,
                     format!("Approval: {tool}"),
                     end,
                     false,
                     status,
-                    SpanPayload::Approval { tool: tool.clone(), summary: summary.clone(), decision },
+                    SpanPayload::Approval {
+                        tool: tool.clone(),
+                        summary: summary.clone(),
+                        decision,
+                        note: said.to_string(),
+                    },
                 )
             }
         };
         if matches!(note.note, Note::Approval { decided: Some((_, false, _)), .. }) {
             is_error = false;
         }
-        let mut span = self.span(id.to_string(), Some(parent), depth, "harness", kind, label);
+        let mut span = self.span(id.to_string(), Some(parent), depth, Plane::Harness, kind, label);
         span.at = rfc(note.at);
         span.is_error = is_error;
-        span.status = status.into();
+        span.status = status;
         if self.full {
             span.detail = detail;
         }
@@ -991,8 +1065,8 @@ impl<'s, 'p> Built<'s, 'p> {
             format!("delivery:{}", turn.turn_id),
             Some(parent),
             depth,
-            "principal",
-            "delivery",
+            Plane::Principal,
+            SpanKind::Delivery,
             format!("Delivered direct: {}", one_line(&stimulus.headline, 100)),
         );
         span.at = rfc(at);
@@ -1003,15 +1077,15 @@ impl<'s, 'p> Built<'s, 'p> {
         Draft { start: at, end: turn_end(turn).max(at), span }
     }
 
-    fn finish(&self, id: String, origin: &str, drafts: Vec<Draft>, root_turn: Option<String>) -> Trace {
+    fn finish(&self, id: String, origin: TraceOrigin, drafts: Vec<Draft>, root_turn: Option<String>) -> Trace {
         let base = drafts.iter().map(|draft| draft.start).min().unwrap_or(self.store.now);
-        let running = drafts.iter().any(|draft| draft.span.status == "running");
+        let running = drafts.iter().any(|draft| draft.span.status == TraceStatus::Running);
         let end = drafts.iter().map(|draft| draft.end).max().unwrap_or(base).max(base);
         let end = if running { self.store.now.max(end) } else { end };
         let mut summary = TraceSummary {
             id,
             title: drafts.first().map(|draft| draft.span.label.clone()).unwrap_or_default(),
-            origin: origin.to_string(),
+            origin,
             started_at: rfc(base),
             ended_at: (!running).then(|| rfc(end)),
             duration_ms: (end - base).max(0) as u64,
@@ -1025,11 +1099,11 @@ impl<'s, 'p> Built<'s, 'p> {
             let span = &draft.span;
             text.push_str(&span.label.to_lowercase());
             text.push('\n');
-            if span.plane != "harness" && !summary.planes.contains(&span.plane) {
-                summary.planes.push(span.plane.clone());
+            if span.plane != Plane::Harness && !summary.planes.contains(&span.plane) {
+                summary.planes.push(span.plane);
             }
-            match span.kind.as_str() {
-                "turn" | "activation" | "task" => usage.add(&Usage {
+            match span.kind {
+                SpanKind::Turn | SpanKind::Activation | SpanKind::Task => usage.add(&Usage {
                     input_tokens: span.input_tokens,
                     cache_read_tokens: span.cache_read_tokens,
                     cache_write_tokens: span.cache_write_tokens,
@@ -1038,9 +1112,9 @@ impl<'s, 'p> Built<'s, 'p> {
                 }),
                 _ => {}
             }
-            match span.kind.as_str() {
-                "turn" => summary.turn_ids.extend(span.ref_id.clone()),
-                "activation" => {
+            match span.kind {
+                SpanKind::Turn => summary.turn_ids.extend(span.ref_id.clone()),
+                SpanKind::Activation => {
                     summary.activations_count += 1;
                     if let Some(act) = span.ref_id.as_deref().and_then(|id| self.store.act(id)) {
                         for task in act.sent_back() {
@@ -1048,21 +1122,21 @@ impl<'s, 'p> Built<'s, 'p> {
                         }
                     }
                 }
-                "task" => {
+                SpanKind::Task => {
                     summary.tasks_count += 1;
                     let task = span.ref_id.as_deref().and_then(|id| self.store.task(id));
                     summary.unchecked_change |=
                         task.is_some_and(|task| self.unchecked.borrow().get(&task.id.0).copied().unwrap_or(false));
                 }
-                "retry" => summary.has_retry = true,
+                SpanKind::Retry => summary.has_retry = true,
                 _ => {}
             }
             // A tool that failed is something the model reads and goes on from; the trace fails
             // when a model call, a task, or the retries do.
-            if span.kind != "tool" && (span.is_error || span.status == "error") {
+            if span.kind != SpanKind::Tool && (span.is_error || span.status == TraceStatus::Error) {
                 summary.has_error = true;
             }
-            waiting |= span.status == "waiting";
+            waiting |= span.status == TraceStatus::Waiting;
         }
         summary.total_cost = usage.cost;
         summary.input_tokens = usage.input_tokens;
@@ -1074,19 +1148,18 @@ impl<'s, 'p> Built<'s, 'p> {
         summary.rounds = if summary.tasks_count > 0 { sent_back.values().copied().max().unwrap_or(0) + 1 } else { 0 };
         summary.span_count = drafts.len() as u32;
         summary.root_turn_id = root_turn;
-        let root_status = drafts.first().map(|draft| draft.span.status.as_str()).unwrap_or("ok");
+        let root_cancelled = drafts.first().is_some_and(|draft| draft.span.status == TraceStatus::Cancelled);
         summary.status = if running {
-            "running"
+            TraceStatus::Running
         } else if summary.has_error {
-            "error"
+            TraceStatus::Error
         } else if waiting {
-            "waiting"
-        } else if root_status == "cancelled" {
-            "cancelled"
+            TraceStatus::Waiting
+        } else if root_cancelled {
+            TraceStatus::Cancelled
         } else {
-            "ok"
-        }
-        .into();
+            TraceStatus::Ok
+        };
         let spans = drafts
             .into_iter()
             .map(|draft| {
@@ -1108,12 +1181,19 @@ impl<'s, 'p> Built<'s, 'p> {
             return Vec::new();
         };
         let start = ms_of(&live.started_at).unwrap_or(self.store.now);
-        let mut span = self.span(format!("live:{}", live.id), None, 0, "chat", "turn", "Chat turn in progress".into());
-        span.status = "running".into();
+        let mut span = self.span(
+            format!("live:{}", live.id),
+            None,
+            0,
+            Plane::Chat,
+            SpanKind::Turn,
+            "Chat turn in progress".into(),
+        );
+        span.status = TraceStatus::Running;
         span.model = live.model.clone();
         if self.full {
             span.detail = SpanPayload::Chat {
-                origin: "userSay".into(),
+                origin: TurnOrigin::UserSay,
                 focus: None,
                 user_text: None,
                 stimulus: None,
@@ -1126,7 +1206,7 @@ impl<'s, 'p> Built<'s, 'p> {
             };
         }
         let draft = Draft { start, end: self.store.now, span };
-        vec![self.finish(id, "user", vec![draft], None)]
+        vec![self.finish(id, TraceOrigin::User, vec![draft], None)]
     }
 }
 
@@ -1140,6 +1220,7 @@ fn set_usage(span: &mut TraceSpan, usage: &Usage) {
 
 #[cfg(test)]
 mod tests {
+    use nypi_board_proto::{ActivationKind, ActivationPriority};
     use nypi_core::principal::{self, ActivationEvent, DecisionJournal, Trigger};
     use serde_json::json;
 
@@ -1152,6 +1233,14 @@ mod tests {
 
     fn query(text: &str) -> TraceQuery {
         TraceQuery::from_query(text)
+    }
+
+    fn thinking() -> Step {
+        Step::Thinking { since: String::new() }
+    }
+
+    fn writing() -> Step {
+        Step::Writing { since: String::new() }
     }
 
     fn span<'a>(detail: &'a TraceDetail, id: &str) -> &'a TraceSpan {
@@ -1168,7 +1257,7 @@ mod tests {
         let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         let trace = &list.traces[0];
-        assert_eq!((trace.id.as_str(), trace.origin.as_str()), ("c-1", "user"));
+        assert_eq!((trace.id.as_str(), trace.origin), ("c-1", TraceOrigin::User));
         assert_eq!(trace.turn_ids, ["c-1", "c-1l", "c-2"]);
         let detail =
             detail(&ReadCache::new(), &home.paths, "c-1l", &[], &nypi_vault::secrets::SecretScrubber::default())
@@ -1187,9 +1276,9 @@ mod tests {
         let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         let trace = list.traces.iter().find(|trace| trace.id == "c-1").expect("the user's trace");
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
-        assert_eq!(trace.origin, "user");
-        assert_eq!(trace.status, "ok");
-        assert_eq!(trace.planes, ["chat", "principal", "worker"]);
+        assert_eq!(trace.origin, TraceOrigin::User);
+        assert_eq!(trace.status, TraceStatus::Ok);
+        assert_eq!(trace.planes, [Plane::Chat, Plane::Principal, Plane::Worker]);
         assert_eq!(trace.turn_ids, ["c-1", "c-2"]);
         assert_eq!((trace.tasks_count, trace.activations_count, trace.rounds), (2, 2, 1));
         assert!(trace.has_retry && !trace.has_error);
@@ -1228,18 +1317,20 @@ mod tests {
         let tool = span(&detail, "task:t-1/tool:w1");
         assert_eq!(tool.duration_ms, 1200);
         assert_eq!(tool.start_ms, 15_000);
-        let retry = detail.spans.iter().find(|span| span.kind == "retry").unwrap();
-        assert_eq!((retry.plane.as_str(), retry.duration_ms), ("harness", 2000));
+        let retry = detail.spans.iter().find(|span| span.kind == SpanKind::Retry).unwrap();
+        assert_eq!((retry.plane, retry.duration_ms), (Plane::Harness, 2000));
         assert!(matches!(&retry.detail, SpanPayload::Retry { attempt: 1, max_attempts: 3, .. }));
         let review = span(&detail, "act:a-p1/review");
         assert!(matches!(&review.detail, SpanPayload::Review { accepted: true, .. }));
         let model = span(&detail, "act:a-p0/m1");
-        assert_eq!((model.kind.as_str(), model.cache_read_tokens, model.duration_ms), ("model", 800, 1500));
+        assert_eq!((model.kind, model.cache_read_tokens, model.duration_ms), (SpanKind::Model, 800, 1500));
         assert!(matches!(&span(&detail, "turn:c-1").detail, SpanPayload::Chat { signals, .. } if signals.len() == 1));
         assert!(matches!(&span(&detail, "task:t-1").detail, SpanPayload::Worker { task_id, .. } if task_id == "t-1"));
-        assert!(
-            matches!(&span(&detail, "act:a-p0").detail, SpanPayload::Principal { trigger_kind, .. } if trigger_kind == "userSignal")
-        );
+        // What the journal wrote as `P0 User` and `userSignal` goes out as what they name.
+        assert!(matches!(
+            &span(&detail, "act:a-p0").detail,
+            SpanPayload::Principal { priority: ActivationPriority::P0, trigger_kind: ActivationKind::UserSignal, .. }
+        ));
         assert_eq!(detail.summary.span_count as usize, detail.spans.len());
         // Asked by any id in it, the same trace.
         assert_eq!(
@@ -1280,9 +1371,9 @@ mod tests {
 
         let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
         let by_id = |id: &str| list.traces.iter().find(|trace| trace.id == id).unwrap();
-        assert_eq!((by_id("c-old").origin.as_str(), by_id("c-old").total_cost), ("user", 0.1));
+        assert_eq!((by_id("c-old").origin, by_id("c-old").total_cost), (TraceOrigin::User, 0.1));
         let old = by_id("a-old");
-        assert_eq!((old.origin.as_str(), old.total_cost, old.cache_hit_pct), ("schedule", 0.03, None));
+        assert_eq!((old.origin, old.total_cost, old.cache_hit_pct), (TraceOrigin::Schedule, 0.03, None));
         let detail =
             detail(&ReadCache::new(), &home.paths, "a-old", &[], &nypi_vault::secrets::SecretScrubber::default())
                 .unwrap();
@@ -1324,7 +1415,7 @@ mod tests {
             detail(&ReadCache::new(), &home.paths, "c-3", &[], &nypi_vault::secrets::SecretScrubber::default())
                 .unwrap();
         let delivery = span(&detail, "delivery:c-4");
-        assert_eq!((delivery.kind.as_str(), delivery.parent_id.as_deref()), ("delivery", Some("task:t-3")));
+        assert_eq!((delivery.kind, delivery.parent_id.as_deref()), (SpanKind::Delivery, Some("task:t-3")));
         assert_eq!(delivery.ref_id.as_deref(), Some("c-4"));
         assert!(
             matches!(&delivery.detail, SpanPayload::Delivery { must_convey, .. } if must_convey == &["The answer"])
@@ -1382,11 +1473,11 @@ mod tests {
         });
 
         let all = list(&ReadCache::new(), &home.paths, &query(""), &[]);
-        let origin = |id: &str| all.traces.iter().find(|trace| trace.id == id).map(|trace| trace.origin.clone());
-        assert_eq!(origin("a-s").as_deref(), Some("schedule"));
-        assert_eq!(origin("a-w").as_deref(), Some("webhook"));
-        assert_eq!(origin("a-i").as_deref(), Some("dmn"));
-        assert_eq!(origin("t-9").as_deref(), Some("direct"));
+        let origin = |id: &str| all.traces.iter().find(|trace| trace.id == id).map(|trace| trace.origin);
+        assert_eq!(origin("a-s"), Some(TraceOrigin::Schedule));
+        assert_eq!(origin("a-w"), Some(TraceOrigin::Webhook));
+        assert_eq!(origin("a-i"), Some(TraceOrigin::Dmn));
+        assert_eq!(origin("t-9"), Some(TraceOrigin::Direct));
         // Newest first.
         assert_eq!(all.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["t-9", "a-i", "a-w", "a-s"]);
 
@@ -1403,7 +1494,12 @@ mod tests {
         assert_eq!(ids("anomaly=low_cache"), ["a-w"]);
         assert!(ids("anomaly=retry").is_empty() && ids("anomaly=unchecked").is_empty());
         assert_eq!(ids("origin=dmn"), ["a-i"]);
+        assert_eq!(ids("origin=direct"), ["t-9"]);
         assert_eq!(ids("origin=autonomous").len(), 4);
+        assert_eq!(ids("status=ok").len(), 3);
+        // An address written before the tags were typed names them as it did; a tag that names
+        // nothing finds nothing, never everything.
+        assert!(ids("origin=user").is_empty() && ids("origin=nowhere").is_empty() && ids("status=nothing").is_empty());
         assert_eq!(ids("q=morning"), ["a-s"]);
         let cut = list(&ReadCache::new(), &home.paths, &query("limit=2"), &[]);
         assert_eq!((cut.traces.len(), cut.total), (2, 4));
@@ -1435,14 +1531,14 @@ mod tests {
             home.tool_result(34, "p-think", "s-think", "w-1", "a b c", false),
         ]);
         let flights = [PlaneLive {
-            plane: "worker".into(),
+            plane: Plane::Worker,
             id: "process-2".into(),
-            step: "Thinking".into(),
+            step: thinking(),
             task_id: Some("t-think".into()),
             tools: vec![nypi_board_proto::ToolLive {
                 call_id: "w-1".into(),
                 name: "ls".into(),
-                status: "ok".into(),
+                status: ToolStatus::Ok,
                 ..Default::default()
             }],
             ..Default::default()
@@ -1455,11 +1551,62 @@ mod tests {
             &nypi_vault::secrets::SecretScrubber::default(),
         )
         .unwrap();
-        assert_eq!(span(&detail, "task:t-think").status, "running");
-        assert_eq!(span(&detail, "task:t-think/tool:w-1").status, "ok");
+        assert_eq!(span(&detail, "task:t-think").status, TraceStatus::Running);
+        assert_eq!(span(&detail, "task:t-think/tool:w-1").status, TraceStatus::Ok);
         let now = span(&detail, "task:t-think/now");
-        assert_eq!((now.status.as_str(), now.label.as_str()), ("running", "Model call"));
+        assert_eq!((now.status, now.label.as_str()), (TraceStatus::Running, "Model call"));
         assert!(now.duration_ms >= 30_000, "{}", now.duration_ms);
+    }
+
+    /// What came of an approval is a fact with the words said beside it (decision D148), never
+    /// one sentence of the two.
+    #[test]
+    fn an_approval_goes_out_as_its_decision_and_what_was_said() {
+        let home = Home::new();
+        home.task(TaskSpec {
+            id: "t-ask",
+            goal: "Clear the build",
+            created: 40,
+            state: "running",
+            pulse: "p-ask",
+            session: "s-ask",
+            ..Default::default()
+        });
+        let asked = |ago: i64, call: &str| {
+            let request = json!({ "callId": call, "tool": "bash", "summary": "rm -rf build/" });
+            home.record(ago, "approval", "p-ask", "s-ask", json!({ "request": request }))
+        };
+        let answered = |ago: i64, call: &str, approved: bool, note: &str| {
+            let decision = json!({ "callId": call, "approved": approved, "note": note });
+            home.record(ago, "approval", "p-ask", "s-ask", json!({ "decision": decision }))
+        };
+        home.audit(&[
+            home.pulse(40, "p-ask", None, json!({ "kind": "userMessage" })),
+            asked(30, "w-1"),
+            answered(28, "w-1", false, "not that folder"),
+            asked(20, "w-2"),
+            answered(19, "w-2", true, ""),
+            asked(10, "w-3"),
+        ]);
+        let detail =
+            detail(&ReadCache::new(), &home.paths, "t-ask", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap();
+        let approvals: Vec<_> = detail
+            .spans
+            .iter()
+            .filter_map(|span| match &span.detail {
+                SpanPayload::Approval { decision, note, .. } => Some((*decision, note.as_str(), span.status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            approvals,
+            [
+                (ApprovalDecision::Denied, "not that folder", TraceStatus::Ok),
+                (ApprovalDecision::Approved, "", TraceStatus::Ok),
+                (ApprovalDecision::Waiting, "", TraceStatus::Waiting),
+            ]
+        );
     }
 
     #[test]
@@ -1497,24 +1644,24 @@ mod tests {
             ),
         ]);
         let flights = [
-            PlaneLive { plane: "principal".into(), id: "a-run".into(), step: "Thinking".into(), ..Default::default() },
+            PlaneLive { plane: Plane::Principal, id: "a-run".into(), step: thinking(), ..Default::default() },
             PlaneLive {
-                plane: "worker".into(),
+                plane: Plane::Worker,
                 id: "process-1".into(),
-                step: "Calling bash".into(),
+                step: Step::Tool { since: String::new(), name: "bash".into(), summary: "make".into() },
                 task_id: Some("t-run".into()),
                 tools: vec![nypi_board_proto::ToolLive {
                     call_id: "w-run".into(),
                     name: "bash".into(),
-                    status: "running".into(),
+                    status: ToolStatus::Running,
                     ..Default::default()
                 }],
                 ..Default::default()
             },
             PlaneLive {
-                plane: "chat".into(),
+                plane: Plane::Chat,
                 id: "p-chat".into(),
-                step: "Writing".into(),
+                step: writing(),
                 origin: "the user".into(),
                 origin_kind: nypi_board_proto::OriginKind::UserSay,
                 started_at: home.ago(2),
@@ -1523,17 +1670,17 @@ mod tests {
         ];
         let list = list(&ReadCache::new(), &home.paths, &query(""), &flights);
         let trace = list.traces.iter().find(|trace| trace.id == "c-5").unwrap();
-        assert_eq!((trace.status.as_str(), trace.ended_at.as_ref()), ("running", None));
+        assert_eq!((trace.status, trace.ended_at.as_ref()), (TraceStatus::Running, None));
         assert!(trace.duration_ms >= 60_000);
         let detail =
             detail(&ReadCache::new(), &home.paths, "c-5", &flights, &nypi_vault::secrets::SecretScrubber::default())
                 .unwrap();
-        assert_eq!(span(&detail, "act:a-run").status, "running");
-        assert_eq!(span(&detail, "task:t-run").status, "running");
-        assert_eq!(span(&detail, "task:t-run/tool:w-run").status, "running");
+        assert_eq!(span(&detail, "act:a-run").status, TraceStatus::Running);
+        assert_eq!(span(&detail, "task:t-run").status, TraceStatus::Running);
+        assert_eq!(span(&detail, "task:t-run/tool:w-run").status, TraceStatus::Running);
         // The activation's step under way is a row of its own, open from its last step to now.
         let now = span(&detail, "act:a-run/now");
-        assert_eq!((now.status.as_str(), now.label.as_str()), ("running", "Model call 1 · Thinking"));
+        assert_eq!((now.status, now.label.as_str()), (TraceStatus::Running, "Model call 1 · Thinking"));
         assert_eq!(now.parent_id.as_deref(), Some("act:a-run"));
         let tool = span(&detail, "act:a-run/tool:call-start_task-50");
         assert_eq!(now.start_ms, tool.start_ms + tool.duration_ms, "it starts where the last step ended");
@@ -1542,7 +1689,7 @@ mod tests {
         assert!(!detail.spans.iter().any(|span| span.id == "task:t-run/now"));
         // Chat's turn for the user, not logged yet, is a trace of its own.
         let live = list.traces.iter().find(|trace| trace.id == "live-p-chat").expect("the turn in flight");
-        assert_eq!((live.status.as_str(), live.origin.as_str()), ("running", "user"));
+        assert_eq!((live.status, live.origin), (TraceStatus::Running, TraceOrigin::User));
         assert!(
             super::detail(
                 &ReadCache::new(),
@@ -1553,7 +1700,12 @@ mod tests {
             )
             .is_some()
         );
-        assert!(list.traces.iter().filter(|trace| trace.status == "running").count() == 2);
+        assert!(list.traces.iter().filter(|trace| trace.status == TraceStatus::Running).count() == 2);
+        // A flight that ended is kept a moment with its step idle, and is nothing under way.
+        let ended: Vec<PlaneLive> =
+            flights.iter().cloned().map(|flight| PlaneLive { step: Step::Idle, ..flight }).collect();
+        let quiet = super::list(&ReadCache::new(), &home.paths, &query(""), &ended);
+        assert!(!quiet.traces.iter().any(|trace| trace.id == "live-p-chat"));
     }
 
     /// Decision D132: chat's flight conveying an activation's stimulus shows under that
@@ -1583,9 +1735,9 @@ mod tests {
             );
         }
         let flight = PlaneLive {
-            plane: "chat".into(),
+            plane: Plane::Chat,
             id: "p-s".into(),
-            step: "Writing".into(),
+            step: writing(),
             origin: "Telling the user what the Principal found".into(),
             origin_kind: nypi_board_proto::OriginKind::PrincipalStimulus,
             activation_id: Some("a-s".into()),
@@ -1650,11 +1802,16 @@ mod tests {
         );
         let reads = ReadCache::new();
         let first = detail(&reads, &home.paths, "t-a", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap();
-        assert!(first.spans.iter().any(|span| span.kind == "activation" && span.ref_id.as_deref() == Some("a-batch")));
+        assert!(
+            first
+                .spans
+                .iter()
+                .any(|span| span.kind == SpanKind::Activation && span.ref_id.as_deref() == Some("a-batch"))
+        );
         let second = detail(&reads, &home.paths, "t-b", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap();
         assert_eq!(second.summary.id, "t-b", "a trace of its own");
-        assert!(!second.spans.iter().any(|span| span.kind == "activation"));
-        let review = second.spans.iter().find(|span| span.kind == "review").expect("where it was reviewed");
+        assert!(!second.spans.iter().any(|span| span.kind == SpanKind::Activation));
+        let review = second.spans.iter().find(|span| span.kind == SpanKind::Review).expect("where it was reviewed");
         assert_eq!(
             (review.ref_id.as_deref(), review.label.as_str()),
             (Some("a-batch"), "Reviewed with other tasks in a-batch")

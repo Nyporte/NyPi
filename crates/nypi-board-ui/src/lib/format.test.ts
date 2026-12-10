@@ -1,6 +1,6 @@
 // How money, tokens, Cache Hit, durations, and dates read.
 import { describe, expect, it } from "vitest";
-import { ago, cacheHit, clock, cost, dayLabel, dueDay, dueOver, duration, isPast, localDay, moneyTick, pct, plural, priorityCode, shortDate, shortModel, stamp, tokens, until, usageLine, withoutFrontMatter } from "./format";
+import { ago, cacheHit, clock, cost, dayLabel, dueDay, dueOver, duration, isPast, localDay, moneyTick, pct, plural, shortDate, shortModel, stamp, tokens, until, usageLine, withoutFrontMatter } from "./format";
 
 describe("format", () => {
   it("cost: two significant digits below a dollar, cents above, whole dollars from a thousand", () => {
@@ -106,7 +106,6 @@ describe("format", () => {
   it("names", () => {
     expect(shortModel("anthropic/claude-x")).toBe("claude-x");
     expect(shortModel("plain")).toBe("plain");
-    expect(priorityCode("P1 Event")).toBe("P1");
   });
 });
 

@@ -10,11 +10,10 @@ import { cost, duration, pct, stamp, tokens } from "@/lib/format";
 import { pageParams, useBackLink, withoutKeys } from "@/lib/routes";
 import { useWide, useWidth } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
+import { PLANE, TRACE_BEGUN } from "@/lib/words";
 import { SpanDetail } from "@/components/detail/SpanDetail";
-import { ErrorNote, PLANE_NAME, PlaneDot, Skeleton, StatusTag } from "@/components/ui";
+import { ErrorNote, PlaneDot, Skeleton, StatusTag } from "@/components/ui";
 import { Waterfall } from "@/components/waterfall/Waterfall";
-
-const ORIGIN: Record<string, string> = { user: "由你发起", schedule: "由定时任务发起", webhook: "由 Webhook 发起", dmn: "由履职复盘发起", direct: "直接启动" };
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
@@ -53,7 +52,7 @@ export function TraceDetailPane({ id }: { id: string }) {
         )}
         <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
           <StatusTag status={s.status} />
-          <span>{ORIGIN[s.origin] ?? s.origin}</span>
+          <span>{TRACE_BEGUN[s.origin]}</span>
           <span>·</span>
           <span className="num">{stamp(s.startedAt)}</span>
           {s.rootTurnId && (
@@ -69,7 +68,7 @@ export function TraceDetailPane({ id }: { id: string }) {
             <span key={p} className="inline-flex items-center gap-1.5">
               {i > 0 && <span className="text-ink-3">→</span>}
               <PlaneDot plane={p} />
-              {PLANE_NAME[p] ?? p}
+              {PLANE[p]}
             </span>
           ))}
           {s.hasError && (

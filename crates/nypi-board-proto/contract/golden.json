@@ -56,7 +56,7 @@
             "goal": "Index the vault"
           },
           "state": "interrupted",
-          "note": "Its process ended before the task did.",
+          "note": "",
           "since": "2026-11-30T09:02:00Z"
         },
         {
@@ -191,9 +191,13 @@
           "live": {
             "plane": "principal",
             "id": "a-7",
-            "step": "Calling start_task",
+            "step": {
+              "kind": "tool",
+              "since": "2026-11-30T09:00:03Z",
+              "name": "start_task",
+              "summary": "Clean the build"
+            },
             "tail": "",
-            "at": "",
             "origin": "",
             "model": "",
             "startedAt": "",
@@ -288,8 +292,8 @@
         "id": "t3",
         "goal": "Index the vault"
       },
-      "state": "interrupted",
-      "note": "Its process ended before the task did.",
+      "state": "stalled",
+      "note": "No word from the model for ten minutes.",
       "since": "2026-11-30T09:02:00Z"
     },
     {
@@ -326,8 +330,7 @@
     },
     {
       "kind": "writing",
-      "since": "2026-11-30T09:00:02Z",
-      "tail": "Done: the build"
+      "since": "2026-11-30T09:00:02Z"
     },
     {
       "kind": "tool",
@@ -683,9 +686,11 @@
       "live": {
         "plane": "chat",
         "id": "c-1",
-        "step": "Writing",
+        "step": {
+          "kind": "writing",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "On",
-        "at": "2026-11-30T09:00:00Z",
         "origin": "clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
@@ -705,9 +710,11 @@
       "live": {
         "plane": "chat",
         "id": "c-2",
-        "step": "Writing",
+        "step": {
+          "kind": "writing",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "On",
-        "at": "2026-11-30T09:00:00Z",
         "origin": "a lookup for the user: clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
@@ -727,9 +734,11 @@
       "live": {
         "plane": "chat",
         "id": "c-3",
-        "step": "Writing",
+        "step": {
+          "kind": "writing",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "On",
-        "at": "2026-11-30T09:00:00Z",
         "origin": "the Principal: build cleaned",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
@@ -750,9 +759,13 @@
       "live": {
         "plane": "principal",
         "id": "a-7",
-        "step": "Calling start_task",
+        "step": {
+          "kind": "tool",
+          "since": "2026-11-30T09:00:00Z",
+          "name": "start_task",
+          "summary": "Clean the build"
+        },
         "tail": "On",
-        "at": "2026-11-30T09:00:00Z",
         "origin": "clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
@@ -772,9 +785,13 @@
       "live": {
         "plane": "worker",
         "id": "r3",
-        "step": "Calling bash",
+        "step": {
+          "kind": "tool",
+          "since": "2026-11-30T09:00:00Z",
+          "name": "bash",
+          "summary": "rm -rf build/"
+        },
         "tail": "On",
-        "at": "2026-11-30T09:00:00Z",
         "origin": "Clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
@@ -795,9 +812,11 @@
       "live": {
         "plane": "principal",
         "id": "a-8",
-        "step": "Thinking",
+        "step": {
+          "kind": "thinking",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "",
-        "at": "",
         "origin": "",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
@@ -1453,25 +1472,26 @@
       "kind": "approval",
       "tool": "bash",
       "summary": "rm -rf build/",
-      "decision": "approved"
+      "decision": "denied",
+      "note": "not that folder"
     }
   ],
   "SettingsView": [
     {
       "models": [
         {
+          "slot": "chat",
           "key": "chat.model",
-          "title": "Chat",
-          "about": "Answers the user.",
           "model": "provider/model-a",
+          "appliesFrom": "turn",
           "thinkingKey": "chat.thinking",
           "thinking": "low"
         },
         {
+          "slot": "principal",
           "key": "principal.model",
-          "title": "Principal",
-          "about": "Decides.",
-          "fallback": "the Work model"
+          "fallback": "work",
+          "appliesFrom": "takeover"
         }
       ],
       "catalog": [
@@ -1493,7 +1513,6 @@
       "prompts": [
         {
           "name": "chat",
-          "title": "Chat",
           "reads": "Every chat turn",
           "text": "Be brief, {{user_ref}}.",
           "builtin": "Be brief.",
@@ -1504,7 +1523,6 @@
         },
         {
           "name": "worker",
-          "title": "Worker",
           "reads": "Every task",
           "text": "Work.",
           "builtin": "Work.",
@@ -1521,7 +1539,7 @@
         ],
         "agent": "other",
         "agentModel": "model-c",
-        "problem": "The coding agent other is turned off.",
+        "problem": "off",
         "fallbackToNative": true,
         "nativeModel": "provider/model-a"
       },
@@ -1552,6 +1570,202 @@
         "periodicMinutes": 60,
         "reviewsToday": 0
       }
+    }
+  ],
+  "Plane": [
+    "chat",
+    "principal",
+    "worker",
+    "harness"
+  ],
+  "ToolStatus": [
+    "running",
+    "ok",
+    "failed"
+  ],
+  "TaskStanding": [
+    "planned",
+    "running",
+    "waiting",
+    "blocked",
+    "done",
+    "failed",
+    "cancelled",
+    "stalled",
+    "interrupted"
+  ],
+  "RunEnd": [
+    "done",
+    "blocked",
+    "failed",
+    "continuing",
+    "other"
+  ],
+  "TurnOrigin": [
+    "userSay",
+    "chatLookup",
+    "principalStimulus",
+    "other"
+  ],
+  "ActivationPriority": [
+    "P0 User",
+    "P1 Event",
+    "P2 Idle",
+    "other"
+  ],
+  "ActivationKind": [
+    "userSignal",
+    "taskSettled",
+    "taskSettledBatch",
+    "inbound",
+    "schedulePrompt",
+    "idle",
+    "other"
+  ],
+  "ActivationState": [
+    "queued",
+    "active",
+    "suspended",
+    "joined",
+    "finished",
+    "stopped",
+    "other"
+  ],
+  "TraceOrigin": [
+    "user",
+    "schedule",
+    "webhook",
+    "dmn",
+    "direct"
+  ],
+  "TraceStatus": [
+    "running",
+    "ok",
+    "error",
+    "waiting",
+    "cancelled",
+    "interrupted"
+  ],
+  "SpanKind": [
+    "turn",
+    "activation",
+    "briefing",
+    "task",
+    "tool",
+    "review",
+    "delivery",
+    "evidence",
+    "retry",
+    "compaction",
+    "approval",
+    "model"
+  ],
+  "OutboxStatus": [
+    "pending",
+    "sent",
+    "seen",
+    "failed"
+  ],
+  "ScheduleAction": [
+    "notify",
+    "prompt"
+  ],
+  "Weekday": [
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun"
+  ],
+  "CommandWhen": [
+    "succeeds",
+    "changes"
+  ],
+  "ModelSlot": [
+    "chat",
+    "lookup",
+    "principal",
+    "work",
+    "reflection",
+    "portrait",
+    "idle",
+    "observer",
+    "guardian"
+  ],
+  "AppliesFrom": [
+    "turn",
+    "lookup",
+    "activation",
+    "takeover",
+    "task",
+    "request",
+    "pass"
+  ],
+  "ActivityKind": [
+    "task",
+    "alert",
+    "approval",
+    "trigger",
+    "reflection",
+    "board"
+  ],
+  "RunnerProblem": ["notSetUp", "off"],
+  "GoalTerm": ["short", "medium", "long"],
+  "BriefingKind": [
+    "plan",
+    "entity",
+    "playbook",
+    "memory",
+    "asset",
+    "findings",
+    "conversation",
+    "material",
+    "digest",
+    "inbox",
+    "reviews",
+    "other"
+  ],
+  "SpecialistKind": ["native", "external"],
+  "ApprovalDecision": ["approved", "denied", "waiting"],
+  "ScheduleTrigger": [
+    {
+      "kind": "at",
+      "at": "2026-12-24T00:30:00+00:00"
+    },
+    {
+      "kind": "every",
+      "minutes": 30
+    },
+    {
+      "kind": "daily",
+      "time": "09:00",
+      "weekdays": []
+    },
+    {
+      "kind": "daily",
+      "time": "18:30",
+      "weekdays": [
+        "mon",
+        "fri"
+      ]
+    },
+    {
+      "kind": "fileChanged",
+      "path": "~/site/orders.csv"
+    },
+    {
+      "kind": "command",
+      "command": "test -f `date +%F`.done",
+      "everyMinutes": 5,
+      "when": "succeeds"
+    },
+    {
+      "kind": "command",
+      "command": "git ls-remote origin main",
+      "everyMinutes": 15,
+      "when": "changes"
     }
   ]
 }

@@ -79,16 +79,27 @@ pub struct PrincipalSetting {
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
-    /// Why the agent cannot run as the settings are: turned off, or not set up.
+    /// Why the agent cannot run as the settings are; None when it can.
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
+    pub problem: Option<RunnerProblem>,
     /// Whether NyPi's own loop takes an activation over when the agent fails.
     pub fallback_to_native: bool,
     /// The model of NyPi's own loop: `principal.model`, else the Work model; None when neither is set.
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_model: Option<String>,
+}
+
+/// Why the settings do not let a coding agent run.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunnerProblem {
+    /// No agent of that name is under `tasks.acpAgents`.
+    NotSetUp,
+    /// It is set up, and turned off.
+    Off,
 }
 
 /// Something the Principal may be set to run on.
@@ -106,23 +117,25 @@ pub struct RunnerChoice {
     pub available: bool,
 }
 
-/// One model a part of Lucia runs on.
+/// One model a part of Lucia runs on. The card says which part, what runs without a model of its
+/// own, and when a choice takes effect as facts; the page has the words for each (decision D148).
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSetting {
-    /// The settings key, as `chat.model`.
+    pub slot: ModelSlot,
+    /// The settings key, as `chat.model`: what `setModel` takes.
     pub key: String,
-    pub title: String,
-    pub about: String,
     /// The model chosen; None when none is.
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// What runs without one ("the Work model"); None when one is needed.
+    /// The part whose model runs when none is chosen here; None when this one needs its own.
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<String>,
+    pub fallback: Option<ModelSlot>,
+    /// What a model chosen now first runs; whatever is under way finishes on the one it began with.
+    pub applies_from: AppliesFrom,
     /// Its thinking level's key and value, for the parts that have one.
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +143,53 @@ pub struct ModelSetting {
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+}
+
+/// A part of Lucia that runs on a model (`SlotId` in nypi-core).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelSlot {
+    /// Chat's first reply.
+    Chat,
+    /// Chat's read-only lookups.
+    Lookup,
+    /// The Principal, in NyPi's own loop.
+    Principal,
+    /// The workers.
+    Work,
+    /// The look back after a finished task.
+    Reflection,
+    /// The portrait of the user's preferences.
+    Portrait,
+    /// A Global Duty Review run by hand where no Principal is.
+    Idle,
+    /// The observer of a long run.
+    Observer,
+    /// The approval reviewer.
+    Guardian,
+}
+
+/// What a newly chosen model first runs: the next one of these to begin.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppliesFrom {
+    /// Chat's next turn.
+    Turn,
+    /// Chat's next lookup.
+    Lookup,
+    /// The Principal's next activation.
+    Activation,
+    /// The next activation NyPi's own loop takes over: the Principal runs on a coding agent, and
+    /// this model only stands in when that fails.
+    Takeover,
+    /// The next task that starts, and the look back on it.
+    Task,
+    /// The next approval request.
+    Request,
+    /// The next time the part runs: a pass with no longer run of its own.
+    Pass,
 }
 
 /// A model there is to choose.
@@ -152,8 +212,9 @@ pub struct ModelChoice {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptSetting {
+    /// Its id: the file is `<name>.md`.
     pub name: String,
-    pub title: String,
+    /// What reads it and when, in English as the prompts themselves are.
     pub reads: String,
     /// The text in use now.
     pub text: String,

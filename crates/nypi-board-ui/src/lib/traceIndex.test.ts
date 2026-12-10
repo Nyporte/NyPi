@@ -94,7 +94,7 @@ describe("the Traces page's list follows the stream (decision D122)", () => {
     const list = listed([older]);
     const since = index.rev;
     const newer = trace("tr-2", { startedAt: "2026-11-30T11:00:00Z" });
-    const settled = { ...older, status: "error", hasError: true };
+    const settled: TraceSummary = { ...older, status: "error", hasError: true };
     applyTraces(index, [newer, settled]);
     const { list: next, refetch } = applyToList(list, index, since, ALL, NOW);
     expect(refetch).toBe(false);

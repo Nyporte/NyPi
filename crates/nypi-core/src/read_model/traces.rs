@@ -46,6 +46,33 @@ pub enum Node {
     Task(String),
 }
 
+/// Where a trace began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceOrigin {
+    /// A chat turn of the user's.
+    User,
+    Schedule,
+    /// Material on the inbound webhook.
+    Webhook,
+    /// A Global Duty Review.
+    Dmn,
+    /// Anything else: a task from a terminal, a stimulus with nothing above it.
+    Direct,
+}
+
+impl TraceOrigin {
+    /// As a model reads it (`inspect_system`), and as the board's addresses name it (`?origin=`).
+    pub fn label(self) -> &'static str {
+        match self {
+            TraceOrigin::User => "user",
+            TraceOrigin::Schedule => "schedule",
+            TraceOrigin::Webhook => "webhook",
+            TraceOrigin::Dmn => "dmn",
+            TraceOrigin::Direct => "direct",
+        }
+    }
+}
+
 /// A stimulus turn that carried a `direct` task's answer (decision D105): the task, and the
 /// journal's line of the delivery when there is one.
 #[derive(Clone, Debug, PartialEq)]
@@ -346,29 +373,28 @@ impl<'p> Store<'p> {
         nodes
     }
 
-    /// Where a trace began: `user` (a chat turn of the user's), `schedule`, `webhook`, `dmn` (idle
-    /// time), or `direct` (anything else: a task from a terminal, a stimulus with nothing above it).
-    pub fn origin(&self, root: &Node) -> &'static str {
+    /// Where a trace began.
+    pub fn origin(&self, root: &Node) -> TraceOrigin {
         match root {
-            Node::Turn(index) if self.turns[*index].origin == "userSay" => "user",
-            Node::Turn(_) => "direct",
+            Node::Turn(index) if self.turns[*index].origin == "userSay" => TraceOrigin::User,
+            Node::Turn(_) => TraceOrigin::Direct,
             Node::Act(id) => match self.act(id).map(|act| act.kind.clone()).unwrap_or_default().as_str() {
-                "userSignal" => "user",
-                "schedulePrompt" => "schedule",
-                "inbound" => "webhook",
-                "idle" => "dmn",
-                _ => "direct",
+                "userSignal" => TraceOrigin::User,
+                "schedulePrompt" => TraceOrigin::Schedule,
+                "inbound" => TraceOrigin::Webhook,
+                "idle" => TraceOrigin::Dmn,
+                _ => TraceOrigin::Direct,
             },
             Node::Task(id) => {
                 let origin = self.task(id).map(|task| task.origin.to_lowercase()).unwrap_or_default();
                 if origin.contains("schedul") {
-                    "schedule"
+                    TraceOrigin::Schedule
                 } else if origin.contains("dmn") || origin.contains("idle") {
-                    "dmn"
+                    TraceOrigin::Dmn
                 } else if origin.contains("webhook") || origin.contains("inbound") {
-                    "webhook"
+                    TraceOrigin::Webhook
                 } else {
-                    "direct"
+                    TraceOrigin::Direct
                 }
             }
         }
@@ -587,7 +613,7 @@ impl<'s, 'p> Outline<'s, 'p> {
         let mut text = format!(
             "### Trace {} ({}; {}): {} prompt token(s){hit}, {} out, ${:.4}",
             self.store.trace_id(root),
-            self.store.origin(root),
+            self.store.origin(root).label(),
             planes.join(" → "),
             usage.prompt_tokens(),
             usage.output_tokens,

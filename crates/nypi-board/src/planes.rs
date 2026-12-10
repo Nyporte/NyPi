@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    ActivationCard, ActivationDetail, ActivationRow, ActivationStep, BriefingItemView, BriefingView, ChatCard,
-    ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, Planes, PrincipalCard, SignalPill, StimulusView, TaskNode,
-    TurnAttachment, VaultFolder, VaultNoteText, VaultView,
+    ActivationCard, ActivationDetail, ActivationPriority, ActivationRow, ActivationStep, BriefingItemView,
+    BriefingView, ChatCard, ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, GoalTerm, Planes, PrincipalCard,
+    SignalPill, StimulusView, TaskNode, TurnAttachment, VaultFolder, VaultNoteText, VaultView, read_tag,
 };
 use nypi_core::config::{Paths, Settings};
-use nypi_core::goals::{Goal, GoalsFile};
+use nypi_core::goals::{Goal, GoalsFile, Term};
 use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
 use nypi_core::principal::{self, ActivationEvent, DecisionJournal};
 use nypi_core::read_model::activations::{self, Act};
@@ -52,11 +52,20 @@ pub fn planes(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTi
     }
 }
 
+/// How urgent an activation is, on the wire.
+pub(super) fn priority(priority: principal::Priority) -> ActivationPriority {
+    match priority {
+        principal::Priority::P0 => ActivationPriority::P0,
+        principal::Priority::P1 => ActivationPriority::P1,
+        principal::Priority::P2 => ActivationPriority::P2,
+    }
+}
+
 fn card_of(view: &principal::ActivationView) -> ActivationCard {
     ActivationCard {
         id: view.id.clone(),
-        priority: view.priority.label().into(),
-        kind: view.kind.clone(),
+        priority: priority(view.priority),
+        kind: read_tag(&view.kind),
         topic: view.topic.clone(),
         steps: view.steps as u32,
         created: view.created.clone(),
@@ -279,7 +288,7 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
     ChatTurn {
         turn_id: turn.turn_id.clone(),
         at: turn.at.clone(),
-        origin: turn.origin.clone(),
+        origin: read_tag(&turn.origin),
         parent_turn_id: turn.parent_turn_id.clone(),
         ttft_ms: turn.ttft_ms,
         focus: turn.focus.as_ref().map(|focus| focus.to_string()),
@@ -333,14 +342,16 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
     }
 }
 
-/// An activation's summary (`read_model::activations::Row`), on the wire.
+/// An activation's summary (`read_model::activations::Row`), on the wire. Its priority, kind, and
+/// state are read as the logs keep them: one that no version knows is the catch-all, never a
+/// line left out (decision D148).
 fn activation_row(row: activations::Row) -> ActivationRow {
     ActivationRow {
         id: row.id,
-        priority: row.priority,
-        kind: row.kind,
+        priority: read_tag(&row.priority),
+        kind: read_tag(&row.kind),
         topic: row.topic,
-        state: row.state,
+        state: read_tag(&row.state),
         created: row.created,
         finished: row.finished,
         summary: row.summary,
@@ -401,7 +412,7 @@ fn activation_detail_of(row: activations::Row, act: &Act) -> ActivationDetail {
                         .items
                         .into_iter()
                         .map(|item| BriefingItemView {
-                            kind: item.kind,
+                            kind: read_tag(&item.kind),
                             title: item.title,
                             path: item.path,
                             text: item.text,
@@ -478,7 +489,11 @@ fn goal_card(paths: &Paths, goal: &Goal, tasks: &BTreeMap<TaskId, TaskRecord>) -
         project.as_ref().map(|folder| format!("{folder}/plan.md")).filter(|plan| paths.vault().join(plan).is_file());
     GoalCard {
         id: goal.id.clone(),
-        term: goal.term.label().to_lowercase(),
+        term: match goal.term {
+            Term::Short => GoalTerm::Short,
+            Term::Medium => GoalTerm::Medium,
+            Term::Long => GoalTerm::Long,
+        },
         text: goal.text.clone(),
         done: goal.done,
         due: goal.attribute("due").map(str::to_string),
@@ -651,7 +666,7 @@ mod tests {
         assert_eq!(found, vec!["/srv/site".to_string(), "~/code/app on mini".to_string()]);
         let mut shop = Goal {
             id: "g-1".into(),
-            term: nypi_core::goals::Term::Short,
+            term: Term::Short,
             done: false,
             text: "ship the shop".into(),
             attributes: Vec::new(),

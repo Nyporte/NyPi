@@ -8,8 +8,8 @@ import { memo } from "react";
 import { Link } from "react-router-dom";
 import type { ActivationCard, PlaneLive, PrincipalCard as Principal } from "@/api/types";
 import { isFlying } from "@/lib/flight";
-import { flightStepWords } from "@/lib/derive";
-import { ago, cost, plural, priorityCode, shortModel } from "@/lib/format";
+import { ago, cost, plural, shortModel } from "@/lib/format";
+import { PRIORITY, stepWords } from "@/lib/words";
 import { Since, Spinner } from "../ui";
 import { Activity } from "./Activity";
 import { ToolLine } from "./RunCard";
@@ -17,7 +17,7 @@ import { ToolLine } from "./RunCard";
 function QueueRow({ card, mark }: { card: ActivationCard; mark: string }) {
   return (
     <Link to={`/activation/${encodeURIComponent(card.id)}`} className="row-hover -mx-2 flex items-center gap-2.5 rounded-md px-2 py-1.5 text-sm">
-      <span className="tag shrink-0">{priorityCode(card.priority)}</span>
+      <span className="tag shrink-0">{PRIORITY[card.priority]}</span>
       <span className="min-w-0 truncate text-ink-2">{card.topic}</span>
       <span className="flex-1" />
       <span className="shrink-0 text-2xs text-ink-3">{mark}</span>
@@ -57,7 +57,7 @@ export const PrincipalCard = memo(function PrincipalCard({ principal, live, larg
           )}
           <p className="num mt-0.5 flex min-w-0 items-center gap-x-1.5 overflow-hidden whitespace-nowrap text-xs text-ink-3">
             <span className="font-medium text-principal">Principal</span>
-            {active && <span className="tag">{priorityCode(active.priority)}</span>}
+            {active && <span className="tag">{PRIORITY[active.priority]}</span>}
             {model && <>·<span>{model}</span></>}
             {busy ? (
               <>
@@ -79,7 +79,7 @@ export const PrincipalCard = memo(function PrincipalCard({ principal, live, larg
         <div className="mt-3.5 space-y-3">
           <p className="flex min-w-0 items-center gap-2 text-sm text-ink-2">
             {flying && <Spinner className="text-principal" />}
-            <span className="shrink-0 whitespace-nowrap text-ink">{flying ? flightStepWords(live!.step) : "步骤间隙"}</span>
+            <span className="shrink-0 whitespace-nowrap text-ink">{flying ? stepWords(live!.step) : "步骤间隙"}</span>
             {running[0] && <span className="min-w-0 truncate font-mono text-xs text-ink-3" title={running[0].summary}>{running[0].summary}</span>}
           </p>
           {flying && (

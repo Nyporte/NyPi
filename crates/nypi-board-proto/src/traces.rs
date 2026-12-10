@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ActivationStep, BriefingItemView, ChatToolCall, PinnedNote, SignalPill, StimulusView, StoryStep};
+use crate::{
+    ActivationKind, ActivationPriority, ActivationStep, BriefingItemView, ChatToolCall, PinnedNote, Plane, SignalPill,
+    StimulusView, StoryStep, TaskStanding, TurnOrigin,
+};
 
 /// `/api/traces`: the newest first.
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -58,16 +61,13 @@ pub struct TraceSummary {
     /// URL-safe; `/api/trace/<id>` and `/trace/<id>` take it as it is.
     pub id: String,
     pub title: String,
-    /// `user` (a chat turn), `schedule`, `webhook`, `dmn` (a Global Duty Review), or `direct` (a
-    /// task started from a terminal, with no activation above it).
-    pub origin: String,
-    /// `running`, `ok`, `error`, `waiting` (on the user or a schedule), `cancelled`.
-    pub status: String,
+    pub origin: TraceOrigin,
+    pub status: TraceStatus,
     pub started_at: String,
     pub ended_at: Option<String>,
     pub duration_ms: u64,
-    /// The planes it went through, in order of first use: `chat`, `principal`, `worker`.
-    pub planes: Vec<String>,
+    /// The planes it went through, in order of first use: chat, the Principal, a worker.
+    pub planes: Vec<Plane>,
     pub total_cost: f64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
@@ -90,6 +90,62 @@ pub struct TraceSummary {
     pub activations_count: u32,
 }
 
+/// What began a trace.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TraceOrigin {
+    /// A chat turn of the user's.
+    User,
+    /// A schedule that fired.
+    Schedule,
+    /// Material that came in on the inbound webhook.
+    Webhook,
+    /// A Global Duty Review.
+    Dmn,
+    /// A task started from a terminal, with no activation above it.
+    #[default]
+    Direct,
+}
+
+/// How a trace, or one span of it, stands.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TraceStatus {
+    Running,
+    #[default]
+    Ok,
+    Error,
+    /// On the user or a schedule.
+    Waiting,
+    Cancelled,
+    /// A task's span whose process is gone while its ledger says it runs.
+    Interrupted,
+}
+
+/// What a span of a trace is.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpanKind {
+    /// A turn of chat's.
+    #[default]
+    Turn,
+    Activation,
+    Briefing,
+    Task,
+    Tool,
+    Review,
+    Delivery,
+    Evidence,
+    Retry,
+    Compaction,
+    Approval,
+    /// One model call.
+    Model,
+}
+
 /// `/api/trace/:id`: the summary and every span, the tree flattened in pre-order (a span comes
 /// right before its children).
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -108,15 +164,11 @@ pub struct TraceSpan {
     pub id: String,
     pub parent_id: Option<String>,
     pub depth: u32,
-    /// `chat`, `principal`, `worker`, or `harness` (a retry, a compaction, an approval).
-    pub plane: String,
-    /// `turn`, `activation`, `briefing`, `task`, `tool`, `review`, `delivery`, `evidence`,
-    /// `retry`, `compaction`, `approval`, `model`.
-    pub kind: String,
+    pub plane: Plane,
+    pub kind: SpanKind,
     pub label: String,
     pub model: String,
-    /// `running`, `ok`, `error`, `waiting`, `cancelled`.
-    pub status: String,
+    pub status: TraceStatus,
     /// When it began, and its offset from the trace's start.
     pub at: String,
     pub start_ms: u64,
@@ -142,7 +194,7 @@ pub enum SpanPayload {
     #[default]
     None,
     Chat {
-        origin: String,
+        origin: TurnOrigin,
         focus: Option<String>,
         user_text: Option<String>,
         stimulus: Option<StimulusView>,
@@ -154,8 +206,8 @@ pub enum SpanPayload {
         skipped: bool,
     },
     Principal {
-        priority: String,
-        trigger_kind: String,
+        priority: ActivationPriority,
+        trigger_kind: ActivationKind,
         topic: String,
         /// What woke it, as indented JSON.
         trigger: String,
@@ -170,7 +222,7 @@ pub enum SpanPayload {
     Worker {
         task_id: String,
         goal: String,
-        state: String,
+        state: TaskStanding,
         prompt: String,
         place: String,
         brief: Option<String>,
@@ -219,6 +271,20 @@ pub enum SpanPayload {
     Approval {
         tool: String,
         summary: String,
-        decision: String,
+        decision: ApprovalDecision,
+        /// What was said with a refusal; empty when nothing was.
+        note: String,
     },
+}
+
+/// What came of an approval question.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    Approved,
+    Denied,
+    /// Not answered yet.
+    #[default]
+    Waiting,
 }

@@ -125,7 +125,7 @@ The conversation with Chat, with everything that waits on the user in it, and th
     *忽略* (Dismiss) at its end; its choices are the cards beneath its words. A choice clicked, any message sent, or
     *忽略* takes the mark off in place and one from the count, at once.
   - *An approval, a join request, and alerts* stand at the end of the conversation, just above the box, in the
-    bubbles' shape: Lucia's name, a pill for the kind (*权限*, *设备加入*, *提醒*), the same mark, and the answer on
+    bubbles' shape: Lucia's name, a pill for the kind (*审批*, *设备加入*, *警报*), the same mark, and the answer on
     it: a tool call to *允许* or *拒绝* (with a reason Lucia reads), a computer asking to join (*作为我的电脑接纳*,
     *仅执行任务*, *拒绝*, with its six-digit code as six large tiles) or a browser (*允许访问*, *拒绝*); several alerts are
     one entity with a row each, each with *忽略*. The button pressed says what is happening and then what was done.
@@ -171,8 +171,11 @@ stitches them from the planes' logs (§3).
   *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked.
 - **Goals & Campaigns:** each goal with its horizon and due date, its campaign (`10-projects/<slug>/plan.md`), and its
   tasks, with the activation that started each.
-- **Schedules** (`/api/schedules`): each schedule with when it next fires, its goal, and the activation and trace it
-  last started.
+- **Schedules** (`/api/schedules`): each schedule by what sets it off, drawn from the trigger's own parts (decision
+  D148): a time once, an interval (*每 2 小时*), a time of day with its weekdays (*每周一、周五 08:00*), a watched
+  file (*文件变化时*, the path beneath as code), or a command (*检查通过时* or *输出变化时*, the command beneath as
+  code, whole, and how often it is checked); then what firing does (*提醒你*, or *交给 Lucia*), *单次* for one that
+  does not fire again, when it next fires, its goal, and the activation and trace it last started.
 - **A task** opens on how it stands and what it is for, then the report with its references checked against the
   Evidence Manifest, the goal's plan, its brief, and its findings; *Step by step* is the whole story as a timeline
   (open while it runs), with each step's input, output, and device, the observer's nudges, the Principal's review,
@@ -224,13 +227,21 @@ keeps the last numbers in view, dimmed, until its own arrive); the day's spend l
 
 ### 2.6a Settings (`/settings`)
 
-Decision D106. *Models*: one card per part of Lucia (Conversation, Planning, Work, Looking back, Learning about you,
-Review by hand, Watching work), each with what it does, the model it runs on now, and a choice of the models NyPi has a key
-for (those without one when asked, and the one chosen always), grouped by provider; the three that think have a
-thinking level beside. A part that can run on another's model offers "Same as the Work model". *Prompts*: every
-prompt by its plain name and who reads it, folded; open, it is an editor with Save, Undo changes, Show the built-in
-text, and, for one the user changed, Restore the default (asked twice). Each says that a change applies from the next
-turn, planning step, or task, and that what is under way finishes as it began. Between them, *自主推进*: the Global
+Decision D106. *Models*: one card per part of Lucia, worded by the page from the slot the board names (decision
+D148): the planes by their own names (*Chat*, *Principal*, *Worker*), the rest by what they do (*Chat 查询*, chat's
+lookup; *反思*, the look back after a task; *Portrait*; *手动复盘*, a review started by hand where no chat model is
+set; *任务观察*, the observer; *审批审核员*, the approval reviewer). Each has what it does, the model it runs on now,
+and a choice of the models NyPi has a key for (those without one when asked, and the one chosen always), grouped by
+provider, with a thinking level beside where the part has one. A part that runs on another's model says so by that
+part's name (*与 Worker 相同*). Saving a model says from when it holds, by the slot's own fact (`appliesFrom`): the
+next turn, lookup, activation, task, or approval request, the next run of a part that runs now and then, or, for a
+Principal on a coding agent, when NyPi's own loop next takes over. Every card has an address
+(`/settings#model-<slot>`) that opens the page on it and marks it; the notice that Chat has no model (on an empty
+conversation, and under a message nobody answered) links to the Chat card. *Prompts*: every prompt by its file
+(`chat.md`), with its description from the prompt book as one technical line in English, folded; open, it is an
+editor with Save, Undo changes, Show the built-in text, and, for one the user changed, Restore the default (asked
+twice). The page says that a change applies from the next turn, activation, or task, and that what is under way
+finishes as it began. Between them, *自主推进*: the Global
 Duty Review's one card (decision D145), with a two-state switch (关闭, 开启) that saves the moment it is pressed and
 is followed at once, a sentence for the rule of its two clocks (every ten minutes while no task runs; every hour
 while tasks run), and one line of standing (today's reviews and the last one; or that it is off, or that no chat
@@ -249,13 +260,40 @@ its `kind`, words, and hours kept; `?view=plans` to the traces), `/devices` and 
 
 ### 2.8 Words
 
-The board uses the system's own names, the same in the code, the docs, and the page: *Chat*, *Principal*, *Worker*
-(the task pool), *P0* / *P1* / *P2* (an activation's priority: for the user, on events, for a Global Duty Review), *activation*,
-*Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache reads over every prompt token, cache writes included; decision D121), *Context*, *Steer*, *Interrupt
-Tool*, *Vault*, *Memory*, *Portrait*, *Self*, *Reflections*, *Schedules*, *Assets*, *Outbox*, and
-*Needs You* (the inbox). Everything else on the page is concise Chinese (decision D138): the views (实时, 工作, 大脑,
-健康, 设置), the Global Duty Review (全局履职复盘, decision D145), the actions, which speak plainly to the person pressing them (允许, 拒绝, 允许访问, 仅执行, 忽略), and the
-states, while those names stay as they are.
+**The wire carries facts, the page carries words** (decision D148). What the board sends of a state is a typed
+fact, a tag of a set the wire's types name (`nypi-board-proto`): which plane, a flight's or a process's step with
+its parts, how a task stands, what began a trace and how it went, what a span is, an activation's kind, state, and
+priority, a schedule's trigger in its parts and what firing does, a model slot with the slot it falls back to and
+from when a change holds. It is never a sentence about that fact. The page says each one in one module
+(`src/lib/words.ts`), in tables that name every tag of the set, so a tag with no word fails the page's type check
+instead of showing as it came, and no view keeps words of its own. A tag in a log an older version wrote that no
+set holds any more reads as the set's catch-all (*其他*, *未知*). Two kinds of text remain the service's own,
+English, and are drawn as technical lines, never joined into a Chinese sentence: free diagnostics (an alert's
+message, an approval's reason, a read error, a prompt's description), and, until they carry their parts too, the
+sentences the board still composes (a span's label, a raw event's line, an activation's topic, an action's answer,
+the System map's names and statuses).
+
+**The names.** A few of the system's own names stay as they are, the same in the code, the docs, and the page:
+*Chat*, *Principal*, *Worker* (the task pool), *Harness*, *P0* / *P1* / *P2* (an activation's priority: for the
+user, on events, for a Global Duty Review), *Trace*, *Span*, *Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache
+reads over every prompt token, cache writes included; decision D121), *Context*, *Token*, *Vault*, *Memory*, and
+*Portrait*. Everything else on the page is concise Chinese (decision D138), one word for one thing wherever it is
+said:
+
+- the views: 实时, 工作 (进行中, 目标, 定时任务), 大脑 (自省, 履职复盘, and 资产 beside the three kept names), 健康
+  (开销与缓存, 工具状况, 可靠性, 发件箱, 设备与节点, 系统图), and 设置; Trace's second tab is 原始事件;
+- what waits on the user: 待你处理; an approval: 审批; an alert: 警报; a join request: 设备加入; an activation: 激活;
+- the Global Duty Review: 全局履职复盘 (decision D145), as a trace's origin and an activation's kind too;
+- a schedule: 定时任务, which either tells the user (提醒你) or asks Lucia (交给 Lucia);
+- how a task stands: 待开始, 运行中, 等待中, 受阻, 已完成, 失败, 已取消, 停滞, 已中断;
+- a step: 等待模型, 思考中, 撰写中, 调用 `<tool>`, 重试 2/3, 压缩 Context, 等你允许 `<tool>`;
+- what began a trace: 你, 定时任务, Webhook, 全局履职复盘, 直接启动;
+- Settings' cards: Chat, Chat 查询, Principal, Worker, 反思, Portrait, 手动复盘, 任务观察, 审批审核员 (§2.6a);
+- the actions, which speak plainly to the person pressing them: 允许, 拒绝, 允许访问, 仅执行任务, 忽略, 引导,
+  中断工具, 停止.
+
+Where this document names a view or a control in English for what it does (*Active Pool*, *Steer*, *Interrupt
+Tool*, *Needs You*), the page shows the Chinese word above.
 
 ## 3. How the board gets its information
 
@@ -319,11 +357,18 @@ seconds while a stream follows it, so it carries only what is drawn from it: the
 the tree of tasks and the goals they serve, the devices, and the two planes in brief. What one view shows, that view
 reads where it is shown (the Vault its list, Health its telemetry, the System map its own counts).
 
+**Facts, not sentences (decision D148).** What the API and the stream say of a state is a tag of a typed set, with
+its parts beside it where it has any (§2.8). The tags are the ones the planes' logs and the page's addresses
+already held, so nothing stored is rewritten; a set read from old logs ends in a catch-all, so a line of a kind no
+version knows still reads; and a filter in an address that names no tag (`?origin=`, `?kind=`, `?state=`) matches
+nothing.
+
 **The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`,
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
 verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks), `/api/topology`
-(the System map), `/api/activity`, `/api/settings` (every model setting, the models there
-are, who runs the Principal, and every prompt; decisions D106, D137, changed by the `setModel`, `setThinking`,
+(the System map), `/api/activity`, `/api/settings` (every model setting by its slot, with the slot it falls back to
+and from when a change holds, the models there are, who runs the Principal, and every prompt; decisions D106, D137,
+D148, changed by the `setModel`, `setThinking`,
 `setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a `chat` event
 when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`. The planes' logs are files: the stream reads one when its writer says it wrote to it
@@ -336,8 +381,8 @@ elsewhere) unless it is opened with `passive=1` (D125): the same events, never c
 passive after it has been hidden for 20 seconds, and at once for one opened while hidden, and active again when it is
 seen; NyPi.app's menu-bar stream is always passive. The
 `say` action puts the user's words straight into the hub's conversation, in the process (`Voice`, D127). Since D88 every
-stream also carries `plane` events (what chat or the Principal is doing, as it reports it to the desk, `idle` when
-it ends), `/api/now` puts the current one on the planes' cards (`live`), `/api/task/:id` adds
+stream also carries `plane` events (what chat or the Principal is doing, as it reports it to the desk: its step, the
+typed `Step` a task's process has too, `idle` when it ends; decision D148), `/api/now` puts the current one on the planes' cards (`live`), `/api/task/:id` adds
 `report`, `manifest`, `verifiedRefs`, `unknownRefs`, and `uncheckedChange`, and `/api/activation/:id` adds
 `briefing`, `disposition` on its row, and `nudged` steps. Since D89 `/api/chat` and the `chat` event carry `live` too, so the Chat
 screen opened in the middle of a turn shows it at once. Since D101 that is everything the turn wrote: `live` (and a

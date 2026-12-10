@@ -75,7 +75,7 @@ export function Waterfall({ spans, totalMs, selected, onSelect, labelWidth = 300
           const bar = barFor(s.startMs, s.durationMs, axis);
           const on = selected === s.id;
           const shut = folded.has(s.id);
-          const tone = s.isError || s.status === "error" ? "bg-err" : PLANE_COLOR[s.plane] ?? "bg-ink-3";
+          const tone = s.isError || s.status === "error" ? "bg-err" : PLANE_COLOR[s.plane];
           return (
             <div
               key={s.id}

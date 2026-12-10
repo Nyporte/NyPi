@@ -9,6 +9,7 @@ import { act } from "@/api/client";
 import type { Action, ActionResult, GlobalReviewSetting, ReviewStanding } from "@/api/types";
 import { ago } from "@/lib/format";
 import { outcomeLabel } from "@/lib/review";
+import { REVIEW } from "@/lib/words";
 import { SectionTitle } from "@/components/ui";
 
 /** Minutes as the card says them: 10 分钟, 1 小时, 90 分钟. */
@@ -59,8 +60,8 @@ function ReviewCard({ review, reload }: { review: GlobalReviewSetting; reload: (
     <article className={clsx("rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70")} aria-busy={busy || undefined}>
       {/* The name and its switch share a row at every width; what it does reads beneath, full width. */}
       <div className="flex items-center justify-between gap-4">
-        <h3 className="h-card min-w-0">全局履职复盘</h3>
-        <div className="segmented shrink-0" role="group" aria-label="全局履职复盘">
+        <h3 className="h-card min-w-0">{REVIEW}</h3>
+        <div className="segmented shrink-0" role="group" aria-label={REVIEW}>
           <button type="button" aria-pressed={!shown} disabled={busy} onClick={() => choose(false)}>
             关闭
           </button>

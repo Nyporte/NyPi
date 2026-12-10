@@ -33,7 +33,7 @@ describe("the conversation's tail", () => {
     for (const item of drawn) expect(count(html, `id="${needAnchor(item)}"`)).toBe(1);
     // A decision is its turn's bubble: never a card here.
     for (const item of inbox) if (item.kind === "decision") expect(html).not.toContain(item.headline);
-    expect(entities(html)).toEqual(["提醒，待你处理", "任务停滞，待你处理", "任务在问你，待你处理", "权限，待你处理", "设备加入，待你处理"]);
+    expect(entities(html)).toEqual(["警报，待你处理", "任务停滞，待你处理", "任务在问你，待你处理", "审批，待你处理", "设备加入，待你处理"]);
     expect(count(html, ">Lucia<")).toBe(5);
     expect(count(html, "待你处理</span>")).toBe(5);
     // The answers are on the entities.
@@ -56,7 +56,7 @@ describe("the conversation's tail", () => {
   it("says several alerts together, a row and a Dismiss each", () => {
     const alerts: InboxItem[] = ["a", "b", "c"].map((record) => ({ kind: "alert", key: `alert:${record}`, record, level: record === "a" ? "error" : "warning", message: `Alert ${record}`, since: "2026-12-10T09:00:00Z" }));
     const html = tail(alerts);
-    expect(entities(html)).toEqual(["提醒 3，待你处理"]);
+    expect(entities(html)).toEqual(["警报 3，待你处理"]);
     expect(count(html, "<li ")).toBe(3);
     expect(count(html, ">忽略<")).toBe(3);
     expect(count(html, "text-err")).toBe(1);

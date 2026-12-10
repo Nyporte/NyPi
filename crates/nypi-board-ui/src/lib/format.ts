@@ -214,12 +214,6 @@ export function capitalize(text: string): string {
   return text ? text[0].toUpperCase() + text.slice(1) : text;
 }
 
-/** `P0 User` → `P0`; a bare `P1` stays. */
-export function priorityCode(priority: string): string {
-  const m = /^P\d/.exec(priority.trim());
-  return m ? m[0] : priority;
-}
-
 /** A context window's fill, 0 to 1. */
 export function fill(used: number, window: number): number {
   if (!window) return 0;

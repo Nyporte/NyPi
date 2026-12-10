@@ -35,10 +35,8 @@ export type ActionResult = {
 /** One activation, in brief. */
 export type ActivationCard = {
   id: string,
-  /** `P0 User`, `P1 Event`, `P2 Idle`. */
-  priority: string,
-  /** `userSignal`, `taskSettled`, `inbound`, `schedulePrompt`, `idle`. */
-  kind: string,
+  priority: ActivationPriority,
+  kind: ActivationKind,
   topic: string,
   /** Steps completed so far (model turns and tool results). */
   steps: number,
@@ -56,14 +54,19 @@ export type ActivationDetail = {
   briefing: BriefingView | null,
 };
 
+/** What woke the Principal (`Trigger::kind` in nypi-core), as the activations' logs keep it. */
+export type ActivationKind = "userSignal" | "taskSettled" | "taskSettledBatch" | "inbound" | "schedulePrompt" | "idle" | "other";
+
+/** How urgent what woke the Principal is. The tags are the labels the decision journal keeps (`P2 Idle`), so a line written long ago reads as it is. */
+export type ActivationPriority = "P0 User" | "P1 Event" | "P2 Idle" | "other";
+
 /** One activation in brief, at the head of its page: what it was, how it stands, and what it came to. */
 export type ActivationRow = {
   id: string,
-  priority: string,
-  kind: string,
+  priority: ActivationPriority,
+  kind: ActivationKind,
   topic: string,
-  /** `queued`, `active`, `suspended`, `joined`, `finished`. */
-  state: string,
+  state: ActivationState,
   created: string,
   finished: string | null,
   /** Its decision, once it finished. */
@@ -77,6 +80,9 @@ export type ActivationRow = {
   disposition: string,
 };
 
+/** How an activation stands, from its index: under way while the Principal's process holds it. */
+export type ActivationState = "queued" | "active" | "suspended" | "joined" | "finished" | "stopped" | "other";
+
 /** One step of an activation's story. */
 export type ActivationStep =
   | { "kind": "said", at: string, thinking: string, text: string, calls: Array<string>, stopped: boolean, /** The model call's model, time, and spending (decision D107); empty before it. */ model: string, durationMs: number, usage: Usage, }
@@ -88,18 +94,27 @@ export type ActivationStep =
   | { "kind": "joined", at: string, activation: string, topic: string, }
   | { "kind": "finished", at: string, summary: string, tokens: number, cost: number, };
 
+/** What a row of the activity list is of. */
+export type ActivityKind = "task" | "alert" | "approval" | "trigger" | "reflection" | "board";
+
 /** A row of the activity list: a task or a notable event, newest first. */
 export type ActivityRow = {
   at: string,
-  /** task, alert, approval, trigger, reflection, dmn. */
-  kind: string,
+  kind: ActivityKind,
   title: string,
   detail: string,
   task: TaskRef | null,
-  state: string | null,
+  /** How the row's task stands, for a row that is of one. */
+  state: TaskStanding | null,
   agent: string,
   origin: string,
 };
+
+/** What a newly chosen model first runs: the next one of these to begin. */
+export type AppliesFrom = "turn" | "lookup" | "activation" | "takeover" | "task" | "request" | "pass";
+
+/** What came of an approval question. */
+export type ApprovalDecision = "approved" | "denied" | "waiting";
 
 export type AssetItem = {
   id: string,
@@ -135,14 +150,28 @@ export type BrainSummary = {
 };
 
 export type BriefingItemView = {
-  /** `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`, `digest`, `inbox`, `reviews`. */
-  kind: string,
+  kind: BriefingKind,
   title: string,
   path: string | null,
   text: string,
   /** The notes one `[[link]]` away, for an excerpt. */
   links: Array<string>,
 };
+
+/** What an item of a Briefing Pack is, as the activation's log keeps it. */
+export type BriefingKind =
+  | "plan"
+  | "entity"
+  | "playbook"
+  | "memory"
+  | "asset"
+  | "findings"
+  | "conversation"
+  | "material"
+  | "digest"
+  | "inbox"
+  | "reviews"
+  | "other";
 
 /** An activation's briefing pack: the plans, notes, memories, and assets put before it. */
 export type BriefingView = {
@@ -171,8 +200,7 @@ export type ChatToolCall = {
 export type ChatTurn = {
   turnId: string,
   at: string,
-  /** `userSay`, `chatLookup` (decision D114: the read-only lookup that follows a reply), or `principalStimulus`. */
-  origin: string,
+  origin: TurnOrigin,
   /** A `chatLookup` turn's `userSay` turn, whose reply it follows. */
   parentTurnId: string | null,
   /** From the turn's start to the first character the user saw, in milliseconds (decision D114); zero in turns logged before. */
@@ -212,6 +240,9 @@ export type ChatView = {
   /** The turn in flight, when there is one (decision D89): a page opened mid-turn shows it at once. */
   live: PlaneLive | null,
 };
+
+/** What of a schedule's command sets it off. */
+export type CommandWhen = "succeeds" | "changes";
 
 export type DailyBucket = {
   /** `YYYY-MM-DD`, local. */
@@ -317,8 +348,7 @@ export type GlobalReviewSetting = {
 
 export type GoalCard = {
   id: string,
-  /** `short`, `medium`, `long`. */
-  term: string,
+  term: GoalTerm,
   text: string,
   done: boolean,
   due: string | null,
@@ -340,6 +370,9 @@ export type GoalGroup = {
   tasks: Array<TaskNode>,
 };
 
+/** How far ahead a goal looks. */
+export type GoalTerm = "short" | "medium" | "long";
+
 /** A coding agent a device hosts, and whether it can start there now (decision D111). */
 export type HarnessBadge = {
   name: string,
@@ -351,7 +384,7 @@ export type InboxItem = { key: string, } & (
   | { "kind": "approval", id: string, process: string, agent: string, tool: string, summary: string, reason: string, task: TaskRef | null, since: string, }
   | { "kind": "decision", turnId: string, headline: string, question: string | null, choices: Array<string>, since: string, }
   | { "kind": "blocked", task: TaskRef, question: string, since: string, }
-  | { "kind": "stuck", task: TaskRef, state: string, note: string, since: string, }
+  | { "kind": "stuck", task: TaskRef, state: TaskStanding, note: string, since: string, }
   | { "kind": "alert", record: string, level: string, message: string, since: string, }
   | { "kind": "join", id: string, asker: string, name: string, system: string, from: string, code: string, expires: string, }
 );
@@ -364,9 +397,9 @@ export type LiveEvent =
   | { "event": "chatTurns", turns: Array<ChatTurn>, }
   | { "event": "activation", activation: ActivationDetail, principal: PrincipalCard, }
   | { "event": "plane", live: PlaneLive, }
-  | { "event": "planeDelta", plane: string, id: string, seq: number, thinking: boolean, text: string, }
-  | { "event": "planeTool", plane: string, id: string, seq: number, tool: ToolLive, }
-  | { "event": "planeEnd", plane: string, id: string, cancelled: boolean, }
+  | { "event": "planeDelta", plane: Plane, id: string, seq: number, thinking: boolean, text: string, }
+  | { "event": "planeTool", plane: Plane, id: string, seq: number, tool: ToolLive, }
+  | { "event": "planeEnd", plane: Plane, id: string, cancelled: boolean, }
   | { "event": "traces", traces: Array<TraceSummary>, removed: Array<string>, resync: boolean, };
 
 export type MemoryItem = {
@@ -417,20 +450,33 @@ export type ModelMetrics = {
   errors: number,
 };
 
-/** One model a part of Lucia runs on. */
+/** One model a part of Lucia runs on. The card says which part, what runs without a model of its own, and when a choice takes effect as facts; the page has the words for each (decision D148). */
 export type ModelSetting = {
-  /** The settings key, as `chat.model`. */
+  slot: ModelSlot,
+  /** The settings key, as `chat.model`: what `setModel` takes. */
   key: string,
-  title: string,
-  about: string,
   /** The model chosen; None when none is. */
   model?: string,
-  /** What runs without one ("the Work model"); None when one is needed. */
-  fallback?: string,
+  /** The part whose model runs when none is chosen here; None when this one needs its own. */
+  fallback?: ModelSlot,
+  /** What a model chosen now first runs; whatever is under way finishes on the one it began with. */
+  appliesFrom: AppliesFrom,
   /** Its thinking level's key and value, for the parts that have one. */
   thinkingKey?: string,
   thinking?: string,
 };
+
+/** A part of Lucia that runs on a model (`SlotId` in nypi-core). */
+export type ModelSlot =
+  | "chat"
+  | "lookup"
+  | "principal"
+  | "work"
+  | "reflection"
+  | "portrait"
+  | "idle"
+  | "observer"
+  | "guardian";
 
 /** How a module is right now. */
 export type NodeState = "active" | "ready" | "absent" | "off" | "down";
@@ -459,13 +505,15 @@ export type OutboxItem = {
   source: string,
   text: string,
   task: string | null,
-  /** `pending`, `sent`, `seen`, `failed`. */
-  status: string,
+  status: OutboxStatus,
   delivered: Array<string>,
   failed: Array<string>,
   attempts: number,
   lastAttempt: string | null,
 };
+
+/** How far a notice of the outbox got. */
+export type OutboxStatus = "pending" | "sent" | "seen" | "failed";
 
 /** A note a task works under, as it reads now. */
 export type PinnedNote = {
@@ -473,17 +521,19 @@ export type PinnedNote = {
   text: string,
 };
 
+/** A plane of the system. A flight is chat's, the Principal's, or a worker's; a span of a trace may also be the harness's. */
+export type Plane = "chat" | "principal" | "worker" | "harness";
+
 /** What a plane is doing this moment, as its process reports it to the board (decision D88). */
 export type PlaneLive = {
-  /** `chat`, `principal`, or `worker` (a task's run). */
-  plane: string,
+  /** Chat, the Principal, or a worker (a task's run). */
+  plane: Plane,
   /** The activation (`a-...`), the pulse of chat's turn, or the board's name for the process running the task. */
   id: string,
-  /** `Thinking`, `Writing`, `Reading <tool>`, `Calling <tool>`, or `idle`. */
-  step: string,
-  /** The end of the text being written. */
+  /** What it is doing (decision D148): thinking, writing, or running a tool; `idle` once it ended. */
+  step: Step,
+  /** The end of the text being written, at most `TAIL_CHARS` characters. */
   tail: string,
-  at: string,
   /** Everything written so far in the turn, activation, or task's reply (decision D101), so a page opened in the middle shows it at once: what it answers, the model, when it began, its reasoning (`thinking_now` while that is being written), its reply, and its tool calls. */
   origin: string,
   model: string,
@@ -508,9 +558,9 @@ export type PlaneLive = {
   brief: boolean,
 };
 
-/** The same measures for one plane or one model. */
+/** What one plane spent and how its calls went. */
 export type PlaneMetrics = {
-  plane: string,
+  plane: Plane,
   /** Model calls (chat's turns, the Principal's turns, the workers' turns). */
   calls: number,
   cost: number,
@@ -574,8 +624,8 @@ export type PrincipalSetting = {
   agent?: string,
   /** The agent's own model (`principal.acpModel`); what it chooses itself without one. */
   agentModel?: string,
-  /** Why the agent cannot run as the settings are: turned off, or not set up. */
-  problem?: string,
+  /** Why the agent cannot run as the settings are; None when it can. */
+  problem?: RunnerProblem,
   /** Whether NyPi's own loop takes an activation over when the agent fails. */
   fallbackToNative: boolean,
   /** The model of NyPi's own loop: `principal.model`, else the Work model; None when neither is set. */
@@ -608,8 +658,9 @@ export type Process = {
 
 /** One prompt the user may rewrite. */
 export type PromptSetting = {
+  /** Its id: the file is `<name>.md`. */
   name: string,
-  title: string,
+  /** What reads it and when, in English as the prompts themselves are. */
   reads: string,
   /** The text in use now. */
   text: string,
@@ -655,6 +706,9 @@ export type ReliabilityMetrics = {
 /** Whether reviews start by themselves as the settings are. */
 export type ReviewStanding = "off" | "running" | "noPrincipal";
 
+/** How one run of a task ended, as its record says. A task runs again when it is sent back or goes on, so this is the run's end, not the task's standing. */
+export type RunEnd = "done" | "blocked" | "failed" | "continuing" | "other";
+
 /** Something the Principal may be set to run on. */
 export type RunnerChoice = {
   /** What `setPrincipalRunner` takes. */
@@ -665,17 +719,22 @@ export type RunnerChoice = {
   available: boolean,
 };
 
+/** Why the settings do not let a coding agent run. */
+export type RunnerProblem = "notSetUp" | "off";
+
+/** What a schedule does when it fires. */
+export type ScheduleAction = "notify" | "prompt";
+
 export type ScheduleItem = {
   id: string,
-  /** `at`, `every`, `daily`, `fileChanged`, `command`, ... */
-  triggerKind: string,
-  /** The trigger in words: `every 30 min`, `daily 09:00 mon–fri`. */
-  trigger: string,
-  /** `notify` or `prompt`. */
-  action: string,
+  /** What sets it off, in its parts: the page says it in words (decision D148). */
+  trigger: ScheduleTrigger,
+  action: ScheduleAction,
+  /** What it tells the user, or asks of Lucia. */
   text: string,
   by: string,
   place: string,
+  /** Whether it fires again after it fired: a timer always does, a time named once never, and a condition when it was set to. */
   repeat: boolean,
   finished: boolean,
   created: string,
@@ -687,6 +746,14 @@ export type ScheduleItem = {
   lastActivation: string | null,
   lastTrace: string | null,
 };
+
+/** What sets a schedule off (`nypi_core::schedule::Trigger`): a time, or a condition. */
+export type ScheduleTrigger =
+  | { "kind": "at", at: string, }
+  | { "kind": "every", minutes: number, }
+  | { "kind": "daily", time: string, weekdays: Array<Weekday>, }
+  | { "kind": "fileChanged", path: string, }
+  | { "kind": "command", command: string, everyMinutes: number, when: CommandWhen, };
 
 /** `/api/schedules`: every schedule, the active ones first. */
 export type SchedulesView = {
@@ -720,37 +787,54 @@ export type SignalPill = {
   activation: string,
 };
 
+/** What a span of a trace is. */
+export type SpanKind =
+  | "turn"
+  | "activation"
+  | "briefing"
+  | "task"
+  | "tool"
+  | "review"
+  | "delivery"
+  | "evidence"
+  | "retry"
+  | "compaction"
+  | "approval"
+  | "model";
+
 /** What the inspector shows of a span. Every text in it went through the board's scrubber. */
 export type SpanPayload =
   | { "kind": "none" }
-  | { "kind": "chat", origin: string, focus: string | null, userText: string | null, stimulus: StimulusView | null, recalledMemories: Array<string>, thinking: string, toolCalls: Array<ChatToolCall>, signals: Array<SignalPill>, replyText: string, skipped: boolean, }
-  | { "kind": "principal", priority: string, triggerKind: string, topic: string, /** What woke it, as indented JSON. */ trigger: string, summary: string, disposition: string, steps: Array<ActivationStep>, }
+  | { "kind": "chat", origin: TurnOrigin, focus: string | null, userText: string | null, stimulus: StimulusView | null, recalledMemories: Array<string>, thinking: string, toolCalls: Array<ChatToolCall>, signals: Array<SignalPill>, replyText: string, skipped: boolean, }
+  | { "kind": "principal", priority: ActivationPriority, triggerKind: ActivationKind, topic: string, /** What woke it, as indented JSON. */ trigger: string, summary: string, disposition: string, steps: Array<ActivationStep>, }
   | { "kind": "briefing", tookMs: number, items: Array<BriefingItemView>, }
-  | { "kind": "worker", taskId: string, goal: string, state: string, prompt: string, place: string, brief: string | null, findings: string | null, plan: PinnedNote | null, rounds: number, steps: Array<StoryStep>, }
+  | { "kind": "worker", taskId: string, goal: string, state: TaskStanding, prompt: string, place: string, brief: string | null, findings: string | null, plan: PinnedNote | null, rounds: number, steps: Array<StoryStep>, }
   | { "kind": "evidence", report: string | null, manifest: string | null, verifiedRefs: Array<string>, unknownRefs: Array<string>, uncheckedChange: boolean, }
   | { "kind": "tool", name: string, arguments: string, output: string, isError: boolean, timedOut: boolean, device: string | null, }
   | { "kind": "review", accepted: boolean, summary: string, }
   | { "kind": "delivery", headline: string, mustConvey: Array<string>, }
   | { "kind": "retry", attempt: number, maxAttempts: number, delayMs: number, error: string, }
   | { "kind": "compaction", reason: string, detail: string, }
-  | { "kind": "approval", tool: string, summary: string, decision: string, };
+  | { "kind": "approval", tool: string, summary: string, decision: ApprovalDecision, /** What was said with a refusal; empty when nothing was. */ note: string, };
 
 export type SpecialistItem = {
   name: string,
-  /** `native` or `external`. */
-  kind: string,
+  kind: SpecialistKind,
   description: string,
   domain: string,
   model: string | null,
   tools: Array<string>,
 };
 
-/** What a process is doing at this moment. */
+/** How a specialist runs. */
+export type SpecialistKind = "native" | "external";
+
+/** What a process is doing at this moment, and what a flight is (`PlaneLive::step`): one set of steps for a worker's card, chat's turn, and the Principal's activation (decision D148). */
 export type Step =
   | { "kind": "idle" }
   | { "kind": "waiting", since: string, }
   | { "kind": "thinking", since: string, }
-  | { "kind": "writing", since: string, tail: string, }
+  | { "kind": "writing", since: string, }
   | { "kind": "tool", since: string, name: string, summary: string, }
   | { "kind": "retrying", since: string, attempt: number, maxAttempts: number, delayMs: number, error: string, }
   | { "kind": "compacting", since: string, reason: string, }
@@ -777,16 +861,17 @@ export type StoryStep =
   | { "kind": "steer", at: string, text: string, }
   | { "kind": "review", at: string, activation: string, accepted: boolean, summary: string, }
   | { "kind": "note", at: string, tone: Tone, title: string, detail: string, }
-  | { "kind": "child", at: string, task: TaskRef, state: string, }
-  | { "kind": "ended", at: string, status: string, text: string, answer: string, };
+  | { "kind": "child", at: string, task: TaskRef, state: TaskStanding, }
+  | { "kind": "ended", at: string, status: RunEnd, text: string, answer: string, };
 
 /** One task as a story: its header and its steps, oldest first. */
 export type TaskDetail = {
   id: string,
   goal: string,
+  /** What it was asked, without a coding agent's standing first paragraph. */
   prompt: string,
-  /** done, blocked, failed, continuing, running, stalled, cancelled, planned. */
-  state: string,
+  state: TaskStanding,
+  /** What its last state came with, without the `Blocked:`, `Done:`, or `Failed:` it began with: `state` says that. */
   note: string,
   origin: string,
   created: string,
@@ -826,8 +911,7 @@ export type TaskDetail = {
 export type TaskNode = {
   id: string,
   goal: string,
-  /** `running`, `waiting`, `blocked`, `done`, ... */
-  state: string,
+  state: TaskStanding,
   /** How deep under the task it works for: 0 for a task of its own. */
   depth: number,
   /** Where it works: a folder's name, and the device when it is another. */
@@ -847,6 +931,18 @@ export type TaskRef = {
   id: string,
   goal: string,
 };
+
+/** How a task stands now (`TaskRecord::standing` in nypi-core): what its ledger says, or that the process that ran it is gone. */
+export type TaskStanding =
+  | "planned"
+  | "running"
+  | "waiting"
+  | "blocked"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "stalled"
+  | "interrupted";
 
 export type Telemetry = {
   days: number,
@@ -868,8 +964,7 @@ export type ToolLive = {
   callId: string,
   name: string,
   summary: string,
-  /** `running`, `ok`, or `failed`. */
-  status: string,
+  status: ToolStatus,
   durationMs: number | null,
   /** The last lines a running command printed, scrubbed (decision D107): at most `OUTPUT_TAIL_LINES` lines and `OUTPUT_TAIL_BYTES` bytes. */
   outputTail: string,
@@ -878,7 +973,7 @@ export type ToolLive = {
 export type ToolMetrics = {
   name: string,
   /** The planes that called it. */
-  planes: Array<string>,
+  planes: Array<Plane>,
   calls: number,
   errorPct: number,
   timeoutPct: number,
@@ -886,6 +981,9 @@ export type ToolMetrics = {
   p95Ms: number,
   maxMs: number,
 };
+
+/** How a tool call of a flight stands. */
+export type ToolStatus = "running" | "ok" | "failed";
 
 /** A connection: `from` acts on `to`. */
 export type TopoEdge = {
@@ -941,19 +1039,19 @@ export type TraceList = {
   total: number,
 };
 
+/** What began a trace. */
+export type TraceOrigin = "user" | "schedule" | "webhook" | "dmn" | "direct";
+
 export type TraceSpan = {
   /** Unique within the trace. */
   id: string,
   parentId: string | null,
   depth: number,
-  /** `chat`, `principal`, `worker`, or `harness` (a retry, a compaction, an approval). */
-  plane: string,
-  /** `turn`, `activation`, `briefing`, `task`, `tool`, `review`, `delivery`, `evidence`, `retry`, `compaction`, `approval`, `model`. */
-  kind: string,
+  plane: Plane,
+  kind: SpanKind,
   label: string,
   model: string,
-  /** `running`, `ok`, `error`, `waiting`, `cancelled`. */
-  status: string,
+  status: TraceStatus,
   /** When it began, and its offset from the trace's start. */
   at: string,
   startMs: number,
@@ -970,19 +1068,20 @@ export type TraceSpan = {
   detail: SpanPayload,
 };
 
+/** How a trace, or one span of it, stands. */
+export type TraceStatus = "running" | "ok" | "error" | "waiting" | "cancelled" | "interrupted";
+
 export type TraceSummary = {
   /** URL-safe; `/api/trace/<id>` and `/trace/<id>` take it as it is. */
   id: string,
   title: string,
-  /** `user` (a chat turn), `schedule`, `webhook`, `dmn` (a Global Duty Review), or `direct` (a task started from a terminal, with no activation above it). */
-  origin: string,
-  /** `running`, `ok`, `error`, `waiting` (on the user or a schedule), `cancelled`. */
-  status: string,
+  origin: TraceOrigin,
+  status: TraceStatus,
   startedAt: string,
   endedAt: string | null,
   durationMs: number,
-  /** The planes it went through, in order of first use: `chat`, `principal`, `worker`. */
-  planes: Array<string>,
+  /** The planes it went through, in order of first use: chat, the Principal, a worker. */
+  planes: Array<Plane>,
   totalCost: number,
   inputTokens: number,
   cacheReadTokens: number,
@@ -1012,6 +1111,9 @@ export type TurnAttachment =
   | { "kind": "vaultNote", path: string, label: string, }
   | { "kind": "artifact", artifactKind: string, label: string, target: string, }
   | { "kind": "lookups", count: number, tools: Array<string>, errors: number, timedOut: number, };
+
+/** What a turn of chat's answers, as `chat/turns.jsonl` keeps it. */
+export type TurnOrigin = "userSay" | "chatLookup" | "principalStimulus" | "other";
 
 /** The tokens a span or a trace spent, split the way the provider bills them. */
 export type Usage = {
@@ -1057,3 +1159,5 @@ export type VaultView = {
   goals: Array<GoalCard>,
   folders: Array<VaultFolder>,
 };
+
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";

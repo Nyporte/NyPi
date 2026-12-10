@@ -598,9 +598,24 @@ pub fn excerpt(text: &str) -> String {
 /// How wide a task's name may be, a CJK character counting two: one line of a list.
 const TITLE_WIDTH: usize = 48;
 
+/// How the paragraph a coding agent's envelope opens with begins (`worker-agy-envelope`): the same
+/// for every task it is given.
+const AGENT_OPENING: &str = "You are carrying out a task for the user";
+
 /// The first words of paragraphs the harness puts before a task's own text: a coding agent's
-/// envelope (`worker-agy-envelope`) and a fired schedule's note (nypi-hub's scheduler).
-const STANDING_OPENINGS: &[&str] = &["You are carrying out a task for the user", "This task was scheduled ("];
+/// envelope and a fired schedule's note (nypi-hub's scheduler).
+const STANDING_OPENINGS: &[&str] = &[AGENT_OPENING, "This task was scheduled ("];
+
+/// A task's text past a coding agent's standing first paragraph: what this task was given, for a
+/// reader shown its brief (decision D148). Text that does not open with that paragraph is all of
+/// it.
+pub fn own_brief(text: &str) -> &str {
+    let text = text.trim();
+    match text.split_once("\n\n") {
+        Some((first, rest)) if first.starts_with(AGENT_OPENING) => rest.trim_start(),
+        _ => text,
+    }
+}
 
 /// Words in a task's text that say how it is to be done, not what it is: left out of its name.
 const HOW_WORDS: &[&str] =
@@ -1075,6 +1090,20 @@ mod tests {
             short_title("Run a fast, strictly read-only check on `/home/me/src/NyPi`"),
             "Run a read-only check on NyPi"
         );
+    }
+
+    /// A task's brief is shown past the paragraph a coding agent's envelope opens with, as the
+    /// built-in envelope still does; text that opens otherwise is whole.
+    #[test]
+    fn a_brief_leaves_out_the_agents_standing_paragraph() {
+        let envelope = crate::prompt_book::info("worker-agy-envelope").expect("registered").builtin_text();
+        let handed = envelope.replace("{{brief}}", "Topic: Fix the importer\n\nThe rows repeat.");
+        assert!(handed.starts_with(AGENT_OPENING), "the envelope opens as `AGENT_OPENING` says");
+        let own = own_brief(&handed);
+        assert!(own.starts_with("Topic: Fix the importer\n\nThe rows repeat.\n\nHow to work:"), "{own}");
+        assert_eq!(own_brief("Count the files.\n\nDone when: listed\n"), "Count the files.\n\nDone when: listed");
+        let alone = "You are carrying out a task for the user, and that is all.";
+        assert_eq!(own_brief(alone), alone, "a paragraph with nothing after it is the brief");
     }
 
     fn created(ledger: &Ledger, pid: u32) -> TaskId {

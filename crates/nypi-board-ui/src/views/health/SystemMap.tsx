@@ -10,6 +10,7 @@ import type { EdgeKind, NodeState, Topology, TopoNode } from "@/api/types";
 import { layoutTopology } from "@/lib/topoLayout";
 import { useWide } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
+import { EDGE_KIND, NODE_STATE } from "@/lib/words";
 import { ErrorNote, SectionTitle, Skeleton } from "@/components/ui";
 
 const STATE_DOT: Record<NodeState, string> = {
@@ -27,7 +28,6 @@ const STATE_FILL: Record<NodeState, string> = {
   off: "fill-ink/20",
   down: "fill-err",
 };
-const STATE_WORD: Record<NodeState, string> = { active: "工作中", ready: "就绪", absent: "未运行", off: "已关闭", down: "故障" };
 
 const EDGE: Record<EdgeKind, string> = {
   message: "rgb(var(--chat))",
@@ -37,8 +37,6 @@ const EDGE: Record<EdgeKind, string> = {
   notice: "rgb(var(--spark))",
 };
 
-const EDGE_WORD: Record<EdgeKind, string> = { message: "消息", work: "工作", watch: "观察", record: "记录", notice: "通知" };
-
 function Detail({ node, onClose }: { node: TopoNode; onClose: () => void }) {
   return (
     <aside className="rounded-lg border bg-raised p-5 shadow-soft" aria-label={`关于 ${node.name}`}>
@@ -47,7 +45,7 @@ function Detail({ node, onClose }: { node: TopoNode; onClose: () => void }) {
         <div className="min-w-0 flex-1">
           <p className="text-md font-medium text-ink">{node.name}</p>
           <p className="text-xs text-ink-3">
-            {STATE_WORD[node.state]} · {node.status}
+            {NODE_STATE[node.state]} · {node.status}
           </p>
         </div>
         <button type="button" className="btn btn-quiet btn-icon btn-sm" onClick={onClose} aria-label="关闭">
@@ -144,14 +142,14 @@ export function SystemMap() {
         {(Object.keys(EDGE) as EdgeKind[]).map((k) => (
           <span key={k} className="inline-flex items-center gap-1.5">
             <span className="h-[2px] w-4 rounded-full" style={{ background: EDGE[k] }} />
-            {EDGE_WORD[k]}
+            {EDGE_KIND[k]}
           </span>
         ))}
         <span className="flex-1" />
-        {(Object.keys(STATE_WORD) as NodeState[]).filter((s) => s !== "off").map((s) => (
+        {(Object.keys(NODE_STATE) as NodeState[]).filter((s) => s !== "off").map((s) => (
           <span key={s} className="inline-flex items-center gap-1.5">
             <span className={clsx("dot h-[6px] w-[6px]", STATE_DOT[s])} />
-            {STATE_WORD[s]}
+            {NODE_STATE[s]}
           </span>
         ))}
       </div>
@@ -208,7 +206,7 @@ export function SystemMap() {
                   opacity={dim ? 0.35 : 1}
                   role="button"
                   tabIndex={0}
-                  aria-label={`${n.name}：${STATE_WORD[n.state]}，${n.status}`}
+                  aria-label={`${n.name}：${NODE_STATE[n.state]}，${n.status}`}
                   aria-pressed={chosen === n.id}
                   onMouseEnter={() => setHover(n.id)}
                   onMouseLeave={() => setHover(null)}

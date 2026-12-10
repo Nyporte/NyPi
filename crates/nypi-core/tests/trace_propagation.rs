@@ -14,7 +14,7 @@ use nypi_core::config::Paths;
 use nypi_core::ledger::{Ledger, TaskRecord};
 use nypi_core::principal::{ActivationEvent, DecisionJournal, activation_lines, read_activation};
 use nypi_core::read_model::ReadCache;
-use nypi_core::read_model::traces::{Graph, Node, Store};
+use nypi_core::read_model::traces::{Graph, Node, Store, TraceOrigin};
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::json;
 
@@ -270,7 +270,7 @@ async fn a_users_request_carries_its_trace_through_a_review_and_back() {
     let members = graph.members(&root);
     assert_eq!(members.len(), 6, "{members:?}");
     assert!(members.contains(&Node::Task(run.task.id.0.clone())) && members.contains(&Node::Act(review.clone())));
-    assert_eq!(store.origin(&root), "user");
+    assert_eq!(store.origin(&root), TraceOrigin::User);
 
     // `inspect_system` and `nypi trace` say the same, and a second look reads nothing again.
     let text =

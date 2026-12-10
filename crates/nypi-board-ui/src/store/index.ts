@@ -2,8 +2,8 @@
 // inspector's target, the toasts, and what the page knows of what waits on the user ahead of the
 // board (decision D146). Every view reads from here; nothing keeps a second copy.
 import { create } from "zustand";
-import type { ChatTurn, ChatView, Now, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
-import { acceptSnapshot, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
+import type { ChatTurn, ChatView, Now, Plane, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
+import { acceptSnapshot, ended, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
 import { same, shareById, shareList } from "@/lib/share";
 import { applyTraces, emptyIndex, loadTraces, type TraceIndex } from "@/lib/traceIndex";
 import { FlightTimes } from "./flightTimes";
@@ -77,11 +77,11 @@ interface BoardState {
   /** Turns added or changed since (`chatTurns`, decision D127), each whole, put in by `turnId`. */
   takeChatTurns(turns: ChatTurn[]): void;
   takePlane(live: PlaneLive): void;
-  takeDelta(plane: string, id: string, seq: number, thinking: boolean, text: string): void;
-  takeTool(plane: string, id: string, seq: number, tool: ToolLive): void;
-  /** A flight ended; `cancelled` (the user stopped it) lets chat's reply go at once, with no
-   * "Done" left standing while its turn is awaited. */
-  endPlane(plane: string, id: string, cancelled?: boolean): void;
+  takeDelta(plane: Plane, id: string, seq: number, thinking: boolean, text: string): void;
+  takeTool(plane: Plane, id: string, seq: number, tool: ToolLive): void;
+  /** A flight ended; `cancelled` (the user stopped it) lets chat's reply go at once, with nothing
+   * of it left standing while its turn is awaited. */
+  endPlane(plane: Plane, id: string, cancelled?: boolean): void;
   /** A piece of `live` went missing: read it again whole (set by the stream, api/live.ts). */
   onGap: (live: PlaneLive) => void;
   setConn(conn: Conn): void;
@@ -195,13 +195,13 @@ function settleChat(state: BoardState, turns: ChatTurn[], live: PlaneLive | null
   return patch;
 }
 
-function slotOf(plane: string): "chatLive" | "principalLive" | null {
+function slotOf(plane: Plane): "chatLive" | "principalLive" | null {
   return plane === "chat" ? "chatLive" : plane === "principal" ? "principalLive" : null;
 }
 
 /** The flight a piece names, held by the page: a worker's by its run, chat's or the Principal's
  * only while it is the one in its slot. */
-function flightOf(state: BoardState, plane: string, id: string): { live: PlaneLive; slot: "chatLive" | "principalLive" | null } | null {
+function flightOf(state: BoardState, plane: Plane, id: string): { live: PlaneLive; slot: "chatLive" | "principalLive" | null } | null {
   if (plane === "worker") {
     const live = state.workers[id];
     return live ? { live, slot: null } : null;
@@ -212,7 +212,7 @@ function flightOf(state: BoardState, plane: string, id: string): { live: PlaneLi
 }
 
 /** The patch that puts `next` where `held` was, or none when the piece changed nothing. */
-function withFlight(state: BoardState, plane: string, held: PlaneLive, next: PlaneLive): Partial<BoardState> {
+function withFlight(state: BoardState, plane: Plane, held: PlaneLive, next: PlaneLive): Partial<BoardState> {
   if (next === held) return {};
   if (plane === "worker") return { workers: { ...state.workers, [held.id]: next } };
   const slot = slotOf(plane);
@@ -320,7 +320,8 @@ export const useBoard = create<BoardState>((set, get) => ({
         state.onGap(held.live);
         return {};
       }
-      return withFlight(state, plane, held.live, takeDelta(held.live, seq, thinking, text));
+      // The piece came now: the board stamps its own copy of the step the same way.
+      return withFlight(state, plane, held.live, takeDelta(held.live, seq, thinking, text, new Date().toISOString()));
     });
   },
   takeTool(plane, id, seq, tool) {
@@ -354,7 +355,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       const turns = state.chat?.turns ?? [];
       // A cancelled reply writes no turn of its own to wait for, and is not done: it goes now.
       if (slot === "chatLive" && !cancelled && live && (live.text.trim() || live.tools.length) && !recorded(live, turns)) {
-        const done = { ...live, step: "Done", thinkingNow: false };
+        const done = ended(live);
         window.setTimeout(() => {
           set((s) => (s.chatSettling.includes(done) ? { chatSettling: s.chatSettling.filter((l) => l !== done) } : {}));
         }, SETTLE_MS);

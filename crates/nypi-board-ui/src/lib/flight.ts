@@ -1,22 +1,30 @@
 // Merging a plane's flight with the pieces that stream in, as PlaneLive::take_delta and take_tool do
 // in nypi-board-proto/src/planes.rs: a piece whose `seq` is not above the flight's is already in it.
-import { TAIL_CHARS, type PlaneLive, type ToolLive } from "@/api/types";
+import { TAIL_CHARS, type PlaneLive, type Step, type ToolLive } from "@/api/types";
 
 /** Whether a piece is not the next one: one went missing between, and the flight must be read again. */
 export function isGap(live: PlaneLive, seq: number): boolean {
   return seq > live.seq + 1;
 }
 
-/** The flight with a piece of reasoning or reply text taken in, or the same object when it is old. */
-export function takeDelta(live: PlaneLive, seq: number, thinking: boolean, text: string): PlaneLive {
+/** The flight with a piece of reasoning or reply text taken in, or the same object when it is old.
+ * Its step becomes thinking or writing, since `at` (when the piece came) unless it was that already. */
+export function takeDelta(live: PlaneLive, seq: number, thinking: boolean, text: string, at: string): PlaneLive {
   if (seq <= live.seq) return live;
   if (thinking) {
-    return { ...live, seq, thinkingNow: true, thinking: live.thinking + text, step: "Thinking" };
+    const step: Step = live.step.kind === "thinking" ? live.step : { kind: "thinking", since: at };
+    return { ...live, seq, thinkingNow: true, thinking: live.thinking + text, step };
   }
+  const step: Step = live.step.kind === "writing" ? live.step : { kind: "writing", since: at };
   let tail = live.tail + text;
   const chars = Array.from(tail);
   if (chars.length > TAIL_CHARS) tail = chars.slice(chars.length - TAIL_CHARS).join("");
-  return { ...live, seq, thinkingNow: false, text: live.text + text, step: "Writing", tail };
+  return { ...live, seq, thinkingNow: false, text: live.text + text, step, tail };
+}
+
+/** The flight as it stands once it ended: the board's own word for one that is over (`idle`). */
+export function ended(live: PlaneLive): PlaneLive {
+  return { ...live, step: { kind: "idle" }, thinkingNow: false };
 }
 
 /** The flight with a tool call that began or finished, or the same object when it is old. */
@@ -44,7 +52,7 @@ export function isFresher(next: PlaneLive, current: PlaneLive): boolean {
 
 /** A flight that is doing nothing is no flight. */
 export function isFlying(live: PlaneLive | null | undefined): boolean {
-  return !!live && live.step !== "" && live.step !== "idle";
+  return !!live && live.step.kind !== "idle";
 }
 
 /** A flight's tool calls in brief, for the quiet line a lookup shows while it runs. */

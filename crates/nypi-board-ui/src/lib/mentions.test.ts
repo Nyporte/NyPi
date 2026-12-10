@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchScore, mentionAt, mentionItems, rankMentions, replaceMention } from "./mentions";
+import { matchScore, mentionAt, mentionItems, rankMentions, replaceMention, type MentionSources } from "./mentions";
 
 describe("mentionAt", () => {
   it("finds an @ at the start of the box", () => {
@@ -56,7 +56,7 @@ describe("replaceMention", () => {
   });
 });
 
-const SOURCES = {
+const SOURCES: MentionSources = {
   goals: [
     { id: "g-done", text: "Old launch", done: true, project: null, plan: null },
     { id: "g-site", text: "Ship the site", done: false, project: "10-projects/site", plan: "10-projects/site/plan.md", spot: "~/code/site" },

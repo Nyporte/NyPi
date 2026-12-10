@@ -4,6 +4,8 @@
 //
 // An `@` opens the menu only where a word begins (the start of the box, or after a space or a line
 // break), so an address such as `user@example.com` never does.
+import type { TaskStanding } from "@/api/types";
+import { STATUS } from "./words";
 
 /** The `@word` the caret is in: where its `@` is, where it ends (the caret, or the rest of the word
  * after it), and the words typed after the `@`. */
@@ -63,7 +65,7 @@ export interface MentionItem {
 export interface MentionSources {
   goals?: readonly { id: string; text: string; done: boolean; project: string | null; plan: string | null; spot?: string }[];
   spots?: readonly { label: string }[];
-  tasks?: readonly { id: string; goal: string; state: string; place: string }[];
+  tasks?: readonly { id: string; goal: string; state: TaskStanding; place: string }[];
   notes?: readonly { path: string }[];
 }
 
@@ -96,15 +98,13 @@ export function mentionItems(sources: MentionSources): MentionItem[] {
     if (g.spot && !seen.has(`folder:${g.spot}`)) push({ kind: "folder", key: `folder:${g.spot}`, label: g.spot, detail: oneLine(g.text), insert: folderOf(g.spot), spot: g.spot });
   }
   for (const t of sources.tasks ?? []) {
-    push({ kind: "task", key: `task:${t.id}`, label: t.goal || t.id, detail: [t.id, STATE[t.state] ?? t.state, t.place].filter(Boolean).join(" · "), terms: [t.id], insert: t.id });
+    push({ kind: "task", key: `task:${t.id}`, label: t.goal || t.id, detail: [t.id, STATUS[t.state], t.place].filter(Boolean).join(" · "), terms: [t.id], insert: t.id });
   }
   for (const n of sources.notes ?? []) {
     push({ kind: "note", key: `note:${n.path}`, label: n.path, insert: n.path });
   }
   return items;
 }
-
-const STATE: Record<string, string> = { running: "进行中", waiting: "等待中", blocked: "受阻", done: "已完成", failed: "失败", cancelled: "已取消" };
 
 function oneLine(text: string): string {
   const line = text.replace(/\s+/g, " ").trim();

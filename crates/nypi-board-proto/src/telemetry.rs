@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Plane;
+
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -39,12 +41,12 @@ pub struct DailyBucket {
     pub errors: u32,
 }
 
-/// The same measures for one plane or one model.
+/// What one plane spent and how its calls went.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlaneMetrics {
-    pub plane: String,
+    pub plane: Plane,
     /// Model calls (chat's turns, the Principal's turns, the workers' turns).
     pub calls: u32,
     pub cost: f64,
@@ -81,7 +83,7 @@ pub struct ModelMetrics {
 pub struct ToolMetrics {
     pub name: String,
     /// The planes that called it.
-    pub planes: Vec<String>,
+    pub planes: Vec<Plane>,
     pub calls: u32,
     pub error_pct: f64,
     pub timeout_pct: f64,

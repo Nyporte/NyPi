@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
-use nypi_board_proto::{DailyBucket, ModelMetrics, PlaneMetrics, ReliabilityMetrics, Telemetry, ToolMetrics};
+use nypi_board_proto::{
+    DailyBucket, ModelMetrics, Plane as WirePlane, PlaneMetrics, ReliabilityMetrics, Telemetry, ToolMetrics,
+};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{Ledger, TaskState};
 use nypi_core::principal::ActivationEvent;
@@ -45,7 +47,7 @@ impl Tally {
 
 #[derive(Default)]
 struct ToolTally {
-    planes: Vec<String>,
+    planes: Vec<WirePlane>,
     calls: u32,
     errors: u32,
     timeouts: u32,
@@ -53,9 +55,9 @@ struct ToolTally {
 }
 
 impl ToolTally {
-    fn call(&mut self, plane: &str, duration_ms: Option<u64>, error: bool, timed_out: bool) {
-        if !self.planes.iter().any(|known| known == plane) {
-            self.planes.push(plane.to_string());
+    fn call(&mut self, plane: WirePlane, duration_ms: Option<u64>, error: bool, timed_out: bool) {
+        if !self.planes.contains(&plane) {
+            self.planes.push(plane);
         }
         self.calls += 1;
         self.errors += u32::from(error);
@@ -158,7 +160,7 @@ pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: Dat
         let Some(day) = window.of_text(&turn.at) else { continue };
         for call in &turn.tool_calls {
             tools.entry(call.name.clone()).or_default().call(
-                "chat",
+                WirePlane::Chat,
                 Some(call.duration_ms),
                 call.is_error,
                 call.timed_out,
@@ -178,7 +180,12 @@ pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: Dat
             match event {
                 ActivationEvent::ToolResult { at, tool, output, duration_ms, is_error, .. } => {
                     let timed_out = output.to_lowercase().contains("timed out");
-                    tools.entry(tool.clone()).or_default().call("principal", Some(*duration_ms), *is_error, timed_out);
+                    tools.entry(tool.clone()).or_default().call(
+                        WirePlane::Principal,
+                        Some(*duration_ms),
+                        *is_error,
+                        timed_out,
+                    );
                     principal_plane.errors += u32::from(*is_error);
                     principal_plane.timeouts += u32::from(timed_out);
                     if *is_error && let Some(day) = window.of_text(at) {
@@ -200,7 +207,12 @@ pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: Dat
     let audit = reads.audit_scan(&paths.audit(), now.timestamp_millis(), window.start_ms);
     for tool in &audit.tools {
         let Some(day) = window.of(tool.at) else { continue };
-        tools.entry(tool.name.clone()).or_default().call("worker", tool.duration_ms, tool.is_error, tool.timed_out);
+        tools.entry(tool.name.clone()).or_default().call(
+            WirePlane::Worker,
+            tool.duration_ms,
+            tool.is_error,
+            tool.timed_out,
+        );
         worker.errors += u32::from(tool.is_error);
         worker.timeouts += u32::from(tool.timed_out);
         daily[day].errors += u32::from(tool.is_error);
@@ -245,8 +257,8 @@ pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: Dat
             bucket.cache_write_tokens,
         );
     }
-    let plane = |name: &str, tally: &Tally| PlaneMetrics {
-        plane: name.into(),
+    let plane = |plane: WirePlane, tally: &Tally| PlaneMetrics {
+        plane,
         calls: tally.calls,
         cost: tally.usage.cost,
         input_tokens: tally.usage.input_tokens,
@@ -258,7 +270,11 @@ pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: Dat
         errors: tally.errors,
         timeouts: tally.timeouts,
     };
-    let by_plane = vec![plane("chat", &chat), plane("principal", &principal_plane), plane("worker", &worker)];
+    let by_plane = vec![
+        plane(WirePlane::Chat, &chat),
+        plane(WirePlane::Principal, &principal_plane),
+        plane(WirePlane::Worker, &worker),
+    ];
     let mut by_model: Vec<ModelMetrics> = models
         .into_iter()
         .map(|(model, tally)| ModelMetrics {
@@ -368,8 +384,8 @@ mod tests {
         let done: u32 = telemetry.daily.iter().map(|bucket| bucket.tasks_done).sum();
         assert_eq!((turns, done), (3, 2));
 
-        let planes: Vec<&str> = telemetry.by_plane.iter().map(|plane| plane.plane.as_str()).collect();
-        assert_eq!(planes, ["chat", "principal", "worker"]);
+        let planes: Vec<WirePlane> = telemetry.by_plane.iter().map(|plane| plane.plane).collect();
+        assert_eq!(planes, [WirePlane::Chat, WirePlane::Principal, WirePlane::Worker]);
         let [chat, principal, worker] = &telemetry.by_plane[..] else { unreachable!() };
         assert_eq!((chat.calls, chat.input_tokens, chat.cache_read_tokens), (3, 55, 150));
         assert_eq!((chat.avg_latency_ms, chat.timeouts, chat.errors), (Some(16_000 / 3), 1, 1));
@@ -384,10 +400,10 @@ mod tests {
         assert_eq!(telemetry.by_model[1].calls, 3);
 
         let tool = |name: &str| telemetry.tools.iter().find(|tool| tool.name == name).unwrap();
-        assert_eq!((tool("bash").planes.as_slice(), tool("bash").p50_ms), (&["worker".to_string()][..], 1200));
+        assert_eq!((tool("bash").planes.as_slice(), tool("bash").p50_ms), (&[WirePlane::Worker][..], 1200));
         assert_eq!(tool("web_fetch").timeout_pct, 100.0);
         assert_eq!(tool("web_fetch").error_pct, 100.0);
-        assert_eq!(tool("start_task").planes, ["principal"]);
+        assert_eq!(tool("start_task").planes, [WirePlane::Principal]);
         assert_eq!(tool("signal_principal").max_ms, 5);
 
         let reliability = &telemetry.reliability;
@@ -437,7 +453,7 @@ mod tests {
         assert_eq!(figures(principal), (3, 310, 1700, 50, 55));
         assert_eq!(figures(worker), (2, 150, 300, 10, 25));
         for (plane, cost) in [(chat, 0.0017), (principal, 0.016), (worker, 0.025)] {
-            assert!((plane.cost - cost).abs() < 1e-9, "{}: {}", plane.plane, plane.cost);
+            assert!((plane.cost - cost).abs() < 1e-9, "{:?}: {}", plane.plane, plane.cost);
         }
         // Tokens written to the cache were not read from it: they count against the rate.
         assert_eq!(chat.cache_hit_pct, Some(150.0 * 100.0 / 205.0));
@@ -496,16 +512,21 @@ mod tests {
         let all = line("All planes", u64::from(calls), input, read, write, output, cost);
         assert!(text.contains(&all), "{all}\n{text}");
         for metrics in &telemetry.by_plane {
-            let plane = Plane::ALL.into_iter().find(|plane| plane.name() == metrics.plane).unwrap();
+            let plane = match metrics.plane {
+                WirePlane::Chat => Plane::Chat,
+                WirePlane::Principal => Plane::Principal,
+                WirePlane::Worker => Plane::Worker,
+                WirePlane::Harness => panic!("the harness spends on no plane of its own"),
+            };
             let usage = spent.plane(plane).usage;
             assert_eq!(
                 (metrics.input_tokens, metrics.cache_read_tokens, metrics.cache_write_tokens, metrics.output_tokens),
                 (usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens, usage.output_tokens),
-                "{}",
+                "{:?}",
                 metrics.plane
             );
-            assert!((metrics.cost - usage.cost).abs() < 1e-12, "{}", metrics.plane);
-            assert_eq!(metrics.cache_hit_pct, usage.cache_hit_pct(), "{}", metrics.plane);
+            assert!((metrics.cost - usage.cost).abs() < 1e-12, "{:?}", metrics.plane);
+            assert_eq!(metrics.cache_hit_pct, usage.cache_hit_pct(), "{:?}", metrics.plane);
             assert!(text.contains(&line(
                 plane.title(),
                 spent.plane(plane).calls,

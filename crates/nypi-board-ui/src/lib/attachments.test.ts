@@ -15,7 +15,7 @@ const evidence = (over: Partial<Extract<TurnAttachment, { kind: "evidence" }>> =
 });
 const lookups = (errors = 0, timedOut = 0): TurnAttachment => ({ kind: "lookups", count: 3, tools: ["memory", "web_fetch"], errors, timedOut });
 type Linked = Pick<ChatTurn, "turnId" | "origin" | "parentTurnId">;
-const turn = (turnId: string, origin: string, parentTurnId: string | null = null): Linked => ({ turnId, origin, parentTurnId });
+const turn = (turnId: string, origin: ChatTurn["origin"], parentTurnId: string | null = null): Linked => ({ turnId, origin, parentTurnId });
 
 describe("attachment chips", () => {
   it("names a report plainly, or by its task when there are several", () => {

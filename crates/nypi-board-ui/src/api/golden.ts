@@ -138,6 +138,30 @@ export const golden = {
       "ok": true
     }
   ] satisfies wire.ActionResult[],
+  ActivationKind: [
+    "userSignal",
+    "taskSettled",
+    "taskSettledBatch",
+    "inbound",
+    "schedulePrompt",
+    "idle",
+    "other"
+  ] satisfies wire.ActivationKind[],
+  ActivationPriority: [
+    "P0 User",
+    "P1 Event",
+    "P2 Idle",
+    "other"
+  ] satisfies wire.ActivationPriority[],
+  ActivationState: [
+    "queued",
+    "active",
+    "suspended",
+    "joined",
+    "finished",
+    "stopped",
+    "other"
+  ] satisfies wire.ActivationState[],
   ActivationStep: [
     {
       "at": "2026-11-30T09:00:00Z",
@@ -214,6 +238,42 @@ export const golden = {
       "tokens": 3960
     }
   ] satisfies wire.ActivationStep[],
+  ActivityKind: [
+    "task",
+    "alert",
+    "approval",
+    "trigger",
+    "reflection",
+    "board"
+  ] satisfies wire.ActivityKind[],
+  AppliesFrom: [
+    "turn",
+    "lookup",
+    "activation",
+    "takeover",
+    "task",
+    "request",
+    "pass"
+  ] satisfies wire.AppliesFrom[],
+  ApprovalDecision: [
+    "approved",
+    "denied",
+    "waiting"
+  ] satisfies wire.ApprovalDecision[],
+  BriefingKind: [
+    "plan",
+    "entity",
+    "playbook",
+    "memory",
+    "asset",
+    "findings",
+    "conversation",
+    "material",
+    "digest",
+    "inbox",
+    "reviews",
+    "other"
+  ] satisfies wire.BriefingKind[],
   ChatTurn: [
     {
       "at": "2026-11-30T09:00:00Z",
@@ -370,6 +430,10 @@ export const golden = {
       "userText": null
     }
   ] satisfies wire.ChatTurn[],
+  CommandWhen: [
+    "succeeds",
+    "changes"
+  ] satisfies wire.CommandWhen[],
   EdgeKind: [
     "message",
     "work",
@@ -377,6 +441,11 @@ export const golden = {
     "record",
     "notice"
   ] satisfies wire.EdgeKind[],
+  GoalTerm: [
+    "short",
+    "medium",
+    "long"
+  ] satisfies wire.GoalTerm[],
   InboxItem: [
     {
       "agent": "lucia",
@@ -427,9 +496,9 @@ export const golden = {
     {
       "key": "stuck:t3@2026-11-30T09:02:00Z",
       "kind": "stuck",
-      "note": "Its process ended before the task did.",
+      "note": "No word from the model for ten minutes.",
       "since": "2026-11-30T09:02:00Z",
-      "state": "interrupted",
+      "state": "stalled",
       "task": {
         "goal": "Index the vault",
         "id": "t3"
@@ -649,7 +718,6 @@ export const golden = {
     {
       "event": "plane",
       "live": {
-        "at": "2026-11-30T09:00:00Z",
         "brief": false,
         "id": "c-1",
         "model": "provider/model-a",
@@ -658,7 +726,10 @@ export const golden = {
         "plane": "chat",
         "seq": 3,
         "startedAt": "2026-11-30T09:00:00Z",
-        "step": "Writing",
+        "step": {
+          "kind": "writing",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "On",
         "text": "On",
         "thinking": "",
@@ -671,7 +742,6 @@ export const golden = {
     {
       "event": "plane",
       "live": {
-        "at": "2026-11-30T09:00:00Z",
         "brief": false,
         "id": "c-2",
         "model": "provider/model-a",
@@ -680,7 +750,10 @@ export const golden = {
         "plane": "chat",
         "seq": 3,
         "startedAt": "2026-11-30T09:00:00Z",
-        "step": "Writing",
+        "step": {
+          "kind": "writing",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "On",
         "text": "On",
         "thinking": "",
@@ -694,7 +767,6 @@ export const golden = {
       "event": "plane",
       "live": {
         "activationId": "a-7",
-        "at": "2026-11-30T09:00:00Z",
         "brief": false,
         "id": "c-3",
         "model": "provider/model-a",
@@ -703,7 +775,10 @@ export const golden = {
         "plane": "chat",
         "seq": 3,
         "startedAt": "2026-11-30T09:00:00Z",
-        "step": "Writing",
+        "step": {
+          "kind": "writing",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "On",
         "text": "On",
         "thinking": "",
@@ -717,7 +792,6 @@ export const golden = {
       "event": "plane",
       "live": {
         "activationId": "a-7",
-        "at": "2026-11-30T09:00:00Z",
         "brief": false,
         "id": "a-7",
         "model": "provider/model-a",
@@ -726,7 +800,12 @@ export const golden = {
         "plane": "principal",
         "seq": 3,
         "startedAt": "2026-11-30T09:00:00Z",
-        "step": "Calling start_task",
+        "step": {
+          "kind": "tool",
+          "name": "start_task",
+          "since": "2026-11-30T09:00:00Z",
+          "summary": "Clean the build"
+        },
         "tail": "On",
         "text": "On",
         "thinking": "",
@@ -739,7 +818,6 @@ export const golden = {
       "event": "plane",
       "live": {
         "activationId": "a-7",
-        "at": "2026-11-30T09:00:00Z",
         "brief": false,
         "id": "r3",
         "model": "provider/model-a",
@@ -748,7 +826,12 @@ export const golden = {
         "plane": "worker",
         "seq": 3,
         "startedAt": "2026-11-30T09:00:00Z",
-        "step": "Calling bash",
+        "step": {
+          "kind": "tool",
+          "name": "bash",
+          "since": "2026-11-30T09:00:00Z",
+          "summary": "rm -rf build/"
+        },
         "tail": "On",
         "taskId": "t1",
         "text": "On",
@@ -761,7 +844,6 @@ export const golden = {
     {
       "event": "plane",
       "live": {
-        "at": "",
         "brief": true,
         "id": "a-8",
         "model": "provider/model-a",
@@ -770,7 +852,10 @@ export const golden = {
         "plane": "principal",
         "seq": 0,
         "startedAt": "2026-11-30T09:00:00Z",
-        "step": "Thinking",
+        "step": {
+          "kind": "thinking",
+          "since": "2026-11-30T09:00:00Z"
+        },
         "tail": "",
         "text": "",
         "thinking": "",
@@ -855,6 +940,17 @@ export const golden = {
       "traces": []
     }
   ] satisfies wire.LiveEvent[],
+  ModelSlot: [
+    "chat",
+    "lookup",
+    "principal",
+    "work",
+    "reflection",
+    "portrait",
+    "idle",
+    "observer",
+    "guardian"
+  ] satisfies wire.ModelSlot[],
   NodeState: [
     "active",
     "ready",
@@ -984,7 +1080,7 @@ export const golden = {
         {
           "key": "stuck:t3@2026-11-30T09:02:00Z",
           "kind": "stuck",
-          "note": "Its process ended before the task did.",
+          "note": "",
           "since": "2026-11-30T09:02:00Z",
           "state": "interrupted",
           "task": {
@@ -1029,7 +1125,6 @@ export const golden = {
           "costToday": 0.12,
           "decisionsToday": 3,
           "live": {
-            "at": "",
             "brief": false,
             "id": "a-7",
             "model": "",
@@ -1038,7 +1133,12 @@ export const golden = {
             "plane": "principal",
             "seq": 0,
             "startedAt": "",
-            "step": "Calling start_task",
+            "step": {
+              "kind": "tool",
+              "name": "start_task",
+              "since": "2026-11-30T09:00:03Z",
+              "summary": "Clean the build"
+            },
             "tail": "",
             "text": "",
             "thinking": "",
@@ -1105,11 +1205,77 @@ export const golden = {
     "activation",
     "task"
   ] satisfies wire.OriginKind[],
+  OutboxStatus: [
+    "pending",
+    "sent",
+    "seen",
+    "failed"
+  ] satisfies wire.OutboxStatus[],
+  Plane: [
+    "chat",
+    "principal",
+    "worker",
+    "harness"
+  ] satisfies wire.Plane[],
   ReviewStanding: [
     "off",
     "running",
     "noPrincipal"
   ] satisfies wire.ReviewStanding[],
+  RunEnd: [
+    "done",
+    "blocked",
+    "failed",
+    "continuing",
+    "other"
+  ] satisfies wire.RunEnd[],
+  RunnerProblem: [
+    "notSetUp",
+    "off"
+  ] satisfies wire.RunnerProblem[],
+  ScheduleAction: [
+    "notify",
+    "prompt"
+  ] satisfies wire.ScheduleAction[],
+  ScheduleTrigger: [
+    {
+      "at": "2026-12-24T00:30:00+00:00",
+      "kind": "at"
+    },
+    {
+      "kind": "every",
+      "minutes": 30
+    },
+    {
+      "kind": "daily",
+      "time": "09:00",
+      "weekdays": []
+    },
+    {
+      "kind": "daily",
+      "time": "18:30",
+      "weekdays": [
+        "mon",
+        "fri"
+      ]
+    },
+    {
+      "kind": "fileChanged",
+      "path": "~/site/orders.csv"
+    },
+    {
+      "command": "test -f `date +%F`.done",
+      "everyMinutes": 5,
+      "kind": "command",
+      "when": "succeeds"
+    },
+    {
+      "command": "git ls-remote origin main",
+      "everyMinutes": 15,
+      "kind": "command",
+      "when": "changes"
+    }
+  ] satisfies wire.ScheduleTrigger[],
   SettingsView: [
     {
       "catalog": [
@@ -1139,18 +1305,18 @@ export const golden = {
       ],
       "models": [
         {
-          "about": "Answers the user.",
+          "appliesFrom": "turn",
           "key": "chat.model",
           "model": "provider/model-a",
+          "slot": "chat",
           "thinking": "low",
-          "thinkingKey": "chat.thinking",
-          "title": "Chat"
+          "thinkingKey": "chat.thinking"
         },
         {
-          "about": "Decides.",
-          "fallback": "the Work model",
+          "appliesFrom": "takeover",
+          "fallback": "work",
           "key": "principal.model",
-          "title": "Principal"
+          "slot": "principal"
         }
       ],
       "principal": {
@@ -1179,7 +1345,7 @@ export const golden = {
         ],
         "fallbackToNative": true,
         "nativeModel": "provider/model-a",
-        "problem": "The coding agent other is turned off.",
+        "problem": "off",
         "runner": "auto"
       },
       "prompts": [
@@ -1191,16 +1357,14 @@ export const golden = {
             "{{user_ref}}"
           ],
           "reads": "Every chat turn",
-          "text": "Be brief, {{user_ref}}.",
-          "title": "Chat"
+          "text": "Be brief, {{user_ref}}."
         },
         {
           "builtin": "Work.",
           "edited": false,
           "name": "worker",
           "reads": "Every task",
-          "text": "Work.",
-          "title": "Worker"
+          "text": "Work."
         }
       ]
     },
@@ -1228,6 +1392,20 @@ export const golden = {
       "prompts": []
     }
   ] satisfies wire.SettingsView[],
+  SpanKind: [
+    "turn",
+    "activation",
+    "briefing",
+    "task",
+    "tool",
+    "review",
+    "delivery",
+    "evidence",
+    "retry",
+    "compaction",
+    "approval",
+    "model"
+  ] satisfies wire.SpanKind[],
   SpanPayload: [
     {
       "kind": "none"
@@ -1347,12 +1525,17 @@ export const golden = {
       "reason": "the context is full"
     },
     {
-      "decision": "approved",
+      "decision": "denied",
       "kind": "approval",
+      "note": "not that folder",
       "summary": "rm -rf build/",
       "tool": "bash"
     }
   ] satisfies wire.SpanPayload[],
+  SpecialistKind: [
+    "native",
+    "external"
+  ] satisfies wire.SpecialistKind[],
   Step: [
     {
       "kind": "idle"
@@ -1367,8 +1550,7 @@ export const golden = {
     },
     {
       "kind": "writing",
-      "since": "2026-11-30T09:00:02Z",
-      "tail": "Done: the build"
+      "since": "2026-11-30T09:00:02Z"
     },
     {
       "kind": "tool",
@@ -1495,12 +1677,43 @@ export const golden = {
       "text": "Done."
     }
   ] satisfies wire.StoryStep[],
+  TaskStanding: [
+    "planned",
+    "running",
+    "waiting",
+    "blocked",
+    "done",
+    "failed",
+    "cancelled",
+    "stalled",
+    "interrupted"
+  ] satisfies wire.TaskStanding[],
   Tone: [
     "plain",
     "good",
     "warning",
     "bad"
   ] satisfies wire.Tone[],
+  ToolStatus: [
+    "running",
+    "ok",
+    "failed"
+  ] satisfies wire.ToolStatus[],
+  TraceOrigin: [
+    "user",
+    "schedule",
+    "webhook",
+    "dmn",
+    "direct"
+  ] satisfies wire.TraceOrigin[],
+  TraceStatus: [
+    "running",
+    "ok",
+    "error",
+    "waiting",
+    "cancelled",
+    "interrupted"
+  ] satisfies wire.TraceStatus[],
   TraceSummary: [
     {
       "activationsCount": 1,
@@ -1600,4 +1813,19 @@ export const golden = {
       ]
     }
   ] satisfies wire.TurnAttachment[],
+  TurnOrigin: [
+    "userSay",
+    "chatLookup",
+    "principalStimulus",
+    "other"
+  ] satisfies wire.TurnOrigin[],
+  Weekday: [
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun"
+  ] satisfies wire.Weekday[],
 };

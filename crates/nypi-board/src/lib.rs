@@ -32,7 +32,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nypi_board_proto::Now;
+use nypi_board_proto::{Now, Plane};
 use nypi_core::board_link::{Desk, Report};
 use nypi_core::config::{Paths, Settings};
 use nypi_core::ledger::{self, Ledger};
@@ -275,8 +275,8 @@ impl Board {
                 // Which flight runs and at what step, not what it wrote (decision D120): the
                 // words go out as the flight's own events, and a snapshot that carried them
                 // changed at every word, so it was sent again (whole) every 200 ms.
-                planes.chat.live = self.hub.plane("chat").map(|live| live.in_brief());
-                planes.principal.live = self.hub.plane("principal").map(|live| live.in_brief());
+                planes.chat.live = self.hub.plane(Plane::Chat).map(|live| live.in_brief());
+                planes.principal.live = self.hub.plane(Plane::Principal).map(|live| live.in_brief());
                 planes
             },
             graph,

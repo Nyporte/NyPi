@@ -182,7 +182,7 @@ async fn the_owner_answers_an_approval_and_stops_a_run_from_the_board() {
         .filter_map(|s| match s {
             StoryStep::Note { title, .. } => Some(title.clone()),
             StoryStep::Tool { name, .. } => Some(format!("tool {name}")),
-            StoryStep::Ended { status, .. } => Some(format!("ended {status}")),
+            StoryStep::Ended { status, .. } => Some(format!("ended {status:?}")),
             _ => None,
         })
         .collect();
@@ -190,9 +190,19 @@ async fn the_owner_answers_an_approval_and_stops_a_run_from_the_board() {
         titles.starts_with(&["tool bash".into(), "Asked you to approve bash".into(), "Denied".into()]),
         "{titles:?}"
     );
-    assert_eq!(titles.last().map(String::as_str), Some("ended blocked"), "{titles:?}");
+    assert_eq!(titles.last().map(String::as_str), Some("ended Blocked"), "{titles:?}");
     let activity: Vec<Value> = client.json("/api/activity?kind=task").await;
     assert_eq!(activity.len(), 1);
+    assert_eq!((&activity[0]["kind"], &activity[0]["state"]), (&json!("task"), &json!("blocked")));
+    // Its note, without the status word the standing beside it already says (decision D148).
+    assert_eq!(activity[0]["detail"], "the push was not approved.");
+    // A kind or a standing there is not names no row, as before the tags were typed.
+    for none in ["kind=nothing", "state=nothing", "kind=task&state=done"] {
+        let rows: Vec<Value> = client.json(&format!("/api/activity?{none}")).await;
+        assert!(rows.is_empty(), "{none}: {rows:?}");
+    }
+    let blocked: Vec<Value> = client.json("/api/activity?state=blocked").await;
+    assert_eq!(blocked.len(), 1);
 
     // Stop a run that would otherwise sleep for half a minute.
     let run = tokio::spawn(async move {
@@ -253,7 +263,10 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
 /// linked to each other, with no secret in any answer.
 #[tokio::test]
 async fn the_planes_are_shown_step_by_step_and_linked() {
-    use nypi_board_proto::{ActivationDetail, ActivationStep, ChatView, GoalGroup, Topology, VaultNoteText, VaultView};
+    use nypi_board_proto::{
+        ActivationDetail, ActivationKind, ActivationState, ActivationStep, ChatView, GoalGroup, Topology, TurnOrigin,
+        VaultNoteText, VaultView,
+    };
     use nypi_core::chat::{self, ChatOptions, ModuleEvent};
 
     const SECRET: &str = "sk-board-test-0000-secret";
@@ -363,11 +376,11 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     // Chat: the owner's turn with its signal, linked to the activation; the stimulus turn.
     let view: ChatView = serde_json::from_str(&fetch("/api/chat").await).unwrap();
     assert_eq!(view.model.as_deref(), Some("faux/faux-1"));
-    let owners = view.turns.iter().find(|turn| turn.origin == "userSay").unwrap();
+    let owners = view.turns.iter().find(|turn| turn.origin == TurnOrigin::UserSay).unwrap();
     // Handed up by the reply's marker (decision D114): no tool, nothing of the marker shown.
     assert!(owners.tool_calls.is_empty() && owners.reply_text == "On it.", "{owners:?}");
     let signalled = owners.signals[0].activation.clone();
-    let told = view.turns.iter().find(|turn| turn.origin == "principalStimulus").unwrap();
+    let told = view.turns.iter().find(|turn| turn.origin == TurnOrigin::PrincipalStimulus).unwrap();
     assert_eq!(told.stimulus.as_ref().unwrap().must_convey, ["The price list is done."]);
     assert_eq!(told.reply_text, "The price list is done.");
     // The task the review told of opens beneath the bubble, by its ledger id.
@@ -390,8 +403,14 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let reviewed = told.stimulus.as_ref().unwrap().activation.clone();
     let detail: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{signalled}")).await).unwrap();
     let review: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{reviewed}")).await).unwrap();
-    let kinds = [&review.row, &detail.row].map(|row| (row.kind.as_str(), row.state.as_str()));
-    assert_eq!(kinds, [("taskSettled", "finished"), ("userSignal", "finished")]);
+    let kinds = [&review.row, &detail.row].map(|row| (row.kind, row.state));
+    assert_eq!(
+        kinds,
+        [
+            (ActivationKind::TaskSettled, ActivationState::Finished),
+            (ActivationKind::UserSignal, ActivationState::Finished)
+        ]
+    );
     let owner_row = &detail.row;
     assert_eq!((owner_row.id.as_str(), owner_row.goals.clone()), (signalled.as_str(), vec![goal.clone()]));
     // How each was disposed of (decision D87).
@@ -408,7 +427,8 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     assert!(matches!(detail.steps.last(), Some(ActivationStep::Finished { .. })));
     // What it was handed before its first call: the campaign the owner's words name (D88).
     let briefing = detail.briefing.as_ref().expect("a briefing pack");
-    let plan = briefing.items.iter().find(|item| item.kind == "plan").expect("the shop's plan");
+    let plan =
+        briefing.items.iter().find(|item| item.kind == nypi_board_proto::BriefingKind::Plan).expect("the shop's plan");
     assert_eq!(plan.path.as_deref(), Some("10-projects/shop/plan.md"));
     assert!(plan.text.contains("- [~] price list"));
     assert!(review.steps.iter().any(|step| matches!(step, ActivationStep::Stimulus { .. })));
@@ -505,7 +525,7 @@ async fn the_chat_screen_opens_on_a_turn_in_flight() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let live = live.expect("the turn in flight");
-    assert_eq!((live.step.as_str(), live.tail.as_str()), ("Writing", "Atlas renews"));
+    assert!(matches!(live.step, Step::Writing { .. }) && live.tail == "Atlas renews", "{live:?}");
     assert_eq!((live.turn_id.as_deref(), live.brief), (Some("turn-p-1"), false), "what it is about, whole");
     let now: Now = client.json("/api/now").await;
     assert_eq!(now.planes.chat.live.map(|live| live.text), Some("Atlas renews".into()), "/api/now has it whole");
@@ -934,7 +954,7 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
 #[tokio::test]
 async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     use nypi_board_proto::{
-        BrainSummary, ChatView, MemoryList, SchedulesView, SelfView, Telemetry, TraceDetail, TraceList,
+        BrainSummary, ChatView, MemoryList, Plane, SchedulesView, SelfView, Telemetry, TraceDetail, TraceList,
     };
 
     use super::fixture::{Home, chain};
@@ -1015,7 +1035,7 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
 
     let list: TraceList = serde_json::from_str(&fetch("/api/traces").await).unwrap();
     assert_eq!(list.traces[0].id, "c-1");
-    assert_eq!(list.traces[0].planes, ["chat", "principal", "worker"]);
+    assert_eq!(list.traces[0].planes, [Plane::Chat, Plane::Principal, Plane::Worker]);
     let found: TraceList = serde_json::from_str(&fetch("/api/traces?turn=c-2&anomaly=retry").await).unwrap();
     assert_eq!(found.traces.len(), 1);
     let detail: TraceDetail = serde_json::from_str(&fetch("/api/trace/c-1").await).unwrap();
@@ -1040,7 +1060,7 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     let telemetry: Telemetry = serde_json::from_str(&fetch("/api/telemetry?days=7").await).unwrap();
     assert_eq!(telemetry.daily.len(), 7);
     assert!(telemetry.tools.iter().any(|tool| tool.name == "bash"));
-    let principal = telemetry.by_plane.iter().find(|plane| plane.plane == "principal").unwrap();
+    let principal = telemetry.by_plane.iter().find(|plane| plane.plane == Plane::Principal).unwrap();
     assert!(principal.cache_hit_pct.is_some() && principal.cost > 0.0, "{principal:?}");
     let _: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
     let unknown = client.get("/api/brain/nothing").send().await.unwrap();
@@ -1933,7 +1953,8 @@ async fn the_inbox_holds_the_decision_asked_in_chat_and_a_tasks_raw_question_onl
     let now = client.now_until("the blocked task", |now| !now.inbox.is_empty()).await;
     assert!(!now.planes.chat.on);
     let [InboxItem::Blocked { task, question, .. }] = now.inbox.as_slice() else { panic!("{:?}", now.inbox) };
-    assert_eq!((task.id.as_str(), question.as_str()), ("t-raw", raw));
+    // The worker's own words, without the status word they began with: the item's kind says it.
+    assert_eq!((task.id.as_str(), Some(question.as_str())), ("t-raw", raw.strip_prefix("Blocked: ")));
 }
 
 /// Decision D135: what was acknowledged is written whole and owner-only, and of many taken out at

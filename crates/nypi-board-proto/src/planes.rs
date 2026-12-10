@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::TaskNode;
+use crate::{Step, TaskNode};
 
 /// The chat module and the Principal, as the home screen shows them.
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -30,16 +30,16 @@ pub struct ChatCard {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlaneLive {
-    /// `chat`, `principal`, or `worker` (a task's run).
-    pub plane: String,
+    /// Chat, the Principal, or a worker (a task's run).
+    pub plane: Plane,
     /// The activation (`a-...`), the pulse of chat's turn, or the board's name for the
     /// process running the task.
     pub id: String,
-    /// `Thinking`, `Writing`, `Reading <tool>`, `Calling <tool>`, or `idle`.
-    pub step: String,
-    /// The end of the text being written.
+    /// What it is doing (decision D148): thinking, writing, or running a tool; `idle` once it
+    /// ended.
+    pub step: Step,
+    /// The end of the text being written, at most `TAIL_CHARS` characters.
     pub tail: String,
-    pub at: String,
     /// Everything written so far in the turn, activation, or task's reply (decision D101), so a
     /// page opened in the middle shows it at once: what it answers, the model, when it began,
     /// its reasoning (`thinking_now` while that is being written), its reply, and its tool calls.
@@ -78,6 +78,21 @@ pub struct PlaneLive {
     pub brief: bool,
 }
 
+/// A plane of the system. A flight is chat's, the Principal's, or a worker's; a span of a trace
+/// may also be the harness's.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Plane {
+    #[default]
+    Chat,
+    Principal,
+    /// A task's run.
+    Worker,
+    /// What the harness did around a run: a retry, a compaction, an approval.
+    Harness,
+}
+
 /// What a flight answers (decision D127).
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +118,6 @@ impl PlaneLive {
     pub fn in_brief(&self) -> PlaneLive {
         PlaneLive {
             tail: String::new(),
-            at: String::new(),
             thinking: String::new(),
             text: String::new(),
             tools: Vec::new(),
@@ -122,12 +136,22 @@ pub struct ToolLive {
     pub call_id: String,
     pub name: String,
     pub summary: String,
-    /// `running`, `ok`, or `failed`.
-    pub status: String,
+    pub status: ToolStatus,
     pub duration_ms: Option<u64>,
     /// The last lines a running command printed, scrubbed (decision D107): at most
     /// `OUTPUT_TAIL_LINES` lines and `OUTPUT_TAIL_BYTES` bytes.
     pub output_tail: String,
+}
+
+/// How a tool call of a flight stands.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolStatus {
+    #[default]
+    Running,
+    Ok,
+    Failed,
 }
 
 pub const OUTPUT_TAIL_LINES: usize = 24;
@@ -149,9 +173,10 @@ pub fn output_tail(text: &str) -> String {
 }
 
 impl PlaneLive {
-    /// Take in a piece of reasoning or reply text that arrived as event `seq`. Returns false
-    /// when the piece is already in it.
-    pub fn take_delta(&mut self, seq: u64, thinking: bool, text: &str) -> bool {
+    /// Take in a piece of reasoning or reply text that arrived as event `seq`, at `at`: its step
+    /// becomes thinking or writing, since `at` when it was not that already. Returns false when
+    /// the piece is already in it.
+    pub fn take_delta(&mut self, seq: u64, thinking: bool, text: &str, at: &str) -> bool {
         if seq <= self.seq {
             return false;
         }
@@ -159,10 +184,14 @@ impl PlaneLive {
         self.thinking_now = thinking;
         if thinking {
             self.thinking.push_str(text);
-            self.step = "Thinking".into();
+            if !matches!(self.step, Step::Thinking { .. }) {
+                self.step = Step::Thinking { since: at.to_string() };
+            }
         } else {
             self.text.push_str(text);
-            self.step = "Writing".into();
+            if !matches!(self.step, Step::Writing { .. }) {
+                self.step = Step::Writing { since: at.to_string() };
+            }
             self.tail.push_str(text);
             let chars = self.tail.chars().count();
             if chars > TAIL_CHARS {
@@ -214,14 +243,92 @@ pub struct PrincipalCard {
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivationCard {
     pub id: String,
-    /// `P0 User`, `P1 Event`, `P2 Idle`.
-    pub priority: String,
-    /// `userSignal`, `taskSettled`, `inbound`, `schedulePrompt`, `idle`.
-    pub kind: String,
+    pub priority: ActivationPriority,
+    pub kind: ActivationKind,
     pub topic: String,
     /// Steps completed so far (model turns and tool results).
     pub steps: u32,
     pub created: String,
+}
+
+/// How urgent what woke the Principal is. The tags are the labels the decision journal keeps
+/// (`P2 Idle`), so a line written long ago reads as it is.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActivationPriority {
+    /// The user, through chat.
+    #[serde(rename = "P0 User")]
+    P0,
+    /// An event: a task settled, material was handed in, a schedule fired.
+    #[serde(rename = "P1 Event")]
+    P1,
+    /// A Global Duty Review.
+    #[serde(rename = "P2 Idle")]
+    P2,
+    /// None said, or one this version does not know.
+    #[default]
+    #[serde(other, rename = "other")]
+    Other,
+}
+
+/// What woke the Principal (`Trigger::kind` in nypi-core), as the activations' logs keep it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivationKind {
+    /// Chat handed the user's request up.
+    UserSignal,
+    /// A task settled, and is reviewed.
+    TaskSettled,
+    /// Several settled together.
+    TaskSettledBatch,
+    /// Material came in from outside (a webhook).
+    Inbound,
+    /// A schedule's prompt fired.
+    SchedulePrompt,
+    /// A Global Duty Review.
+    Idle,
+    /// A kind this version does not know.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// How an activation stands, from its index: under way while the Principal's process holds it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivationState {
+    Queued,
+    Active,
+    /// Set aside for one of a higher priority.
+    Suspended,
+    /// It became part of another activation.
+    Joined,
+    Finished,
+    /// Left under way by a process that is gone.
+    Stopped,
+    /// A state this version does not know.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// What a turn of chat's answers, as `chat/turns.jsonl` keeps it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnOrigin {
+    /// What the user said.
+    UserSay,
+    /// The read-only lookup that follows a reply (decision D114).
+    ChatLookup,
+    /// What the Principal asked chat to tell the user.
+    PrincipalStimulus,
+    /// None said, or one this version does not know.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// A goal with the tasks that serve it, for the home screen's tree (decision D85).
@@ -239,8 +346,7 @@ pub struct GoalGroup {
 #[serde(rename_all = "camelCase", default)]
 pub struct GoalCard {
     pub id: String,
-    /// `short`, `medium`, `long`.
-    pub term: String,
+    pub term: GoalTerm,
     pub text: String,
     pub done: bool,
     pub due: Option<String>,
@@ -257,6 +363,17 @@ pub struct GoalCard {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub spot: Option<String>,
+}
+
+/// How far ahead a goal looks.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalTerm {
+    #[default]
+    Short,
+    Medium,
+    Long,
 }
 
 /// `/api/chat`: the conversation as chat's turns, oldest first.
@@ -277,9 +394,7 @@ pub struct ChatView {
 pub struct ChatTurn {
     pub turn_id: String,
     pub at: String,
-    /// `userSay`, `chatLookup` (decision D114: the read-only lookup that follows a reply), or
-    /// `principalStimulus`.
-    pub origin: String,
+    pub origin: TurnOrigin,
     /// A `chatLookup` turn's `userSay` turn, whose reply it follows.
     pub parent_turn_id: Option<String>,
     /// From the turn's start to the first character the user saw, in milliseconds (decision
@@ -399,11 +514,10 @@ pub struct SignalPill {
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivationRow {
     pub id: String,
-    pub priority: String,
-    pub kind: String,
+    pub priority: ActivationPriority,
+    pub kind: ActivationKind,
     pub topic: String,
-    /// `queued`, `active`, `suspended`, `joined`, `finished`.
-    pub state: String,
+    pub state: ActivationState,
     pub created: String,
     pub finished: Option<String>,
     /// Its decision, once it finished.
@@ -446,14 +560,43 @@ pub struct BriefingView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BriefingItemView {
-    /// `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`,
-    /// `digest`, `inbox`, `reviews`.
-    pub kind: String,
+    pub kind: BriefingKind,
     pub title: String,
     pub path: Option<String>,
     pub text: String,
     /// The notes one `[[link]]` away, for an excerpt.
     pub links: Vec<String>,
+}
+
+/// What an item of a Briefing Pack is, as the activation's log keeps it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BriefingKind {
+    /// The goal's `plan.md`.
+    Plan,
+    /// A note of the vault about somebody or something.
+    Entity,
+    /// A note of the vault that says how a kind of work is done.
+    Playbook,
+    Memory,
+    Asset,
+    /// A task's `findings.md`.
+    Findings,
+    /// The conversation's latest turns.
+    Conversation,
+    /// What came in from outside, or what a schedule asks.
+    Material,
+    /// The state a Global Duty Review opens with.
+    Digest,
+    /// What waits on the user.
+    Inbox,
+    /// The latest reviews' outcomes.
+    Reviews,
+    /// A kind this version does not know.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// One step of an activation's story.

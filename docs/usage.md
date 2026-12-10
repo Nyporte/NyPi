@@ -220,7 +220,8 @@ last steps, and the action, and lets an action run without asking you only when 
 of the task (running the tests, editing files in the task's folder, an everyday `git commit`). Everything else comes
 to you as before, with the reviewer's reason in the question; so does anything the reviewer fails at (an error, a
 timeout, an answer it was not asked for). It never refuses on its own. Every decision is in the audit log. Its model
-is "Approval reviewer" on the board's Settings page (`approval.guardian.model`; without one, the Planning model), and
+is 审批审核员 (the approval reviewer) on the board's Settings page (`approval.guardian.model`; without one, the
+Principal's model), and
 a change applies to the next request. Set `"enabled": false` to be asked about everything again. `maxAutoApproveRisk`
 may be `low` or `medium`. These settings, `mode`, and `timeoutSeconds` are read from your own `~/.nypi/settings.json`
 only: a project's `.nypi/settings.json` cannot change them, even in a folder you trust. Catastrophic commands (`rm -rf ~`, `mkfs`,
@@ -508,7 +509,7 @@ model unless you name one), without doing anything twice; you are told when that
 level stands); `model` is always NyPi's. The Principal never takes a coding agent's `tasks.agy.model`.
 After a failure the agent is left alone for `fallbackCooldownSeconds`, longer after each failure in a row, up to an
 hour. With `fallbackToNative` off, what the agent fails at fails, and you are told. The board's Settings page has the
-runner and the fallback on its Planning card; a change applies from the next planning step, with no restart. The first
+runner and the fallback on its Principal card; a change applies from the next activation, with no restart. The first
 four are read from your own settings only.
 
 Nothing you hand it is dropped in silence: whatever it handles ends with a task, a change to its notes, goals, or
@@ -1594,8 +1595,8 @@ shown in full. The day's spend is under 健康 (Health), not there.
 - **实时 (Live)** is one conversation, and everything that waits for you is in it, once. A decision she asks you for
   is her own message, marked 待你处理 while it is open, with its answers as cards beneath it: one click sends an
   answer, the pencil puts it in the box to change first, and 忽略 sets it aside. It closes by itself as soon as you
-  say anything after it. A step to allow or not (权限, with a reason she reads), a computer or browser asking to join
-  (设备加入; compare its six-digit code first), and alerts (提醒) are entries of hers at the end of the conversation,
+  say anything after it. A step to allow or not (审批, with a reason she reads), a computer or browser asking to join
+  (设备加入; compare its six-digit code first), and alerts (警报) are entries of hers at the end of the conversation,
   just above the box, each with its buttons in place. Without a chat model, a task that asked you something or
   stopped is shown the same way; with one, she decides what becomes of it and asks you herself only when it is yours
   to decide. The 待你处理 count in the top bar (the badge on 实时 on a phone) is the number of these, and pressing it
@@ -1622,9 +1623,11 @@ shown in full. The day's spend is under 健康 (Health), not there.
   open, dashed is off, red needs attention; a line that moves has work going over it. Point at a module to light what
   it is connected to; select it to read what it is for, its numbers, and where it lives in the code. The chips show
   one kind of connection at a time. Below the map the same modules are a list, for a phone.
-- **设置 (Settings)**: the model and thinking level of each part of Lucia, who runs the Principal, the Global Duty
-  Review's one switch (自主推进: 关闭 or 开启), the specialists she can hand work to (read only), and every prompt she
-  reads, editable.
+- **设置 (Settings)**: the model and thinking level of each part of Lucia, one card each (Chat, Principal, and
+  Worker by their own names; a part with no model of its own says whose it uses, 与 Worker 相同), who runs the
+  Principal, the Global Duty Review's one switch (自主推进: 关闭 or 开启), the specialists she can hand work to (read
+  only), and every prompt she reads, by its file name, editable. Saving a model says from when it holds. Where Chat
+  has no model yet, the conversation says so and links to its card.
 
 Links open one thing: `/?approval=<id>`, `/?join=<code>`, `/?turn=<id>`, `/task/<id>`, `/activation/<id>`,
 `/trace/<id>`; older ones (`/notes?path=<note>`, `/activity`, `/devices`, `/system`) still lead to their place. Secrets

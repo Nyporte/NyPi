@@ -17,6 +17,8 @@ use nypi_vault::secrets::SecretScrubber;
 use nypi_vault::vault::Vault;
 use serde_json::Value;
 
+use super::records::standing;
+
 /// Audit records another view has read already, from `from` on: a trace's detail reads them once
 /// for its spans and every task's story.
 #[derive(Clone, Copy)]
@@ -115,9 +117,9 @@ pub fn detail(
     let mut detail = TaskDetail {
         id: task.id.0.clone(),
         goal: task.title(),
-        prompt: task.prompt.clone(),
-        state: task.standing(&alive).label().into(),
-        note: task.note.clone(),
+        prompt: ledger::own_brief(&task.prompt).to_string(),
+        state: standing(task.standing(&alive)),
+        note: nypi_core::status::note_text(&task.note).to_string(),
         origin: task.origin.clone(),
         created: task.created.clone(),
         updated: task.heartbeat_at.clone(),
@@ -133,7 +135,7 @@ pub fn detail(
         detail.steps.push(StoryStep::Prompt { at, text, from });
     }
     for child in children {
-        let (at, state) = (child.created.clone(), child.standing(&alive).label().into());
+        let (at, state) = (child.created.clone(), standing(child.standing(&alive)));
         place(&mut detail.steps, StoryStep::Child { at, task: reference(child), state });
     }
     detail
@@ -167,7 +169,10 @@ fn step(step: Step) -> StoryStep {
             StoryStep::Note { at, tone, title, detail }
         }
         Step::Steer { at, text } => StoryStep::Steer { at, text },
-        Step::Ended { at, status, text, answer } => StoryStep::Ended { at, status, text, answer },
+        // As the run's record says it; a status this version does not know is the catch-all.
+        Step::Ended { at, status, text, answer } => {
+            StoryStep::Ended { at, status: nypi_board_proto::read_tag(&status), text, answer }
+        }
     }
 }
 

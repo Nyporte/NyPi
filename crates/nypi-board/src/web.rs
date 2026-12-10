@@ -16,7 +16,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent};
+use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent, Plane};
 use std::collections::{HashMap, HashSet};
 
 use nypi_core::attachments;
@@ -487,8 +487,8 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         // piece of one (the snapshot itself names them only, D120).
         (&Method::GET, "/api/now") => {
             let mut now = (*super::now_current(&board).await).clone();
-            now.planes.chat.live = board.hub.plane("chat");
-            now.planes.principal.live = board.hub.plane("principal");
+            now.planes.chat.live = board.hub.plane(Plane::Chat);
+            now.planes.principal.live = board.hub.plane(Plane::Principal);
             json(&board, StatusCode::OK, &now)
         }
         (&Method::GET, "/api/activity") => activity(&board, &query).await,
@@ -501,7 +501,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
                 Ok(planes::chat_view_shared(reads, paths, settings, limit))
             })
             .await;
-            answer(&board, view.map(|view| ChatView { live: board.hub.plane("chat"), ..view }))
+            answer(&board, view.map(|view| ChatView { live: board.hub.plane(Plane::Chat), ..view }))
         }
         (&Method::GET, "/api/vault") => match param(&query, "path") {
             Some(path) => {
@@ -612,7 +612,7 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
 
 /// What every plane and task's run is writing now, for the traces still in flight.
 pub(super) fn flights(board: &Board) -> Vec<nypi_board_proto::PlaneLive> {
-    ["chat", "principal"]
+    [Plane::Chat, Plane::Principal]
         .into_iter()
         .filter_map(|plane| board.hub.plane(plane))
         .chain(board.hub.worker_flights())
@@ -1122,12 +1122,13 @@ impl Following {
 
     /// Whether the flight `id` of `plane` is one this stream shows; `runs` are the cards whose run
     /// is of the stream's task.
-    fn shows_flight(&self, plane: &str, id: &str, runs: &HashSet<String>) -> bool {
+    fn shows_flight(&self, plane: Plane, id: &str, runs: &HashSet<String>) -> bool {
         let watching = self.everyone || self.process.is_some();
         match plane {
-            "chat" => watching || self.chat,
-            "principal" => watching || self.activation.as_deref() == Some(id),
-            _ => self.everyone || self.process.as_deref() == Some(id) || runs.contains(id),
+            Plane::Chat => watching || self.chat,
+            Plane::Principal => watching || self.activation.as_deref() == Some(id),
+            // A task's run; the harness has no flight.
+            Plane::Worker | Plane::Harness => self.everyone || self.process.as_deref() == Some(id) || runs.contains(id),
         }
     }
 }
@@ -1185,7 +1186,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         let mut runs: HashSet<String> = HashSet::new();
         // What is being written now, whole, so a page opened mid-turn misses nothing; the
         // pieces that follow carry a `seq` that says whether they are in it (decision D101).
-        let flying = ["chat", "principal"]
+        let flying = [Plane::Chat, Plane::Principal]
             .into_iter()
             .filter_map(|plane| board.hub.plane(plane))
             .chain(board.hub.worker_flights());
@@ -1193,7 +1194,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             if ask.task.is_some() && live.task_id == ask.task {
                 runs.insert(live.id.clone());
             }
-            if !ask.shows_flight(&live.plane, &live.id, &runs) {
+            if !ask.shows_flight(live.plane, &live.id, &runs) {
                 continue;
             }
             if let Some(flight) = event(&board, &LiveEvent::Plane { live })
@@ -1307,8 +1308,8 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             if ask.task.is_some() && live.task_id == ask.task {
                                 runs.insert(live.id.clone());
                             }
-                            match ask.shows_flight(&live.plane, &live.id, &runs) {
-                                true => event(&board, &LiveEvent::Plane { live }),
+                            match ask.shows_flight(live.plane, &live.id, &runs) {
+                                true => event(&board, &LiveEvent::Plane { live: *live }),
                                 false => None,
                             }
                         }
@@ -1432,8 +1433,8 @@ async fn planes_event(
     activation: Option<String>,
     sent: &mut Option<HashMap<String, ChatTurn>>,
 ) -> Result<Option<Bytes>, Failed> {
-    let live = board.hub.plane("principal");
-    let chat_live = board.hub.plane("chat");
+    let live = board.hub.plane(Plane::Principal);
+    let chat_live = board.hub.plane(Plane::Chat);
     let read = off_thread(board, move |board| {
         let (paths, settings) = (&board.paths, board.settings_kept().0);
         let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, &settings, CHAT_FOLLOWED));

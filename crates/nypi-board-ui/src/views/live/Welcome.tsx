@@ -1,4 +1,7 @@
-// An empty conversation: a greeting and a few ways to begin.
+// An empty conversation: a greeting and a few ways to begin. With no chat model set it says so,
+// and leads to the card where one is chosen.
+import { Link } from "react-router-dom";
+import { modelCardHref } from "@/lib/routes";
 import { useBoard } from "@/store";
 
 const STARTS = ["我今天有哪些事？", "总结一下我不在时你做了什么。", "这周你自己打算做些什么？"];
@@ -15,7 +18,17 @@ export function Welcome({ onPick }: { onPick: (text: string) => void }) {
       <img src="/assets/icon.svg" alt="" className="h-12 w-12 rounded-md shadow-lift" />
       <h1 className="display mt-7 text-4xl text-ink">{greeting()}</h1>
       <p className="mt-2 max-w-[44ch] text-md text-ink-2">
-        {chatOn ? "Lucia 在线。有事直接问，复杂的工作她会交给 Principal 和 Worker。" : "Chat 还没有模型。去设置里选一个，Lucia 就能在这里和你对话。"}
+        {chatOn ? (
+          "Lucia 在线。有事直接问，复杂的工作她会交给 Principal 和 Worker。"
+        ) : (
+          <>
+            Chat 还没有模型。
+            <Link to={modelCardHref("chat")} className="link">
+              去设置里选一个
+            </Link>
+            ，Lucia 就能在这里和你对话。
+          </>
+        )}
       </p>
       <div className="mt-8 flex flex-wrap justify-center gap-2">
         {STARTS.map((s) => (

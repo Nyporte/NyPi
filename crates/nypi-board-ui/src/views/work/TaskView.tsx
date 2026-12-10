@@ -71,7 +71,7 @@ function TaskPage({ id }: { id: string }) {
         </div>
         <h1 className="h-page mt-3">{data.goal}</h1>
         {/* How it stands, in the worker's words; the tag above already says the state. */}
-        {data.note && <Markdown className="mt-2 max-w-[64ch]" variant="ui" text={data.note.replace(/^(Blocked|Done|Failed):\s*/, "")} />}
+        {data.note && <Markdown className="mt-2 max-w-[64ch]" variant="ui" text={data.note} />}
         <div className="num mt-4 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-3">
           <span>{usageLine(data.usage)}</span>
           {(data.rounds ?? 0) > 0 && <span>退回 {data.rounds} 次</span>}
@@ -170,11 +170,11 @@ function TaskPage({ id }: { id: string }) {
   );
 }
 
-/** The brief the task was given, past a coding agent's standing first paragraph (the same for every
- * task), folded to its first lines until asked for whole. */
+/** The brief the task was given (the board sends it without a coding agent's standing first
+ * paragraph, the same for every task), folded to its first lines until asked for whole. */
 function Brief({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
-  const own = text.replace(/^You are carrying out a task for the user[^\n]*\n\n/, "").trim();
+  const own = text.trim();
   const long = own.split("\n").length > 8 || own.length > 700;
   return (
     <div className="mt-8 rounded-lg bg-sunken px-5 py-4">

@@ -69,7 +69,7 @@ export function Activity({ output, writing, thinking, large }: { output?: string
       aria-live="off"
     >
       {!shown ? (
-        <p className="text-sm text-ink-3">等待模型…</p>
+        <p className="text-sm text-ink-3">暂无输出</p>
       ) : shown.kind === "output" ? (
         <Follow scrolls className="px-3 py-2.5">
           <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-[1.6] text-ink-2">{shown.text}</pre>

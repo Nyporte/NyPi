@@ -7,7 +7,7 @@ import { useBoard } from "@/store";
 import { ago, shortModel } from "@/lib/format";
 import { JoinRequests } from "@/components/needs/Needs";
 import { Empty, SectionTitle, Skeleton } from "@/components/ui";
-import { stepWords } from "@/lib/derive";
+import { stepWords } from "@/lib/words";
 
 function DeviceIcon({ kind, system }: { kind: string; system: string }) {
   const c = "h-[18px] w-[18px] stroke-[1.75]";

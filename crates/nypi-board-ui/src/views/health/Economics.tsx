@@ -5,7 +5,8 @@ import type { Telemetry } from "@/api/types";
 import { cacheHit, cost, duration, pct, plural, tokens } from "@/lib/format";
 import { CacheLine } from "@/components/charts/CacheLine";
 import { CostBars } from "@/components/charts/CostBars";
-import { Meter, PLANE_NAME, PlaneDot, SectionTitle } from "@/components/ui";
+import { PLANE } from "@/lib/words";
+import { Meter, PlaneDot, SectionTitle } from "@/components/ui";
 
 function Tile({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: string }) {
   return (
@@ -64,7 +65,7 @@ export function Economics({ t }: { t: Telemetry }) {
               <article key={p.plane} className="rounded-lg border bg-raised p-5 shadow-soft">
                 <div className="flex items-center gap-2">
                   <PlaneDot plane={p.plane} />
-                  <span className="text-sm font-medium text-ink">{PLANE_NAME[p.plane] ?? p.plane}</span>
+                  <span className="text-sm font-medium text-ink">{PLANE[p.plane]}</span>
                   <span className="flex-1" />
                   <span className="num text-sm font-medium text-ink">{cost(p.cost)}</span>
                 </div>

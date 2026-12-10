@@ -603,7 +603,8 @@ fn parse_time_in<Tz: TimeZone>(tz: &Tz, text: &str) -> Option<DateTime<Utc>> {
     instant_of(tz, naive)
 }
 
-fn weekday(text: &str) -> Option<chrono::Weekday> {
+/// The day a schedule's weekday names (`mon`, `Monday`): its first three letters, in any case.
+pub fn weekday(text: &str) -> Option<chrono::Weekday> {
     text.trim().get(..3)?.to_lowercase().parse::<chrono::Weekday>().ok()
 }
 

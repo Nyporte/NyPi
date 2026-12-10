@@ -80,9 +80,43 @@ impl SlotId {
             SlotId::Chat | SlotId::Work => None,
         }
     }
+
+    /// What a model chosen for it now first runs (decision D148): each part asks for its model as
+    /// one of these begins, and one under way finishes on the model it began with.
+    pub fn applies_from(self) -> AppliesFrom {
+        match self {
+            SlotId::Chat => AppliesFrom::Turn,
+            SlotId::Lookup => AppliesFrom::Lookup,
+            SlotId::Principal => AppliesFrom::Activation,
+            // The look back on a task runs on what its run took as it began (`Runtime::refresh_live`).
+            SlotId::Work | SlotId::Reflection => AppliesFrom::Task,
+            SlotId::Guardian => AppliesFrom::Request,
+            // Each picks its model at every call (`picker`), or is a run of its own (a review by hand).
+            SlotId::Portrait | SlotId::Idle | SlotId::Observer => AppliesFrom::Pass,
+        }
+    }
 }
 
-/// One model a part of NyPi runs on, as the Settings page lists them.
+/// The unit of work a part of NyPi reads its model for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppliesFrom {
+    /// Chat's next turn.
+    Turn,
+    /// Chat's next lookup.
+    Lookup,
+    /// The Principal's next activation.
+    Activation,
+    /// The next task that starts, and the look back on it.
+    Task,
+    /// The next approval request the reviewer is given.
+    Request,
+    /// The next time the part runs.
+    Pass,
+}
+
+/// One model a part of NyPi runs on. Its English name and fallback are what a model reads of it
+/// (`inspect_system`) and what an action's answer says; the board's page has words of its own for
+/// each slot (decision D148).
 #[derive(Clone, Copy, Debug)]
 pub struct ModelSlot {
     pub id: SlotId,
@@ -90,9 +124,7 @@ pub struct ModelSlot {
     pub key: &'static str,
     /// Its thinking level's key, for the planes that have one.
     pub thinking: Option<&'static str>,
-    /// What the user calls it.
     pub title: &'static str,
-    pub about: &'static str,
     /// What runs without one; None when one is needed.
     pub fallback: Option<&'static str>,
 }
@@ -103,7 +135,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "chat.model",
         thinking: Some("chat.thinking"),
         title: "Conversation",
-        about: "Lucia when she talks with you. A fast model keeps replies quick. Applies from the next turn.",
         fallback: None,
     },
     ModelSlot {
@@ -111,8 +142,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "chat.lookupModel",
         thinking: Some("chat.lookupThinking"),
         title: "Looking things up",
-        about: "Lucia's quick read-only lookups after a first reply: tasks, NyPi's own state, notes, files, and web \
-                pages. Applies from the next lookup.",
         fallback: Some("the Conversation model"),
     },
     ModelSlot {
@@ -120,8 +149,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "principal.model",
         thinking: Some("principal.thinking"),
         title: "Planning",
-        about: "Decides what to do, starts work, and reviews it: the strongest model you have. Applies from the next \
-                planning step.",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -129,7 +156,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "defaultModel",
         thinking: Some("defaultThinking"),
         title: "Work",
-        about: "Carries out tasks: reads, writes, runs commands. Applies from the next task.",
         fallback: None,
     },
     ModelSlot {
@@ -137,7 +163,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "reflection.model",
         thinking: None,
         title: "Looking back",
-        about: "Writes lessons after a finished task.",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -145,7 +170,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "portrait.model",
         thinking: None,
         title: "Learning about you",
-        about: "Keeps the short portrait of your preferences.",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -153,7 +177,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "globalReview.model",
         thinking: None,
         title: "Review by hand",
-        about: "A Global Duty Review you start yourself with no chat model in front. With one, reviews run on Planning.",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -161,7 +184,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "thinking.model",
         thinking: None,
         title: "Watching work",
-        about: "Watches a long task from outside and steers it when it goes wrong. Applies from the next task.",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -169,8 +191,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "approval.guardian.model",
         thinking: Some("approval.guardian.thinking"),
         title: "Approval reviewer",
-        about: "Reviews approval requests from workers and agy first, letting plainly safe actions run and sending \
-                risky or unclear ones to you. Applies from the next request.",
         fallback: Some("the Planning model"),
     },
 ];
