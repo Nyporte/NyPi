@@ -312,7 +312,9 @@ pub const PROMPTS: &[PromptInfo] = &[
     PromptInfo {
         name: "principal-idle",
         title: "Principal: Global Duty Review",
-        reads: "Opening message of a Global Duty Review, the Principal's own look at her duties (P2).",
+        reads: "Opening message of a Global Duty Review, the Principal's own look at her duties (P2). {{digest}} is \
+                what was handed in with a review you asked for (the goals-first words of nypi goals review), and \
+                nothing in one that started by itself.",
         builtin: include_str!("../prompts/principal-idle.md"),
         placeholders: &["{{why}}", "{{digest}}"],
     },
@@ -383,17 +385,10 @@ pub const PROMPTS: &[PromptInfo] = &[
         placeholders: &[],
     },
     PromptInfo {
-        name: "idle",
-        title: "Global Duty Review (no chat)",
-        reads: "Worker-only mode (no conversation model set): a Global Duty Review you start by hand (nypi dmn \
-                run, nypi goals review). With one, `principal-idle` is used instead.",
-        builtin: include_str!("../prompts/idle.md"),
-        placeholders: &[],
-    },
-    PromptInfo {
         name: "idle-notes",
         title: "Global Duty Review: notes",
-        reads: "How she tidies her notes during a Global Duty Review.",
+        reads: "How she tidies her notes during a Global Duty Review: it heads the vault's upkeep in the review's \
+                briefing pack, when there is something to file.",
         builtin: include_str!("../prompts/idle-notes.md"),
         placeholders: &[],
     },
@@ -812,15 +807,32 @@ mod tests {
         book.save("worker", info("worker").unwrap().builtin).unwrap();
         assert!(book.own("worker").is_none());
         // A blank file left by hand counts as none.
-        std::fs::write(home.path().join("idle.md"), "\n").unwrap();
-        assert_eq!(book.get("idle"), info("idle").unwrap().builtin_text());
+        std::fs::write(home.path().join("idle-notes.md"), "\n").unwrap();
+        assert_eq!(book.get("idle-notes"), info("idle-notes").unwrap().builtin_text());
     }
 
-    /// Decision D136: the idle prompt says which mode reads it, and a fired schedule's envelope is a
-    /// prompt of the user's like the others, never text in code.
+    /// Decision D149: a Global Duty Review is the Principal's alone, so the prompt of one run with
+    /// no chat in front (`idle`) is gone. A version of it the user once saved stays where it is
+    /// and is nobody's: it is not read, and it is no error. The Principal's review keeps its two
+    /// placeholders, so a version saved before still validates.
     #[test]
-    fn the_idle_and_schedule_prompts_say_who_reads_them() {
-        assert!(info("idle").unwrap().reads.contains("Worker-only"));
+    fn the_review_has_one_opening_and_an_older_saved_one_still_validates() {
+        assert!(info("idle").is_none());
+        let home = tempfile::tempdir().unwrap();
+        let book = PromptBook::at(home.path());
+        std::fs::write(home.path().join("idle.md"), "An older review, with no chat in front.").unwrap();
+        assert!(book.validate_all().is_empty() && book.own("idle").is_none());
+        assert_eq!(info("principal-idle").unwrap().placeholders, ["{{why}}", "{{digest}}"]);
+        let saved = "[Review ({{why}}).]\n{{digest}}\n\nLook over your duties.";
+        book.save("principal-idle", saved).unwrap();
+        assert_eq!(book.own("principal-idle").as_deref(), Some(saved));
+        assert!(book.save("principal-idle", "[Review ({{why}}).]").unwrap_err().contains("{{digest}}"));
+    }
+
+    /// Decision D136: a fired schedule's envelope is a prompt of the user's like the others, never
+    /// text in code.
+    #[test]
+    fn a_fired_schedules_envelope_is_a_prompt_of_the_users() {
         let home = tempfile::tempdir().unwrap();
         let book = PromptBook::at(home.path());
         let vars =
@@ -838,12 +850,12 @@ mod tests {
 
     /// Decision D146: a Global Duty Review goes down five duties and has no way out through "the
     /// goals wait on the user". When the listed items are done or wait, it goes on to deeper work,
-    /// and `NOTHING` is the rare case, in the Principal's charter, its review's opening, and the
-    /// review run with no chat alike.
+    /// and `NOTHING` is the rare case, in the Principal's charter and its review's opening alike
+    /// (the two places a review is described since decision D149).
     #[test]
     fn a_review_goes_down_five_duties_and_does_not_end_because_a_list_ran_out() {
         let text = |name: &str| info(name).unwrap().builtin_text();
-        for name in ["principal", "principal-idle", "idle"] {
+        for name in ["principal", "principal-idle"] {
             let prompt = text(name);
             for way_out in [
                 "when every duty is in order",
@@ -964,7 +976,7 @@ mod tests {
         for name in [
             "principal",
             "principal-idle",
-            "idle",
+            "idle-notes",
             "goal-review",
             "worker-rules",
             "principal-review-verdict",

@@ -1,8 +1,6 @@
 //! One job in a runtime of this process, run to its end and printed as it goes: what the
-//! commands a person or cron runs by name use (`nypi tasks resume`, `nypi specialists run`, and
-//! `nypi dmn run` and `nypi goals review` where no Principal takes the review) and what `--json`
-//! prints from. A person's
-//! own message never comes this way: it goes to a thread of the hub through an interface
+//! commands a person or cron runs by name use (`nypi tasks resume`, `nypi specialists run`) and
+//! what `--json` prints from. A person's own message never comes this way: it goes to a thread of the hub through an interface
 //! (client.rs). Nor does work the hub finds to do by itself: that is a job of the hub (jobs.rs).
 
 use nypi_core::inspector::Approval;

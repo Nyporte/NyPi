@@ -138,7 +138,7 @@ pub const ADMIN_COMMANDS: &[&str] = &[
     "schedule",
     "specialists",
     "reflections",
-    "dmn",
+    "review",
     "rate",
     "scorecard",
     "notices",
@@ -170,9 +170,9 @@ pub const NOT_CARRIED: &[(&str, &str)] = &[
     ("telegram", ""),
     ("trust", ""),
     ("watchdog", ""),
-    ("dmn", "run"),
     ("goals", "review"),
     ("memory", "model"),
+    ("review", "run"),
     ("schedule", "tick"),
     ("specialists", "run"),
     ("tasks", "resume"),
@@ -180,6 +180,17 @@ pub const NOT_CARRIED: &[(&str, &str)] = &[
     ("update", "rollback"),
     ("update", "sign"),
 ];
+
+/// The names a command had before, each with the one it has now. A machine whose program is
+/// older sends the old word, and a hand still types it: both reach the command (the program
+/// keeps each as a hidden alias, which `nypi-cli`'s `every_command_is_carried_or_not` holds).
+/// `nypi dmn` is `nypi review` since decision D149.
+pub const OLDER_NAMES: &[(&str, &str)] = &[("dmn", "review")];
+
+/// The command `word` names, by its own name or one it had before.
+pub fn command_named(word: &str) -> &str {
+    OLDER_NAMES.iter().find(|(older, _)| *older == word).map_or(word, |(_, now)| now)
+}
 
 /// Whether `argv` (the words after `nypi`) may be a command the hub runs for a personal machine,
 /// with what it needs: why not, when it is not.
@@ -189,7 +200,7 @@ pub const NOT_CARRIED: &[(&str, &str)] = &[
 /// command as parsed (`Admin`): a flag put between these words (`specialists --no-session
 /// run`) slips past this one, never past that.
 pub fn admin_allowed(argv: &[String], input: bool) -> Result<(), String> {
-    let first = argv.first().map(String::as_str).unwrap_or_default();
+    let first = command_named(argv.first().map(String::as_str).unwrap_or_default());
     if !ADMIN_COMMANDS.contains(&first) {
         return Err(format!("`nypi {first}` is not one of the hub's commands; it runs on the machine it is about"));
     }

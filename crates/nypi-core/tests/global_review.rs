@@ -4,8 +4,9 @@
 //! minutes on, whatever it did; work that never stops is reviewed every hour while it goes on,
 //! and ten minutes after it stops; no count of the day's reviews or tokens holds one back; the
 //! switch is followed as the settings change, with no restart; there is one review at a time,
-//! behind whatever else wakes the Principal; a hub on its way to another machine starts none; and
-//! one Principal of a home reviews by the clocks.
+//! behind whatever else wakes the Principal; a hub on its way to another machine starts none; one
+//! Principal of a home reviews by the clocks; and what a review opens with is put together once,
+//! when it starts, each thing in one place (decision D149).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +15,9 @@ use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model}
 use nypi_ai::{Context, Message, StopReason, text_of};
 use nypi_core::chat::{self, ChatOptions};
 use nypi_core::config::{Paths, Settings};
-use nypi_core::dmn::{Outcome, Pass, PassKind, PassLog, Why};
 use nypi_core::global_review::{LOOK_EVERY, PERIODIC, QUIET};
 use nypi_core::principal::{DecisionJournal, Trigger, activation_lines};
+use nypi_core::review_log::{Outcome, Pass, PassKind, PassLog, Why};
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -135,7 +136,9 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_follow
         "{}",
         opened(first)
     );
-    assert!(opened(first).contains("Open goals:") && opening(first).contains("<briefing_pack>"), "{}", opening(first));
+    // What it opens with is the radar and its pack; the message itself carries no state.
+    assert!(opened(first).contains("your duties.]\n\nLook over your duties"), "{}", opened(first));
+    assert!(opening(first).contains("### reviews · the reviews before this one"), "{}", opening(first));
     let pass_kept = PassLog::new(paths.dmn_passes()).load().pop().unwrap();
     assert_eq!(pass_kept.kind, PassKind::GlobalReview);
     // It is the Principal's P2 activation, in its index and its journal like any other, and the
@@ -145,7 +148,7 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_follow
     assert!(pass_kept.activation.is_some_and(|id| lines.iter().any(|line| line.id == id)), "{lines:?}");
     let decisions = DecisionJournal::new(&paths).load();
     assert_eq!((decisions.len(), decisions[0].priority.as_str()), (1, "P2 Idle"));
-    assert_eq!(decisions[0].topic, "Global review (work went quiet)");
+    assert_eq!(decisions[0].topic, "Global Duty Review (work went quiet)");
 
     // It did nothing, and nothing changes: the next one comes ten minutes after it all the same.
     pass(QUIET - SECOND * 10).await;
@@ -174,7 +177,8 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_follow
     std::fs::write(paths.goals(), "# Goals\n\n## Short term\n- [ ] g-1 Ship the release\n").unwrap();
     waited("the review after the change", QUIET + slack, || reviews(&paths).len() == 8).await;
     assert_eq!(reviews(&paths)[7], (Why::Quiet, Outcome::Nothing));
-    assert!(opened(&principal_model.requests().pop().unwrap()).contains("g-1 Ship the release"));
+    let after = opening(&principal_model.requests().pop().unwrap());
+    assert_eq!(after.matches("g-1 Ship the release").count(), 1, "on the radar, and nowhere else: {after}");
 }
 
 /// The switch is followed with no restart (decision D145): off, nothing ever runs; turned on
@@ -343,7 +347,7 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("The draft is ready.")));
     let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
     let principal = chat.principal().clone();
-    let by_hand = || Trigger::Idle { why: Why::Manual.word().into(), digest: "Open goals: (none)".into() };
+    let by_hand = || Trigger::Idle { why: Why::Manual.word().into(), digest: String::new() };
 
     let first = principal.wake(by_hand());
     until("the review runs", || principal.status().active.is_some_and(|active| active.id == first)).await;
@@ -423,7 +427,7 @@ async fn one_principal_of_a_home_reviews_by_the_clocks() {
     pass(PERIODIC * 3).await;
     assert!(principal_model.requests().is_empty() && reviews(&paths).is_empty(), "the reviews are the hub's");
 
-    chat.principal().wake(Trigger::Idle { why: Why::Manual.word().into(), digest: "Open goals: (none)".into() });
+    chat.principal().wake(Trigger::Idle { why: Why::Manual.word().into(), digest: String::new() });
     until("the review asked for", || reviews(&paths).len() == 1).await;
     assert_eq!(reviews(&paths), [(Why::Manual, Outcome::Nothing)]);
     pass(PERIODIC * 2).await;
@@ -459,4 +463,324 @@ async fn a_hub_being_moved_starts_no_review() {
     pass(PERIODIC * 3).await;
     assert_eq!(asked(&principal_model), 1, "nothing new is started once the move began");
     assert_eq!(reviews(&paths).len(), 1);
+}
+
+/// What a home that has been lived in holds for a review to open on: three goals (one due soon
+/// with a blocked item in its plan, one with a plan, one with neither), a schedule that fires
+/// within two days and one far off, three notes in the vault's inbox, a memory of each kind a
+/// review reads and one it does not, tasks that settled, a lesson from a reflection, and the
+/// reviews before this one.
+struct Lived {
+    goals: Vec<String>,
+    near: String,
+    far: String,
+}
+
+const INBOX_NOTES: [&str; 3] = ["261201-0900-shared-article.md", "261202-1200-meeting-notes.md", "261203-0800-idea.md"];
+const SETTLED: [&str; 3] = ["t-draft01", "t-docs02", "t-sign03"];
+
+fn lived_in(paths: &Paths) -> Lived {
+    use nypi_core::goals::{Change, GoalsFile, Term};
+    use nypi_core::ledger::{Ledger, LedgerEvent, TaskId, TaskState};
+    use nypi_core::memory::{MemoryKind, MemoryStore, NewMemory};
+    use nypi_core::schedule::{Action, ScheduleStore, Trigger as When};
+    use nypi_vault::vault::{Vault, WriteMode};
+
+    let now = chrono::Utc::now();
+    let goals = GoalsFile::new(paths.goals());
+    let due = (chrono::Local::now().date_naive() + chrono::Days::new(5)).format("%Y-%m-%d").to_string();
+    let release = goals
+        .add(
+            Term::Short,
+            "Ship the 2.0 release",
+            &Change { due: Some(due), vault: Some("10-projects/release".into()), ..Default::default() },
+            "test",
+        )
+        .unwrap();
+    let talk = goals
+        .add(
+            Term::Medium,
+            "Prepare the conference talk",
+            &Change { vault: Some("10-projects/talk".into()), ..Default::default() },
+            "test",
+        )
+        .unwrap();
+    let japanese = goals.add(Term::Long, "Learn Japanese", &Change::default(), "test").unwrap();
+
+    let vault = Vault::open(&paths.vault()).unwrap();
+    let write = |path: &str, text: &str| vault.write(path, text, WriteMode::Replace).unwrap();
+    write(
+        "10-projects/release/plan.md",
+        "## Workstreams & Milestones\n- [x] freeze the API\n- [~] write the release notes\n\
+         - [!] sign the binaries (needs the user's key)\n- [ ] publish\n",
+    );
+    write("10-projects/talk/plan.md", "## Workstreams & Milestones\n- [x] pick the topic\n- [ ] outline the demo\n");
+    for note in INBOX_NOTES {
+        write(&format!("00-inbox/{note}"), "A note nobody filed yet.");
+    }
+
+    let schedules = ScheduleStore::new(paths.schedules());
+    let cwd = std::path::Path::new("/");
+    let check = Action::Prompt { text: "Check the nightly build and say what broke".into() };
+    let near = schedules.add(When::Every { minutes: 720 }, check, "user", cwd, true).unwrap();
+    let renew = Action::Notify { text: "Renew the domain".into() };
+    let in_ten_days = (now + chrono::Duration::days(10)).to_rfc3339();
+    let far = schedules.add(When::At { at: in_ten_days }, renew, "user", cwd, false).unwrap();
+
+    let memories = MemoryStore::new(paths.memory());
+    for (kind, text) in [
+        (MemoryKind::Commitment, "Promised the user a draft of the release notes before the release."),
+        (MemoryKind::Event, "The user presents at the conference in the spring."),
+        (MemoryKind::Decision, "The 2.0 release ships without the plugin API."),
+        (MemoryKind::Fact, "The user's editor is set to four spaces."),
+    ] {
+        memories.add(NewMemory { text: text.into(), kind, importance: 0.6, ..Default::default() }).unwrap();
+    }
+
+    let ledger = Ledger::new(paths.ledger());
+    let task = |id: &str, hours_ago: i64, goal: &str, state: TaskState, note: &str, serves: Option<&str>| {
+        let at = (now - chrono::Duration::hours(hours_ago)).to_rfc3339();
+        let id = TaskId(id.into());
+        let created = LedgerEvent::Created {
+            task: id.clone(),
+            at: at.clone(),
+            goal: goal.into(),
+            prompt: goal.into(),
+            owner: "lucia".into(),
+            origin: "principal".into(),
+            parent: None,
+            session_id: "s".into(),
+            session_path: None,
+            cwd: "/".into(),
+            remote: None,
+            pid: 1,
+            pulse: None,
+        };
+        ledger.append(&created).unwrap();
+        if let Some(goal) = serves {
+            let campaign = LedgerEvent::Campaign {
+                task: id.clone(),
+                at: at.clone(),
+                goal: Some(goal.into()),
+                activation: None,
+                trace_id: None,
+                review_policy: Default::default(),
+            };
+            ledger.append(&campaign).unwrap();
+        }
+        ledger.append(&LedgerEvent::State { task: id, at, state, note: note.into() }).unwrap();
+    };
+    task(
+        SETTLED[0],
+        50,
+        "Draft the release notes",
+        TaskState::Done,
+        "Done: the draft is in its report.",
+        Some(&release),
+    );
+    task(SETTLED[1], 26, "Rebuild the docs site", TaskState::Failed, "Failed: the build needs a newer Node.", None);
+    task(SETTLED[2], 3, "Sign the binaries", TaskState::BlockedOnUser, "Blocked: needs the user's signing key.", None);
+
+    let reflections = nypi_core::reflection::reflections_dir(paths);
+    std::fs::create_dir_all(&reflections).unwrap();
+    let reflection = "# Reflection\n\n## Lessons (added)\n- Run the reproduction before the fix.\n";
+    std::fs::write(reflections.join("2026-12-01-t-draft01.md"), reflection).unwrap();
+
+    let log = PassLog::new(paths.dmn_passes());
+    let told = Pass {
+        at: (now - chrono::Duration::hours(20)).to_rfc3339(),
+        tokens: 4200,
+        note: Some("The release notes are drafted: apply them or drop them.".into()),
+        ..Pass::now(Why::Quiet, Outcome::Note)
+    };
+    log.append(&told).unwrap();
+    log.append(&Pass {
+        at: (now - chrono::Duration::hours(19)).to_rfc3339(),
+        ..Pass::now(Why::Quiet, Outcome::Nothing)
+    })
+    .unwrap();
+    Lived { goals: vec![release, talk, japanese], near, far }
+}
+
+/// The bytes of a review's opening that are instructions and not state: its opening prompt with
+/// nothing handed in, and the notes on keeping the vault.
+fn prompts_of_a_review(paths: &Paths) -> usize {
+    let book = nypi_core::prompt_book::PromptBook::new(paths);
+    let why = Why::Quiet.told();
+    book.render("principal-idle", &[("why", why), ("digest", "")]).len() + book.get("idle-notes").trim().len()
+}
+
+/// What a review opens with (decision D149), on a home that has been lived in: every goal once
+/// (on the radar), the schedule that fires soon once (on the radar), every note of the inbox once
+/// (in the pack), and every settled task, commitment, and lesson once (in the pack). The message
+/// below them carries why it runs and its duties, and no state. Before D149 the same home opened
+/// a review with 8,307 bytes (each goal three or four times, the near schedule twice, each inbox
+/// note twice), 3,150 of them state and the rest its instructions (`principal-idle`,
+/// `idle-notes`); it is 7,120 now, 1,964 of them state. The saving is held here, so that a
+/// section coming back shows as a number.
+#[tokio::test(start_paused = true)]
+async fn a_review_opens_with_each_thing_once() {
+    let nobody = FauxProvider::new(vec![]);
+    let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
+    let lived = lived_in(&paths);
+    let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    pass(QUIET + SECOND).await;
+    until("the review", || reviews(&paths).len() == 3).await;
+    let opening = opening(&principal_model.requests()[0]);
+    let times = |what: &str| opening.matches(what).count();
+
+    let (radar, rest) = opening.split_once("</situational_radar>").expect("the radar comes first");
+    let (pack, message) = rest.split_once("</briefing_pack>").expect("then the pack");
+    for goal in &lived.goals {
+        assert_eq!((times(goal), radar.matches(goal.as_str()).count()), (1, 1), "goal {goal}: {opening}");
+    }
+    assert_eq!((times("## Goals"), times("Ship the 2.0 release")), (1, 1), "{opening}");
+    assert_eq!((times(&lived.near), radar.matches(lived.near.as_str()).count()), (1, 1), "{opening}");
+    assert_eq!(times("Check the nightly build"), 1, "{opening}");
+    assert_eq!(times(&lived.far), 0, "one ten days off is the schedule tool's to list: {opening}");
+    for note in INBOX_NOTES {
+        assert_eq!((times(note), pack.matches(note).count()), (1, 1), "inbox note {note}: {opening}");
+    }
+    assert_eq!(times("### inbox · "), 1, "{opening}");
+    for task in SETTLED {
+        assert_eq!((times(task), pack.matches(task).count()), (1, 1), "task {task}: {opening}");
+    }
+    for once in [
+        "Promised the user a draft of the release notes",
+        "The 2.0 release ships without the plugin API.",
+        "Run the reproduction before the fix.",
+        "The release notes are drafted: apply them or drop them.",
+        "Your vault is yours to keep in order",
+    ] {
+        assert_eq!((times(once), pack.matches(once).count()), (1, 1), "{once}: {opening}");
+    }
+    assert_eq!(times("The user's editor is set to four spaces."), 0, "a plain fact is recall's to bring");
+    // The sections the digest held are gone, and the message holds no state of its own.
+    for gone in ["Open goals:", "Recent tasks:", "Schedules:", "(the urgent clock)", "(the clock of neglect)", "Now: "]
+    {
+        assert_eq!(times(gone), 0, "{gone}: {opening}");
+    }
+    let message = message.trim_start();
+    assert!(
+        message.starts_with(
+            "[Global Duty Review (work has been quiet for ten minutes). There is no message to answer: this is your \
+             own look at your duties.]\n\nLook over your duties"
+        ),
+        "{message}"
+    );
+    for state in lived.goals.iter().map(String::as_str).chain(SETTLED).chain(INBOX_NOTES) {
+        assert!(!message.contains(state), "{state} is in the message: {message}");
+    }
+
+    // The saving, as a number. Ids and times are as long in every run; only the weekday's name
+    // moves the size, by a few bytes.
+    const BEFORE_D149: usize = 8307;
+    let instructions = prompts_of_a_review(&paths);
+    println!(
+        "a review's opening: {} bytes (radar {}, pack {}, message {}), {} of them state; {BEFORE_D149} before D149",
+        opening.len(),
+        radar.len() + "</situational_radar>".len(),
+        pack.len() + "</briefing_pack>".len(),
+        message.len(),
+        opening.len() - instructions
+    );
+    assert!(opening.len() + 1100 <= BEFORE_D149, "the opening grew back to {} bytes: {opening}", opening.len());
+}
+
+/// The vault's upkeep is done when a review starts, and only then (decision D149). A review asked
+/// for by hand while another runs is let go, and asking for it reads and moves nothing: the
+/// settled workspace old enough to be put away stays where it is. The next review that starts
+/// puts it away and is told so in its pack.
+#[tokio::test(start_paused = true)]
+async fn the_vaults_upkeep_is_done_when_a_review_starts_and_never_for_one_let_go() {
+    use nypi_core::ledger::{Ledger, LedgerEvent, TaskId, TaskState};
+    use nypi_core::principal::handed::{self, Handed};
+    let nobody = FauxProvider::new(vec![]);
+    let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
+    let hold = Arc::new(Notify::new());
+    let principal_model = FauxProvider::answering({
+        let hold = hold.clone();
+        move |ctx| {
+            Some(if opened(ctx).contains("asked for by hand") {
+                FauxResponse {
+                    steps: vec![FauxStep::Hold(hold.clone()), FauxStep::Text("NOTHING".into())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else {
+                FauxResponse::text("NOTHING")
+            })
+        }
+    });
+    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let principal = chat.principal().clone();
+    let by_hand = |paths: &Paths| {
+        let asked = Handed {
+            origin: Some("dmn".into()),
+            text: String::new(),
+            source: nypi_core::pulse::PulseSource::Dmn,
+            focus: None,
+            note: None,
+        };
+        handed::trigger(paths, asked)
+    };
+
+    // The first review starts, with nothing in the vault to put away, and is held at its model.
+    let first = principal.wake(by_hand(&paths));
+    until("the review runs", || principal_model.requests().len() == 1).await;
+    assert!(principal.reviewing());
+
+    // Meanwhile a task's workspace comes of age: its task settled nine days ago.
+    let vault = nypi_vault::vault::Vault::open(&paths.vault()).unwrap();
+    vault.write("10-workspaces/old-done/findings.md", "x", nypi_vault::vault::WriteMode::Replace).unwrap();
+    let ledger = Ledger::new(paths.ledger());
+    let (id, at) = (TaskId("t-old".into()), (chrono::Utc::now() - chrono::Duration::days(9)).to_rfc3339());
+    let created = LedgerEvent::Created {
+        task: id.clone(),
+        at: at.clone(),
+        goal: "Count the files".into(),
+        prompt: "p".into(),
+        owner: "lucia".into(),
+        origin: "principal".into(),
+        parent: None,
+        session_id: "s".into(),
+        session_path: None,
+        cwd: "/".into(),
+        remote: None,
+        pid: 0,
+        pulse: None,
+    };
+    let linked =
+        LedgerEvent::Workspace { task: id.clone(), at: at.clone(), workspace: "10-workspaces/old-done".into() };
+    let done = LedgerEvent::State { task: id, at, state: TaskState::Done, note: "Done: three files.".into() };
+    ledger.append_all(&[created, linked, done]).unwrap();
+    let still_there = || paths.vault().join("10-workspaces/old-done/findings.md").is_file();
+
+    // A second one asked for by hand is let go: neither asking nor letting go touched the vault.
+    let asked = by_hand(&paths);
+    assert!(still_there(), "asking for a review moves nothing");
+    let second = principal.wake(asked);
+    until("the second is let go", || {
+        activation_lines(&paths).iter().any(|line| line.id == second && line.state == "finished")
+    })
+    .await;
+    assert!(still_there(), "a review that was let go did no upkeep");
+    assert_eq!(principal_model.requests().len(), 1, "and asked no model");
+
+    // The first ends; the next one starts ten quiet minutes on, and its start does the upkeep.
+    hold.notify_one();
+    until("the first review ended", || reviews(&paths).len() == 1).await;
+    assert!(activation_lines(&paths).iter().any(|line| line.id == first && line.state == "finished"));
+    assert!(still_there(), "it had started before there was anything to put away");
+    pass(QUIET + SECOND).await;
+    until("the next review", || reviews(&paths).len() == 2).await;
+    assert!(!still_there(), "the review that started put the settled workspace away");
+    let month = (chrono::Utc::now() - chrono::Duration::days(9)).format("%Y-%m").to_string();
+    assert!(paths.vault().join(format!("90-archive/{month}/old-done/findings.md")).is_file());
+    let opening = opening(&principal_model.requests().pop().unwrap());
+    assert!(
+        opening.contains(&format!("Put away just now, since their tasks settled a while ago (nothing for you to do):\n- 10-workspaces/old-done -> 90-archive/{month}/old-done")),
+        "{opening}"
+    );
 }

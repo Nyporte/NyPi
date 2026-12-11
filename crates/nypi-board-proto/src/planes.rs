@@ -539,7 +539,7 @@ pub struct ActivationRow {
 pub struct ActivationDetail {
     pub row: ActivationRow,
     /// What woke it, as indented JSON: chat's hand-over, the settled task, the material, the
-    /// schedule, or the state digest of a Global Duty Review.
+    /// schedule, or why a Global Duty Review runs.
     pub trigger: String,
     pub started: Option<String>,
     pub steps: Vec<ActivationStep>,
@@ -587,12 +587,16 @@ pub enum BriefingKind {
     Conversation,
     /// What came in from outside, or what a schedule asks.
     Material,
-    /// The state a Global Duty Review opens with.
-    Digest,
-    /// What waits on the user.
+    /// The tasks not at work now, which a Global Duty Review opens with (decision D149).
+    Tasks,
+    /// The notes in the vault's inbox nobody filed yet.
     Inbox,
-    /// The latest reviews' outcomes.
+    /// What keeping the vault in order leaves to a review: what was put away, and what to file.
+    Upkeep,
+    /// The reviews before this one: how many today, and what the last came to and said.
     Reviews,
+    /// The goals by two clocks, in a pack from before decision D149 (they are on the radar).
+    Digest,
     /// A kind this version does not know.
     #[default]
     #[serde(other)]

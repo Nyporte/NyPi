@@ -1,4 +1,4 @@
-// The Global Duty Review on the Settings page (decision D145): one card with one switch, 关闭 or
+// The Global Duty Review on the Settings page (decisions D145, D149): one card with one switch, 关闭 or
 // 开启, saved the moment it is pressed (there is no draft and nothing else to set), and beside it
 // what the review does by itself, as the board reports it. The two clocks are read from the wire,
 // never written here; the day's count is a count, with no limit beside it (decision D146). No
@@ -8,8 +8,7 @@ import { useEffect, useState } from "react";
 import { act } from "@/api/client";
 import type { Action, ActionResult, GlobalReviewSetting, ReviewStanding } from "@/api/types";
 import { ago } from "@/lib/format";
-import { outcomeLabel } from "@/lib/review";
-import { REVIEW } from "@/lib/words";
+import { REVIEW, REVIEW_OUTCOME } from "@/lib/words";
 import { SectionTitle } from "@/components/ui";
 
 /** Minutes as the card says them: 10 分钟, 1 小时, 90 分钟. */
@@ -25,11 +24,13 @@ export function cadenceLine(review: Pick<GlobalReviewSetting, "quietMinutes" | "
 /** What comes of the switch as things are, and whether it deserves a second look. */
 export function standingLine(review: GlobalReviewSetting, now: number = Date.now()): { text: string; tone: "plain" | "warn" } {
   const today = review.reviewsToday > 0 ? `今日已复盘 ${review.reviewsToday} 次` : "今日尚未复盘";
-  const last = review.lastAt ? `，上次 ${ago(review.lastAt, now)}${review.lastOutcome ? `（${outcomeLabel(review.lastOutcome)}）` : ""}` : "";
+  const last = review.lastAt ? `，上次 ${ago(review.lastAt, now)}${review.lastOutcome ? `（${REVIEW_OUTCOME[review.lastOutcome]}）` : ""}` : "";
+  // A review is the Principal's alone (decision D149): by hand it is asked of the hub's Principal
+  // (`nypi review run`), and with no chat model there is none to ask.
   const lines: Record<ReviewStanding, { text: string; tone: "plain" | "warn" }> = {
-    off: { text: "已关闭：不会自动复盘。需要时运行 nypi dmn run，可手动复盘一次。", tone: "plain" },
+    off: { text: "已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。", tone: "plain" },
     running: { text: `${today}${last}。`, tone: "plain" },
-    noPrincipal: { text: "尚未设置 Chat 模型：复盘由 Principal 执行，现在不会自动开始。运行 nypi dmn run 可手动复盘一次。", tone: "warn" },
+    noPrincipal: { text: "尚未设置 Chat 模型：复盘由 Principal 执行，而 Principal 需要 Chat 模型，所以现在不会自动开始，也无法手动发起。", tone: "warn" },
   };
   return lines[review.standing];
 }

@@ -1,6 +1,6 @@
 //! Goals with the faux provider: open goals reach the prompt, the agent updates one through the
 //! goals tool, and writing the file directly is blocked; a goal names its project folder in the
-//! vault, and a review reads the goals by two clocks (decision D85).
+//! vault, and the goals are read on two clocks (decision D85).
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
@@ -147,10 +147,11 @@ async fn a_goal_names_its_project_folder_and_nothing_outside_it() {
     assert_eq!(GoalsFile::new(paths.goals()).goals()[0].attribute("vault"), None);
 }
 
-/// The goals by two clocks (decision D85): a deadline near and what blocks it, the goal left
-/// longest with the next item of its plan, and the inbox.
+/// The goals on two clocks (decision D85), as the radar of every activation reads them: a
+/// deadline near and what blocks it, and how long a goal has been left, with the next item of
+/// its plan.
 #[test]
-fn the_goal_digest_reads_both_clocks_and_the_inbox() {
+fn the_goals_are_read_on_both_clocks() {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
     let goals = GoalsFile::new(paths.goals());
@@ -172,6 +173,7 @@ fn the_goal_digest_reads_both_clocks_and_the_inbox() {
             "t",
         )
         .unwrap();
+    let unplanned = goals.add(Term::Long, "Read more", &Change::default(), "t").unwrap();
     // Set long ago.
     let text = std::fs::read_to_string(paths.goals()).unwrap();
     let since = today.format("%Y-%m-%d").to_string();
@@ -182,22 +184,23 @@ fn the_goal_digest_reads_both_clocks_and_the_inbox() {
     .unwrap();
     let vault = paths.vault();
     for (folder, plan) in [
-        ("taxes", "## Workstreams & Milestones\n- [x] gather receipts\n- [!] sign the form (needs the owner)\n"),
+        ("taxes", "## Workstreams & Milestones\n- [x] gather receipts\n- [!] sign the form (needs the user)\n"),
         ("japanese", "## Workstreams & Milestones\n- [x] kana\n- [ ] the first 300 kanji\n"),
     ] {
         std::fs::create_dir_all(vault.join("10-projects").join(folder)).unwrap();
         std::fs::write(vault.join("10-projects").join(folder).join("plan.md"), plan).unwrap();
     }
-    std::fs::create_dir_all(vault.join("00-inbox")).unwrap();
-    std::fs::write(vault.join("00-inbox/link.md"), "a link").unwrap();
 
-    let digest = nypi_core::campaign::goal_digest(&paths, chrono::Utc::now());
-    assert!(
-        digest.contains(&format!("- {urgent} File the taxes: due in 3 days; blocked: sign the form (needs the owner)")),
-        "{digest}"
-    );
-    let neglect = digest.split("## Left longest").nth(1).unwrap();
-    assert!(neglect.find(&left).unwrap() < neglect.find(&urgent).unwrap(), "the longest left comes first: {digest}");
-    assert!(neglect.contains("next in its plan: the first 300 kanji"), "{digest}");
-    assert!(digest.contains("1 note(s) in 00-inbox/"), "{digest}");
+    let clocks = nypi_core::campaign::clocks(&paths, chrono::Utc::now());
+    let ids: Vec<&str> = clocks.iter().map(|clock| clock.id.as_str()).collect();
+    assert_eq!(ids, [urgent.as_str(), left.as_str(), unplanned.as_str()], "every open goal, as the file lists them");
+    let (taxes, japanese, reading) = (&clocks[0], &clocks[1], &clocks[2]);
+    assert_eq!((taxes.due_in_days, taxes.idle_days), (Some(3), Some(0)));
+    assert_eq!(taxes.blocked, ["sign the form (needs the user)"]);
+    assert_eq!((taxes.next_item.as_deref(), taxes.project.as_deref()), (None, Some("10-projects/taxes")));
+    let since_january = (today - chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()).num_days();
+    assert_eq!((japanese.due_in_days, japanese.idle_days), (None, Some(since_january)));
+    assert_eq!(japanese.next_item.as_deref(), Some("the first 300 kanji"));
+    assert!(japanese.blocked.is_empty());
+    assert_eq!((reading.project.as_deref(), reading.next_item.as_deref()), (None, None));
 }

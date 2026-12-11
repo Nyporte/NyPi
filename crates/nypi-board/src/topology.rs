@@ -112,7 +112,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
         "crates/nypi-core/src/schedule.rs",
     ),
     (
-        "dmn",
+        "review",
         "always",
         "Global Duty Review",
         "Every ten minutes while no task runs, and every hour while tasks run, she goes down her duties (the tasks at work, what she promised, the goals, deeper work that serves them, and the vault) and acts on what she finds.",
@@ -326,7 +326,7 @@ const MODULES: [(&str, &str, &str, &str, &str); 41] = [
 use EdgeKind::{Message, Notice, Record, Watch, Work};
 
 /// Every connection: from, to, what goes over it, of which kind.
-const LINKS: [(&str, &str, &str, EdgeKind); 70] = [
+const LINKS: [(&str, &str, &str, EdgeKind); 69] = [
     ("owner", "terminal", "you type", Message),
     ("owner", "attach", "you type", Message),
     ("owner", "telegram", "you message", Message),
@@ -347,7 +347,7 @@ const LINKS: [(&str, &str, &str, EdgeKind); 70] = [
     ("thinking", "worker", "steers a run off course", Message),
     ("webhook", "hub", "material for the inbox", Message),
     ("scheduler", "principal", "a fired prompt, with chat in front", Work),
-    ("dmn", "principal", "a review when one is due, with chat in front", Work),
+    ("review", "principal", "a review when one is due or asked for", Work),
     ("principal", "vault", "goals' plans and notes", Record),
     ("principal", "journal", "each decision and step", Record),
     ("chat", "journal", "each turn", Record),
@@ -371,7 +371,6 @@ const LINKS: [(&str, &str, &str, EdgeKind); 70] = [
     ("acp", "inspector", "asks before risky calls", Work),
     ("worker", "compaction", "when the context fills", Work),
     ("worker", "reflection", "after a task", Work),
-    ("dmn", "worker", "a review by hand, with no chat in front", Work),
     ("scheduler", "worker", "a fired prompt", Work),
     ("watchdog", "worker", "resumes a cut-off task", Work),
     ("supervisor", "hub", "keeps alive", Watch),
@@ -476,7 +475,7 @@ pub struct Inputs {
     pub goals_open: usize,
     pub specialists: Vec<String>,
     pub skills: usize,
-    pub dmn_passes_today: usize,
+    pub reviews_today: usize,
     pub sandbox_here: bool,
     /// Notes in the vault, records in the asset registry, and secrets stored (counted, never read).
     pub vault_notes: usize,
@@ -535,18 +534,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 fn is_terminal(process: &Process) -> bool {
     !matches!(
         process.front_end.as_str(),
-        "telegram"
-            | "rpc"
-            | "print"
-            | "hub"
-            | "daemon"
-            | "specialist"
-            | "delegate"
-            | "dmn"
-            | "timer"
-            | "goals"
-            | "resume"
-            | "report"
+        "telegram" | "rpc" | "print" | "hub" | "daemon" | "specialist" | "delegate" | "timer" | "resume" | "report"
     )
 }
 
@@ -708,19 +696,18 @@ fn describe(id: &str, input: &Inputs) -> (NodeState, String, Vec<Fact>, Option<S
                 (NodeState::Ready, plural(input.schedules, "schedule", "schedules"), facts, None)
             }
         }
-        "dmn" => {
-            let facts = vec![fact("Reviews today", input.dmn_passes_today)];
-            // The Principal's own (a `P2` activation), or one run by hand where no Principal is.
-            let reviewing = input.principal.active.as_ref().is_some_and(|active| active.kind == ActivationKind::Idle)
-                || of(&|p| p.front_end == "dmn").iter().any(|p| busy(p));
-            let today = format!("{} today", plural(input.dmn_passes_today, "review", "reviews"));
+        "review" => {
+            let facts = vec![fact("Reviews today", input.reviews_today)];
+            // A review is the Principal's alone (decision D149): its `P2` activation.
+            let reviewing = input.principal.active.as_ref().is_some_and(|active| active.kind == ActivationKind::Idle);
+            let today = format!("{} today", plural(input.reviews_today, "review", "reviews"));
             if reviewing {
                 (NodeState::Active, "a review is running".into(), facts, None)
             } else if !settings.global_review.enabled {
                 (NodeState::Off, "turned off (globalReview.enabled)".into(), facts, None)
             } else if settings.chat.model.is_none() {
-                // The clocks are the Principal's, and there is none without chat in front.
-                (NodeState::Absent, format!("by hand only (nypi dmn run); {today}"), facts, None)
+                // There is no Principal without a chat model, so none starts, by a clock or by hand.
+                (NodeState::Absent, format!("needs a chat model (chat.model); {today}"), facts, None)
             } else {
                 (NodeState::Ready, today, facts, None)
             }
@@ -1029,7 +1016,6 @@ fn flowing(from: &str, to: &str, input: &Inputs) -> bool {
         }
         ("supervisor", "hub") => input.supervisor_alive && input.daemon_alive,
         ("worker", "specialists") => any(&|p| matches!(p.front_end.as_str(), "specialist" | "delegate") && busy(p)),
-        ("dmn", "worker") => any(&|p| p.front_end == "dmn" && busy(p)),
         ("scheduler", "worker") => any(&|p| p.front_end == "timer" && busy(p)),
         ("worker", "bus")
         | ("bus", "inspector")
@@ -1157,7 +1143,7 @@ pub fn gather(board: &Board, now: DateTime<Utc>) -> Result<Inputs, ReadError> {
         skills: slow.skills,
         chat: ChatDay::of(&nypi_core::chat::turns(paths), now),
         principal: current.planes.principal.clone(),
-        dmn_passes_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0,
+        reviews_today: nypi_core::review_log::PassLog::new(paths.dmn_passes()).today(now).0,
         sandbox_here: cfg!(target_os = "macos")
             || (cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/bwrap").exists()),
         vault_notes: nypi_vault::vault::Vault::open_existing(&paths.vault())
@@ -1274,7 +1260,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.notify.telegram = false;
         let quiet = build(&Inputs { settings, sandbox_here: true, ..Default::default() });
-        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 70));
+        assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
         assert_eq!(node(&quiet, "acp").status, "tasks go to agy by default");
         let state = |id: &str| (node(&quiet, id).state, node(&quiet, id).status.as_str());
         assert_eq!(state("supervisor"), (NodeState::Off, "not installed: nypi hub up"));
@@ -1285,7 +1271,7 @@ mod tests {
         assert_eq!(state("telegram"), (NodeState::Off, "not set up"));
         assert_eq!(state("chat"), (NodeState::Off, "off: one agent does everything"));
         assert_eq!(state("principal"), (NodeState::Off, "off: one agent does everything"));
-        assert_eq!(state("dmn"), (NodeState::Absent, "by hand only (nypi dmn run); 0 reviews today"));
+        assert_eq!(state("review"), (NodeState::Absent, "needs a chat model (chat.model); 0 reviews today"));
         assert_eq!(state("worker"), (NodeState::Ready, "idle; 0 done today"));
         assert_eq!(state("sandbox").0, NodeState::Ready);
         assert_eq!(state("owner"), (NodeState::Ready, "nothing waits for you"));

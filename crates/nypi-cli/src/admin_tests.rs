@@ -194,15 +194,36 @@ fn the_allowlist_names_the_hubs_commands() {
     assert!(allowed(&words("update --all"), false).is_ok());
     assert!(allowed(&words("update"), false).is_err(), "plain update is about the machine it is typed on");
     assert!(allowed(&words("update --check"), false).is_err());
+    // The review by its name, and by the one it had before (decision D149): the same answer.
+    for name in ["review", "dmn"] {
+        assert!(allowed(&words(name), false).is_ok(), "{name}");
+        assert!(
+            allowed(&words(&format!("{name} run")), false).is_err(),
+            "{name} run is asked of the hub it is typed on"
+        );
+    }
 }
 
 /// Every command this program has is in exactly one place of the hub's table, and the table names
-/// nothing this program has not: a new command cannot be forgotten there.
+/// nothing this program has not: a new command cannot be forgotten there. A name a command had
+/// before is an alias of it here and an older name in the hub's table, never a command of its own.
 #[test]
 fn every_command_is_carried_or_not() {
     use clap::CommandFactory as _;
-    use nypi_hub::protocol::{ADMIN_COMMANDS, NOT_CARRIED};
+    use nypi_hub::protocol::{ADMIN_COMMANDS, NOT_CARRIED, OLDER_NAMES, command_named};
     let program = crate::cli::Cli::command();
+    for command in program.get_subcommands() {
+        for alias in command.get_all_aliases() {
+            assert_eq!(command_named(alias), command.get_name(), "the hub's table does not know nypi {alias}");
+        }
+    }
+    for (older, now) in OLDER_NAMES {
+        let command = program.find_subcommand(now).unwrap_or_else(|| panic!("nypi {now} is not a command"));
+        assert!(command.get_all_aliases().any(|alias| alias == *older), "nypi {older} does not reach nypi {now}");
+        assert!(command.get_visible_aliases().next().is_none(), "nypi {now} is shown under one name");
+        assert!(program.get_subcommands().all(|command| command.get_name() != *older), "nypi {older} is its own");
+    }
+    assert_eq!(command_named("review"), "review");
     let mut known = std::collections::BTreeSet::new();
     for command in program.get_subcommands() {
         let name = command.get_name();
@@ -298,6 +319,8 @@ fn a_flag_anywhere_carries_nothing_the_allowlist_leaves_out() {
         (&["goals", "--tui", "review"], false),
         (&["goals", "review"], false),
         (&["dmn", "--standalone", "run"], false),
+        (&["review", "--standalone", "run"], false),
+        (&["review", "run"], false),
         (&["tasks", "--all", "resume", "t-1"], false),
         (&["tasks", "resume", "t-1", "--all"], false),
         (&["memory", "--no-chat", "model"], false),
@@ -340,6 +363,7 @@ fn a_flag_anywhere_carries_nothing_the_allowlist_leaves_out() {
         (&["secrets", "rm", "a/b"], false),
         (&["memory"], false),
         (&["memory", "search", "the", "site", "--limit", "3"], false),
+        (&["review"], false),
         (&["dmn"], false),
         (&["portrait"], false),
         (&["specialists"], false),

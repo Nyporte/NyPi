@@ -269,9 +269,11 @@ export const golden = {
     "findings",
     "conversation",
     "material",
-    "digest",
+    "tasks",
     "inbox",
+    "upkeep",
     "reviews",
+    "digest",
     "other"
   ] satisfies wire.BriefingKind[],
   ChatTurn: [
@@ -947,7 +949,6 @@ export const golden = {
     "work",
     "reflection",
     "portrait",
-    "idle",
     "observer",
     "guardian"
   ] satisfies wire.ModelSlot[],
@@ -1217,11 +1218,25 @@ export const golden = {
     "worker",
     "harness"
   ] satisfies wire.Plane[],
+  ReviewOutcome: [
+    "nothing",
+    "note",
+    "failed"
+  ] satisfies wire.ReviewOutcome[],
   ReviewStanding: [
     "off",
     "running",
     "noPrincipal"
   ] satisfies wire.ReviewStanding[],
+  ReviewWhy: [
+    "quiet",
+    "periodic",
+    "manual",
+    "idle",
+    "interval",
+    "goalReview",
+    "autopilot"
+  ] satisfies wire.ReviewWhy[],
   RunEnd: [
     "done",
     "blocked",

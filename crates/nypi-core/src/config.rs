@@ -184,15 +184,15 @@ impl Default for ScorecardSettings {
 /// A file that sets the switch is taken at its word. One that does not is read for what it said
 /// of the old engines: any of them on is on; none on and one switched off in so many words
 /// (`"enabled": false`) is off, since the user had turned background work down and is not signed
-/// up for it by an update; a file that says nothing is on, as a new home is. `dmn.model` is
-/// `globalReview.model` now, where the file does not set that itself. A `null` says nothing. The
-/// old sections stay in the file and are not read again.
+/// up for it by an update; a file that says nothing is on, as a new home is. A `null` says
+/// nothing. The old sections stay in the file and are not read again, `dmn.model` among them: it
+/// named the model of a review run by hand where no Principal was, and a review is the
+/// Principal's alone now (decision D149).
 fn fold_review(file: &mut Value) {
     let Some(root) = file.as_object_mut() else { return };
     let old = |section: &str, key: &str| root.get(section).and_then(|section| section.get(key)).cloned();
     let (dmn, autopilot) = (old("dmn", "enabled"), old("autopilot", "enabled"));
     let timed = old("goals", "reviewEveryHours").and_then(|hours| hours.as_f64()).is_some_and(|hours| hours > 0.0);
-    let model = old("dmn", "model").filter(Value::is_string);
     let said = |value: &Option<Value>, what: bool| value.as_ref().and_then(Value::as_bool) == Some(what);
     let any_on = said(&dmn, true) || said(&autopilot, true) || timed;
     let one_off = said(&dmn, false) || said(&autopilot, false);
@@ -207,11 +207,6 @@ fn fold_review(file: &mut Value) {
     }
     if !review.contains_key("enabled") && one_off && !any_on {
         review.insert("enabled".into(), Value::Bool(false));
-    }
-    if !review.contains_key("model")
-        && let Some(model) = model
-    {
-        review.insert("model".into(), model);
     }
 }
 

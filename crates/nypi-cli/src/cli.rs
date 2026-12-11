@@ -78,10 +78,10 @@ pub(crate) struct CommonArgs {
     /// start, always goes to the user through the outbox.
     #[arg(long, global = true, hide = true)]
     pub(crate) unattended: bool,
-    /// Run with a session of its own in this process, even when the daemon is running.
+    /// Run with a session of its own in this process, even when the hub is running.
     #[arg(long, global = true)]
     pub(crate) standalone: bool,
-    /// Work on another device: the conversation is the daemon's, and its files and shell are that
+    /// Work on another device: the conversation is the hub's, and its files and shell are that
     /// device's node's (nypi devices lists them).
     #[arg(long, global = true, value_name = "DEVICE")]
     pub(crate) on: Option<String>,
@@ -92,8 +92,8 @@ pub(crate) struct CommonArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Telegram is a channel of the daemon (it needs a bot token: channels.telegram.botTokenSecret
-    /// or TELEGRAM_BOT_TOKEN): how to pair a chat when the daemon runs, and otherwise the daemon
+    /// Telegram is a channel of the hub (it needs a bot token: channels.telegram.botTokenSecret
+    /// or TELEGRAM_BOT_TOKEN): how to pair a chat when the hub runs, and otherwise the hub
     /// itself, here in the foreground, with the channel on.
     Telegram,
     /// Let another program drive the agent: JSONL commands on stdin, responses and events on stdout.
@@ -108,10 +108,12 @@ pub(crate) enum Command {
         action: Option<MemoryCommand>,
     },
     /// The Global Duty Review, Lucia's own look at her duties: its switch and recent reviews, or
-    /// run one now.
-    Dmn {
+    /// ask for one now.
+    // `dmn` is the name it had before decision D149: kept so what is typed or scripted still runs.
+    #[command(alias = "dmn")]
+    Review {
         #[command(subcommand)]
-        action: Option<DmnCommand>,
+        action: Option<ReviewCommand>,
     },
     /// Timers and condition triggers: list them, add one, cancel one, or check once now.
     Schedule {
@@ -226,14 +228,14 @@ pub(crate) enum Command {
     },
     /// Check the task ledger once: flag stalled tasks, resume interrupted ones, fail hopeless ones.
     Watchdog,
-    /// Give the daemon a message and print the result. While she is working, it steers her.
+    /// Give the hub a message and print the result. While she is working, it steers her.
     Send {
         text: Vec<String>,
         /// Return once the message is taken; the result reaches you as a notice.
         #[arg(long)]
         no_wait: bool,
     },
-    /// Talk with the daemon: see what she is doing, steer, approve, stop. Leaving does not stop her.
+    /// Talk with the hub: see what she is doing, steer, approve, stop. Leaving does not stop her.
     Attach,
     /// This machine as the hub (decision D93): `up` sets it up and keeps it running, `run`
     /// runs it in the foreground (what the supervisor starts), `down` stops it and keeps its data.
@@ -457,8 +459,8 @@ pub(crate) enum DevicesAction {
 }
 
 #[derive(Subcommand)]
-pub(crate) enum DmnCommand {
-    /// Run one review now, whatever the clocks say.
+pub(crate) enum ReviewCommand {
+    /// Ask the hub's Principal for one review now, whatever the clocks say.
     Run {
         /// Kept so older invocations still parse; a review started here is always asked for by hand.
         #[arg(long, default_value = "manual", hide = true)]

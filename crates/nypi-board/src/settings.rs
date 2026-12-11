@@ -51,7 +51,6 @@ fn slot(id: SlotId) -> ModelSlot {
         SlotId::Work => ModelSlot::Work,
         SlotId::Reflection => ModelSlot::Reflection,
         SlotId::Portrait => ModelSlot::Portrait,
-        SlotId::Idle => ModelSlot::Idle,
         SlotId::Observer => ModelSlot::Observer,
         SlotId::Guardian => ModelSlot::Guardian,
     }
@@ -138,7 +137,7 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
 /// here and never set, and the day's reviews are counted, never held to a limit (decision D146).
 pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> GlobalReviewSetting {
     use nypi_core::global_review::{PERIODIC, QUIET};
-    let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
+    let log = nypi_core::review_log::PassLog::new(paths.dmn_passes());
     let enabled = settings.global_review.enabled;
     let standing = if !enabled {
         ReviewStanding::Off
@@ -157,9 +156,7 @@ pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> 
         periodic_minutes: (PERIODIC.as_secs() / 60) as u32,
         reviews_today: u32::try_from(log.today(now).0).unwrap_or(u32::MAX),
         last_at: last.map(|pass| pass.at.clone()),
-        last_outcome: last
-            .and_then(|pass| serde_json::to_value(pass.outcome).ok())
-            .and_then(|outcome| outcome.as_str().map(str::to_string)),
+        last_outcome: last.map(|pass| super::brain::outcome(pass.outcome)),
     }
 }
 
@@ -340,7 +337,7 @@ pub fn set_global_review(paths: &Paths, enabled: bool) -> ActionResult {
     let message = if enabled {
         "Global Duty Review is on: every ten minutes while no task runs, and every hour while tasks run."
     } else {
-        "Global Duty Review is off. `nypi dmn run` still runs one when you ask."
+        "Global Duty Review is off. `nypi review run` still runs one when you ask."
     };
     save_section(
         paths,
@@ -409,7 +406,6 @@ mod tests {
                 (ModelSlot::Work, None, AppliesFrom::Task),
                 (ModelSlot::Reflection, Some(ModelSlot::Work), AppliesFrom::Task),
                 (ModelSlot::Portrait, Some(ModelSlot::Work), AppliesFrom::Pass),
-                (ModelSlot::Idle, Some(ModelSlot::Work), AppliesFrom::Pass),
                 (ModelSlot::Observer, Some(ModelSlot::Work), AppliesFrom::Pass),
                 (ModelSlot::Guardian, Some(ModelSlot::Principal), AppliesFrom::Request),
             ]
@@ -607,12 +603,9 @@ mod tests {
         assert!(!view(&paths).unwrap().prompts.iter().any(|prompt| prompt.edited));
     }
 
-    fn pass(at: DateTime<Utc>, outcome: nypi_core::dmn::Outcome) -> nypi_core::dmn::Pass {
-        nypi_core::dmn::Pass {
-            at: at.to_rfc3339(),
-            tokens: 1_000,
-            ..nypi_core::dmn::Pass::now(nypi_core::dmn::Why::Quiet, outcome)
-        }
+    fn pass(at: DateTime<Utc>, outcome: nypi_core::review_log::Outcome) -> nypi_core::review_log::Pass {
+        use nypi_core::review_log::{Pass, Why};
+        Pass { at: at.to_rfc3339(), tokens: 1_000, ..Pass::now(Why::Quiet, outcome) }
     }
 
     /// Decision D145: the review is on unless the user turned it off, there is one thing to set
@@ -627,7 +620,7 @@ mod tests {
         let fresh = shown();
         assert!(fresh.enabled, "a file that says nothing of it");
         assert_eq!((fresh.quiet_minutes, fresh.periodic_minutes), (10, 60));
-        assert_eq!((fresh.reviews_today, fresh.last_at.as_deref(), fresh.last_outcome.as_deref()), (0, None, None));
+        assert_eq!((fresh.reviews_today, fresh.last_at.as_deref(), fresh.last_outcome), (0, None, None));
         assert_eq!(fresh.standing, ReviewStanding::NoPrincipal, "no chat model, so no Principal to review");
 
         // Whoever waits on the settings in this process is told the moment the switch is saved.
@@ -674,12 +667,16 @@ mod tests {
 
         assert!(set_global_review(&paths, true).ok);
         assert!(view(&paths).unwrap().global_review.enabled);
-        let now = live.settings();
-        assert!(now.global_review.enabled);
-        assert_eq!(now.global_review.model.as_deref(), Some("provider/model-a"), "the old model is still read");
+        assert!(live.settings().global_review.enabled);
+        // The model an older file names for a review by hand runs nothing since decision D149 (a
+        // review is the Principal's alone), and stays in the file like the rest of what is old.
         let file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();
         assert_eq!(file["dmn"]["enabled"], false, "nothing of the old sections is rewritten");
+        assert_eq!(file["dmn"]["model"], "provider/model-a");
         assert_eq!(file["autopilot"]["cooldownSecs"], 60);
+        let cards = view(&paths).unwrap().models;
+        assert!(cards.iter().all(|card| card.key != "globalReview.model" && card.key != "dmn.model"), "no card");
+        assert!(!set_model(&paths, "globalReview.model", Some("provider/model-a")).ok, "and nothing sets one");
 
         // An older engine that was on means on, and a file with none of them does too.
         for text in [
@@ -695,7 +692,7 @@ mod tests {
 
     #[test]
     fn the_review_says_what_comes_of_the_switch_and_counts_every_pass_of_the_day() {
-        use nypi_core::dmn::{Outcome, PassLog};
+        use nypi_core::review_log::{Outcome, PassLog};
         let (_dir, paths) = home();
         std::fs::write(paths.settings(), r#"{ "chat": { "model": "provider/model-a" } }"#).unwrap();
         let settings = load(&paths).unwrap();
@@ -730,13 +727,14 @@ mod tests {
         let shown = global_review(&paths, &settings, now);
         assert_eq!(shown.reviews_today, 5);
         assert_eq!(shown.last_at.as_deref(), Some((now - minutes(5)).to_rfc3339().as_str()));
-        assert_eq!(shown.last_outcome.as_deref(), Some("failed"));
+        assert_eq!(shown.last_outcome, Some(nypi_board_proto::ReviewOutcome::Failed));
         assert_eq!(shown.standing, ReviewStanding::Running);
 
         // No day's limit (decision D146): however many reviews and tokens the day holds, the
         // clocks run and the count is what it is.
         for _ in 0..200 {
-            log.append(&nypi_core::dmn::Pass { tokens: 50_000, ..pass(now - minutes(1), Outcome::Nothing) }).unwrap();
+            log.append(&nypi_core::review_log::Pass { tokens: 50_000, ..pass(now - minutes(1), Outcome::Nothing) })
+                .unwrap();
         }
         let busy = global_review(&paths, &settings, now);
         assert_eq!((busy.standing, busy.reviews_today), (ReviewStanding::Running, 205));

@@ -129,9 +129,16 @@ pub enum Trigger {
         focus: Option<Focus>,
     },
     /// A Global Duty Review (decision D145; `idle` in every log since D85): `why` is the word of
-    /// the clock it came by (`dmn::Why::word`: `quiet`, `periodic`, or `manual` for one asked for
-    /// by hand), `digest` the state it opens with.
-    Idle { why: String, digest: String },
+    /// the clock it came by (`review_log::Why::word`: `quiet`, `periodic`, or `manual` for one
+    /// asked for by hand), `digest` the words handed in with one asked for by hand (what `nypi
+    /// goals review` adds), empty for one the clocks started. What a review opens with is its
+    /// briefing pack's (decision D149); a story kept before then holds the state it was given
+    /// here, which is why the name stays.
+    Idle {
+        why: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        digest: String,
+    },
 }
 
 /// A task that settled, as the Principal reviews it.
@@ -282,10 +289,10 @@ impl Trigger {
             }
             Trigger::Inbound { note, .. } => format!("File {note}"),
             Trigger::SchedulePrompt { text, .. } => format!("Scheduled: {}", crate::ledger::short_title(text)),
-            Trigger::Idle { why, .. } => match crate::dmn::Why::of_word(why) {
-                crate::dmn::Why::Quiet => "Global review (work went quiet)".into(),
-                crate::dmn::Why::Periodic => "Global review (hourly)".into(),
-                _ => "Global review (asked for)".into(),
+            Trigger::Idle { why, .. } => match crate::review_log::Why::of_word(why) {
+                crate::review_log::Why::Quiet => "Global Duty Review (work went quiet)".into(),
+                crate::review_log::Why::Periodic => "Global Duty Review (hourly)".into(),
+                _ => "Global Duty Review (asked for)".into(),
             },
         }
     }
@@ -398,8 +405,13 @@ impl Trigger {
                 )
             }
             Trigger::Idle { why, digest } => {
-                let why = crate::dmn::Why::of_word(why).told();
-                prompts.render("principal-idle", &[("why", why), ("digest", digest.as_str())])
+                let why = crate::review_log::Why::of_word(why).told();
+                // The words handed in follow the opening line; with none, nothing does.
+                let words = match digest.trim() {
+                    "" => String::new(),
+                    words => format!("\n{words}"),
+                };
+                prompts.render("principal-idle", &[("why", why), ("digest", &words)])
             }
         }
     }

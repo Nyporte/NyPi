@@ -41,7 +41,7 @@ macro_rules! wire_types {
 wire_types! {
     // What the API answers and the live stream carries.
     Now, TaskDetail, LiveEvent, ActivityRow, Topology, ChatView, ActivationDetail, VaultView,
-    VaultNoteText, TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, DmnView, AssetsView,
+    VaultNoteText, TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, ReviewView, AssetsView,
     SchedulesView, Telemetry, SettingsView, ActionResult,
     // What the page and NyPi.app send.
     Action,
@@ -52,6 +52,7 @@ wire_types! {
     Plane, ToolStatus, TaskStanding, RunEnd, TurnOrigin, ActivationPriority, ActivationKind, ActivationState,
     TraceOrigin, TraceStatus, SpanKind, OutboxStatus, ScheduleTrigger, ScheduleAction, Weekday, CommandWhen,
     ModelSlot, AppliesFrom, RunnerProblem, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
+    ReviewWhy, ReviewOutcome,
 }
 
 /// The constants the page uses as the board does.

@@ -183,7 +183,11 @@ stitches them from the planes' logs (§3).
   *Steer*, *Interrupt Tool*, and *Stop*), the one place to act on it; the report is drawn as Markdown throughout (lists,
   tables, links) with its `[tN]` marks lit against the Evidence Manifest.
 - **An activation** (`/activation/:id`) shows its priority and trigger, the Briefing Pack it was given, its
-  thoughts, each step with its model, time, and tokens, where it was suspended and resumed, and its disposition.
+  thoughts, each step with its model, time, and tokens, where it was suspended and resumed, and its disposition. A
+  Global Duty Review's pack holds the review's own material, each thing once (decision D149): the tasks not at work
+  now (*近期任务*), the commitments, events, and decisions in memory (*Memory*), the Vault's inbox (*收件箱*), what
+  keeping the Vault in order leaves to it (*Vault 整理*), and the reviews before it with the last thing one had the
+  user told (*近期复盘*). Goals, running tasks, and near schedules are on the radar, as for every activation.
 - A task's steps and its whole carry their tokens as the read model splits them (D121: uncached input, cache reads,
   cache writes, output, and cost, `usage`), shown as input with the share cached, output, and cost.
 
@@ -200,10 +204,11 @@ What Lucia knows and believes, read only (`/api/brain/*`):
   rests on.
 - **Self & Reflections:** her Self prompt as it reads now, and the Reflections written after finished tasks with
   the changes they propose.
-- **履职复盘** (the Global Duty Review, decision D145; the tab's address is still `?tab=dmn`): how many reviews the
-  day has had and what they cost (a count only: nothing limits them, decision D146), whether the switch is on, and
-  each review with why it ran (no task was running, the hourly look while tasks ran, asked for by hand), what came
-  of it, its tokens and cost, and its trace. Passes the older engines wrote are listed with them.
+- **全局履职复盘** (the Global Duty Review, decisions D145 and D149; `?tab=review`, read from `/api/brain/review`):
+  how many reviews the day has had and what they cost (a count only: nothing limits them, decision D146), whether
+  the switch is on, and each review with why it ran (no task was running, the hourly look while tasks ran, asked for
+  by hand), what came of it, its tokens and cost, and its trace. The reason and the outcome come as the pass log's
+  own tags and are worded by the page; passes the older engines wrote are listed with them, each marked as older.
 - **Assets:** the asset registry (credentials as `cred://` handles only, never a value). On a phone Brain's tabs
   scroll sideways in one bar.
 
@@ -229,8 +234,9 @@ keeps the last numbers in view, dimmed, until its own arrive); the day's spend l
 
 Decision D106. *Models*: one card per part of Lucia, worded by the page from the slot the board names (decision
 D148): the planes by their own names (*Chat*, *Principal*, *Worker*), the rest by what they do (*Chat 查询*, chat's
-lookup; *反思*, the look back after a task; *Portrait*; *手动复盘*, a review started by hand where no chat model is
-set; *任务观察*, the observer; *审批审核员*, the approval reviewer). Each has what it does, the model it runs on now,
+lookup; *反思*, the look back after a task; *Portrait*; *任务观察*, the observer; *审批审核员*, the approval
+reviewer). A Global Duty Review has no card: it runs on the Principal (decision D149). Each has what it does, the
+model it runs on now,
 and a choice of the models NyPi has a key for (those without one when asked, and the one chosen always), grouped by
 provider, with a thinking level beside where the part has one. A part that runs on another's model says so by that
 part's name (*与 Worker 相同*). Saving a model says from when it holds, by the slot's own fact (`appliesFrom`): the
@@ -244,8 +250,9 @@ twice). The page says that a change applies from the next turn, activation, or t
 finishes as it began. Between them, *自主推进*: the Global
 Duty Review's one card (decision D145), with a two-state switch (关闭, 开启) that saves the moment it is pressed and
 is followed at once, a sentence for the rule of its two clocks (every ten minutes while no task runs; every hour
-while tasks run), and one line of standing (today's reviews and the last one; or that it is off, or that no chat
-model is set so nothing reviews by itself). There is no number to set and no limit to reach (decision D146). Then
+while tasks run), and one line of standing (today's reviews and the last one; or that it is off, and `nypi review
+run` asks the Principal for one; or that no chat model is set, so no review starts, by a clock or by hand, decision
+D149). There is no number to set and no limit to reach (decision D146). Then
 *Specialists*: who Lucia can hand work to, each with its own model and tools, as configured (read only).
 
 ### 2.7 Deep links
@@ -255,7 +262,8 @@ the join request, or the turn's bubble, each by an id of its own), gliding to it
 `/activation/<id>`, and `/trace/<id>` (with `?span=<id>`) open those. NyPi.app's notifications and the notices link
 here. Every earlier address still leads on: `/chat` to Live, `/vault` and `/notes` (with `?path=`) to Brain's Vault,
 `/vault?goal=` to the goal under Work, `/principal` to Traces, `/activity` to the raw events there (`/traces?tab=raw`,
-its `kind`, words, and hours kept; `?view=plans` to the traces), `/devices` and `/system` to Health. What the older address asked for
+its `kind`, words, and hours kept; `?view=plans` to the traces), `/devices` and `/system` to Health, and Brain's
+`?tab=dmn` to `?tab=review` (decision D149). What the older address asked for
 (`?turn=`, `?approval=`, `?join=`, `?path=`) goes along; the board's `?token=` never does (decision D135).
 
 ### 2.8 Words
@@ -280,15 +288,17 @@ reads over every prompt token, cache writes included; decision D121), *Context*,
 *Portrait*. Everything else on the page is concise Chinese (decision D138), one word for one thing wherever it is
 said:
 
-- the views: 实时, 工作 (进行中, 目标, 定时任务), 大脑 (自省, 履职复盘, and 资产 beside the three kept names), 健康
+- the views: 实时, 工作 (进行中, 目标, 定时任务), 大脑 (自省, 全局履职复盘, and 资产 beside the three kept names), 健康
   (开销与缓存, 工具状况, 可靠性, 发件箱, 设备与节点, 系统图), and 设置; Trace's second tab is 原始事件;
 - what waits on the user: 待你处理; an approval: 审批; an alert: 警报; a join request: 设备加入; an activation: 激活;
-- the Global Duty Review: 全局履职复盘 (decision D145), as a trace's origin and an activation's kind too;
+- the Global Duty Review: 全局履职复盘 (decisions D145, D149), as Brain's tab, a trace's origin, and an activation's
+  kind too; why one ran (没有任务运行时, 任务运行期间的定时复盘, 手动发起) and what came of it (无需处理, 已处理,
+  未能完成);
 - a schedule: 定时任务, which either tells the user (提醒你) or asks Lucia (交给 Lucia);
 - how a task stands: 待开始, 运行中, 等待中, 受阻, 已完成, 失败, 已取消, 停滞, 已中断;
 - a step: 等待模型, 思考中, 撰写中, 调用 `<tool>`, 重试 2/3, 压缩 Context, 等你允许 `<tool>`;
 - what began a trace: 你, 定时任务, Webhook, 全局履职复盘, 直接启动;
-- Settings' cards: Chat, Chat 查询, Principal, Worker, 反思, Portrait, 手动复盘, 任务观察, 审批审核员 (§2.6a);
+- Settings' cards: Chat, Chat 查询, Principal, Worker, 反思, Portrait, 任务观察, 审批审核员 (§2.6a);
 - the actions, which speak plainly to the person pressing them: 允许, 拒绝, 允许访问, 仅执行任务, 忽略, 引导,
   中断工具, 停止.
 

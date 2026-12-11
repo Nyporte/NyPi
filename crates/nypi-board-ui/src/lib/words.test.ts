@@ -16,6 +16,8 @@ import {
   NODE_STATE,
   PLANE,
   PRIORITY,
+  REVIEW_OUTCOME,
+  REVIEW_WHY,
   RUNNER_PROBLEM,
   SCHEDULE_ACTION,
   SLOT,
@@ -64,6 +66,8 @@ describe("the words for the wire's tags", () => {
     worded(golden.EdgeKind, EDGE_KIND);
     worded(golden.ScheduleAction, SCHEDULE_ACTION);
     worded(golden.AppliesFrom, APPLIES_FROM);
+    worded(golden.ReviewWhy, REVIEW_WHY);
+    worded(golden.ReviewOutcome, REVIEW_OUTCOME);
     for (const slot of golden.ModelSlot) {
       expect(SLOT[slot].title, slot).toMatch(/\S/);
       expect(SLOT[slot].about, slot).toMatch(/。$/);
@@ -91,6 +95,20 @@ describe("the words for the wire's tags", () => {
     expect(NEED_KIND.approval).toBe(ACTIVITY_KIND.approval);
     expect(SPAN_KIND.approval).toBe(ACTIVITY_KIND.approval);
     expect(NEED_KIND.alert).toBe(ACTIVITY_KIND.alert);
+  });
+
+  it("names what a review's Briefing Pack holds, and the Vault's inbox as the Vault does", () => {
+    // Decision D149: a Global Duty Review opens with these, each said once.
+    expect([BRIEFING_KIND.tasks, BRIEFING_KIND.memory, BRIEFING_KIND.inbox, BRIEFING_KIND.upkeep, BRIEFING_KIND.reviews]).toEqual(["近期任务", "Memory", "收件箱", "Vault 整理", "近期复盘"]);
+    // The inbox of a pack is the Vault's folder, never what waits on the user.
+    expect(BRIEFING_KIND.inbox).not.toContain("待你");
+    expect(new Set(golden.BriefingKind.map((kind) => BRIEFING_KIND[kind])).size).toBe(golden.BriefingKind.length);
+  });
+
+  it("has no card for a review by hand: a review runs on the Principal alone", () => {
+    expect(golden.ModelSlot).toEqual(["chat", "lookup", "principal", "work", "reflection", "portrait", "observer", "guardian"]);
+    expect(Object.keys(SLOT).sort()).toEqual([...golden.ModelSlot].sort());
+    for (const slot of golden.ModelSlot) expect(`${SLOT[slot].title}${SLOT[slot].about}`).not.toContain("手动复盘");
   });
 
   it("says what began a trace as a phrase", () => {

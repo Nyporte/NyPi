@@ -1,9 +1,9 @@
-//! What a Global Duty Review leaves and reads (decision D145; before it, the idle passes of the
-//! default mode network, D37): the passes kept in `~/.nypi/dmn/passes.jsonl`, which only the
-//! harness writes, the digest of Lucia's state a review opens with (open goals, recent tasks,
-//! schedules, commitments in memory, her last note), the vault's upkeep done before one, and the
-//! prompt of a review run by hand where no Principal is (`nypi dmn run` without chat in front).
-//! When a review is due is `global_review.rs`'s.
+//! What a Global Duty Review leaves, and the vault's upkeep done as one starts (decisions D145,
+//! D149): the passes kept in `~/.nypi/dmn/passes.jsonl` (the path, and every kind and reason a
+//! line of it ever held, stay as they were when the file belonged to the default mode network,
+//! D37), which only the harness writes, and `consolidate`, which puts settled workspaces away and
+//! lists what is left to file. When a review is due is `global_review.rs`'s; what one opens with
+//! is the briefing pack's (`briefing.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -12,13 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
 use crate::ledger::Ledger;
-use crate::memory::{MemoryKind, MemoryStore};
-use crate::schedule::ScheduleStore;
-
-/// The reply that means "nothing deserves attention"; the pass then stays silent.
-pub const NOTHING: &str = "NOTHING";
-const RECENT_TASKS: usize = 10;
-const RECENT_MEMORIES: usize = 10;
 
 /// Which engine a pass was of. Since decision D145 there is one, and every pass counts among the
 /// day's reviews; the older names stay so that every line of `dmn/passes.jsonl` still reads (a
@@ -48,7 +41,7 @@ pub enum Why {
     Quiet,
     /// An hour had passed since the last review, whatever was working.
     Periodic,
-    /// The user asked for one (`nypi dmn run`, `nypi goals review`).
+    /// The user asked for one (`nypi review run`, `nypi goals review`).
     Manual,
     Idle,
     Interval,
@@ -118,7 +111,8 @@ pub struct Pass {
     #[serde(default)]
     pub note: Option<String>,
     /// The Principal's activation the review was (decision D135: a record says what it is of);
-    /// None for one run by hand where no Principal is, and in lines older than decision D145.
+    /// None in lines older than decision D145, and in those of a review run by hand where no
+    /// Principal was (before decision D149).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<String>,
 }
@@ -202,15 +196,15 @@ pub struct Consolidation {
     pub lessons: Vec<String>,
 }
 
-/// Inbox notes and lessons shown to a pass; more wait for the next one.
-const INBOX_SHOWN: usize = 12;
+/// Lessons shown to a review; more wait for the next one.
 const LESSONS_SHOWN: usize = 12;
 
-/// The vault's upkeep before a pass. The part that needs no judgement is done here: a task's
-/// workspace is moved to `90-archive/YYYY-MM/` once the task has been settled for
-/// `archive_after_days`. A workspace no task of the ledger names is left alone, as is one whose
-/// task is open or waits on the user. The rest is listed for the pass to work on. Nothing
-/// outside the vault is written, and a vault that does not exist yet is not made for this.
+/// The vault's upkeep as a review starts (decision D149: never for one that was asked for and let
+/// go). The part that needs no judgement is done here: a task's workspace is moved to
+/// `90-archive/YYYY-MM/` once the task has been settled for `archive_after_days`. A workspace no
+/// task of the ledger names is left alone, as is one whose task is open or waits on the user. The
+/// rest is listed for the review to work on. Nothing outside the vault is written, and a vault
+/// that does not exist yet is not made for this.
 pub fn consolidate(paths: &Paths, archive_after_days: u64, now: DateTime<Utc>) -> Consolidation {
     let mut found = Consolidation::default();
     if !paths.vault().is_dir() {
@@ -268,124 +262,6 @@ pub fn consolidate(paths: &Paths, archive_after_days: u64, now: DateTime<Utc>) -
         }
     }
     found
-}
-
-/// The vault's part of the digest; None when there is nothing to do or to say.
-fn vault_section(found: &Consolidation, book: &crate::prompt_book::PromptBook) -> Option<String> {
-    if found == &Consolidation::default() {
-        return None;
-    }
-    let mut lines = vec![book.get("idle-notes")];
-    if !found.archived.is_empty() {
-        lines.push("Put away just now, since their tasks settled a while ago (nothing for you to do):".into());
-        lines.extend(found.archived.iter().map(|(from, to)| format!("- {from} -> {to}")));
-    }
-    if !found.inbox.is_empty() {
-        lines.push(format!("In the inbox, not filed yet ({}):", found.inbox.len()));
-        lines.extend(found.inbox.iter().take(INBOX_SHOWN).map(|note| format!("- {note}")));
-    }
-    if !found.lessons.is_empty() {
-        lines.push("Lessons from recent reflections (newest first):".into());
-        lines.extend(found.lessons.iter().map(|lesson| format!("- {lesson}")));
-    }
-    Some(lines.join("\n"))
-}
-
-/// The prompt of a review run as a task, where no Principal is: the instructions (`idle.md`) and
-/// a digest of the current state.
-pub fn build_prompt(paths: &Paths, now: DateTime<Utc>) -> String {
-    build_prompt_with(paths, now, &Consolidation::default())
-}
-
-/// `build_prompt`, with what the vault needs from this pass (`consolidate`).
-pub fn build_prompt_with(paths: &Paths, now: DateTime<Utc>, vault: &Consolidation) -> String {
-    // The user's version of the instructions, when they saved one (decision D106).
-    let instructions = crate::prompt_book::PromptBook::new(paths).get("idle");
-    format!("{instructions}\n\n{}", state_digest(paths, now, vault))
-}
-
-/// The state a review looks over (the time, goals, recent tasks, schedules, commitments in memory,
-/// its last note, the vault's upkeep), without the instructions of one run as a task: the
-/// Principal's reviews get it with their own (decisions D85, D145).
-pub fn state_digest(paths: &Paths, now: DateTime<Utc>, vault: &Consolidation) -> String {
-    let mut sections = vec![format!("Now: {}", now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %A"))];
-    let goals = crate::goals::GoalsFile::new(paths.goals()).prompt_section();
-    sections.push(format!("Open goals:\n{}", goals.unwrap_or_else(|| "(none)".into())));
-
-    let mut tasks: Vec<_> = Ledger::new(paths.ledger()).load().into_values().filter(|t| t.parent.is_none()).collect();
-    tasks.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
-    let tasks: Vec<String> = tasks
-        .iter()
-        .take(RECENT_TASKS)
-        .map(|t| {
-            let goal: String = t.goal.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
-            let note = if t.note.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", t.note.chars().take(100).collect::<String>())
-            };
-            format!(
-                "- {} {:?} {} [{}]: {goal}{note}",
-                t.id,
-                t.state,
-                t.heartbeat_at.get(..16).unwrap_or_default(),
-                t.origin
-            )
-        })
-        .collect();
-    sections.push(format!("Recent tasks:\n{}", if tasks.is_empty() { "(none)".into() } else { tasks.join("\n") }));
-
-    let schedules: Vec<String> = ScheduleStore::new(paths.schedules())
-        .active()
-        .iter()
-        .map(crate::tools::schedule::line)
-        .map(|l| format!("- {l}"))
-        .collect();
-    sections.push(format!("Schedules:\n{}", if schedules.is_empty() { "(none)".into() } else { schedules.join("\n") }));
-
-    let mut memories: Vec<_> = MemoryStore::new(paths.memory())
-        .load()
-        .into_iter()
-        .filter(|m| matches!(m.kind, MemoryKind::Commitment | MemoryKind::Event | MemoryKind::Decision))
-        .collect();
-    memories.reverse();
-    let memories: Vec<String> = memories
-        .iter()
-        .take(RECENT_MEMORIES)
-        .map(|m| format!("- {} [{}, {}] {}", m.id, m.kind.label(), m.created.get(..10).unwrap_or_default(), m.text))
-        .collect();
-    sections.push(format!(
-        "Commitments, events, and decisions in memory (newest first):\n{}",
-        if memories.is_empty() { "(none)".into() } else { memories.join("\n") }
-    ));
-
-    let passes = PassLog::new(paths.dmn_passes()).load();
-    if let Some(last) = passes.iter().rev().find(|p| p.note.is_some()) {
-        sections.push(format!(
-            "Your last note to the user ({}), so you do not repeat it:\n{}",
-            last.at.get(..16).unwrap_or_default(),
-            last.note.as_deref().unwrap_or_default()
-        ));
-    }
-    if let Some(section) = vault_section(vault, &crate::prompt_book::PromptBook::new(paths)) {
-        sections.push(format!("Vault:\n{section}"));
-    }
-    sections.join("\n\n")
-}
-
-/// What a review opens with (decision D145): the vault's upkeep is done first (`consolidate`),
-/// then come the goals on their two clocks and the state digest.
-pub fn review_digest(paths: &Paths, archive_after_days: u64, now: DateTime<Utc>) -> String {
-    let vault = consolidate(paths, archive_after_days, now);
-    format!("{}\n\n{}", crate::campaign::goal_digest(paths, now), state_digest(paths, now, &vault))
-}
-
-/// What a pass's answer means: silence, or a note for the user.
-pub fn read_answer(answer: &str) -> Option<String> {
-    let note: Vec<&str> = answer.lines().take_while(|l| crate::status::parse(l).is_none()).collect();
-    let note = note.join("\n").trim().to_string();
-    let silent = note.is_empty() || note.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(NOTHING);
-    (!silent).then_some(note)
 }
 
 #[cfg(test)]
@@ -492,16 +368,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_means_silence() {
-        assert_eq!(read_answer("NOTHING\n\nDone: nothing needed attention."), None);
-        assert_eq!(read_answer("Nothing."), None);
-        assert_eq!(
-            read_answer("Moved goal g-2 forward: drafted the outline.\n\nDone: one goal advanced."),
-            Some("Moved goal g-2 forward: drafted the outline.".into())
-        );
-    }
-
-    #[test]
     fn a_review_puts_settled_workspaces_away_and_lists_what_needs_filing() {
         use crate::ledger::{LedgerEvent, TaskId, TaskState};
         let home = tempfile::tempdir().unwrap();
@@ -566,12 +432,9 @@ mod tests {
         assert_eq!(found.inbox, ["00-inbox/261118-1200-note.md", "00-inbox/261119-0900-shared-article.md"]);
         assert_eq!(found.lessons, ["Run the reproduction before the fix."]);
 
-        let prompt = build_prompt_with(&paths, now, &found);
-        assert!(prompt.contains("Vault:") && prompt.contains("- 00-inbox/261118-1200-note.md"), "{prompt}");
-        assert!(prompt.contains("10-workspaces/old-done -> 90-archive/"));
-        assert!(prompt.contains("- Run the reproduction before the fix.") && prompt.contains("status: draft"));
-        // Again: nothing is archived twice, and with nothing to do the pass is not told of the vault.
-        assert!(consolidate(&paths, 7, now).archived.is_empty());
-        assert!(!build_prompt(&paths, now).contains("Vault:"));
+        // Again: nothing is archived twice, and what is left to file is still listed.
+        let again = consolidate(&paths, 7, now);
+        assert!(again.archived.is_empty());
+        assert_eq!((again.inbox, again.lessons), (found.inbox, found.lessons));
     }
 }

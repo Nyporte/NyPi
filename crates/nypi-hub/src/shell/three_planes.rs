@@ -24,7 +24,6 @@ use nypi_core::attachments::UserAttachment;
 use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
 use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::ledger::TaskRecord;
-use nypi_core::live_settings::LiveSettings;
 use nypi_core::place::Focus;
 use nypi_core::principal::handed::{self, Handed};
 use nypi_core::pulse::{Delivery, PulseSource};
@@ -59,7 +58,6 @@ pub async fn serve(
 ) -> Vec<String> {
     let shell = Shell::open(&mut runtime, channel, out);
     let paths = runtime.paths.clone();
-    let live = runtime.live_settings();
     let (chat, events) = match chat::start(runtime, options) {
         Ok(started) => started,
         Err(error) => {
@@ -73,7 +71,7 @@ pub async fn serve(
     }
     let mut reflections = tokio::time::interval(REFLECTIONS_EVERY);
     reflections.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let planes = ThreePlanes { chat, events, paths, live, held: Held::default(), bash: Arc::default(), reflections };
+    let planes = ThreePlanes { chat, events, paths, held: Held::default(), bash: Arc::default(), reflections };
     super::serve(shell, planes, commands).await
 }
 
@@ -81,8 +79,6 @@ pub(crate) struct ThreePlanes {
     chat: ChatHandle,
     events: mpsc::UnboundedReceiver<ModuleEvent>,
     paths: nypi_core::config::Paths,
-    /// The settings as they are now, read as each handed prompt is taken.
-    live: Arc<LiveSettings>,
     /// Reports of settled tasks the principal is reviewing, by task: shown only if chat, having
     /// accepted one, says nothing of its own.
     held: Held,
@@ -139,7 +135,7 @@ async fn start_sourced(records: &Records, worker: &WorkerHandle, sourced: Source
 
 impl ThreePlanes {
     /// Hand a sourced prompt to the Principal as an activation (decision D85): what it wakes
-    /// with is the Principal's own policy (`principal::handed`), under the settings as they are now.
+    /// with is the Principal's own policy (`principal::handed`).
     fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<(Value, String), String> {
         let Sourced { text, source, origin, cause, focus, note } = sourced;
         // One Global Duty Review at a time (decision D145). The Principal lets a second one go
@@ -148,8 +144,7 @@ impl ThreePlanes {
             return Err("a Global Duty Review is already under way".into());
         }
         let handed = Handed { origin: origin.clone(), text, source, focus, note };
-        let archive_after_days = self.live.settings().vault.archive_after_days;
-        let trigger = handed::trigger(&self.paths, archive_after_days, handed, chrono::Utc::now());
+        let trigger = handed::trigger(&self.paths, handed);
         let activation = nypi_core::principal::new_activation_id();
         // What it begins is of the trace it continues, else of its own (decision D121).
         let trace = trigger.trace_id().unwrap_or(&activation).to_string();
@@ -790,10 +785,11 @@ mod tests {
     /// A Global Duty Review asked for by hand is the Principal's (decisions D85, D145): the same
     /// `P2` activation its clocks start, needing no words of whoever asks, and recorded as a pass
     /// by the Principal itself. There is one at a time: one asked for meanwhile is refused, and
-    /// the next is taken, with what was handed in after the digest.
+    /// the next is taken, with what was handed in after its opening line. The state it looks over
+    /// is its radar's and its pack's (decision D149): the message carries none.
     #[tokio::test]
     async fn a_review_asked_for_by_hand_is_the_principals_one_at_a_time() {
-        use nypi_core::dmn::{Outcome, PassKind, PassLog, Why};
+        use nypi_core::review_log::{Outcome, PassKind, PassLog, Why};
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
         let worker = FauxProvider::new(vec![]);
@@ -821,7 +817,7 @@ mod tests {
             nypi_core::principal::activation_text(&first).to_string()
         };
 
-        // `nypi dmn run` hands in no words: the review has its own.
+        // `nypi review run` hands in no words: the review has its own.
         commands.send(review("d1", "dmn", "")).unwrap();
         let taken = next_of(&mut records, "response").await;
         assert_eq!(
@@ -849,8 +845,10 @@ mod tests {
         let decided = next_of(&mut records, "activation_finished").await;
         assert_eq!((decided["priority"].as_str(), decided["triggerKind"].as_str()), (Some("P2 Idle"), Some("idle")));
         let first = opened(0);
-        assert!(first.starts_with("[Global Duty Review (asked for by hand)"), "{first}");
-        assert!(first.contains("Open goals:") && first.contains("Recent tasks:"), "{first}");
+        let head = "[Global Duty Review (asked for by hand). There is no message to answer: this is your own look at \
+                    your duties.]";
+        assert!(first.starts_with(&format!("{head}\n\nLook over your duties")), "{first}");
+        assert!(!first.contains("Open goals:") && !first.contains("Recent tasks:"), "{first}");
         let log = PassLog::new(paths.dmn_passes());
         let passes = log.load();
         assert_eq!(passes.len(), 1, "the review that ran, and not the one refused");
@@ -859,12 +857,11 @@ mod tests {
             (PassKind::GlobalReview, Why::Manual, Outcome::Nothing)
         );
 
-        // `nypi goals review` hands its words in, and they follow the digest.
+        // `nypi goals review` hands its words in, and they follow the opening line.
         commands.send(review("g2", "goals", "Review the goals first.")).unwrap();
         next_of(&mut records, "activation_finished").await;
         let second = opened(1);
-        assert!(second.starts_with("[Global Duty Review (asked for by hand)"), "{second}");
-        assert!(second.contains("Open goals:") && second.contains("Review the goals first."), "{second}");
+        assert!(second.starts_with(&format!("{head}\nReview the goals first.\n\nLook over your duties")), "{second}");
         assert_eq!(log.load().len(), 2);
         assert_eq!(principal.requests().len(), 2);
         drop(commands);

@@ -9,11 +9,11 @@ use clap::Parser as _;
 use nypi_core::config::Paths;
 
 use crate::cli::{
-    Cli, Command, CommonArgs, DevicesAction, DmnCommand, GoalsCommand, MemoryCommand, PortraitCommand, ScheduleCommand,
-    SecretsCommand, SpecialistsCommand, TasksCommand,
+    Cli, Command, CommonArgs, DevicesAction, GoalsCommand, MemoryCommand, PortraitCommand, ReviewCommand,
+    ScheduleCommand, SecretsCommand, SpecialistsCommand, TasksCommand,
 };
 use crate::{
-    client, dmn, eval, goals, machine, memory, notify, portrait, rate, reflections, scheduler, scorecard, secrets,
+    client, eval, goals, machine, memory, notify, portrait, rate, reflections, review, scheduler, scorecard, secrets,
     settings_with_keys, specialists, tasks, trace, update,
 };
 
@@ -127,8 +127,9 @@ pub(crate) fn hub_use(cli: &Cli) -> HubUse {
         } => Carried,
         // This machine's own embedding model.
         Command::Memory { action: Some(MemoryCommand::Model) } => Not,
-        Command::Dmn { action: None } => Carried,
-        Command::Dmn { action: Some(DmnCommand::Run { why: _ }) } => Not,
+        Command::Review { action: None } => Carried,
+        // Asked of the Principal of the hub it is typed on (`dispatch.rs`), never carried.
+        Command::Review { action: Some(ReviewCommand::Run { why: _ }) } => Not,
         Command::Schedule {
             action:
                 None
@@ -375,10 +376,10 @@ async fn hub_command(
                 Some(MemoryCommand::Model) => anyhow::bail!("`nypi memory model` is about this machine"),
             };
         }
-        Some(Command::Dmn { action: None }) => {
+        Some(Command::Review { action: None }) => {
             let paths = paths.clone();
             let settings = nypi_core::config::Settings::load(&paths, cwd)?;
-            return dmn::status(&paths, &settings);
+            return review::status(&paths, &settings);
         }
         Some(Command::Schedule { action, all }) => {
             let paths = paths.clone();

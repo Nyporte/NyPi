@@ -11,12 +11,12 @@ use nypi_core::config::Paths;
 use nypi_core::runtime::{Job, Runtime, RuntimeOptions, SessionMode};
 
 use crate::cli::{
-    AcpCommand, Cli, Command, DmnCommand, GoalsCommand, HubAction, MemoryCommand, NodeAction, NotifyCommand,
-    RelayAction, TasksCommand, TrustCommand, UpdateAction,
+    AcpCommand, Cli, Command, GoalsCommand, HubAction, MemoryCommand, NodeAction, NotifyCommand, RelayAction,
+    ReviewCommand, TasksCommand, TrustCommand, UpdateAction,
 };
 use crate::run_once::print_mode;
 use crate::{
-    acp, admin, board, client, commands, daemon, dmn, eval, jobs, machine, mcp_bridge, memory, node, notify, rpc,
+    acp, admin, board, client, commands, daemon, eval, jobs, machine, mcp_bridge, memory, node, notify, review, rpc,
     settings_with_keys, supervisor, tasks, telegram, trust, tui, unattended, update, watchdog,
 };
 
@@ -222,6 +222,12 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
     {
         return Ok(code);
     }
+    // A Global Duty Review is the Principal's alone (decision D149): where none took it (no chat
+    // model, no hub running, or `--standalone`) none runs, and whoever asked is told what it needs.
+    if review_asked(&cli).is_some() {
+        let chat_model = nypi_core::config::Settings::load(&paths, &cwd).unwrap_or_default().chat.model.is_some();
+        anyhow::bail!(review::no_principal(chat_model, cli.common.standalone, client::hub_running(&paths)));
+    }
     // A person's own words go to the hub's conversation wherever this machine reaches it: the hub
     // here, or the hub this machine is a personal node of (decisions D93, D128); an exec-only
     // node cannot talk to it. Only what needs a runtime of its own stays here, and a session of
@@ -320,10 +326,6 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Some(task) = resume {
         return print_mode(&mut runtime, Job::Resume(task.id), cli.json).await;
     }
-    // No Principal took it (no hub, no chat in front, or `--standalone`): the review runs here.
-    if let Some(review) = review_asked(&cli) {
-        return dmn::run(runtime, review, cli.json).await;
-    }
     if matches!(cli.command, Some(Command::Rpc)) {
         rpc::run(runtime).await?;
         return Ok(0);
@@ -420,12 +422,12 @@ fn needs_own_runtime(cli: &Cli, settings: &nypi_core::config::Settings) -> Optio
 }
 
 /// The Global Duty Review this invocation asks for by hand, when it does (decision D145):
-/// `nypi dmn run`, or `nypi goals review` for the goals first. `--why` is from before the hub's
+/// `nypi review run`, or `nypi goals review` for the goals first. `--why` is from before the hub's
 /// own clocks; what a person or cron starts is always a review asked for by hand.
-fn review_asked(cli: &Cli) -> Option<dmn::Review> {
+fn review_asked(cli: &Cli) -> Option<review::Review> {
     match &cli.command {
-        Some(Command::Dmn { action: Some(DmnCommand::Run { why: _ }) }) => Some(dmn::Review::Whole),
-        Some(Command::Goals { action: Some(GoalsCommand::Review) }) => Some(dmn::Review::GoalsFirst),
+        Some(Command::Review { action: Some(ReviewCommand::Run { why: _ }) }) => Some(review::Review::Whole),
+        Some(Command::Goals { action: Some(GoalsCommand::Review) }) => Some(review::Review::GoalsFirst),
         _ => None,
     }
 }
@@ -436,9 +438,9 @@ async fn through_the_daemon(
     paths: &Paths,
     resume: Option<&nypi_core::ledger::TaskRecord>,
 ) -> anyhow::Result<Option<i32>> {
-    // A Global Duty Review asked for by hand is the Principal's where there is one (decision D145).
-    if let Some(review) = review_asked(cli) {
-        return dmn::asked(paths, review).await;
+    // A Global Duty Review asked for by hand is the Principal's (decisions D145, D149).
+    if let Some(asked) = review_asked(cli) {
+        return review::asked(paths, asked).await;
     }
     match &cli.command {
         // A thread that opens resumes what its conversation's last process left. When the task

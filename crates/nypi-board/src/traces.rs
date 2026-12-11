@@ -1455,7 +1455,13 @@ mod tests {
         home.activation(
             "a-i",
             &[
-                created(&home, 800, P2, "Global review", Trigger::Idle { why: "quiet".into(), digest: String::new() }),
+                created(
+                    &home,
+                    800,
+                    P2,
+                    "Global Duty Review (work went quiet)",
+                    Trigger::Idle { why: "quiet".into(), digest: String::new() },
+                ),
                 said(&home, 795, 500, usage(10, 90, 0, 5, 0.001), &[]),
                 finished(&home, 790, "Nothing to do", 0.001),
             ],

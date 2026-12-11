@@ -38,8 +38,6 @@ pub enum SlotId {
     Work,
     Reflection,
     Portrait,
-    /// A Global Duty Review run by hand where no Principal is (`globalReview.model`).
-    Idle,
     /// The observer of a long run (Thinking).
     Observer,
     /// The approval reviewer.
@@ -47,14 +45,13 @@ pub enum SlotId {
 }
 
 impl SlotId {
-    pub const ALL: [SlotId; 9] = [
+    pub const ALL: [SlotId; 8] = [
         SlotId::Chat,
         SlotId::Lookup,
         SlotId::Principal,
         SlotId::Work,
         SlotId::Reflection,
         SlotId::Portrait,
-        SlotId::Idle,
         SlotId::Observer,
         SlotId::Guardian,
     ];
@@ -74,9 +71,7 @@ impl SlotId {
         match self {
             SlotId::Lookup => Some(SlotId::Chat),
             SlotId::Guardian => Some(SlotId::Principal),
-            SlotId::Principal | SlotId::Reflection | SlotId::Portrait | SlotId::Idle | SlotId::Observer => {
-                Some(SlotId::Work)
-            }
+            SlotId::Principal | SlotId::Reflection | SlotId::Portrait | SlotId::Observer => Some(SlotId::Work),
             SlotId::Chat | SlotId::Work => None,
         }
     }
@@ -91,8 +86,8 @@ impl SlotId {
             // The look back on a task runs on what its run took as it began (`Runtime::refresh_live`).
             SlotId::Work | SlotId::Reflection => AppliesFrom::Task,
             SlotId::Guardian => AppliesFrom::Request,
-            // Each picks its model at every call (`picker`), or is a run of its own (a review by hand).
-            SlotId::Portrait | SlotId::Idle | SlotId::Observer => AppliesFrom::Pass,
+            // Each picks its model at every call (`picker`).
+            SlotId::Portrait | SlotId::Observer => AppliesFrom::Pass,
         }
     }
 }
@@ -170,13 +165,6 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "portrait.model",
         thinking: None,
         title: "Learning about you",
-        fallback: Some("the Work model"),
-    },
-    ModelSlot {
-        id: SlotId::Idle,
-        key: "globalReview.model",
-        thinking: None,
-        title: "Review by hand",
         fallback: Some("the Work model"),
     },
     ModelSlot {
@@ -393,7 +381,6 @@ pub fn model_setting(settings: &mut Settings, slot: SlotId) -> &mut Option<Strin
         SlotId::Work => &mut settings.default_model,
         SlotId::Reflection => &mut settings.reflection.model,
         SlotId::Portrait => &mut settings.portrait.model,
-        SlotId::Idle => &mut settings.global_review.model,
         SlotId::Observer => &mut settings.thinking.model,
         SlotId::Guardian => &mut settings.approval.guardian.model,
     }
@@ -407,7 +394,7 @@ pub fn set_thinking_setting(settings: &mut Settings, slot: SlotId, text: String)
         SlotId::Principal => settings.principal.thinking = text,
         SlotId::Work => settings.default_thinking = text,
         SlotId::Guardian => settings.approval.guardian.thinking = Some(text),
-        SlotId::Reflection | SlotId::Portrait | SlotId::Idle | SlotId::Observer => {}
+        SlotId::Reflection | SlotId::Portrait | SlotId::Observer => {}
     }
 }
 

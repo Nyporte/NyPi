@@ -381,12 +381,12 @@ impl Shell {
                 };
                 self.records.respond_in(&id, "prompt", woken, trace);
             }
-            // A Global Duty Review is the Principal's alone (decision D145): where there is none,
-            // whoever asks runs it itself, and it never runs here as a task of the words handed in.
+            // A Global Duty Review is the Principal's alone (decisions D145, D149): where there is
+            // none, none runs. Whoever asked is told why, and the words handed in never run as a task.
             HubCommand::Sourced(Ok(sourced)) if handed::asks_review(sourced.origin.as_deref()) => self.records.error(
                 &id,
                 "prompt",
-                "no Principal is here to review: this conversation has no chat in front",
+                "no Principal is here to review: this conversation has no chat model in front (chat.model)",
             ),
             // Not the user's words: it waits its turn and never steers their run.
             HubCommand::Sourced(Ok(sourced)) if planes.working() => {
@@ -712,10 +712,10 @@ mod tests {
         assert!(output("16").contains("/detach"));
     }
 
-    /// A Global Duty Review asked for by hand is the Principal's alone (decision D145): behind
-    /// the three planes it is taken as an activation, needing no words; behind the worker alone it
-    /// is refused, with words or without, so whoever asks runs it itself and nothing handed in
-    /// runs as a task.
+    /// A Global Duty Review asked for by hand is the Principal's alone (decisions D145, D149):
+    /// behind the three planes it is taken as an activation, needing no words; behind the worker
+    /// alone it is refused, with words or without, so whoever asked hears why and nothing handed
+    /// in runs as a task.
     #[tokio::test]
     async fn a_review_is_taken_only_where_a_principal_is() {
         use nypi_ai::providers::faux::FauxResponse;

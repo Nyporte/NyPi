@@ -10,6 +10,12 @@
 //! `plan.md` whole and only the matching chunks of entity and playbook notes, each with the
 //! notes one `[[link]]` away named, so the Principal reads further with `vault_read` when it
 //! needs to; it adds the memories and the assets (by `cred://` handle only) the request names.
+//!
+//! A Global Duty Review's pack is the one place its own material is put together (decision D149),
+//! when the review starts: the tasks that settled or stopped, the commitments in memory, the
+//! vault's inbox and upkeep, and the reviews before it. The radar above the pack already holds
+//! the goals on their two clocks, the tasks at work, and the schedules that fire soon, so the
+//! pack says none of that again.
 
 use std::path::Path;
 use std::time::Instant;
@@ -21,6 +27,7 @@ use crate::config::Paths;
 use crate::evidence::Dossier;
 use crate::goals::{Goal, GoalsFile};
 use crate::principal::Trigger;
+use crate::review_log::Consolidation;
 
 /// Chunks of entity and playbook notes a pack shows.
 const NOTES: usize = 3;
@@ -37,13 +44,17 @@ const TURNS: usize = 3;
 /// How much of the end of `chat/turns.jsonl` is read for them.
 const TURNS_TAIL_BYTES: u64 = 128 * 1024;
 const INBOX_LISTED: usize = 20;
+/// Tasks and memories a Global Duty Review is shown.
+const REVIEW_TASKS: usize = 10;
+const REVIEW_MEMORIES: usize = 10;
 
 /// One thing put before the activation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BriefingItem {
     /// `plan`, `entity`, `playbook`, `memory`, `asset`, `findings`, `conversation`, `material`,
-    /// `digest`, `inbox`, `reviews` (`budget` in a pack kept before decision D145).
+    /// `tasks`, `inbox`, `upkeep`, `reviews` (`digest` in a pack kept before decision D149,
+    /// `budget` in one kept before D145).
     pub kind: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,26 +109,16 @@ pub struct Sources<'a> {
     pub valve: Option<&'a crate::valve::MemoryValve>,
 }
 
-/// How many Global Duty Reviews ended today, and what the last one came to.
-fn reviews_so_far(paths: &Paths, now: DateTime<Utc>) -> String {
-    use crate::dmn::Outcome;
-    let log = crate::dmn::PassLog::new(paths.dmn_passes());
-    let (today, _) = log.today(now);
-    let passes = log.passes();
-    let Some(last) = passes.last() else { return "None yet: this is the first.".into() };
-    let at = DateTime::parse_from_rfc3339(&last.at)
-        .map(|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|_| last.at.clone());
-    let came_to = match last.outcome {
-        Outcome::Nothing => "found nothing to do",
-        Outcome::Note => "acted",
-        Outcome::Failed => "failed before it was through",
-    };
-    format!("{today} so far today. The last one ({at}) {came_to}.")
-}
-
-/// The pack for `trigger`. `dossiers` are a review's, in the order of its tasks.
-pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: DateTime<Utc>) -> BriefingPack {
+/// The pack for `trigger`. `dossiers` are a task review's, in the order of its tasks; `upkeep` is
+/// what the vault's upkeep found as a Global Duty Review started (`review_log::consolidate`,
+/// which whoever starts the review runs: a pack only reads).
+pub fn pack(
+    sources: &Sources,
+    trigger: &Trigger,
+    dossiers: &[Dossier],
+    upkeep: Option<&Consolidation>,
+    now: DateTime<Utc>,
+) -> BriefingPack {
     let started = Instant::now();
     let mut items = Vec::new();
     match trigger {
@@ -174,29 +175,14 @@ pub fn pack(sources: &Sources, trigger: &Trigger, dossiers: &[Dossier], now: Dat
             items.extend(plans_for(sources, text, &hits, &goals));
             items.extend(notes_of(&hits, &[nypi_vault::vault::ENTITIES]));
         }
-        Trigger::Idle { digest, .. } => {
-            let has_clocks = ["(the urgent clock)", "(the clock of neglect)", "No open goal has"]
-                .iter()
-                .any(|mark| digest.contains(mark));
-            if !has_clocks {
-                items.push(BriefingItem {
-                    kind: "digest".into(),
-                    title: "the goals by two clocks".into(),
-                    path: None,
-                    text: crate::campaign::goal_digest(sources.paths, now),
-                    links: Vec::new(),
-                });
+        Trigger::Idle { .. } => {
+            items.extend(settled_tasks(sources.paths));
+            items.extend(commitments(sources.paths));
+            if let Some(found) = upkeep {
+                items.extend(inbox(found));
+                items.extend(vault_upkeep(found, sources.paths));
             }
-            items.extend(inbox(sources.paths));
-            // What the reviews before this one came to (decision D145), so one that would only
-            // find the same again says so quickly.
-            items.push(BriefingItem {
-                kind: "reviews".into(),
-                title: "the reviews before this one".into(),
-                path: None,
-                text: reviews_so_far(sources.paths, now),
-                links: Vec::new(),
-            });
+            items.push(reviews_before(sources.paths, now));
         }
     }
     BriefingPack { took_ms: started.elapsed().as_millis() as u64, items }
@@ -350,24 +336,82 @@ fn conversation(paths: &Paths) -> Vec<BriefingItem> {
     }]
 }
 
-fn inbox(paths: &Paths) -> Vec<BriefingItem> {
-    let folder = paths.vault().join(nypi_vault::vault::INBOX);
-    let mut names: Vec<String> = std::fs::read_dir(&folder)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| !name.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
-    if names.is_empty() {
+/// The tasks not at work now, newest first: what settled, failed, was cut off, or waits. Those
+/// at work are on the radar's execution board.
+fn settled_tasks(paths: &Paths) -> Vec<BriefingItem> {
+    use crate::ledger::{Ledger, Standing, process_alive};
+    let lines: Vec<String> = Ledger::new(paths.ledger()).read(|tasks| {
+        let mut rest: Vec<_> = tasks
+            .values()
+            .filter(|task| task.parent.is_none() && task.standing(process_alive) != Standing::Running)
+            .collect();
+        rest.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
+        rest.iter()
+            .take(REVIEW_TASKS)
+            .map(|task| {
+                let note = if task.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", one_line(&task.note, 100))
+                };
+                format!(
+                    "- {} {} {} [{}]: {}{note}",
+                    task.id,
+                    task.standing(process_alive).label(),
+                    local_minute(&task.heartbeat_at),
+                    task.origin,
+                    one_line(&task.goal, 120)
+                )
+            })
+            .collect()
+    });
+    if lines.is_empty() {
         return Vec::new();
     }
-    names.sort();
-    let more = names.len().saturating_sub(INBOX_LISTED);
-    let mut lines: Vec<String> =
-        names.iter().take(INBOX_LISTED).map(|name| format!("- {}/{name}", nypi_vault::vault::INBOX)).collect();
+    vec![BriefingItem {
+        kind: "tasks".into(),
+        title: "not at work now, newest first".into(),
+        path: None,
+        text: lines.join("\n"),
+        links: Vec::new(),
+    }]
+}
+
+/// What was promised, what happened, and what was decided, as memory keeps it, newest first. A
+/// memory marked sensitive is left out, as from every pack: the board shows what a pack held.
+fn commitments(paths: &Paths) -> Vec<BriefingItem> {
+    use nypi_vault::episodic::{MemoryKind, MemoryStore};
+    let memories = MemoryStore::new(paths.memory()).snapshot();
+    let lines: Vec<String> = memories
+        .iter()
+        .rev()
+        .filter(|memory| matches!(memory.kind, MemoryKind::Commitment | MemoryKind::Event | MemoryKind::Decision))
+        .filter(|memory| !memory.is_sensitive())
+        .take(REVIEW_MEMORIES)
+        .map(|memory| {
+            let day = memory.created.get(..10).unwrap_or_default();
+            format!("- {} [{}, {day}] {}", memory.id, memory.kind.label(), memory.text.trim())
+        })
+        .collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    vec![BriefingItem {
+        kind: "memory".into(),
+        title: "commitments, events, and decisions, newest first".into(),
+        path: None,
+        text: lines.join("\n"),
+        links: Vec::new(),
+    }]
+}
+
+/// The notes in the vault's inbox nobody filed yet, as the upkeep listed them.
+fn inbox(found: &Consolidation) -> Vec<BriefingItem> {
+    if found.inbox.is_empty() {
+        return Vec::new();
+    }
+    let more = found.inbox.len().saturating_sub(INBOX_LISTED);
+    let mut lines: Vec<String> = found.inbox.iter().take(INBOX_LISTED).map(|note| format!("- {note}")).collect();
     if more > 0 {
         lines.push(format!("- and {more} more"));
     }
@@ -378,6 +422,74 @@ fn inbox(paths: &Paths) -> Vec<BriefingItem> {
         text: lines.join("\n"),
         links: Vec::new(),
     }]
+}
+
+/// What the vault's upkeep leaves to the review: how to file, distil, and write up (the
+/// `idle-notes` prompt), what was put away as it started, and the lessons playbooks are made of.
+/// Nothing when the vault needs nothing.
+fn vault_upkeep(found: &Consolidation, paths: &Paths) -> Vec<BriefingItem> {
+    if found == &Consolidation::default() {
+        return Vec::new();
+    }
+    let mut lines = vec![crate::prompt_book::PromptBook::new(paths).get("idle-notes").trim().to_string()];
+    if !found.archived.is_empty() {
+        lines.push("Put away just now, since their tasks settled a while ago (nothing for you to do):".into());
+        lines.extend(found.archived.iter().map(|(from, to)| format!("- {from} -> {to}")));
+    }
+    if !found.lessons.is_empty() {
+        lines.push("Lessons from recent reflections (newest first):".into());
+        lines.extend(found.lessons.iter().map(|lesson| format!("- {lesson}")));
+    }
+    vec![BriefingItem {
+        kind: "upkeep".into(),
+        title: "keeping the vault in order".into(),
+        path: None,
+        text: lines.join("\n"),
+        links: Vec::new(),
+    }]
+}
+
+/// The time, how many Global Duty Reviews ended today and what the last one came to, and the
+/// last thing one had the user told, so a review that would only find or say the same again
+/// knows it (decision D145).
+fn reviews_before(paths: &Paths, now: DateTime<Utc>) -> BriefingItem {
+    use crate::review_log::{Outcome, PassLog};
+    let log = PassLog::new(paths.dmn_passes());
+    let (today, _) = log.today(now);
+    let passes = log.passes();
+    let mut text = format!("It is {} now. ", now.with_timezone(&chrono::Local).format("%H:%M"));
+    match passes.last() {
+        None => text.push_str("None yet: this is the first."),
+        Some(last) => {
+            let came_to = match last.outcome {
+                Outcome::Nothing => "found nothing to do",
+                Outcome::Note => "acted",
+                Outcome::Failed => "failed before it was through",
+            };
+            text.push_str(&format!("{today} so far today. The last one ({}) {came_to}.", local_minute(&last.at)));
+        }
+    }
+    if let Some((at, note)) = passes.iter().rev().find_map(|pass| Some((&pass.at, pass.note.as_deref()?))) {
+        text.push_str(&format!(
+            "\nThe last thing a review had the user told ({}), so you do not say it again: {}",
+            local_minute(at),
+            one_line(note, 300)
+        ));
+    }
+    BriefingItem {
+        kind: "reviews".into(),
+        title: "the reviews before this one".into(),
+        path: None,
+        text,
+        links: Vec::new(),
+    }
+}
+
+/// An RFC 3339 instant as the minute it was here; what does not parse, as it is written.
+fn local_minute(at: &str) -> String {
+    DateTime::parse_from_rfc3339(at)
+        .map(|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| at.to_string())
 }
 
 /// The complete lines in the last `bytes` of a file.

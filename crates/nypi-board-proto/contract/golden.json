@@ -1690,7 +1690,6 @@
     "work",
     "reflection",
     "portrait",
-    "idle",
     "observer",
     "guardian"
   ],
@@ -1722,11 +1721,15 @@
     "findings",
     "conversation",
     "material",
-    "digest",
+    "tasks",
     "inbox",
+    "upkeep",
     "reviews",
+    "digest",
     "other"
   ],
+  "ReviewWhy": ["quiet", "periodic", "manual", "idle", "interval", "goalReview", "autopilot"],
+  "ReviewOutcome": ["nothing", "note", "failed"],
   "SpecialistKind": ["native", "external"],
   "ApprovalDecision": ["approved", "denied", "waiting"],
   "ScheduleTrigger": [

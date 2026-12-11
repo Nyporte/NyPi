@@ -21,14 +21,16 @@
 //! too, over the same goals and vault, so the runner that asks the clocks holds the home's round
 //! lock `run/review.lock` for its life, and another process's starts no review while it is held.
 //!
-//! What a review leaves and reads (the pass log, the digest) is `dmn.rs`'s.
+//! A review is the Principal's alone (decision D149): there is no other way to run one, so there
+//! is no model of its own to set. What a review leaves (the pass log) and the vault's upkeep done
+//! as one starts are `review_log.rs`'s; what it opens with is its briefing pack's.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::dmn::Why;
+use crate::review_log::Why;
 
 /// How long after work stopped, and after the last review, the next one comes while nothing runs.
 pub const QUIET: Duration = Duration::from_secs(10 * 60);
@@ -39,25 +41,24 @@ pub const PERIODIC: Duration = Duration::from_secs(60 * 60);
 /// it, a hub being moved.
 pub const LOOK_EVERY: Duration = Duration::from_secs(30);
 
-/// `globalReview` in the settings: the user's own, never a project's (`USER_ONLY_SETTINGS`).
+/// `globalReview` in the settings: the user's own, never a project's (`USER_ONLY_SETTINGS`). A
+/// review runs on what the Principal runs on, so the switch is all there is: a file that still
+/// names `globalReview.model` (the model of a review run by hand where no Principal was, until
+/// decision D149) reads as before, and the key is not looked at.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GlobalReviewSettings {
     /// On unless the user turned it off.
     pub enabled: bool,
-    /// The model of a review run by hand where no Principal is (`nypi dmn run` without chat in
-    /// front), as `provider/id`; the default model without one. The Principal's reviews run on
-    /// what the Principal runs on.
-    pub model: Option<String>,
 }
 
 impl Default for GlobalReviewSettings {
     fn default() -> Self {
-        GlobalReviewSettings { enabled: true, model: None }
+        GlobalReviewSettings { enabled: true }
     }
 }
 
-/// The two clocks in a line, for what reports on them (`inspect_system`, `nypi dmn`).
+/// The two clocks in a line, for what reports on them (`inspect_system`, `nypi review`).
 pub fn cadence() -> &'static str {
     "every 10 minutes while no task runs, and every hour while tasks run"
 }
@@ -140,14 +141,18 @@ mod tests {
     fn the_review_is_on_unless_turned_off() {
         assert!(GlobalReviewSettings::default().enabled);
         let unset: GlobalReviewSettings = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(unset, GlobalReviewSettings { enabled: true, model: None });
+        assert_eq!(unset, GlobalReviewSettings { enabled: true });
         let off: GlobalReviewSettings = serde_json::from_value(serde_json::json!({ "enabled": false })).unwrap();
         assert!(!off.enabled);
-        // Two states and nothing else: what it writes is the switch (and the model of a review by hand).
+        // Two states and nothing else: what it writes is the switch.
         assert_eq!(
             serde_json::to_value(GlobalReviewSettings::default()).unwrap(),
-            serde_json::json!({ "enabled": true, "model": null })
+            serde_json::json!({ "enabled": true })
         );
+        // A file from before decision D149 names the model of a review by hand: read, not kept.
+        let older: GlobalReviewSettings =
+            serde_json::from_value(serde_json::json!({ "enabled": false, "model": "provider/model-a" })).unwrap();
+        assert_eq!(older, GlobalReviewSettings { enabled: false });
     }
 
     /// A process that just started waits: ten minutes when nothing works, an hour when a task

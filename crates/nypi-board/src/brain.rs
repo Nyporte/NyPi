@@ -10,12 +10,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    AssetItem, AssetsView, BrainSummary, CommandWhen, DmnPass, DmnView, EvidenceQuote, MemoryItem, MemoryList,
-    OutboxItem, OutboxStatus, PortraitTrait, PortraitView, ReflectionItem, ScheduleAction, ScheduleItem,
-    ScheduleTrigger, SchedulesView, SelfView, SpecialistItem, SpecialistKind, Weekday,
+    AssetItem, AssetsView, BrainSummary, CommandWhen, EvidenceQuote, MemoryItem, MemoryList, OutboxItem, OutboxStatus,
+    PortraitTrait, PortraitView, ReflectionItem, ReviewOutcome, ReviewPass, ReviewView, ReviewWhy, ScheduleAction,
+    ScheduleItem, ScheduleTrigger, SchedulesView, SelfView, SpecialistItem, SpecialistKind, Weekday,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::read_model::{ReadCache, activations};
+use nypi_core::review_log::{Outcome, PassLog, Why};
 use nypi_core::schedule::{self, ScheduleStore};
 use nypi_vault::vault::Vault;
 
@@ -93,7 +94,7 @@ pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainS
         memories: nypi_vault::episodic::MemoryStore::new(paths.memory()).load().len() as u32,
         portrait_traits: nypi_core::portrait::Portrait::new(paths.portrait()).load().len() as u32,
         reflections: reflection_files(paths).len() as u32,
-        dmn_today: nypi_core::dmn::PassLog::new(paths.dmn_passes()).today(now).0 as u32,
+        reviews_today: PassLog::new(paths.dmn_passes()).today(now).0 as u32,
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).list().len() as u32,
     }
 }
@@ -210,13 +211,34 @@ pub fn self_view(paths: &Paths, settings: &Settings) -> Result<SelfView, ReadErr
     })
 }
 
-/// `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: the switch,
-/// today's reviews of every kind (a count: no limit stands beside it, decision D146), and the
-/// passes with the traces they are in. A pass names the Principal's activation it was; an older
-/// one, or one run by hand where no Principal is, is found by the task it started or the review
-/// activation that began near it.
-pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> DmnView {
-    let log = nypi_core::dmn::PassLog::new(paths.dmn_passes());
+/// Why a review ran, on the wire: the pass log's reason, each to its own tag.
+fn why(why: Why) -> ReviewWhy {
+    match why {
+        Why::Quiet => ReviewWhy::Quiet,
+        Why::Periodic => ReviewWhy::Periodic,
+        Why::Manual => ReviewWhy::Manual,
+        Why::Idle => ReviewWhy::Idle,
+        Why::Interval => ReviewWhy::Interval,
+        Why::GoalReview => ReviewWhy::GoalReview,
+        Why::Autopilot => ReviewWhy::Autopilot,
+    }
+}
+
+/// What came of a review, on the wire.
+pub(crate) fn outcome(outcome: Outcome) -> ReviewOutcome {
+    match outcome {
+        Outcome::Nothing => ReviewOutcome::Nothing,
+        Outcome::Note => ReviewOutcome::Note,
+        Outcome::Failed => ReviewOutcome::Failed,
+    }
+}
+
+/// `/api/brain/review`: the Global Duty Review (decisions D145, D149) as its pass log tells it:
+/// the switch, today's reviews of every kind (a count: no limit stands beside it, decision D146),
+/// and the passes with the traces they are in. A pass names the Principal's activation it was; one
+/// older than that is found by the task it started or the review activation that began near it.
+pub fn review(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> ReviewView {
+    let log = PassLog::new(paths.dmn_passes());
     let mut passes = log.load();
     let midnight = now.with_timezone(&chrono::Local).date_naive();
     let is_today = |at: &str| {
@@ -246,9 +268,9 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
                     .min_by_key(|(created, _)| (created - at).abs())
                     .and_then(|(_, id)| roots.of_activation(id))
             });
-            DmnPass {
-                why: label(&pass.why),
-                outcome: label(&pass.outcome),
+            ReviewPass {
+                why: why(pass.why),
+                outcome: outcome(pass.outcome),
                 at: pass.at,
                 tokens: pass.tokens,
                 cost: pass.cost,
@@ -258,7 +280,7 @@ pub fn dmn(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<
             }
         })
         .collect();
-    DmnView { enabled: settings.global_review.enabled, used_today, cost_today, passes }
+    ReviewView { enabled: settings.global_review.enabled, used_today, cost_today, passes }
 }
 
 /// `/api/brain/assets`: the registry (secrets by handle only), the outbox, the specialists.
@@ -580,14 +602,14 @@ mod tests {
         assert_eq!(summary(&home.paths, &Settings::default(), home.now).assets, 1);
     }
 
-    /// Decision D145: every pass of the day counts against the one limit, whichever engine wrote
-    /// it, and each is linked to its trace: by the activation it names, else the task it
-    /// started, else the review activation that began near it.
+    /// Decision D145: every pass of the day is counted, whichever engine wrote it, and each is
+    /// linked to its trace: by the activation it names, else the task it started, else the review
+    /// activation that began near it.
     #[test]
     fn reviews_are_counted_for_the_day_and_link_their_trace() {
-        use nypi_core::dmn::{Outcome, Pass, PassKind, Why};
+        use nypi_core::review_log::{Pass, PassKind};
         let home = Home::new();
-        let log = nypi_core::dmn::PassLog::new(home.paths.dmn_passes());
+        let log = PassLog::new(home.paths.dmn_passes());
         let pass = |ago: i64, kind: PassKind, why: Why| Pass {
             at: home.ago(ago),
             kind,
@@ -614,23 +636,23 @@ mod tests {
             origin: "dmn",
             ..Default::default()
         });
-        let review = |why: &str| nypi_core::principal::Trigger::Idle { why: why.into(), digest: String::new() };
+        let trigger = |why: &str| nypi_core::principal::Trigger::Idle { why: why.into(), digest: String::new() };
         home.activation(
             "a-idle",
             &[
-                created(&home, 61, Priority::P2, "Goal review", review("goalReview")),
+                created(&home, 61, Priority::P2, "Goal review", trigger("goalReview")),
                 finished(&home, 55, "Nothing", 0.0),
             ],
         );
         home.activation(
             "a-late",
             &[
-                created(&home, 3000, Priority::P2, "Global review (hourly)", review("periodic")),
+                created(&home, 3000, Priority::P2, "Global Duty Review (hourly)", trigger("periodic")),
                 finished(&home, 31, "Nothing", 0.0),
             ],
         );
         let mut settings = Settings::default();
-        let view = dmn(&ReadCache::new(), &home.paths, &settings, home.now);
+        let view = review(&ReadCache::new(), &home.paths, &settings, home.now);
         assert!(view.enabled, "on unless the user turned it off");
         // Decision D146: the day's reviews are counted and set against no limit, so the wire
         // carries none.
@@ -645,24 +667,36 @@ mod tests {
         assert_eq!(view.used_today as usize, of_today, "{view:?}");
         assert!((view.cost_today - 0.01 * of_today as f64).abs() < 1e-9, "{view:?}");
         assert_eq!(view.passes.len(), 3);
-        let shown: Vec<(&str, &str, Option<&str>)> = view
-            .passes
-            .iter()
-            .map(|pass| (pass.why.as_str(), pass.outcome.as_str(), pass.trace_id.as_deref()))
-            .collect();
+        let shown: Vec<(ReviewWhy, ReviewOutcome, Option<&str>)> =
+            view.passes.iter().map(|pass| (pass.why, pass.outcome, pass.trace_id.as_deref())).collect();
         assert_eq!(
             shown,
             [
-                ("periodic", "note", Some("a-late")),
-                ("goalReview", "note", Some("a-idle")),
-                ("idle", "note", Some("t-dmn")),
+                (ReviewWhy::Periodic, ReviewOutcome::Note, Some("a-late")),
+                (ReviewWhy::GoalReview, ReviewOutcome::Note, Some("a-idle")),
+                (ReviewWhy::Idle, ReviewOutcome::Note, Some("t-dmn")),
             ]
         );
+        // The reason and the outcome go out as the pass log's own tags (decision D148): the page
+        // has the words for each.
+        assert_eq!(
+            (&wire["passes"][1]["why"], &wire["passes"][1]["outcome"]),
+            (&serde_json::json!("goalReview"), &serde_json::json!("note"))
+        );
+        let tags = |why: Why| (serde_json::to_value(why).unwrap(), serde_json::to_value(super::why(why)).unwrap());
+        for reason in
+            [Why::Quiet, Why::Periodic, Why::Manual, Why::Idle, Why::Interval, Why::GoalReview, Why::Autopilot]
+        {
+            let (kept, sent) = tags(reason);
+            assert_eq!(kept, sent, "a reason is sent by the tag the log keeps it under");
+        }
+        for came in [Outcome::Nothing, Outcome::Note, Outcome::Failed] {
+            assert_eq!(serde_json::to_value(came).unwrap(), serde_json::to_value(outcome(came)).unwrap());
+        }
         let brief = serde_json::to_value(summary(&home.paths, &settings, home.now)).unwrap();
-        assert_eq!(brief["dmnToday"], view.used_today);
-        assert!(brief.get("dmnBudget").is_none(), "{brief}");
+        assert_eq!(brief["reviewsToday"], view.used_today);
         settings.global_review.enabled = false;
-        assert!(!dmn(&ReadCache::new(), &home.paths, &settings, home.now).enabled);
+        assert!(!review(&ReadCache::new(), &home.paths, &settings, home.now).enabled);
     }
 
     #[test]

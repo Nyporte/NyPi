@@ -288,10 +288,10 @@ pub async fn deliver_at(
     taken(&mut link, &id).await.map(|()| true)
 }
 
-/// Ask the running daemon's Principal for a Global Duty Review now (decision D145), handing in
-/// `words` to follow its digest (none for `nypi dmn run`). False when no daemon listens, or its
-/// conversation has no chat in front: there is no Principal then, and whoever asks runs the
-/// review itself. An error when the hub did not take it (another review is under way).
+/// Ask the running hub's Principal for a Global Duty Review now (decision D145), handing in
+/// `words` to follow its opening line (none for `nypi review run`). False when no hub listens, or
+/// its conversation has no chat in front: there is no Principal then, and no review (decision
+/// D149). An error when the hub did not take it (another review is under way).
 pub async fn ask_review(paths: &Paths, words: &str, source: &Value, origin: &str) -> anyhow::Result<bool> {
     let Some(mut link) = Link::hub(paths, None, false).await? else { return Ok(false) };
     if link.hello.chat.is_none() {

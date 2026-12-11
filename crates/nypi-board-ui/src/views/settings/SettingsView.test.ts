@@ -133,9 +133,13 @@ describe("the Global Duty Review card", () => {
     expect(at("running", { reviewsToday: 0, lastAt: undefined, lastOutcome: undefined }).text).toBe("今日尚未复盘。");
     expect(at("running", { lastOutcome: "nothing" }).text).toContain("（无需处理）");
     expect(at("running", { lastOutcome: "failed" }).text).toContain("（未能完成）");
-    expect(at("off")).toEqual({ text: "已关闭：不会自动复盘。需要时运行 nypi dmn run，可手动复盘一次。", tone: "plain" });
+    expect(at("off")).toEqual({ text: "已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。", tone: "plain" });
     expect(at("noPrincipal").tone).toBe("warn");
     expect(at("noPrincipal").text).toContain("尚未设置 Chat 模型");
+    // Decision D149: a review is the Principal's alone, so no line offers one without it, and none
+    // names the command by its older word.
+    expect(at("noPrincipal").text).toContain("无法手动发起");
+    for (const standing of golden.ReviewStanding) expect(at(standing).text).not.toMatch(/nypi dmn|手动复盘一次/);
     // However many there were today, it is said as a count and nothing more (decision D146).
     expect(at("running", { reviewsToday: 144 })).toEqual({ text: "今日已复盘 144 次，上次 20 分钟前（已处理）。", tone: "plain" });
     // Every standing the wire may carry has a line of its own, and there are only these three.

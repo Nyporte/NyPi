@@ -1,10 +1,9 @@
 //! The four tiers of a campaign (decision D85): a goal in `goals.md` names its project folder
 //! in the vault (`vault: 10-projects/<slug>`), whose `plan.md` lays out the workstreams; a task
 //! and a schedule carry the goal they serve (`goal`), so a task for a goal sees its plan on every
-//! turn (`<project_plan>`); and a Global Duty Review reads the goals by two clocks, how near a
-//! goal's deadline is and how long it has been left, made here as the Principal's goal digest.
-
-use std::path::Path;
+//! turn (`<project_plan>`); and the Principal reads the goals on two clocks, how near a goal's
+//! deadline is and how long it has been left (`clocks`), which the radar of every activation
+//! shows, a Global Duty Review's among them.
 
 use chrono::{DateTime, NaiveDate, Utc};
 
@@ -14,12 +13,8 @@ use crate::ledger::Ledger;
 
 /// How much of `plan.md` a task is shown on every turn.
 pub const PLAN_SHOWN_BYTES: usize = 6 * 1024;
-/// The plan's section a digest reads its items from.
+/// The plan's section its items are read from.
 const WORKSTREAMS: &str = "## Workstreams";
-/// A deadline this near, or past, is urgent.
-const URGENT_DAYS: i64 = 14;
-/// Goals listed under the clock of neglect.
-const LEFT_LONGEST: usize = 3;
 
 /// A goal's plan, as it reads now.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,8 +121,6 @@ pub struct GoalClock {
     pub due_in_days: Option<i64>,
     /// Days since a task last served it, or since it was set when none has.
     pub idle_days: Option<i64>,
-    /// The newest task that served it.
-    pub last_task: Option<String>,
     pub project: Option<String>,
     /// Items of its plan marked `[!]`.
     pub blocked: Vec<String>,
@@ -168,7 +161,6 @@ pub fn clocks(paths: &Paths, now: DateTime<Utc>) -> Vec<GoalClock> {
             GoalClock {
                 due_in_days: date(&goal, "due").map(|due| (due - today).num_days()),
                 idle_days: last_day.map(|day| (today - day).num_days().max(0)),
-                last_task: last.map(|task| task.id.0.clone()),
                 blocked: items.iter().filter(|item| item.mark == Mark::Blocked).map(|item| item.text.clone()).collect(),
                 next_item,
                 project,
@@ -181,79 +173,6 @@ pub fn clocks(paths: &Paths, now: DateTime<Utc>) -> Vec<GoalClock> {
 
 fn date(goal: &Goal, key: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(goal.attribute(key)?.trim(), "%Y-%m-%d").ok()
-}
-
-/// The goals as a Global Duty Review reads them, by two clocks (the Principal's `P2`
-/// activations): goals whose deadline is near or past and what blocks them (the user is told,
-/// through chat), the goals left longest with the next item of their plan (one is advanced with a
-/// task), and the inbox waiting to be filed.
-pub fn goal_digest(paths: &Paths, now: DateTime<Utc>) -> String {
-    let clocks = clocks(paths, now);
-    let mut sections = Vec::new();
-    let mut urgent: Vec<&GoalClock> =
-        clocks.iter().filter(|clock| clock.due_in_days.is_some_and(|days| days <= URGENT_DAYS)).collect();
-    urgent.sort_by_key(|clock| clock.due_in_days);
-    if !urgent.is_empty() {
-        let lines: Vec<String> = urgent
-            .iter()
-            .map(|clock| {
-                let days = clock.due_in_days.unwrap_or_default();
-                let when = match days {
-                    d if d < 0 => format!("{} days overdue", -d),
-                    0 => "due today".to_string(),
-                    d => format!("due in {d} days"),
-                };
-                let blocked = if clock.blocked.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; blocked: {} (nudge the user through stimulate_chat if only they can unblock it)",
-                        clock.blocked.join("; ")
-                    )
-                };
-                format!("- {} {}: {when}{blocked}", clock.id, clock.text)
-            })
-            .collect();
-        sections.push(format!("## Deadlines (the urgent clock)\n{}", lines.join("\n")));
-    }
-    let mut neglected: Vec<&GoalClock> = clocks.iter().filter(|clock| clock.idle_days.is_some()).collect();
-    neglected.sort_by_key(|clock| std::cmp::Reverse(clock.idle_days));
-    if !neglected.is_empty() {
-        let lines: Vec<String> = neglected
-            .iter()
-            .take(LEFT_LONGEST)
-            .map(|clock| {
-                let last = clock.last_task.as_ref().map(|task| format!(", last task {task}")).unwrap_or_default();
-                let next = match (&clock.next_item, &clock.project) {
-                    (Some(item), _) => format!("; next in its plan: {item}"),
-                    (None, Some(project)) => format!("; its plan ({project}/plan.md) has no open item"),
-                    (None, None) => "; no project folder yet (a plan in 10-projects/ would give it steps)".into(),
-                };
-                format!("- {} {}: left {} days{last}{next}", clock.id, clock.text, clock.idle_days.unwrap_or_default())
-            })
-            .collect();
-        sections.push(format!(
-            "## Left longest (the clock of neglect)\nAdvance one unblocked item with start_task (give its `goal`), so no \
-             goal starves:\n{}",
-            lines.join("\n")
-        ));
-    }
-    let inbox = waiting_in(&paths.vault().join(nypi_vault::vault::INBOX));
-    if inbox > 0 {
-        sections.push(format!("## Inbox\n{inbox} note(s) in {}/ wait to be read and filed.", nypi_vault::vault::INBOX));
-    }
-    if sections.is_empty() {
-        "No open goal has a deadline or a history yet, and the inbox is empty.".to_string()
-    } else {
-        sections.join("\n\n")
-    }
-}
-
-/// Notes in a folder, not counting hidden files.
-fn waiting_in(folder: &Path) -> usize {
-    std::fs::read_dir(folder)
-        .map(|entries| entries.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).count())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

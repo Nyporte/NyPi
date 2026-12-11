@@ -23,6 +23,9 @@ describe("legacyRedirect", () => {
     ["/activity", "", "/traces?tab=raw"],
     ["/activity", "?kind=alert", "/traces?tab=raw&kind=alert"],
     ["/activity", "?kind=task&q=a%26b%20c&hours=168", "/traces?tab=raw&kind=task&eq=a%26b+c&ehours=168"],
+    // The Global Duty Review's tab, by the id it had before decision D149.
+    ["/brain", "?tab=dmn", "/brain?tab=review"],
+    ["/brain/", "?tab=dmn", "/brain?tab=review"],
   ])("%s%s → %s", (path, search, to) => {
     expect(legacyRedirect(path, search)).toBe(to);
   });
@@ -30,11 +33,14 @@ describe("legacyRedirect", () => {
     expect(legacyRedirect("/chat", "?token=secret&turn=c-1")).toBe("/?turn=c-1");
     expect(legacyRedirect("/chat", "?token=secret")).toBe("/");
     expect(legacyRedirect("/activity", "?token=secret&kind=task")).toBe("/traces?tab=raw&kind=task");
+    expect(legacyRedirect("/brain", "?token=secret&tab=dmn")).toBe("/brain?tab=review");
   });
   it("leaves current addresses alone", () => {
     for (const p of ["/", "/traces", "/trace/t-1", "/work", "/task/x", "/activation/a-1", "/brain", "/health", "/settings"]) {
       expect(legacyRedirect(p, "")).toBeNull();
     }
+    for (const tab of ["review", "vault", "memory", "assets"]) expect(legacyRedirect("/brain", `?tab=${tab}`)).toBeNull();
+    expect(legacyRedirect("/brain", "?tab=vault&path=dmn")).toBeNull();
   });
 });
 

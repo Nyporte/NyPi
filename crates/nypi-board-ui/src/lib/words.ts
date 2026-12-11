@@ -19,6 +19,8 @@ import type {
   NodeState,
   OutboxStatus,
   Plane,
+  ReviewOutcome,
+  ReviewWhy,
   RunEnd,
   RunnerProblem,
   ScheduleAction,
@@ -124,6 +126,21 @@ export const TURN_TITLE: Record<TurnOrigin, string> = {
   other: "Lucia 如何回答",
 };
 
+/** Why a Global Duty Review ran. The last four are the reasons of the engines it replaced
+ * (decision D145), which the pass log still holds. */
+export const REVIEW_WHY: Record<ReviewWhy, string> = {
+  quiet: "没有任务运行时",
+  periodic: "任务运行期间的定时复盘",
+  manual: "手动发起",
+  idle: "空闲巡视（旧）",
+  interval: "定时巡视（旧）",
+  goalReview: "目标巡检（旧）",
+  autopilot: "Autopilot（旧）",
+};
+
+/** What came of a review. */
+export const REVIEW_OUTCOME: Record<ReviewOutcome, string> = { nothing: "无需处理", note: "已处理", failed: "未能完成" };
+
 /** What began a trace: in a word for a row of the list, and as a phrase for the trace's head. */
 export const TRACE_ORIGIN: Record<TraceOrigin, string> = { user: "你", schedule: SCHEDULE, webhook: "Webhook", dmn: REVIEW, direct: "直接启动" };
 export const TRACE_BEGUN: Record<TraceOrigin, string> = {
@@ -153,7 +170,8 @@ export const SPAN_KIND: Record<SpanKind, string> = {
 /** What came of an approval question. */
 export const APPROVAL_DECISION: Record<ApprovalDecision, string> = { approved: "已允许", denied: "已拒绝", waiting: "等待答复" };
 
-/** What an item of a Briefing Pack is. */
+/** What an item of a Briefing Pack is. `inbox` is the Vault's own folder (收件箱 in the Vault's
+ * tree), never what waits on the user; `digest` is in packs made before decision D149. */
 export const BRIEFING_KIND: Record<BriefingKind, string> = {
   plan: "计划",
   entity: "笔记",
@@ -163,9 +181,11 @@ export const BRIEFING_KIND: Record<BriefingKind, string> = {
   findings: "发现",
   conversation: "对话",
   material: "材料",
-  digest: "现状",
-  inbox: "待你处理",
+  tasks: "近期任务",
+  inbox: "收件箱",
+  upkeep: "Vault 整理",
   reviews: "近期复盘",
+  digest: "目标现状",
   other: "其他",
 };
 
@@ -264,7 +284,6 @@ export const SLOT: Record<ModelSlot, { title: string; about: string }> = {
   work: { title: "Worker", about: "执行任务：读写文件、运行命令。" },
   reflection: { title: "反思", about: "任务结束后回顾它，写下值得记住的经验。" },
   portrait: { title: "Portrait", about: "维护一份关于你偏好的简短画像。" },
-  idle: { title: "手动复盘", about: `没有 Chat 模型时，你手动发起的${REVIEW}用它；有 Chat 模型时，复盘由 Principal 执行。` },
   observer: { title: "任务观察", about: "从旁观察长时间运行的任务，出问题时引导它。" },
   guardian: { title: `${APPROVAL}审核员`, about: `先审核 Worker 和编码 Agent 的${APPROVAL}请求：明显安全的直接放行，有风险或不明确的交给你。` },
 };

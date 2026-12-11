@@ -115,7 +115,7 @@ never edit that tree.
   a goal carries it (`goal` on `TaskBrief` and `start_task`, `goal_id` in the ledger, `goal` on a schedule), with
   the activation that started it. A Global Duty Review, fired schedules, and webhook material reach the
   Principal as activations when chat is in front; nothing posts a note to the user beside chat.
-- One thing starts work nobody asked for (decisions D145, D146): the Global Duty Review
+- One thing starts work nobody asked for (decisions D145, D146, D149): the Global Duty Review
   (`nypi-core/src/global_review.rs`), the Principal's `P2` activation in which Lucia goes down her five duties (the
   tasks at work, what she promised, the goals, deeper work that serves them, quiet). The Principal's runner alone
   starts it, by two clocks, each in its own state of the pool (every ten minutes while no task runs; an hour after the
@@ -124,14 +124,30 @@ never edit that tree.
   or a job), a setting beside the switch (the clocks are constants in code), or anything else that holds a review
   back: no limit on a day's reviews or tokens, no budget of its own, and no rest after a review that did nothing. The
   clocks are never told what a review came to, and the day's count is shown as a record only. The clocks are given
-  every instant they use: tests inject them and nothing sleeps. A review asked for by hand (`nypi dmn run`, `nypi
+  every instant they use: tests inject them and nothing sleeps. A review asked for by hand (`nypi review run`, `nypi
   goals review`) is the same activation (`principal::handed`), there is one at a time, and a hub being moved starts
   none. One Principal of a home runs the clocks: it holds the round lock `run/review.lock` for its life, and another
   process's Principal (a terminal's own session beside the hub) starts none. Every review is a line in
   `dmn/passes.jsonl`, whose older kinds and reasons must keep reading, and `nypi eval` keeps reviews off in its
   isolated settings.
+- A Global Duty Review is one thing, put together once (decision D149). It is the Principal's alone: never run one
+  as a worker's task, in a command's own process, or on a model slot of its own. Asked for by hand with no Principal
+  to ask, the command says that a review runs on the Principal and what would give one, a chat model first
+  (`review::no_principal` in `nypi-cli`); it never falls back. Its opening is made as the review starts, each thing
+  once: the radar is every activation's and says the goals, the tasks at work, and the near schedules; the review's
+  own material (the tasks not at work, the commitments in memory, the vault's inbox and upkeep, the reviews before)
+  is the briefing pack's `Idle` arm alone (`briefing.rs`), as typed items (`BriefingKind`) the board's Briefing view
+  draws; `principal-idle` holds the duties and no state. Never build a review's state where it is asked for, say in
+  the pack or the message what the radar says, or read a text's prose to tell what it holds. `Trigger::Idle.digest`
+  is the words handed in with a review asked for by hand and nothing else (an older story's state still reads). The
+  vault's upkeep (`review_log::consolidate`) runs in `Runner::upkeep`, when a review starts, never for one let go or
+  still waiting. Its name is the Global Duty Review, 全局履职复盘 on the page, `nypi review` on the command line,
+  with the pass log and the upkeep in `nypi-core/src/review_log.rs`. `dmn` stays only where it is stored or already
+  typed (`dmn/passes.jsonl`, the origin and source `dmn`, the command's hidden alias and `protocol::OLDER_NAMES`,
+  `?tab=dmn` led to `?tab=review`), and a settings file that names `globalReview.model` or `dmn.model` loads, with
+  the key ignored and left in the file.
 - What a review does, and what of a worker's trouble reaches the user, is said in the prompts and held by
-  `prompt_book`'s tests (decision D146; `principal.md`, `principal-idle`, `idle`, `goal-review`, `worker-rules`, the
+  `prompt_book`'s tests (decision D146; `principal.md`, `principal-idle`, `goal-review`, `worker-rules`, the
   `principal-review-*` prompts). A review never ends because a list ran out: when the listed `[ ]` items are done or
   wait on the user it goes on to deeper work for the user's goals, and `NOTHING` is only for the rare case where the
   running tasks are already the best use of every slot. A worker reports `Blocked` only for what the user alone can

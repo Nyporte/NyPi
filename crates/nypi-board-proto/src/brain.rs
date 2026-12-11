@@ -15,8 +15,8 @@ pub struct BrainSummary {
     pub memories: u32,
     pub portrait_traits: u32,
     pub reflections: u32,
-    /// Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`).
-    pub dmn_today: u32,
+    /// Global Duty Reviews since local midnight.
+    pub reviews_today: u32,
     pub assets: u32,
 }
 
@@ -107,39 +107,67 @@ pub struct ReflectionItem {
     pub proposals: Vec<String>,
 }
 
-/// `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: whether it
-/// is on, today's reviews (a count, set against no limit: decision D146), and the passes, newest
-/// first. The address and these names are the log's (`dmn/passes.jsonl`), which holds the older
-/// engines' passes too.
+/// `/api/brain/review`: the Global Duty Review (decisions D145, D149) as its pass log tells it:
+/// whether it is on, today's reviews (a count, set against no limit: decision D146), and the
+/// passes, newest first. The log (`dmn/passes.jsonl`) holds the older engines' passes too.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct DmnView {
+pub struct ReviewView {
     /// `globalReview.enabled`.
     pub enabled: bool,
     /// Passes since local midnight, of every kind and those asked for by hand among them.
     pub used_today: u32,
     pub cost_today: f64,
-    pub passes: Vec<DmnPass>,
+    pub passes: Vec<ReviewPass>,
 }
 
+/// One review of the pass log.
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DmnPass {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewPass {
     pub at: String,
-    /// `quiet` (ten minutes on, while nothing ran), `periodic` (the hourly look while tasks
-    /// ran), `manual` (asked for), or what an older line says: `idle`, `interval`, `goalReview`,
-    /// `autopilot`.
-    pub why: String,
-    /// `nothing`, `note` (it acted), or `failed`.
-    pub outcome: String,
+    pub why: ReviewWhy,
+    pub outcome: ReviewOutcome,
     pub tokens: u64,
     pub cost: f64,
     pub task: Option<String>,
     pub note: Option<String>,
     /// The trace it belongs to, when one can be found.
     pub trace_id: Option<String>,
+}
+
+/// Why a review ran (`nypi_core::review_log::Why`). The first three are what a review is started
+/// for now; the rest are the reasons of the engines it replaced (decision D145), which the pass
+/// log still holds.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewWhy {
+    /// No task had run for ten minutes.
+    Quiet,
+    /// An hour had passed since the last review while tasks ran.
+    Periodic,
+    /// The user asked for one.
+    Manual,
+    Idle,
+    Interval,
+    GoalReview,
+    Autopilot,
+}
+
+/// What came of a review (`nypi_core::review_log::Outcome`).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewOutcome {
+    /// It looked and did nothing.
+    Nothing,
+    /// It acted: started or steered a task, changed a store, or had chat tell the user.
+    Note,
+    /// It failed before it was through.
+    Failed,
 }
 
 /// `/api/brain/assets`: Assets, the Outbox, and the Specialists.

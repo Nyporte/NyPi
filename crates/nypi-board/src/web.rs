@@ -635,9 +635,10 @@ async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
         "self" => {
             answer(board, read_through(board, |_, paths, settings| super::brain::self_view(paths, settings)).await)
         }
-        "dmn" => answer(
+        "review" => answer(
             board,
-            read_through(board, move |reads, paths, settings| Ok(super::brain::dmn(reads, paths, settings, now))).await,
+            read_through(board, move |reads, paths, settings| Ok(super::brain::review(reads, paths, settings, now)))
+                .await,
         ),
         "assets" => answer(board, read_planes(board, |paths| Ok(super::brain::assets(paths))).await),
         _ => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" })),

@@ -1,17 +1,21 @@
-// The Global Duty Review (decision D145) as its pass log tells it: how many reviews today and what
-// they cost (a count, with no limit beside it: decision D146), and each review with why it ran, what
-// came of it, and the trace it is in. The file, the tab's id, and the address keep the log's older
-// name (`dmn`).
+// The Global Duty Review (decisions D145, D149) as its pass log tells it: how many reviews today
+// and what they cost (a count, with no limit beside it: decision D146), and each review with why it
+// ran, what came of it, and the trace it is in.
+import clsx from "clsx";
 import { ArrowUpRight, Moon } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { DmnView } from "@/api/types";
+import type { ReviewOutcome, ReviewView } from "@/api/types";
 import { cost, stamp, tokens } from "@/lib/format";
-import { outcomeLabel, outcomeTag, whyLabel } from "@/lib/review";
 import { useApi } from "@/lib/useApi";
+import { REVIEW, REVIEW_OUTCOME, REVIEW_WHY } from "@/lib/words";
 import { Empty, ErrorNote, Skeleton } from "@/components/ui";
 
-export function Dmn() {
-  const { data, error, reload } = useApi<DmnView>("/api/brain/dmn", 60_000);
+/** How an outcome is drawn: one that failed stands out, one that did nothing does not. Its word
+ * is `REVIEW_OUTCOME` (lib/words.ts), keyed the same way. */
+export const OUTCOME_TONE: Record<ReviewOutcome, string> = { nothing: "", note: "tag-accent", failed: "tag-err" };
+
+export function Review() {
+  const { data, error, reload } = useApi<ReviewView>("/api/brain/review", 60_000);
   if (!data) return error ? <ErrorNote error={error} onRetry={reload} /> : <Skeleton lines={8} />;
   return (
     <div className="max-w-[860px] space-y-8">
@@ -19,7 +23,7 @@ export function Dmn() {
       <section className="rounded-lg border bg-raised p-5 shadow-soft">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="label">今日履职复盘</p>
+            <p className="label">今日{REVIEW}</p>
             <p className="figure mt-1">
               {data.usedToday}
               <span className="text-2xl text-ink-3"> 次</span>
@@ -40,7 +44,7 @@ export function Dmn() {
       </section>
       {data.passes.length === 0 ? (
         <Empty icon={<Moon />} title="还没有复盘记录">
-          {data.enabled ? "没有任务运行一段时间后会进行第一次。" : "履职复盘已在设置中关闭。"}
+          {data.enabled ? "没有任务运行一段时间后会进行第一次。" : `${REVIEW}已在设置中关闭。`}
         </Empty>
       ) : (
         <ol className="relative space-y-3">
@@ -48,13 +52,13 @@ export function Dmn() {
             <li key={i} className="rounded-lg border bg-raised px-5 py-4 shadow-soft">
               <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-3">
                 <span className="num">{stamp(p.at)}</span>
-                <span className={outcomeTag(p.outcome)}>{outcomeLabel(p.outcome)}</span>
+                <span className={clsx("tag", OUTCOME_TONE[p.outcome])}>{REVIEW_OUTCOME[p.outcome]}</span>
                 <span className="flex-1" />
                 <span className="num">
                   {tokens(p.tokens)} tokens · {cost(p.cost)}
                 </span>
               </div>
-              <p className="mt-1.5 text-sm text-ink">{whyLabel(p.why)}</p>
+              <p className="mt-1.5 text-sm text-ink">{REVIEW_WHY[p.why]}</p>
               {p.note && <p className="mt-1 text-sm text-ink-2">{p.note}</p>}
               <div className="mt-2 flex gap-3 text-xs">
                 {p.task && (

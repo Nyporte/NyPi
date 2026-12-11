@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::brain::ReviewOutcome;
+
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,10 +43,10 @@ pub struct GlobalReviewSetting {
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_at: Option<String>,
-    /// What came of it: `nothing`, `note`, or `failed`.
+    /// What came of it.
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_outcome: Option<String>,
+    pub last_outcome: Option<ReviewOutcome>,
 }
 
 /// Whether reviews start by themselves as the settings are.
@@ -162,8 +164,6 @@ pub enum ModelSlot {
     Reflection,
     /// The portrait of the user's preferences.
     Portrait,
-    /// A Global Duty Review run by hand where no Principal is.
-    Idle,
     /// The observer of a long run.
     Observer,
     /// The approval reviewer.

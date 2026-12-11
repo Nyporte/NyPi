@@ -576,7 +576,7 @@ mod project_settings_tests {
         hostile["goals"]["reviewEveryHours"] = json!(0.01);
         let (_home, work, paths) = folder(json!({ "globalReview": { "enabled": false } }), hostile, true);
         let settings = Settings::load(&paths, work.path()).unwrap();
-        assert_eq!(settings.global_review, crate::global_review::GlobalReviewSettings { enabled: false, model: None });
+        assert_eq!(settings.global_review, crate::global_review::GlobalReviewSettings { enabled: false });
         for key in ["globalReview", "dmn", "goals", "autopilot"] {
             assert!(settings.ignored_project.contains(&key.to_string()), "{:?}", settings.ignored_project);
         }
@@ -613,7 +613,9 @@ mod project_settings_tests {
     /// A settings file written before decision D145 still reads, whatever it said of the three
     /// older engines, and says what it meant: the one switch is taken at its word; without it,
     /// an old engine that was on means on, one switched off in so many words with none on means
-    /// off, and a file that says nothing (or `null`) is on. `dmn.model` is `globalReview.model`.
+    /// off, and a file that says nothing (or `null`) is on. The model of a review by hand
+    /// (`dmn.model`, then `globalReview.model`) is no setting since decision D149: a file that
+    /// names one, in either place, loads as before and the key stays in it, unread.
     #[test]
     fn older_settings_files_still_read_and_say_what_they_meant() {
         let every_old_key = json!({
@@ -628,51 +630,53 @@ mod project_settings_tests {
             }
         });
         let cases = [
-            (json!({}), true, None),
-            (json!({ "dmn": null, "autopilot": null, "goals": null }), true, None),
-            (json!({ "globalReview": null }), true, None),
-            (json!({ "globalReview": { "enabled": null } }), true, None),
-            (json!({ "globalReview": {} }), true, None),
-            (every_old_key, true, Some("faux/idle")),
-            (json!({ "dmn": { "enabled": true } }), true, None),
-            (json!({ "autopilot": { "enabled": true } }), true, None),
-            (json!({ "goals": { "reviewEveryHours": 6.0 } }), true, None),
+            (json!({}), true),
+            (json!({ "dmn": null, "autopilot": null, "goals": null }), true),
+            (json!({ "globalReview": null }), true),
+            (json!({ "globalReview": { "enabled": null } }), true),
+            (json!({ "globalReview": {} }), true),
+            (every_old_key, true),
+            (json!({ "dmn": { "enabled": true } }), true),
+            (json!({ "autopilot": { "enabled": true } }), true),
+            (json!({ "goals": { "reviewEveryHours": 6.0 } }), true),
             // Knobs alone say nothing of on or off.
-            (json!({ "dmn": { "idleMinutes": 5 }, "goals": { "maxReviewsPerDay": 2 } }), true, None),
-            (json!({ "goals": { "reviewEveryHours": 0 } }), true, None),
+            (json!({ "dmn": { "idleMinutes": 5 }, "goals": { "maxReviewsPerDay": 2 } }), true),
+            (json!({ "goals": { "reviewEveryHours": 0 } }), true),
             // Switched off in so many words, and nothing on: the user turned background work down.
-            (json!({ "dmn": { "enabled": false } }), false, None),
-            (json!({ "autopilot": { "enabled": false } }), false, None),
+            (json!({ "dmn": { "enabled": false } }), false),
+            (json!({ "autopilot": { "enabled": false } }), false),
             (
                 json!({ "dmn": { "enabled": false }, "autopilot": { "enabled": false }, "goals": { "reviewEveryHours": 0 } }),
                 false,
-                None,
             ),
             // One of them on is on.
-            (json!({ "dmn": { "enabled": false }, "autopilot": { "enabled": true } }), true, None),
-            (json!({ "dmn": { "enabled": true }, "autopilot": { "enabled": false } }), true, None),
-            (json!({ "dmn": { "enabled": false }, "goals": { "reviewEveryHours": 4 } }), true, None),
+            (json!({ "dmn": { "enabled": false }, "autopilot": { "enabled": true } }), true),
+            (json!({ "dmn": { "enabled": true }, "autopilot": { "enabled": false } }), true),
+            (json!({ "dmn": { "enabled": false }, "goals": { "reviewEveryHours": 4 } }), true),
             // The one switch is taken at its word, whatever the old sections say.
-            (json!({ "dmn": { "enabled": false }, "globalReview": { "enabled": true } }), true, None),
+            (json!({ "dmn": { "enabled": false }, "globalReview": { "enabled": true } }), true),
             (
                 json!({ "dmn": { "enabled": true }, "autopilot": { "enabled": true }, "globalReview": { "enabled": false } }),
                 false,
-                None,
             ),
-            // The model of a review by hand: the new key first, and one cleared stays cleared.
-            (json!({ "dmn": { "model": "a/old" } }), true, Some("a/old")),
-            (json!({ "dmn": { "model": "a/old" }, "globalReview": { "model": "b/new" } }), true, Some("b/new")),
-            (json!({ "dmn": { "model": "a/old" }, "globalReview": { "model": null } }), true, None),
+            // The model of a review by hand, under either name, of any shape: read past.
+            (json!({ "dmn": { "model": "a/old" } }), true),
+            (json!({ "dmn": { "model": "a/old" }, "globalReview": { "model": "b/new" } }), true),
+            (json!({ "globalReview": { "enabled": false, "model": "b/new" } }), false),
+            (json!({ "globalReview": { "model": null } }), true),
+            (json!({ "globalReview": { "model": 5 } }), true),
             // What was never a section says nothing either.
-            (json!({ "dmn": 5, "autopilot": "yes", "goals": [] }), true, None),
+            (json!({ "dmn": 5, "autopilot": "yes", "goals": [] }), true),
         ];
-        for (file, enabled, model) in cases {
+        for (file, enabled) in cases {
             let home = tempfile::tempdir().unwrap();
             let paths = Paths { home: home.path().to_path_buf() };
             std::fs::write(paths.settings(), file.to_string()).unwrap();
             let settings = Settings::load(&paths, &paths.home).unwrap_or_else(|error| panic!("{file}: {error:#}"));
             assert_eq!(settings.global_review.enabled, enabled, "{file}");
-            assert_eq!(settings.global_review.model.as_deref(), model, "{file}");
+            // Loading rewrites nothing: the user's file keeps every key it had.
+            let kept: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
+            assert_eq!(kept, file);
         }
     }
 

@@ -658,8 +658,7 @@ the conversation's pump (§4.8).
   answer when it answers alone, otherwise what the user is told after the work is reviewed. `--no-wait` returns once
   the message is taken.
 - **JSON**: `nypi --json` runs one prompt in a runtime of this process and writes every `RuntimeEvent` as a line
-  (`run_once.rs`, which the commands run by name also use: `nypi tasks resume`, `nypi specialists run`, and a Global
-  Duty Review by hand where no Principal is, `nypi dmn run` and `nypi goals review`; §4.2.6).
+  (`run_once.rs`, which the commands run by name also use: `nypi tasks resume` and `nypi specialists run`).
 - **RPC**: `nypi rpc` (or `--mode rpc`) reads JSONL commands on stdin and writes responses and events on stdout
   (`nypi-hub/src/rpc.rs`, the stdio of the hub's protocol shell), following Pi's RPC mode command for command (prompting with `streamingBehavior`, steering,
   queues, models and thinking levels, compaction, retries, session stats and switching, the session tree, the user's
@@ -1132,8 +1131,9 @@ way; everything below holds for both.
      the notes one `[[link]]` away named, up to four memories (none sensitive), and up to four assets with their
      `cred://` handles. For a review: the plans of the goals its tasks served, each task's `findings.md`, and the last
      three chat turns. For material or a schedule's prompt: the material fenced and the plans and notes it matches.
-     For a Global Duty Review: the goals' two-clock digest, the inbox's notes, and what the reviews before it came
-     to. Logged as the story's `briefed` event.
+     For a Global Duty Review: the review's own material, each thing once and nothing the radar already holds
+     (§4.2.6): the tasks not at work now, the commitments in memory, the vault's inbox and its upkeep, and what the
+     reviews before it came to. Logged as the story's `briefed` event.
   4. *The activation's own transcript*, with `<resumption_delta>` after a suspension.
 - **Dispositions** (decision D87). An activation records what it did about what woke it: a task started, steered,
   sent back, or cancelled; a store changed (any store call but the reading ones, `introspect::reads_only`); chat told;
@@ -1409,12 +1409,13 @@ user's messages.
 
 #### 4.2.6 The Global Duty Review
 
-A Global Duty Review (decisions D145, D146; `global_review.rs`, `dmn.rs`) is the Principal's `P2` activation in which
-Lucia goes down her duties as the user's chief of staff and acts on what she finds. It is the one thing that wakes
-the Principal for work nobody asked for just now: there are no idle passes, timed goal reviews, or Autopilot beside
-it, and one switch, `globalReview.enabled`, on unless the user turned it off.
+A Global Duty Review (decisions D145, D146, D149; `global_review.rs`, `review_log.rs`) is the Principal's `P2`
+activation in which Lucia goes down her duties as the user's chief of staff and acts on what she finds. It is the one
+thing that wakes the Principal for work nobody asked for just now: there are no idle passes, timed goal reviews, or
+Autopilot beside it, and one switch, `globalReview.enabled`, on unless the user turned it off. It is the Principal's
+alone: nothing else runs one, so with no chat model there is none (§4.2.7).
 
-- **Five duties, in this order** (`principal.md`'s rule 8, `principal-idle`, `idle`). The user never stops having
+- **Five duties, in this order** (`principal.md`'s rule 8, `principal-idle`). The user never stops having
   goals to move, so a review never ends because a list ran out: what is not in order is acted on, and where a duty is
   in order the review goes on to the next and does more there (principles B1, B4, B6). (1) The tasks at work
   (`task_status`; one that hangs on a command is steered with `interrupt_current_tool`, one off course steered back
@@ -1461,36 +1462,49 @@ it, and one switch, `globalReview.enabled`, on unless the user turned it off.
   The setting is the user's own (`USER_ONLY_SETTINGS`): a project's file turns reviews neither on nor off. An older
   file still reads (`config::fold_review`): `globalReview.enabled` stands where it is written; else an older engine
   that was on (`dmn.enabled`, `autopilot.enabled`, `goals.reviewEveryHours` above 0) means on; else an older engine
-  explicitly off means off; else on. `dmn.model` is read as `globalReview.model`.
-- **What a review opens with** (`dmn::review_digest`). The vault's upkeep is done first (decision D81,
-  `dmn::consolidate`): a workspace under `10-workspaces/` moves to `90-archive/YYYY-MM/` once every ledger task that
-  names it has been settled for `vault.archiveAfterDays` (7); one whose task is open or waits on the user, and one no
-  task names, stay. Then come the goals on their two clocks (§4.6) and the state digest (time, goals, recent tasks,
-  schedules, commitments, the last note, the inbox to file, memories to distil into `30-entities/` pages, recurring
-  lessons to draft as `20-playbooks/` notes with `status: draft`).
+  explicitly off means off; else on. A model an older file names for a review by hand (`dmn.model`,
+  `globalReview.model`) still parses, runs nothing, and stays in the file.
+- **What a review opens with** (decision D149). Each thing is said once, and all of it is put together when the
+  review starts, never when it is asked for. The radar is every activation's (§4.2.3): the goals on their two clocks
+  (§4.6), the tasks at work, the schedules of the next 48 hours, and the recent decisions. The review's own material
+  is its briefing pack, made in one place (`briefing::pack`'s `Idle` arm) as items the board's Briefing view draws:
+  the tasks not at work now with how each stands (`tasks`), the commitments, events, and decisions in memory
+  (`memory`, a sensitive one left out), the notes in the vault's inbox (`inbox`), what keeping the vault in order
+  leaves to the review (`upkeep`: the `idle-notes` prompt on filing, distilling memories into `30-entities/` pages,
+  and drafting recurring lessons as `20-playbooks/` notes with `status: draft`; what was just put away; the lessons
+  of recent reflections), and the reviews before it (`reviews`: the time, the day's count, what the last one came
+  to, and the last thing a review had the user told, so it is not said again). The trigger's message is
+  `principal-idle`: one line saying why the review runs, the words handed in for one asked for by hand (`{{digest}}`,
+  nothing for one the clocks started), and the duties. It holds no state.
+- **The vault's upkeep is done as a review starts** (decisions D81, D149; `Runner::upkeep`,
+  `review_log::consolidate`): a workspace under `10-workspaces/` moves to `90-archive/YYYY-MM/` once every ledger
+  task that names it has been settled for `vault.archiveAfterDays` (7); one whose task is open or waits on the user,
+  and one no task names, stay. A review that was asked for and let go, or still waits its turn, moves nothing, and
+  one back from suspension does not do it again.
 - **What it leaves**: one line in `~/.nypi/dmn/passes.jsonl` (`PassKind::GlobalReview`; why it ran, `quiet`,
   `periodic`, or `manual`; what came of it, `nothing`, `note` when it started or steered a task, changed a store, or
   had chat tell the user, or `failed`; its tokens and cost; the activation it was), beside its activation's story
   and its decision. Lines the three older engines wrote still read, with their tokens and cost, and are counted in
   the day's totals. Nothing is posted from a review: what the user should hear, the Principal has chat say.
-- **By hand.** `nypi dmn run` asks for a review now, and `nypi goals review` for one that takes the goals first (the
-  `goal-review` prompt follows the digest). With chat in front the command hands it to the hub's Principal
-  (`link::ask_review`): which prompt that is not the user's words is the Principal's, and the trigger it wakes with,
-  are the Principal's own policy (`principal::handed`, decision D128), and a review asked for is the same `P2`
-  activation, why `manual`; the hub's shell only hands the prompt over, parsed whole (`Sourced`), and refuses a
-  second one while one runs or waits. Where no Principal is (no hub, no chat model, or `--standalone`) the review
-  runs in the command's own process as a task on `globalReview.model` (`idle`, with the digest), is recorded the
-  same way, and its two-to-four-line note, when it has one, goes out through the notification channels. `nypi dmn`
-  shows the switch, the clocks, today's count of reviews and tokens, and the last passes. Without chat in front
-  nothing starts a review by itself: the clocks are the Principal's (§4.2.7).
+- **By hand.** `nypi review run` asks for a review now, and `nypi goals review` for one that takes the goals first
+  (the `goal-review` prompt is the words handed in, right under the review's opening line). The command hands it to
+  the hub's Principal (`link::ask_review`): which prompt that is not the user's words is the Principal's, and the
+  trigger it wakes with, are the Principal's own policy (`principal::handed`, decision D128), and a review asked for
+  is the same `P2` activation, why `manual`; the hub's shell only hands the prompt over, parsed whole (`Sourced`),
+  and refuses a second one while one runs or waits. Where no Principal is to ask (no chat model, no hub running, a
+  hub with no chat in front, or `--standalone`) no review runs: the command says that a Global Duty Review runs on
+  the Principal and what would give one, a chat model first (`review::no_principal`, decision D149). `nypi review`
+  shows the switch, the clocks, today's count of reviews and tokens, and the last passes. `nypi dmn`, the command's
+  name before D149, still reaches both (a hidden alias, and `protocol::OLDER_NAMES` where the hub judges a carried
+  command by its first word); the origin `dmn` in the hub's protocol, the ledger, and the traces is as it was.
 
 #### 4.2.7 Without a chat model
 
 Without `chat.model` (or with `--no-chat`), one agent does everything: the conversation's thread runs the protocol
 shell with the worker alone behind it (`shell/worker_only.rs`), messages go straight to it, schedules run as tasks, and
-delegation, approvals, notices, and the ledger work as described here. A job is always this way. No Global Duty
-Review starts by itself (its clocks are the Principal's), and one handed to such a hub is refused rather than run as
-a task; `nypi dmn run` and `nypi goals review` run it in their own process (§4.2.6).
+delegation, approvals, notices, and the ledger work as described here. A job is always this way. There is no Global
+Duty Review (decision D149): it is the Principal's, so none starts by itself, one handed to such a hub is refused
+rather than run as a task, and `nypi review run` and `nypi goals review` say that it needs a chat model (§4.2.6).
 
 #### 4.2.8 What the user attaches
 
@@ -1566,7 +1580,7 @@ rules, task brief/workspace/project-plan/specialist/section framing, inter-plane
 triggers (`chat-stimulus`, `principal-user-signal`, `principal-user-join`, `principal-review-*`, `principal-inbound`,
 `principal-schedule`, `principal-idle`, `principal-resume`, `webhook-filing`), what the Principal's coding agent is
 opened with and what NyPi's own loop is told when it takes over (`principal-acp-opening`, `principal-handover`; decision
-D137), the Global Duty Review (`principal-idle`, `idle`, `goal-review`), the one-shot passes
+D137), the Global Duty Review (`principal-idle`, `idle-notes`, `goal-review`), the one-shot passes
 (reflection, portrait, observer, compaction summaries), and every harness nudge. A user's version in
 `~/.nypi/prompt/<name>.md` replaces the built-in text on the next turn, activation, task, or call, so nothing under
 way changes mid-run (D104). Every prompt declares its required `{{...}}` placeholders; `PromptBook::validate_text`
@@ -1578,8 +1592,9 @@ built-in files. Saving goes through the board's actions or the user's editor, ne
 
 **Models as the files say now** (decisions D106, D126; `live_settings.rs`). The planes were given their models when
 the hub started; now each asks `LiveSettings` at the start of its next unit of work. Every model a part of NyPi runs
-on is a slot (`SlotId`: the conversation, the lookup, planning, work, reflection, the portrait, a review by hand, the
-observer, the approval reviewer; each listed once in `MODEL_SLOTS` with its key and thinking key), and which model a
+on is a slot (`SlotId`: the conversation, the lookup, planning, work, reflection, the portrait, the
+observer, the approval reviewer; each listed once in `MODEL_SLOTS` with its key and thinking key; a Global Duty
+Review has none, since it runs on the Principal, decision D149), and which model a
 slot runs on now is decided in one place, `LiveSettings::resolve(slot, registry)`: the slot's own setting as the files
 say now (or as the process started), else the slot it falls back to, down one chain (the lookup to the conversation,
 the reviewer to planning, planning and the passes to work), with the slot's own thinking level. The settings files are
@@ -1589,7 +1604,7 @@ alone. Chat applies a change before its next turn (`follow`), its lookups resolv
 `Principal` before its next activation, the approval reviewer resolves `Guardian` at each request (its fallback was
 frozen at start before D126), the portrait and the observer resolve theirs at each pass and each look (the observer
 read `thinking.model` once before), and a runtime takes every slot's setting and level at the start of its next run
-(`refresh_live`, which went through five of the nine before; `model_setting` is the one place that knows where each
+(`refresh_live`, which went through only five of them before; `model_setting` is the one place that knows where each
 slot is kept), moving itself to the work model; a task started beside it begins on the work model as the settings
 say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
 (`/model` in the terminal) is not put back. Unknown models are reported as an alert and the plane stays where it was;
@@ -1882,7 +1897,7 @@ with optional ` · next: … · due: YYYY-MM-DD · dir: … · vault: 10-project
   goal is added only when the user states one. `nypi goals` shows the file; `add`, `done`, `reopen` edit it by hand.
 - The goals are advanced, unasked, by the Global Duty Review (§4.2.6, decision D145), whose third duty they are;
   nothing reviews them on a timer of its own. `nypi goals review` asks for a review now that takes the goals first:
-  the `goal-review` prompt follows the review's digest (deadlines first, then the goal untouched longest; one
+  the `goal-review` prompt follows the review's opening line (deadlines first, then the goal untouched longest; one
   milestone advanced as a finished, checked draft). A milestone whose decision already waits on the user is not asked
   about again, and its goal is not left alone for that (decision D146): the review takes another milestone of it, or
   the deeper work that would put the user ahead on it (a harder check, a tested patch branch, a draft for its next
@@ -1904,7 +1919,7 @@ carry it:
 
 **Draft-first work** (decision D144). Work nobody asked for just now (Global Duty Reviews, schedules) advances
 a milestone only by leaving something finished and checked, never by another read-only audit: `principal.md`,
-`principal-idle`, `goal-review`, and `idle` have a worker make the change where nothing of the user's moves until
+`principal-idle`, and `goal-review` have a worker make the change where nothing of the user's moves until
 they say yes. In a git repository that is a branch of its own (`nypi/<short-name>`) in a separate git worktree beside
 the user's checkout, with the full build, lint, and tests run there, never the checked-out branch, the working tree,
 or `main`, and never a push or a merge; elsewhere, a draft beside the original (`<name>.draft.<ext>`, or `drafts/`).
@@ -1919,12 +1934,13 @@ focus reads (`folder`, or `folder on device`): the `dir:` the goal names, else w
 worked in a project folder (not the user's home, the root, or inside NyPi's home). The board's composer offers it as
 a place (§4.10).
 
-**The goals' two clocks** (`campaign::goal_digest`). A Global Duty Review reads the goals by *deadlines* (goals due
-within 14 days or overdue, with the `[!]` items of their plan: the Principal tells the user through chat when only
-they can unblock one) and by *neglect* (the three goals left longest since a task last served them, each with the
-first item of its plan under way or open, to advance one so no goal starves), with the inbox waiting to be filed. The
-same clocks head the Principal's `<situational_radar>`. They order the goals; when a review runs is another pair of
-clocks (§4.2.6).
+**The goals' two clocks** (`campaign::clocks`). Every open goal is read on two clocks: its *deadline* (days until it
+is due, or past it) and its *neglect* (days since a task last served it, or since it was set), with the first item
+of its plan under way or open and the items marked `[!]`. They head the Principal's `<situational_radar>` for every
+activation, and a Global Duty Review reads the goals there and nowhere else (decision D149); its third duty says how
+(`principal-idle`): urgent or overdue deadlines first, then the active goal untouched longest, so no goal starves,
+and the Principal tells the user through chat when only they can unblock one. The clocks order the goals; when a
+review runs is another pair of clocks (§4.2.6).
 
 ### 4.7 Hub, supervisor, and jobs
 
@@ -2405,12 +2421,13 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   5 s at most, and one address again only after 20 s. Nobody else's claim is looked at. `Handover::step_down` takes a
   `ProvenEpoch`, which only those two checks make.
 - **The hub's commands from a personal machine** (decision D96). The stores are the hub's, so on a personal node
-  `tasks`, `goals`, `memory`, `portrait`, `schedule`, `specialists`, `reflections`, `dmn`, `rate`, `scorecard`,
+  `tasks`, `goals`, `memory`, `portrait`, `schedule`, `specialists`, `reflections`, `review`, `rate`, `scorecard`,
   `notices`, `trace`, `eval --list`, `devices`, and `secrets` go to the hub: a `talk` link whose first line is
   `{"type": "admin", "argv": [...]}` (`HubCommand::Admin`). `daemon/remote.rs` runs it before anything reaches the
   conversation, for a personal peer only, and only when `protocol::admin_allowed` names it (`ADMIN_COMMANDS`; not what
-  starts a run or asks for a review, such as `goals review`, `specialists run`, `schedule tick`, `dmn run`,
-  `tasks resume`, or a benchmark run). `ADMIN_COMMANDS` and `NOT_CARRIED` are the one table, naming every command once, and tests in `nypi-cli` hold the
+  starts a run or asks for a review, such as `goals review`, `specialists run`, `schedule tick`, `review run`,
+  `tasks resume`, or a benchmark run). A command's older name is read as the one it has now before the table is
+  asked (`OLDER_NAMES`: `dmn` is `review`, decision D149). `ADMIN_COMMANDS` and `NOT_CARRIED` are the one table, naming every command once, and tests in `nypi-cli` hold the
   command line and `hub_use` to it (decision D136). That list is a first filter on the words; what decides is the parsed command (decision D125): the program
   hands the hub it starts how such a command runs (`protocol::Admin`, decision D128: given to the hub, not set for the
   process), the hub's socket and a personal machine's talk link answer it through the same `Admin::answer`, and its
@@ -2671,7 +2688,7 @@ the hub's heartbeat it reads itself.
   it asks. Tool spans name a call by its telling argument whatever the agent calls it (`CommandLine`, `AbsolutePath`).
 - **Brain, schedules, and economics** (decision D107, `brain.rs`, `telemetry.rs`). `/api/brain/*` reads
   Memory (a sensitive memory without its text), the Portrait with the user's quotes, the Self prompt and Reflections,
-  the Global Duty Review's passes of every kind with the day's count of them and what they cost (a record: nothing limits it, decision D146; each linked to its trace by the activation it names), Assets with secrets as `cred://` handles only (the secret store is never
+  the Global Duty Review's passes of every kind (`/api/brain/review`) with the day's count of them and what they cost (a record: nothing limits it, decision D146; each linked to its trace by the activation it names, and each with why it ran and what came of it as typed facts, `ReviewWhy` and `ReviewOutcome`, decision D149), Assets with secrets as `cred://` handles only (the secret store is never
   opened), the Outbox, and Specialists; `/api/schedules` every schedule with its trigger in parts and whether it
   fires again (decision D148: `repeat` is false for a time named once and for a condition set to fire once), its
   next time, and the trace it last started. `/api/telemetry` adds up the workers' audit logs, chat's turns, the decision journal, and the ledger by
@@ -2771,7 +2788,8 @@ the hub's heartbeat it reads itself.
   sentence for it (`settings::problem_words`) is for an action it refuses and for the System map (decision D148).
 - **The Global Duty Review's switch** (decision D145). `globalReview` on `/api/settings` (`GlobalReviewSetting`) holds
   the one thing there is to set, `enabled`, and beside it what is only read: what comes of the switch as things are
-  (`standing`: `off`, `running`, or `noPrincipal` when no chat model is set),
+  (`standing`: `off`, `running`, or `noPrincipal` when no chat model is set, so that no review starts by a clock or
+  by hand, decision D149),
   the two clocks in minutes as `nypi-core` has them, today's count of reviews (a count only: there is no day's limit
   to stand against, decision D146), and when the last one ended and what came of
   it. `setGlobalReview { enabled }` is the one action: it writes `globalReview.enabled` into the user's own
@@ -3106,3 +3124,4 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 | D146 | The review never rests, a worker's question is the Principal's to decide, and what waits on the user is one entity of the conversation (§3.6, §4.2.3, §4.2.6, §4.6, §4.10). *No limit, no rest*: the day's limit on reviews (`MAX_PASSES_PER_DAY`, `MAX_TOKENS_PER_DAY`, `capped`, `ReviewStanding::Capped`, the board's `budgetPerDay` and `dmnBudget`) and the rest after a review that did nothing (`resting`, `Seen`, `look`, `stir`) are gone. The two clocks each run in their own state of the pool and are not told what a review did: *quiet*, while no task runs, ten minutes after work stopped, after the last review ended, and after the start or the switch being turned on, so a review comes every ten minutes while nothing runs; *periodic*, while a task runs, an hour after the last review or the start. What paces reviews is the clocks, one review at a time, and a `P0` or `P1` going first; the day's reviews and tokens are still counted and shown (`nypi dmn`: `Today: N reviews, M tokens`; Settings and Brain), as a record. *Five duties*: `principal.md`'s rule 8, `principal-idle`, `idle`, and `goal-review` name them in order (the tasks at work; commitments and chains; the goals, draft-first; deeper work; quiet) and say that a review goes down them: when the listed `[ ]` items are done or wait on the user it goes on to the fourth, the reversible piece of work that would help the user most, drawn from their goals, `<portrait>`, the codebases and workspaces they are active in, and the vault, started as a draft, something new each time. `NOTHING` is right only in the rare case where the running tasks are the most valuable work there is, as many as can run at once, and every duty is on course; a goal that waits on the user is not that case. *The four boundaries*: `worker-rules.md` keeps `Blocked` for what the user alone can do, and has a worker work around local trouble that can be undone (uncommitted changes in the user's checkout, a refactor under way, a stale temporary worktree or branch, a tool or build error), remove a clean temporary worktree or branch it made itself when its task no longer applies, and report the facts as `Done`. `principal.md`'s working method 10 and the review prompts (`principal-review-task`, `-verdict`, `-batch`) have the Principal treat a worker's `Blocked`, conflict, or question as a claim to check: the user is asked only at spending money, credentials or two-factor codes, proving identity, an outside action that cannot be undone or overwriting their own files, or a choice of personal preference with real stakes that cannot be tried in a draft first; everything else it decides and disposes of with no `stimulate_chat` question and no `choices`. *One inbox, one entity*: `Now.inbox` is the one list and count of what waits. With chat in front it no longer holds a task's raw note (`InboxItem::Blocked` and `Stuck` are listed only where no chat model is set) and holds `InboxItem::Decision` (`decision:<turn_id>`) for each told `principalStimulus` turn with `choices` or `ask_user` among the turns the page is sent, until any later turn holds the user's words or files, or the key is acknowledged. The page's Live view has no box for what waits (`NeedsYou.tsx` is gone): a decision is its own turn's bubble, marked `待你处理` with a quiet `忽略` while it is in the inbox, and approvals, join requests, alerts (and tasks without chat) are entities of Lucia's at the conversation's tail with their controls in place, each with an id of its own (`needAnchor`) that deep links and the top bar's capsule lead to, one after the other; what the page knows is settled goes at once (`settledNeeds`). NyPi.app's menu-bar count is the inbox's length, and a decision gets no banner beside its reply's | Principles A1, A5, B1, B3, B4, and B6, and the user's own diagnosis. A person never runs out of goals to move, so a chief of staff that stops because a list ran out, or because every open item waits on an answer, has stopped doing the job: the rest after a quiet review and the prompts' `NOTHING` for "every goal waits on the user" together made days in which nothing moved exactly when there was room to get ahead. A day's limit stops work on the day there is most of it and hides behind a number nobody chose; the clocks already bound a day to what ten minutes apart allows, and the switch is the user's. In use, a worker in a temporary worktree met uncommitted work of a refactor in the user's checkout, reported `Blocked` with "the user must decide", and the Principal passed it on as three choices: a question that was never the user's, asked because nobody had judged it. On the board the same thing then stood twice or three times (the task's raw note in a box of its own, the Principal's question as a bubble, the cards beneath it), with a count that followed the box and not the conversation, and answering in the conversation cleared nothing in the box. One list and one drawing of each item makes the count true and an answer final wherever it is given | A lower limit or a limit as a setting (a number the user must choose and understand, D145, and still a stop on the busiest day); keeping the rest and widening what ends it (code would still decide that nothing is worth doing, which is the model's call); a nudge in code when a review answers `NOTHING`, or a filter that drops a question asked after a `Blocked` report (rules of the "after N do X" kind, D78: code cannot tell a boundary from friction); keeping a blocked task in the inbox with chat in front, marked as the Principal's to decide (the note is a worker's words before any review, and it would be a second place for one question); a store or an `answered` record of decisions written by the page (the board reads what the planes keep, D86, and the user's words are the record, D144); keeping the box and linking each card to its bubble (two things to answer for one question); a banner of NyPi.app's for a decision (its reply has one). Revisit when daily use shows the reviews' cost needs a bound (then the clocks' constants, not a hidden count), when the terminal or Telegram should show what waits as the board does, or when a hub without chat should have decisions of its own |
 | D147 | The board sends only what is read (§4.10, §4.12). A field, a type, or an endpoint of the board's API is there for a reader, the page or NyPi.app, and goes with its last one. *Removed, read by neither*: the home screen's day strip, next firings, and newest notes; chat's card but for whether chat is in use and its flight; `/api/principal` with its list of every activation, and the `/api/system` name for `/api/topology`; and single fields of the Brain summary, a day of telemetry, a goal's card, a process (with the report of a session's id that fed it), a stimulus, and a task's page. What one view shows, that view reads: the Vault opens the note changed last from its own list, whose bound of 200 notes a folder now keeps the newest. *The home screen's look* is still every two seconds while a stream follows it, and no longer goes over the day's audit records each time: the alerts are taken from the audit log as its lines are read and kept in the board's `ReadCache`, so a look at a log nothing was appended to reads none of it, and a new alert is in the next look. *The System map* counts chat's day from the turns, says that an approval waits without a count of its own (the inbox's is the one count, D146), and its test no longer holds every file of the core crate to a list: a module's source must exist and a connection must join two modules, as before. *The page* drops its branches for a board of another version (it ships inside the binary that serves it), and a component, an alias, and a font package nothing used | Principle A1, and the audit of the whole repository after D146. The home screen is made again for every open page every two seconds, and each time it went over the whole day's audit records for alerts that had not changed and worked out figures no view drew. A field nobody reads is still computed, scrubbed, sent, kept in the contract's fixture, and carried through every later change, and it reads as a promise that somebody depends on it. The map's test failed for every new file of the core, and the list that quieted it had grown to 36 names, three of files no longer there, and said nothing about the map | Keeping unread fields for a reader that may come (it can ask for the field when it exists; until then every look and every change pays for it); a copy of the day's alerts keyed by the files' stamps (a pass over the day's records at every append, where taking them as the lines are read adds nothing to the read); a slower look, or change notices in its place (a question of its own: the look stays at two seconds here); making the wire's strings enums in the same change (the next stage); retiring the System map or `/api/chat` (both have readers). Revisit when a client needs one of the removed figures (add it with its reader, and off the home screen unless it must be live), or when the two-second look gives way to change notices |
 | D148 | The wire carries facts, the page carries words (§4.10, §4.12). *Typed on the wire* (`nypi-board-proto`, rendered by `ts-rs`): the plane; a flight's step as the `Step` a process has (`flight::step_of` gives a `FlightStep` and an ended flight is `Step::Idle`, where the board sent `Reading <tool>` and the sentinel `"idle"`); how a task stands and how a run ended; a trace's origin and status and a span's kind; an activation's kind, state, and priority and a turn's origin; a schedule's trigger in its parts and its action; and the other tags the same views drew as they came (a tool call's status, an outbox notice's, a raw event's kind, a goal's term, a Briefing Pack item's kind, a specialist's, an approval's decision beside what was said, why a coding agent cannot run). The JSON tags are the ones already stored and linked to (`P2 Idle`, `idle`, `dmn`); a set read from old logs ends in a catch-all, a set the board works out is closed, and a filter in an address that names no tag matches nothing. *One vocabulary on the page* (`lib/words.ts`): tables keyed by those unions, each naming every tag, replace `STATUS_LABEL`, the two tables of a trace's origin, the activation kinds, the turn titles, the mention menu's states, and the regex that read a step back out of a sentence; `interrupted`, `planned`, and `taskSettledBatch` have words, and a schedule's row is drawn from its trigger's parts (a command holding a backtick shows whole). One noun for one thing: an approval is 审批, an alert 警报, the review 全局履职复盘 wherever it is named. *Cut once, in Rust*: a task's note without the status word its standing already says (`status::note_text`) and a brief without the agent's standing first paragraph (`ledger::own_brief`), which the page cut by regex. *Settings*: a model's card is worded by its slot (Chat, Principal, and Worker for the planes; the rest by what they do, in the page's language); `ModelSetting` loses `title`, `about`, and its fallback sentence and carries the slot it falls back to and `appliesFrom`, which the save's toast reads (the board's unused sentence for it is gone); `MODEL_SLOTS` keeps its English for `inspect_system`; a prompt is titled by its file, with its description as a technical line; and the notice that Chat has no model links to the Chat card (`/settings#model-chat`) | Principles A1 and A2, and the audit of the whole repository after D146. One fact had two representations joined by wording: a new state compiled everywhere and showed as its raw tag (`interrupted`, `planned`, `taskSettledBatch`), a reworded sentence would break a regex in silence, chat's and the Principal's flights could not say what a worker's card could, and from when a model change holds was worded three ways, the one shown wrong for most slots. The Settings cards read half in each language ("与 the Work model 相同") under names the rest of the page does not use, and the notice that Chat has no model pointed at a card titled "Conversation" | Translating on the board (a second vocabulary in Rust for one client, and NyPi.app and the terminal would read sentences as data); sending a tag and its label together (the label is then the page's copy kept in Rust, and a field with no reader of its own, D147); string-keyed tables that fall back to the raw tag (what let three tags show raw); closing the sets read from logs (one old line of an unknown kind would fail a whole read); renaming the stored tags to match the words (`P2 Idle`, `idle`, and `dmn` are in logs and addresses; the review's names in code are a later decision); rewording the board's composed sentences in the same change (a span's label, a raw event's line, a topic, and an action's answer need their parts on the wire first) |
+| D149 | One Global Duty Review: one opening, one implementation, one name (§4.2.3, §4.2.6, §4.2.7, §4.6, §4.10). *One opening, put together when the review starts*: the radar is every activation's and is unchanged; the review's own material is the briefing pack's `Idle` arm alone, as typed items the board's Briefing view draws (`tasks`, the tasks not at work now; `memory`, the commitments, events, and decisions, none sensitive; `inbox`; `upkeep`, the `idle-notes` prompt with what was put away and the lessons; `reviews`, the time, the day's count, the last outcome, and the last thing the user was told). `dmn::state_digest` and `review_digest`, `campaign::goal_digest`, and the pack's search of the digest's prose for "(the urgent clock)" are gone. `Trigger::Idle.digest` holds only the words handed in with a review asked for by hand (an older story, where it held state, still reads), and `principal-idle` keeps `{{why}}` and `{{digest}}`, so a user's version of it still validates. The vault's upkeep (`consolidate`) runs as a review starts (`Runner::upkeep`), never for one let go or still waiting. A scripted review over a home with three goals, two schedules, an inbox, and settled tasks opens with 7,120 bytes where it took 8,307, 1,964 of them state where 3,150 were, each goal, near schedule, and inbox note once where they stood three or four, two, and two times (`tests/global_review.rs` holds it). *One implementation*: a review is the Principal's alone. The worker's variant is deleted (`run`, `record`, `use_own_model`, `build_prompt*`, `read_answer`, the `NOTHING` it parsed, the `idle` prompt, `SlotId::Idle` with its Settings card and `ModelSlot::Idle`, `GlobalReviewSettings.model`, and the System map's link from the review to the worker); with no Principal to ask, `nypi review run` and `nypi goals review` say that a review runs on the Principal and what would give one, a chat model first. *One name*: `nypi review` and `nypi review run` (`dmn` a hidden alias, and `OLDER_NAMES` where the hub first judges a carried command); `review_log.rs` for the pass log and the upkeep; 全局履职复盘 on Brain's tab (`?tab=review`, with `?tab=dmn` led there) as on the Settings card, a trace's origin, and an activation's kind; `/api/brain/review` (`ReviewView`), a pass's reason and outcome typed (`ReviewWhy`, `ReviewOutcome`) and worded in `lib/words.ts`, where `lib/review.ts` kept string-keyed tables of its own; the activation's topic "Global Duty Review (…)"; and the command line's help says hub where it said daemon. *Kept as stored*: `dmn/passes.jsonl` with every older kind and reason, the kind `idle`, the priority `P2 Idle`, the origin `dmn` in the protocol, the ledger, and the traces, `PulseSource::Dmn`, and a settings file that names `globalReview.model` or `dmn.model` (parsed, ignored, left in the file) | Principles A2 and B4, and the audit of the whole repository after D146. The most frequent activation, never cached and since D146 never held back, paid for each goal three or four times at every start. The digest was built when a review was asked for, so one let go as a second still moved the vault's folders. D145 and D146 each had to write the same rule into two prompts. The worker's variant had none of the task pool's tools (`task_status`, `steer_task`, `start_task`), so under the first duty's name it could only redo what had stalled, never look at or steer the tasks at work; and it wrote the same log by other rules (cache reads counted among its tokens, its outcome read from a `NOTHING` it parsed). And one thing went by several names where the user met it (全局履职复盘, 履职复盘, 手动复盘, "Global review", `nypi dmn`, `?tab=dmn`), the oldest of them a metaphor | Keeping the worker's variant for a home with no chat model (a second product behind one command, which D145 called a mode with nobody to decide); running a review asked for by hand on a Principal made in the command's own process (a second Principal of the home, and another way unasked work starts); renaming what is stored (`dmn/passes.jsonl`, the origin `dmn`, the kind `idle`: logs, ledgers, and addresses hold them); keeping `nypi dmn` and `/api/brain/dmn` as the names, as D145 did (the alias keeps scripts working, and the page ships inside the binary that serves it, D147); keeping the far schedules, each goal's last task, and the hints about missing project folders in the opening (the radar and the `schedule` and `goals` tools hold what a review uses); a limit in code on the opening's size (a test holds the saving). Revisit when a review needs something neither the radar nor the pack holds (add one item to the `Idle` arm), or when reviewing without chat in front is wanted (a decision of its own) |

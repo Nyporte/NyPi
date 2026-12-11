@@ -46,7 +46,7 @@ export type ActivationCard = {
 /** `/api/activation/:id`: one activation, step by step. */
 export type ActivationDetail = {
   row: ActivationRow,
-  /** What woke it, as indented JSON: chat's hand-over, the settled task, the material, the schedule, or the state digest of a Global Duty Review. */
+  /** What woke it, as indented JSON: chat's hand-over, the settled task, the material, the schedule, or why a Global Duty Review runs. */
   trigger: string,
   started: string | null,
   steps: Array<ActivationStep>,
@@ -144,8 +144,8 @@ export type BrainSummary = {
   memories: number,
   portraitTraits: number,
   reflections: number,
-  /** Global Duty Reviews since local midnight (the pass log is still `dmn/passes.jsonl`). */
-  dmnToday: number,
+  /** Global Duty Reviews since local midnight. */
+  reviewsToday: number,
   assets: number,
 };
 
@@ -168,9 +168,11 @@ export type BriefingKind =
   | "findings"
   | "conversation"
   | "material"
-  | "digest"
+  | "tasks"
   | "inbox"
+  | "upkeep"
   | "reviews"
+  | "digest"
   | "other";
 
 /** An activation's briefing pack: the plans, notes, memories, and assets put before it. */
@@ -292,30 +294,6 @@ export type DeviceCard = {
   harnesses: Array<HarnessBadge>,
 };
 
-export type DmnPass = {
-  at: string,
-  /** `quiet` (ten minutes on, while nothing ran), `periodic` (the hourly look while tasks ran), `manual` (asked for), or what an older line says: `idle`, `interval`, `goalReview`, `autopilot`. */
-  why: string,
-  /** `nothing`, `note` (it acted), or `failed`. */
-  outcome: string,
-  tokens: number,
-  cost: number,
-  task: string | null,
-  note: string | null,
-  /** The trace it belongs to, when one can be found. */
-  traceId: string | null,
-};
-
-/** `/api/brain/dmn`: the Global Duty Review (decision D145) as its pass log tells it: whether it is on, today's reviews (a count, set against no limit: decision D146), and the passes, newest first. The address and these names are the log's (`dmn/passes.jsonl`), which holds the older engines' passes too. */
-export type DmnView = {
-  /** `globalReview.enabled`. */
-  enabled: boolean,
-  /** Passes since local midnight, of every kind and those asked for by hand among them. */
-  usedToday: number,
-  costToday: number,
-  passes: Array<DmnPass>,
-};
-
 export type EdgeKind = "message" | "work" | "watch" | "record" | "notice";
 
 export type EvidenceQuote = {
@@ -342,8 +320,8 @@ export type GlobalReviewSetting = {
   reviewsToday: number,
   /** When the last review ended (RFC 3339); None when there was none yet. */
   lastAt?: string,
-  /** What came of it: `nothing`, `note`, or `failed`. */
-  lastOutcome?: string,
+  /** What came of it. */
+  lastOutcome?: ReviewOutcome,
 };
 
 export type GoalCard = {
@@ -467,16 +445,7 @@ export type ModelSetting = {
 };
 
 /** A part of Lucia that runs on a model (`SlotId` in nypi-core). */
-export type ModelSlot =
-  | "chat"
-  | "lookup"
-  | "principal"
-  | "work"
-  | "reflection"
-  | "portrait"
-  | "idle"
-  | "observer"
-  | "guardian";
+export type ModelSlot = "chat" | "lookup" | "principal" | "work" | "reflection" | "portrait" | "observer" | "guardian";
 
 /** How a module is right now. */
 export type NodeState = "active" | "ready" | "absent" | "off" | "down";
@@ -703,8 +672,37 @@ export type ReliabilityMetrics = {
   fabricErrors: number,
 };
 
+/** What came of a review (`nypi_core::review_log::Outcome`). */
+export type ReviewOutcome = "nothing" | "note" | "failed";
+
+/** One review of the pass log. */
+export type ReviewPass = {
+  at: string,
+  why: ReviewWhy,
+  outcome: ReviewOutcome,
+  tokens: number,
+  cost: number,
+  task: string | null,
+  note: string | null,
+  /** The trace it belongs to, when one can be found. */
+  traceId: string | null,
+};
+
 /** Whether reviews start by themselves as the settings are. */
 export type ReviewStanding = "off" | "running" | "noPrincipal";
+
+/** `/api/brain/review`: the Global Duty Review (decisions D145, D149) as its pass log tells it: whether it is on, today's reviews (a count, set against no limit: decision D146), and the passes, newest first. The log (`dmn/passes.jsonl`) holds the older engines' passes too. */
+export type ReviewView = {
+  /** `globalReview.enabled`. */
+  enabled: boolean,
+  /** Passes since local midnight, of every kind and those asked for by hand among them. */
+  usedToday: number,
+  costToday: number,
+  passes: Array<ReviewPass>,
+};
+
+/** Why a review ran (`nypi_core::review_log::Why`). The first three are what a review is started for now; the rest are the reasons of the engines it replaced (decision D145), which the pass log still holds. */
+export type ReviewWhy = "quiet" | "periodic" | "manual" | "idle" | "interval" | "goalReview" | "autopilot";
 
 /** How one run of a task ended, as its record says. A task runs again when it is sent back or goes on, so this is the run's end, not the task's standing. */
 export type RunEnd = "done" | "blocked" | "failed" | "continuing" | "other";

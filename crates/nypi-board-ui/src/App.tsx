@@ -78,6 +78,13 @@ function Legacy() {
   return <Navigate to={to ?? "/"} replace />;
 }
 
+/** Brain, whose address may still name a tab by an older id (`?tab=dmn`). */
+function Brain() {
+  const location = useLocation();
+  const to = legacyRedirect(location.pathname, location.search);
+  return to ? <Navigate to={to} replace /> : <BrainView />;
+}
+
 export function App() {
   useRootStream();
   useGlobalKeys();
@@ -91,7 +98,7 @@ export function App() {
         <Route path="work" element={<Later><WorkView /></Later>} />
         <Route path="task/:id" element={<Later><TaskView /></Later>} />
         <Route path="activation/:id" element={<Later><ActivationView /></Later>} />
-        <Route path="brain" element={<Later><BrainView /></Later>} />
+        <Route path="brain" element={<Later><Brain /></Later>} />
         <Route path="health" element={<Later><HealthView /></Later>} />
         <Route path="settings" element={<Later><SettingsView /></Later>} />
         {["chat", "vault", "notes", "principal", "activity", "devices", "system"].map((p) => (

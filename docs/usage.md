@@ -1071,25 +1071,26 @@ first, and your message sets a review that is running aside until you are answer
 machine was awake, so a night asleep is not quiet time.
 
 Nothing else holds a review back. There is no limit on a day's reviews or on the tokens they use, and no number to
-set: the two clocks, one review at a time, and the switch are all that pace them. `nypi dmn` and the board show how
-many reviews the day has had and what they cost, as a record.
+set: the two clocks, one review at a time, and the switch are all that pace them. `nypi review` and the board show
+how many reviews the day has had and what they cost, as a record.
 
-The reviews are the Principal's, so they need a chat model (see Chat mode) and the hub. Where a terminal has a session
-of its own beside the hub, the hub reviews and that session does not. Without a chat model nothing starts a review by
-itself, and you can still ask for one:
+The reviews are the Principal's alone, so they need a chat model (see Chat mode) and the hub. Where a terminal has a
+session of its own beside the hub, the hub reviews and that session does not. You can also ask for one:
 
 | Command | What it does |
 |---|---|
-| `nypi dmn` | the switch, the two clocks, today's count of reviews and tokens, and what the last ones cost and came to |
-| `nypi dmn run` | one review now |
+| `nypi review` | the switch, the two clocks, today's count of reviews and tokens, and what the last ones cost and came to |
+| `nypi review run` | one review now |
 | `nypi goals review` | one review now that takes your goals first |
 
-Where the hub runs with chat in front, both commands hand the review to its Principal and what it has to tell you
-comes through chat; a second one asked for while one is under way is refused. Anywhere else the review runs in the
-command's own process as a task (on `globalReview.model` if you set one, else the default model), and its note of two
-to four lines, when it has one, goes to your notification channels.
+Both hand the review to the hub's Principal, and what it has to tell you comes through chat; a second one asked for
+while one is under way is refused. They work with the switch off too. Without a chat model there is no Principal and
+so no review, by the clocks or by hand: the command tells you that a Global Duty Review runs on the Principal, and to
+set a chat model (`chat.model`, on the board's Settings page or in `settings.json`) and start the hub again. With a
+chat model and no hub running it tells you to start the hub (`nypi hub up`); with `--standalone`, to ask without it.
+`nypi dmn`, the command's older name, still works wherever `nypi review` does.
 
-A review also keeps her vault in order. Before it starts, the workspace of a task that has been settled for a week is
+A review also keeps her vault in order. As it starts, the workspace of a task that has been settled for a week is
 moved to `90-archive/<year>-<month>/` (`{ "vault": { "archiveAfterDays": 7 } }`; a task that is open or waits for you
 keeps its workspace, however old). In the review, notes waiting in `00-inbox/` are filed into the pages they are
 about under `30-entities/`, or into the workspace of a task under way. What keeps coming up in memory about one
@@ -1100,8 +1101,9 @@ under `20-playbooks/`. She writes only inside the vault; your skill folders are 
 one review now. A file that still has them reads without a change: `globalReview.enabled` stands where you wrote it;
 otherwise the review is on when any of the three was on, off when none was on and you had written `"enabled": false`
 for `dmn` or `autopilot`, and on when the file says nothing. Their numbers (idle minutes, intervals, cooldowns,
-budgets) are no longer read, and `dmn.model` is taken as `globalReview.model`. The log of reviews,
-`~/.nypi/dmn/passes.jsonl`, keeps its older lines: they still show, and today's still count against the day.
+budgets) are no longer read, and neither is a model named for a review by hand (`dmn.model`, `globalReview.model`): a
+review runs on the Principal, so the key is left in the file and does nothing. The log of reviews,
+`~/.nypi/dmn/passes.jsonl`, keeps its path and its older lines: they still show, and today's are counted with the day's.
 
 Notices (results nobody was there to see, a run gone quiet, an approval nobody answered) go through the channels
 the hub runs too: a paired Telegram chat hears each once, whether or not `notify.telegram` is on.
@@ -1299,8 +1301,8 @@ ask about any of it.
 
 **Schedules and reviews asked for by hand** go to the hub as messages: a schedule's prompt joins the conversation
 after whatever is running, as a task of its own, and works in the folder (and on the device) it was set in;
-`nypi dmn run` and `nypi goals review` are handed to the hub's Principal when chat is in front, and run in the
-command's own process otherwise.
+`nypi review run` and `nypi goals review` are handed to the hub's Principal, which alone reviews; with no chat
+model in front there is none, and the command says so.
 
 Conversations the hub held per folder before this version are still in `~/.nypi/sessions/`; open one with
 `nypi --standalone -c` in its folder. The hub does not continue them.
@@ -1414,10 +1416,10 @@ out of DNS. Only the hub whose key it was given can register there, and it passe
 reading them.
 
 **The hub's commands from a node.** On a personal node, `nypi tasks`, `goals`, `memory`, `portrait`, `schedule`,
-`specialists`, `reflections`, `dmn`, `rate`, `scorecard`, `notices`, `trace`, `eval --list`, `devices`, and `secrets`
+`specialists`, `reflections`, `review`, `rate`, `scorecard`, `notices`, `trace`, `eval --list`, `devices`, and `secrets`
 act on the hub's stores: they run on the hub and print here, with the hub's exit code. `nypi secrets set shop/key`
 asks for the value here, unseen, and the hub stores it; it is never printed or logged. `nypi rate` asks here, one
-task at a time. What would start a run (`goals review`, `specialists run`, `schedule tick`, `dmn run`, `tasks resume`,
+task at a time. What would start a run (`goals review`, `specialists run`, `schedule tick`, `review run`, `tasks resume`,
 a benchmark run) runs on the hub only; `status`, `node`, `relay`, `hub here`, `models`, `trust`, and `eval` are about
 the machine they run on. A run's flags (`--no-session`, `--all`, `--model`, a prompt, …) are refused on these
 commands, wherever they are written on the line. On an exec-only machine the hub's commands are refused.
@@ -1615,8 +1617,9 @@ shown in full. The day's spend is under 健康 (Health), not there.
   stands; while it runs, its one run card sits under the header with *Steer*, *Interrupt Tool*, and *Stop*. Its report
   is shown beside the evidence behind it, and *Step by step* is the whole story, growing while it runs.
 - **大脑 (Brain)**: what Lucia knows, read only: the Vault (notes by folder, a note beside the list), Memory, the
-  Portrait, her Self prompt and reflections, the day's reviews (履职复盘: how many and what they cost, with no limit
-  to set them against), and Assets (secrets only as `cred://` handles).
+  Portrait, her Self prompt and reflections, the day's reviews (全局履职复盘: how many and what they cost, with no
+  limit to set them against, and each with why it ran and what came of it), and Assets (secrets only as `cred://`
+  handles).
 - **健康 (Health)**: cost and Cache Hit by plane and model, tool health, reliability, the Outbox (notices waiting to
   reach you and how each went), your devices and requests to join, and the System map: every module in its region, the
   connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow dot is not
@@ -1630,7 +1633,8 @@ shown in full. The day's spend is under 健康 (Health), not there.
   has no model yet, the conversation says so and links to its card.
 
 Links open one thing: `/?approval=<id>`, `/?join=<code>`, `/?turn=<id>`, `/task/<id>`, `/activation/<id>`,
-`/trace/<id>`; older ones (`/notes?path=<note>`, `/activity`, `/devices`, `/system`) still lead to their place. Secrets
+`/trace/<id>`; older ones (`/notes?path=<note>`, `/activity`, `/devices`, `/system`, `/brain?tab=dmn`) still lead to
+their place. Secrets
 are taken out of everything the board shows, also while a reply streams.
 
 Approvals can be answered from the board or where the run started, whichever comes first. Message steers a running

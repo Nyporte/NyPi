@@ -372,10 +372,9 @@ impl Runner {
         if self.held.iter().any(|held| matches!(held.why, HoldReason::ReviewRetry)) {
             return ReviewNext::LookAt(now + LOOK_EVERY);
         }
-        let digest =
-            crate::dmn::review_digest(&self.parts.paths, settings.vault.archive_after_days, chrono::Utc::now());
         let id = new_activation_id();
-        let wake = Wake { id: id.clone(), trigger: Trigger::Idle { why: why.word().into(), digest }, cause: None };
+        let trigger = Trigger::Idle { why: why.word().into(), digest: String::new() };
+        let wake = Wake { id: id.clone(), trigger, cause: None };
         let activation = self.created(wake);
         let record = json!({ "globalReview": { "event": "started", "activation": id, "why": why.word() } });
         self.parts.inspector.record(PRINCIPAL_MODULE, record);
@@ -817,14 +816,32 @@ impl Runner {
         format!("<situational_radar>\n{}\n</situational_radar>", parts.join("\n\n"))
     }
 
+    /// The vault's upkeep, done as a Global Duty Review starts and for no other activation
+    /// (decision D149): settled workspaces are put away now, under the archive age the settings
+    /// name now, and what is left to file is listed for the review's pack. One asked for and let
+    /// go, or still waiting its turn, never gets here, and one back from suspension does not do
+    /// it again.
+    fn upkeep(&self, trigger: &Trigger) -> Option<crate::review_log::Consolidation> {
+        matches!(trigger, Trigger::Idle { .. }).then(|| {
+            let days = self.parts.live_settings.settings().vault.archive_after_days;
+            crate::review_log::consolidate(&self.parts.paths, days, chrono::Utc::now())
+        })
+    }
+
     /// The briefing pack for an activation (decision D88's third ring), logged for the board.
-    pub(super) fn briefing(&self, activation: &Activation, dossiers: &[crate::evidence::Dossier]) -> Option<String> {
+    /// `upkeep` is a Global Duty Review's (`Runner::upkeep`).
+    pub(super) fn briefing(
+        &self,
+        activation: &Activation,
+        dossiers: &[crate::evidence::Dossier],
+        upkeep: Option<&crate::review_log::Consolidation>,
+    ) -> Option<String> {
         let sources = crate::briefing::Sources {
             paths: &self.parts.paths,
             vault: self.parts.vault.as_deref(),
             valve: self.parts.valve.as_ref(),
         };
-        let pack = crate::briefing::pack(&sources, &activation.trigger, dossiers, chrono::Utc::now());
+        let pack = crate::briefing::pack(&sources, &activation.trigger, dossiers, upkeep, chrono::Utc::now());
         let pack = crate::briefing::BriefingPack {
             items: pack
                 .items
@@ -885,7 +902,11 @@ impl Runner {
             self.logs.event(&activation.id, &ActivationEvent::Started { at: now() });
             self.index(&activation, "started", "");
             let dossiers = self.dossiers(&activation.trigger);
-            let briefing = self.briefing(&activation, &dossiers).map(|pack| format!("{pack}\n\n")).unwrap_or_default();
+            let upkeep = self.upkeep(&activation.trigger);
+            let briefing = self
+                .briefing(&activation, &dossiers, upkeep.as_ref())
+                .map(|pack| format!("{pack}\n\n"))
+                .unwrap_or_default();
             let mut opening = Message::user_text(format!(
                 "{}\n\n{briefing}{}",
                 self.situation(&activation),
@@ -1468,7 +1489,7 @@ impl Runner {
     /// clocks are not told what came of it (decision D146): the next one is due as after any
     /// other, ten minutes on while nothing runs.
     fn review_passed(&self, activation: &Activation, why: &str, decision: &Decision, acted: bool, failed: bool) {
-        use crate::dmn::{Outcome, Pass, PassLog, Why};
+        use crate::review_log::{Outcome, Pass, PassLog, Why};
         let outcome = match (failed, acted) {
             (true, _) => Outcome::Failed,
             (false, true) => Outcome::Note,

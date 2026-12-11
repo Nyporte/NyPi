@@ -1,4 +1,4 @@
-// The board's addresses: the ones before D107, mapped to where they live now (so old links and
+// The board's addresses: the older ones, mapped to where they live now (so old links and
 // NyPi.app's notifications keep working), and what a page keeps in its own address.
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
@@ -63,6 +63,11 @@ export function legacyRedirect(pathname: string, search: string): string | null 
       return "/health?tab=devices";
     case "/system":
       return "/health?tab=system";
+    case "/brain": {
+      // The Global Duty Review's tab was named for its pass log (`dmn`) before decision D149.
+      if (q.get("tab") !== "dmn") return null;
+      return `/brain?${withParam(search, "tab", "review")}`;
+    }
     default:
       return null;
   }

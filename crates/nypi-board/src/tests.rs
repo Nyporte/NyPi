@@ -239,7 +239,7 @@ async fn the_system_map_is_served_and_follows_what_is_linked() {
         (node.state, node.status.clone())
     };
     let quiet: Topology = client.json("/api/topology").await;
-    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 70));
+    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
     assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 runtimes reporting".into()));
     assert_eq!(state(&quiet, "terminal"), (NodeState::Absent, "not open".into()));
     assert_eq!(state(&quiet, "hub").0, NodeState::Absent);
@@ -1004,15 +1004,18 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     nypi_core::outbox::Outbox::new(home.paths.outbox())
         .queue(nypi_core::inspector::AlertLevel::Warning, "run", &format!("Leaked {SECRET}"), None)
         .unwrap();
-    nypi_core::dmn::PassLog::new(home.paths.dmn_passes())
-        .append(&nypi_core::dmn::Pass {
-            at: home.ago(30),
-            tokens: 10,
-            task: Some("t-1".into()),
-            note: Some(format!("Found {SECRET}")),
-            ..nypi_core::dmn::Pass::now(nypi_core::dmn::Why::Quiet, nypi_core::dmn::Outcome::Note)
-        })
-        .unwrap();
+    {
+        use nypi_core::review_log::{Outcome, Pass, PassLog, Why};
+        PassLog::new(home.paths.dmn_passes())
+            .append(&Pass {
+                at: home.ago(30),
+                tokens: 10,
+                task: Some("t-1".into()),
+                note: Some(format!("Found {SECRET}")),
+                ..Pass::now(Why::Quiet, Outcome::Note)
+            })
+            .unwrap();
+    }
     nypi_core::schedule::ScheduleStore::new(home.paths.schedules())
         .add(
             nypi_core::schedule::Trigger::Every { minutes: 15 },
@@ -1053,7 +1056,11 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     fetch("/api/brain/portrait").await;
     let own: SelfView = serde_json::from_str(&fetch("/api/brain/self").await).unwrap();
     assert!(own.text.starts_with("Remember") && own.reflections.len() == 1);
-    fetch("/api/brain/dmn").await;
+    let review: nypi_board_proto::ReviewView = serde_json::from_str(&fetch("/api/brain/review").await).unwrap();
+    assert_eq!(
+        (review.passes.len(), review.passes[0].why, review.passes[0].outcome),
+        (1, nypi_board_proto::ReviewWhy::Quiet, nypi_board_proto::ReviewOutcome::Note)
+    );
     fetch("/api/brain/assets").await;
     let schedules: SchedulesView = serde_json::from_str(&fetch("/api/schedules").await).unwrap();
     assert!(schedules.schedules[0].text.starts_with("Rotate") && schedules.schedules[0].next_fire.is_some());

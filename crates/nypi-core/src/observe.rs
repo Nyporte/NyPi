@@ -472,7 +472,7 @@ fn health(sources: &Sources, hours: i64) -> String {
     let _ = write!(text, "\n\nNotices not yet seen by the user: {unseen}");
     if let Ok(settings) = crate::config::Settings::load(&sources.paths, &sources.cwd) {
         let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
-        let (reviews, tokens) = crate::dmn::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
+        let (reviews, tokens) = crate::review_log::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
         let _ = write!(
             text,
             "\n\nGlobal Duty Review: {} ({}); today: {reviews} review(s), {tokens} token(s)",

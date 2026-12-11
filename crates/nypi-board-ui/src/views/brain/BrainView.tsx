@@ -4,11 +4,12 @@
 import type { BrainSummary } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { useRememberedTab } from "@/lib/routes";
+import { REVIEW } from "@/lib/words";
 import { PageHead, Tabs, type TabDef } from "@/components/ui";
 import { Assets } from "./Assets";
-import { Dmn } from "./Dmn";
 import { Memory } from "./Memory";
 import { Portrait } from "./Portrait";
+import { Review } from "./Review";
 import { SelfReflections } from "./SelfReflections";
 import { Vault } from "./Vault";
 
@@ -19,8 +20,8 @@ export function BrainView() {
     { id: "memory", label: "Memory", count: sum?.memories },
     { id: "portrait", label: "Portrait", count: sum?.portraitTraits },
     { id: "self", label: "自省", count: sum?.reflections },
-    // The id is the pass log's older name, so an address saved before decision D145 still opens it.
-    { id: "dmn", label: "履职复盘", count: sum?.dmnToday },
+    // An address saved with the tab's older id (`?tab=dmn`) is led here by `legacyRedirect`.
+    { id: "review", label: REVIEW, count: sum?.reviewsToday },
     { id: "assets", label: "资产", count: sum?.assets },
   ];
   // Each tab keeps its own address (the note open in the Vault) for when it is opened again.
@@ -39,7 +40,7 @@ export function BrainView() {
           {tab === "memory" && <Memory />}
           {tab === "portrait" && <Portrait />}
           {tab === "self" && <SelfReflections />}
-          {tab === "dmn" && <Dmn />}
+          {tab === "review" && <Review />}
           {tab === "assets" && <Assets />}
         </div>
       )}
