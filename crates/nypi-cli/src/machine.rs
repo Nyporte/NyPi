@@ -12,8 +12,10 @@ use nypi_node::identity::Identity;
 
 use crate::supervisor;
 
+/// The user's own settings: a machine is joined, moved, or stopped with a file that does not read
+/// too, and the command says why (decision D156).
 fn settings(paths: &Paths) -> Settings {
-    Settings::load(paths, &paths.home).unwrap_or_default()
+    nypi_core::config::KeptSettings::home(paths).now(crate::warn)
 }
 
 /// Keep `--entry` in the settings, so the supervisor's services use it too, and every later

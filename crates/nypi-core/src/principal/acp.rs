@@ -29,11 +29,9 @@ use tokio_util::task::AbortOnDropHandle;
 use super::lockdown::{Lockdown, permission_answer};
 use crate::acp::{AcpClient, AcpConnection, AcpConnector, AcpLaunch, Incoming};
 use crate::acp_worker::{
-    AcpTurn, PROTOCOL_VERSION, SessionWants, Translate, chunk_text, configure, new_session, usage_of,
+    AcpTurn, CANCEL_GRACE, SessionWants, Translate, chunk_text, configure, handshake, new_session, usage_of,
 };
 
-/// How long a stopped prompt may take to end before its session is given up.
-const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// How long the agent may go on after a call that ended the activation: its closing words, and
 /// calls it made beside that one.
 const CLOSING: Duration = Duration::from_secs(20);
@@ -186,21 +184,7 @@ impl Daemon {
                 let _ = out.send(answer.to_string());
             }
         });
-        let init = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-                    "clientInfo": { "name": "nypi", "version": env!("CARGO_PKG_VERSION") },
-                }),
-            )
-            .await
-            .map_err(|error| format!("{agent} did not start its protocol: {error}"))?;
-        let version = init["protocolVersion"].as_u64().unwrap_or(0);
-        if version != PROTOCOL_VERSION {
-            return Err(format!("{agent} speaks ACP version {version}; NyPi speaks version {PROTOCOL_VERSION}"));
-        }
+        let init = handshake(&client, agent).await?;
         let capabilities = crate::attachments::PromptCapabilities::of(&init);
         Ok(Daemon { agent: agent.to_string(), client, sessions, cwd, capabilities })
     }

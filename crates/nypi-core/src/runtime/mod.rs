@@ -41,6 +41,7 @@ use crate::status::{self, RunStatus};
 
 mod active;
 mod assembly;
+mod beside;
 mod compactor;
 mod controls;
 mod mcp;
@@ -172,7 +173,8 @@ pub struct RuntimeOptions {
     /// The model settings as the files say now, shared with the runtime this one was made
     /// beside (decision D106); a runtime of its own without one.
     pub live_settings: Option<Arc<crate::live_settings::LiveSettings>>,
-    /// The hub's flag for a move under way, when a hub made this runtime.
+    /// The hub's flag for a move under way, when a hub made this runtime; a flag of its own
+    /// without one, which the hub served on it then shares (decision D156).
     pub handing_over: Option<HandingOver>,
     /// How a task's ACP agent is reached (decision D109): starting its program when None, a
     /// connection in memory in the tests.
@@ -391,10 +393,9 @@ pub struct Runtime {
     live_settings: Arc<crate::live_settings::LiveSettings>,
     /// What of `live_settings` this runtime has taken (decision D106).
     live_cursor: crate::live_settings::LiveCursor,
-    /// The hub's flag for a move under way: a run stopped while it is on stays running.
+    /// The hub's flag for a move under way: a run stopped while it is on stays running. Given in
+    /// its options, or its own, which a hub made on this runtime takes as the hub's (decision D156).
     handing_over: HandingOver,
-    /// The same flag, where the `delegate` tool reads it when a delegation starts.
-    shared_handover: Arc<Mutex<HandingOver>>,
     /// The session's tool result references.
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
     /// Reflections running in the background, with those of the runtimes made beside this one.
@@ -535,28 +536,17 @@ impl Runtime {
 
     /// The options for a runtime that works beside this one on a task of its own (decision
     /// D78): the same home, folder, place, model, and tools, a new session, and a thread of its
-    /// own, named `thread`, on the same pulse bus.
+    /// own, named `thread`, on the same pulse bus (`Beside`, decision D156).
     pub fn beside(&self, thread: &str) -> RuntimeOptions {
-        RuntimeOptions {
-            session: SessionMode::New,
-            model: Some(self.work_model_now()),
-            pulses: Some(self.bus.root().scoped(thread)),
-            parent_task: None,
-            live_settings: Some(self.live_settings.clone()),
-            handing_over: Some(self.handing_over.clone()),
-            engine: Engine::Model,
-            registry: Some(self.registry.clone()),
-            reflections: Some(self.reflections.clone()),
-            beside: true,
-            ..self.made_from.clone()
+        beside::Beside {
+            model: self.work_model_now(),
+            bus: self.bus.clone(),
+            live_settings: self.live_settings.clone(),
+            handing_over: self.handing_over.clone(),
+            registry: self.registry.clone(),
+            reflections: self.reflections.clone(),
         }
-    }
-
-    /// Share the hub's flag for a move (decision D95): set before the runtime's runs or the
-    /// runtimes made beside it start, so every one of them sees the same.
-    pub fn share_handover(&mut self, flag: HandingOver) {
-        *self.shared_handover.lock().unwrap() = flag.clone();
-        self.handing_over = flag;
+        .template(&self.made_from, thread)
     }
 
     /// Start the observer of this runtime's runs, once, where Thinking is on (decision D78).
@@ -803,7 +793,8 @@ impl Runtime {
         self.live_settings.clone()
     }
 
-    /// The hub's flag for a move, as this runtime was given it.
+    /// The hub's flag for a move, as this runtime was given it or made it: what a hub that serves
+    /// this runtime shares with every runtime it makes.
     pub fn handing_over(&self) -> HandingOver {
         self.handing_over.clone()
     }
@@ -811,10 +802,7 @@ impl Runtime {
     /// The model a task started now works on: the one the settings chose since this runtime
     /// started, else this runtime's own.
     pub fn work_model_now(&self) -> String {
-        match self.live_settings.model("defaultModel") {
-            Some(Some(reference)) if self.registry.find(&reference).is_some() => reference,
-            _ => self.model().reference(),
-        }
+        beside::named_work_model(&self.live_settings, &self.registry).unwrap_or_else(|| self.model().reference())
     }
 
     /// Take what the settings files changed since this runtime last looked (decision D106): the
@@ -871,7 +859,15 @@ impl Runtime {
             return;
         }
         self.folder_seen = seen;
-        let Ok(settings) = Settings::load(&self.paths, &self.cwd) else { return };
+        // Files that no longer read leave the runtime as it was, said once for this change of
+        // them (decision D156); the next change is looked at again.
+        let settings = match Settings::load(&self.paths, &self.cwd) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let why = format!("{error}; this conversation keeps the settings it has");
+                return self.raise(sink, Alert::new(AlertLevel::Warning, why));
+            }
+        };
         let extra: Vec<PathBuf> = settings.skill_paths.iter().map(|p| expand_home(p)).collect();
         let trusted = crate::trust::TrustStore::new(&self.paths).resolve(&self.cwd).is_trusted();
         let project = (settings.untrusted_project.is_empty() && trusted).then_some(self.cwd.as_path());

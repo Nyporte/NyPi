@@ -702,26 +702,12 @@ impl TaskPool {
         task: &TaskId,
         specialist: Option<&crate::specialist::Specialist>,
     ) -> Result<WorkerHandle, String> {
-        let own = self.0.own.beside(&format!("task:{task}"));
+        let thread = format!("task:{task}");
+        let own = self.0.own.beside(&thread);
+        // A specialist's profile on the conversation's template, as a delegation's (decision D156).
         let (options, owner) = match specialist {
             Some(specialist) => {
-                let options = specialist.native_options(&own.cwd, None);
-                let options = crate::runtime::RuntimeOptions {
-                    paths: own.paths.clone(),
-                    pulses: own.pulses.clone(),
-                    stream_fn: own.stream_fn.clone(),
-                    extra_model: own.extra_model.clone(),
-                    devices: own.devices.clone(),
-                    live_settings: own.live_settings.clone(),
-                    handing_over: own.handing_over.clone(),
-                    harness_host: own.harness_host.clone(),
-                    registry: own.registry.clone(),
-                    reflections: own.reflections.clone(),
-                    session: crate::runtime::SessionMode::New,
-                    model: options.model.clone().or(own.model.clone()),
-                    ..options
-                };
-                (options, specialist.name.clone())
+                (own.with_profile(specialist.native_options(&own.cwd, None), &thread), specialist.name.clone())
             }
             None => (own, "worker".to_string()),
         };

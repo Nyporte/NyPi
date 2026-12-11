@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::runner::Activation;
 use crate::config::Paths;
 
 use super::*;
@@ -286,6 +287,34 @@ pub fn activation_lines(paths: &Paths) -> Vec<ActivationLine> {
     activation_index(paths).as_ref().clone()
 }
 
+/// A step of an activation's life, as `Logs::moved` writes it to its story and the index.
+pub(super) enum Transition {
+    /// Made; `summary` says why, for one made again.
+    Created {
+        summary: String,
+    },
+    Started,
+    /// Back from a suspension, with what was decided while it waited.
+    Resumed {
+        delta: String,
+    },
+    Suspended {
+        by: String,
+    },
+    /// Ended, with what its model calls spent.
+    Finished {
+        summary: String,
+    },
+    /// Ended with no model call, for `why`.
+    Unspent {
+        why: String,
+    },
+    /// Reviewed in the activation `into`, with the task it was of.
+    JoinedInto {
+        into: String,
+    },
+}
+
 /// Writes what an activation does, scrubbed of secrets.
 #[derive(Clone)]
 pub(super) struct Logs {
@@ -312,7 +341,97 @@ impl Logs {
         }
     }
 
-    pub(super) fn line(&self, line: ActivationLine) {
+    /// An activation moved on (decision D156): the event in its story and the line in the index,
+    /// written together here and nowhere else, so neither is ever without the other.
+    pub(super) fn moved(&self, activation: &Activation, transition: Transition) {
+        let at = now();
+        let (event, state, summary) = match transition {
+            Transition::Created { summary } => (
+                ActivationEvent::Created {
+                    at: at.clone(),
+                    priority: activation.priority,
+                    topic: activation.topic.clone(),
+                    trigger: Box::new(activation.trigger.clone()),
+                    trace_id: Some(activation.trace_id.clone()),
+                },
+                "created",
+                summary,
+            ),
+            Transition::Started => (ActivationEvent::Started { at: at.clone() }, "started", String::new()),
+            Transition::Resumed { delta } => {
+                (ActivationEvent::Resumed { at: at.clone(), delta_summary: delta }, "resumed", String::new())
+            }
+            Transition::Suspended { by } => (
+                ActivationEvent::Suspended {
+                    at: at.clone(),
+                    by_activation: by.clone(),
+                    step_count: activation.steps.load(std::sync::atomic::Ordering::SeqCst),
+                    at_decision_seq: activation.at_decision_seq,
+                },
+                "suspended",
+                by,
+            ),
+            Transition::Finished { summary } => {
+                let spent = &activation.spent;
+                let event = ActivationEvent::Finished {
+                    at: at.clone(),
+                    summary: summary.clone(),
+                    tokens: activation.tokens,
+                    cost: activation.cost,
+                    model: spent.model.clone(),
+                    duration_ms: spent.run_ms,
+                    input_tokens: spent.input,
+                    cache_read_tokens: spent.cache_read,
+                    cache_write_tokens: spent.cache_write,
+                    output_tokens: spent.output,
+                };
+                (event, "finished", summary)
+            }
+            Transition::Unspent { why } => (ActivationEvent::finished_unspent(why.clone()), "finished", why),
+            Transition::JoinedInto { into } => {
+                (ActivationEvent::finished_unspent(format!("reviewed with activation {into}")), "joined", into)
+            }
+        };
+        self.event(&activation.id, &event);
+        self.line(ActivationLine {
+            id: activation.id.clone(),
+            at,
+            state: state.into(),
+            priority: Some(activation.priority),
+            kind: activation.trigger.kind().into(),
+            topic: activation.topic.clone(),
+            summary,
+            trace_id: Some(activation.trace_id.clone()),
+        });
+    }
+
+    /// A signal of the user's that joined the activation `into` while it ran: never an
+    /// activation of its own, its story says it was made and where it went, and the index that
+    /// it joined.
+    pub(super) fn joined_running(&self, id: &str, topic: &str, trigger: Trigger, trace_id: &str, into: &str) {
+        let at = now();
+        let created = ActivationEvent::Created {
+            at: at.clone(),
+            priority: Priority::P0,
+            topic: topic.into(),
+            trigger: Box::new(trigger),
+            trace_id: Some(trace_id.into()),
+        };
+        self.event(id, &created);
+        self.event(id, &ActivationEvent::finished_unspent(format!("joined activation {into}")));
+        self.line(ActivationLine {
+            id: id.into(),
+            at,
+            state: "joined".into(),
+            priority: Some(Priority::P0),
+            kind: "userSignal".into(),
+            topic: topic.into(),
+            summary: into.into(),
+            trace_id: Some(trace_id.into()),
+        });
+    }
+
+    fn line(&self, line: ActivationLine) {
         let Some(clean) = self.clean(&line) else { return };
         let index = self.paths.activations_index();
         if crate::jsonl::append(&index, &clean).is_ok() {
@@ -350,6 +469,41 @@ pub fn saved_status(paths: &Paths) -> Option<SavedStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision D156: each step of an activation's life is written to its story and the index
+    /// together, by `Logs::moved` alone, with the state the index has always named it by.
+    #[test]
+    fn every_step_goes_to_the_story_and_the_index_together() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let logs = Logs { paths: paths.clone(), scrubber: crate::shared::live_scrubber(home.path()) };
+        let trigger = Trigger::Idle { why: "quiet".into(), digest: String::new() };
+        let activation = Activation::of(super::super::runner::Wake { id: "a-9".into(), trigger, cause: None });
+        let steps = [
+            Transition::Created { summary: String::new() },
+            Transition::Started,
+            Transition::Suspended { by: "a-10".into() },
+            Transition::Resumed { delta: "- (nothing was decided)".into() },
+            Transition::Finished { summary: "done".into() },
+        ];
+        for step in steps {
+            logs.moved(&activation, step);
+        }
+        logs.moved(&activation, Transition::JoinedInto { into: "a-11".into() });
+        let lines = activation_lines(&paths);
+        let states: Vec<&str> = lines.iter().map(|line| line.state.as_str()).collect();
+        assert_eq!(states, ["created", "started", "suspended", "resumed", "finished", "joined"]);
+        assert!(
+            lines.iter().all(|line| line.id == "a-9" && line.trace_id.as_deref() == Some(activation.trace_id.as_str()))
+        );
+        assert_eq!((lines[2].summary.as_str(), lines[5].summary.as_str()), ("a-10", "a-11"));
+        let story: Vec<ActivationEvent> =
+            crate::jsonl::records::<ActivationEvent>(&paths.activation_log("a-9")).to_vec();
+        assert_eq!(story.len(), lines.len(), "one event for each line");
+        assert!(
+            matches!(&story[5], ActivationEvent::Finished { summary, .. } if summary == "reviewed with activation a-11")
+        );
+    }
 
     /// A secret JSON text would escape (a newline, a quote, a backslash, a tab) is taken out of
     /// every record the Principal writes, and each still reads (it was turned into `null`).

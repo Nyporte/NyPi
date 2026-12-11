@@ -417,10 +417,9 @@ pub(crate) async fn serve_parts(
     parts: Parts,
 ) -> Ended {
     let Parts { channels, telegram, nodes, network, rounds, opened } = parts;
-    let mut home = home;
-    let handover = Arc::new(Handover::default());
-    // Every runtime of this hub sees a move under way the same (decision D95).
-    home.share_handover(handover.flag.clone());
+    // Every runtime of this hub sees a move under way the same (decision D95): the home runtime's
+    // own flag, given to each runtime made after it (decision D156).
+    let handover = Arc::new(Handover::of(home.handing_over()));
     let paths = home.paths.clone();
     let cwd = home.cwd.clone();
     // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when

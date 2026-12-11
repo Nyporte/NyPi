@@ -22,7 +22,8 @@ const RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// version) is stopped first, since the hub's takes its port. A board that cannot start is
 /// logged, and the hub runs without it.
 pub fn in_hub(paths: &nypi_core::config::Paths) -> Option<std::sync::Arc<dyn nypi_hub::board_host::HostedBoard>> {
-    let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
+    let settings =
+        nypi_core::config::KeptSettings::home(paths).now(|why| nypi_hub::daemon::log(&format!("warning: {why}")));
     if !settings.board.enabled {
         return None;
     }

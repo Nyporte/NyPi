@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::{KeptSettings, Paths};
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
 use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::{PulseBus, PulsePayload, PulseSource};
@@ -44,10 +44,13 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut checked = BTreeMap::new();
+        // Held for as long as the hub runs: a settings file that stops reading keeps the last
+        // good read, the sandbox's included (decision D156).
+        let kept = KeptSettings::home(&paths);
         let mut interval = tokio::time::interval(CHECK_EVERY);
         loop {
             interval.tick().await;
-            let round = run_once(&paths, &mut checked, Some(&bus), devices.clone());
+            let round = run_once(&paths, &kept, &mut checked, Some(&bus), devices.clone());
             let round = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, round).await.unwrap_or_default();
             for (level, message) in round.reports {
                 inspector.alert(Alert::new(level, message.clone()));
@@ -64,13 +67,14 @@ pub fn spawn(
 /// One round: fire what is due.
 async fn run_once(
     paths: &Paths,
+    kept: &KeptSettings,
     checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
     bus: Option<&PulseBus>,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> Round {
     // A command condition was written by the agent and runs here unattended: under the tool
     // sandbox, built from the user's own settings (never a project's).
-    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
+    let settings = kept.now(|why| crate::daemon::log(&format!("warning: {why}")));
     let protected = nypi_core::protected::Protected::new(paths, &settings.env_files);
     let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&settings.sandbox, &protected);
     let store = ScheduleStore::new(paths.schedules()).sandboxed(sandbox).with_devices(devices);
@@ -239,12 +243,15 @@ mod tests {
         let mut triggered = bus.subscribe("test", &[nypi_core::pulse::PulseKind::Triggered]);
 
         let mut checked = BTreeMap::new();
-        let round = run_once(&paths, &mut checked, Some(&bus), None).await;
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut checked, Some(&bus), None).await;
         assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
         assert!(round.orders.is_empty(), "a notice is nothing to carry out");
         let pulse = triggered.try_recv().unwrap();
         assert_eq!(pulse.source, PulseSource::Timer { schedule: id.clone() });
-        assert!(run_once(&paths, &mut checked, Some(&bus), None).await.reports.is_empty(), "recorded, so never twice");
+        assert!(
+            run_once(&paths, &KeptSettings::home(&paths), &mut checked, Some(&bus), None).await.reports.is_empty(),
+            "recorded, so never twice"
+        );
         assert!(store.get(&id).unwrap().finished);
     }
 
@@ -257,7 +264,7 @@ mod tests {
         let action = Action::Prompt { text: "run the backup".into() };
         let id = store.add(Trigger::At { at: past }, action, "user", work.path(), false).unwrap();
 
-        let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
         assert!(round.reports.is_empty(), "the conversation says what comes of it: {:?}", round.reports);
         let [Order::Prompt { schedule, cwd, text, source, cause: None, .. }] = round.orders.as_slice() else {
             panic!("one prompt to carry out: {:?}", round.orders)
@@ -281,7 +288,7 @@ mod tests {
         };
         set(Action::Prompt { text: "run the backup".into() });
         set(Action::Notify { text: "Call the dentist".into() });
-        let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
         assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
         assert!(matches!(round.orders.as_slice(), [Order::Prompt { .. }]), "still carried out: {:?}", round.orders);
     }
@@ -298,7 +305,7 @@ mod tests {
         let action = Action::Prompt { text: "run the backup, {{by}}".into() };
         let store = ScheduleStore::new(paths.schedules());
         store.add(Trigger::At { at: past }, action, "Lucia", home.path(), false).unwrap();
-        let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
         let [Order::Prompt { text, .. }] = round.orders.as_slice() else { panic!("{:?}", round.orders) };
         assert!(text.starts_with("Fired: ") && text.contains("; Lucia; "), "{text}");
         assert!(text.ends_with("\n\nrun the backup, {{by}}"), "the schedule's own text is put in as it is: {text}");
@@ -347,7 +354,7 @@ mod tests {
 
         let mut checked = BTreeMap::new();
         // Not there yet, as mini's own folder says (the file exists on this side under no name).
-        let round = run_once(&paths, &mut checked, None, lookup()).await;
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await;
         assert!(round.reports.is_empty(), "{:?}", round.reports);
         assert!(store.get(&id).unwrap().observed.unwrap().starts_with("failed"));
 
@@ -355,13 +362,13 @@ mod tests {
         devices.1.store(true, std::sync::atomic::Ordering::SeqCst);
         std::fs::write(site.path().join("ready.flag"), "").unwrap();
         checked.clear();
-        assert!(run_once(&paths, &mut checked, None, lookup()).await.reports.is_empty());
+        assert!(run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await.reports.is_empty());
         assert!(store.get(&id).unwrap().observed.unwrap().starts_with("failed"));
 
         // Back, and the file is there on mini: the schedule fires.
         devices.1.store(false, std::sync::atomic::Ordering::SeqCst);
         checked.clear();
-        let round = run_once(&paths, &mut checked, None, lookup()).await;
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await;
         assert!(
             round.reports.iter().any(|(_, text)| text.contains("the build on mini is ready")),
             "{:?}; last observed {:?}",
@@ -383,7 +390,7 @@ mod tests {
         ];
         for file in files {
             std::fs::write(paths.settings(), file).unwrap();
-            let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
+            let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
             assert!(round.orders.is_empty() && round.reports.is_empty(), "{file}: {round:?}");
         }
         assert!(!paths.dmn_passes().exists(), "and nothing was recorded as a pass");

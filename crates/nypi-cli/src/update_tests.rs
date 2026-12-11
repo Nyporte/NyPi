@@ -405,8 +405,12 @@ async fn a_new_binary_restarts_what_ran_the_old_one_and_a_supervisor_that_cannot
         assert_eq!(crate::supervisor::guard_starts(&paths).await, None, "start {start} is the new binary's to take");
     }
     assert_eq!(update::pending(&paths).unwrap().supervisor_starts, crate::supervisor::PENDING_STARTS);
-    let said = crate::supervisor::guard_starts(&paths).await.expect("put back");
-    assert!(said.contains("rolled back to v0.4.0"), "{said}");
+    // A settings file that does not read never keeps the old binary from being put back, or the
+    // user from being told (decision D156).
+    std::fs::write(paths.settings(), "{ \"notify\": ").unwrap();
+    assert_eq!(crate::supervisor::run(&paths, &paths.home).await.unwrap(), 75, "put back, to start again on it");
+    let told = nypi_core::outbox::Outbox::new(paths.outbox()).load();
+    assert!(told.iter().any(|notice| notice.text.contains("rolled back to v0.4.0")), "{told:?}");
     assert_eq!(installed(&paths), b"old");
     assert!(update::pending(&paths).is_none());
     assert_eq!(crate::supervisor::guard_starts(&paths).await, None, "nothing pending: nothing to count");

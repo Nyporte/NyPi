@@ -1,5 +1,5 @@
-//! Tests of the settings: embedding sources, the entry and older files' keys, and what a trusted
-//! folder may set.
+//! Tests of the settings: embedding sources, the entry and older files' keys, what a trusted
+//! folder may set, and what a file that does not read means.
 
 mod embedding_source_tests {
     use super::super::*;
@@ -708,7 +708,7 @@ mod project_settings_tests {
     }
 
     /// The switch is read again when the file changes (decision D145): what the board's toggle
-    /// writes (`update_global_section`) is what the next reader of `LiveSettings` sees, with no
+    /// writes (`save_global`) is what the next reader of `LiveSettings` sees, with no
     /// restart, and so is a change made by hand. The rest of the file stays as it was.
     #[test]
     fn the_switch_is_followed_as_the_file_changes() {
@@ -719,12 +719,7 @@ mod project_settings_tests {
         let started = Settings::load(&paths, &paths.home).unwrap();
         let live = crate::live_settings::LiveSettings::new(&paths, &paths.home, &started);
         assert!(!live.settings().global_review.enabled, "the old file's own word");
-        let set = |enabled: bool| {
-            Settings::update_global_section(&paths, "globalReview", |section| {
-                section.insert("enabled".into(), json!(enabled));
-            })
-            .unwrap()
-        };
+        let set = |enabled: bool| Settings::save_global(&paths, &["globalReview", "enabled"], json!(enabled)).unwrap();
         set(true);
         assert!(live.settings().global_review.enabled, "on at once, whatever the old section says");
         set(false);
@@ -736,5 +731,138 @@ mod project_settings_tests {
             file,
             json!({ "agentName": "Lucia", "dmn": { "enabled": false }, "globalReview": { "enabled": true } })
         );
+    }
+}
+
+/// Decision D156: one meaning for a settings file that does not read.
+mod read_tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+
+    use super::super::*;
+
+    fn home() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().to_path_buf() };
+        (dir, paths)
+    }
+
+    /// Only a file that is not there is the defaults; every other failure is its own typed error,
+    /// whose words name no path of this machine and nothing of the file.
+    #[test]
+    fn a_file_that_does_not_read_is_a_typed_error_never_the_defaults() {
+        let (_dir, paths) = home();
+        let as_json = |settings: Settings| serde_json::to_value(settings).unwrap();
+        let defaults = as_json(Settings::default());
+        assert_eq!(as_json(Settings::load(&paths, &paths.home).unwrap()), defaults, "no file: the defaults");
+
+        std::fs::write(paths.settings(), "{\n  \"agentName\": \"sk-cut-off\",\n  }").unwrap();
+        let error = Settings::load(&paths, &paths.home).unwrap_err();
+        assert_eq!(error, SettingsError::NotJson { file: SettingsFile::Own, line: 3, column: 3 });
+        assert_eq!(error.to_string(), "settings.json is not JSON at line 3, column 3");
+
+        std::fs::write(paths.settings(), b"{ \"agentName\": \"\xff\xfe\" }").unwrap();
+        assert!(
+            matches!(Settings::load(&paths, &paths.home), Err(SettingsError::NotJson { line: 1, .. })),
+            "text that is not UTF-8 is not JSON"
+        );
+
+        std::fs::write(paths.settings(), json!({ "watchdog": { "enabled": "sk-value" } }).to_string()).unwrap();
+        let error = Settings::load(&paths, &paths.home).unwrap_err();
+        assert_eq!(error, SettingsError::NotSettings { section: Some("watchdog".into()) });
+        assert!(!error.to_string().contains("sk-"), "{error}");
+        std::fs::write(paths.settings(), "[1, 2]").unwrap();
+        assert_eq!(Settings::load(&paths, &paths.home).unwrap_err(), SettingsError::NotSettings { section: None });
+
+        std::fs::remove_file(paths.settings()).unwrap();
+        std::fs::create_dir(paths.settings()).unwrap();
+        let error = Settings::load(&paths, &paths.home).unwrap_err();
+        assert!(matches!(error, SettingsError::Unreadable { file: SettingsFile::Own, .. }), "{error:?}");
+        assert!(error.to_string().starts_with("settings.json could not be read: "), "{error}");
+        std::fs::remove_dir(paths.settings()).unwrap();
+    }
+
+    /// A file there that the user cannot read is no missing file (decision D135).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_read_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths) = home();
+        std::fs::write(paths.settings(), "{}").unwrap();
+        std::fs::set_permissions(paths.settings(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that may read anything (root) reads it anyway.
+        if std::fs::read(paths.settings()).is_err() {
+            assert_eq!(
+                Settings::load(&paths, &paths.home).unwrap_err(),
+                SettingsError::Unreadable { file: SettingsFile::Own, kind: std::io::ErrorKind::PermissionDenied }
+            );
+        }
+        std::fs::set_permissions(paths.settings(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// A trusted project's file that is not JSON is named as the project's.
+    #[test]
+    fn a_projects_file_that_is_not_json_is_the_projects() {
+        let (_dir, paths) = home();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(work.path().join(".nypi")).unwrap();
+        std::fs::write(work.path().join(".nypi/settings.json"), "{ nope").unwrap();
+        crate::trust::TrustStore::new(&paths).set(work.path(), Some(true)).unwrap();
+        let error = Settings::load(&paths, work.path()).unwrap_err();
+        assert!(matches!(error, SettingsError::NotJson { file: SettingsFile::Project, .. }), "{error:?}");
+    }
+
+    /// The keep-going rule: the last good read stands while the file does not read, and why is
+    /// said once for each reason; with none read yet, the defaults.
+    #[test]
+    fn what_must_go_on_keeps_the_last_good_read_and_says_why_once() {
+        let (_dir, paths) = home();
+        let said = RefCell::new(Vec::<String>::new());
+        let say = |why: &str| said.borrow_mut().push(why.to_string());
+
+        std::fs::write(paths.settings(), "{ \"agentName\": ").unwrap();
+        let fresh = KeptSettings::home(&paths);
+        let as_json = |settings: Settings| serde_json::to_value(settings).unwrap();
+        assert_eq!(as_json(fresh.now(say)), as_json(Settings::default()), "none read yet: the defaults");
+        assert_eq!(
+            said.borrow().as_slice(),
+            ["settings.json is not JSON at line 1, column 15; going on with the defaults"]
+        );
+
+        std::fs::write(paths.settings(), json!({ "agentName": "Iris" }).to_string()).unwrap();
+        let kept = KeptSettings::home(&paths);
+        assert_eq!(kept.now(say).agent_name, "Iris");
+        std::fs::write(paths.settings(), json!({ "agentName": "Iris" }).to_string() + ",").unwrap();
+        for _ in 0..3 {
+            assert_eq!(kept.now(say).agent_name, "Iris", "the last good read stands");
+        }
+        assert_eq!(said.borrow().len(), 2, "said once: {:?}", said.borrow());
+        assert!(said.borrow()[1].ends_with("; going on with the settings last read"), "{:?}", said.borrow());
+
+        std::fs::write(paths.settings(), json!({ "retry": { "enabled": "yes" } }).to_string()).unwrap();
+        assert_eq!(kept.now(say).agent_name, "Iris");
+        assert_eq!(said.borrow().len(), 3, "a new reason is said too");
+
+        std::fs::write(paths.settings(), json!({ "agentName": "Vera" }).to_string()).unwrap();
+        assert_eq!(kept.now(say).agent_name, "Vera");
+        std::fs::write(paths.settings(), "{").unwrap();
+        assert_eq!(kept.now(say).agent_name, "Vera");
+        assert_eq!(said.borrow().len(), 4, "once it read again, a failure is new again");
+    }
+
+    /// The one writer: a key is set and the rest of the file kept; one that is not JSON is refused
+    /// and left as it is.
+    #[test]
+    fn one_writer_sets_a_key_and_refuses_a_file_that_is_not_json() {
+        let (_dir, paths) = home();
+        std::fs::write(paths.settings(), json!({ "agentName": "Lucia", "globalReview": "odd" }).to_string()).unwrap();
+        Settings::save_global(&paths, &["globalReview", "enabled"], json!(false)).unwrap();
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
+        assert_eq!(file, json!({ "agentName": "Lucia", "globalReview": { "enabled": false } }));
+        std::fs::write(paths.settings(), "{ \"agentName\": ").unwrap();
+        let error = Settings::save_global(&paths, &["agentName"], json!("Iris")).unwrap_err();
+        assert!(format!("{error:#}").contains("settings.json is not JSON at line 1"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), "{ \"agentName\": ");
     }
 }

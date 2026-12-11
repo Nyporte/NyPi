@@ -9,7 +9,7 @@ use std::io::{IsTerminal, Read};
 
 use anyhow::Context as _;
 use nypi_ai::ThinkingLevel;
-use nypi_core::config::Paths;
+use nypi_core::config::{KeptSettings, Paths};
 use nypi_core::runtime::{Job, Runtime, RuntimeOptions, SessionMode};
 
 use crate::cli::{
@@ -19,7 +19,7 @@ use crate::cli::{
 use crate::run_once::print_mode;
 use crate::{
     acp, admin, board, client, commands, daemon, eval, machine, mcp_bridge, memory, node, notify, review, rpc,
-    settings_with_keys, supervisor, tasks, trust, tui, unattended, update,
+    settings_with_keys, supervisor, tasks, trust, tui, unattended, update, warn,
 };
 
 /// Run what the command line asked for, and give the process its exit code.
@@ -114,7 +114,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Some(Command::Relay { action: RelayAction::Run }) => {
             let paths = Paths::discover();
-            let settings = nypi_core::config::Settings::load(&paths, &paths.home).unwrap_or_default();
+            let settings = KeptSettings::home(&paths).now(warn);
             return nypi_mesh::relay::run(&paths, nypi_hub::mesh::relay(&settings.relay)).await;
         }
         Some(Command::Relay { action: RelayAction::Down }) => return machine::relay_down(&Paths::discover()),
@@ -148,7 +148,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
             let paths = Paths::discover();
             let Some(link) = client::to_daemon(&paths, true).await? else { return Ok(1) };
             // The full-screen UI when asked for (`--tui`, or `"tui": true`), as plain `nypi` gives.
-            let settings = nypi_core::config::Settings::load(&paths, &cwd).unwrap_or_default();
+            let settings = KeptSettings::new(&paths, &cwd).now(warn);
             let at_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let way = match (cli.common.tui || settings.tui) && !cli.common.no_tui && at_terminal {
                 true => Way::FullScreen(None),
@@ -292,7 +292,7 @@ fn session_of(common: &crate::cli::CommonArgs) -> SessionMode {
 /// already keeps its own, so with one they are refused. `--on` names a folder on a device the hub
 /// reaches.
 async fn converse(cli: &Cli, paths: &Paths, cwd: &std::path::Path) -> anyhow::Result<i32> {
-    let settings = nypi_core::config::Settings::load(paths, cwd).unwrap_or_default();
+    let settings = KeptSettings::new(paths, cwd).now(warn);
     let way = Way::of(cli, &settings, paths, cwd)?;
     let show_thinking = !cli.common.hide_thinking;
     // A conversation at another device: the hub holds it, and that device's node does the work.

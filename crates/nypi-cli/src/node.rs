@@ -74,7 +74,8 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
     );
     // The hub may ask this machine to update (decision D98): it checks the release itself, against
     // its own release key, and starts again on it once it has answered.
-    let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
+    // Read as `this_computer` read them just now, which fails on a file that does not read.
+    let settings = nypi_core::config::Settings::load(paths, &paths.home)?;
     node.set_relay(settings.relay.enabled);
     let updating = paths.clone();
     node.on_update(Arc::new(move |version| {

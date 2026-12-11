@@ -46,7 +46,7 @@ pub use journal::{
 pub(crate) use acp::on_this_computer;
 pub use fallback::AcpSource;
 
-use journal::Logs;
+use journal::{Logs, Transition};
 use runner::{Runner, Touched, Wake};
 use tools::{Attributing, ConcludeActivation, InspectTaskEvidence, StimulateChat, task_tools};
 

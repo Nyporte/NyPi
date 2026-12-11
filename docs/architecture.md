@@ -81,8 +81,8 @@ Notable module folders:
 
 | Folder | What is in it |
 |---|---|
-| `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, its options, its `Driver`, the run under way and what a run changes for its own sake, the folder's configuration), `active.rs` (the run under way as a guard, decision D134), `assembly.rs` (how one is put together, decision D124: the harness every runtime stands on, then NyPi's own model or an ACP agent fitted on it, `Engine`), `preparation.rs` (the prompt's sources, the transcript's system message, the hook that prepares each turn), `compactor.rs` (compaction), `run.rs` (a prompt and its `RunRequest` become a run), `tasks.rs` (the ledger side, resuming, installing an ACP agent), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
-| `nypi-core/src/config.rs`, `config/` | The settings (decision D136): `config.rs` (`Settings`, its loading, models and keys), `surfaces.rs` (the sections of the parts around a run: notices, channels, the hub, the relay, the board, updates), `project.rs` (what a trusted folder may set, here and on another device), `tests.rs`; how an embedding source is made from its setting is `embedding.rs`'s |
+| `nypi-core/src/runtime/` | The `Runtime` every run goes through: `mod.rs` (the type, its options, its `Driver`, the run under way and what a run changes for its own sake, the folder's configuration), `active.rs` (the run under way as a guard, decision D134), `assembly.rs` (how one is put together, decision D124: the harness every runtime stands on, then NyPi's own model or an ACP agent fitted on it, `Engine`), `beside.rs` (what a runtime made beside another shares with it, and a specialist's profile put on it, decision D156), `preparation.rs` (the prompt's sources, the transcript's system message, the hook that prepares each turn), `compactor.rs` (compaction), `run.rs` (a prompt and its `RunRequest` become a run), `tasks.rs` (the ledger side, resuming, installing an ACP agent), `sessions.rs`, `controls.rs` (model and settings), `mcp.rs` |
+| `nypi-core/src/config.rs`, `config/` | The settings (decision D136): `config.rs` (`Settings`, its loading, models and keys), `surfaces.rs` (the sections of the parts around a run: notices, channels, the hub, the relay, the board, updates), `project.rs` (what a trusted folder may set, here and on another device), `read.rs` (what a file that does not read means, `SettingsError`, and `KeptSettings`, the one keep-going read, decision D156), `tests.rs`; how an embedding source is made from its setting is `embedding.rs`'s |
 | `nypi-core/src/inspector/` | The Inspector (§3.5, decision D124): `mod.rs` (the facade and the one gate every call passes), `audit.rs` (the audit log's writer), `alerts.rs` (alerts and the newest kept), `judge.rs` (where a call is judged: the runtime's own place or the target it is routed to), `shell.rs` (what a shell command would run, decision D134), `guard.rs` (what never runs), `policy.rs` (what needs a yes, and whose), `approval.rs` (the reviewer and the user's question) |
 | `nypi-core/src/mcp/` | MCP servers (decision D134): `mod.rs` (the client, its requests and lists), `transport.rs` (stdio, Streamable HTTP, legacy HTTP+SSE), `tools.rs` (a server's tools as NyPi's), `tests.rs` |
 | `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `mcp_call.rs` (how an agent names a call of an MCP tool, eagerly or through agy's lazy `call_mcp_tool`, for the lockdown, the fabric, and the Inspector; decision D140), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
@@ -308,6 +308,20 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   (`fold_daemon`, in `config.rs`). One written before decision D145 may still hold `dmn`, `autopilot`, and
   `goals.reviewEveryHours`: they are read as the one switch `globalReview.enabled` wherever the file does not set it
   (`fold_review`, §4.2.6), and their numbers are read by nothing.
+- **A settings file that does not read** (decision D156, `config/read.rs`) means one thing everywhere. Only a file
+  that is not there is the defaults; `Settings::load` fails on one that is there and cannot be read (permissions, a
+  folder, text that is not UTF-8 is not JSON either), is not JSON (with its line and column), or holds what is no
+  setting (naming the section when one alone does not read), as a typed `SettingsError` whose words name no path and
+  no value, so the board shows them as they are. A command at the terminal says it and stops; what must go on reads
+  through `KeptSettings::now`, the one keep-going rule: it says why once for each new reason (the log, the terminal's
+  stderr) and goes on with the last settings that read, the defaults where none has. A long-running holder keeps one
+  for as long as it runs: the supervisor (whose rounds then also post a warning notice on the channels of the last
+  good read, and whose roll-back of a failed update reads one and cannot fail), the hub's scheduler, jobs, and entry,
+  and a node's links to the hub; the planes keep theirs in `LiveSettings`, which reads again only when a file changed
+  and keeps the last good read meanwhile, and a runtime whose folder's files stop reading keeps what it has and raises
+  a warning. Settings about safety stay read once, by what reads them once. NyPi writes the user's file in one way,
+  `Settings::save_global` (a key, the rest kept, under the file's lock, refusing a file that is not JSON and telling
+  what waits on the settings in this process at once); the board checks first that the file reads as settings.
 - **Project trust** (decision D61, `trust.rs`, from Pi's `trust-manager.ts`). A folder's own configuration
   (`.nypi/settings.json`, `.nypi/specialists`, `.nypi/skills`, `.agents/skills`) can add programs as tools and start
   MCP servers, so it is read only from a folder the user trusts. Even then its `.nypi/settings.json` sets only what
@@ -1271,7 +1285,11 @@ way; everything below holds for both.
 - **Logs** (all through the secret store's `LiveScrubber`, §4.4). `principal/activations/<id>.jsonl`: the story
   (`created`, `started`, `briefed`, `assistantTurn` with thinking and tool calls, `toolResult`, `joined`,
   `suspended` with its step count and journal number, `resumed` with the delta, `nudged`, `stimulatedChat`,
-  `finished` with summary, tokens, cost). `stores/activations.jsonl`: an index line per change of state.
+  `finished` with summary, tokens, cost). `stores/activations.jsonl`: an index line per change of state. A change of
+  state is written to both by `Logs::moved` alone (decision D156): the runner names the step (`Transition`: created,
+  started, suspended, resumed, finished, finished without a model call, joined into another), and the story's event
+  and the index line come out together, as does a signal of the user's that joined a running activation
+  (`Logs::joined_running`).
   `stores/decisions.jsonl` (`DecisionJournal`): one line per finished activation (`seq`, activation, priority,
   trigger, topic, summary, disposition, tasks and goals touched, whether chat was asked to speak, tokens, cost).
   Each `assistantTurn`, `finished`, and decision also carries the model, the time its model calls took, and the
@@ -1289,7 +1307,12 @@ counting what the conversation's own worker runs (`worker.rs`: the whole `Runtim
 runs what the pool did not start: a schedule's prompt, a resume). Every task runs in a runtime of its own beside the
 conversation (`Runtime::beside`: the same place, model, and settings, a new session, decision D104), so it does not
 inherit another task's transcript and the conversation's session never changes under chat; its ledger origin is the
-conversation's channel. One over the limit is refused with the list of what runs. A worker's events say whose they
+conversation's channel. What a runtime made beside another shares with it is said once (`runtime/beside.rs`, decision
+D156): `Beside::template` puts the home's shared state (the model, the hub's bus, the settings as the files say now,
+the hub's flag for a move, the model catalog, the reflections) on the conversation's options, and a specialist's
+profile is put on that template by `RuntimeOptions::with_profile` alone, for a task the brief gives a specialist and a
+delegation alike; without a model of its own the specialist works on the work model the settings name when it is
+made. One over the limit is refused with the list of what runs. A worker's events say whose they
 are (`WorkerEvent { task, .. }`, decision D129): the pool's task the worker carries out, or none for the conversation's
 own worker; interfaces mark a task's records with its lane.
 
@@ -1319,7 +1342,11 @@ in leaves the task to the native worker before anything was done (`fallbackToNat
 named the agent with it false is refused instead). A runtime on a scripted test model, or given a test stream, never
 starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
 
-- **Opening a session, the same for tasks and the Principal** (decision D139, `acp_worker/session.rs`). `session/new`
+- **Opening a session, the same for tasks and the Principal** (decisions D139, D156, `acp_worker/session.rs`).
+  `initialize` is sent by one function with one body (protocol version 1, no file system or terminal of NyPi's own,
+  and `clientInfo`) and checked by one (`handshake`), for a task's agent, the Principal's, and `nypi acp check`, which
+  reports the version rather than stopping at it; a prompt asked to cancel has `CANCEL_GRACE` (10 s) to end, for both
+  drivers. `session/new`
   is sent again, up to three times in all with a pause of 250 ms and then 500 ms, when a running agent failed it with
   an error that may pass (agy fails one now and then while another program holds its new database); a request it
   refuses (`-32600`, `-32601`, `-32602`), a sign-in it wants (ACP's `-32000`, or words of signing in), or an agent that
@@ -1694,7 +1721,8 @@ read `thinking.model` once before), and a runtime takes every slot's setting and
 slot is kept), moving itself to the work model; a task started beside it begins on the work model as the settings
 say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
 (`/model` in the terminal) is not put back. Unknown models are reported as an alert and the plane stays where it was;
-a specialist or delegated runtime keeps the model it was given.
+a specialist or delegated runtime keeps the model it was given, which, when its profile names none, is the work model
+the settings name as it is made, for a pool task's specialist and a delegation alike (decision D156).
 The Principal also reads who runs it there at the start of each activation (`LiveSettings::settings`:
 `principal.runner`, `acpModel`, `fallbackToNative`, `fallbackCooldownSeconds`; decision D137). The slot `Principal`
 stays the model of NyPi's own loop whoever runs the activation, and the approval reviewer falls back to it as before.
@@ -2115,7 +2143,7 @@ are stopped side by side, so the whole takes ten seconds and not forty (launchd 
 twenty; decision D136); a hung one it kills in a round is
 reaped, or waited on for up to five seconds, before its replacement starts, so the new one finds its socket and port
 free (decision D132). It reads the
-settings again every round and writes `run/supervisor.json`, which `nypi status` reads, and NyPi.app too: both take a
+settings again every round, keeping the last good read while the file does not read (decision D156), and writes `run/supervisor.json`, which `nypi status` reads, and NyPi.app too: both take a
 supervisor for alive by its `lastRound` (within three minutes) and a live pid, never by the file's time. When the mode changes between
 rounds, what the old mode ran is stopped before the new mode's services start. `nypi hub up` and `nypi node up` copy
 the binary to `~/.nypi/bin/nypi` and install the service: on macOS the LaunchAgent `dev.nypi.supervisor` (start at
@@ -2489,7 +2517,8 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   for the Principal's activation to end (read through `principal::saved_status`, so only an activation of a live
   process is waited on), then stops what runs: its runs
   are aborted while the hub's flag for a move is on (`runtime::HandingOver`, shared by the hub with every runtime it
-  makes, decision D128; its two moments are a move that has begun, when nothing new is started, and work being
+  makes, decision D128: the hub's is its home runtime's own, and every runtime the hub makes after it is given it in
+  its options, never set on it afterwards, decision D156; its two moments are a move that has begun, when nothing new is started, and work being
   stopped), so the ledger keeps them running,
   and the threads and jobs are cut off as by a restart. It sends the last difference at epoch N; when the target has
   applied it, the old hub writes itself a node at N+1, tells its nodes where the hub is now (`ToNode::Hub`), closes

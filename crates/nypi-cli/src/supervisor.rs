@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use nypi_core::awake::AwakeClock;
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::{KeptSettings, Paths, Settings};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::{self, process_alive};
 use nypi_core::outbox::Outbox;
@@ -911,7 +911,9 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
         // Here too, and not only by the note `must_restart` reads: the binary put back may be of
         // before there was one.
         stop_everything(paths, &mut State::default(), "an update was rolled back").await;
-        let settings = Settings::load(paths, cwd).unwrap_or_default();
+        // Settings that do not read never keep this from being told (decision D156).
+        let settings = KeptSettings::new(paths, cwd).now(|why| log(&format!("settings: {why}")));
+        settings.use_env_files(paths);
         let notifier = Notifier::from_settings(&settings, paths, cwd, true);
         let notice = Notice { source: "update", level: AlertLevel::Error, text: &said, task: None, shown_in: None };
         notify::post(paths, notifier.as_ref(), notice).await;
@@ -929,6 +931,9 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
     log(&format!("supervisor started (pid {}), home {}", beat.pid, paths.home.display()));
     let _ = write_heartbeat(paths, &beat);
     let mut state = State::default();
+    // Read again every round; a file that stops reading keeps the last good read, so the user's
+    // channels are still there to tell them (decision D156).
+    let kept = KeptSettings::new(paths, cwd);
     let mut ticks = tokio::time::interval(scheduler::CHECK_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -941,14 +946,19 @@ pub async fn run(paths: &Paths, cwd: &Path) -> anyhow::Result<i32> {
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
-        // A settings file that does not parse must not stop the watching; say so and go on.
-        let settings = crate::settings_with_keys(paths, cwd).unwrap_or_else(|error| {
-            log(&format!("settings: {error:#}; using defaults this round"));
-            let defaults = Settings::default();
-            defaults.use_env_files(paths);
-            defaults
-        });
+        // A settings file that does not read must not stop the watching: said once, in the log
+        // and to the user, and the watching goes on.
+        let mut broken = None;
+        let settings = kept.now(|why| broken = Some(why.to_string()));
+        settings.use_env_files(paths);
         let notifier = Notifier::from_settings(&settings, paths, cwd, true);
+        if let Some(why) = broken {
+            log(&format!("settings: {why}"));
+            let text = format!("Your settings do not read: {why}.");
+            let notice =
+                Notice { source: "supervisor", level: AlertLevel::Warning, text: &text, task: None, shown_in: None };
+            notify::post(paths, notifier.as_ref(), notice).await;
+        }
         for (source, level, message) in round(paths, &settings, notifier.as_ref(), &mut state).await {
             beat.reports += 1;
             log(&format!("{source} [{level:?}] {}", message.split_whitespace().collect::<Vec<_>>().join(" ")));

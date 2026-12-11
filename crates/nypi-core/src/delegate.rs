@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nypi_agent::{AgentEvent, Tool, ToolContext, ToolOutput};
-use nypi_ai::{Model, StreamFn, ToolDefinition};
+use nypi_ai::ToolDefinition;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Paths;
 use crate::inspector::{Alert, Inspector, call_summary};
 use crate::ledger::TaskId;
-use crate::pulse::PulseBus;
 use crate::runtime::{Job, RunRequest, Runtime, RuntimeEvent};
 use crate::specialist::Specialist;
 use crate::status::{RunStatus, StatusKind};
@@ -32,33 +31,20 @@ use crate::status::{RunStatus, StatusKind};
 const ACTIVITY_LINES: usize = 12;
 
 pub struct DelegateTool {
-    pub(crate) paths: Paths,
     pub(crate) cwd: PathBuf,
     /// The roster, shared with the runtime, which reloads it when the folder's profiles change.
     pub(crate) specialists: Arc<std::sync::RwLock<Vec<Specialist>>>,
     /// The delegating runtime's current task: the parent of each delegation.
     pub(crate) task: Arc<Mutex<Option<TaskId>>>,
     pub(crate) inspector: Arc<Inspector>,
-    /// Passed on to native specialists (tests use a scripted stream).
-    pub(crate) stream_fn: Option<StreamFn>,
-    pub(crate) extra_model: Option<Model>,
-    /// The model a specialist without one of its own works on: the delegating runtime's.
-    pub(crate) model: String,
-    /// The delegating thread's handle on the hub's bus.
-    pub(crate) bus: PulseBus,
     /// The delegating runtime's place, when it is routed: a delegation works at its run's focus.
     pub(crate) place: Option<Arc<crate::place::Place>>,
-    /// What the delegating runtime stands on, handed to the specialist's as `beside` hands it
-    /// to a task's: the models it knows (one catalog, not a second read of it), the settings
-    /// files as they are now, the coding harnesses this computer hosts, and the hub's flag for
-    /// a move.
-    pub(crate) registry: nypi_ai::ModelRegistry,
-    pub(crate) live_settings: Arc<crate::live_settings::LiveSettings>,
-    pub(crate) harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
-    pub(crate) handing_over: Arc<Mutex<crate::runtime::HandingOver>>,
-    /// The specialist's runtime goes with the call: its reflections are the delegating one's to
-    /// wait for and tell (decision D134).
-    pub(crate) reflections: crate::reflection::Reflections,
+    /// The delegating runtime's `Beside::template` (decision D156): a specialist's runtime is put
+    /// on it with `with_profile`, as a pool task's specialist is, so it shares the home, the hub's
+    /// devices and bus, the settings as the files say now, the model catalog, the coding
+    /// harnesses this computer hosts, the hub's flag for a move, and the reflections, which the
+    /// delegating runtime waits for and tells (decision D134).
+    pub(crate) beside: crate::runtime::RuntimeOptions,
 }
 
 #[async_trait]
@@ -130,48 +116,24 @@ impl DelegateTool {
         if !cwd.is_dir() {
             return Err(format!("{} is not a directory", cwd.display()));
         }
-        Ok(Work {
-            paths: self.paths.clone(),
-            specialist,
-            cwd,
-            task: task.to_string(),
-            parent: self.task.lock().unwrap().clone(),
-            inspector: self.inspector.clone(),
-            stream_fn: self.stream_fn.clone(),
-            extra_model: self.extra_model.clone(),
-            model: self.model.clone(),
-            bus: self.bus.clone(),
-            devices: self.place.as_ref().and_then(|place| place.lookup()),
-            focus,
-            registry: self.registry.clone(),
-            live_settings: self.live_settings.clone(),
-            harness_host: self.harness_host.clone(),
-            handing_over: self.handing_over.lock().unwrap().clone(),
-            reflections: self.reflections.clone(),
-        })
+        let parent = self.task.lock().unwrap().clone();
+        // A thread of its own on the hub's bus, so its pulses are in the same sequence as
+        // everyone's; it works where the delegating run works, through the same tools.
+        let thread = format!("delegate:{}", cwd.display());
+        let options = self.beside.with_profile(specialist.native_options(&cwd, parent), &thread);
+        Ok(Work { specialist, options, task: task.to_string(), inspector: self.inspector.clone(), focus })
     }
 }
 
 /// One delegation, with everything it needs to run apart from the call that started it.
 struct Work {
-    paths: Paths,
     specialist: Specialist,
-    cwd: PathBuf,
+    /// The specialist's runtime's options, on the delegating runtime's template.
+    options: crate::runtime::RuntimeOptions,
     task: String,
-    parent: Option<TaskId>,
     inspector: Arc<Inspector>,
-    stream_fn: Option<StreamFn>,
-    extra_model: Option<Model>,
-    model: String,
-    bus: PulseBus,
-    /// How the delegating run reaches the hub's devices, and where it works (decision D83).
-    devices: Option<Arc<dyn crate::place::DeviceLookup>>,
+    /// Where the delegating run works (decision D83).
     focus: Option<crate::place::Focus>,
-    registry: nypi_ai::ModelRegistry,
-    live_settings: Arc<crate::live_settings::LiveSettings>,
-    harness_host: Option<Arc<dyn nypi_node::HarnessHost>>,
-    handing_over: crate::runtime::HandingOver,
-    reflections: crate::reflection::Reflections,
 }
 
 struct Report {
@@ -191,21 +153,8 @@ impl Work {
         activity: &mut Vec<String>,
     ) -> anyhow::Result<Report> {
         let specialist = &self.specialist;
-        let mut options = specialist.native_options(&self.cwd, self.parent.clone());
-        options.model = options.model.or_else(|| Some(self.model.clone()));
-        options.paths = Some(self.paths.clone());
-        options.stream_fn = self.stream_fn.clone();
-        options.extra_model = self.extra_model.clone();
-        // A thread of its own on the hub's bus, so its pulses are in the same sequence as everyone's.
-        options.pulses = Some(self.bus.root().scoped(&format!("delegate:{}", self.cwd.display())));
-        // It works where the delegating run works, on another device too, through the same tools.
-        options.devices = self.devices.clone();
-        options.registry = Some(self.registry.clone());
-        options.live_settings = Some(self.live_settings.clone());
-        options.harness_host = self.harness_host.clone();
-        options.handing_over = Some(self.handing_over.clone());
-        options.reflections = Some(self.reflections.clone());
-        let mut runtime = Runtime::new(options)?;
+        let paths = self.options.paths.clone().unwrap_or_else(Paths::discover);
+        let mut runtime = Runtime::new(self.options.clone())?;
         runtime.set_task_owner(&specialist.name);
         runtime.set_channel("delegate");
         // The person who answers the delegating agent's approvals answers the specialist's too.
@@ -248,7 +197,7 @@ impl Work {
             }
         }?;
         let id = outcome.task.clone().unwrap_or_else(|| TaskId("-".into()));
-        let scrubber = crate::shared::live_scrubber(&self.paths.home);
+        let scrubber = crate::shared::live_scrubber(&paths.home);
         if let Err(error) = specialist.record_experience(&id, &outcome.status, &scrubber) {
             self.inspector.alert(Alert::new(
                 crate::inspector::AlertLevel::Warning,

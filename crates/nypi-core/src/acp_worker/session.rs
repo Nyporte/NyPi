@@ -1,5 +1,6 @@
 //! What every ACP session NyPi opens goes through, the Principal's (decision D137) and a task's
-//! (decision D109) alike: `session/new`, sent again when an agent that is still running failed it
+//! (decision D109) alike, `nypi acp check` included for the first step: `initialize`, one body
+//! and one version check for all (decision D156); `session/new`, sent again when an agent that is still running failed it
 //! for a moment, then the model and the thinking level the settings name, set as far as the agent
 //! offers them, and the name of what the session then runs on.
 //!
@@ -21,6 +22,10 @@ use serde_json::{Value, json};
 use crate::acp::{AcpClient, RequestError};
 use crate::config::AcpAgentSettings;
 
+/// How long an agent may take to end a prompt after it was asked to cancel it, before its session
+/// is given up: a task's and the Principal's alike.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
 /// How many times `session/new` is sent at most.
 const NEW_SESSION_TRIES: u32 = 3;
 /// The pause before it is sent again, longer each time. All of it is within the startup timeout
@@ -30,6 +35,39 @@ const NEW_SESSION_PAUSE: Duration = Duration::from_millis(250);
 /// JSON-RPC's codes for a request that is wrong, and ACP's for an agent that is not signed in:
 /// asked again, the agent would say the same.
 const REFUSALS: [i64; 4] = [-32600, -32601, -32602, -32000];
+
+/// Send `initialize` as NyPi always does: protocol version 1, no file system or terminal of
+/// NyPi's own (the agent uses its own tools, inside NyPi's sandbox), and who the client is. The
+/// agent's answer, its version not looked at yet.
+pub(crate) async fn initialize(client: &AcpClient) -> Result<Value, String> {
+    client
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": super::PROTOCOL_VERSION,
+                "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                "clientInfo": { "name": "nypi", "version": env!("CARGO_PKG_VERSION") },
+            }),
+        )
+        .await
+}
+
+/// The protocol version an answer to `initialize` names; 0 when it names none.
+pub(crate) fn version_of(answer: &Value) -> u64 {
+    answer["protocolVersion"].as_u64().unwrap_or(0)
+}
+
+/// `initialize`, and the agent `agent` speaks NyPi's version of the protocol: its answer, or why
+/// a session cannot be opened with it.
+pub(crate) async fn handshake(client: &AcpClient, agent: &str) -> Result<Value, String> {
+    let answer = initialize(client).await.map_err(|error| format!("{agent} did not start its protocol: {error}"))?;
+    match version_of(&answer) {
+        super::PROTOCOL_VERSION => Ok(answer),
+        version => {
+            Err(format!("{agent} speaks ACP version {version}; NyPi speaks version {}", super::PROTOCOL_VERSION))
+        }
+    }
+}
 
 /// A session the agent opened.
 pub(crate) struct NewSession {
@@ -372,6 +410,34 @@ mod tests {
     }
 
     const PAUSE: Duration = Duration::from_millis(1);
+
+    /// Decision D156: one `initialize` for a task's agent, the Principal's, and `nypi acp check`:
+    /// the same body, who the client is included, and the same version check.
+    #[tokio::test]
+    async fn every_session_starts_with_the_one_handshake() {
+        let (client, heard) =
+            played(|_, _| Reply::Result(json!({ "protocolVersion": 1, "agentInfo": { "name": "a" } })));
+        let answer = handshake(&client, "agy").await.unwrap();
+        assert_eq!(answer["agentInfo"]["name"], "a");
+        let sent = asked(&heard, "initialize");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["protocolVersion"], 1);
+        assert_eq!(sent[0]["clientInfo"]["name"], "nypi");
+        assert_eq!(
+            sent[0]["clientCapabilities"],
+            json!({ "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false })
+        );
+        let (client, checked) = played(|_, _| Reply::Result(json!({ "protocolVersion": 2 })));
+        let answer = initialize(&client).await.unwrap();
+        assert_eq!((version_of(&answer), asked(&checked, "initialize")), (2, sent), "the check sends the same");
+
+        let (client, _) = played(|_, _| Reply::Result(json!({ "protocolVersion": 2 })));
+        let refused = handshake(&client, "agy").await.unwrap_err();
+        assert_eq!(refused, "agy speaks ACP version 2; NyPi speaks version 1");
+        let (client, _) = played(|_, _| Reply::Error(-32603, "no"));
+        let failed = handshake(&client, "agy").await.unwrap_err();
+        assert_eq!(failed, "agy did not start its protocol: no");
+    }
 
     #[tokio::test]
     async fn a_session_that_failed_for_a_moment_is_asked_for_again() {

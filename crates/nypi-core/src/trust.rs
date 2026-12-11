@@ -85,9 +85,8 @@ impl ProjectFile {
         Some(ProjectFile { path, bytes })
     }
 
-    pub fn parse(&self) -> anyhow::Result<serde_json::Value> {
-        serde_json::from_slice(&self.bytes)
-            .map_err(|error| anyhow::anyhow!("invalid settings file {}: {error}", self.path.display()))
+    pub fn parse(&self) -> Result<serde_json::Value, crate::config::SettingsError> {
+        crate::config::settings_json(&self.bytes, crate::config::SettingsFile::Project)
     }
 
     /// The SHA-256 digest of the file, in hexadecimal.

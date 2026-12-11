@@ -185,9 +185,11 @@ impl WorkerHandle {
         self.template.cwd.clone()
     }
 
-    /// The settings as the files say now (for routing a task, decision D109).
+    /// The settings as the files say now (for routing a task, decision D109): the conversation's
+    /// `LiveSettings`, which keep the last good read while a file does not read (decision D156).
     pub fn settings_now(&self) -> crate::config::Settings {
-        crate::config::Settings::load(&self.paths(), &self.template.cwd).unwrap_or_default()
+        // The template is `Runtime::beside`'s, which always names them.
+        self.template.live_settings.as_ref().map(|live| live.settings()).unwrap_or_default()
     }
 
     /// Whether the ACP agent `name`, set up as `profile`, can carry out a task here: turned on and

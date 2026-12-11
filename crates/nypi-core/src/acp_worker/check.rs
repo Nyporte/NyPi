@@ -41,20 +41,14 @@ pub async fn check(
         }
     };
     let (client, mut incoming) = AcpClient::start(connection);
-    let init = client
-        .request(
-            "initialize",
-            json!({ "protocolVersion": PROTOCOL_VERSION, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } }),
-        )
-        .await;
-    let init = match init {
+    let init = match super::session::initialize(&client).await {
         Ok(init) => init,
         Err(error) => {
             say(false, format!("initialize: {error}"));
             return lines;
         }
     };
-    let version = init["protocolVersion"].as_u64().unwrap_or(0);
+    let version = super::session::version_of(&init);
     let info = format!(
         "{} {}",
         init["agentInfo"]["name"].as_str().unwrap_or(agent),

@@ -469,15 +469,20 @@ fn health(sources: &Sources, hours: i64) -> String {
     );
     let unseen = crate::outbox::Outbox::new(sources.paths.outbox()).open().len();
     let _ = write!(text, "\n\nNotices not yet seen by the user: {unseen}");
-    if let Ok(settings) = crate::config::Settings::load(&sources.paths, &sources.cwd) {
-        let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
-        let (reviews, tokens) = crate::review_log::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
-        let _ = write!(
-            text,
-            "\n\nGlobal Duty Review: {} ({}); today: {reviews} review(s), {tokens} token(s)",
-            if settings.global_review.enabled { "on" } else { "off" },
-            crate::global_review::cadence(),
-        );
+    match crate::config::Settings::load(&sources.paths, &sources.cwd) {
+        // Said as what it is, never left out (decision D156).
+        Err(error) => drop(write!(text, "\n\nSettings: {error}")),
+        Ok(settings) => {
+            let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
+            let (reviews, tokens) =
+                crate::review_log::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
+            let _ = write!(
+                text,
+                "\n\nGlobal Duty Review: {} ({}); today: {reviews} review(s), {tokens} token(s)",
+                if settings.global_review.enabled { "on" } else { "off" },
+                crate::global_review::cadence(),
+            );
+        }
     }
     let now = chrono::Utc::now().timestamp_millis();
     let health = Health::over(&sources.reads, &sources.paths, now, since);
@@ -568,7 +573,11 @@ fn traces(sources: &Sources, id: Option<&str>, hours: i64) -> String {
 /// The models and thinking levels in use, prompts the user changed, devices and their coding
 /// agents, schedules, and the default runner.
 fn config(sources: &Sources) -> String {
-    let settings = crate::config::Settings::load(&sources.paths, &sources.cwd).unwrap_or_default();
+    // What a file that does not read sets is not known: said, never shown as the defaults (D156).
+    let settings = match crate::config::Settings::load(&sources.paths, &sources.cwd) {
+        Ok(settings) => settings,
+        Err(error) => return format!("## Settings\n{error}: what they set is not known until it reads."),
+    };
     let value = serde_json::to_value(&settings).unwrap_or(Value::Null);
     let mut text = "## Models".to_string();
     for slot in crate::live_settings::MODEL_SLOTS {

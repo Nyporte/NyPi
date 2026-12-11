@@ -76,6 +76,12 @@ pub struct Handover {
 }
 
 impl Handover {
+    /// The moves of a hub served on a runtime whose flag is `flag` (decision D156): the runtime
+    /// was made with it, and every runtime the hub makes is given it.
+    pub(crate) fn of(flag: nypi_core::runtime::HandingOver) -> Handover {
+        Handover { flag, ..Default::default() }
+    }
+
     /// A move begins; false when one is under way already, or the hub is stepping down.
     pub(crate) fn begin(&self) -> bool {
         let mut mode = self.mode.lock().unwrap();
@@ -210,6 +216,12 @@ pub(crate) fn ensure_own_peer(paths: &Paths) {
     }
 }
 
+/// The hub machine's own settings for a move, which goes on when they do not read (decision
+/// D156): the log says why, and the move waits as long as the defaults say.
+fn hub_settings(paths: &Paths) -> nypi_core::config::Settings {
+    nypi_core::config::KeptSettings::home(paths).now(|why| log(&format!("warning: {why}")))
+}
+
 /// Whether the Principal is in an activation, as its process last wrote: a status left by a
 /// process that is gone is no activation, since the activation went with it.
 fn principal_active(paths: &Paths) -> bool {
@@ -234,7 +246,7 @@ async fn stop_work(remote: &Arc<remote::Remote>) {
     handover.pause.cancel();
     // The Principal starts no review from here on (decision D145).
     handover.flag.begin();
-    let settings = nypi_core::config::Settings::load(&remote.paths, &remote.paths.home).unwrap_or_default();
+    let settings = hub_settings(&remote.paths);
     principal_idle(&remote.paths, Duration::from_secs(settings.hub.handover_wait_seconds)).await;
     handover.flag.set(true);
     let thread = remote.primary.thread();
@@ -427,7 +439,7 @@ pub(super) async fn serve_copy<R, W>(
         return;
     };
     let relayed = via == remote::Via::Relayed;
-    let settings = nypi_core::config::Settings::load(paths, &paths.home).unwrap_or_default();
+    let settings = hub_settings(paths);
     let mut schedule = standby::Schedule::new(settings.hub.standby_minutes, relayed);
     // A decision of the Principal's is what changes the state worth copying soon: its
     // activations end on the conversation's records, so nothing is looked at on disk meanwhile.

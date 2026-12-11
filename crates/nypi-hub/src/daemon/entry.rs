@@ -34,18 +34,20 @@ const ENTRY_LOOK: Duration = if cfg!(test) { Duration::from_millis(100) } else {
 /// Keep the hub registered at its entry until dropped (decision D97): `entry` when it does not
 /// `follow` the settings; else whatever `settings.json` names now, so an entry saved later with
 /// `nypi hub up --entry` is taken without a restart. With no entry nothing is tried, and nothing
-/// is said: the hub is on the local network only.
+/// is said: the hub is on the local network only. A settings file that stops reading keeps the
+/// entry of the last good read (decision D156), and the log says why once.
 pub(crate) async fn follow(remote: Arc<remote::Remote>, entry: Option<String>, follow: bool) {
-    let now = |paths: &Paths| match follow {
-        true => nypi_core::config::Settings::load(paths, &paths.home).ok().and_then(|settings| settings.entry()),
+    let kept = nypi_core::config::KeptSettings::home(&remote.paths);
+    let now = || match follow {
+        true => kept.now(|why| log(&format!("warning: {why}"))).entry(),
         false => entry.clone(),
     };
     loop {
-        let current = now(&remote.paths);
+        let current = now();
         let changed = async {
             loop {
                 tokio::time::sleep(ENTRY_LOOK).await;
-                if follow && now(&remote.paths) != current {
+                if follow && now() != current {
                     return;
                 }
             }

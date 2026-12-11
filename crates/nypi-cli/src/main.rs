@@ -67,12 +67,19 @@ pub(crate) fn settings_with_keys(paths: &Paths, cwd: &std::path::Path) -> anyhow
     Ok(settings)
 }
 
+/// What a command that goes on when the settings do not read says of them (decision D156), as
+/// `KeptSettings::now` words it.
+pub(crate) fn warn(why: &str) {
+    nypi_hub::errln!("warning: {why}");
+}
+
 /// An unattended run that could not start or finish has nobody to read its error (principle
 /// B6): it goes to the outbox and the channels, with whatever settings can still be read.
 async fn report_unattended_failure(error: &anyhow::Error) {
     let paths = Paths::discover();
     let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
-    let settings = settings_with_keys(&paths, &cwd).unwrap_or_default();
+    let settings = nypi_core::config::KeptSettings::new(&paths, &cwd).now(warn);
+    settings.use_env_files(&paths);
     // The arguments name a task or a schedule by id; a prompt is never among them.
     let what: Vec<String> = std::env::args().skip(1).filter(|a| a != "--unattended").collect();
     let text = format!("Failed: a background run could not finish (nypi {}): {error:#}.", what.join(" "));

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use nypi_core::config::{Paths, RelaySettings, Settings};
+use nypi_core::config::{KeptSettings, Paths, RelaySettings, Settings};
 use nypi_mesh::MeshSettings;
 use nypi_mesh::reach::ReadSettings;
 use nypi_mesh::relay::RelayConfig;
@@ -33,14 +33,21 @@ pub fn settings(settings: &Settings) -> MeshSettings {
 }
 
 /// This machine's own settings (its NyPi home's, no project's) as the mesh uses them, read now.
+/// A file that does not read is said, and the defaults are linked with (decision D156): a link is
+/// trusted by the pinned key alone, never by what these settings say.
 pub fn read(paths: &Paths) -> MeshSettings {
-    settings(&Settings::load(paths, &paths.home).unwrap_or_default())
+    settings(&KeptSettings::home(paths).now(say))
 }
 
-/// `read`, again at every call: for a node that links again and again (`reach::serve_node`).
+/// `read`, again at every call: for a node that links again and again (`reach::serve_node`). A
+/// file that stops reading keeps the last good read, and is said once.
 pub fn reader(paths: &Paths) -> ReadSettings {
-    let paths = paths.clone();
-    Arc::new(move || read(&paths))
+    let kept = KeptSettings::home(paths);
+    Arc::new(move || settings(&kept.now(say)))
+}
+
+fn say(why: &str) {
+    crate::errln!("warning: {why}");
 }
 
 /// The relay's settings as `nypi relay run` takes them.

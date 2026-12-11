@@ -13,15 +13,19 @@ use serde_json::Value;
 pub use nypi_vault::home::{Paths, expand_home};
 
 mod project;
+mod read;
 mod surfaces;
 #[cfg(test)]
 mod tests;
 
 pub use project::{PROJECT_SETTINGS, REMOTE_TRUSTED_SETTINGS, USER_ONLY_SETTINGS, bounded_project};
 pub(crate) use project::{RemoteTrusted, project_programs};
+pub use read::{KeptSettings, SettingsError, SettingsFile};
 pub use surfaces::*;
 
 use project::{PROJECT_PROGRAMS, apply_project};
+pub(crate) use read::settings_json;
+use read::{read_settings_file, settings_of};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -674,11 +678,16 @@ impl Settings {
     /// `untrusted_project` says what was. The programs it names start only when the user said yes
     /// to exactly this folder and these bytes (decision D133); else they are left out, and
     /// `unpinned_project` names them.
-    pub fn load(paths: &Paths, cwd: &Path) -> anyhow::Result<Self> {
+    ///
+    /// Only a file that is not there is the defaults (decision D156): one that cannot be read, is
+    /// not JSON, or holds what is no setting is a `SettingsError`. What must go on regardless
+    /// reads through `KeptSettings`.
+    pub fn load(paths: &Paths, cwd: &Path) -> Result<Self, SettingsError> {
         let store = crate::trust::TrustStore::new(paths);
         let trust = store.resolve(cwd);
-        let mut merged = serde_json::to_value(Settings::default())?;
-        if let Some(mut users) = read_settings_file(&paths.settings())? {
+        let defaults = serde_json::to_value(Settings::default()).expect("the default settings are JSON");
+        let mut merged = defaults.clone();
+        if let Some(mut users) = read_settings_file(&paths.settings(), SettingsFile::Own)? {
             fold_daemon(&mut users);
             // The user's file alone: what a project's says of the review is never read (D145).
             fold_review(&mut users);
@@ -701,7 +710,7 @@ impl Settings {
             fold_daemon(&mut value);
             apply_project(&mut merged, bounded_project(value), &mut ignored);
         }
-        let mut settings: Settings = serde_json::from_value(merged)?;
+        let mut settings = settings_of(merged, &defaults)?;
         settings.bound_nonsense();
         settings.ignored_project = ignored;
         settings.unpinned_project = unpinned;
@@ -744,20 +753,22 @@ impl Settings {
     }
 
     /// Set one key, such as `["retry", "enabled"]`, in the global settings file and leave the
-    /// rest of it as it is, as Pi's settings manager does for a toggle changed at runtime.
+    /// rest of it as it is, as Pi's settings manager does for a toggle changed at runtime: the one
+    /// way NyPi writes the user's settings (decision D156). A section on the way that is not an
+    /// object becomes one. What waits on the settings in this process (the Principal's review
+    /// clocks, decision D145) is told at once.
     pub fn save_global(paths: &Paths, key: &[&str], value: Value) -> anyhow::Result<()> {
         let file = paths.settings();
         let Some((last, parents)) = key.split_last() else { return Ok(()) };
         // Read and written under the file's lock, whole and through a draft of its own, so a
         // crash never leaves half a file and two changes made at once never lose one (D126).
         nypi_vault::atomic::update(&file, false, |before| {
-            let invalid = |why: String| std::io::Error::other(format!("settings file {}: {why}", file.display()));
             let mut root = match before {
-                Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| invalid(format!("invalid: {e}")))?,
+                Some(bytes) => settings_json(&bytes, SettingsFile::Own).map_err(std::io::Error::other)?,
                 None => Value::Object(Default::default()),
             };
             if !root.is_object() {
-                return Err(invalid("not a JSON object".into()));
+                return Err(std::io::Error::other("settings.json is not a JSON object"));
             }
             let mut node = &mut root;
             for part in parents {
@@ -773,46 +784,6 @@ impl Settings {
         crate::shared::notify_settings_changed(&paths.home);
         Ok(())
     }
-
-    /// Atomically update one top-level object section (such as `"globalReview"`) in the global
-    /// settings file under the file lock, preserving sibling keys and notifying in-process
-    /// hot-reload watchers (the Principal's `Runner`) immediately.
-    pub fn update_global_section(
-        paths: &Paths,
-        section: &str,
-        edit: impl FnOnce(&mut serde_json::Map<String, Value>),
-    ) -> anyhow::Result<()> {
-        let file = paths.settings();
-        nypi_vault::atomic::update(&file, false, |before| {
-            let invalid = |why: String| std::io::Error::other(format!("settings file {}: {why}", file.display()));
-            let mut root = match before {
-                Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| invalid(format!("invalid: {e}")))?,
-                None => Value::Object(Default::default()),
-            };
-            let Some(root_map) = root.as_object_mut() else {
-                return Err(invalid("not a JSON object".into()));
-            };
-            let entry = root_map.entry(section.to_string()).or_insert_with(|| Value::Object(Default::default()));
-            if !entry.is_object() {
-                *entry = Value::Object(Default::default());
-            }
-            if let Some(section_map) = entry.as_object_mut() {
-                edit(section_map);
-            }
-            let text = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
-            Ok((Some(format!("{text}\n").into_bytes()), ()))
-        })?;
-        crate::shared::notify_settings_changed(&paths.home);
-        Ok(())
-    }
-}
-
-/// A settings file's JSON; None when there is no file to read.
-fn read_settings_file(file: &Path) -> anyhow::Result<Option<Value>> {
-    let Ok(text) = std::fs::read_to_string(file) else { return Ok(None) };
-    let value =
-        serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("invalid settings file {}: {e}", file.display()))?;
-    Ok(Some(value))
 }
 
 /// Whether `a` and `b` are one file, however each is spelled.

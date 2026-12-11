@@ -1119,7 +1119,7 @@ pub async fn update_all(
     version: Option<String>,
     include_relay: bool,
 ) -> anyhow::Result<i32> {
-    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
+    let settings = Settings::load(paths, &paths.home)?;
     let updater = Updater::new(paths, &settings)?;
     let target = match version {
         Some(version) => crate::release::tag_of(&version).trim_start_matches('v').to_string(),
@@ -1174,7 +1174,8 @@ pub async fn update_all(
 /// What a node does when the hub asks it to update (decision D98): put the release in place
 /// with its own updater and key, answer, then start its supervisor again on it.
 pub async fn update_for_hub(paths: &Paths, version: Option<String>) -> Result<String, String> {
-    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
+    // The hub is told why a file that does not read keeps this machine where it is.
+    let settings = Settings::load(paths, &paths.home).map_err(|error| error.to_string())?;
     let updater = Updater::new(paths, &settings).map_err(|error| format!("{error:#}"))?;
     let options = Options { version, newer_only: true, ..Default::default() };
     match updater.apply(&options, false).await.map_err(|error| format!("{error:#}"))? {

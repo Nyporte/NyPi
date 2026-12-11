@@ -154,16 +154,17 @@ impl LocalHarnessHost {
         keys
     }
 
-    /// The user's own settings on this machine, never a project's.
-    fn settings(&self) -> Option<Settings> {
-        Settings::load(&self.paths, &self.paths.home).ok()
+    /// The user's own settings on this machine, never a project's. A file that does not read
+    /// offers no harness, and a harness asked for is refused with why (decision D156).
+    fn settings(&self) -> Result<Settings, crate::config::SettingsError> {
+        Settings::load(&self.paths, &self.paths.home)
     }
 }
 
 #[async_trait]
 impl nypi_node::HarnessHost for LocalHarnessHost {
     fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
-        let Some(settings) = self.settings() else { return Vec::new() };
+        let Ok(settings) = self.settings() else { return Vec::new() };
         settings
             .tasks
             .acp_agent_names()
@@ -183,12 +184,13 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
 
     fn mcp_transport(&self, agent: &str) -> nypi_node::proto::FabricTransport {
         self.settings()
+            .ok()
             .and_then(|settings| settings.tasks.acp_agent(agent).map(|profile| profile.mcp_transport))
             .unwrap_or(nypi_node::proto::FabricTransport::Stdio)
     }
 
     async fn spawn(&self, agent: &str, cwd: &str, task: Option<&str>) -> Result<nypi_node::HarnessProcess, String> {
-        let settings = self.settings().ok_or_else(|| format!("{} does not read", self.paths.settings().display()))?;
+        let settings = self.settings().map_err(|error| format!("{error} on this device"))?;
         let profile = settings.tasks.acp_agent(agent).ok_or_else(|| format!("no coding agent named {agent} here"))?;
         if !profile.enabled {
             return Err(format!("the coding agent {agent} is turned off here"));
@@ -238,7 +240,7 @@ fn collect_key_envs(value: &Value, keys: &mut std::collections::HashSet<String>)
 pub fn this_computer(paths: &Paths, name: Option<&str>) -> anyhow::Result<Node> {
     // The user's own settings on this machine, never a project's.
     let settings = Settings::load(paths, &paths.home)
-        .map_err(|error| anyhow::anyhow!("{} does not read: {error:#}", paths.settings().display()))?;
+        .map_err(|error| anyhow::anyhow!("{error} ({})", paths.settings().display()))?;
     let protected = Arc::new(Protected::new(paths, &settings.env_files));
     let (sandbox, _) = Sandbox::detect(&settings.sandbox, &protected);
     let (node, _) = local_node(LocalNode {

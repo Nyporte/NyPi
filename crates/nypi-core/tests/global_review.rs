@@ -186,12 +186,7 @@ async fn the_switch_is_followed_without_a_restart() {
     let (_home, _work, paths, runtime) = started(off, &nobody);
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
     let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
-    let switch = |enabled: bool| {
-        Settings::update_global_section(&paths, "globalReview", |section| {
-            section.insert("enabled".into(), json!(enabled));
-        })
-        .unwrap()
-    };
+    let switch = |enabled: bool| Settings::save_global(&paths, &["globalReview", "enabled"], json!(enabled)).unwrap();
 
     pass(PERIODIC * 3).await;
     assert!(principal_model.requests().is_empty() && reviews(&paths).is_empty(), "off is off");
@@ -412,9 +407,9 @@ async fn no_count_of_the_days_reviews_or_tokens_holds_one_back() {
 #[tokio::test(start_paused = true)]
 async fn a_hub_being_moved_starts_no_review() {
     let nobody = FauxProvider::new(vec![]);
-    let (_home, _work, paths, mut runtime) = started(json!({ "sandbox": "off" }), &nobody);
-    let moving = nypi_core::runtime::HandingOver::default();
-    runtime.share_handover(moving.clone());
+    let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
+    // The hub's flag is its home runtime's own (decision D156).
+    let moving = runtime.handing_over();
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
     let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
     pass(QUIET + SECOND).await;

@@ -23,23 +23,10 @@ use super::failure::ReadError;
 
 /// The settings as the file says now (decision D135): the defaults only when there is no file.
 /// One that is there and cannot be read, or holds what is no setting, is an error, never the
-/// defaults, which a page would take for the user's and Save over them. The words name no value
-/// of the file: it may hold one the user would not show.
+/// defaults, which a page would take for the user's and Save over them. `SettingsError`'s words
+/// name no path and no value of the file (decision D156).
 pub fn load(paths: &Paths) -> Result<Settings, ReadError> {
-    match std::fs::read(paths.settings()) {
-        Ok(bytes) => {
-            // As a whole value, so text that is not UTF-8 is an error here: `Settings::load` takes a
-            // file it cannot read as text for none.
-            if let Err(error) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                let (line, column) = (error.line(), error.column());
-                return Err(ReadError::Failed(format!("settings.json is not JSON at line {line}, column {column}")));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(ReadError::io("settings.json", &error)),
-    }
-    Settings::load(paths, &paths.home)
-        .map_err(|_| ReadError::Failed("settings.json holds a value NyPi cannot read as a setting".into()))
+    Settings::load(paths, &paths.home).map_err(|error| ReadError::Failed(error.to_string()))
 }
 
 /// A slot, on the wire.
@@ -219,8 +206,10 @@ fn refused(message: impl Into<String>) -> ActionResult {
     ActionResult { ok: false, message: message.into() }
 }
 
-/// Write one key. Only into a file that reads as settings (decision D135): `save_global` itself
-/// refuses what is not JSON, and would put an object in the place of a section that is not one.
+/// Write one key, through the one writer of the settings (decision D156). Only into a file that
+/// reads as settings (decision D135): `save_global` itself refuses what is not JSON, and would put
+/// an object in the place of a section that is not one. What waits on the settings in this process
+/// (the Principal's review clocks) follows at once.
 fn save(paths: &Paths, key: &str, value: serde_json::Value, message: &str) -> ActionResult {
     if let Err(error) = load(paths) {
         return refused(format!("Could not save it: {error}."));
@@ -301,24 +290,6 @@ pub fn set_principal_fallback(paths: &Paths, enabled: bool) -> ActionResult {
     save(paths, "principal.fallbackToNative", serde_json::json!(enabled), message)
 }
 
-/// Atomically save a validated top-level settings section after verifying `settings.json` reads
-/// cleanly (decision D135). Fires `notify_settings_changed`, so what waits on the settings in
-/// this process (the Principal's review clocks) follows at once.
-fn save_section(
-    paths: &Paths,
-    section: &str,
-    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
-    message: &str,
-) -> ActionResult {
-    if let Err(error) = load(paths) {
-        return refused(format!("Could not save it: {error}."));
-    }
-    match Settings::update_global_section(paths, section, edit) {
-        Ok(()) => done(message),
-        Err(error) => refused(format!("Could not save it: {error:#}")),
-    }
-}
-
 /// Turn the Global Duty Review on or off (`globalReview.enabled`, decision D145), the one thing
 /// there is to set of it. What the user says here is explicit, so it stands over whatever an
 /// older file still says under `dmn`, `autopilot`, or `goals.reviewEveryHours`, which are left as
@@ -329,14 +300,7 @@ pub fn set_global_review(paths: &Paths, enabled: bool) -> ActionResult {
     } else {
         "Global Duty Review is off. `nypi review run` still runs one when you ask."
     };
-    save_section(
-        paths,
-        "globalReview",
-        |map| {
-            map.insert("enabled".into(), serde_json::json!(enabled));
-        },
-        message,
-    )
+    save(paths, "globalReview.enabled", serde_json::json!(enabled), message)
 }
 
 pub fn save_prompt(paths: &Paths, name: &str, text: &str) -> ActionResult {

@@ -152,9 +152,8 @@ struct Harness {
     citations: Arc<Mutex<crate::citations::CitationIndex>>,
     /// The device the place is on, when it is not this computer.
     device: Option<String>,
-    /// The hub's flag for a move, as the runtime holds it now: `share_handover` changes it after
-    /// the runtime is made, and a delegation reads it when it starts.
-    handing_over: Arc<Mutex<HandingOver>>,
+    /// The hub's flag for a move, given in the options or the runtime's own.
+    handing_over: HandingOver,
     /// The list its reflections, and those of the specialists it delegates to, are kept in.
     reflections: crate::reflection::Reflections,
 }
@@ -415,7 +414,7 @@ impl Harness {
             task: Arc::new(Mutex::new(None)),
             citations,
             device,
-            handing_over: Arc::new(Mutex::new(options.handing_over.clone().unwrap_or_default())),
+            handing_over: options.handing_over.clone().unwrap_or_default(),
             reflections: options.reflections.clone().unwrap_or_default(),
         })
     }
@@ -695,22 +694,23 @@ impl Fitting {
         if offers && (!specialists.is_empty() || place.is_routed()) {
             let shared = Arc::new(std::sync::RwLock::new(specialists.clone()));
             roster = Some(shared.clone());
+            // What a specialist shares with this runtime, as a task's runtime shares it (decision D156).
+            let beside = super::beside::Beside {
+                model: harness.model.reference(),
+                bus: harness.bus.clone(),
+                live_settings: harness.live_settings.clone(),
+                handing_over: harness.handing_over.clone(),
+                registry: harness.registry.clone(),
+                reflections: harness.reflections.clone(),
+            };
+            let made_from = RuntimeOptions { paths: Some(paths.clone()), ..options.clone() };
             let tool: Arc<dyn nypi_agent::Tool> = Arc::new(crate::delegate::DelegateTool {
-                paths: paths.clone(),
                 cwd: cwd.clone(),
                 specialists: shared,
                 task: harness.task.clone(),
                 inspector: inspector.clone(),
-                stream_fn: options.stream_fn.clone(),
-                extra_model: options.extra_model.clone(),
-                model: harness.model.reference(),
-                bus: harness.bus.clone(),
                 place: place.is_routed().then(|| place.clone()),
-                registry: harness.registry.clone(),
-                live_settings: harness.live_settings.clone(),
-                harness_host: options.harness_host.clone(),
-                handing_over: harness.handing_over.clone(),
-                reflections: harness.reflections.clone(),
+                beside: beside.template(&made_from, ""),
             });
             delegate_tool = Some(tool.clone());
             if !specialists.is_empty() {
@@ -859,7 +859,6 @@ impl Runtime {
         let owner = settings.agent_name.to_lowercase();
         let folder_seen = folder_fingerprint(&paths, &cwd);
         let engine = options.engine;
-        let flag = handing_over.lock().unwrap().clone();
         let mut runtime = Runtime {
             agent: Agent::new(config, restored),
             driver: Driver::Model,
@@ -890,8 +889,7 @@ impl Runtime {
             folder_seen,
             live_settings,
             live_cursor: Default::default(),
-            handing_over: flag,
-            shared_handover: handing_over,
+            handing_over,
             citations,
             reflections,
             changed: RunChanges::default(),

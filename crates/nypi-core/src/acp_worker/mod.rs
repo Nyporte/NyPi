@@ -51,14 +51,12 @@ mod translate;
 pub use check::{CheckLine, check};
 pub use launch::{LaunchInputs, launch, resolve_binary};
 pub use session::SessionWants;
-pub(crate) use session::{configure, new_session};
+pub(crate) use session::{CANCEL_GRACE, configure, handshake, new_session};
 pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, raw_input, usage_of};
 use translate::{ToolRun, arguments_of, finish_failed, locations_of, output_text, summary_of, tool_name};
 
 /// The protocol version spoken.
 pub const PROTOCOL_VERSION: u64 = 1;
-/// How long an agent may take to end a prompt after it was asked to cancel it.
-const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
 /// What a runtime needs to run its turns in an ACP agent.
 pub struct AcpWorkerSetup {
@@ -155,26 +153,7 @@ impl AcpWorker {
         mcp_servers.extend(connection.mcp_servers.iter().cloned());
         let (client, incoming) = AcpClient::start(connection);
         let client = Arc::new(client);
-        let init = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    // NyPi offers no file system or terminal of its own: the agent uses its
-                    // own tools, inside NyPi's sandbox.
-                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-                    "clientInfo": { "name": "nypi", "version": env!("CARGO_PKG_VERSION") },
-                }),
-            )
-            .await
-            .map_err(|error| format!("{} did not start its protocol: {error}", self.setup.agent))?;
-        let version = init["protocolVersion"].as_u64().unwrap_or(0);
-        if version != PROTOCOL_VERSION {
-            return Err(format!(
-                "{} speaks ACP version {version}; NyPi speaks version {PROTOCOL_VERSION}",
-                self.setup.agent
-            ));
-        }
+        let init = handshake(&client, &self.setup.agent).await?;
         let params = json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers });
         let opened = new_session(&client, params)
             .await

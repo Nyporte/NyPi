@@ -66,6 +66,9 @@ before changing what a rule protects. Code is named only where a change must go 
   (`ToolObserver`) follows the calls that ran and may rewrite their results. Never tell hooks apart by address.
 - **One loop, other drivers** (D129): `nypi_agent::Agent` is NyPi's own loop alone. Another way a run's turns are
   taken (an ACP agent) is a `runtime::Driver` on the same `AgentHandle`, reporting the same events.
+- **A runtime beside another** (D156) is made from `Runtime::beside`'s template (`Beside`); a specialist's profile is
+  put on it by `RuntimeOptions::with_profile` alone, for a pool task and a delegation alike. Never copy shared fields
+  by hand. The hub's move flag is given in `RuntimeOptions::handing_over`, never set on a runtime afterwards.
 - **A run is its `RunRequest`** (D129). Never add a setter that leaves a value on the `Runtime` for the next run, and
   put back what a run changed when it ends. Its abort scope is begun once, by whoever prepares it, and covers its
   preparation and every request. A task keeps one `TaskId` across its send-back rounds.
@@ -117,6 +120,8 @@ before changing what a rule protects. Code is named only where a change must go 
   no credentials, every resolved address public and pinned, redirects checked again, 3.5 seconds at most, the result
   scrubbed. A device read of chat's never waits on an approval or longer than 1.5 seconds; `web_fetch` is refused
   rather than asked.
+- **An activation's change of state** is written by `principal::journal::Logs::moved` alone (D156): its story's event
+  and its index line together. Never write one without the other.
 - **Who runs the Principal** (D137): an ACP agent (`principal.runner`) or NyPi's own loop, which takes over when the
   agent fails. The agent has the Principal's own tools and nothing else: every call goes through
   `AgentConfig::carry_out`, no other permission question is answered yes or put to anybody, and a tool it ran unasked
@@ -197,6 +202,10 @@ before changing what a rule protects. Code is named only where a change must go 
 - **Models are read live** (D126): a plane takes its model and thinking level at the start of each turn, activation,
   task, or call, through `LiveSettings::resolve`; never write a loader of a plane's own. A new model setting is a
   `SlotId`, a line in `MODEL_SLOTS`, and an arm of `model_setting`. Settings about safety stay read once.
+- **A settings file that does not read is an error** (D156): only a missing file is the defaults. `Settings::load`
+  fails with a typed `SettingsError`; never `.unwrap_or_default()` or `.ok()` it. What must go on reads through
+  `KeptSettings::now` (said once, the last good read kept); a plane reads through `LiveSettings`. Write the user's
+  settings only through `Settings::save_global`.
 - **A trusted folder sets only what is listed** (D125): `PROJECT_SETTINGS` (`config/project.rs`); a new setting is the
   user's own until it is put there. `USER_ONLY_SETTINGS` lists what never may be: approvals, the reviewer, trusted
   credentials, the sandbox, env files, the task runner and coding agents, the hub, relay, board, channels, updates.
@@ -335,6 +344,8 @@ before changing what a rule protects. Code is named only where a change must go 
 - **A task may run on a coding agent over ACP** (D109, D110), as the task runtime's driver: its ledger, session,
   `[tN]`, and review stay the harness's. A harness is a node's, hosted from that device's own settings: the hub only
   names it, and never sends a program or a flag to a node.
+- **Open an ACP connection with `acp_worker::session::handshake`** (D156), the one `initialize`; `nypi acp check`
+  sends the same body.
 - **Start an agent only through `acp_worker::launch`**: inside the device's sandbox, NyPi's keys out, never a flag
   that skips questions. Rely only on ACP's standard fields, never an agent's tool names. An agent never writes the
   vault, and a test never starts a real one.

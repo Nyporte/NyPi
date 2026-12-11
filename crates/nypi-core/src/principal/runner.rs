@@ -368,17 +368,7 @@ impl Runner {
     /// The activation of `wake`, in its log and the index from its first moment.
     fn created(&self, wake: Wake) -> Activation {
         let activation = Activation::of(wake);
-        self.logs.event(
-            &activation.id,
-            &ActivationEvent::Created {
-                at: now(),
-                priority: activation.priority,
-                topic: activation.topic.clone(),
-                trigger: Box::new(activation.trigger.clone()),
-                trace_id: Some(activation.trace_id.clone()),
-            },
-        );
-        self.index(&activation, "created", "");
+        self.logs.moved(&activation, Transition::Created { summary: String::new() });
         activation
     }
 
@@ -559,8 +549,7 @@ impl Runner {
     }
 
     pub(super) fn finish_unrun(&self, activation: &Activation, why: &str) {
-        self.logs.event(&activation.id, &ActivationEvent::finished_unspent(why));
-        self.index(activation, "finished", why);
+        self.logs.moved(activation, Transition::Unspent { why: why.to_string() });
         (self.parts.finished)(Decision {
             activation_id: activation.id.clone(),
             at: now(),
@@ -620,20 +609,7 @@ impl Runner {
                             topic: joined.topic.clone(),
                         },
                     );
-                    self.logs.event(
-                        &joined.id,
-                        &ActivationEvent::finished_unspent(format!("reviewed with activation {}", first.id)),
-                    );
-                    self.logs.line(ActivationLine {
-                        id: joined.id.clone(),
-                        at: now(),
-                        state: "joined".into(),
-                        priority: Some(joined.priority),
-                        kind: joined.trigger.kind().into(),
-                        topic: joined.topic.clone(),
-                        summary: first.id.clone(),
-                        trace_id: Some(joined.trace_id.clone()),
-                    });
+                    self.logs.moved(&joined, Transition::JoinedInto { into: first.id.clone() });
                 }
                 _ => at += 1,
             }
@@ -643,19 +619,6 @@ impl Runner {
             first.topic = first.trigger.topic();
         }
         first
-    }
-
-    pub(super) fn index(&self, activation: &Activation, state: &str, summary: &str) {
-        self.logs.line(ActivationLine {
-            id: activation.id.clone(),
-            at: now(),
-            state: state.into(),
-            priority: Some(activation.priority),
-            kind: activation.trigger.kind().into(),
-            topic: activation.topic.clone(),
-            summary: summary.into(),
-            trace_id: Some(activation.trace_id.clone()),
-        });
     }
 
     pub(super) fn publish(&self, active: Option<&Activation>) {
@@ -871,15 +834,13 @@ impl Runner {
                 })
                 .collect();
             let delta = if delta.is_empty() { "- (nothing was decided)".to_string() } else { delta.join("\n") };
-            self.logs.event(&activation.id, &ActivationEvent::Resumed { at: now(), delta_summary: delta.clone() });
-            self.index(&activation, "resumed", "");
+            self.logs.moved(&activation, Transition::Resumed { delta: delta.clone() });
             // The fourth ring goes on, with what changed while it waited (decision D88).
             let mut prompts = std::mem::take(&mut activation.joined);
             prompts.push(Message::user_text(prompts_book.render("principal-resume", &[("delta", &delta)])));
             prompts
         } else {
-            self.logs.event(&activation.id, &ActivationEvent::Started { at: now() });
-            self.index(&activation, "started", "");
+            self.logs.moved(&activation, Transition::Started);
             let dossiers = self.dossiers(&activation.trigger);
             let upkeep = self.upkeep(&activation.trigger);
             let briefing = self
@@ -1298,17 +1259,7 @@ impl Runner {
         // The joined one has a story of its own that says where it went, in the trace it came
         // from (decision D121).
         let trace_id = wake.trigger.trace_id().map_or_else(|| wake.id.clone(), str::to_string);
-        self.logs.event(
-            &wake.id,
-            &ActivationEvent::Created {
-                at: now(),
-                priority: Priority::P0,
-                topic: topic.clone(),
-                trigger: Box::new(wake.trigger),
-                trace_id: Some(trace_id.clone()),
-            },
-        );
-        self.logs.event(&wake.id, &ActivationEvent::finished_unspent(format!("joined activation {}", activation.id)));
+        self.logs.joined_running(&wake.id, &topic, wake.trigger, &trace_id, &activation.id);
         // Whoever waits for what comes of it follows the activation that takes it up from here
         // (decision D136): nothing more carries its own trace.
         (self.parts.finished)(Decision {
@@ -1322,16 +1273,6 @@ impl Runner {
             joined_trace: Some(activation.trace_id.clone()),
             ..Default::default()
         });
-        self.logs.line(ActivationLine {
-            id: wake.id,
-            at: now(),
-            state: "joined".into(),
-            priority: Some(Priority::P0),
-            kind: "userSignal".into(),
-            topic,
-            summary: activation.id.clone(),
-            trace_id: Some(trace_id),
-        });
     }
 
     pub(super) fn suspend(&mut self, mut activation: Activation, by: String) {
@@ -1341,17 +1282,7 @@ impl Runner {
             activation.messages.pop();
         }
         activation.at_decision_seq = self.journal.last_seq();
-        let step_count = activation.steps.load(Ordering::SeqCst);
-        self.logs.event(
-            &activation.id,
-            &ActivationEvent::Suspended {
-                at: now(),
-                by_activation: by.clone(),
-                step_count,
-                at_decision_seq: activation.at_decision_seq,
-            },
-        );
-        self.index(&activation, "suspended", &by);
+        self.logs.moved(&activation, Transition::Suspended { by });
         self.suspended.push(activation);
     }
 
@@ -1417,22 +1348,7 @@ impl Runner {
             self.review_passed(&activation, why, &decision, made_progress, failed.is_some());
         }
         (self.parts.finished)(Decision { seq, ..decision });
-        self.logs.event(
-            &activation.id,
-            &ActivationEvent::Finished {
-                at: now(),
-                summary: summary.clone(),
-                tokens: activation.tokens,
-                cost: activation.cost,
-                model: activation.spent.model.clone(),
-                duration_ms: activation.spent.run_ms,
-                input_tokens: activation.spent.input,
-                cache_read_tokens: activation.spent.cache_read,
-                cache_write_tokens: activation.spent.cache_write,
-                output_tokens: activation.spent.output,
-            },
-        );
-        self.index(&activation, "finished", &summary);
+        self.logs.moved(&activation, Transition::Finished { summary: summary.clone() });
         let settled: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
         // A review whose model call failed keeps what it did: a task it sent back is the next
         // round's. Every task it had not handled yet is reviewed again or told as it stands, never
@@ -1516,17 +1432,8 @@ impl Runner {
             };
             let wake = Wake { id: new_activation_id(), trigger, cause: activation.cause.clone() };
             let again = Activation::of(wake);
-            self.logs.event(
-                &again.id,
-                &ActivationEvent::Created {
-                    at: now(),
-                    priority: again.priority,
-                    topic: again.topic.clone(),
-                    trigger: Box::new(again.trigger.clone()),
-                    trace_id: Some(again.trace_id.clone()),
-                },
-            );
-            self.index(&again, "created", &format!("again after activation {} failed", activation.id));
+            let summary = format!("again after activation {} failed", activation.id);
+            self.logs.moved(&again, Transition::Created { summary });
             let wait = std::time::Duration::from_millis(self.parts.retry.delay_ms(1)).max(REVIEW_RETRY_MIN);
             let since = tokio::time::Instant::now();
             self.held.push(Held { since, until: since + wait, why: HoldReason::ReviewRetry, activation: again });

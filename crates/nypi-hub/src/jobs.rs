@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::{KeptSettings, Paths};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::TaskRecord;
 use nypi_core::place::{DeviceFolder, Remote};
@@ -53,17 +53,22 @@ impl Order {
     }
 }
 
-/// Makes the runtime of a job: at a folder, on a session, on its own handle of the hub's bus;
-/// with a place on another device, the folder is where the hub keeps that conversation.
+/// Makes the runtime of a job: at a folder, on a session, on its own handle of the hub's bus, with
+/// the hub's flag for a move; with a place on another device, the folder is where the hub keeps
+/// that conversation.
 pub type MakeRuntime = Arc<
-    dyn Fn(PathBuf, SessionMode, PulseBus, Option<Remote>) -> BoxFuture<'static, anyhow::Result<Runtime>> + Send + Sync,
+    dyn Fn(PathBuf, SessionMode, PulseBus, Option<Remote>, HandingOver) -> BoxFuture<'static, anyhow::Result<Runtime>>
+        + Send
+        + Sync,
 >;
 
 /// Runtimes as a job gets them outside tests: the folder's own settings, its MCP servers connected.
 pub fn real_runtimes() -> MakeRuntime {
-    Arc::new(|cwd, session, pulses, place| {
+    Arc::new(|cwd, session, pulses, place, handing_over| {
         Box::pin(async move {
-            let options = RuntimeOptions { cwd, session, pulses: Some(pulses), place, ..Default::default() };
+            let handing_over = Some(handing_over);
+            let options =
+                RuntimeOptions { cwd, session, pulses: Some(pulses), place, handing_over, ..Default::default() };
             let mut runtime = Runtime::new(options)?;
             for error in runtime.connect_mcp().await {
                 crate::daemon::log(&format!("warning: {error}"));
@@ -99,6 +104,10 @@ struct Inner {
     halted: AtomicBool,
     /// The channels of the hub the jobs are part of, which their notices are offered first.
     outlets: Outlets,
+    /// The user's settings, for a notice of a job that could not start: read when it is sent,
+    /// the last good read when the file no longer reads (decision D156), so the user's channels
+    /// are not dropped just when a failure is to be told.
+    settings: KeptSettings,
     /// The hub's flag for a move, shared with every job's runtime.
     handing_over: HandingOver,
 }
@@ -106,6 +115,8 @@ struct Inner {
 impl Jobs {
     pub(crate) fn new(paths: Paths, primary: Arc<PrimaryStream>, make: MakeRuntime) -> Jobs {
         let bus = primary.bus();
+        let settings = KeptSettings::home(&paths);
+        settings.now(|why| crate::daemon::log(&format!("warning: {why}")));
         Jobs(Arc::new(Inner {
             paths,
             primary,
@@ -117,6 +128,7 @@ impl Jobs {
             live: Mutex::new(Vec::new()),
             halted: AtomicBool::new(false),
             outlets: Outlets::default(),
+            settings,
             handing_over: HandingOver::default(),
         }))
     }
@@ -149,9 +161,7 @@ impl Jobs {
     /// Make a job's runtime, as a thread of its own on the hub's bus.
     async fn runtime(&self, origin: &str, cwd: PathBuf, session: SessionMode) -> anyhow::Result<Runtime> {
         let pulses = self.0.bus.scoped(&format!("{origin}:{}", cwd.display()));
-        let mut runtime = (self.0.make)(cwd, session, pulses, None).await?;
-        runtime.share_handover(self.0.handing_over.clone());
-        Ok(runtime)
+        (self.0.make)(cwd, session, pulses, None, self.0.handing_over.clone()).await
     }
 
     /// A job's runtime at a folder on another device, while the device's node is connected.
@@ -167,9 +177,7 @@ impl Jobs {
             anyhow::bail!("{} is not connected to this hub", remote.device);
         };
         let pulses = self.0.bus.scoped(&format!("{origin}:{}:{}", remote.device, remote.folder));
-        let mut runtime = (self.0.make)(cwd, session, pulses, Some(place)).await?;
-        runtime.share_handover(self.0.handing_over.clone());
-        Ok(runtime)
+        (self.0.make)(cwd, session, pulses, Some(place), self.0.handing_over.clone()).await
     }
 
     /// Carry out `order` in the background. One that cannot even start is told to the owner
@@ -187,7 +195,7 @@ impl Jobs {
                 let text = format!("Failed: {what} could not run: {error:#}.");
                 crate::daemon::log(&text);
                 let paths = &jobs.0.paths;
-                let settings = Settings::load(paths, &paths.home).unwrap_or_default();
+                let settings = jobs.0.settings.now(|why| crate::daemon::log(&format!("warning: {why}")));
                 let notifier = Notifier::build(&settings, paths, &paths.home, true).with_outlets(&jobs.0.outlets);
                 let notice =
                     Notice { source: "jobs", level: AlertLevel::Error, text: &text, task: None, shown_in: None };
@@ -306,13 +314,14 @@ mod tests {
     /// Job runtimes on a scripted model, with sessions kept in `home`.
     fn faux_runtimes(home: &std::path::Path, faux: &FauxProvider) -> MakeRuntime {
         let (home, faux) = (home.to_path_buf(), faux.clone());
-        Arc::new(move |cwd, session, pulses, place| {
+        Arc::new(move |cwd, session, pulses, place, handing_over| {
             let (home, faux) = (home.clone(), faux.clone());
             Box::pin(async move {
                 Runtime::new(RuntimeOptions {
                     cwd,
                     pulses: Some(pulses),
                     place,
+                    handing_over: Some(handing_over),
                     paths: Some(Paths { home }),
                     model: Some("faux/faux-1".into()),
                     extra_model: Some(faux_model()),
@@ -336,7 +345,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         std::fs::write(home.path().join("settings.json"), r#"{ "notify": { "channels": [] } }"#).unwrap();
-        let broken: MakeRuntime = Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("no model is set up") }));
+        let broken: MakeRuntime = Arc::new(|_, _, _, _, _| Box::pin(async { anyhow::bail!("no model is set up") }));
         let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), broken);
         let session = home.path().join("left.jsonl");
         std::fs::write(&session, "").unwrap();
@@ -367,6 +376,64 @@ mod tests {
         assert_eq!(jobs.running(), 0);
     }
 
+    /// Decision D156: a settings file that stops reading drops none of the user's channels just
+    /// when a failure is to be told. The notice goes where the last good read said, and the file
+    /// is left as it is.
+    #[tokio::test]
+    async fn a_failure_is_told_on_the_channels_of_the_last_settings_that_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut request, mut buffer) = (Vec::new(), [0u8; 4096]);
+            while !String::from_utf8_lossy(&request).contains("could not run") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        let good = serde_json::json!({
+            "notify": { "telegram": false, "channels": [{ "type": "webhook", "url": url, "format": "json" }] }
+        });
+        std::fs::write(paths.settings(), good.to_string()).unwrap();
+        let broken: MakeRuntime = Arc::new(|_, _, _, _, _| Box::pin(async { anyhow::bail!("no model is set up") }));
+        let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), broken);
+        // A stray comma after the hub started.
+        let stray = format!("{},", good);
+        std::fs::write(paths.settings(), &stray).unwrap();
+        let ledger = Ledger::new(paths.ledger());
+        let task = nypi_core::ledger::TaskId("t-told".into());
+        ledger
+            .append(&nypi_core::ledger::LedgerEvent::Created {
+                task: task.clone(),
+                at: chrono::Utc::now().to_rfc3339(),
+                goal: "build the report".into(),
+                prompt: "build the report".into(),
+                owner: "lucia".into(),
+                origin: "cli".into(),
+                parent: None,
+                session_id: "another".into(),
+                session_path: None,
+                cwd: home.path().to_path_buf(),
+                remote: None,
+                pid: dead_pid(),
+                pulse: None,
+            })
+            .unwrap();
+        jobs.take(Order::Resume(Box::new(ledger.get(&task).unwrap())));
+        tokio::time::timeout(std::time::Duration::from_secs(20), jobs.wait()).await.expect("it ended");
+        let request = tokio::time::timeout(std::time::Duration::from_secs(20), received).await.unwrap().unwrap();
+        assert!(request.contains("resuming task t-told could not run"), "{request}");
+        assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), stray, "left as it was");
+    }
+
     /// A dead process's id: a child that has exited and been reaped.
     fn dead_pid() -> u32 {
         let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -391,7 +458,8 @@ mod tests {
         let threads =
             crate::daemon::tests::primary(crate::daemon::tests::routed(home.path(), home.path(), &faux, &nodes));
         // No job runtime is made: the hub's conversation is where it runs.
-        let none: MakeRuntime = Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("a job runtime was asked for") }));
+        let none: MakeRuntime =
+            Arc::new(|_, _, _, _, _| Box::pin(async { anyhow::bail!("a job runtime was asked for") }));
         let jobs = Jobs::new(paths.clone(), threads.clone(), none);
         let mut hub = threads.bus().subscribe("test", &[]);
         let fired = threads.bus().publish(
@@ -455,7 +523,10 @@ mod tests {
 
         // A session with one finished run, and then a task its process died in the middle of.
         let (session_id, session_path) = {
-            let mut first = make(work.path().to_path_buf(), SessionMode::New, PulseBus::new(), None).await.unwrap();
+            let mut first =
+                make(work.path().to_path_buf(), SessionMode::New, PulseBus::new(), None, HandingOver::default())
+                    .await
+                    .unwrap();
             let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
             let job = nypi_core::runtime::Job::Prompt("start the report".into());
             first.run_job(&job, Default::default(), &events).await.unwrap();
