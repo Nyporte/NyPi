@@ -309,7 +309,7 @@ mod tests {
             project_plan: None,
         })
         .render();
-        assert!(prompt.starts_with("You are Ada, the user's chief of staff"));
+        assert!(prompt.starts_with("You are Ada, the General Manager of the user's affairs"));
         assert!(prompt.contains("<conduct>"));
         assert!(prompt.contains("<partnership>") && prompt.contains("Inquire before you escalate"));
         assert!(prompt.contains("- read: Read file contents"));

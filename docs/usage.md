@@ -470,13 +470,16 @@ she hands the work over.
 - **A worker's question is not passed on to you as it stands.** A worker says `Blocked` only for what you alone can
   do; trouble it can undo or work around (uncommitted changes in your checkout, a refactor of yours under way, a
   stale temporary worktree, a build error) it works around, or reports as the facts. When a report does come back
-  `Blocked`, or with a conflict or a question, the Principal checks first whether it truly needs you. It does at four
-  things that are yours alone (spending money, a password or second factor, proving who you are, and anything that
-  cannot be undone: sending, publishing, merging, pushing, or overwriting your own files) and at a choice of personal
-  preference with real stakes that cannot be tried in a draft first. Then she finishes everything up to that point
-  and asks you once, with the options and what she recommends. Everything else she decides herself and you are not
-  asked: a task your own work in progress made out of date is put off or dropped, a clean temporary worktree of her
-  own is removed, an ordinary engineering choice is made, an error is tried another way.
+  `Blocked`, or with a conflict or a question, the Principal checks first whether it truly needs you. You are the
+  Chairman and Lucia the General Manager of your affairs (decision D154), so only a Chairman's decision reaches you:
+  money (spending, a paid purchase, a commercial commitment); a password, a second factor, proving who you are, or
+  signing; an outside action in your name that cannot be undone (a push, an email or message to someone else, a
+  public post or release) or permanently deleting irreplaceable files with no backup; and a choice of direction where
+  your own judgment is the point. Then she finishes everything up to that point and asks you once, with the options
+  and what she recommends. Everything else she decides herself and you are not asked: verified work is committed and
+  merged locally (or left on its branch while your checkout has uncommitted changes), a task your own work in
+  progress made out of date is put off or dropped, a temporary worktree of her own is removed, an ordinary engineering
+  choice is made, an error is tried another way. You hear of finished work as a short update, never as a question.
 - A task with a real goal gets a folder in the vault, `10-workspaces/<date>-<name>/`: `brief.md` is what was asked,
   `findings.md` is what the worker has found and ruled out. It is the worker's memory for the task (it sees both on
   every turn, so a long task does not repeat what already failed), and yours to read. Before it ends Done or
@@ -982,7 +985,7 @@ when the text shows up. `--when-file` with `--repeat` fires on every write.
 ### The Global Duty Review
 
 Nobody has to ask Lucia to keep things moving. Every ten minutes while no task runs, and every hour while tasks run,
-she goes down her duties to you as a chief of staff would, in this order. Where something is not in order she acts on
+she goes down her duties as the General Manager of your affairs would, in this order. Where something is not in order she acts on
 it; where a duty is in order she goes on to the next and does more there. You never stop having goals to move, so a
 review does not end because a list ran out:
 
@@ -990,22 +993,24 @@ review does not end because a list ran out:
    do instead; one that went off course is steered back or stopped early.
 2. **What she promised.** Whatever she said would happen, whatever a finished task left open, and whatever was
    decided and never acted on is picked up, and your goals and their plans are brought back in line with what is true.
-3. **Your goals.** The next step of a goal that can move without you is done as a draft you can look at: in a git
-   repository, in a `git worktree` of its own on a branch `nypi/<short-name>` with the build, lint, and tests run
-   there; elsewhere, as a checked `<name>.draft.<ext>` beside the original. Your checked-out branch and your files
-   are not touched, and nothing is pushed or merged. A step whose decision already waits on you is not asked about
+3. **Your goals.** The next step of a goal that can move without you is done, checked, and put in place: in a git
+   repository, the build, lint, and tests are run and the change is committed and merged locally; while your
+   checkout has uncommitted changes, it is made in a `git worktree` of its own on a branch `nypi/<short-name>` and
+   left there until the checkout is clean. Your uncommitted changes are never overwritten, reset, or stashed, and
+   nothing is pushed. Elsewhere the file is updated in place once checked, its old version kept when it has no
+   history; a `<name>.draft.<ext>` beside it is left only for a risky or subjective rewrite. A step whose decision already waits on you is not asked about
    again; she takes another step, another goal, or the next duty.
 4. **Deeper work.** When the listed steps are done or wait on you, she does not stop: she picks the piece of work
-   that would put you furthest ahead and does it as a draft like any other. A close look at performance, structure,
-   or edge cases in a codebase you care about, with the fixes tested on a patch branch; harder practice for what you
+   that would put you furthest ahead and carries it through like any other. A close look at performance, structure,
+   or edge cases in a codebase you care about, with the fixes tested on a patch branch and merged; harder practice for what you
    are preparing for (tougher interview drills, the questions you would least like to be asked, your claims checked
    against the literature); a hard-won way of working written into `20-playbooks/` and lasting facts into
    `30-entities/`; a draft proposal, backed by evidence, for the next stage of what you are working toward. Notes
    waiting in `00-inbox/` are filed too. She picks something new each time, and does not do again what is already
    done.
 5. **Quiet.** All of it goes on in the background without check-ins. You hear of a review only through chat, and only
-   when there is a checked result or a finished draft, a real risk, or something that is yours alone, with the
-   answers to choose from.
+   when there is a result worth knowing (a short update, with nothing to answer), a real risk, or a decision that is
+   yours as the Chairman, with the answers to choose from.
 
 A review ends having done nothing only in the rare case where the tasks already running are the most valuable work
 there is and every duty is on course. A goal that waits on your answer is not that case: it sends her on to the
@@ -1170,7 +1175,7 @@ nypi goals review
 ```
 
 It asks for a Global Duty Review that takes your goals first (see The Global Duty Review): she picks the goal that
-matters most and can move without you, does the step as a checked draft (or starts a task for it), records what moved
+matters most and can move without you, does the step and lands it once checked (or starts a task for it), records what moved
 and the next step, and goes on with the rest of her duties. A step that already waits on your answer is not asked
 about again: she takes another step of that goal, or the deeper work that would put you ahead on it.
 The review is the hub's Principal's, and you hear of it through chat. Nothing has to be set for your

@@ -8,7 +8,7 @@ action chain never breaks silently).
 
 ## 1. Who it is for, and what they need
 
-One user: the user of a long-lived chief of staff. They hand Lucia work from the terminal, the TUI, Telegram, and
+One user: the chairman of a long-lived general manager. They hand Lucia work from the terminal, the TUI, Telegram, and
 schedules; Lucia hands parts of it to specialists, reflects, remembers, and looks over her duties on her own (the
 Global Duty Review). The
 user is often away from the machine, and checks in from a phone.

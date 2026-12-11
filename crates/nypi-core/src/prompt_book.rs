@@ -904,18 +904,22 @@ mod tests {
         assert!(goals_first.trim_end().ends_with("Then go on with the rest of your duties."));
     }
 
-    /// Decision D146: what a worker reports as blocked is decided by the Principal unless it is
-    /// at one of the four things that are the user's alone, and a worker does not report local
-    /// trouble as Blocked in the first place. In plain words: a prompt names no "gate".
+    /// Decisions D146 and D154: what a worker reports as blocked is decided by the Principal unless
+    /// it is a decision that is the Chairman's (money, credentials or identity, an outside action
+    /// in the user's name that cannot be undone or the loss of irreplaceable files, a choice of
+    /// direction), and a worker does not report local trouble as Blocked in the first place. In
+    /// plain words: a prompt names no "gate".
     #[test]
-    fn only_the_four_boundaries_and_real_preferences_reach_the_user() {
+    fn only_the_chairmans_decisions_reach_the_user() {
         let text = |name: &str| info(name).unwrap().builtin_text();
         let boundaries = [
             "spending money",
+            "commercial commitment",
             "credentials or two-factor codes",
             "proving identity",
-            "cannot be undone",
-            "overwriting",
+            "in the user's name that cannot be undone",
+            "irreplaceable files",
+            "where the user's own judgment is the point",
         ];
         for name in ["principal", "principal-review-verdict", "principal-review-batch", "principal-idle"] {
             let prompt = text(name);
@@ -925,19 +929,19 @@ mod tests {
         }
         for name in ["principal", "principal-review-verdict", "principal-review-batch"] {
             let prompt = text(name);
-            assert!(
-                prompt.contains("personal preference with real stakes that cannot be tried in a draft first"),
-                "{name}"
-            );
+            assert!(prompt.contains("routine operations"), "{name}");
             assert!(prompt.contains("Blocked"), "{name}");
+            assert!(!prompt.contains("cannot be tried in a draft first"), "{name} still keeps the old fourth case");
         }
         let charter = text("principal");
         for decided in [
             "never hand a worker's question to the user unexamined",
             "a claim to check, not a message to forward",
-            "Everything else you decide yourself, at once, and the user is not asked",
+            "Everything else is routine operations, and you decide it yourself, at once, and the user is not asked",
+            "committing and merging verified work locally",
+            "leaving a finished branch parked while the user's checkout is dirty",
             "has made out of date",
-            "removing a temporary worktree or branch of {{agent_name}}'s own that holds no changes",
+            "removing a temporary worktree or branch of {{agent_name}}'s own;",
             "choosing between ordinary engineering approaches",
             "do not call `stimulate_chat` with a question or `choices` for it",
         ] {
@@ -990,6 +994,84 @@ mod tests {
                 assert!(!said.contains(jargon), "{name} says {jargon:?}");
             }
             assert!(!text(name).to_lowercase().contains("the owner"), "{name}");
+        }
+    }
+
+    /// Decision D154: the user is the Chairman and {{agent_name}} the General Manager. Routine
+    /// operations are landed, not offered: a verified change is committed and merged locally (or
+    /// parked while the user's checkout is dirty), and finished work is reported as an update with
+    /// no `choices` and no `ask_user`, so it never waits on the user as a decision.
+    #[test]
+    fn the_general_manager_lands_routine_work_and_reports_it_without_a_quiz() {
+        let text = |name: &str| info(name).unwrap().builtin_text();
+        for prompt in PROMPTS {
+            assert!(!prompt.builtin_text().contains("chief of staff"), "{} keeps the old identity", prompt.name);
+        }
+        for name in ["principal", "chat", "worker"] {
+            let prompt = text(name);
+            assert!(prompt.contains("the General Manager of {{user_ref}} affairs"), "{name}");
+            assert!(prompt.contains("Chairman"), "{name}");
+        }
+        assert!(text("chat-lookup").contains("the General Manager of {{user_ref}} affairs"));
+        assert!(text("principal-idle").contains("the General Manager of the user's affairs"));
+
+        // What was a question is now landed: no draft or branch is offered as merge-or-drop.
+        for name in ["principal", "principal-idle", "goal-review", "principal-review-verdict", "worker-rules"] {
+            let prompt = text(name);
+            for gone in [
+                "with `choices` to merge it or throw it away",
+                "with `choices` to put it in place or drop it",
+                "(with `choices`, such as apply it or drop it)",
+                "never pushes, merges, or rebases",
+                "never pushes or merges",
+                "as a finished and checked draft",
+                "Never push, merge into the user's branches",
+            ] {
+                assert!(!prompt.contains(gone), "{name} still says {gone:?}");
+            }
+        }
+        let charter = text("principal");
+        for said in [
+            "Routine operations are yours to decide, check, and put in place without asking the user",
+            "committing and merging verified changes locally",
+            "cleaning up temporary worktrees and branches",
+            "never overwrite, reset, or stash uncommitted changes in the user's checkout",
+            "when the checked-out working tree is clean, it commits, merges the branch into the checked-out branch locally",
+            "it commits on its branch and leaves it parked",
+            "Never push",
+            "updates the file in place once the new version is checked",
+            "only for a risky or subjective rewrite",
+            "Such an update has no `choices` and no `ask_user`",
+            "Never pad it with housekeeping or decorative choices",
+            "Only when a decision is truly the Chairman's",
+        ] {
+            assert!(charter.contains(said), "the charter does not say {said:?}");
+        }
+        let idle = text("principal-idle");
+        assert!(idle.contains("as a short update with no `choices` and no `ask_user`"), "{idle}");
+        assert!(idle.contains("Only those get `choices` or `ask_user`"), "{idle}");
+        assert!(idle.contains("never housekeeping"), "{idle}");
+        let verdict = text("principal-review-verdict");
+        assert!(verdict.contains("finished work is put in place, not offered"), "{verdict}");
+        assert!(verdict.contains("with no `choices` and no `ask_user`"), "{verdict}");
+        assert!(text("principal-review-batch").contains("as a short update with no `choices` and no `ask_user`"));
+        assert!(text("goal-review").contains("finished, checked, and landed"));
+
+        // Chat tells an update as news, not as a question.
+        assert!(text("chat").contains("do not turn it into a question or end with an offer of what to do next"));
+        assert!(text("chat-stimulus").contains("without a question or an offer of what to do next"));
+
+        // The worker lands only what the brief asks and its checks pass, and never pushes.
+        let rules = text("worker-rules");
+        let rule = rules.lines().find(|rule| rule.starts_with("Never push")).expect("the rule");
+        for named in [
+            "reset, stash, or overwrite the uncommitted changes in it",
+            "work in a separate git worktree on a branch of your own (nypi/<short-name>)",
+            "only after its checks pass",
+            "merge into the checked-out branch locally when its working tree is clean",
+            "leave it parked",
+        ] {
+            assert!(rule.contains(named), "the worker's rule does not say {named:?}");
         }
     }
 

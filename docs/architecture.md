@@ -1116,8 +1116,9 @@ way; everything below holds for both.
   adds a line pointing at `nypi tasks show`. A stimulus also names the causal trace it tells of (`trace_id`), and a
   direct task's answer says it is one (`direct`: the id its delivery's line in the decision journal is under), so
   the read model links it to its task by ids (decision D121).
-- **Decisions the user picks** (decision D144). When the user has to decide between a few clear answers (apply a
-  finished draft or branch, plan A or plan B, not now), `stimulate_chat` gives them as `choices`: two to four
+- **Decisions the user picks** (decisions D144, D154). When a decision is the Chairman's (§4.2.3) and has a few clear
+  answers (buy the plan or not, send the email as drafted, plan A or plan B for a change of direction),
+  `stimulate_chat` gives them as `choices`: two to four
   `{ label, reply, description?, recommended? }`, made tidy by `DecisionChoice::from_args` (trimmed, unlabelled and
   repeated labels dropped, the reply the label when none was given, one recommendation at most, four at most; one
   alone is refused as no choice). A stimulus with choices is always told (`must_be_told`). Chat's note lists them
@@ -1126,7 +1127,13 @@ way; everything below holds for both.
   Telegram show only the words, so chat names each choice by its label and never says to click, tap, or use a button;
   the plain fallback (`stimulus_text`) lists them too. The record carries them (`Stimulus.choices`, in
   `chat/turns.jsonl`, and `StimulusView.choices` on the board, left out when there are none). A choice picked is only
-  the user's message (`reply`): it reaches chat like anything typed, and nothing else records the pick.
+  the user's message (`reply`): it reaches chat like anything typed, and nothing else records the pick. Finished
+  work, local commits and merges included, is told as an update with no `choices` and no `ask_user`, since either
+  makes the turn an `InboxItem::Decision` (§4.10); the tool's description and its `choices` and `ask_user` parameters
+  say so, `principal.md`'s rule 1 forbids housekeeping choices (keep the draft, export a patch, delete the worktree,
+  merge now or later), and `chat`'s rule 5 and `chat-stimulus` have chat tell an update as news, never as a question.
+  The prompts and `prompt_book`'s and `tools.rs`'s tests hold this; no code filters a stimulus's choices (decision
+  D78).
 - **What runs on what** (decision D144, `runtime::RunsOn`). A runtime sets what each run is carried out on when its
   model and level are fixed: NyPi's own loop as `provider/model, thinking <level>`, an ACP agent as `agy/<model>` once
   its session named the model (the agent's name before that). The worker's handle and the task pool read the same
@@ -1184,18 +1191,23 @@ way; everything below holds for both.
   shown as written), or sends it back with `continue_task`; after `tasks.maxReviewRounds` (2) the report goes out as
   it is, with candour about what stays open. `chat.review` is `auto` (reviews unless the chat model is a scripted
   test model), `always`, or `off` (reports shown verbatim).
-- **A worker's question is the Principal's to decide** (decision D146; `principal.md`'s working method 10,
-  `principal-review-task`, `principal-review-verdict`, `principal-review-batch`). A report that ends `Blocked`, or
-  tells of a conflict, a question, or a task that no longer applies, is a claim to check and never a message to pass
-  on. The Principal asks first whether it truly needs the user, and only two things do: the four that are theirs
-  alone (spending money; credentials or two-factor codes; proving identity; an outside action that cannot be undone,
-  or overwriting their own files), and a choice of personal preference with real stakes that cannot be tried in a
-  draft first. Then it finishes everything up to that point and has chat ask once, with the options and its
-  recommendation. Everything else it decides at once and the user is not asked, with no `stimulate_chat` question and
-  no `choices`: a task that the user's own uncommitted work or a refactor under way made out of date is put off or
-  dropped (a note in the plan, `conclude_activation` with the reason); a temporary worktree or branch of Lucia's own
-  that holds no changes is removed; an ordinary engineering choice is made; an error is worked around another way
-  (`continue_task`). This is what the prompts say and `prompt_book`'s tests hold them to; no counter or filter in
+- **A worker's question is the Principal's to decide, and only the Chairman's decisions reach the user** (decisions
+  D146, D154; `principal.md`'s working method 10, `principal-review-task`, `principal-review-verdict`,
+  `principal-review-batch`). The user is the Chairman and Lucia the General Manager of their affairs (principle B2).
+  A report that ends `Blocked`, or tells of a conflict, a question, or a task that no longer applies, is a claim to
+  check and never a message to pass on. The Principal asks first whether it truly needs the Chairman, and only these
+  do: money (spending, a paid purchase, a commercial commitment); credentials or two-factor codes, proving identity,
+  or legal signing; an outside action in the user's name that cannot be undone (a push to a remote or shared
+  repository, an email or message to others, a public post or release, a change through an outside service that
+  affects others) or permanently deleting irreplaceable files with no backup or version history; and a choice of
+  direction with real stakes where the user's own judgment is the point. Then it finishes everything up to that point
+  and has chat ask once, with the options and its recommendation. Everything else is routine operations, decided at
+  once without asking, with no `stimulate_chat` question and no `choices`: verified work is committed and merged
+  locally, or parked on its branch while the user's checkout is dirty (§4.6); a task that the user's own uncommitted
+  work or a refactor under way made out of date is put off or dropped (a note in the plan, `conclude_activation` with
+  the reason); a temporary worktree or branch of Lucia's own is removed; an ordinary engineering choice is made; an
+  error is worked around another way (`continue_task`). A verified Done is landed before it is told
+  (`principal-review-verdict`), and the user hears it as an update. This is what the prompts say and `prompt_book`'s tests hold them to; no counter or filter in
   code judges a report (decision D78).
 - **Delivered without a review** (decision D105). With `review_policy: "direct"`, a task that settles Done is released,
   its `report.md` (else its answer) scrubbed and cut at 6,000 characters, and handed to chat as a `result` stimulus at
@@ -1449,7 +1461,7 @@ user's messages.
 #### 4.2.6 The Global Duty Review
 
 A Global Duty Review (decisions D145, D146, D149; `global_review.rs`, `review_log.rs`) is the Principal's `P2`
-activation in which Lucia goes down her duties as the user's chief of staff and acts on what she finds. It is the one
+activation in which Lucia goes down her duties as the General Manager of the user's affairs and acts on what she finds. It is the one
 thing that wakes the Principal for work nobody asked for just now: there are no idle passes, timed goal reviews, or
 Autopilot beside it, and one switch, `globalReview.enabled`, on unless the user turned it off. It is the Principal's
 alone: nothing else runs one, and every conversation has a Principal (decision D152), so a home with one model
@@ -1461,17 +1473,17 @@ reviews like any other.
   (`task_status`; one that hangs on a command is steered with `interrupt_current_tool`, one off course steered back
   or cancelled early). (2) Commitments and chains: what was promised and not done, and what finished work left open,
   read from the recent decisions, tasks, and memories, with `plan.md` and `goals.md` brought back in line. (3) The
-  goals, advanced draft-first (§4.6); a milestone whose decision already waits on the user is not asked about again,
+  goals, advanced by finished, checked, and landed work (§4.6); a milestone whose decision already waits on the user is not asked about again,
   and the review takes another milestone, another goal, or the next duty instead. (4) Deeper work, when the listed
   `[ ]` items are done or wait on the user: from the user's open goals, `<portrait>`, the codebases and the research
   or preparation workspaces they are active in, and the vault, the reversible piece of work that would help them
-  most, started as a draft like any other (a close audit of performance, structure, or edge cases with the fixes
-  tested on a patch branch; harder practice for what they are preparing for; a hard-won way of working written into
+  most, carried through like any other (a close audit of performance, structure, or edge cases with the fixes
+  tested on a patch branch and landed; harder practice for what they are preparing for; a hard-won way of working written into
   `20-playbooks/` and lasting facts into `30-entities/`; a draft proposal, backed by evidence, for the next stage of
   what they work toward), something new each time, with the vault's inbox filed too (principle A8). (5) Quiet: the
   work goes on in the background without check-ins, and the user is told, through `stimulate_chat`, only of a
-  verified result or a finished draft, a real risk, or something that is theirs alone (§4.2.3), never that a review
-  took place. A review answers `NOTHING` only in the rare case where the tasks already running are the most valuable
+  result worth knowing (an update with no `choices` and no `ask_user`), a real risk, or a decision that is the
+  Chairman's (§4.2.3), never that a review took place. A review answers `NOTHING` only in the rare case where the tasks already running are the most valuable
   work there is, as many as can run at once, and every duty is truly on course; a goal that waits on the user, or a
   plan with no open `[ ]` item, is not that case and sends it on to the fourth duty. That is the prompts' rule: no
   code counts reviews that did nothing or turns one away (decision D78).
@@ -1850,7 +1862,8 @@ is readable by any tool. The user manages it: `nypi secrets set <scope>/<name>` 
 
 ### 4.5 Tasks: ledger, watchdog, specialists, delegation
 
-Lucia is a chief of staff, not only a doer (principle B2), and no task may stop silently (principle B6).
+Lucia is the General Manager of the user's affairs, not only a doer (principle B2), and no task may stop silently
+(principle B6).
 
 **The task ledger** (decision D22, `ledger.rs`). `~/.nypi/tasks/ledger.jsonl` is an append-only event log; each line
 is synced before the step it announces, and a task's state is the fold of its events. Only the harness writes it.
@@ -1975,17 +1988,25 @@ carry it:
   `goal`), as the task a call started is (`task`, which the activation's story keeps on its `toolResult` and the
   board links by), never from the words of a reply (decision D150).
 
-**Draft-first work** (decision D144). Work nobody asked for just now (Global Duty Reviews, schedules) advances
-a milestone only by leaving something finished and checked, never by another read-only audit: `principal.md`,
-`principal-idle`, and `goal-review` have a worker make the change where nothing of the user's moves until
-they say yes. In a git repository that is a branch of its own (`nypi/<short-name>`) in a separate git worktree beside
-the user's checkout, with the full build, lint, and tests run there, never the checked-out branch, the working tree,
-or `main`, and never a push or a merge; elsewhere, a draft beside the original (`<name>.draft.<ext>`, or `drafts/`).
-The finished draft is reported with `choices` (merge it, keep it, drop it). Work already done is not done again while
-nothing has changed since (no new commits or files), and a decision already waiting on the user is not asked about
-again; neither ends a review, which goes on to another milestone, another goal, or its fourth duty (decision D146).
-`worker-rules` says the same from the worker's side: no push, merge, or switch of the user's branch unless the brief
-asks, and a change reported done only with the checks that prove it.
+**Landed work** (decisions D144, D154). Work is finished, checked, and put in place, never left at a read-only audit
+or at a draft that waits for permission, and work nobody asked for just now (Global Duty Reviews, schedules) advances
+a milestone only that way: `principal.md`'s working method 7, `principal-idle`, `goal-review`, and
+`principal-review-verdict` say how. In a git repository the worker makes the change in a branch of its own
+(`nypi/<short-name>`) in a separate git worktree beside the user's checkout whenever that checkout is dirty, another
+task works in the repository, or the change is more than small, runs the full build, lint, and tests, and then lands
+it: when the checked-out working tree is clean, a local commit and merge into the checked-out branch and the removal
+of its worktree and branch; when it is dirty, a commit on its branch, left parked and mentioned in a short update,
+which a later review merges once the checkout is clean. It never overwrites, resets, or stashes the user's uncommitted
+changes, and never pushes. Elsewhere the file is updated in place once checked, keeping the old version where the file
+has no history of its own; a draft beside the original (`<name>.draft.<ext>`, or `drafts/`) is only for a risky or
+subjective rewrite or a document that waits on a Chairman's decision. What landed is told as an update with no
+`choices` (§4.2.3). Work already done is not done again while nothing has changed since (no new commits or files),
+and a decision already waiting on the user is not asked about again; neither ends a review, which goes on to another
+milestone, another goal, or its fourth duty (decision D146). `worker-rules` says the same from the worker's side: no
+push and no switch, reset, or overwrite of the user's checkout unless the brief says the user asked, a local commit
+and merge only when the brief asks to land the change and its checks pass, and a change reported done only with the
+checks that prove it. The Inspector is unchanged: a push, `reset --hard`, `branch -D`, and the other
+commands it names are still put to the user, whatever a prompt says (§3.5).
 
 **A goal's place on disk** (decision D144). The board's `GoalCard.spot` is the goal's project folder as a chat turn's
 focus reads (`folder`, or `folder on device`): the `dir:` the goal names, else where the newest task that served it

@@ -339,7 +339,7 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
     let system = &requests[0].system_prompt;
     assert!(requests.iter().all(|request| &request.system_prompt == system), "one system prompt for all");
     assert!(system.contains("<portrait>") && system.contains("Wants answers short"), "{system}");
-    assert!(system.contains("behind the user's chief of staff") && !system.contains("{{"), "{system}");
+    assert!(system.contains("behind the General Manager of the user's affairs") && !system.contains("{{"), "{system}");
     assert!(!system.contains("Today is") && !system.contains("## Tasks"), "{system}");
     let opening = text_of(&match &requests[0].messages[0] {
         Message::User(user) => user.content.clone(),

@@ -1,7 +1,8 @@
 # NyPi Design Vision and Architectural Philosophy
 
 NyPi is a compiled, always-on personal agent runtime written in Rust. The agent running on it (default name: **Lucia**)
-serves one user over a multi-year horizon as a technical and operational chief of staff.
+serves one user over a multi-year horizon as the general manager of their affairs: the user is the chairman, who
+sets the goals and the direction, and Lucia runs everything else (decision D154).
 
 Where [principles.md](principles.md) specifies normative runtime invariants (`A1`–`A8`) and work-conduct rules
 (`B1`–`B6`), and [architecture.md](architecture.md) and [devices.md](devices.md) specify module and protocol designs,

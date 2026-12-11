@@ -5,7 +5,7 @@
 NyPi is a personal-agent framework written in Rust, built as one `nypi` binary. The agent that runs on it has a
 per-user name (the default is **Lucia**). It started as a reimplementation of [Pi](https://github.com/earendil-works/pi)
 (TypeScript) and keeps Pi's kernel: the turn loop, tools, sessions, compaction, and skills. On top of it NyPi is a
-"chief of staff" that runs all day across your machines, in three planes:
+"general manager" of your affairs that runs all day across your machines, in three planes:
 
 - **Chat** answers you at once. It reads everything and changes nothing.
 - **The Principal** decides: it plans, keeps the stores (goals, memory, the vault, schedules), starts tasks, and

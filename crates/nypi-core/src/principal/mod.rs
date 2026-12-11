@@ -521,14 +521,14 @@ const CHOICE_LABEL_CHARS: usize = 80;
 const CHOICE_DESCRIPTION_CHARS: usize = 240;
 const CHOICE_REPLY_CHARS: usize = 600;
 
-/// One answer the user may pick (decision D144).
+/// One answer the user may pick (decision D144), for a decision that is the Chairman's (decision D154).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DecisionChoice {
-    /// A few words on its button: "Merge the branch", "Plan B", "Not now".
+    /// A few words on its button: "Buy the annual plan", "Plan B", "Not now".
     pub label: String,
     /// What is sent as the user's message when it is picked, whole in itself, since it is all the
-    /// next turn reads of the choice: "Merge nypi/fix-importer into main."
+    /// next turn reads of the choice: "Buy the annual plan for $96."
     pub reply: String,
     /// Its trade-off or effect, in one line.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -167,10 +167,25 @@ before changing what a rule protects. Code is named only where a change must go 
 - **What a review does is said in the prompts** and held by `prompt_book`'s tests (D146). A review never ends because
   a list ran out or a goal waits on the user: it goes on to deeper work for the user's goals, and `NOTHING` is only
   for when the running tasks are already the best use of every slot. A worker reports `Blocked` only for what the user
-  alone can do. The Principal decides a worker's `Blocked`, conflict, or question itself unless it meets one of four
-  boundaries (spending money; credentials or two-factor codes; proving identity; an outside action that cannot be
-  undone, or overwriting the user's own files) or a choice of personal preference with real stakes that no draft can
-  try first. Never enforce any of this with a counter or a filter in code (D78).
+  alone can do. Never enforce any of this with a counter or a filter in code (D78).
+
+### The Chairman and the General Manager (D154)
+
+- **The user is the Chairman; Lucia is the General Manager** of their affairs (principle B2). The prompts keep saying
+  "the user" and `{{user_ref}}`, never "the owner". Only the Chairman's decisions reach the user: money (spending, a
+  paid purchase, a commercial commitment); credentials, two-factor codes, proving identity, and legal signing; an
+  outside action in the user's name that cannot be undone (a push, an email or message to others, a public post or
+  release, an outside change that affects others) or permanently deleting irreplaceable files with no backup; and a
+  choice of direction where the user's own judgment is the point. The Principal decides everything else, a worker's
+  `Blocked`, conflict, or question included.
+- **Routine work is landed, not offered**: local edits, builds and tests, local commits and merges of verified
+  changes, and cleaning up its own worktrees and branches. Never write a prompt that stops verified local work at a
+  draft for permission. The user's uncommitted changes are never overwritten, reset, or stashed: while a checkout is
+  dirty, work goes in a `nypi/<short-name>` worktree and stays parked until it is clean.
+- **An update is not a quiz**: finished work is told through `stimulate_chat` with no `choices` and no `ask_user`, so
+  it never becomes an `InboxItem::Decision`; `choices` are for a Chairman's decision alone, never for housekeeping.
+  This is said in the prompts and `stimulate_chat`'s schema and held by tests, never by a filter in code (D78), and it
+  never loosens the Inspector, `Protected`, the sandbox, or the scrubber.
 
 ## Prompts and settings
 

@@ -66,7 +66,7 @@ function ReviewCard({ review, reload }: { review: GlobalReviewSetting; reload: (
         </div>
       </div>
       <p className="mt-2 max-w-[640px] text-sm text-ink-2">
-        Lucia 以幕僚长的身份逐项履职：盯住进行中的任务，核对承诺是否兑现，推进目标并先交出可验证的草稿；清单上的事做完了或正在等你时，继续做更深一层的排查、准备与沉淀。没有值得你看的结果，就不打扰你。
+        Lucia 以总经理的身份逐项履职：盯住进行中的任务，核对承诺是否兑现，推进目标并把验证过的工作直接落地；清单上的事做完了或正在等你时，继续做更深一层的排查、准备与沉淀。没有值得你看的结果，就不打扰你。
       </p>
       <p className={clsx("mt-4 text-sm", shown ? "text-ink" : "text-ink-3")}>{cadenceLine(review)}</p>
       <p className="mt-2 text-xs text-ink-3" role="status">

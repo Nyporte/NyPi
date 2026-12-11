@@ -30,11 +30,18 @@ impl Tool for StimulateChat {
             name: "stimulate_chat".into(),
             description: "Have the chat module tell the user something. You never speak to the user yourself: chat \
                           does, in Lucia's one voice, keeping every fact you put in must_convey (results, numbers, \
-                          options, [tN] citations, links). Use it for an answer, a result, a question only the user \
-                          can answer, or something they must know now. When the user has to decide between a few \
-                          clear answers (apply a finished draft or branch, plan A or plan B, not now), give them as \
-                          `choices`: the user picks one with a click on the board, so chat explains the context and \
-                          your recommendation without asking them to type a letter."
+                          options, [tN] citations, links). Use it for an answer, a result, something they must know \
+                          now, or a decision that is the Chairman's: money or a commercial commitment, credentials \
+                          or two-factor codes, proving identity or signing, an outside action in the user's name \
+                          that cannot be undone (a push, an email or message to others, a public post or release) \
+                          or permanently deleting irreplaceable files, or a choice of direction where the user's \
+                          own judgment is the point. Report finished work, local commits and merges included, as a \
+                          short update with no `choices` and no `ask_user`: either one makes the message wait on \
+                          the user as a decision. Never add housekeeping or decorative choices (keep the draft, \
+                          export a patch, delete the worktree, merge now or later, what next?). Only for a \
+                          Chairman's decision with a few clear answers, give them as `choices`: the user picks one \
+                          with a click on the board, so chat explains the context and your recommendation without \
+                          asking them to type a letter."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -43,7 +50,7 @@ impl Tool for StimulateChat {
                     "kind": { "type": "string", "enum": ["result", "question", "update", "alert"] },
                     "headline": { "type": "string", "description": "What it is about, in a line" },
                     "must_convey": { "type": "array", "items": { "type": "string" }, "description": "Every fact the user must hear" },
-                    "ask_user": { "type": "string", "description": "A question only the user can answer, when there is one" },
+                    "ask_user": { "type": "string", "description": "A question that is the Chairman's to answer (money, credentials or identity, an outside action in the user's name that cannot be undone, a choice of direction), when there is one. Leave it out of an update on finished work" },
                     "vault_ref": { "type": "string", "description": "A vault note with the details" },
                     "artifacts": {
                         "type": "array",
@@ -62,13 +69,13 @@ impl Tool for StimulateChat {
                         "type": "array",
                         "minItems": MIN_CHOICES,
                         "maxItems": MAX_CHOICES,
-                        "description": "Two to four answers the user may pick from, when the decision has a few clear ones; leave it out for an open question. Each reply is sent as the user's own message when picked, so make it whole in itself",
+                        "description": "Two to four answers the user may pick from, only for a decision that is the Chairman's and has a few clear ones; leave it out for an open question and for every update on finished work. Never offer housekeeping (keep or drop a draft or branch, export a patch, merge now or later). Each reply is sent as the user's own message when picked, so make it whole in itself",
                         "items": {
                             "type": "object",
                             "required": ["label", "reply"],
                             "properties": {
-                                "label": { "type": "string", "description": "A few words on its button: \"Merge the branch\", \"Plan B\", \"Not now\"" },
-                                "reply": { "type": "string", "description": "The user's message when picked, naming what it decides: \"Merge nypi/fix-importer into main.\"" },
+                                "label": { "type": "string", "description": "A few words on its button: \"Buy the annual plan\", \"Plan B\", \"Not now\"" },
+                                "reply": { "type": "string", "description": "The user's message when picked, naming what it decides: \"Buy the annual plan for $96.\"" },
                                 "description": { "type": "string", "description": "Its trade-off or effect, in one line" },
                                 "recommended": { "type": "boolean", "description": "True for the one you recommend" }
                             }
@@ -213,8 +220,11 @@ impl Tool for TaskTool {
                  diagnosis, an explanation, a small self-contained change): `workspace: false`, `review_policy: \
                  direct`, and `done: true`, with the check it must pass in `done_when` when it changes something. \
                  Multi-step, cross-cutting, risky, or unasked background work needs `workspace: true`, \
-                 `done_when`, `bounds`, and a review; in a git repository it works on a branch of its own in a \
-                 separate worktree, and elsewhere in a draft beside the user's files. Give `folder` and `device` only when needed. \
+                 `done_when`, `bounds`, and a review. Brief it to land what its checks pass: in a git repository \
+                 a local commit and merge (on a branch of its own in a separate worktree while the user's \
+                 checkout is dirty, left parked there until it is clean; never a push), and elsewhere the file \
+                 updated in place, with a draft beside it only for a risky or subjective rewrite. Give `folder` \
+                 and `device` only when needed. \
                  The files the user attached to their message go with the task unless `attachments` names \
                  others. Several tasks may work at once. Returns the task's id.",
                 json!({
@@ -794,6 +804,24 @@ mod tests {
             serde_json::from_value(json!({ "activation": "a-1", "kind": "result", "headline": "Done" })).unwrap();
         assert!(old.choices.is_empty());
         assert!(serde_json::to_value(&old).unwrap().get("choices").is_none(), "an empty list is not written");
+    }
+
+    /// Decision D154: the schema the Principal reads keeps `choices` and `ask_user` for the
+    /// Chairman's decisions, so a report of finished work never waits on the user as a decision.
+    #[test]
+    fn stimulate_chat_keeps_choices_for_the_chairmans_decisions() {
+        let tool = StimulateChat { stimulate: Arc::new(|_| {}), current: Arc::default() };
+        let definition = tool.definition();
+        let said = &definition.description;
+        assert!(said.contains("as a short update with no `choices` and no `ask_user`"), "{said}");
+        assert!(said.contains("Never add housekeeping or decorative choices"), "{said}");
+        assert!(said.contains("Only for a Chairman's decision with a few clear answers"), "{said}");
+        let choices = definition.parameters["properties"]["choices"]["description"].as_str().unwrap();
+        assert!(choices.contains("only for a decision that is the Chairman's"), "{choices}");
+        assert!(choices.contains("for every update on finished work"), "{choices}");
+        let ask = definition.parameters["properties"]["ask_user"]["description"].as_str().unwrap();
+        assert!(ask.contains("Leave it out of an update on finished work"), "{ask}");
+        assert!(!definition.parameters.to_string().contains("Merge the branch"), "no housekeeping example");
     }
 
     /// A task named without a review policy is reviewed unless it is plainly a quick lookup
