@@ -28,6 +28,8 @@ export interface Toast {
   id: number;
   ok: boolean;
   text: string;
+  /** NyPi's own words beside it (an error it met), shown as a technical line under the text. */
+  detail?: string;
 }
 
 interface BoardState {
@@ -89,7 +91,7 @@ interface BoardState {
   setCsrf(csrf: string): void;
   drawerSend(event: DrawerEvent): void;
   inspect(target: InspectorTarget): void;
-  toast(ok: boolean, text: string): void;
+  toast(ok: boolean, text: string, detail?: string): void;
   dropToast(id: number): void;
   setSettledNeeds(keys: ReadonlySet<string>): void;
   /** Ask the Live view to bring the next thing that waits into view. */
@@ -382,9 +384,9 @@ export const useBoard = create<BoardState>((set, get) => ({
   inspect(target) {
     set((state) => ({ inspector: target, inspectSeq: state.inspectSeq + 1, drawer: drawerReduce(state.drawer, { type: "inspect" }) }));
   },
-  toast(ok, text) {
+  toast(ok, text, detail) {
     const id = ++toastSeq;
-    set((state) => ({ toasts: [...state.toasts.slice(-2), { id, ok, text }] }));
+    set((state) => ({ toasts: [...state.toasts.slice(-2), { id, ok, text, detail: detail || undefined }] }));
     window.setTimeout(() => get().dropToast(id), ok ? 3800 : 6500);
   },
   dropToast(id) {

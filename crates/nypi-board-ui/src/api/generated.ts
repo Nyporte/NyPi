@@ -29,7 +29,10 @@ export type Action =
 
 export type ActionResult = {
   ok: boolean,
-  message: string,
+  /** What came of it (decision D158): the page and NyPi.app word it. */
+  outcome: Outcome,
+  /** Why, in NyPi's own words, when there is more to say than the outcome (an error's text, a reason a check gave): a free diagnostic, shown as a technical line, never joined into a sentence. Empty when there is nothing more. */
+  detail: string,
 };
 
 /** One activation, in brief. */
@@ -37,7 +40,7 @@ export type ActivationCard = {
   id: string,
   priority: ActivationPriority,
   kind: ActivationKind,
-  topic: string,
+  topic: Topic,
   /** Steps completed so far (model turns and tool results). */
   steps: number,
   created: string,
@@ -65,7 +68,7 @@ export type ActivationRow = {
   id: string,
   priority: ActivationPriority,
   kind: ActivationKind,
-  topic: string,
+  topic: Topic,
   state: ActivationState,
   created: string,
   finished: string | null,
@@ -91,7 +94,7 @@ export type ActivationStep =
   | { "kind": "suspended", at: string, by: string, stepCount: number, }
   | { "kind": "resumed", at: string, delta: string, }
   | { "kind": "nudged", at: string, text: string, }
-  | { "kind": "joined", at: string, activation: string, topic: string, }
+  | { "kind": "joined", at: string, activation: string, topic: Topic, }
   | { "kind": "finished", at: string, summary: string, tokens: number, cost: number, };
 
 /** What a row of the activity list is of. */
@@ -101,7 +104,9 @@ export type ActivityKind = "task" | "alert" | "approval" | "trigger" | "reflecti
 export type ActivityRow = {
   at: string,
   kind: ActivityKind,
-  title: string,
+  /** What happened, in its parts (decision D158): the page says it in words. */
+  what: ActivityWhat,
+  /** What was said with it, as it was said: a task's note, an alert's message, an approval's summary and reason, a schedule's text. */
   detail: string,
   task: TaskRef | null,
   /** How the row's task stands, for a row that is of one. */
@@ -109,6 +114,21 @@ export type ActivityRow = {
   agent: string,
   origin: string,
 };
+
+/** What a row of the activity list says happened (decision D158). The names, tools, and ids in it are as they were recorded; the page has the words around them. */
+export type ActivityWhat =
+  | { "kind": "task", goal: string, }
+  | { "kind": "alert", level: AlertLevel, }
+  | { "kind": "approvalAsked", tool: string, }
+  | { "kind": "approvalAnswered", approved: boolean, }
+  | { "kind": "stoppedOnBoard" }
+  | { "kind": "steeredOnBoard" }
+  | { "kind": "answeredOnBoard", approved: boolean, }
+  | { "kind": "reflected" }
+  | { "kind": "fired", schedule: string, };
+
+/** How grave an alert is, as the audit log keeps it. */
+export type AlertLevel = "notice" | "warning" | "error" | "other";
 
 /** What a newly chosen model first runs: the next one of these to begin. */
 export type AppliesFrom = "turn" | "lookup" | "activation" | "takeover" | "task" | "request" | "pass";
@@ -180,6 +200,9 @@ export type BriefingView = {
   tookMs: number,
   items: Array<BriefingItemView>,
 };
+
+/** What a model call under way does now. */
+export type Busy = "thinking" | "writing";
 
 export type ChatCard = {
   /** Whether chat has a model to answer on (decision D152): a hub runs, or the settings name one for chat or for the work, which chat runs on without one of its own. False only in a home where no model was chosen yet, which the page leads to Settings. */
@@ -380,8 +403,8 @@ export type MemoryItem = {
   created: string,
   lastRecalled: string | null,
   recalls: number,
-  /** Where it came from, in a few words (the session, the task). */
-  source: string,
+  /** Where it came from (decision D158): the page says it in words. */
+  source: Provenance,
 };
 
 /** `/api/brain/memories?q=&sort=recent|importance|recalls&limit=`. */
@@ -435,6 +458,23 @@ export type ModelSetting = {
 /** A part of Lucia that runs on a model (`SlotId` in nypi-core). */
 export type ModelSlot = "chat" | "lookup" | "principal" | "work" | "reflection" | "portrait" | "observer" | "guardian";
 
+/** Something the harness did or saw in a task's run, in its parts (decision D158). What was said with it (an error, a message, a reason) is the step's `detail`, as it was said. */
+export type NoteWhat =
+  | { "kind": "stoppedOnBoard" }
+  | { "kind": "steered", from: string, }
+  | { "kind": "followUp", from: string, }
+  | { "kind": "memoriesAttached" }
+  | { "kind": "alert", level: AlertLevel, }
+  | { "kind": "approvalAsked", tool: string, }
+  | { "kind": "approvalAnswered", approved: boolean, }
+  | { "kind": "retry", attempt: number, maxAttempts: number, delayMs: number, }
+  | { "kind": "cameThrough", attempts: number, }
+  | { "kind": "gaveUp", attempts: number, }
+  | { "kind": "compacted", tokensBefore: number, }
+  | { "kind": "modelChanged" }
+  | { "kind": "resumed", attempt: number, }
+  | { "kind": "recovered" };
+
 /** The home screen: what waits on the user, and what runs. It is made again every two seconds while a stream follows it, so it holds only what the page or NyPi.app reads (decision D147). */
 export type Now = {
   inbox: Array<InboxItem>,
@@ -469,6 +509,58 @@ export type OutboxItem = {
 /** How far a notice of the outbox got. */
 export type OutboxStatus = "pending" | "sent" | "seen" | "failed";
 
+/** What came of an action or an upload, by code, with the parts its words name (decision D158). */
+export type Outcome =
+  | { "code": "done" }
+  | { "code": "approved" }
+  | { "code": "denied" }
+  | { "code": "stopping" }
+  | { "code": "interrupting" }
+  | { "code": "steered" }
+  | { "code": "cleared" }
+  | { "code": "clearedUnsaved" }
+  | { "code": "sent" }
+  | { "code": "admitted", name: string, execOnly: boolean, }
+  | { "code": "turnedAway", name: string, }
+  | { "code": "modelSaved", slot: ModelSlot, model: string | null, }
+  | { "code": "thinkingSaved", slot: ModelSlot, level: string, }
+  | { "code": "runnerSaved", agent: string | null, }
+  | { "code": "fallbackSaved", enabled: boolean, }
+  | { "code": "reviewSaved", enabled: boolean, }
+  | { "code": "promptSaved" }
+  | { "code": "promptReset" }
+  | { "code": "notOwnPage" }
+  | { "code": "staleCsrf" }
+  | { "code": "tooLong" }
+  | { "code": "notAnAction" }
+  | { "code": "gone" }
+  | { "code": "nothingRunning" }
+  | { "code": "nothingToSteer" }
+  | { "code": "emptyMessage" }
+  | { "code": "hubStarting" }
+  | { "code": "hubNotRunning" }
+  | { "code": "hubStopping" }
+  | { "code": "placeRefused" }
+  | { "code": "attachmentsMissing" }
+  | { "code": "attachmentsRefused" }
+  | { "code": "failed" }
+  | { "code": "notAModelSetting" }
+  | { "code": "needsModel", slot: ModelSlot, }
+  | { "code": "unknownModel", model: string, }
+  | { "code": "notAThinkingSetting" }
+  | { "code": "unknownThinking", level: string, }
+  | { "code": "unknownRunner", runner: string, }
+  | { "code": "runnerUnavailable", problem: RunnerProblem, agent: string, }
+  | { "code": "settingsUnreadable" }
+  | { "code": "notSaved" }
+  | { "code": "promptRefused" }
+  | { "code": "joinFailed" }
+  | { "code": "tooLarge", limit: number, }
+  | { "code": "incomplete" }
+  | { "code": "emptyFile" }
+  | { "code": "fileRefused" }
+  | { "code": "notKept" };
+
 /** A note a task works under, as it reads now. */
 export type PinnedNote = {
   path: string,
@@ -488,8 +580,7 @@ export type PlaneLive = {
   step: Step,
   /** The end of the text being written, at most `TAIL_CHARS` characters. */
   tail: string,
-  /** Everything written so far in the turn, activation, or task's reply (decision D101), so a page opened in the middle shows it at once: what it answers, the model, when it began, its reasoning (`thinking_now` while that is being written), its reply, and its tool calls. */
-  origin: string,
+  /** Everything written so far in the turn, activation, or task's reply (decision D101), so a page opened in the middle shows it at once: the model, when it began, its reasoning (`thinking_now` while that is being written), its reply, and its tool calls. What it answers is `origin_kind` and the ids below, worded by the page (decision D158). */
   model: string,
   startedAt: string,
   thinking: string,
@@ -498,7 +589,7 @@ export type PlaneLive = {
   tools: Array<ToolLive>,
   /** How many pieces it has taken in. A `planeDelta` or `planeTool` event whose `seq` is not above this is already in it. */
   seq: number,
-  /** What it answers, by kind (decision D127): a page tells a lookup from a reply, or the Principal's update from the user's turn, by this, never by the words of `origin`. */
+  /** What it answers, by kind (decision D127): a page tells a lookup from a reply, or the Principal's update from the user's turn, by this. */
   originKind: OriginKind,
   /** The chat turn it writes, minted before the turn began, so the turn's record (`ChatTurn`) carries the same id when it arrives (decision D127). */
   turnId?: string,
@@ -622,6 +713,14 @@ export type PromptSetting = {
   edited: boolean,
   /** The placeholders filled in where it is used, as `{{agent_name}}`. */
   placeholders?: Array<string>,
+};
+
+/** Where a memory came from: who wrote it, and the task and session it was written in. */
+export type Provenance = {
+  /** Empty when it does not say. */
+  by: string,
+  task: string | null,
+  session: string | null,
 };
 
 export type ReflectionItem = {
@@ -781,11 +880,28 @@ export type SpanKind =
   | "approval"
   | "model";
 
+/** What a span is, in its parts (decision D158): the page says it in words. Names, ids, and the words somebody wrote are carried as they are. */
+export type SpanLabel =
+  | { "kind": "said", text: string, }
+  | { "kind": "turn", origin: TurnOrigin, live: boolean, }
+  | { "kind": "activation", priority: ActivationPriority, topic: Topic, }
+  | { "kind": "briefing", items: number, }
+  | { "kind": "model", call: number | null, tools: Array<string>, now: Busy | null, }
+  | { "kind": "tool", name: string, summary: string, }
+  | { "kind": "review", sentBack: Array<string>, }
+  | { "kind": "reviewedWith", activation: string, }
+  | { "kind": "evidence", unchecked: boolean, }
+  | { "kind": "retry", attempt: number, maxAttempts: number, delayMs: number, }
+  | { "kind": "gaveUp", attempts: number, }
+  | { "kind": "compaction", tokensBefore: number, }
+  | { "kind": "approval", tool: string, }
+  | { "kind": "delivery", headline: string, };
+
 /** What the inspector shows of a span. Every text in it went through the board's scrubber. */
 export type SpanPayload =
   | { "kind": "none" }
   | { "kind": "chat", origin: TurnOrigin, focus: string | null, userText: string | null, stimulus: StimulusView | null, recalledMemories: Array<string>, thinking: string, toolCalls: Array<ChatToolCall>, signals: Array<SignalPill>, replyText: string, skipped: boolean, }
-  | { "kind": "principal", priority: ActivationPriority, triggerKind: ActivationKind, topic: string, /** What woke it, as indented JSON. */ trigger: string, summary: string, disposition: string, steps: Array<ActivationStep>, }
+  | { "kind": "principal", priority: ActivationPriority, triggerKind: ActivationKind, topic: Topic, /** What woke it, as indented JSON. */ trigger: string, summary: string, disposition: string, steps: Array<ActivationStep>, }
   | { "kind": "briefing", tookMs: number, items: Array<BriefingItemView>, }
   | { "kind": "worker", taskId: string, goal: string, state: TaskStanding, prompt: string, place: string, brief: string | null, findings: string | null, plan: PinnedNote | null, rounds: number, steps: Array<StoryStep>, }
   | { "kind": "evidence", report: string | null, manifest: string | null, verifiedRefs: Array<string>, unknownRefs: Array<string>, uncheckedChange: boolean, }
@@ -793,7 +909,7 @@ export type SpanPayload =
   | { "kind": "review", accepted: boolean, summary: string, }
   | { "kind": "delivery", headline: string, mustConvey: Array<string>, }
   | { "kind": "retry", attempt: number, maxAttempts: number, delayMs: number, error: string, }
-  | { "kind": "compaction", reason: string, detail: string, }
+  | { "kind": "compaction", reason: string, tokensBefore: number, }
   | { "kind": "approval", tool: string, summary: string, decision: ApprovalDecision, /** What was said with a refusal; empty when nothing was. */ note: string, };
 
 export type SpecialistItem = {
@@ -839,7 +955,7 @@ export type StoryStep =
   | { "kind": "tool", at: string, callId: string, name: string, summary: string, arguments: string, output: string | null, truncated: boolean, isError: boolean, durationMs: number | null, /** The device the call was carried out on, when it was not this computer. */ device: string | null, }
   | { "kind": "steer", at: string, text: string, }
   | { "kind": "review", at: string, activation: string, accepted: boolean, summary: string, }
-  | { "kind": "note", at: string, tone: Tone, title: string, detail: string, }
+  | { "kind": "note", at: string, tone: Tone, what: NoteWhat, detail: string, }
   | { "kind": "child", at: string, task: TaskRef, state: TaskStanding, }
   | { "kind": "ended", at: string, status: RunEnd, text: string, answer: string, };
 
@@ -964,6 +1080,15 @@ export type ToolMetrics = {
 /** How a tool call of a flight stands. */
 export type ToolStatus = "running" | "ok" | "failed";
 
+/** What an activation is about, in its parts, from what woke it (decision D158): the page says it in words. The user's words, a task's name, a note, and a schedule's text are as they were. */
+export type Topic =
+  | { "kind": "said", text: string, }
+  | { "kind": "review", task: string, name: string, again: boolean, }
+  | { "kind": "reviewBatch", tasks: Array<string>, goal: string | null, }
+  | { "kind": "material", note: string, }
+  | { "kind": "schedule", text: string, }
+  | { "kind": "globalReview", why: ReviewWhy, };
+
 /** `/api/trace/:id`: the summary and every span, the tree flattened in pre-order (a span comes right before its children). */
 export type TraceDetail = {
   summary: TraceSummary,
@@ -987,7 +1112,7 @@ export type TraceSpan = {
   depth: number,
   plane: Plane,
   kind: SpanKind,
-  label: string,
+  label: SpanLabel,
   model: string,
   status: TraceStatus,
   /** When it began, and its offset from the trace's start. */
@@ -1012,7 +1137,8 @@ export type TraceStatus = "running" | "ok" | "error" | "waiting" | "cancelled" |
 export type TraceSummary = {
   /** URL-safe; `/api/trace/<id>` and `/trace/<id>` take it as it is. */
   id: string,
-  title: string,
+  /** What its first span is. */
+  title: SpanLabel,
   origin: TraceOrigin,
   status: TraceStatus,
   startedAt: string,

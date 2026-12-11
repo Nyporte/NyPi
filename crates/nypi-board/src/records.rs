@@ -5,11 +5,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use nypi_board_proto::{ActivityKind, ActivityRow, DeviceCard, InboxItem, TaskNode, TaskRef, TaskStanding, VaultNote};
+use nypi_board_proto::{
+    ActivityKind, ActivityRow, ActivityWhat, DeviceCard, InboxItem, TaskNode, TaskRef, TaskStanding, VaultNote,
+    read_tag,
+};
 use nypi_core::chat::TurnRecord;
 use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::AlertNote;
-use nypi_core::read_model::story::{capitalized, compact};
+use nypi_core::read_model::story::compact;
 use nypi_core::schedule::parse_time;
 use nypi_core::status::note_text;
 use nypi_vault::vault::NoteFile;
@@ -277,14 +280,30 @@ impl ActivityFilter {
     }
 
     fn admits(&self, row: &ActivityRow) -> bool {
-        let text = self
-            .text
-            .as_ref()
-            .is_none_or(|t| row.title.to_lowercase().contains(t) || row.detail.to_lowercase().contains(t));
+        let text = self.text.as_ref().is_none_or(|t| {
+            named(&row.what).is_some_and(|name| name.to_lowercase().contains(t))
+                || row.detail.to_lowercase().contains(t)
+        });
         let origin = self.origin.as_ref().is_none_or(|o| row.origin.contains(o.as_str()));
         let state = self.state.is_none_or(|state| state.is_some() && row.state == state);
         let kind = self.kind.is_none_or(|kind| kind == Some(row.kind));
         text && origin && state && kind
+    }
+}
+
+/// The name or words a row's fact carries, which `?q=` finds it by; the page's words around them
+/// are the page's.
+fn named(what: &ActivityWhat) -> Option<&str> {
+    match what {
+        ActivityWhat::Task { goal } => Some(goal),
+        ActivityWhat::ApprovalAsked { tool } => Some(tool),
+        ActivityWhat::Fired { schedule } => Some(schedule),
+        ActivityWhat::Alert { .. }
+        | ActivityWhat::ApprovalAnswered { .. }
+        | ActivityWhat::StoppedOnBoard
+        | ActivityWhat::SteeredOnBoard
+        | ActivityWhat::AnsweredOnBoard { .. }
+        | ActivityWhat::Reflected => None,
     }
 }
 
@@ -302,7 +321,7 @@ pub fn activity(
         rows.push(ActivityRow {
             at: task.heartbeat_at.clone(),
             kind: ActivityKind::Task,
-            title: task.goal.clone(),
+            what: ActivityWhat::Task { goal: task.goal.clone() },
             detail: note_text(&task.note).to_string(),
             task: Some(TaskRef { id: task.id.0.clone(), goal: task.title() }),
             state: Some(standing(task.standing(&alive))),
@@ -319,10 +338,10 @@ pub fn activity(
         let task = named
             .or_else(|| record["cause"].as_str().and_then(|cause| by_pulse.get(cause).copied()))
             .map(|t| TaskRef { id: t.id.0.clone(), goal: t.title() });
-        let row = |kind: ActivityKind, title: String, detail: String, origin: &str| ActivityRow {
+        let row = |kind: ActivityKind, what: ActivityWhat, detail: String, origin: &str| ActivityRow {
             at: at.clone(),
             kind,
-            title,
+            what,
             detail,
             task: task.clone(),
             state: None,
@@ -331,56 +350,46 @@ pub fn activity(
         };
         let payload = &record["payload"];
         if let Some((level, message, _)) = alert(record) {
-            rows.push(row(ActivityKind::Alert, format!("{} alert", capitalized(&level)), message.to_string(), ""));
+            let what = ActivityWhat::Alert { level: read_tag(&level) };
+            rows.push(row(ActivityKind::Alert, what, message.to_string(), ""));
             continue;
         }
         match record["source"].as_str().unwrap_or_default() {
             "approval" if payload["request"].is_object() => {
                 let request = &payload["request"];
-                let title = format!("Asked to approve {}", request["tool"].as_str().unwrap_or_default());
+                let what = ActivityWhat::ApprovalAsked { tool: request["tool"].as_str().unwrap_or_default().into() };
                 let detail = format!(
                     "{} — {}",
                     request["summary"].as_str().unwrap_or_default(),
                     request["reason"].as_str().unwrap_or_default()
                 );
-                rows.push(row(ActivityKind::Approval, title, detail, ""));
+                rows.push(row(ActivityKind::Approval, what, detail, ""));
             }
             "approval" if payload["decision"].is_object() => {
                 let decision = &payload["decision"];
-                let title = if decision["approved"] == true { "Approved" } else { "Denied" };
-                rows.push(row(
-                    ActivityKind::Approval,
-                    title.into(),
-                    decision["note"].as_str().unwrap_or_default().into(),
-                    "",
-                ));
+                let what = ActivityWhat::ApprovalAnswered { approved: decision["approved"] == true };
+                rows.push(row(ActivityKind::Approval, what, decision["note"].as_str().unwrap_or_default().into(), ""));
             }
             "board" => {
-                let title = if payload["stop"] == true {
-                    "You stopped a run from the board".to_string()
+                let what = if payload["stop"] == true {
+                    ActivityWhat::StoppedOnBoard
                 } else if payload["steer"].is_string() {
-                    "You sent a message from the board".to_string()
+                    ActivityWhat::SteeredOnBoard
                 } else {
-                    let approved = payload["approved"] == true;
-                    format!("You {} from the board", if approved { "approved" } else { "denied" })
+                    ActivityWhat::AnsweredOnBoard { approved: payload["approved"] == true }
                 };
                 let detail = payload["steer"].as_str().or(payload["reason"].as_str()).unwrap_or_default();
-                rows.push(row(ActivityKind::Board, title, detail.into(), "board"));
+                rows.push(row(ActivityKind::Board, what, detail.into(), "board"));
             }
             "reflection" if payload["reflection"].is_object() => {
-                rows.push(row(
-                    ActivityKind::Reflection,
-                    "Reflected on a task".into(),
-                    compact(&payload["reflection"]),
-                    "",
-                ));
+                rows.push(row(ActivityKind::Reflection, ActivityWhat::Reflected, compact(&payload["reflection"]), ""));
             }
             "pulse" if pulse_kind(record) == "triggered" => {
                 let inner = &payload["payload"];
-                let title = format!("Schedule {} fired", inner["schedule"].as_str().unwrap_or_default());
+                let what = ActivityWhat::Fired { schedule: inner["schedule"].as_str().unwrap_or_default().into() };
                 rows.push(row(
                     ActivityKind::Trigger,
-                    title,
+                    what,
                     inner["text"].as_str().unwrap_or_default().into(),
                     "schedule",
                 ));

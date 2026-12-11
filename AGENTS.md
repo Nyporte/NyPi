@@ -48,7 +48,8 @@ before changing what a rule protects. Code is named only where a change must go 
   `src/api/generated.ts`, which `cargo test -p nypi-board-proto` renders and fails on when stale. After changing a
   wire type: `NYPI_BLESS_CONTRACT=1 cargo test -p nypi-board-proto`, cover every variant in `contract/golden.json`,
   fix what `npm run typecheck` shows. Never hand-mirror a wire type or recompute a value the wire carries. NyPi.app
-  reads the board's JSON only in `apps/macos/BoardWire.swift` (`scripts/check-macos-contract.sh`).
+  reads the board's JSON only in `apps/macos/BoardWire.swift`, and its own home's files only in `Home.swift`
+  (`scripts/check-macos-contract.sh` fails on any other); what it says is in `Words.swift`, in the page's words (D158).
 - **The page's boundary.** The page talks to the board only through its HTTP API and live stream. Nothing it uses may
   inject `<style>` or need `eval`: its Content-Security-Policy allows only its own scripts, styles, and fonts.
 
@@ -289,14 +290,16 @@ before changing what a rule protects. Code is named only where a change must go 
   state only through `stamps` (`FileStamp`), reads the ledger as `Ledger::snapshot`, and reads the audit log and the
   traces' links only through its `ReadCache`: never a copy of the ledger, a second reader of an audit file, or a stamp
   of its own.
-- **The wire carries facts, the page carries words** (D148). A state is a typed set in `nypi-board-proto`: send no
-  label, title, or sentence for something enumerable, and parse none on the page. A new state is a variant with its
+- **The wire carries facts, the page carries words** (D148, D158). A state is a typed set in `nypi-board-proto`: send
+  no label, title, or sentence for something enumerable (a span's label, a topic, an event, an action's outcome go as
+  a kind with its parts; names, ids, paths, and what somebody wrote ride inside as they are), and parse none on the
+  page. A new state is a variant with its
   tag in `contract/golden.json` and its word in the page's one vocabulary, `src/lib/words.ts`, keyed by the wire's
   union so that a variant with no word fails `npm run typecheck`: never give a view a table of its own, key one by
   `string`, or fall back to the raw tag. Tags stay as the logs and addresses hold them (`P2 Idle`, `idle`, `dmn`): a
   set read from stored lines ends in `#[serde(other)]`, a set the board works out is closed, and a filter that names
-  no tag matches nothing. What is cut for display is cut in Rust. Free diagnostics stay English, drawn as technical
-  lines, never joined into a Chinese sentence.
+  no tag matches nothing. What is cut for display is cut in Rust. Free diagnostics (an outcome's `detail` too) stay
+  English, drawn as technical lines, never joined into a Chinese sentence.
 - **What waits on the user is one list, drawn once** (D146): `Now.inbox`, the only list and the only count (every
   badge, the window's title, and NyPi.app's menu-bar item read its length; NyPi.app posts no banner for a `Decision`).
   It never holds a task's raw note, and never reads the ledger (D152): what a task asks is the Principal's to decide

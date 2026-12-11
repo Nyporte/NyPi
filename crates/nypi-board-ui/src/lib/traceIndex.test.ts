@@ -7,7 +7,7 @@ import { CHANGES_KEPT, admits, applyToList, applyTraces, changesSince, emptyInde
 function trace(id: string, over: Partial<TraceSummary> = {}): TraceSummary {
   return {
     id,
-    title: id,
+    title: { kind: "said", text: id },
     origin: "user",
     status: "ok",
     startedAt: "2026-11-30T10:00:00Z",

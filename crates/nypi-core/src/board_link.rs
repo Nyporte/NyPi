@@ -493,15 +493,11 @@ impl BoardLink {
         let card = self.card.lock().unwrap();
         let mut meta = FlightMeta::new(Plane::Worker, self.card_id());
         meta.model = card.model.clone();
-        match &card.task {
-            Some(task) => {
-                meta.origin = task.title.clone();
-                meta.origin_kind = FlightOrigin::Task;
-                meta.task_id = Some(task.id.clone());
-                meta.activation_id = task.activation.clone();
-                meta.trace_id = task.trace_id.clone();
-            }
-            None => meta.origin = card.front_end.clone(),
+        if let Some(task) = &card.task {
+            meta.origin_kind = FlightOrigin::Task;
+            meta.task_id = Some(task.id.clone());
+            meta.activation_id = task.activation.clone();
+            meta.trace_id = task.trace_id.clone();
         }
         meta
     }

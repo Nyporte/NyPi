@@ -352,7 +352,7 @@ pub enum StoryStep {
     /// The Principal's verdict on the report (decision D84): accepted, or sent back.
     Review { at: String, activation: String, accepted: bool, summary: String },
     /// Something the harness did or saw: a retry, a compaction, an approval, a steering message.
-    Note { at: String, tone: Tone, title: String, detail: String },
+    Note { at: String, tone: Tone, what: NoteWhat, detail: String },
     /// Work handed to a specialist, as a child task.
     Child { at: String, task: TaskRef, state: TaskStanding },
     /// How the run ended.
@@ -377,7 +377,10 @@ pub enum Tone {
 pub struct ActivityRow {
     pub at: String,
     pub kind: ActivityKind,
-    pub title: String,
+    /// What happened, in its parts (decision D158): the page says it in words.
+    pub what: ActivityWhat,
+    /// What was said with it, as it was said: a task's note, an alert's message, an approval's
+    /// summary and reason, a schedule's text.
     pub detail: String,
     pub task: Option<TaskRef>,
     /// How the row's task stands, for a row that is of one.
@@ -402,6 +405,103 @@ pub enum ActivityKind {
     Reflection,
     /// Something the user did on the board.
     Board,
+}
+
+/// What a row of the activity list says happened (decision D158). The names, tools, and ids in
+/// it are as they were recorded; the page has the words around them.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ActivityWhat {
+    /// A task, named by what it was asked.
+    Task { goal: String },
+    /// An alert was raised.
+    Alert { level: AlertLevel },
+    /// Lucia asked the user to approve a call of `tool`.
+    ApprovalAsked { tool: String },
+    /// An approval was answered, wherever it was.
+    ApprovalAnswered { approved: bool },
+    /// The user stopped a run from the board.
+    StoppedOnBoard,
+    /// The user sent a run a message from the board.
+    SteeredOnBoard,
+    /// The user answered an approval on the board.
+    AnsweredOnBoard { approved: bool },
+    /// A finished task was looked back on.
+    Reflected,
+    /// A schedule fired.
+    Fired { schedule: String },
+}
+
+/// How grave an alert is, as the audit log keeps it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertLevel {
+    /// Something the user asked to be told, not a problem.
+    Notice,
+    Warning,
+    Error,
+    /// One this version does not know.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Something the harness did or saw in a task's run, in its parts (decision D158). What was said
+/// with it (an error, a message, a reason) is the step's `detail`, as it was said.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum NoteWhat {
+    /// The user stopped the run from the board.
+    StoppedOnBoard,
+    /// A message steered the run; `from` is the channel or module it came by.
+    Steered {
+        from: String,
+    },
+    /// A message was queued for after the run's turn.
+    FollowUp {
+        from: String,
+    },
+    /// Memories were put before the run.
+    MemoriesAttached,
+    Alert {
+        level: AlertLevel,
+    },
+    /// The run asked the user to approve a call of `tool`.
+    ApprovalAsked {
+        tool: String,
+    },
+    ApprovalAnswered {
+        approved: bool,
+    },
+    /// A model call failed and is tried again after `delay_ms`.
+    Retry {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+    },
+    /// The retries ended with a call that went through.
+    CameThrough {
+        attempts: u32,
+    },
+    /// The retries ended with none that went through.
+    GaveUp {
+        attempts: u32,
+    },
+    /// The context was compacted from about `tokens_before` tokens.
+    Compacted {
+        tokens_before: u64,
+    },
+    /// The run went on with another model.
+    ModelChanged,
+    /// The task was taken up again after its process went.
+    Resumed {
+        attempt: u32,
+    },
+    /// A context that overflowed was cut down and the run went on.
+    Recovered,
 }
 
 /// A file the user attached to a message (decision D141): kept once in the vault's
@@ -514,11 +614,147 @@ pub enum Action {
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionResult {
     pub ok: bool,
-    pub message: String,
+    /// What came of it (decision D158): the page and NyPi.app word it.
+    pub outcome: Outcome,
+    /// Why, in NyPi's own words, when there is more to say than the outcome (an error's text, a
+    /// reason a check gave): a free diagnostic, shown as a technical line, never joined into a
+    /// sentence. Empty when there is nothing more.
+    pub detail: String,
+}
+
+impl ActionResult {
+    pub fn done(outcome: Outcome) -> ActionResult {
+        ActionResult { ok: true, outcome, detail: String::new() }
+    }
+
+    pub fn refused(outcome: Outcome) -> ActionResult {
+        ActionResult { ok: false, outcome, detail: String::new() }
+    }
+
+    /// The same, with why in NyPi's own words.
+    pub fn because(mut self, detail: impl Into<String>) -> ActionResult {
+        self.detail = detail.into();
+        self
+    }
+}
+
+/// What came of an action or an upload, by code, with the parts its words name (decision D158).
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Outcome {
+    // What was done.
+    /// Done, with nothing to say (a signal such as typing).
+    Done,
+    Approved,
+    Denied,
+    /// The run is being stopped.
+    Stopping,
+    /// The tool call under way is being cut short; the run goes on.
+    Interrupting,
+    /// The message reached the run, which reads it before its next step.
+    Steered,
+    /// Taken out of the inbox.
+    Cleared,
+    /// Taken out of the inbox, but the list of what was cleared could not be written: it is back
+    /// when the board starts again.
+    ClearedUnsaved,
+    /// Said in the conversation.
+    Sent,
+    /// A machine or browser was admitted.
+    Admitted {
+        name: String,
+        exec_only: bool,
+    },
+    /// A join request was refused.
+    TurnedAway {
+        name: String,
+    },
+    /// A model was chosen for a slot; none means it runs on what it falls back to.
+    ModelSaved {
+        slot: ModelSlot,
+        model: Option<String>,
+    },
+    ThinkingSaved {
+        slot: ModelSlot,
+        level: String,
+    },
+    /// Who runs the Principal: a coding agent, or none for NyPi's own loop.
+    RunnerSaved {
+        agent: Option<String>,
+    },
+    FallbackSaved {
+        enabled: bool,
+    },
+    ReviewSaved {
+        enabled: bool,
+    },
+    PromptSaved,
+    PromptReset,
+    // Why not.
+    /// Only the board's own page may act.
+    NotOwnPage,
+    /// The page's CSRF value is not the board's now: reload and try again.
+    StaleCsrf,
+    TooLong,
+    NotAnAction,
+    /// What it answered is no longer waiting: the process moved on or ended.
+    Gone,
+    NothingRunning,
+    /// Nothing runs there to take a message; the conversation is where to reply.
+    NothingToSteer,
+    EmptyMessage,
+    HubStarting,
+    /// No hub runs: this board only shows what is kept.
+    HubNotRunning,
+    HubStopping,
+    /// The hub refused the place the message was said from.
+    PlaceRefused,
+    /// The attachments are not in the vault: upload them again.
+    AttachmentsMissing,
+    /// The attachments did not pass the check.
+    AttachmentsRefused,
+    /// The board failed while doing it; nothing may have changed.
+    Failed,
+    NotAModelSetting,
+    NeedsModel {
+        slot: ModelSlot,
+    },
+    UnknownModel {
+        model: String,
+    },
+    NotAThinkingSetting,
+    UnknownThinking {
+        level: String,
+    },
+    UnknownRunner {
+        runner: String,
+    },
+    RunnerUnavailable {
+        problem: RunnerProblem,
+        agent: String,
+    },
+    /// The settings file does not read, so nothing was written into it.
+    SettingsUnreadable,
+    NotSaved,
+    PromptRefused,
+    /// The join request could not be answered.
+    JoinFailed,
+    /// A file larger than `limit` bytes.
+    TooLarge {
+        limit: u64,
+    },
+    /// The file did not arrive whole.
+    Incomplete,
+    EmptyFile,
+    /// The vault would not take the file.
+    FileRefused,
+    /// The file could not be kept.
+    NotKept,
 }
 
 /// What the live stream carries; the server-sent event's name is the variant's tag (`now`,

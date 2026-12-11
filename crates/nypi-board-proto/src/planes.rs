@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Step, TaskNode};
+use crate::{ReviewWhy, Step, TaskNode};
 
 /// The chat module and the Principal, as the home screen shows them.
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -43,9 +43,9 @@ pub struct PlaneLive {
     /// The end of the text being written, at most `TAIL_CHARS` characters.
     pub tail: String,
     /// Everything written so far in the turn, activation, or task's reply (decision D101), so a
-    /// page opened in the middle shows it at once: what it answers, the model, when it began,
-    /// its reasoning (`thinking_now` while that is being written), its reply, and its tool calls.
-    pub origin: String,
+    /// page opened in the middle shows it at once: the model, when it began, its reasoning
+    /// (`thinking_now` while that is being written), its reply, and its tool calls. What it answers
+    /// is `origin_kind` and the ids below, worded by the page (decision D158).
     pub model: String,
     pub started_at: String,
     pub thinking: String,
@@ -56,7 +56,7 @@ pub struct PlaneLive {
     /// above this is already in it.
     pub seq: u64,
     /// What it answers, by kind (decision D127): a page tells a lookup from a reply, or the
-    /// Principal's update from the user's turn, by this, never by the words of `origin`.
+    /// Principal's update from the user's turn, by this.
     pub origin_kind: OriginKind,
     /// The chat turn it writes, minted before the turn began, so the turn's record (`ChatTurn`)
     /// carries the same id when it arrives (decision D127).
@@ -246,10 +246,37 @@ pub struct ActivationCard {
     pub id: String,
     pub priority: ActivationPriority,
     pub kind: ActivationKind,
-    pub topic: String,
+    pub topic: Topic,
     /// Steps completed so far (model turns and tool results).
     pub steps: u32,
     pub created: String,
+}
+
+/// What an activation is about, in its parts, from what woke it (decision D158): the page says it
+/// in words. The user's words, a task's name, a note, and a schedule's text are as they were.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Topic {
+    /// Named by words as they were kept: the user's request in a line, or the topic an older log
+    /// wrote, whose trigger is not read.
+    Said { text: String },
+    /// A settled task's report to review; `again` when an earlier review's model call failed.
+    Review { task: String, name: String, again: bool },
+    /// Tasks reviewed together: for one goal, or started by one activation.
+    ReviewBatch { tasks: Vec<String>, goal: Option<String> },
+    /// Material that came in from outside, to file.
+    Material { note: String },
+    /// A schedule fired with what it asks.
+    Schedule { text: String },
+    /// A Global Duty Review, by the clock it came by or asked for by hand.
+    GlobalReview { why: ReviewWhy },
+}
+
+impl Default for Topic {
+    fn default() -> Self {
+        Topic::Said { text: String::new() }
+    }
 }
 
 /// How urgent what woke the Principal is. The tags are the labels the decision journal keeps
@@ -516,7 +543,7 @@ pub struct ActivationRow {
     pub id: String,
     pub priority: ActivationPriority,
     pub kind: ActivationKind,
-    pub topic: String,
+    pub topic: Topic,
     pub state: ActivationState,
     pub created: String,
     pub finished: Option<String>,
@@ -658,7 +685,7 @@ pub enum ActivationStep {
     Joined {
         at: String,
         activation: String,
-        topic: String,
+        topic: Topic,
     },
     Finished {
         at: String,

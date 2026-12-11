@@ -1,6 +1,7 @@
 // Talking to `nypi board`: JSON reads, actions and uploads with the CSRF value, and what a locked board means.
+import { outcomeWords } from "@/lib/words";
 import { useBoard } from "@/store";
-import type { Action, ActionResult, UserAttachment } from "./types";
+import type { Action, ActionResult, Outcome, UserAttachment } from "./types";
 
 export class Locked extends Error {}
 
@@ -55,22 +56,37 @@ export async function hello(): Promise<void> {
 export async function act(action: Action, opts: { quiet?: boolean; silent?: boolean; done?: string } = {}): Promise<ActionResult> {
   const board = useBoard.getState();
   if (!board.csrf) await hello();
-  let [result, status] = await post(action);
-  // A stale CSRF value (the board started again): the board answers 403, whatever its words. Learn
-  // the new value and send the action again, once.
-  if (status === CSRF_REFUSED) {
+  let posted = await post(action);
+  // A stale CSRF value (the board started again): the board answers 403, whatever its outcome.
+  // Learn the new value and send the action again, once.
+  if (posted.status === CSRF_REFUSED) {
     await hello();
-    [result] = await post(action);
+    posted = await post(action);
   }
-  if (!opts.silent && (!opts.quiet || !result.ok)) board.toast(result.ok, result.ok && opts.done ? opts.done : result.message || (result.ok ? "完成" : "操作失败"));
+  const { result, unheard } = posted;
+  if (!opts.silent && (!opts.quiet || !result.ok)) {
+    const text = result.ok && opts.done ? opts.done : (unheard ?? outcomeWords(result.outcome));
+    board.toast(result.ok, text, result.detail);
+  }
   return result;
 }
+
+/** An action as it was sent: what the board answered, its HTTP status (0 when it did not answer),
+ * and, when no answer could be read, the page's own words for that. */
+interface Posted {
+  result: ActionResult;
+  status: number;
+  unheard?: string;
+}
+
+/** What an action came to when the board's answer could not be read. */
+const UNREAD: Outcome = { code: "failed" };
 
 /** The status the board refuses an action with when its CSRF value is not the board's now. */
 const CSRF_REFUSED = 403;
 
-/** Send an action once: what the board said, and its HTTP status (0 when it did not answer). */
-async function post(action: Action): Promise<[ActionResult, number]> {
+/** Send an action once. */
+async function post(action: Action): Promise<Posted> {
   const abort = new AbortController();
   const timer = window.setTimeout(() => abort.abort(), ACTION_MS);
   try {
@@ -83,11 +99,15 @@ async function post(action: Action): Promise<[ActionResult, number]> {
     });
     if (response.status === 401) void confirmLocked();
     const body = (await response.json().catch(() => null)) as Partial<ActionResult> | null;
-    const result = { ...body, ok: !!body?.ok && response.ok, message: body?.message ?? (response.ok ? "" : `${response.status} ${response.statusText}`) } as ActionResult;
-    return [result, response.status];
+    if (!body?.outcome) {
+      const result = { ok: false, outcome: UNREAD, detail: `${response.status} ${response.statusText}`.trim() };
+      return { result, status: response.status, unheard: "看板的回答无法识别" };
+    }
+    const result = { ok: !!body.ok && response.ok, outcome: body.outcome, detail: body.detail ?? "" };
+    return { result, status: response.status };
   } catch (error) {
-    const why = abort.signal.aborted ? `${ACTION_MS / 1000} 秒内无响应` : error instanceof Error ? error.message : String(error);
-    return [{ ok: false, message: `看板无响应：${why}` }, 0];
+    const why = abort.signal.aborted ? `no answer in ${ACTION_MS / 1000} s` : error instanceof Error ? error.message : String(error);
+    return { result: { ok: false, outcome: UNREAD, detail: why }, status: 0, unheard: "看板无响应" };
   } finally {
     window.clearTimeout(timer);
   }
@@ -98,9 +118,10 @@ export const enc = encodeURIComponent;
 /** How long one file's upload may take before the page gives up on it (20 MB on a slow link). */
 const UPLOAD_MS = 120_000;
 
-/** What became of an upload: the board's record of the file, or why not (`aborted` when the page
- * itself stopped it, which needs no word to the user). */
-export type UploadResult = { ok: true; attachment: UserAttachment } | { ok: false; aborted: boolean; message: string };
+/** What became of an upload: the board's record of the file, or why not, in the page's words and
+ * with what NyPi said beside them (`aborted` when the page itself stopped it, which needs no word
+ * to the user). */
+export type UploadResult = { ok: true; attachment: UserAttachment } | { ok: false; aborted: boolean; message: string; detail?: string };
 
 /** Upload one file for a message (decision D141): its bytes as the body, with the CSRF value, as an
  * action is sent. The board answers what the bytes are; the name is only what the user calls it. */
@@ -135,11 +156,12 @@ async function upload(file: Blob, name: string, signal?: AbortSignal): Promise<[
       body: file,
     });
     if (response.status === 401) void confirmLocked();
-    const body = (await response.json().catch(() => null)) as (Partial<UserAttachment> & { message?: string }) | null;
+    const body = (await response.json().catch(() => null)) as (Partial<UserAttachment> & Partial<ActionResult>) | null;
     if (response.ok && body && typeof body.path === "string" && typeof body.name === "string" && typeof body.mimeType === "string" && typeof body.bytes === "number") {
       return [{ ok: true, attachment: { path: body.path, name: body.name, mimeType: body.mimeType, bytes: body.bytes } }, response.status];
     }
-    return [{ ok: false, aborted: false, message: uploadRefusal(response.status, body?.message) }, response.status];
+    const detail = body?.detail || undefined;
+    return [{ ok: false, aborted: false, message: uploadRefusal(response.status, body?.outcome), detail }, response.status];
   } catch (error) {
     if (signal?.aborted) return [{ ok: false, aborted: true, message: "已取消" }, 0];
     const why = timedOut ? `${UPLOAD_MS / 1000} 秒内未传完` : error instanceof Error ? error.message : String(error);
@@ -150,22 +172,16 @@ async function upload(file: Blob, name: string, signal?: AbortSignal): Promise<[
   }
 }
 
-/** The page's words for an upload the board refused, by its status. */
-export function uploadRefusal(status: number, message?: string): string {
+/** The page's words for an upload the board refused: its outcome, or, where the board gave none
+ * (a locked board, an answer that does not read, a proxy's error), its status. */
+export function uploadRefusal(status: number, outcome?: Outcome): string {
+  if (outcome) return outcomeWords(outcome);
   switch (status) {
     case 200:
       return "上传失败：看板的回答无法识别";
-    case 400:
-      return /empty/i.test(message ?? "") ? "文件为空" : `文件未被接受${message ? `：${message}` : ""}`;
     case 401:
       return "看板已锁定，请重新登录后再附加";
-    case 403:
-      return "看板拒绝了上传，请刷新页面后重试";
-    case 413:
-      return "文件超过 20 MB";
-    case 500:
-      return "看板未能保存该文件";
     default:
-      return `上传失败：${status}${message ? ` ${message}` : ""}`;
+      return `上传失败：HTTP ${status}`;
   }
 }

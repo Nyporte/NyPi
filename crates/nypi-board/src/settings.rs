@@ -12,7 +12,7 @@
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    ActionResult, AppliesFrom, GlobalReviewSetting, ModelChoice, ModelSetting, ModelSlot, PrincipalSetting,
+    ActionResult, AppliesFrom, GlobalReviewSetting, ModelChoice, ModelSetting, ModelSlot, Outcome, PrincipalSetting,
     PromptSetting, RunnerChoice, RunnerProblem, SettingsView,
 };
 use nypi_core::config::{Paths, Settings, TaskSettings, WorkerRunner};
@@ -146,15 +146,6 @@ fn agent_problem(tasks: &TaskSettings, name: &str) -> Option<RunnerProblem> {
     }
 }
 
-/// A problem in the board's own English, for an action's answer; the Settings page has its own
-/// words for the fact (decision D148).
-fn problem_words(problem: RunnerProblem, agent: &str) -> String {
-    match problem {
-        RunnerProblem::NotSetUp => format!("No coding agent named {agent} is set up (tasks.acpAgents)."),
-        RunnerProblem::Off => format!("The coding agent {agent} is turned off."),
-    }
-}
-
 /// Who runs the Principal as the settings say (decision D137), for the Settings page and the
 /// Principal's card alike.
 fn principal(settings: &Settings) -> PrincipalSetting {
@@ -198,62 +189,51 @@ pub fn principal_model(settings: &Settings) -> String {
     }
 }
 
-fn done(message: &str) -> ActionResult {
-    ActionResult { ok: true, message: message.into() }
-}
-
-fn refused(message: impl Into<String>) -> ActionResult {
-    ActionResult { ok: false, message: message.into() }
-}
-
-/// Write one key, through the one writer of the settings (decision D156). Only into a file that
-/// reads as settings (decision D135): `save_global` itself refuses what is not JSON, and would put
-/// an object in the place of a section that is not one. What waits on the settings in this process
-/// (the Principal's review clocks) follows at once.
-fn save(paths: &Paths, key: &str, value: serde_json::Value, message: &str) -> ActionResult {
+/// Write one key, through the one writer of the settings (decision D156), and answer `saved`. Only
+/// into a file that reads as settings (decision D135): `save_global` itself refuses what is not
+/// JSON, and would put an object in the place of a section that is not one. What waits on the
+/// settings in this process (the Principal's review clocks) follows at once.
+fn save(paths: &Paths, key: &str, value: serde_json::Value, saved: Outcome) -> ActionResult {
     if let Err(error) = load(paths) {
-        return refused(format!("Could not save it: {error}."));
+        return ActionResult::refused(Outcome::SettingsUnreadable).because(error.to_string());
     }
     let parts: Vec<&str> = key.split('.').collect();
     match Settings::save_global(paths, &parts, value) {
-        Ok(()) => done(message),
-        Err(error) => refused(format!("Could not save it: {error:#}")),
+        Ok(()) => ActionResult::done(saved),
+        Err(error) => ActionResult::refused(Outcome::NotSaved).because(format!("{error:#}")),
     }
 }
 
-/// Choose a model, or go back to what runs without one.
+/// Choose a model, or go back to what runs without one. When it applies is the card's
+/// `applies_from`, which the page words.
 pub fn set_model(paths: &Paths, key: &str, model: Option<&str>) -> ActionResult {
-    let Some(slot) = nypi_core::live_settings::slot(key) else {
-        return refused("That is not a model setting.");
+    let Some(found) = nypi_core::live_settings::slot(key) else {
+        return ActionResult::refused(Outcome::NotAModelSetting);
     };
     let model = model.map(str::trim).filter(|model| !model.is_empty());
     match model {
-        None if slot.fallback.is_none() => refused(format!("{} needs a model.", slot.title)),
-        None => save(
-            paths,
-            key,
-            serde_json::Value::Null,
-            &format!("{} now uses {}.", slot.title, slot.fallback.unwrap_or("its default")),
-        ),
+        None if found.fallback.is_none() => ActionResult::refused(Outcome::NeedsModel { slot: slot(found.id) }),
+        None => save(paths, key, serde_json::Value::Null, Outcome::ModelSaved { slot: slot(found.id), model: None }),
         Some(reference) => match registry(paths).find(reference) {
-            None => refused(format!("NyPi does not know the model {reference}.")),
-            // When it applies is the card's `applies_from`, which the page words.
-            Some(found) => {
-                let reference = found.reference();
-                save(paths, key, serde_json::json!(reference), &format!("{} uses {reference}.", slot.title))
+            None => ActionResult::refused(Outcome::UnknownModel { model: reference.into() }),
+            Some(known) => {
+                let reference = known.reference();
+                let saved = Outcome::ModelSaved { slot: slot(found.id), model: Some(reference.clone()) };
+                save(paths, key, serde_json::json!(reference), saved)
             }
         },
     }
 }
 
 pub fn set_thinking(paths: &Paths, key: &str, level: &str) -> ActionResult {
-    let Some(slot) = MODEL_SLOTS.iter().find(|slot| slot.thinking == Some(key)) else {
-        return refused("That is not a thinking setting.");
+    let Some(found) = MODEL_SLOTS.iter().find(|slot| slot.thinking == Some(key)) else {
+        return ActionResult::refused(Outcome::NotAThinkingSetting);
     };
     let Some(level) = nypi_ai::ThinkingLevel::parse(level.trim()) else {
-        return refused(format!("There is no thinking level {level}."));
+        return ActionResult::refused(Outcome::UnknownThinking { level: level.into() });
     };
-    save(paths, key, serde_json::json!(level.as_str()), &format!("{} thinks at {}.", slot.title, level.as_str()))
+    let saved = Outcome::ThinkingSaved { slot: slot(found.id), level: level.as_str().into() };
+    save(paths, key, serde_json::json!(level.as_str()), saved)
 }
 
 /// Choose who runs the Principal (decision D137): a runner the Settings page offers, written
@@ -261,33 +241,23 @@ pub fn set_thinking(paths: &Paths, key: &str, level: &str) -> ActionResult {
 pub fn set_principal_runner(paths: &Paths, runner: &str) -> ActionResult {
     let settings = match load(paths) {
         Ok(settings) => settings,
-        Err(error) => return refused(format!("Could not save it: {error}.")),
+        Err(error) => return ActionResult::refused(Outcome::SettingsUnreadable).because(error.to_string()),
     };
     let runner = runner.trim();
-    let choice = principal(&settings).choices.into_iter().find(|choice| choice.runner == runner);
-    let problem = match &choice {
-        Some(choice) => choice
-            .agent
-            .as_deref()
-            .and_then(|agent| agent_problem(&settings.tasks, agent).map(|problem| problem_words(problem, agent))),
-        None => Some(format!("There is no runner {runner:?} for the Principal.")),
+    let Some(choice) = principal(&settings).choices.into_iter().find(|choice| choice.runner == runner) else {
+        return ActionResult::refused(Outcome::UnknownRunner { runner: runner.into() });
     };
-    if let Some(problem) = problem {
-        return refused(problem);
+    if let Some(agent) = choice.agent.as_deref()
+        && let Some(problem) = agent_problem(&settings.tasks, agent)
+    {
+        return ActionResult::refused(Outcome::RunnerUnavailable { problem, agent: agent.into() });
     }
-    let on = choice.and_then(|choice| choice.agent).unwrap_or_else(|| "NyPi's own loop".into());
-    let message = format!("The Principal runs on {on} from the next planning step.");
-    save(paths, "principal.runner", serde_json::json!(runner), &message)
+    save(paths, "principal.runner", serde_json::json!(runner), Outcome::RunnerSaved { agent: choice.agent })
 }
 
 /// Whether NyPi's own loop takes over when the Principal's coding agent fails (decision D137).
 pub fn set_principal_fallback(paths: &Paths, enabled: bool) -> ActionResult {
-    let message = if enabled {
-        "When the coding agent fails, NyPi's own loop takes over."
-    } else {
-        "When the coding agent fails, the planning step fails, and you are told."
-    };
-    save(paths, "principal.fallbackToNative", serde_json::json!(enabled), message)
+    save(paths, "principal.fallbackToNative", serde_json::json!(enabled), Outcome::FallbackSaved { enabled })
 }
 
 /// Turn the Global Duty Review on or off (`globalReview.enabled`, decision D145), the one thing
@@ -295,33 +265,20 @@ pub fn set_principal_fallback(paths: &Paths, enabled: bool) -> ActionResult {
 /// older file still says under `dmn`, `autopilot`, or `goals.reviewEveryHours`, which are left as
 /// they are. The Principal follows it at once: turned on, its clocks run from that moment.
 pub fn set_global_review(paths: &Paths, enabled: bool) -> ActionResult {
-    let message = if enabled {
-        "Global Duty Review is on: every ten minutes while no task runs, and every hour while tasks run."
-    } else {
-        "Global Duty Review is off. `nypi review run` still runs one when you ask."
-    };
-    save(paths, "globalReview.enabled", serde_json::json!(enabled), message)
+    save(paths, "globalReview.enabled", serde_json::json!(enabled), Outcome::ReviewSaved { enabled })
 }
 
 pub fn save_prompt(paths: &Paths, name: &str, text: &str) -> ActionResult {
     match PromptBook::new(paths).save(name, text) {
-        Ok(()) => done("Saved. It is used from the next time it is read."),
-        Err(error) => refused(capitalized(&error)),
+        Ok(()) => ActionResult::done(Outcome::PromptSaved),
+        Err(error) => ActionResult::refused(Outcome::PromptRefused).because(error),
     }
 }
 
 pub fn reset_prompt(paths: &Paths, name: &str) -> ActionResult {
     match PromptBook::new(paths).reset(name) {
-        Ok(()) => done("Back to the built-in text."),
-        Err(error) => refused(capitalized(&error)),
-    }
-}
-
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str().trim_end_matches('.')),
-        None => String::new(),
+        Ok(()) => ActionResult::done(Outcome::PromptReset),
+        Err(error) => ActionResult::refused(Outcome::PromptRefused).because(error),
     }
 }
 
@@ -389,7 +346,7 @@ mod tests {
         // leaves chat on the work's model.
         assert!(set_model(&paths, "chat.model", Some(&known)).ok);
         let back = set_model(&paths, "chat.model", None);
-        assert!(back.ok && back.message.contains("the Work model"), "{back:?}");
+        assert_eq!(back, ActionResult::done(Outcome::ModelSaved { slot: ModelSlot::Chat, model: None }));
         let file: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
         assert_eq!(file["principal"]["model"], serde_json::json!(known));
@@ -437,10 +394,13 @@ mod tests {
         let before = std::fs::read(paths.settings()).unwrap();
         for refused in ["nobody", "", "AGY", "nypi", "Upper", "upper", "asleep", "../agy", "agy --yolo"] {
             let answer = set_principal_runner(&paths, refused);
-            assert!(!answer.ok && !answer.message.is_empty(), "{refused:?}: {answer:?}");
+            assert!(!answer.ok && answer.detail.is_empty(), "{refused:?}: {answer:?}");
         }
         assert_eq!(std::fs::read(paths.settings()).unwrap(), before, "a refusal writes nothing");
-        assert!(set_principal_runner(&paths, "asleep").message.contains("turned off"));
+        assert_eq!(
+            set_principal_runner(&paths, "asleep").outcome,
+            Outcome::RunnerUnavailable { problem: RunnerProblem::Off, agent: "asleep".into() }
+        );
 
         assert!(set_principal_runner(&paths, "other").ok);
         assert_eq!(runs_on(&live), (Some("other".into()), true));
@@ -517,7 +477,7 @@ mod tests {
             assert!(!set_model(&paths, "principal.model", Some(&known)).ok, "{text:?}");
             assert!(!set_thinking(&paths, "principal.thinking", "low").ok, "{text:?}");
             for answer in [set_principal_runner(&paths, "native"), set_principal_fallback(&paths, false)] {
-                assert!(!answer.ok && !answer.message.contains("sk-"), "{text:?}: {answer:?}");
+                assert!(!answer.ok && !answer.detail.contains("sk-"), "{text:?}: {answer:?}");
             }
             assert_eq!(std::fs::read(paths.settings()).unwrap(), text, "left as it was");
         }
@@ -534,7 +494,7 @@ mod tests {
                 set_thinking(&paths, "principal.thinking", "low"),
                 set_model(&paths, "principal.model", Some(&known)),
             ] {
-                assert!(!answer.ok && !answer.message.contains("sk-"), "{answer:?}");
+                assert!(!answer.ok && !answer.detail.contains("sk-"), "{answer:?}");
             }
             assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), text, "left as it was");
         }
@@ -552,7 +512,7 @@ mod tests {
         let (_dir, paths) = home();
         // Missing required placeholders is refused.
         let rejected = save_prompt(&paths, "chat", "Answer in one line.");
-        assert!(!rejected.ok && rejected.message.contains("{{agent_name}}"), "{rejected:?}");
+        assert!(!rejected.ok && rejected.detail.contains("{{agent_name}}"), "{rejected:?}");
         let custom = "Answer in one line, {{agent_name}}, helping {{user_ref}} work.";
         assert!(save_prompt(&paths, "chat", custom).ok);
         let chat = view(&paths).unwrap().prompts.into_iter().find(|prompt| prompt.name == "chat").unwrap();
@@ -593,7 +553,7 @@ mod tests {
         tokio::pin!(told);
         told.as_mut().enable();
         let off = set_global_review(&paths, false);
-        assert!(off.ok && off.message.contains("off"), "{off:?}");
+        assert_eq!(off, ActionResult::done(Outcome::ReviewSaved { enabled: false }));
         assert!(
             futures::FutureExt::now_or_never(told.as_mut()).is_some(),
             "the save wakes what follows the settings (the Principal's review clocks)"
@@ -605,7 +565,7 @@ mod tests {
         assert_eq!(file["entry"], "nypi.example.com:443", "the rest of the file is left as it was");
 
         let on = set_global_review(&paths, true);
-        assert!(on.ok && on.message.contains("ten minutes"), "{on:?}");
+        assert_eq!(on, ActionResult::done(Outcome::ReviewSaved { enabled: true }));
         assert!(shown().enabled && live.settings().global_review.enabled);
 
         // A file that cannot be read is never written over (decision D135).

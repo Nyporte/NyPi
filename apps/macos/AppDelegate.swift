@@ -3,7 +3,7 @@
 // bundled `nypi` when they are set up but not running, follows the local board's live stream for
 // notifications (passively: the menu bar is not somebody reading), and shows the notices `nypi`
 // hands over. Work never stops when the window closes or the menu bar quits: the supervisor keeps
-// it, and only "Stop All NyPi Services" stops it.
+// it, and only the menu's 停止所有 NyPi 服务 stops it. What it shows is worded in Words.swift.
 import AppKit
 import UserNotifications
 
@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         notifier.userIsLooking = { [weak self] in NSApp.isActive && (self?.main?.isVisible ?? false) }
         notifier.open = { [weak self] path in self?.openWindow(path: path) }
         notifier.send = { [weak self] action, done in
-            guard let client = self?.client else { return done(false, "The board is not running on this Mac.") }
+            guard let client = self?.client else { return done(false, Words.noBoard) }
             client.send(action, done: done)
         }
         hotKey = HotKey { [weak self] in self?.toggleWindow() }
@@ -138,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
     }
 
     private func tick() {
-        notifier.drain(home.appNotices)
+        notifier.show(home.takeNotices())
         let board = home.board
         if board == nil { bootstrap() }
         if board != client?.address {
@@ -190,22 +190,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         var lines: [String] = []
         switch home.mode {
         case .unconfigured:
-            lines.append("Not set up yet")
+            lines.append(Words.notSetUp)
         case .hub(let name, let stopped):
-            let state = stopped ? "stopped" : (client != nil ? "running" : "starting")
-            lines.append("Hub\(name.isEmpty ? "" : " \(name)") — \(state)")
-            if client != nil {
-                lines.append(waiting.devicesLinked == 1 ? "1 device linked" : "\(waiting.devicesLinked) devices linked")
-            }
+            let state = stopped ? Words.stopped : (client != nil ? Words.running : Words.starting)
+            lines.append(Words.hub(name, state: state))
+            if client != nil { lines.append(Words.devicesLinked(waiting.devicesLinked)) }
         case .node(let name, let trust, let stopped):
-            let state = stopped ? "stopped" : (home.supervisorAlive ? "running" : "starting")
-            lines.append("Node\(name.isEmpty ? "" : " \(name)") (\(trust.isEmpty ? "personal" : trust)) — \(state)")
+            let state = stopped ? Words.stopped : (home.supervisorAlive ? Words.running : Words.starting)
+            lines.append(Words.node(name, trust: trust, state: state))
         }
-        switch waiting.total {
-        case 0: lines.append("Nothing waits for you")
-        case 1: lines.append("1 thing waits for you")
-        default: lines.append("\(waiting.total) things wait for you")
-        }
+        lines.append(Words.waiting(waiting.total))
         status?.update(summary: lines, attention: waiting.total > 0)
     }
 
@@ -231,13 +225,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             } else if shown != .loading {
                 loadingSince = Date()
                 slowShown = false
-                main.showLoading("Starting NyPi…")
+                main.showLoading(Words.startingNyPi)
                 shown = .loading
             } else if !slowShown && Date().timeIntervalSince(loadingSince) > 20 {
                 slowShown = true
                 // The hub serves the board itself (decision D127): no board means no hub serving yet.
-                main.showLoading("Starting NyPi…",
-                                 detail: "The hub has not started serving the board yet. Its log is \(home.root.path)/logs/hub.log.")
+                main.showLoading(Words.startingNyPi,
+                                 detail: Words.boardNotServed(log: "\(home.root.path)/logs/hub.log"))
             }
         }
     }
@@ -288,12 +282,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         NyPiCommand.output(["update", "--check"], home: home) { [weak self] code, said in
             guard let self else { return }
             let alert = NSAlert()
-            alert.messageText = code == 0 ? "NyPi updates" : "The update check did not work"
-            alert.informativeText = said.isEmpty ? "nypi update --check said nothing." : said
+            alert.messageText = code == 0 ? Words.updatesTitle : Words.updateCheckFailed
+            alert.informativeText = said.isEmpty ? Words.updateCheckSaidNothing : said
+            // `nypi update --check` says so in its own words; the app shows them as they are.
             let available = code == 0 && said.contains("is available")
             if available {
-                alert.addButton(withTitle: "Update Now")
-                alert.addButton(withTitle: "Later")
+                alert.addButton(withTitle: Words.updateNow)
+                alert.addButton(withTitle: Words.later)
             }
             NSApp.activate(ignoringOtherApps: true)
             if alert.runModal() == .alertFirstButtonReturn && available { self.update() }
@@ -303,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
     private func update() {
         NyPiCommand.output(["update", "--yes"], home: home) { code, said in
             let alert = NSAlert()
-            alert.messageText = code == 0 ? "NyPi is updated" : "The update did not work"
+            alert.messageText = code == 0 ? Words.updated : Words.updateFailed
             alert.informativeText = said
             alert.runModal()
         }
@@ -322,19 +317,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Stop all NyPi services on this Mac?"
-        alert.informativeText = which == "hub"
-            ? "The hub stops: Lucia does no work and answers nobody until it is started again. Its data is kept."
-            : "The node stops: the hub cannot use this Mac until it is started again. Its data is kept."
-        alert.addButton(withTitle: "Stop")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = Words.stopQuestion
+        alert.informativeText = which == "hub" ? Words.stopHub : Words.stopNode
+        alert.addButton(withTitle: Words.stop)
+        alert.addButton(withTitle: Words.cancel)
         alert.buttons.first?.hasDestructiveAction = true
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         NyPiCommand.output([which, "down"], home: home) { code, said in
             if code != 0 {
                 let failed = NSAlert()
-                failed.messageText = "NyPi could not stop its services"
+                failed.messageText = Words.stopFailed
                 failed.informativeText = said
                 failed.runModal()
                 return
@@ -345,18 +338,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
 
     // MARK: WindowActions
 
-    func useAsHub() { runInWindow(["hub", "up"], title: "Making this Mac your hub…") }
+    func useAsHub() { runInWindow(["hub", "up"], title: Words.makingHub) }
 
     func joinHub(entry: String, code: String) {
         var arguments = ["node", "up"]
         if !entry.isEmpty { arguments += ["--entry", entry] }
         if !code.isEmpty { arguments += ["--code", code] }
-        runInWindow(arguments, title: "Asking your hub to admit this Mac…")
+        runInWindow(arguments, title: Words.askingToJoin)
     }
 
     func startServices() {
         guard let which = home.mode.command else { return }
-        runInWindow([which, "up"], title: "Starting NyPi…")
+        runInWindow([which, "up"], title: Words.startingNyPi)
     }
 
     func reloadState() -> BoardAddress? {
@@ -381,8 +374,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
                 self.shown = .nothing
                 self.refreshWindow(force: true)
             } else {
-                main.appendLog("(it ended with status \(code))")
-                main.addButtons([("Back", { [weak self] in
+                main.appendLog(Words.commandEnded(code))
+                main.addButtons([(Words.back, { [weak self] in
                     self?.shown = .nothing
                     self?.refreshWindow(force: true)
                 })])
@@ -418,40 +411,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             return entry
         }
         menu("NyPi", [
-            item("About NyPi", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), mine: false),
-            item("Check for Updates…", #selector(updatesFromMenu)),
+            item(Words.aboutNyPi, #selector(NSApplication.orderFrontStandardAboutPanel(_:)), mine: false),
+            item(Words.checkForUpdates, #selector(updatesFromMenu)),
             .separator(),
-            item("Hide NyPi", #selector(NSApplication.hide(_:)), "h", mine: false),
-            item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option], mine: false),
-            item("Show All", #selector(NSApplication.unhideAllApplications(_:)), mine: false),
+            item(Words.hideNyPi, #selector(NSApplication.hide(_:)), "h", mine: false),
+            item(Words.hideOthers, #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option], mine: false),
+            item(Words.showAll, #selector(NSApplication.unhideAllApplications(_:)), mine: false),
             .separator(),
-            item("Quit Menu Bar", #selector(quitFromMenu), "q"),
+            item(Words.quitMenuBar, #selector(quitFromMenu), "q"),
         ])
-        menu("File", [
-            item("New Message", #selector(newMessageFromMenu), "n"),
-            item("Open NyPi", #selector(openFromMenu), "o"),
+        menu(Words.fileMenu, [
+            item(Words.newMessage, #selector(newMessageFromMenu), "n"),
+            item(Words.openNyPi, #selector(openFromMenu), "o"),
             .separator(),
-            item("Close Window", #selector(NSWindow.performClose(_:)), "w", mine: false),
+            item(Words.closeWindow, #selector(NSWindow.performClose(_:)), "w", mine: false),
         ])
-        menu("Edit", [
-            item("Undo", Selector(("undo:")), "z", mine: false),
-            item("Redo", Selector(("redo:")), "z", [.command, .shift], mine: false),
+        menu(Words.editMenu, [
+            item(Words.undo, Selector(("undo:")), "z", mine: false),
+            item(Words.redo, Selector(("redo:")), "z", [.command, .shift], mine: false),
             .separator(),
-            item("Cut", #selector(NSText.cut(_:)), "x", mine: false),
-            item("Copy", #selector(NSText.copy(_:)), "c", mine: false),
-            item("Paste", #selector(NSText.paste(_:)), "v", mine: false),
-            item("Select All", #selector(NSText.selectAll(_:)), "a", mine: false),
+            item(Words.cut, #selector(NSText.cut(_:)), "x", mine: false),
+            item(Words.copy, #selector(NSText.copy(_:)), "c", mine: false),
+            item(Words.paste, #selector(NSText.paste(_:)), "v", mine: false),
+            item(Words.selectAll, #selector(NSText.selectAll(_:)), "a", mine: false),
         ])
-        menu("View", [
-            item("Reload", #selector(reloadPage), "r"),
+        menu(Words.viewMenu, [
+            item(Words.reload, #selector(reloadPage), "r"),
             .separator(),
-            item("Actual Size", #selector(actualSize), "0"),
-            item("Zoom In", #selector(zoomIn), "="),
-            item("Zoom Out", #selector(zoomOut), "-"),
+            item(Words.actualSize, #selector(actualSize), "0"),
+            item(Words.zoomIn, #selector(zoomIn), "="),
+            item(Words.zoomOut, #selector(zoomOut), "-"),
         ])
-        menu("Window", [
-            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", mine: false),
-            item("Zoom", #selector(NSWindow.performZoom(_:)), mine: false),
+        menu(Words.windowMenu, [
+            item(Words.minimize, #selector(NSWindow.performMiniaturize(_:)), "m", mine: false),
+            item(Words.zoom, #selector(NSWindow.performZoom(_:)), mine: false),
         ])
         return bar
     }

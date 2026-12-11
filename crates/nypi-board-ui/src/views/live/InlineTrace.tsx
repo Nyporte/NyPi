@@ -11,7 +11,7 @@ import { useApi } from "@/lib/useApi";
 import { cost, duration, pct } from "@/lib/format";
 import { useBoard } from "@/store";
 import { Reveal } from "@/components/detail/parts";
-import { PLANE } from "@/lib/words";
+import { PLANE, spanWords } from "@/lib/words";
 import { PlaneDot, Skeleton, Spinner } from "@/components/ui";
 
 function Steps({ id, running }: { id: string; running: boolean }) {
@@ -30,7 +30,7 @@ function Steps({ id, running }: { id: string; running: boolean }) {
             onClick={() => inspect({ kind: "span", traceId: id, span: s })}
           >
             <PlaneDot plane={s.plane} className="h-[6px] w-[6px]" />
-            <span className={clsx("truncate", s.depth === 0 ? "font-medium text-ink" : "text-ink-2")}>{s.label}</span>
+            <span className={clsx("truncate", s.depth === 0 ? "font-medium text-ink" : "text-ink-2")}>{spanWords(s.label)}</span>
             {s.isError && <CircleAlert className="h-3 w-3 shrink-0 text-err" />}
             {s.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
             <span className="flex-1" />

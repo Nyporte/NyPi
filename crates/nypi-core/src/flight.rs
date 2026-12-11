@@ -60,8 +60,6 @@ pub struct FlightKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightMeta {
     pub key: FlightKey,
-    /// What it answers, in words: the user, the stimulus's headline, the trigger, the task.
-    pub origin: String,
     pub origin_kind: FlightOrigin,
     pub model: String,
     /// The chat turn it writes, minted before the turn began.
@@ -75,7 +73,6 @@ impl FlightMeta {
     pub fn new(plane: Plane, id: impl Into<String>) -> FlightMeta {
         FlightMeta {
             key: FlightKey { plane, id: id.into() },
-            origin: String::new(),
             origin_kind: FlightOrigin::Other,
             model: String::new(),
             turn_id: None,

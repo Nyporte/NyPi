@@ -16,7 +16,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent, Plane};
+use nypi_board_proto::{Action, ActionResult, ChatTurn, ChatView, LiveEvent, Outcome, Plane};
 use std::collections::{HashMap, HashSet};
 
 use nypi_core::attachments;
@@ -425,7 +425,7 @@ fn response_is_full(headers: &hyper::HeaderMap) -> bool {
     headers.contains_key(header::CONTENT_TYPE)
 }
 
-const LOCKED: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>NyPi board</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>Locked</h1><p>Open the link <code>nypi board</code> printed; it carries the token. On a phone, scan or paste the LAN link.</p>";
+const LOCKED: &str = "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>NyPi 看板</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>看板已锁定</h1><p>请打开 <code>nypi board</code> 打印的链接，它带有访问令牌。在手机上，请扫描或粘贴局域网链接。</p>";
 
 const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>NyPi board</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>The page is not built</h1><p>Run <code>scripts/build-board.sh</code>, then rebuild <code>nypi</code>. The API under <code>/api/</code> works meanwhile.</p>";
 
@@ -694,70 +694,51 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
     // Beside the CSRF value (decision D135): a page elsewhere that came by it still cannot act.
     // NyPi.app's own requests name no origin and pass.
     if !public::same_origin(&request) {
-        return json(
-            board,
-            StatusCode::FORBIDDEN,
-            &ActionResult { ok: false, message: "Only the board's own page may act.".into() },
-        );
+        return json(board, StatusCode::FORBIDDEN, &ActionResult::refused(Outcome::NotOwnPage));
     }
     let csrf = request.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default();
     if !same(csrf, &board.csrf) {
-        return json(
-            board,
-            StatusCode::FORBIDDEN,
-            &ActionResult { ok: false, message: "Reload the board and try again.".into() },
-        );
+        return json(board, StatusCode::FORBIDDEN, &ActionResult::refused(Outcome::StaleCsrf));
     }
     let Ok(body) = Limited::new(request.into_body(), MAX_ACTION).collect().await else {
-        return json(board, StatusCode::BAD_REQUEST, &ActionResult { ok: false, message: "Too long.".into() });
+        return json(board, StatusCode::BAD_REQUEST, &ActionResult::refused(Outcome::TooLong));
     };
     let Ok(action) = serde_json::from_slice::<Action>(&body.to_bytes()) else {
-        return json(board, StatusCode::BAD_REQUEST, &ActionResult { ok: false, message: "Not an action.".into() });
+        return json(board, StatusCode::BAD_REQUEST, &ActionResult::refused(Outcome::NotAnAction));
     };
-    let result = |sent: Reach, done: &str, idle: &str| match sent {
-        Reach::Delivered => ActionResult { ok: true, message: done.into() },
-        Reach::Idle => ActionResult { ok: false, message: idle.into() },
-        Reach::Gone => {
-            ActionResult { ok: false, message: "That is no longer waiting: the process moved on or ended.".into() }
-        }
+    let result = |sent: Reach, done: Outcome, idle: Outcome| match sent {
+        Reach::Delivered => ActionResult::done(done),
+        Reach::Idle => ActionResult::refused(idle),
+        Reach::Gone => ActionResult::refused(Outcome::Gone),
     };
     let outcome = match action {
-        Action::Approve { id } => result(board.hub.answer(&id, true, None), "Approved.", ""),
+        // An answer is never idle: an approval that does not wait is gone.
+        Action::Approve { id } => result(board.hub.answer(&id, true, None), Outcome::Approved, Outcome::Gone),
         Action::Deny { id, reason } => {
             let reason = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
-            result(board.hub.answer(&id, false, reason), "Denied.", "")
+            result(board.hub.answer(&id, false, reason), Outcome::Denied, Outcome::Gone)
         }
-        Action::Stop { process } => result(board.hub.stop(&process), "Stopping.", "Nothing is running there."),
-        Action::InterruptTool { process } => result(
-            board.hub.interrupt_tool(&process),
-            "Interrupting the tool call; the run goes on.",
-            "Nothing is running there.",
-        ),
+        Action::Stop { process } => result(board.hub.stop(&process), Outcome::Stopping, Outcome::NothingRunning),
+        Action::InterruptTool { process } => {
+            result(board.hub.interrupt_tool(&process), Outcome::Interrupting, Outcome::NothingRunning)
+        }
         Action::Message { process, text } if text.trim().is_empty() => {
             let _ = process;
-            ActionResult { ok: false, message: "Write a message first.".into() }
+            ActionResult::refused(Outcome::EmptyMessage)
         }
-        Action::Message { process, text } => result(
-            board.hub.message(&process, text),
-            "Sent. Lucia reads it before her next step.",
-            "Nothing is running there; reply where the conversation is.",
-        ),
+        Action::Message { process, text } => {
+            result(board.hub.message(&process, text), Outcome::Steered, Outcome::NothingToSteer)
+        }
         Action::Acknowledge { key } => {
             // It writes the list it keeps: off the async threads (decision D132).
             match off_thread(board, |board| board.acknowledge(key)).await {
-                Ok(Ok(())) => ActionResult { ok: true, message: "Cleared.".into() },
-                Ok(Err(error)) => ActionResult {
-                    ok: true,
-                    message: format!(
-                        "Cleared, but it could not be written down ({}): it is back when the board starts again.",
-                        error.kind()
-                    ),
-                },
+                Ok(Ok(())) => ActionResult::done(Outcome::Cleared),
+                Ok(Err(error)) => ActionResult::done(Outcome::ClearedUnsaved).because(error.kind().to_string()),
                 Err(Failed) => return acted(board, Err(Failed)),
             }
         }
         Action::Say { text, attachments, .. } if text.trim().is_empty() && attachments.is_empty() => {
-            ActionResult { ok: false, message: "Write a message first.".into() }
+            ActionResult::refused(Outcome::EmptyMessage)
         }
         Action::Say { text, device, folder, attachments } => {
             say(board, &text, device.as_deref(), folder.as_deref(), attachments).await
@@ -766,13 +747,13 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             // Passed on without waiting: the page sends it on a pause in typing, and nothing
             // it shows depends on the hub's answer. A burst is passed on once, a long draft cut.
             let Some(text) = super::typing_due(&board.typing, &text, std::time::Instant::now()) else {
-                return json(board, StatusCode::OK, &ActionResult { ok: true, message: String::new() });
+                return json(board, StatusCode::OK, &ActionResult::done(Outcome::Done));
             };
             // Into the hub's conversation in the process (decision D127), from wherever it is.
             if let Some(voice) = board.voice() {
                 voice.typing(&text);
             }
-            ActionResult { ok: true, message: String::new() }
+            ActionResult::done(Outcome::Done)
         }
         Action::Admit { code, exec_only } => {
             let trust =
@@ -832,11 +813,7 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
 fn acted(board: &Board, outcome: Result<ActionResult, Failed>) -> Response<Body> {
     match outcome {
         Ok(outcome) => json(board, StatusCode::OK, &outcome),
-        Err(Failed) => json(
-            board,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &ActionResult { ok: false, message: "The board failed while doing that; nothing may have changed.".into() },
-        ),
+        Err(Failed) => json(board, StatusCode::INTERNAL_SERVER_ERROR, &ActionResult::refused(Outcome::Failed)),
     }
 }
 
@@ -856,35 +833,29 @@ async fn say(
 ) -> ActionResult {
     let checked = match checked_attachments(board, attachments).await {
         Ok(checked) => checked,
-        Err(why) => return ActionResult { ok: false, message: format!("Not sent: {why}") },
+        Err(refused) => return refused,
     };
     let Some(voice) = board.voice() else {
-        let message = match board.hosted {
-            true => "The hub is still starting; try again in a moment.",
-            false => "The hub is not running: start it with nypi hub up. This board only shows what is kept.",
-        };
-        return ActionResult { ok: false, message: message.into() };
+        return ActionResult::refused(if board.hosted { Outcome::HubStarting } else { Outcome::HubNotRunning });
     };
     let place = Place::of(device, folder);
     let text = text.to_string();
     // The place is checked against the folders and devices on disk: off the async threads.
     let said = tokio::task::spawn_blocking(move || voice.say(&place, &text, &checked)).await;
     match said {
-        Ok(Said::Sent) => ActionResult { ok: true, message: "Sent.".into() },
-        Ok(Said::NoHub) => ActionResult { ok: false, message: "The hub is stopping; the message was not sent.".into() },
-        Ok(Said::Refused(why)) => {
-            ActionResult { ok: false, message: format!("Not sent: the hub refused that place: {why}") }
-        }
-        Err(_) => ActionResult { ok: false, message: "Not sent: the board failed while saying it.".into() },
+        Ok(Said::Sent) => ActionResult::done(Outcome::Sent),
+        Ok(Said::NoHub) => ActionResult::refused(Outcome::HubStopping),
+        Ok(Said::Refused(why)) => ActionResult::refused(Outcome::PlaceRefused).because(why),
+        Err(_) => ActionResult::refused(Outcome::Failed),
     }
 }
 
 /// The attachments a message names, as the vault has them (`attachments::check`), off the async
-/// threads; why not, in words the page shows.
+/// threads; why not, as the answer to the message.
 async fn checked_attachments(
     board: &Arc<Board>,
     given: Vec<nypi_board_proto::UserAttachment>,
-) -> Result<Vec<attachments::UserAttachment>, String> {
+) -> Result<Vec<attachments::UserAttachment>, ActionResult> {
     if given.is_empty() {
         return Ok(Vec::new());
     }
@@ -893,12 +864,14 @@ async fn checked_attachments(
         .map(|a| attachments::UserAttachment { path: a.path, name: a.name, mime_type: a.mime_type, bytes: a.bytes })
         .collect();
     let checked = off_thread(board, move |board| {
-        let vault = Vault::open_existing(&board.paths.vault())
-            .map_err(|_| "the attachments are not in the vault; upload them again".to_string())?;
+        let Ok(vault) = Vault::open_existing(&board.paths.vault()) else {
+            return Err(ActionResult::refused(Outcome::AttachmentsMissing));
+        };
         attachments::check(&vault, &given)
+            .map_err(|why| ActionResult::refused(Outcome::AttachmentsRefused).because(why))
     })
     .await;
-    checked.unwrap_or_else(|Failed| Err("the board failed while checking the attachments".into()))
+    checked.unwrap_or_else(|Failed| Err(ActionResult::refused(Outcome::Failed)))
 }
 
 /// The page's attachment as the wire carries it.
@@ -916,35 +889,32 @@ fn wire_attachment(attachment: attachments::UserAttachment) -> nypi_board_proto:
 /// board's own page, with its CSRF value; the body bounded as it is read; the type read from the
 /// bytes, never from the browser's `Content-Type` or the name.
 async fn upload(board: &Arc<Board>, request: Request<Incoming>, query: &str) -> Response<Body> {
-    let refused = |status: StatusCode, message: &str| {
-        json(board, status, &ActionResult { ok: false, message: message.to_string() })
-    };
+    let refused = |status: StatusCode, outcome: Outcome| json(board, status, &ActionResult::refused(outcome));
     if !public::same_origin(&request) {
-        return refused(StatusCode::FORBIDDEN, "Only the board's own page may attach files.");
+        return refused(StatusCode::FORBIDDEN, Outcome::NotOwnPage);
     }
     let csrf = request.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default();
     if !same(csrf, &board.csrf) {
-        return refused(StatusCode::FORBIDDEN, "Reload the board and try again.");
+        return refused(StatusCode::FORBIDDEN, Outcome::StaleCsrf);
     }
-    let too_large =
-        format!("Too large: files up to {} are taken.", attachments::human_size(attachments::MAX_UPLOAD_BYTES));
+    let too_large = || Outcome::TooLarge { limit: attachments::MAX_UPLOAD_BYTES };
     let declared = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     if declared.is_some_and(|length| length > attachments::MAX_UPLOAD_BYTES) {
-        return refused(StatusCode::PAYLOAD_TOO_LARGE, &too_large);
+        return refused(StatusCode::PAYLOAD_TOO_LARGE, too_large());
     }
     let body = match Limited::new(request.into_body(), attachments::MAX_UPLOAD_BYTES as usize).collect().await {
         Ok(body) => body.to_bytes(),
         Err(error) if error.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
-            return refused(StatusCode::PAYLOAD_TOO_LARGE, &too_large);
+            return refused(StatusCode::PAYLOAD_TOO_LARGE, too_large());
         }
-        Err(_) => return refused(StatusCode::BAD_REQUEST, "The file did not arrive whole."),
+        Err(_) => return refused(StatusCode::BAD_REQUEST, Outcome::Incomplete),
     };
     if body.is_empty() {
-        return refused(StatusCode::BAD_REQUEST, "The file is empty.");
+        return refused(StatusCode::BAD_REQUEST, Outcome::EmptyFile);
     }
     let name = param(query, "name").unwrap_or_else(|| "attachment".into());
     // The harness writes the vault in process: the board is the hub's, or the user's own board.
@@ -955,8 +925,10 @@ async fn upload(board: &Arc<Board>, request: Request<Incoming>, query: &str) -> 
     .await;
     match stored {
         Ok(Ok(stored)) => json(board, StatusCode::OK, &wire_attachment(stored)),
-        Ok(Err(VaultError::Refused(why))) => refused(StatusCode::BAD_REQUEST, &why),
-        Ok(Err(_)) | Err(Failed) => refused(StatusCode::INTERNAL_SERVER_ERROR, "The file could not be kept."),
+        Ok(Err(VaultError::Refused(why))) => {
+            json(board, StatusCode::BAD_REQUEST, &ActionResult::refused(Outcome::FileRefused).because(why))
+        }
+        Ok(Err(_)) | Err(Failed) => refused(StatusCode::INTERNAL_SERVER_ERROR, Outcome::NotKept),
     }
 }
 
@@ -1055,14 +1027,13 @@ async fn join_answer(
         .map_err(|_| Failed)?;
     let outcome = match answered {
         Ok(request) => match answer {
-            nypi_mesh::pairing::JoinAnswer::Admit { trust } => {
-                ActionResult { ok: true, message: format!("Admitted {} as {}.", request.name, trust.label()) }
-            }
-            nypi_mesh::pairing::JoinAnswer::Refuse => {
-                ActionResult { ok: true, message: format!("Refused {}.", request.name) }
-            }
+            nypi_mesh::pairing::JoinAnswer::Admit { trust } => ActionResult::done(Outcome::Admitted {
+                name: request.name,
+                exec_only: trust == nypi_mesh::pairing::Trust::ExecOnly,
+            }),
+            nypi_mesh::pairing::JoinAnswer::Refuse => ActionResult::done(Outcome::TurnedAway { name: request.name }),
         },
-        Err(why) => ActionResult { ok: false, message: why },
+        Err(why) => ActionResult::refused(Outcome::JoinFailed).because(why),
     };
     board.hub.nudge();
     Ok(outcome)

@@ -9,7 +9,7 @@ import { Link } from "react-router-dom";
 import type { ActivationCard, PlaneLive, PrincipalCard as Principal } from "@/api/types";
 import { isFlying } from "@/lib/flight";
 import { ago, cost, plural, shortModel } from "@/lib/format";
-import { PRIORITY, stepWords } from "@/lib/words";
+import { PRIORITY, stepWords, topicWords } from "@/lib/words";
 import { Since, Spinner } from "../ui";
 import { Activity } from "./Activity";
 import { ToolLine } from "./RunCard";
@@ -18,7 +18,7 @@ function QueueRow({ card, mark }: { card: ActivationCard; mark: string }) {
   return (
     <Link to={`/activation/${encodeURIComponent(card.id)}`} className="row-hover -mx-2 flex items-center gap-2.5 rounded-md px-2 py-1.5 text-sm">
       <span className="tag shrink-0">{PRIORITY[card.priority]}</span>
-      <span className="min-w-0 truncate text-ink-2">{card.topic}</span>
+      <span className="min-w-0 truncate text-ink-2">{topicWords(card.topic)}</span>
       <span className="flex-1" />
       <span className="shrink-0 text-2xs text-ink-3">{mark}</span>
     </Link>
@@ -37,7 +37,7 @@ export const PrincipalCard = memo(function PrincipalCard({ principal, live, larg
   const queued = principal?.queued ?? [];
   const running = flying ? live!.tools.filter((t) => t.status === "running") : [];
   const done = flying ? live!.tools.filter((t) => t.status !== "running").slice(-3) : [];
-  const title = active?.topic || (flying ? live!.origin : "") || (busy ? "决策中" : "等待下次激活");
+  const title = (active && topicWords(active.topic)) || (busy ? "决策中" : "等待下次激活");
   const model = shortModel((flying && live!.model) || principal?.model || "");
 
   return (

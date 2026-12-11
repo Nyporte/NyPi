@@ -44,10 +44,60 @@ for example in examples("Action") {
     actionsMatched.insert(name)
     check(NSDictionary(dictionary: action.json).isEqual(to: example),
           "BoardAction .\(name) sends \(action.json), but the board's Action reads \(example)")
+    let body = action.body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    check(body.map { NSDictionary(dictionary: $0).isEqual(to: example) } ?? false,
+          "BoardAction .\(name)'s body is not the JSON it names")
 }
 for name in ["approve", "deny", "admit", "refuse"] {
     check(actionsMatched.contains(name), "no fixture Action matches what BoardAction sends for \(name)")
 }
+
+// What the board answers an action (decision D158): every example reads, with its ok, its
+// outcome's code, its detail, and the name and trust an admission names.
+let results = examples("ActionResult")
+check(!results.isEmpty, "the fixture has no ActionResult")
+for result in results {
+    guard let answer = ActionAnswer(result) else {
+        failures.append("the app cannot read the action result \(result)")
+        continue
+    }
+    let outcome = result["outcome"] as? [String: Any] ?? [:]
+    check(answer.ok == result["ok"] as? Bool, "ActionResult: the app reads ok \(answer.ok) of \(result)")
+    check(answer.code == outcome["code"] as? String, "ActionResult: the app reads code \(answer.code) of \(result)")
+    check(answer.detail == result["detail"] as? String ?? "", "ActionResult: the app reads detail \(answer.detail) of \(result)")
+    check(answer.name == outcome["name"] as? String ?? "", "ActionResult: the app reads name \(answer.name) of \(result)")
+    check(answer.execOnly == outcome["execOnly"] as? Bool ?? false, "ActionResult: the app reads execOnly of \(result)")
+    // The same bytes as they arrive.
+    if let data = try? JSONSerialization.data(withJSONObject: result) {
+        check(ActionAnswer(data: data)?.code == answer.code, "ActionResult: the app cannot read \(result) from its bytes")
+    }
+}
+// Every outcome reads as an answer by its code, an unknown one too; those the app's own actions
+// can get (and words) are in the fixture.
+let outcomes = examples("Outcome")
+var codes = Set<String>()
+for outcome in outcomes + [["code": "someLaterOutcome"]] {
+    guard let code = outcome["code"] as? String else {
+        failures.append("an Outcome without its code: \(outcome)")
+        continue
+    }
+    codes.insert(code)
+    let answer = ActionAnswer(["ok": false, "outcome": outcome, "detail": ""])
+    check(answer?.code == code, "the app cannot read the outcome \(outcome)")
+}
+for code in ["approved", "denied", "gone", "admitted", "turnedAway", "joinFailed", "staleCsrf", "failed",
+             "notOwnPage", "tooLong", "notAnAction"] {
+    check(codes.contains(code), "the fixture has no Outcome \(code), which an answer from a banner can get")
+}
+for outcome in outcomes where outcome["code"] as? String == "admitted" {
+    check(outcome["name"] is String && outcome["execOnly"] is Bool, "Outcome admitted lacks the name or trust the app reads: \(outcome)")
+}
+for outcome in outcomes where outcome["code"] as? String == "turnedAway" {
+    check(outcome["name"] is String, "Outcome turnedAway lacks the name the app reads: \(outcome)")
+}
+// What `/api/hello` answers, and a live event's data.
+check(helloCsrf(Data(#"{"csrf":"c-1"}"#.utf8)) == "c-1", "the app does not read the CSRF value of /api/hello")
+check(liveEventObject(#"{"event":"now","now":{}}"#)?["event"] as? String == "now", "the app does not read a live event's data")
 
 // The live stream: the events the app follows carry their body under their own name.
 let events = examples("LiveEvent")

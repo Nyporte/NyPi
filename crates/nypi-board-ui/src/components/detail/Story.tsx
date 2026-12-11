@@ -7,6 +7,7 @@ import { memo, useMemo } from "react";
 import { Link } from "react-router-dom";
 import type { StoryStep } from "@/api/types";
 import { clock, shortModel, usageLine } from "@/lib/format";
+import { noteWords } from "@/lib/words";
 import { stepRefs } from "@/lib/refs";
 import { Markdown } from "../Markdown";
 import { StatusTag } from "../ui";
@@ -101,7 +102,7 @@ const StoryRow = memo(function StoryRow({ step, refId, last, lit }: { step: Stor
       tone = NOTE_TONE[step.tone] ?? "bg-ink-3";
       body = (
         <div>
-          <p className={clsx("text-sm font-medium", step.tone === "bad" ? "text-err" : step.tone === "warning" ? "text-warn" : "text-ink")}>{step.title}</p>
+          <p className={clsx("text-sm font-medium", step.tone === "bad" ? "text-err" : step.tone === "warning" ? "text-warn" : "text-ink")}>{noteWords(step.what)}</p>
           {step.detail && <p className="mt-0.5 whitespace-pre-wrap text-sm text-ink-2">{step.detail}</p>}
         </div>
       );

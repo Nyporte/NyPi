@@ -11,8 +11,8 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     AssetItem, AssetsView, BrainSummary, CommandWhen, EvidenceQuote, MemoryItem, MemoryList, OutboxItem, OutboxStatus,
-    PortraitTrait, PortraitView, ReflectionItem, ReviewOutcome, ReviewPass, ReviewView, ReviewWhy, ScheduleAction,
-    ScheduleItem, ScheduleTrigger, SchedulesView, SelfView, SpecialistItem, SpecialistKind, Weekday,
+    PortraitTrait, PortraitView, Provenance, ReflectionItem, ReviewOutcome, ReviewPass, ReviewView, ReviewWhy,
+    ScheduleAction, ScheduleItem, ScheduleTrigger, SchedulesView, SelfView, SpecialistItem, SpecialistKind, Weekday,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::read_model::{ReadCache, activations};
@@ -121,16 +121,11 @@ pub fn memories(paths: &Paths, ask: &MemoryQuery) -> MemoryList {
         .map(|memory| {
             let sensitive = memory.is_sensitive();
             let provenance = &memory.provenance;
-            let mut source = Vec::new();
-            if !provenance.by.is_empty() {
-                source.push(format!("by {}", provenance.by));
-            }
-            if let Some(task) = &provenance.task {
-                source.push(format!("task {task}"));
-            }
-            if let Some(session) = &provenance.session {
-                source.push(format!("session {session}"));
-            }
+            let source = Provenance {
+                by: provenance.by.clone(),
+                task: provenance.task.clone(),
+                session: provenance.session.clone(),
+            };
             MemoryItem {
                 id: memory.id,
                 text: if sensitive { String::new() } else { memory.text },
@@ -141,7 +136,7 @@ pub fn memories(paths: &Paths, ask: &MemoryQuery) -> MemoryList {
                 created: memory.created,
                 last_recalled: memory.last_recalled,
                 recalls: memory.recall_count,
-                source: source.join(", "),
+                source,
             }
         })
         .collect();
@@ -212,7 +207,7 @@ pub fn self_view(paths: &Paths, settings: &Settings) -> Result<SelfView, ReadErr
 }
 
 /// Why a review ran, on the wire: the pass log's reason, each to its own tag.
-fn why(why: Why) -> ReviewWhy {
+pub(super) fn why(why: Why) -> ReviewWhy {
     match why {
         Why::Quiet => ReviewWhy::Quiet,
         Why::Periodic => ReviewWhy::Periodic,
@@ -502,7 +497,12 @@ mod tests {
         let sensitive = &list.memories[0];
         assert!(sensitive.sensitive && sensitive.text.is_empty());
         assert_eq!(list.memories[1].recalls, 3);
-        assert_eq!((list.memories[2].kind.as_str(), list.memories[2].source.as_str()), ("fact", "by lucia, task t-1"));
+        assert_eq!(list.memories[2].kind, "fact");
+        let source = &list.memories[2].source;
+        assert_eq!(
+            (source.by.as_str(), source.task.as_deref(), source.session.as_deref()),
+            ("lucia", Some("t-1"), None)
+        );
     }
 
     #[test]

@@ -53,6 +53,8 @@ wire_types! {
     TraceOrigin, TraceStatus, SpanKind, OutboxStatus, ScheduleTrigger, ScheduleAction, Weekday, CommandWhen,
     ModelSlot, AppliesFrom, RunnerProblem, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
     ReviewWhy, ReviewOutcome,
+    // The facts the page words in place of the service's sentences (decision D158).
+    SpanLabel, Busy, Topic, ActivityWhat, AlertLevel, NoteWhat, Outcome,
 }
 
 /// The constants the page uses as the board does.

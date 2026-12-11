@@ -160,7 +160,7 @@
             "id": "a-7",
             "priority": "P0 User",
             "kind": "userSignal",
-            "topic": "clean the build",
+            "topic": { "kind": "said", "text": "clean the build" },
             "steps": 2,
             "created": "2026-11-30T09:00:00Z"
           },
@@ -178,7 +178,6 @@
               "summary": "Clean the build"
             },
             "tail": "",
-            "origin": "",
             "model": "",
             "startedAt": "",
             "thinking": "",
@@ -396,7 +395,7 @@
       "kind": "note",
       "at": "2026-11-30T09:00:16Z",
       "tone": "warning",
-      "title": "Retried",
+      "what": { "kind": "retry", "attempt": 2, "maxAttempts": 3, "delayMs": 4000 },
       "detail": "The provider was overloaded."
     },
     {
@@ -582,7 +581,7 @@
           "id": "a-7",
           "priority": "P0 User",
           "kind": "userSignal",
-          "topic": "clean the build",
+          "topic": { "kind": "said", "text": "clean the build" },
           "state": "active",
           "created": "2026-11-30T09:00:00Z",
           "finished": null,
@@ -628,7 +627,6 @@
           "since": "2026-11-30T09:00:00Z"
         },
         "tail": "On",
-        "origin": "clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
         "thinking": "",
@@ -652,7 +650,6 @@
           "since": "2026-11-30T09:00:00Z"
         },
         "tail": "On",
-        "origin": "a lookup for the user: clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
         "thinking": "",
@@ -676,7 +673,6 @@
           "since": "2026-11-30T09:00:00Z"
         },
         "tail": "On",
-        "origin": "the Principal: build cleaned",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
         "thinking": "",
@@ -703,7 +699,6 @@
           "summary": "Clean the build"
         },
         "tail": "On",
-        "origin": "clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
         "thinking": "",
@@ -729,7 +724,6 @@
           "summary": "rm -rf build/"
         },
         "tail": "On",
-        "origin": "Clean the build",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
         "thinking": "",
@@ -754,7 +748,6 @@
           "since": "2026-11-30T09:00:00Z"
         },
         "tail": "",
-        "origin": "",
         "model": "provider/model-a",
         "startedAt": "2026-11-30T09:00:00Z",
         "thinking": "",
@@ -799,7 +792,7 @@
       "traces": [
         {
           "id": "tr-1",
-          "title": "clean the build",
+          "title": { "kind": "said", "text": "clean the build" },
           "origin": "user",
           "status": "ok",
           "startedAt": "2026-11-30T09:00:00Z",
@@ -956,15 +949,15 @@
     }
   ],
   "ActionResult": [
-    {
-      "ok": true,
-      "message": "Cleared."
-    }
+    { "ok": true, "outcome": { "code": "cleared" }, "detail": "" },
+    { "ok": true, "outcome": { "code": "admitted", "name": "laptop", "execOnly": false }, "detail": "" },
+    { "ok": false, "outcome": { "code": "gone" }, "detail": "" },
+    { "ok": false, "outcome": { "code": "joinFailed" }, "detail": "no join request has that code" }
   ],
   "TraceSummary": [
     {
       "id": "tr-1",
-      "title": "clean the build",
+      "title": { "kind": "said", "text": "clean the build" },
       "origin": "user",
       "status": "ok",
       "startedAt": "2026-11-30T09:00:00Z",
@@ -997,7 +990,7 @@
     },
     {
       "id": "tr-2",
-      "title": "daily review",
+      "title": { "kind": "activation", "priority": "P2 Idle", "topic": { "kind": "globalReview", "why": "periodic" } },
       "origin": "schedule",
       "status": "running",
       "startedAt": "2026-11-30T09:05:00Z",
@@ -1277,7 +1270,7 @@
       "kind": "joined",
       "at": "2026-11-30T09:00:07Z",
       "activation": "a-9",
-      "topic": "and the tests too"
+      "topic": { "kind": "said", "text": "and the tests too" }
     },
     {
       "kind": "finished",
@@ -1325,7 +1318,7 @@
       "kind": "principal",
       "priority": "P0 User",
       "triggerKind": "userSignal",
-      "topic": "clean the build",
+      "topic": { "kind": "said", "text": "clean the build" },
       "trigger": "{}",
       "summary": "Started t1.",
       "disposition": "tasks_touched",
@@ -1403,7 +1396,7 @@
     {
       "kind": "compaction",
       "reason": "the context is full",
-      "detail": "kept the last 20 messages"
+      "tokensBefore": 120000
     },
     {
       "kind": "approval",
@@ -1705,5 +1698,119 @@
       "everyMinutes": 15,
       "when": "changes"
     }
+  ],
+  "SpanLabel": [
+    { "kind": "said", "text": "clean the build" },
+    { "kind": "turn", "origin": "chatLookup", "live": false },
+    { "kind": "activation", "priority": "P1 Event", "topic": { "kind": "review", "task": "t1", "name": "Clean the build", "again": false } },
+    { "kind": "briefing", "items": 4 },
+    { "kind": "model", "call": 2, "tools": ["start_task"], "now": null },
+    { "kind": "tool", "name": "bash", "summary": "cargo build" },
+    { "kind": "review", "sentBack": ["t1"] },
+    { "kind": "reviewedWith", "activation": "a-9" },
+    { "kind": "evidence", "unchecked": true },
+    { "kind": "retry", "attempt": 2, "maxAttempts": 3, "delayMs": 4000 },
+    { "kind": "gaveUp", "attempts": 3 },
+    { "kind": "compaction", "tokensBefore": 120000 },
+    { "kind": "approval", "tool": "bash" },
+    { "kind": "delivery", "headline": "The build is clean" }
+  ],
+  "Busy": [
+    "thinking",
+    "writing"
+  ],
+  "Topic": [
+    { "kind": "said", "text": "clean the build" },
+    { "kind": "review", "task": "t1", "name": "Clean the build", "again": true },
+    { "kind": "reviewBatch", "tasks": ["t1", "t2"], "goal": "g-1" },
+    { "kind": "material", "note": "inbox/2026-11-30-build-log.md" },
+    { "kind": "schedule", "text": "Check the backups" },
+    { "kind": "globalReview", "why": "quiet" }
+  ],
+  "ActivityWhat": [
+    { "kind": "task", "goal": "Clean the build" },
+    { "kind": "alert", "level": "warning" },
+    { "kind": "approvalAsked", "tool": "bash" },
+    { "kind": "approvalAnswered", "approved": true },
+    { "kind": "stoppedOnBoard" },
+    { "kind": "steeredOnBoard" },
+    { "kind": "answeredOnBoard", "approved": false },
+    { "kind": "reflected" },
+    { "kind": "fired", "schedule": "s-1" }
+  ],
+  "AlertLevel": [
+    "notice",
+    "warning",
+    "error",
+    "other"
+  ],
+  "NoteWhat": [
+    { "kind": "stoppedOnBoard" },
+    { "kind": "steered", "from": "board" },
+    { "kind": "followUp", "from": "telegram" },
+    { "kind": "memoriesAttached" },
+    { "kind": "alert", "level": "error" },
+    { "kind": "approvalAsked", "tool": "bash" },
+    { "kind": "approvalAnswered", "approved": false },
+    { "kind": "retry", "attempt": 1, "maxAttempts": 3, "delayMs": 2000 },
+    { "kind": "cameThrough", "attempts": 2 },
+    { "kind": "gaveUp", "attempts": 3 },
+    { "kind": "compacted", "tokensBefore": 120000 },
+    { "kind": "modelChanged" },
+    { "kind": "resumed", "attempt": 2 },
+    { "kind": "recovered" }
+  ],
+  "Outcome": [
+    { "code": "done" },
+    { "code": "approved" },
+    { "code": "denied" },
+    { "code": "stopping" },
+    { "code": "interrupting" },
+    { "code": "steered" },
+    { "code": "cleared" },
+    { "code": "clearedUnsaved" },
+    { "code": "sent" },
+    { "code": "admitted", "name": "laptop", "execOnly": true },
+    { "code": "turnedAway", "name": "laptop" },
+    { "code": "modelSaved", "slot": "chat", "model": "provider/model-a" },
+    { "code": "modelSaved", "slot": "lookup", "model": null },
+    { "code": "thinkingSaved", "slot": "principal", "level": "high" },
+    { "code": "runnerSaved", "agent": "agy" },
+    { "code": "runnerSaved", "agent": null },
+    { "code": "fallbackSaved", "enabled": true },
+    { "code": "reviewSaved", "enabled": false },
+    { "code": "promptSaved" },
+    { "code": "promptReset" },
+    { "code": "notOwnPage" },
+    { "code": "staleCsrf" },
+    { "code": "tooLong" },
+    { "code": "notAnAction" },
+    { "code": "gone" },
+    { "code": "nothingRunning" },
+    { "code": "nothingToSteer" },
+    { "code": "emptyMessage" },
+    { "code": "hubStarting" },
+    { "code": "hubNotRunning" },
+    { "code": "hubStopping" },
+    { "code": "placeRefused" },
+    { "code": "attachmentsMissing" },
+    { "code": "attachmentsRefused" },
+    { "code": "failed" },
+    { "code": "notAModelSetting" },
+    { "code": "needsModel", "slot": "work" },
+    { "code": "unknownModel", "model": "nobody/nothing" },
+    { "code": "notAThinkingSetting" },
+    { "code": "unknownThinking", "level": "loud" },
+    { "code": "unknownRunner", "runner": "ghost" },
+    { "code": "runnerUnavailable", "problem": "off", "agent": "agy" },
+    { "code": "settingsUnreadable" },
+    { "code": "notSaved" },
+    { "code": "promptRefused" },
+    { "code": "joinFailed" },
+    { "code": "tooLarge", "limit": 20971520 },
+    { "code": "incomplete" },
+    { "code": "emptyFile" },
+    { "code": "fileRefused" },
+    { "code": "notKept" }
   ]
 }

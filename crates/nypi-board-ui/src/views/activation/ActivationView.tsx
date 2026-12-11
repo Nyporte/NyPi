@@ -9,7 +9,7 @@ import type { ActivationDetail } from "@/api/types";
 import { cost, duration, plural, stamp, tokens } from "@/lib/format";
 import { useBackLink } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
-import { ACTIVATION_KIND, PRIORITY } from "@/lib/words";
+import { ACTIVATION_KIND, PRIORITY, topicWords } from "@/lib/words";
 import { useBoard } from "@/store";
 import { ActivationSteps } from "@/components/detail/ActivationSteps";
 import { BriefingPack } from "@/components/detail/Briefing";
@@ -54,7 +54,7 @@ function ActivationPage({ id }: { id: string }) {
           <StatusTag status={r.state} />
           <span className="font-mono">{r.id}</span>
         </div>
-        <h1 className="h-page mt-3">{r.topic}</h1>
+        <h1 className="h-page mt-3">{topicWords(r.topic)}</h1>
         <div className="num mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-3">
           <span>{stamp(r.created)}</span>
           {took != null && <span>{duration(took)}</span>}

@@ -1,12 +1,14 @@
-// The page's words for the wire's facts (decision D148). `tsc` already fails a table that misses a
-// member of its union; this runs the board's own fixture through the tables, so every fact the wire
-// can carry reads as words and none is shown as its tag.
+// The page's words for the wire's facts (decisions D148, D158). `tsc` already fails a table or a
+// switch that misses a member of its union; this runs the board's own fixture through them, so
+// every fact the wire can carry reads as words and none is shown as its tag or as English.
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { ScheduleTrigger, Step } from "@/api/types";
+import type { ActivityWhat, NoteWhat, Outcome, ScheduleTrigger, SpanLabel, Step, Topic } from "@/api/types";
 import {
   ACTIVATION_KIND,
   ACTIVITY_KIND,
+  ALERT_LEVEL,
+  BUSY,
   APPLIES_FROM,
   APPROVAL_DECISION,
   BRIEFING_KIND,
@@ -25,7 +27,14 @@ import {
   TRACE_BEGUN,
   TRACE_ORIGIN,
   TURN_TITLE,
+  activityWords,
   everyWords,
+  noteWords,
+  outcomeWords,
+  provenanceTitle,
+  provenanceWords,
+  spanWords,
+  topicWords,
   sameAs,
   stepWords,
   triggerWords,
@@ -64,6 +73,8 @@ describe("the words for the wire's tags", () => {
     worded(golden.AppliesFrom, APPLIES_FROM);
     worded(golden.ReviewWhy, REVIEW_WHY);
     worded(golden.ReviewOutcome, REVIEW_OUTCOME);
+    worded(golden.AlertLevel, ALERT_LEVEL);
+    worded(golden.Busy, BUSY);
     for (const slot of golden.ModelSlot) {
       expect(SLOT[slot].title, slot).toMatch(/\S/);
       expect(SLOT[slot].about, slot).toMatch(/。$/);
@@ -179,5 +190,154 @@ describe("a schedule's trigger in words", () => {
     // Where the reader is, whatever the zone the test runs in.
     expect(say({ kind: "at", at: new Date(2026, 11, 1, 9, 0).toISOString() }).title).toBe("12月1日 周二 09:00");
     expect(say({ kind: "at", at: "next tuesday" }).title).toBe("next tuesday");
+  });
+});
+
+/** Each example of a fixture list says something, in the page's language: not its tag, and none of
+ * the English sentences the board used to send (decision D158). Names, ids, and what somebody wrote
+ * come as they are, so the test takes those out of the words before it looks. */
+function said<T extends { kind: string } | { code: string }>(list: readonly T[], words: (value: T) => string, kept: (value: T) => string[] = () => []) {
+  expect(list.length).toBeGreaterThan(0);
+  const all = new Set<string>();
+  for (const value of list) {
+    const tag = "kind" in value ? value.kind : value.code;
+    const text = words(value);
+    all.add(text);
+    expect(text, tag).toMatch(/\S/);
+    expect(text, tag).not.toBe(tag);
+    let rest = text;
+    for (const free of kept(value)) rest = rest.replace(free, "");
+    expect(rest, tag).not.toMatch(/\b(the|is|was|not|and|try|again|sent|saved|could|from|run(s|ning)?)\b/i);
+  }
+  // No two different facts read alike.
+  expect(all.size, "distinct words").toBe(new Set(list.map((value) => JSON.stringify(value))).size);
+}
+
+describe("what a span, an activation, and an event are, in words", () => {
+  const topicKept = (topic: Topic): string[] => {
+    switch (topic.kind) {
+      case "said":
+        return [topic.text];
+      case "review":
+        return [topic.name, topic.task];
+      case "reviewBatch":
+        return [...topic.tasks, topic.goal ?? ""];
+      case "material":
+        return [topic.note];
+      case "schedule":
+        return [topic.text];
+      case "globalReview":
+        return [];
+    }
+  };
+
+  it("says every topic the fixture holds", () => {
+    const topics: Topic[] = golden.Topic;
+    said(topics, topicWords, topicKept);
+    expect(topics.map(topicWords)).toEqual([
+      "clean the build",
+      "再次审核任务 t1：Clean the build",
+      "审核目标 g-1 的 2 个任务：t1、t2",
+      "归档外部材料：inbox/2026-11-30-build-log.md",
+      "定时任务：Check the backups",
+      "全局履职复盘（没有任务运行时）",
+    ]);
+  });
+
+  it("says every span label the fixture holds", () => {
+    const labels: SpanLabel[] = golden.SpanLabel;
+    said(labels, spanWords, (label) => {
+      switch (label.kind) {
+        case "said":
+          return [label.text];
+        case "activation":
+          return topicKept(label.topic);
+        case "tool":
+          return [label.name, label.summary];
+        case "delivery":
+          return [label.headline];
+        default:
+          return [];
+      }
+    });
+    expect(labels.map(spanWords)).toEqual([
+      "clean the build",
+      "Chat 查询",
+      "P1 审核任务 t1：Clean the build",
+      "Briefing Pack · 4 项",
+      "第 2 次模型调用 → start_task",
+      "bash：cargo build",
+      "审核：退回 t1",
+      "与其他任务一起审核（a-9）",
+      "Evidence Manifest：有改动未经检查",
+      "重试 2/3 · 4 秒后",
+      "重试 3 次后放弃",
+      "压缩 Context · 约 120k token",
+      "审批：bash",
+      "直接交付：The build is clean",
+    ]);
+  });
+
+  it("says a turn under way and a model at work", () => {
+    expect(spanWords({ kind: "turn", origin: "userSay", live: true })).toBe("对话轮次（进行中）");
+    expect(spanWords({ kind: "model", call: null, tools: [], now: "thinking" })).toBe("模型调用 · 思考中");
+    expect(spanWords({ kind: "review", sentBack: [] })).toBe("审核：通过");
+  });
+
+  it("says every event row and every note the fixture holds", () => {
+    const rows: ActivityWhat[] = golden.ActivityWhat;
+    said(rows, activityWords, (what) => (what.kind === "task" ? [what.goal] : []));
+    const notes: NoteWhat[] = golden.NoteWhat;
+    said(notes, noteWords);
+    expect(noteWords({ kind: "retry", attempt: 2, maxAttempts: 3, delayMs: 1500 })).toBe("重试 2/3 · 1.5 秒后");
+    expect(noteWords({ kind: "retry", attempt: 1, maxAttempts: 3, delayMs: 120_000 })).toBe("重试 1/3 · 2 分钟后");
+  });
+
+  it("says who wrote a memory, and keeps the session for the tooltip", () => {
+    const source = { by: "lucia", task: "t-1", session: "0f3c9a2e-77" };
+    expect(provenanceWords(source)).toBe("来自 lucia · 任务 t-1");
+    expect(provenanceTitle(source)).toBe("来自 lucia · 任务 t-1 · 会话 0f3c9a2e-77");
+    expect(provenanceWords({ by: "", task: null, session: null })).toBe("");
+  });
+});
+
+describe("what came of an action, in words", () => {
+  it("says every outcome the fixture holds", () => {
+    const outcomes: Outcome[] = golden.Outcome;
+    said(outcomes, outcomeWords, (outcome) => {
+      switch (outcome.code) {
+        case "admitted":
+        case "turnedAway":
+          return [outcome.name];
+        case "modelSaved":
+          return [outcome.model ?? ""];
+        case "runnerSaved":
+          return [outcome.agent ?? ""];
+        case "unknownModel":
+          return [outcome.model];
+        case "unknownThinking":
+          return [outcome.level];
+        case "unknownRunner":
+          return [outcome.runner];
+        case "runnerUnavailable":
+          return [outcome.agent, "tasks.acpAgents"];
+        case "reviewSaved":
+          return ["nypi review run"];
+        case "hubNotRunning":
+          return ["nypi hub up"];
+        default:
+          return [];
+      }
+    });
+  });
+
+  it("says the outcomes a person meets most as the app does", () => {
+    // NyPi.app's `Words.answer` says these the same (apps/macos/Words.swift).
+    expect(outcomeWords({ code: "approved" })).toBe("已允许");
+    expect(outcomeWords({ code: "denied" })).toBe("已拒绝");
+    expect(outcomeWords({ code: "gone" })).toBe("已不在等待：进程已继续或已结束");
+    expect(outcomeWords({ code: "admitted", name: "laptop", execOnly: true })).toBe("已接纳 laptop（仅执行任务）");
+    expect(outcomeWords({ code: "tooLarge", limit: 20 * 1024 * 1024 })).toBe("文件超过 20 MB");
+    expect(outcomeWords({ code: "modelSaved", slot: "work", model: null })).toBe("Worker 改用默认模型");
   });
 });

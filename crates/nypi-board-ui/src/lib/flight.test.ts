@@ -12,7 +12,6 @@ const live = (over: Partial<PlaneLive> = {}): PlaneLive => ({
   id: "p1",
   step: { kind: "thinking", since: BEGAN },
   tail: "",
-  origin: "",
   model: "",
   startedAt: "",
   thinking: "",

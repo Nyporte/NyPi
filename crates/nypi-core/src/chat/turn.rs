@@ -63,8 +63,6 @@ pub(super) enum Conveyed {
 /// How a turn's events reach the user.
 #[derive(Clone)]
 pub(super) struct Shown {
-    /// Who or what the turn answers, for the board.
-    origin: String,
     /// What the turn is about, for the board's flight (decision D127): its kind, the turn's id
     /// (minted before it began, so its record carries the same), the activation, and the trace.
     kind: crate::flight::FlightOrigin,
@@ -80,16 +78,8 @@ pub(super) struct Shown {
 
 impl Shown {
     /// A turn with an id of its own, shown as it happens.
-    fn new(origin: impl Into<String>, kind: crate::flight::FlightOrigin) -> Shown {
-        Shown {
-            origin: origin.into(),
-            kind,
-            turn_id: new_turn_id(),
-            activation: None,
-            trace: None,
-            gate: None,
-            first_text: Arc::default(),
-        }
+    fn new(kind: crate::flight::FlightOrigin) -> Shown {
+        Shown { kind, turn_id: new_turn_id(), activation: None, trace: None, gate: None, first_text: Arc::default() }
     }
 
     /// The same turn as part of `activation`'s work and of the trace `trace`.
@@ -102,7 +92,6 @@ impl Shown {
     /// The board's flight for this turn, with the pulse that caused it as its id.
     fn flight(&self, cause: &PulseId, model: &str) -> crate::flight::FlightMeta {
         let mut meta = crate::flight::FlightMeta::new(crate::flight::Plane::Chat, cause.0.clone());
-        meta.origin = self.origin.clone();
         meta.origin_kind = self.kind;
         meta.model = model.to_string();
         meta.turn_id = Some(self.turn_id.clone());
@@ -452,7 +441,7 @@ impl Module {
         let shown = Shown {
             turn_id: trace.to_string(),
             trace: Some(trace.to_string()),
-            ..Shown::new("the user", crate::flight::FlightOrigin::UserSay)
+            ..Shown::new(crate::flight::FlightOrigin::UserSay)
         };
         let (mut added, seen) = self.run_turn(agent, prompts, scope, &pulse, &shown).await;
         // An image is seen in its own turn only: its bytes go from the history now, the line
@@ -664,12 +653,9 @@ impl Module {
             "chat-lookup-opening",
             &[("conversation", conversation.as_str()), ("status", &status), ("opening", request.opening.trim())],
         );
-        let shown = Shown::new(
-            format!("a lookup for the user: {}", clip(&request.user_text, 80)),
-            crate::flight::FlightOrigin::ChatLookup,
-        )
-        // A lookup is of the trace its turn began.
-        .of(None, Some(request.parent_turn_id.clone()));
+        let shown = Shown::new(crate::flight::FlightOrigin::ChatLookup)
+            // A lookup is of the trace its turn began.
+            .of(None, Some(request.parent_turn_id.clone()));
         let scope = nypi_agent::RunScope { cancel, focus: request.focus.clone() };
         // The lookup is shown what the user attached as well (decision D141).
         let mut opening = Message::user_text(opening);
@@ -789,14 +775,8 @@ impl Module {
         let before = agent.messages.clone();
         let mut note = stimulus_message(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus);
         attach_status(&mut note, self.runtime_status());
-        let shown = Shown {
-            gate: Some(Arc::default()),
-            ..Shown::new(
-                format!("the Principal: {}", stimulus.headline),
-                crate::flight::FlightOrigin::PrincipalStimulus,
-            )
-        }
-        .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
+        let shown = Shown { gate: Some(Arc::default()), ..Shown::new(crate::flight::FlightOrigin::PrincipalStimulus) }
+            .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
         let scope = nypi_agent::RunScope { cancel, focus: None };
         let (mut added, seen) = self.run_turn(agent, vec![note.clone()], scope, &cause, &shown).await;
         // A marker means nothing here: what the Principal sent is the Principal's already.

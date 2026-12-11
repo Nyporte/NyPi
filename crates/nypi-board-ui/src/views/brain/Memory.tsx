@@ -6,6 +6,7 @@ import clsx from "clsx";
 import { useEffect, useState } from "react";
 import type { MemoryList } from "@/api/types";
 import { ago, plural } from "@/lib/format";
+import { provenanceTitle, provenanceWords } from "@/lib/words";
 import { useApi } from "@/lib/useApi";
 import { Button, Empty, ErrorNote, Skeleton, Spinner } from "@/components/ui";
 
@@ -97,9 +98,9 @@ export function Memory() {
                     <span className="flex-1" />
                     <span title={m.lastRecalled ? `上次召回：${ago(m.lastRecalled)}` : "从未召回"}>召回 {m.recalls} 次</span>
                   </div>
-                  {m.source && (
-                    <p className="mt-1 truncate text-2xs text-ink-3" title={m.source}>
-                      {m.source.replace(/,?\s*session\s+[0-9a-f-]{8,}.*$/i, "")}
+                  {provenanceWords(m.source) && (
+                    <p className="mt-1 truncate text-2xs text-ink-3" title={provenanceTitle(m.source)}>
+                      {provenanceWords(m.source)}
                     </p>
                   )}
                 </div>

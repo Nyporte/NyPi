@@ -52,7 +52,8 @@ pub enum Step {
     Note {
         at: String,
         tone: Tone,
-        title: String,
+        what: Noted,
+        /// What was said with it, as it was said: an error, a message, a reason.
         detail: String,
     },
     /// The observer's steer.
@@ -67,6 +68,50 @@ pub enum Step {
         text: String,
         answer: String,
     },
+}
+
+/// What a note of the harness's is of, in its parts (decision D158): the board words it, and it
+/// holds no sentence of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Noted {
+    StoppedOnBoard,
+    /// A message steered the run; `from` is the channel or module it came by.
+    Steered {
+        from: String,
+    },
+    FollowUp {
+        from: String,
+    },
+    MemoriesAttached,
+    /// An alert, at its level as the record says it, lowercased.
+    Alert {
+        level: String,
+    },
+    ApprovalAsked {
+        tool: String,
+    },
+    ApprovalAnswered {
+        approved: bool,
+    },
+    Retry {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+    },
+    CameThrough {
+        attempts: u32,
+    },
+    GaveUp {
+        attempts: u32,
+    },
+    Compacted {
+        tokens_before: u64,
+    },
+    ModelChanged,
+    Resumed {
+        attempt: u32,
+    },
+    Recovered,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -214,8 +259,8 @@ impl Teller {
         self.story.steps.push(step);
     }
 
-    fn note(&mut self, at: &str, tone: Tone, title: impl Into<String>, detail: impl Into<String>) {
-        self.push(Step::Note { at: at.into(), tone, title: title.into(), detail: detail.into() });
+    fn note(&mut self, at: &str, tone: Tone, what: Noted, detail: impl Into<String>) {
+        self.push(Step::Note { at: at.into(), tone, what, detail: detail.into() });
     }
 
     /// The observer's steer, as it told the working agent (decisions D78, D129), when it said one.
@@ -252,7 +297,7 @@ impl Teller {
             "harness" => self.harness(at, payload),
             "alert" => self.alert(at, payload),
             "board" if payload["stop"] == true => {
-                self.note(at, Tone::Warning, "You stopped the run from the board", "");
+                self.note(at, Tone::Warning, Noted::StoppedOnBoard, "");
             }
             _ => {}
         }
@@ -264,10 +309,10 @@ impl Teller {
         let text = inner["text"].as_str().unwrap_or_default();
         match inner["kind"].as_str().unwrap_or_default() {
             "userMessage" | "delegated" if inner["delivery"] == "steer" => {
-                self.note(at, Tone::Plain, format!("Steered from {from}"), text);
+                self.note(at, Tone::Plain, Noted::Steered { from: from.into() }, text);
             }
             "userMessage" | "delegated" if inner["delivery"] == "followUp" => {
-                self.note(at, Tone::Plain, format!("Follow-up from {from}"), text);
+                self.note(at, Tone::Plain, Noted::FollowUp { from: from.into() }, text);
             }
             "userMessage" | "delegated" => {
                 self.push(Step::Prompt { at: at.into(), text: text.into(), from: from.into() });
@@ -289,7 +334,7 @@ impl Teller {
             // Older logs: the observer's steer as a pulse of its own (before decision D129).
             "thought" => self.steer(at, inner["thought"]["say"].as_str()),
             "memoryValve" if inner["decision"]["attached"].as_array().is_some_and(|all| !all.is_empty()) => {
-                self.note(at, Tone::Plain, "Memories attached", compact(&inner["decision"]));
+                self.note(at, Tone::Plain, Noted::MemoriesAttached, compact(&inner["decision"]));
             }
             _ => {}
         }
@@ -299,7 +344,7 @@ impl Teller {
         let (Some(level), Some(message)) = (alert["level"].as_str(), alert["message"].as_str()) else { return };
         let level = level.to_lowercase();
         let tone = if level == "error" { Tone::Bad } else { Tone::Warning };
-        self.note(at, tone, format!("{} alert", capitalized(&level)), message);
+        self.note(at, tone, Noted::Alert { level }, message);
     }
 
     fn said(&mut self, at: &str, message: &Value) {
@@ -353,18 +398,19 @@ impl Teller {
     /// An approval asked or answered: after the call it is about when that is known, else once it
     /// is.
     fn approval(&mut self, at: &str, payload: &Value) {
-        let (about, tone, title, detail) = if let Some(request) = payload.get("request") {
+        let (about, tone, what, detail) = if let Some(request) = payload.get("request") {
             let said = |key: &str| request[key].as_str().unwrap_or_default();
-            let title = format!("Asked you to approve {}", said("tool"));
-            (request, Tone::Warning, title, format!("{} — {}", said("summary"), said("reason")))
+            let what = Noted::ApprovalAsked { tool: said("tool").into() };
+            (request, Tone::Warning, what, format!("{} — {}", said("summary"), said("reason")))
         } else if let Some(decision) = payload.get("decision") {
-            let (tone, title) =
-                if decision["approved"] == true { (Tone::Good, "Approved") } else { (Tone::Bad, "Denied") };
-            (decision, tone, title.to_string(), decision["note"].as_str().unwrap_or_default().to_string())
+            let approved = decision["approved"] == true;
+            let tone = if approved { Tone::Good } else { Tone::Bad };
+            let note = decision["note"].as_str().unwrap_or_default().to_string();
+            (decision, tone, Noted::ApprovalAnswered { approved }, note)
         } else {
             return;
         };
-        let step = Step::Note { at: at.into(), tone, title, detail };
+        let step = Step::Note { at: at.into(), tone, what, detail };
         let call = about["callId"].as_str().unwrap_or_default();
         if call.is_empty() || self.calls.contains_key(call) {
             self.push(step);
@@ -389,36 +435,33 @@ impl Teller {
 
     fn harness(&mut self, at: &str, payload: &Value) {
         if let Some(retry) = payload.get("retry") {
-            let attempt = &retry["attempt"];
+            let count = |key: &str| retry[key].as_u64().unwrap_or_default() as u32;
+            let attempt = count("attempt");
             let error = retry["errorMessage"].as_str().or(retry["finalError"].as_str()).unwrap_or_default();
             match retry["type"].as_str().unwrap_or_default() {
                 "auto_retry_start" | "summarization_retry_scheduled" => {
-                    let wait = retry["delayMs"].as_f64().unwrap_or_default() / 1000.0;
-                    let title = format!("Retry {attempt}/{} in {wait:.0} s", retry["maxAttempts"]);
-                    self.note(at, Tone::Warning, title, error);
+                    let delay_ms = retry["delayMs"].as_f64().unwrap_or_default().max(0.0) as u64;
+                    let what = Noted::Retry { attempt, max_attempts: count("maxAttempts"), delay_ms };
+                    self.note(at, Tone::Warning, what, error);
                 }
                 "auto_retry_end" if retry["success"] == true => {
-                    self.note(at, Tone::Good, format!("Came through after {attempt} retries"), "");
+                    self.note(at, Tone::Good, Noted::CameThrough { attempts: attempt }, "");
                 }
-                "auto_retry_end" => self.note(at, Tone::Bad, format!("Gave up after {attempt} retries"), error),
+                "auto_retry_end" => self.note(at, Tone::Bad, Noted::GaveUp { attempts: attempt }, error),
                 _ => {}
             }
         } else if let Some(compaction) = payload.get("compaction") {
-            let title = format!("Compacted about {} tokens", compaction["tokensBefore"]);
-            self.note(at, Tone::Plain, title, compaction["reason"].as_str().unwrap_or_default());
+            let what = Noted::Compacted { tokens_before: compaction["tokensBefore"].as_u64().unwrap_or_default() };
+            self.note(at, Tone::Plain, what, compaction["reason"].as_str().unwrap_or_default());
         } else if let Some(model) = payload["modelChange"].as_str() {
-            self.note(at, Tone::Plain, "Model changed", model);
+            self.note(at, Tone::Plain, Noted::ModelChanged, model);
         } else if payload.get("taskResumed").is_some() {
-            self.note(at, Tone::Warning, format!("Resumed (attempt {})", payload["attempt"]), "");
+            let attempt = payload["attempt"].as_u64().unwrap_or_default() as u32;
+            self.note(at, Tone::Warning, Noted::Resumed { attempt }, "");
         } else if let Some(recovery) = payload.get("contextRecovery") {
-            self.note(at, Tone::Warning, "Recovered from a full context", compact(recovery));
+            self.note(at, Tone::Warning, Noted::Recovered, compact(recovery));
         }
     }
-}
-
-pub fn capitalized(text: &str) -> String {
-    let mut letters = text.chars();
-    letters.next().map(|c| c.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 /// A value in a line.

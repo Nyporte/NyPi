@@ -15,7 +15,10 @@ export function Toasts() {
             role={t.ok ? "status" : "alert"}
           >
             {t.ok ? <CircleCheck className="mt-px h-4 w-4 shrink-0 text-ok" /> : <CircleAlert className="mt-px h-4 w-4 shrink-0 text-err" />}
-            <span className="flex-1 text-ink">{t.text}</span>
+            <span className="min-w-0 flex-1 text-ink">
+              {t.text}
+              {t.detail && <span className="mt-1 block break-words font-mono text-2xs text-ink-3">{t.detail}</span>}
+            </span>
             <button type="button" className="rounded-sm p-0.5 text-ink-3 hover:bg-ink/[0.05] hover:text-ink" onClick={() => drop(t.id)} aria-label="关闭">
               <X className="h-3.5 w-3.5" />
             </button>

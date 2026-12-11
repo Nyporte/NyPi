@@ -134,8 +134,34 @@ export const golden = {
   ] satisfies wire.Action[],
   ActionResult: [
     {
-      "message": "Cleared.",
-      "ok": true
+      "detail": "",
+      "ok": true,
+      "outcome": {
+        "code": "cleared"
+      }
+    },
+    {
+      "detail": "",
+      "ok": true,
+      "outcome": {
+        "code": "admitted",
+        "execOnly": false,
+        "name": "laptop"
+      }
+    },
+    {
+      "detail": "",
+      "ok": false,
+      "outcome": {
+        "code": "gone"
+      }
+    },
+    {
+      "detail": "no join request has that code",
+      "ok": false,
+      "outcome": {
+        "code": "joinFailed"
+      }
     }
   ] satisfies wire.ActionResult[],
   ActivationKind: [
@@ -228,7 +254,10 @@ export const golden = {
       "activation": "a-9",
       "at": "2026-11-30T09:00:07Z",
       "kind": "joined",
-      "topic": "and the tests too"
+      "topic": {
+        "kind": "said",
+        "text": "and the tests too"
+      }
     },
     {
       "at": "2026-11-30T09:00:08Z",
@@ -246,6 +275,47 @@ export const golden = {
     "reflection",
     "board"
   ] satisfies wire.ActivityKind[],
+  ActivityWhat: [
+    {
+      "goal": "Clean the build",
+      "kind": "task"
+    },
+    {
+      "kind": "alert",
+      "level": "warning"
+    },
+    {
+      "kind": "approvalAsked",
+      "tool": "bash"
+    },
+    {
+      "approved": true,
+      "kind": "approvalAnswered"
+    },
+    {
+      "kind": "stoppedOnBoard"
+    },
+    {
+      "kind": "steeredOnBoard"
+    },
+    {
+      "approved": false,
+      "kind": "answeredOnBoard"
+    },
+    {
+      "kind": "reflected"
+    },
+    {
+      "kind": "fired",
+      "schedule": "s-1"
+    }
+  ] satisfies wire.ActivityWhat[],
+  AlertLevel: [
+    "notice",
+    "warning",
+    "error",
+    "other"
+  ] satisfies wire.AlertLevel[],
   AppliesFrom: [
     "turn",
     "lookup",
@@ -276,6 +346,10 @@ export const golden = {
     "digest",
     "other"
   ] satisfies wire.BriefingKind[],
+  Busy: [
+    "thinking",
+    "writing"
+  ] satisfies wire.Busy[],
   ChatTurn: [
     {
       "at": "2026-11-30T09:00:00Z",
@@ -663,7 +737,10 @@ export const golden = {
           "summary": "",
           "tasks": [],
           "tokens": 0,
-          "topic": "clean the build"
+          "topic": {
+            "kind": "said",
+            "text": "clean the build"
+          }
         },
         "started": "2026-11-30T09:00:00Z",
         "steps": [
@@ -692,7 +769,6 @@ export const golden = {
         "brief": false,
         "id": "c-1",
         "model": "provider/model-a",
-        "origin": "clean the build",
         "originKind": "userSay",
         "plane": "chat",
         "seq": 3,
@@ -716,7 +792,6 @@ export const golden = {
         "brief": false,
         "id": "c-2",
         "model": "provider/model-a",
-        "origin": "a lookup for the user: clean the build",
         "originKind": "chatLookup",
         "plane": "chat",
         "seq": 3,
@@ -741,7 +816,6 @@ export const golden = {
         "brief": false,
         "id": "c-3",
         "model": "provider/model-a",
-        "origin": "the Principal: build cleaned",
         "originKind": "principalStimulus",
         "plane": "chat",
         "seq": 3,
@@ -766,7 +840,6 @@ export const golden = {
         "brief": false,
         "id": "a-7",
         "model": "provider/model-a",
-        "origin": "clean the build",
         "originKind": "activation",
         "plane": "principal",
         "seq": 3,
@@ -792,7 +865,6 @@ export const golden = {
         "brief": false,
         "id": "r3",
         "model": "provider/model-a",
-        "origin": "Clean the build",
         "originKind": "task",
         "plane": "worker",
         "seq": 3,
@@ -818,7 +890,6 @@ export const golden = {
         "brief": true,
         "id": "a-8",
         "model": "provider/model-a",
-        "origin": "",
         "originKind": "other",
         "plane": "principal",
         "seq": 0,
@@ -894,7 +965,10 @@ export const golden = {
           "startedAt": "2026-11-30T09:00:00Z",
           "status": "ok",
           "tasksCount": 1,
-          "title": "clean the build",
+          "title": {
+            "kind": "said",
+            "text": "clean the build"
+          },
           "totalCost": 0.0123,
           "turnIds": [
             "turn-1",
@@ -921,6 +995,62 @@ export const golden = {
     "observer",
     "guardian"
   ] satisfies wire.ModelSlot[],
+  NoteWhat: [
+    {
+      "kind": "stoppedOnBoard"
+    },
+    {
+      "from": "board",
+      "kind": "steered"
+    },
+    {
+      "from": "telegram",
+      "kind": "followUp"
+    },
+    {
+      "kind": "memoriesAttached"
+    },
+    {
+      "kind": "alert",
+      "level": "error"
+    },
+    {
+      "kind": "approvalAsked",
+      "tool": "bash"
+    },
+    {
+      "approved": false,
+      "kind": "approvalAnswered"
+    },
+    {
+      "attempt": 1,
+      "delayMs": 2000,
+      "kind": "retry",
+      "maxAttempts": 3
+    },
+    {
+      "attempts": 2,
+      "kind": "cameThrough"
+    },
+    {
+      "attempts": 3,
+      "kind": "gaveUp"
+    },
+    {
+      "kind": "compacted",
+      "tokensBefore": 120000
+    },
+    {
+      "kind": "modelChanged"
+    },
+    {
+      "attempt": 2,
+      "kind": "resumed"
+    },
+    {
+      "kind": "recovered"
+    }
+  ] satisfies wire.NoteWhat[],
   Now: [
     {
       "campaigns": [
@@ -1064,7 +1194,10 @@ export const golden = {
             "kind": "userSignal",
             "priority": "P0 User",
             "steps": 2,
-            "topic": "clean the build"
+            "topic": {
+              "kind": "said",
+              "text": "clean the build"
+            }
           },
           "costToday": 0.12,
           "decisionsToday": 3,
@@ -1072,7 +1205,6 @@ export const golden = {
             "brief": false,
             "id": "a-7",
             "model": "",
-            "origin": "",
             "originKind": "other",
             "plane": "principal",
             "seq": 0,
@@ -1154,6 +1286,181 @@ export const golden = {
     "seen",
     "failed"
   ] satisfies wire.OutboxStatus[],
+  Outcome: [
+    {
+      "code": "done"
+    },
+    {
+      "code": "approved"
+    },
+    {
+      "code": "denied"
+    },
+    {
+      "code": "stopping"
+    },
+    {
+      "code": "interrupting"
+    },
+    {
+      "code": "steered"
+    },
+    {
+      "code": "cleared"
+    },
+    {
+      "code": "clearedUnsaved"
+    },
+    {
+      "code": "sent"
+    },
+    {
+      "code": "admitted",
+      "execOnly": true,
+      "name": "laptop"
+    },
+    {
+      "code": "turnedAway",
+      "name": "laptop"
+    },
+    {
+      "code": "modelSaved",
+      "model": "provider/model-a",
+      "slot": "chat"
+    },
+    {
+      "code": "modelSaved",
+      "model": null,
+      "slot": "lookup"
+    },
+    {
+      "code": "thinkingSaved",
+      "level": "high",
+      "slot": "principal"
+    },
+    {
+      "agent": "agy",
+      "code": "runnerSaved"
+    },
+    {
+      "agent": null,
+      "code": "runnerSaved"
+    },
+    {
+      "code": "fallbackSaved",
+      "enabled": true
+    },
+    {
+      "code": "reviewSaved",
+      "enabled": false
+    },
+    {
+      "code": "promptSaved"
+    },
+    {
+      "code": "promptReset"
+    },
+    {
+      "code": "notOwnPage"
+    },
+    {
+      "code": "staleCsrf"
+    },
+    {
+      "code": "tooLong"
+    },
+    {
+      "code": "notAnAction"
+    },
+    {
+      "code": "gone"
+    },
+    {
+      "code": "nothingRunning"
+    },
+    {
+      "code": "nothingToSteer"
+    },
+    {
+      "code": "emptyMessage"
+    },
+    {
+      "code": "hubStarting"
+    },
+    {
+      "code": "hubNotRunning"
+    },
+    {
+      "code": "hubStopping"
+    },
+    {
+      "code": "placeRefused"
+    },
+    {
+      "code": "attachmentsMissing"
+    },
+    {
+      "code": "attachmentsRefused"
+    },
+    {
+      "code": "failed"
+    },
+    {
+      "code": "notAModelSetting"
+    },
+    {
+      "code": "needsModel",
+      "slot": "work"
+    },
+    {
+      "code": "unknownModel",
+      "model": "nobody/nothing"
+    },
+    {
+      "code": "notAThinkingSetting"
+    },
+    {
+      "code": "unknownThinking",
+      "level": "loud"
+    },
+    {
+      "code": "unknownRunner",
+      "runner": "ghost"
+    },
+    {
+      "agent": "agy",
+      "code": "runnerUnavailable",
+      "problem": "off"
+    },
+    {
+      "code": "settingsUnreadable"
+    },
+    {
+      "code": "notSaved"
+    },
+    {
+      "code": "promptRefused"
+    },
+    {
+      "code": "joinFailed"
+    },
+    {
+      "code": "tooLarge",
+      "limit": 20971520
+    },
+    {
+      "code": "incomplete"
+    },
+    {
+      "code": "emptyFile"
+    },
+    {
+      "code": "fileRefused"
+    },
+    {
+      "code": "notKept"
+    }
+  ] satisfies wire.Outcome[],
   Plane: [
     "chat",
     "principal",
@@ -1356,6 +1663,80 @@ export const golden = {
     "approval",
     "model"
   ] satisfies wire.SpanKind[],
+  SpanLabel: [
+    {
+      "kind": "said",
+      "text": "clean the build"
+    },
+    {
+      "kind": "turn",
+      "live": false,
+      "origin": "chatLookup"
+    },
+    {
+      "kind": "activation",
+      "priority": "P1 Event",
+      "topic": {
+        "again": false,
+        "kind": "review",
+        "name": "Clean the build",
+        "task": "t1"
+      }
+    },
+    {
+      "items": 4,
+      "kind": "briefing"
+    },
+    {
+      "call": 2,
+      "kind": "model",
+      "now": null,
+      "tools": [
+        "start_task"
+      ]
+    },
+    {
+      "kind": "tool",
+      "name": "bash",
+      "summary": "cargo build"
+    },
+    {
+      "kind": "review",
+      "sentBack": [
+        "t1"
+      ]
+    },
+    {
+      "activation": "a-9",
+      "kind": "reviewedWith"
+    },
+    {
+      "kind": "evidence",
+      "unchecked": true
+    },
+    {
+      "attempt": 2,
+      "delayMs": 4000,
+      "kind": "retry",
+      "maxAttempts": 3
+    },
+    {
+      "attempts": 3,
+      "kind": "gaveUp"
+    },
+    {
+      "kind": "compaction",
+      "tokensBefore": 120000
+    },
+    {
+      "kind": "approval",
+      "tool": "bash"
+    },
+    {
+      "headline": "The build is clean",
+      "kind": "delivery"
+    }
+  ] satisfies wire.SpanLabel[],
   SpanPayload: [
     {
       "kind": "none"
@@ -1396,7 +1777,10 @@ export const golden = {
       "priority": "P0 User",
       "steps": [],
       "summary": "Started t1.",
-      "topic": "clean the build",
+      "topic": {
+        "kind": "said",
+        "text": "clean the build"
+      },
       "trigger": "{}",
       "triggerKind": "userSignal"
     },
@@ -1470,9 +1854,9 @@ export const golden = {
       "maxAttempts": 3
     },
     {
-      "detail": "kept the last 20 messages",
       "kind": "compaction",
-      "reason": "the context is full"
+      "reason": "the context is full",
+      "tokensBefore": 120000
     },
     {
       "decision": "denied",
@@ -1607,8 +1991,13 @@ export const golden = {
       "at": "2026-11-30T09:00:16Z",
       "detail": "The provider was overloaded.",
       "kind": "note",
-      "title": "Retried",
-      "tone": "warning"
+      "tone": "warning",
+      "what": {
+        "attempt": 2,
+        "delayMs": 4000,
+        "kind": "retry",
+        "maxAttempts": 3
+      }
     },
     {
       "at": "2026-11-30T09:00:17Z",
@@ -1649,6 +2038,38 @@ export const golden = {
     "ok",
     "failed"
   ] satisfies wire.ToolStatus[],
+  Topic: [
+    {
+      "kind": "said",
+      "text": "clean the build"
+    },
+    {
+      "again": true,
+      "kind": "review",
+      "name": "Clean the build",
+      "task": "t1"
+    },
+    {
+      "goal": "g-1",
+      "kind": "reviewBatch",
+      "tasks": [
+        "t1",
+        "t2"
+      ]
+    },
+    {
+      "kind": "material",
+      "note": "inbox/2026-11-30-build-log.md"
+    },
+    {
+      "kind": "schedule",
+      "text": "Check the backups"
+    },
+    {
+      "kind": "globalReview",
+      "why": "quiet"
+    }
+  ] satisfies wire.Topic[],
   TraceOrigin: [
     "user",
     "schedule",
@@ -1690,7 +2111,10 @@ export const golden = {
       "startedAt": "2026-11-30T09:00:00Z",
       "status": "ok",
       "tasksCount": 1,
-      "title": "clean the build",
+      "title": {
+        "kind": "said",
+        "text": "clean the build"
+      },
       "totalCost": 0.0123,
       "turnIds": [
         "turn-1",
@@ -1719,7 +2143,14 @@ export const golden = {
       "startedAt": "2026-11-30T09:05:00Z",
       "status": "running",
       "tasksCount": 0,
-      "title": "daily review",
+      "title": {
+        "kind": "activation",
+        "priority": "P2 Idle",
+        "topic": {
+          "kind": "globalReview",
+          "why": "periodic"
+        }
+      },
       "totalCost": 0.0,
       "turnIds": [],
       "uncheckedChange": false

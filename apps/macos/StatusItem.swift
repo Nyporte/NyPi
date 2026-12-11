@@ -42,7 +42,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
         self.summary = summary
         self.attention = attention
         item.button?.image = attention ? StatusItem.attentionImage : StatusItem.plainImage
-        item.button?.setAccessibilityLabel(attention ? "NyPi: something waits for you" : "NyPi")
+        item.button?.setAccessibilityLabel(attention ? Words.attentionLabel : "NyPi")
     }
 
     private static var plainImage: NSImage = {
@@ -83,17 +83,17 @@ final class StatusItem: NSObject, NSMenuDelegate {
             menu.addItem(entry)
         }
         menu.addItem(.separator())
-        add(menu, "Open NyPi", #selector(open), "o")
-        add(menu, "New Message", #selector(newMessage), "n")
-        let hotKey = add(menu, "Global Shortcut (\(HotKey.label))", #selector(toggleHotKey), "")
+        add(menu, Words.openNyPi, #selector(open), "o")
+        add(menu, Words.newMessage, #selector(newMessage), "n")
+        let hotKey = add(menu, Words.globalShortcut(HotKey.label), #selector(toggleHotKey), "")
         hotKey.state = actions?.hotKeyOn == true ? .on : .off
         menu.addItem(.separator())
-        add(menu, "Check for Updates…", #selector(checkForUpdates), "")
+        add(menu, Words.checkForUpdates, #selector(checkForUpdates), "")
         menu.addItem(.separator())
-        let close = add(menu, "Close Window", #selector(closeWindow), "w")
+        let close = add(menu, Words.closeWindow, #selector(closeWindow), "w")
         close.isEnabled = actions?.windowVisible == true
-        add(menu, "Quit Menu Bar", #selector(quit), "q")
-        add(menu, "Stop All NyPi Services…", #selector(stopServices), "")
+        add(menu, Words.quitMenuBar, #selector(quit), "q")
+        add(menu, Words.stopServices, #selector(stopServices), "")
     }
 
     @discardableResult

@@ -94,7 +94,6 @@ impl Flying {
             live: PlaneLive {
                 plane: wire_plane(meta.key.plane),
                 id: meta.key.id.clone(),
-                origin: scrubber.scrub(&meta.origin),
                 origin_kind: origin_kind(meta.origin_kind),
                 model: meta.model.clone(),
                 started_at: flight.started_at.clone(),
@@ -618,7 +617,6 @@ mod tests {
 
     fn began(plane: Plane, id: &str) -> Report {
         let mut meta = FlightMeta::new(plane, id);
-        meta.origin = "the user".into();
         meta.origin_kind = FlightOrigin::UserSay;
         meta.model = "fast".into();
         meta.turn_id = Some("turn-1".into());
@@ -664,10 +662,7 @@ mod tests {
             (live.origin_kind, live.turn_id.as_deref(), live.brief),
             (OriginKind::UserSay, Some("turn-1"), false)
         );
-        assert_eq!(
-            (live.origin.as_str(), live.model.as_str(), live.thinking.as_str()),
-            ("the user", "fast", "Look it up.")
-        );
+        assert_eq!((live.model.as_str(), live.thinking.as_str()), ("fast", "Look it up."));
         assert_eq!(live.text, "The key is [REDACTED:cred://api/main], rotate it.");
         assert_eq!((live.seq, live.tools.len(), live.tools[0].status), (4, 1, ToolStatus::Running));
         assert_eq!(live.tools[0].output_tail, "found [REDACTED:cred://api/main]");

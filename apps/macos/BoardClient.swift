@@ -1,8 +1,10 @@
 // NyPi.app's link to the local board (decision D103): the board's CSRF value (`/api/hello`), the
-// actions a notification's buttons send (`POST /api/action`, `BoardAction` in BoardWire.swift),
-// and the live stream (`/api/live?chat=1&passive=1`, server-sent events) that tells the app what
-// waits on the user. The app authenticates as the board's own page does after its link was
-// opened: with the `nypi_board` cookie, whose value is the token in `run/board.token`.
+// actions a notification's buttons send (`POST /api/action`), and the live stream
+// (`/api/live?chat=1&passive=1`, server-sent events) that tells the app what waits on the user.
+// This file only moves bytes: what they say, both ways, is read and written in BoardWire.swift
+// (decisions D123, D158), and the words the app shows for it are in Words.swift. The app
+// authenticates as the board's own page does after its link was opened: with the `nypi_board`
+// cookie, whose value is the token in `run/board.token`.
 //
 // The app's stream is passive: it follows the board from the menu bar, where nobody reads, so it
 // must not count as a viewer. A counted viewer tells the hub the user is watching, and the hub
@@ -62,26 +64,25 @@ final class BoardClient {
     private func hello(_ done: @escaping (String?) -> Void) {
         guard let request = request("/api/hello") else { return done(nil) }
         let started = start(request) { data, _, _ in
-            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-            done(body?["csrf"] as? String)
+            done(data.flatMap(helloCsrf))
         }
         if !started { done(nil) }
     }
 
-    /// Send `action`; `done` gets whether the board did it and what it said, on the main queue.
+    /// Send `action`; `done` gets whether the board did it and what came of it in the app's words
+    /// (`Words.answer`), on the main queue.
     func send(_ action: BoardAction, retried: Bool = false, done: @escaping (Bool, String) -> Void) {
         let finish = { (ok: Bool, message: String) in DispatchQueue.main.async { done(ok, message) } }
         guard let csrf = storedCsrf else {
             hello { value in
-                guard let value else { return finish(false, "The board did not answer.") }
+                guard let value else { return finish(false, Words.boardSilent) }
                 self.storedCsrf = value
                 self.send(action, retried: retried, done: done)
             }
             return
         }
-        guard var request = request("/api/action", method: "POST"),
-              let body = try? JSONSerialization.data(withJSONObject: action.json) else {
-            return finish(false, "The answer could not be sent.")
+        guard var request = request("/api/action", method: "POST"), let body = action.body else {
+            return finish(false, Words.answerNotSent)
         }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(csrf, forHTTPHeaderField: "x-board-csrf")
@@ -94,10 +95,12 @@ final class BoardClient {
                 self.send(action, retried: true, done: done)
                 return
             }
-            let result = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-            finish(result?["ok"] as? Bool ?? false, result?["message"] as? String ?? "The board answered \(status).")
+            guard let answer = data.flatMap({ ActionAnswer(data: $0) }) else {
+                return finish(false, Words.boardAnswered(status))
+            }
+            finish(answer.ok, Words.answer(answer))
         }
-        if !started { finish(false, "The board changed while the answer was sent; try again.") }
+        if !started { finish(false, Words.boardChanged) }
     }
 }
 
@@ -180,9 +183,7 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
                     lines.append(String(value))
                 }
             }
-            guard !lines.isEmpty,
-                  let json = try? JSONSerialization.jsonObject(with: Data(lines.joined(separator: "\n").utf8)),
-                  let object = json as? [String: Any] else { continue }
+            guard !lines.isEmpty, let object = liveEventObject(lines.joined(separator: "\n")) else { continue }
             let deliver = event
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.stopped else { return }

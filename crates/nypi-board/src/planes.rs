@@ -11,12 +11,12 @@ use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     ActivationCard, ActivationDetail, ActivationPriority, ActivationRow, ActivationStep, BriefingItemView,
     BriefingView, ChatCard, ChatToolCall, ChatTurn, ChatView, GoalCard, GoalGroup, GoalTerm, Planes, PrincipalCard,
-    SignalPill, StimulusView, TaskNode, TurnAttachment, VaultFolder, VaultNoteText, VaultView, read_tag,
+    SignalPill, StimulusView, TaskNode, Topic, TurnAttachment, VaultFolder, VaultNoteText, VaultView, read_tag,
 };
 use nypi_core::config::{Paths, Settings};
 use nypi_core::goals::{Goal, GoalsFile, Term};
 use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
-use nypi_core::principal::{self, ActivationEvent, DecisionJournal};
+use nypi_core::principal::{self, ActivationEvent, DecisionJournal, Trigger};
 use nypi_core::read_model::activations::{self, Act};
 use nypi_core::read_model::traces::Store;
 use nypi_core::read_model::{Inputs, ReadCache, economics};
@@ -69,12 +69,36 @@ pub(super) fn priority(priority: principal::Priority) -> ActivationPriority {
     }
 }
 
-fn card_of(view: &principal::ActivationView) -> ActivationCard {
+/// What an activation is about, on the wire (decision D158): from what woke it, in its parts. With
+/// no trigger read, the words its log kept.
+pub(super) fn topic_of(trigger: Option<&Trigger>, kept: &str) -> Topic {
+    let Some(trigger) = trigger else { return Topic::Said { text: kept.to_string() } };
+    match trigger {
+        Trigger::UserSignal { topic, .. } => Topic::Said { text: topic.clone() },
+        Trigger::TaskSettled(settled) => {
+            Topic::Review { task: settled.task.clone(), name: settled.brief.name(), again: settled.review_attempts > 0 }
+        }
+        Trigger::TaskSettledBatch { tasks } => Topic::ReviewBatch {
+            tasks: tasks.iter().map(|settled| settled.task.clone()).collect(),
+            goal: tasks.first().and_then(|first| first.brief.goal.clone()),
+        },
+        Trigger::Inbound { note, .. } => Topic::Material { note: note.clone() },
+        Trigger::SchedulePrompt { text, .. } => Topic::Schedule { text: nypi_core::ledger::short_title(text) },
+        Trigger::Idle { why, .. } => {
+            Topic::GlobalReview { why: super::brain::why(nypi_core::review_log::Why::of_word(why)) }
+        }
+    }
+}
+
+/// An activation of the Principal's status, with what it is about read from its story (the read
+/// model keeps each story once for every reader).
+fn card_of(reads: &ReadCache, paths: &Paths, view: &principal::ActivationView) -> ActivationCard {
+    let act = activations::act(reads, paths, &view.id);
     ActivationCard {
         id: view.id.clone(),
         priority: priority(view.priority),
         kind: read_tag(&view.kind),
-        topic: view.topic.clone(),
+        topic: topic_of(act.as_ref().and_then(|act| act.trigger.as_ref()), &view.topic),
         steps: view.steps as u32,
         created: view.created.clone(),
     }
@@ -94,9 +118,9 @@ pub(super) fn principal_card(
     let spends = economics::principal_spends(reads, paths, start.timestamp_millis(), now.timestamp_millis() + 1);
     PrincipalCard {
         model: super::settings::principal_model(settings),
-        active: status.active.as_ref().map(card_of),
-        suspended: status.suspended.iter().map(card_of).collect(),
-        queued: status.queued.iter().map(card_of).collect(),
+        active: status.active.as_ref().map(|view| card_of(reads, paths, view)),
+        suspended: status.suspended.iter().map(|view| card_of(reads, paths, view)).collect(),
+        queued: status.queued.iter().map(|view| card_of(reads, paths, view)).collect(),
         decisions_today: decisions.iter().filter(|decision| since_midnight(&decision.at, start)).count() as u32,
         cost_today: spends.iter().map(|spend| spend.usage.cost).sum(),
         live: None,
@@ -346,12 +370,12 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
 /// An activation's summary (`read_model::activations::Row`), on the wire. Its priority, kind, and
 /// state are read as the logs keep them: one that no version knows is the catch-all, never a
 /// line left out (decision D148).
-fn activation_row(row: activations::Row) -> ActivationRow {
+fn activation_row(row: activations::Row, act: &Act) -> ActivationRow {
     ActivationRow {
+        topic: topic_of(act.trigger.as_ref(), &row.topic),
         id: row.id,
         priority: read_tag(&row.priority),
         kind: read_tag(&row.kind),
-        topic: row.topic,
         state: read_tag(&row.state),
         created: row.created,
         finished: row.finished,
@@ -382,18 +406,26 @@ pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, started: Option
 pub fn activation_detail(reads: &ReadCache, paths: &Paths, id: &str) -> Option<ActivationDetail> {
     let act = activations::act(reads, paths, id)?;
     let (lines, decisions) = (principal::activation_index(paths), DecisionJournal::new(paths).snapshot());
-    Some(activation_detail_of(activations::row_of(&act, &lines, &decisions, &activations::alive(paths)), &act))
+    let row = activations::row_of(&act, &lines, &decisions, &activations::alive(paths));
+    Some(activation_detail_of(row, &act, |id| activations::act(reads, paths, id)))
 }
 
 /// An activation's detail from what `store` holds: a trace's detail asks this of every activation
 /// in it without reading the logs again.
 pub fn activation_detail_in(store: &Store, id: &str) -> Option<ActivationDetail> {
     let act = store.act(id)?;
-    Some(activation_detail_of(activations::row_of(&act, &store.lines, &store.decisions, &store.alive), &act))
+    let row = activations::row_of(&act, &store.lines, &store.decisions, &store.alive);
+    Some(activation_detail_of(row, &act, |id| store.act(id)))
 }
 
-fn activation_detail_of(row: activations::Row, act: &Act) -> ActivationDetail {
-    let mut detail = ActivationDetail { row: activation_row(row), ..Default::default() };
+/// `other` reads another activation's story: one that joined this one is named by what it was
+/// about.
+fn activation_detail_of(
+    row: activations::Row,
+    act: &Act,
+    other: impl Fn(&str) -> Option<std::sync::Arc<Act>>,
+) -> ActivationDetail {
+    let mut detail = ActivationDetail { row: activation_row(row, act), ..Default::default() };
     for event in act.events.clone() {
         let step = match event {
             ActivationEvent::Created { trigger, .. } => {
@@ -470,7 +502,11 @@ fn activation_detail_of(row: activations::Row, act: &Act) -> ActivationDetail {
                 ActivationStep::Suspended { at, by: by_activation, step_count: step_count as u32 }
             }
             ActivationEvent::Resumed { at, delta_summary } => ActivationStep::Resumed { at, delta: delta_summary },
-            ActivationEvent::Joined { at, activation, topic } => ActivationStep::Joined { at, activation, topic },
+            ActivationEvent::Joined { at, activation, topic } => {
+                let joined = other(&activation);
+                let topic = topic_of(joined.as_ref().and_then(|joined| joined.trigger.as_ref()), &topic);
+                ActivationStep::Joined { at, activation, topic }
+            }
             ActivationEvent::Finished { at, summary, tokens, cost, .. } => {
                 ActivationStep::Finished { at, summary, tokens, cost }
             }

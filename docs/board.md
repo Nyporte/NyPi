@@ -84,9 +84,10 @@ only through the actions in `nypi-board-proto`.
   page with the board's token once, so the cookie is set and the token leaves the address. Its window is one surface:
   the title bar is transparent over the page, which keeps its top strip free of controls there, and the window has
   the page's canvas colour (`#FAF9F6`, `#0B0C0F` in dark), so nothing flashes white while the page loads. The
-  composer is the page's first text area, where the app's *New message* puts the cursor. Its notifications answer an
-  approval (*Approve*, *Deny*) or a join request (*Admit (Personal)*, *Admit (Exec-Only)*, *Refuse*) from the banner
-  through the same actions, and a click on a banner opens the page on its deep link (§2.7). Its menu-bar count is the
+  composer is the page's first text area, where the app's *New message* (新消息) puts the cursor. Everything it says
+  is in Chinese, in one file (`apps/macos/Words.swift`), with the page's words for the same thing (decision D158).
+  Its notifications answer an approval (允许, 拒绝) or a join request (作为我的电脑接纳, 仅执行任务, 拒绝; a browser's:
+  允许访问, 拒绝) from the banner through the same actions, say what came of an answer as the page does, and a click on a banner opens the page on its deep link (§2.7). Its menu-bar count is the
   inbox's length, every kind counted, as the page's badges count it (decision D146); a decision Lucia asked for is
   counted and gets no banner of its own, since the reply that asked it already has one. While its window is in
   front it posts nothing the page already shows. What it follows from the menu bar comes over a passive stream
@@ -283,11 +284,18 @@ priority, a schedule's trigger in its parts and what firing does, a model slot w
 from when a change holds. It is never a sentence about that fact. The page says each one in one module
 (`src/lib/words.ts`), in tables that name every tag of the set, so a tag with no word fails the page's type check
 instead of showing as it came, and no view keeps words of its own. A tag in a log an older version wrote that no
-set holds any more reads as the set's catch-all (*其他*, *未知*). Two kinds of text remain the service's own,
-English, and are drawn as technical lines, never joined into a Chinese sentence: free diagnostics (an alert's
-message, an approval's reason, a read error, a prompt's description), and, until they carry their parts too, the
-sentences the board still composes (a span's label, a raw event's line, an activation's topic, an action's
-answer).
+set holds any more reads as the set's catch-all (*其他*, *未知*).
+
+The board composes no sentence (decision D158). A span's label is its kind with its parts (a model call's number and
+the tools it asked for, a retry's attempt and wait, a review's tasks sent back); an activation's topic is the user's
+words as they were or what woke it in its parts (a task to review, a batch, material, a schedule's words, a Global
+Duty Review and why it came); a raw event's row, a note in a task's story, and where a memory came from are typed the
+same way; and an action or an upload answers with its outcome, a code with its parts. The page says them all in
+`words.ts` (`spanWords`, `topicWords`, `activityWords`, `noteWords`, `provenanceWords`, `outcomeWords`), and NyPi.app
+says the outcomes it can meet with the same words. Names, ids, commands, paths, and what somebody wrote stay as they
+are. Free diagnostics remain the service's own, English, and are drawn as technical lines, never joined into a
+Chinese sentence: an alert's message, an approval's reason, a read error, a prompt's description, and an outcome's
+detail (the error NyPi met), shown in a toast or a banner on a line under the outcome's words.
 
 **The names.** A few of the system's own names stay as they are, the same in the code, the docs, and the page:
 *Chat*, *Principal*, *Worker* (the task pool), *Harness*, *P0* / *P1* / *P2* (an activation's priority: for the
@@ -308,8 +316,9 @@ said:
 - a step: 等待模型, 思考中, 撰写中, 调用 `<tool>`, 重试 2/3, 压缩 Context, 等你允许 `<tool>`;
 - what began a trace: 你, 定时任务, Webhook, 全局履职复盘, 直接启动;
 - Settings' cards: Chat, Chat 查询, Principal, Worker, 反思, Portrait, 任务观察, 审批审核员 (§2.6a);
-- the actions, which speak plainly to the person pressing them: 允许, 拒绝, 允许访问, 仅执行任务, 忽略, 引导,
-  中断工具, 停止.
+- the actions, which speak plainly to the person pressing them: 允许, 拒绝, 允许访问, 作为我的电脑接纳, 仅执行任务,
+  忽略, 引导, 中断工具, 停止; and what came of one: 已允许, 已拒绝, 正在停止, 引导已发送, 已接纳 `<name>`, 已不在等待,
+  Hub 正在启动, 请重新载入看板后再试, 文件超过 20 MB, and the like.
 
 Where this document names a view or a control in English for what it does (*Active Pool*, *Steer*, *Interrupt
 Tool*, *Needs You*), the page shows the Chinese word above.
@@ -432,6 +441,9 @@ works in temporary homes of its own and never shows on the board.
   D135), since they change what the agent does. NyPi.app's own requests name neither header.
 - On the LAN at most 64 connections that have not shown the token are open at once, a 401 closes its own, and every
   connection ends with the board (decision D135).
+- The page's files are all behind the token or session, its manifest (`/assets/manifest.webmanifest`) included; the
+  page's link to it says `crossorigin="use-credentials"`, since a browser asks for a manifest without its cookie
+  otherwise and was answered 401 (decision D158).
 - The notifier links to the board: a Telegram or desktop notice about an approval or a stall opens its card.
 
 ## 5. Delivery in phases

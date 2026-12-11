@@ -46,7 +46,7 @@ final class NyPiCommand {
             try process.run()
         } catch {
             DispatchQueue.main.async {
-                line("Cannot start \(binary.path): \(error.localizedDescription)")
+                line(Words.cannotStart(binary.path) + error.localizedDescription)
                 done(-1)
             }
             return nil

@@ -2,9 +2,11 @@
 // (`instance.json`), where the local board serves (`run/board.json`, `run/board.token`; the hub
 // serves the board in its own process, so the file names the hub's pid, decision D127), whether
 // the supervisor is doing its rounds (`run/supervisor.json`), whether an update is under way
-// (`run/update-pending.json`), and the app's own `run/app.json`, which tells `nypi` that the app
-// runs and shows desktop notices. Nothing here is a secret the app sends anywhere but to the board
-// on 127.0.0.1.
+// (`run/update-pending.json`), the app's own `run/app.json`, which tells `nypi` that the app runs
+// and shows desktop notices, and the notices `nypi` hands it (`run/app-notices/`). The home's own
+// files are read here and nowhere else in the app, as the board's JSON is in BoardWire.swift
+// (scripts/check-macos-contract.sh holds both). Nothing here is a secret the app sends anywhere but
+// to the board on 127.0.0.1.
 import Foundation
 
 /// What this Mac is to NyPi.
@@ -181,12 +183,35 @@ struct NyPiHome {
         }
     }
 
+    /// Take the desktop notices `nypi` handed over in `run/app-notices/`, oldest name first: each
+    /// file is read and removed, and one that does not read as a notice is only removed.
+    func takeNotices() -> [HandedNotice] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: appNotices, includingPropertiesForKeys: nil)) ?? []
+        var notices: [HandedNotice] = []
+        for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard let notice = json(file), let text = notice["text"] as? String else { continue }
+            notices.append(HandedNotice(name: file.deletingPathExtension().lastPathComponent,
+                                        title: notice["title"] as? String, text: text, at: notice["at"] as? String))
+        }
+        return notices
+    }
+
     /// Remove `run/app.json`, when it is this process's.
     func removeAppStatus() {
         guard let status = json(appStatus), let pid = status["pid"] as? Int,
               pid == Int(ProcessInfo.processInfo.processIdentifier) else { return }
         try? FileManager.default.removeItem(at: appStatus)
     }
+}
+
+/// A desktop notice `nypi` handed the app: the file's name, its title when it has one, its text,
+/// and when it was written.
+struct HandedNotice {
+    let name: String
+    let title: String?
+    let text: String
+    let at: String?
 }
 
 /// Whether a process with this pid runs that is this user's: NyPi's always are (EPERM means

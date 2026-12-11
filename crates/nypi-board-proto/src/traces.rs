@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ActivationKind, ActivationPriority, ActivationStep, BriefingItemView, ChatToolCall, PinnedNote, Plane, SignalPill,
-    StimulusView, StoryStep, TaskStanding, TurnOrigin,
+    StimulusView, StoryStep, TaskStanding, Topic, TurnOrigin,
 };
 
 /// `/api/traces`: the newest first.
@@ -60,7 +60,8 @@ impl Usage {
 pub struct TraceSummary {
     /// URL-safe; `/api/trace/<id>` and `/trace/<id>` take it as it is.
     pub id: String,
-    pub title: String,
+    /// What its first span is.
+    pub title: SpanLabel,
     pub origin: TraceOrigin,
     pub status: TraceStatus,
     pub started_at: String,
@@ -146,6 +147,90 @@ pub enum SpanKind {
     Model,
 }
 
+/// What a span is, in its parts (decision D158): the page says it in words. Names, ids, and the
+/// words somebody wrote are carried as they are.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum SpanLabel {
+    /// Named by words somebody wrote: what the user said, the headline of an update, a task's
+    /// title.
+    Said {
+        text: String,
+    },
+    /// A chat turn with no words of its own to be named by; `live` while it is being written.
+    Turn {
+        origin: TurnOrigin,
+        live: bool,
+    },
+    /// An activation of the Principal's, by how urgent it is and what woke it.
+    Activation {
+        priority: ActivationPriority,
+        topic: Topic,
+    },
+    /// The Briefing Pack put before an activation.
+    Briefing {
+        items: u32,
+    },
+    /// One model call: its number in its activation (none for a task's), the tools it called,
+    /// and, for the call under way, whether the model thinks or writes.
+    Model {
+        call: Option<u32>,
+        tools: Vec<String>,
+        now: Option<Busy>,
+    },
+    /// A tool call, with its arguments in brief.
+    Tool {
+        name: String,
+        summary: String,
+    },
+    /// The Principal's review of a task's report: accepted when it sent none back.
+    Review {
+        sent_back: Vec<String>,
+    },
+    /// The task was reviewed with tasks of other traces, in that activation.
+    ReviewedWith {
+        activation: String,
+    },
+    /// What the Principal reviews a task by; `unchecked` when it changed a file nothing checked.
+    Evidence {
+        unchecked: bool,
+    },
+    Retry {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+    },
+    GaveUp {
+        attempts: u32,
+    },
+    Compaction {
+        tokens_before: u64,
+    },
+    Approval {
+        tool: String,
+    },
+    /// A direct task's answer handed to chat with no review (decision D105).
+    Delivery {
+        headline: String,
+    },
+}
+
+impl Default for SpanLabel {
+    fn default() -> Self {
+        SpanLabel::Said { text: String::new() }
+    }
+}
+
+/// What a model call under way does now.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Busy {
+    Thinking,
+    Writing,
+}
+
 /// `/api/trace/:id`: the summary and every span, the tree flattened in pre-order (a span comes
 /// right before its children).
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -166,7 +251,7 @@ pub struct TraceSpan {
     pub depth: u32,
     pub plane: Plane,
     pub kind: SpanKind,
-    pub label: String,
+    pub label: SpanLabel,
     pub model: String,
     pub status: TraceStatus,
     /// When it began, and its offset from the trace's start.
@@ -208,7 +293,7 @@ pub enum SpanPayload {
     Principal {
         priority: ActivationPriority,
         trigger_kind: ActivationKind,
-        topic: String,
+        topic: Topic,
         /// What woke it, as indented JSON.
         trigger: String,
         summary: String,
@@ -266,7 +351,7 @@ pub enum SpanPayload {
     },
     Compaction {
         reason: String,
-        detail: String,
+        tokens_before: u64,
     },
     Approval {
         tool: String,

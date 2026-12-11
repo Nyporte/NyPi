@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
-use nypi_board_proto::{InboxItem, Now, Step, StoryStep, TaskDetail};
+use nypi_board_proto::{InboxItem, Now, SpanLabel, Step, StoryStep, TaskDetail};
 use nypi_core::board_link::CommittedLog;
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::{Value, json};
@@ -18,7 +18,8 @@ use tokio::net::UnixListener;
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 /// A page of one file, so what the board does with the page's files is tested without a build.
-static PAGE: &[(&str, &[u8])] = &[("index.html", b"<!doctype html><title>NyPi board</title>")];
+static PAGE: &[(&str, &[u8])] =
+    &[("index.html", b"<!doctype html><title>NyPi board</title>"), ("manifest.webmanifest", b"{\"name\":\"NyPi\"}")];
 
 fn test_host() -> Host {
     Host { assets: PAGE }
@@ -84,7 +85,6 @@ fn report(home: &std::path::Path, report: Report) {
 fn chat_began(id: &str) -> Report {
     use nypi_core::flight::{FlightMeta, FlightOrigin, FlightTracker, Keeping, Plane};
     let mut meta = FlightMeta::new(Plane::Chat, id);
-    meta.origin = "the user".into();
     meta.origin_kind = FlightOrigin::UserSay;
     meta.model = "fast".into();
     meta.turn_id = Some(format!("turn-{id}"));
@@ -180,14 +180,18 @@ async fn the_owner_answers_an_approval_and_stops_a_run_from_the_board() {
         .steps
         .iter()
         .filter_map(|s| match s {
-            StoryStep::Note { title, .. } => Some(title.clone()),
+            StoryStep::Note { what, .. } => Some(format!("{what:?}")),
             StoryStep::Tool { name, .. } => Some(format!("tool {name}")),
             StoryStep::Ended { status, .. } => Some(format!("ended {status:?}")),
             _ => None,
         })
         .collect();
     assert!(
-        titles.starts_with(&["tool bash".into(), "Asked you to approve bash".into(), "Denied".into()]),
+        titles.starts_with(&[
+            "tool bash".into(),
+            r#"ApprovalAsked { tool: "bash" }"#.into(),
+            "ApprovalAnswered { approved: false }".into()
+        ]),
         "{titles:?}"
     );
     assert_eq!(titles.last().map(String::as_str), Some("ended Blocked"), "{titles:?}");
@@ -459,7 +463,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let said = client.act(&csrf, json!({ "action": "say", "text": "hello" })).await;
     assert_eq!(said["ok"], false);
     // A board the hub hosts before the hub's conversation is up says to try again.
-    assert!(said["message"].as_str().unwrap().contains("try again"), "{said}");
+    assert_eq!(said["outcome"], json!({ "code": "hubStarting" }), "{said}");
 }
 
 /// A chat turn already in flight when the Chat screen opens is shown at once (decision D89):
@@ -1000,7 +1004,11 @@ async fn traces_brain_schedules_and_telemetry_are_served_without_secrets() {
     let found: TraceList = serde_json::from_str(&fetch("/api/traces?turn=c-2&anomaly=retry").await).unwrap();
     assert_eq!(found.traces.len(), 1);
     let detail: TraceDetail = serde_json::from_str(&fetch("/api/trace/c-1").await).unwrap();
-    assert!(detail.spans.iter().any(|span| span.label.starts_with("Run the tests, the key is")));
+    assert!(
+        detail.spans.iter().any(
+            |span| matches!(&span.label, SpanLabel::Said { text } if text.starts_with("Run the tests, the key is"))
+        )
+    );
     assert!(detail.spans.iter().any(|span| span.id == "task:t-1/tool:w1"));
     let missing = client.get("/api/trace/c-none").send().await.unwrap();
     assert_eq!(missing.status(), 404);
@@ -1212,7 +1220,8 @@ async fn a_planes_hint_wakes_its_streams_at_once_and_the_changed_trace_goes_out_
         .map(|(_, data)| data["traces"][0].clone())
         .unwrap();
     assert_eq!(trace["origin"], "user");
-    let title = trace["title"].as_str().unwrap();
+    assert_eq!(trace["title"]["kind"], "said");
+    let title = trace["title"]["text"].as_str().unwrap();
     assert!(title.starts_with("Deploy it, the key is") && !title.contains(DEPLOY_SECRET), "{title}");
     let everything = serde_json::to_string(&read).unwrap();
     assert!(!everything.contains(DEPLOY_SECRET), "no event carries the secret");
@@ -1538,6 +1547,24 @@ async fn a_missing_file_of_the_page_is_not_found() {
         assert_eq!(response.status(), 200, "{page}");
         assert!(response.text().await.unwrap().contains("<title>NyPi board</title>"), "{page}");
     }
+}
+
+/// Decision D158: the page's manifest is behind the board's lock like every file of the page, and
+/// the page asks for it with its credentials: a browser fetches a manifest without its cookies
+/// unless the link says `crossorigin="use-credentials"`, and the board answered that with 401.
+#[tokio::test]
+async fn the_manifest_is_locked_and_the_page_asks_for_it_with_its_cookie() {
+    let home = tempfile::tempdir().unwrap();
+    let client = start_board(home.path()).await;
+    let address = format!("{}/assets/manifest.webmanifest", client.address);
+    assert_eq!(client.http.get(&address).send().await.unwrap().status(), 401, "no cookie, no manifest");
+    let manifest = client.get("/assets/manifest.webmanifest").send().await.unwrap();
+    assert_eq!(manifest.status(), 200);
+    assert_eq!(manifest.headers()["content-type"], "application/manifest+json");
+
+    let index = include_str!("../../nypi-board-ui/index.html");
+    let link = index.lines().find(|line| line.contains("rel=\"manifest\"")).expect("the page names its manifest");
+    assert!(link.contains("crossorigin=\"use-credentials\""), "{link}");
 }
 
 /// Decision D132: the board's token is the user's alone, also when a token kept from before
@@ -2168,21 +2195,20 @@ async fn a_message_of_attachments_is_checked_before_it_is_said() {
     let kept: Value = client.upload("shot.png", PNG.to_vec(), Some(&csrf), true).await.json().await.unwrap();
 
     let nothing = client.act(&csrf, json!({ "action": "say", "text": " ", "attachments": [] })).await;
-    assert_eq!((nothing["ok"].as_bool(), nothing["message"].as_str()), (Some(false), Some("Write a message first.")));
+    assert_eq!((nothing["ok"].as_bool(), &nothing["outcome"]), (Some(false), &json!({ "code": "emptyMessage" })));
     // Its words are none, its attachment is real: it passes, and goes as far as the hub, which this
     // board does not have.
     let alone = client.act(&csrf, json!({ "action": "say", "text": "", "attachments": [kept] })).await;
     assert_eq!(alone["ok"], false);
-    let said = alone["message"].as_str().unwrap();
-    assert!(said.contains("hub") && !said.contains("attachment") && !said.contains("Write"), "{said}");
+    assert_eq!(alone["outcome"], json!({ "code": "hubStarting" }), "{alone}");
 
     std::fs::write(home.path().join("vault/00-inbox/private.md"), "private").unwrap();
     for path in ["attachments/../00-inbox/private.md", "00-inbox/private.md", "attachments/none.png"] {
         let tampered = json!({ "path": path, "name": "x.png", "mimeType": "image/png", "bytes": 1 });
         let refused = client.act(&csrf, json!({ "action": "say", "text": "look", "attachments": [tampered] })).await;
         assert_eq!(refused["ok"], false, "{path}");
-        let message = refused["message"].as_str().unwrap();
-        assert!(message.starts_with("Not sent:") && !message.contains("hub"), "{path}: {message}");
+        assert_eq!(refused["outcome"], json!({ "code": "attachmentsRefused" }), "{path}: {refused}");
+        assert!(!refused["detail"].as_str().unwrap().is_empty(), "{path}: why, in NyPi's words: {refused}");
     }
 }
 

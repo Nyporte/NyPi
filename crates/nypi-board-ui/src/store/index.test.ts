@@ -12,7 +12,7 @@ const WRITING: Step = { kind: "writing", since: "2026-11-30T10:00:00Z" };
 const THINKING: Step = { kind: "thinking", since: "2026-11-30T10:00:00Z" };
 
 function flight(over: Partial<PlaneLive>): PlaneLive {
-  return { plane: "chat", id: "f", step: WRITING, tail: "", origin: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
+  return { plane: "chat", id: "f", step: WRITING, tail: "", model: "m", startedAt: "2026-11-30T10:00:00Z", thinking: "", thinkingNow: false, text: "", tools: [], seq: 0, originKind: "userSay", brief: false, ...over };
 }
 
 /** A flight as `now` names it (the board's `in_brief`): who and at what step, with no words,

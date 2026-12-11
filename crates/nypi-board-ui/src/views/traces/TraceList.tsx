@@ -14,7 +14,7 @@ import { traceListQuery, useDebouncedParam, withParam, withoutKeys } from "@/lib
 import { keepScroll, recallScroll } from "@/lib/scroll";
 import { applyToList, type ListFilter } from "@/lib/traceIndex";
 import { useApi } from "@/lib/useApi";
-import { TRACE_ORIGIN } from "@/lib/words";
+import { TRACE_ORIGIN, spanWords } from "@/lib/words";
 import { useBoard } from "@/store";
 import { Button, Empty, ErrorNote, PlaneDot, Skeleton, Spinner } from "@/components/ui";
 
@@ -133,7 +133,7 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
                         <PlaneDot key={p} plane={p} className="h-[6px] w-[6px] ring-[1.5px] ring-surface" />
                       ))}
                     </span>
-                    <span className="truncate text-sm font-medium text-ink">{t.title}</span>
+                    <span className="truncate text-sm font-medium text-ink">{spanWords(t.title)}</span>
                     <span className="flex-1" />
                     {t.status === "running" && <Spinner className="h-3 w-3 shrink-0 text-accent" />}
                     {(t.hasError || t.status === "error") && <CircleAlert className="h-3.5 w-3.5 shrink-0 text-err" aria-label="错误" />}

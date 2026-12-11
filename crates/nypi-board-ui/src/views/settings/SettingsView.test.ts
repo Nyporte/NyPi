@@ -5,7 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { Action, GlobalReviewSetting, ModelSetting, PrincipalSetting, SettingsView } from "@/api/types";
+import type { Action, GlobalReviewSetting, ModelSetting, Outcome, PrincipalSetting, SettingsView } from "@/api/types";
 import { modelCardHref } from "@/lib/routes";
 import { Prompt, ModelSlot } from "./SettingsView";
 import { AutonomySection, cadenceLine, saveReview, standingLine } from "./Autonomy";
@@ -158,7 +158,8 @@ describe("the Global Duty Review card", () => {
     const sent: Action[] = [];
     const send = (ok: boolean) => async (action: Action) => {
       sent.push(action);
-      return { ok, message: "" };
+      const outcome: Outcome = ok ? { code: "reviewSaved", enabled: action.action === "setGlobalReview" && action.enabled } : { code: "notSaved" };
+      return { ok, outcome, detail: "" };
     };
     expect(await saveReview(false, send(true))).toBe(true);
     expect(await saveReview(true, send(true))).toBe(true);

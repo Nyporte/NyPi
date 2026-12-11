@@ -5,8 +5,8 @@ import { ArrowUpRight } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { TraceSpan } from "@/api/types";
-import { cost, duration, stamp } from "@/lib/format";
-import { ACTIVATION_KIND, APPROVAL, APPROVAL_DECISION, PRIORITY, SPAN_KIND } from "@/lib/words";
+import { cost, duration, stamp, tokens } from "@/lib/format";
+import { ACTIVATION_KIND, APPROVAL, APPROVAL_DECISION, PRIORITY, SPAN_KIND, spanWords } from "@/lib/words";
 import { Markdown } from "../Markdown";
 import { CodeBlock, PlaneTag, StatusTag } from "../ui";
 import { ActivationSteps } from "./ActivationSteps";
@@ -81,7 +81,7 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
           <span className="flex-1" />
           <StatusTag status={span.status} />
         </div>
-        <h2 className="h-pane mt-2">{span.label}</h2>
+        <h2 className="h-pane mt-2">{spanWords(span.label)}</h2>
         <p className="num mt-1 text-xs text-ink-3">
           {stamp(span.at)} · {duration(span.durationMs)}
           {span.cost > 0 && ` · ${cost(span.cost)}`}
@@ -167,7 +167,7 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
         {d.kind === "compaction" && (
           <Block title="压缩 Context">
             <p className="text-sm text-ink">{d.reason}</p>
-            {d.detail && <p className="mt-1 text-sm text-ink-2">{d.detail}</p>}
+            {d.tokensBefore > 0 && <p className="num mt-1 text-sm text-ink-2">压缩前约 {tokens(d.tokensBefore)} token</p>}
           </Block>
         )}
         {d.kind === "approval" && (

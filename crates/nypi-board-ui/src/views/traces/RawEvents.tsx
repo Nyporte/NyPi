@@ -10,7 +10,7 @@ import type { ActivityKind, ActivityRow } from "@/api/types";
 import { clock, dayLabel } from "@/lib/format";
 import { useDebouncedParam, withParam } from "@/lib/routes";
 import { useApi } from "@/lib/useApi";
-import { ACTIVITY_KIND } from "@/lib/words";
+import { ACTIVITY_KIND, activityWords } from "@/lib/words";
 import { Empty, ErrorNote, Skeleton, Spinner, StatusTag } from "@/components/ui";
 
 /** The filter's chips: every kind, then each kind there is, in the order its words are kept. */
@@ -75,7 +75,7 @@ export function RawEvents() {
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span className={`dot ${DOT[row.kind]}`} />
-                          <span className="truncate text-sm font-medium text-ink">{row.title}</span>
+                          <span className="truncate text-sm font-medium text-ink">{activityWords(row.what)}</span>
                           {row.state && <StatusTag status={row.state} />}
                           <span className="flex-1" />
                           <span className="hidden text-2xs text-ink-3 sm:inline">{ACTIVITY_KIND[row.kind]}</span>

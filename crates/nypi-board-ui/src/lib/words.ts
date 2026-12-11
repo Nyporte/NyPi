@@ -1,22 +1,30 @@
-// The page's words for what the board sends as facts (decision D148). The wire carries a plane, a
-// standing, a step, a trigger in its parts, a model slot; this one module says each of them in the
-// page's language. Every table is keyed by the wire's own union, so a fact that gains a member and
-// has no word here fails `npm run typecheck`: nothing is shown "as it came", and no view keeps a
-// table of its own.
+// The page's words for what the board sends as facts (decisions D148, D158). The wire carries a
+// plane, a standing, a step, a trigger in its parts, a model slot, what a span or an activation is,
+// what happened, and what came of an action; this one module says each of them in the page's
+// language. Every table and switch is keyed by the wire's own union, so a fact that gains a member
+// and has no word here fails `npm run typecheck`: nothing is shown "as it came", and no view keeps
+// a table of its own. Names, ids, and what somebody wrote are put in as they came; what NyPi said
+// in its own words (an outcome's `detail`) is never joined into a sentence here.
 import type {
   ActivationKind,
   ActivationPriority,
   ActivationState,
   ActivityKind,
+  ActivityWhat,
+  AlertLevel,
   AppliesFrom,
   ApprovalDecision,
   BriefingKind,
+  Busy,
   CommandWhen,
   GoalTerm,
   InboxItem,
   ModelSlot,
+  NoteWhat,
+  Outcome,
   OutboxStatus,
   Plane,
+  Provenance,
   ReviewOutcome,
   ReviewWhy,
   RunEnd,
@@ -24,20 +32,23 @@ import type {
   ScheduleAction,
   ScheduleTrigger,
   SpanKind,
+  SpanLabel,
   SpecialistKind,
   Step,
   TaskStanding,
+  Topic,
   TraceOrigin,
   TraceStatus,
   TurnOrigin,
   Weekday,
 } from "@/api/types";
-import { stamp } from "./format";
+import { stamp, tokens } from "./format";
+import { formatBytes } from "./userAttachments";
 
 /** One name for each thing, wherever the page says it. */
 export const REVIEW = "全局履职复盘";
 export const APPROVAL = "审批";
-const ALERT = "警报";
+export const ALERT = "警报";
 const SCHEDULE = "定时任务";
 
 /** The planes keep the system's own names, the same in the code, the docs, and the page. */
@@ -300,3 +311,258 @@ export const RUNNER_PROBLEM: Record<RunnerProblem, (agent: string) => string> = 
   notSetUp: (agent) => `尚未配置名为 ${agent} 的编码 Agent（tasks.acpAgents）。`,
   off: (agent) => `编码 Agent ${agent} 已关闭。`,
 };
+
+// What an activation is about, what a span is, what happened (decision D158).
+
+/** What an activation is about: the user's words as they were, or what woke it, in words. */
+export function topicWords(topic: Topic): string {
+  switch (topic.kind) {
+    case "said":
+      return topic.text;
+    case "review":
+      return `${topic.again ? "再次审核" : "审核"}任务 ${topic.task}：${topic.name}`;
+    case "reviewBatch": {
+      const which = topic.goal ? `目标 ${topic.goal} 的` : "一起启动的";
+      return `审核${which} ${topic.tasks.length} 个任务：${topic.tasks.join("、")}`;
+    }
+    case "material":
+      return `归档外部材料：${topic.note}`;
+    case "schedule":
+      return `${SCHEDULE}：${topic.text}`;
+    case "globalReview":
+      return `${REVIEW}（${REVIEW_WHY[topic.why]}）`;
+  }
+}
+
+/** A chat turn named by what it is, when it has no words of its own. */
+const TURN_NAME: Record<TurnOrigin, string> = {
+  userSay: "对话轮次",
+  chatLookup: "Chat 查询",
+  principalStimulus: "转达 Principal 的更新",
+  other: "对话轮次",
+};
+
+/** What a model under way does now. */
+export const BUSY: Record<Busy, string> = { thinking: "思考中", writing: "撰写中" };
+
+/** Seconds as a wait reads: 4 秒, 1.5 秒, 2 分钟. */
+function wait(ms: number): string {
+  const s = ms / 1000;
+  if (s < 60) return `${Number.isInteger(s) ? s : s.toFixed(1)} 秒`;
+  return `${Math.round(s / 60)} 分钟`;
+}
+
+/** What a span of a trace is: the head of its row in the waterfall and of its detail. */
+export function spanWords(label: SpanLabel): string {
+  switch (label.kind) {
+    case "said":
+      return label.text;
+    case "turn":
+      return label.live ? `${TURN_NAME[label.origin]}（进行中）` : TURN_NAME[label.origin];
+    case "activation":
+      return `${PRIORITY[label.priority]} ${topicWords(label.topic)}`;
+    case "briefing":
+      return `Briefing Pack · ${label.items} 项`;
+    case "model": {
+      const head = label.call === null ? "模型调用" : `第 ${label.call} 次模型调用`;
+      const tools = label.tools.length ? ` → ${label.tools.join("、")}` : "";
+      return `${head}${tools}${label.now ? ` · ${BUSY[label.now]}` : ""}`;
+    }
+    case "tool":
+      return label.summary ? `${label.name}：${label.summary}` : label.name;
+    case "review":
+      return label.sentBack.length ? `审核：退回 ${label.sentBack.join("、")}` : "审核：通过";
+    case "reviewedWith":
+      return `与其他任务一起审核（${label.activation}）`;
+    case "evidence":
+      return label.unchecked ? "Evidence Manifest：有改动未经检查" : "Evidence Manifest";
+    case "retry":
+      return `重试 ${label.attempt}/${label.maxAttempts} · ${wait(label.delayMs)}后`;
+    case "gaveUp":
+      return `重试 ${label.attempts} 次后放弃`;
+    case "compaction":
+      return `压缩 Context · 约 ${tokens(label.tokensBefore)} token`;
+    case "approval":
+      return `${APPROVAL}：${label.tool}`;
+    case "delivery":
+      return `直接交付：${label.headline}`;
+  }
+}
+
+/** How grave an alert is. */
+export const ALERT_LEVEL: Record<AlertLevel, string> = { notice: "通知", warning: ALERT, error: `严重${ALERT}`, other: ALERT };
+
+/** What a row of the raw events says happened. */
+export function activityWords(what: ActivityWhat): string {
+  switch (what.kind) {
+    case "task":
+      return what.goal;
+    case "alert":
+      return ALERT_LEVEL[what.level];
+    case "approvalAsked":
+      return `请求${APPROVAL}：${what.tool}`;
+    case "approvalAnswered":
+      return what.approved ? APPROVAL_DECISION.approved : APPROVAL_DECISION.denied;
+    case "stoppedOnBoard":
+      return "你在看板上停止了运行";
+    case "steeredOnBoard":
+      return "你在看板上发送了引导";
+    case "answeredOnBoard":
+      return `你在看板上${what.approved ? "允许" : "拒绝"}了${APPROVAL}`;
+    case "reflected":
+      return "反思了一个任务";
+    case "fired":
+      return `${SCHEDULE} ${what.schedule} 已触发`;
+  }
+}
+
+/** What a note of the harness's in a task's story says. */
+export function noteWords(what: NoteWhat): string {
+  switch (what.kind) {
+    case "stoppedOnBoard":
+      return "你在看板上停止了运行";
+    case "steered":
+      return what.from ? `来自 ${what.from} 的引导` : "收到引导";
+    case "followUp":
+      return what.from ? `来自 ${what.from} 的追加消息` : "收到追加消息";
+    case "memoriesAttached":
+      return "附上了 Memory";
+    case "alert":
+      return ALERT_LEVEL[what.level];
+    case "approvalAsked":
+      return `请你${APPROVAL}：${what.tool}`;
+    case "approvalAnswered":
+      return what.approved ? APPROVAL_DECISION.approved : APPROVAL_DECISION.denied;
+    case "retry":
+      return `重试 ${what.attempt}/${what.maxAttempts} · ${wait(what.delayMs)}后`;
+    case "cameThrough":
+      return `重试 ${what.attempts} 次后成功`;
+    case "gaveUp":
+      return `重试 ${what.attempts} 次后放弃`;
+    case "compacted":
+      return `压缩 Context · 约 ${tokens(what.tokensBefore)} token`;
+    case "modelChanged":
+      return "换用了另一个模型";
+    case "resumed":
+      return `恢复运行（第 ${what.attempt} 次）`;
+    case "recovered":
+      return "Context 溢出后已恢复";
+  }
+}
+
+/** Where a memory came from: who wrote it and in which task. The session's id is for the
+ * tooltip alone (`provenanceTitle`). */
+export function provenanceWords(source: Provenance): string {
+  return [source.by && `来自 ${source.by}`, source.task && `任务 ${source.task}`].filter(Boolean).join(" · ");
+}
+
+export function provenanceTitle(source: Provenance): string {
+  return [provenanceWords(source), source.session && `会话 ${source.session}`].filter(Boolean).join(" · ");
+}
+
+// What came of an action (decision D158).
+
+/** What came of an action or an upload, in a few words. The `detail` beside it, when there is
+ * one, is NyPi's own and is shown on a line of its own. */
+export function outcomeWords(outcome: Outcome): string {
+  switch (outcome.code) {
+    case "done":
+      return "完成";
+    case "approved":
+      return "已允许";
+    case "denied":
+      return "已拒绝";
+    case "stopping":
+      return "正在停止";
+    case "interrupting":
+      return "正在中断工具调用，运行继续";
+    case "steered":
+      return "引导已发送，Lucia 会在下一步前读到";
+    case "cleared":
+      return "已移除";
+    case "clearedUnsaved":
+      return "已移除，但未能记下：看板重启后会再出现";
+    case "sent":
+      return "已发送";
+    case "admitted":
+      return `已接纳 ${outcome.name}${outcome.execOnly ? "（仅执行任务）" : ""}`;
+    case "turnedAway":
+      return `已拒绝 ${outcome.name}`;
+    case "modelSaved":
+      return outcome.model ? `${SLOT[outcome.slot].title} 改用 ${outcome.model}` : `${SLOT[outcome.slot].title} 改用默认模型`;
+    case "thinkingSaved":
+      return `${SLOT[outcome.slot].title} 的思考强度改为 ${outcome.level}`;
+    case "runnerSaved":
+      return `Principal 改由 ${outcome.agent ?? "内置循环"} 运行，下一次激活起生效`;
+    case "fallbackSaved":
+      return outcome.enabled ? "编码 Agent 失败时，由内置循环接手" : "编码 Agent 失败时，这次决策失败并通知你";
+    case "reviewSaved":
+      return outcome.enabled ? `${REVIEW}已开启：没有任务运行时每十分钟一次，有任务运行时每小时一次` : `${REVIEW}已关闭；仍可用 nypi review run 手动发起`;
+    case "promptSaved":
+      return "已保存：下次读取时生效";
+    case "promptReset":
+      return "已恢复内置文本";
+    case "notOwnPage":
+      return "只有看板自己的页面可以这样操作";
+    case "staleCsrf":
+      return "请重新载入看板后再试";
+    case "tooLong":
+      return "内容太长";
+    case "notAnAction":
+      return "看板不认识这个操作";
+    case "gone":
+      return "已不在等待：进程已继续或已结束";
+    case "nothingRunning":
+      return "那里没有正在运行的内容";
+    case "nothingToSteer":
+      return "那里没有正在运行的内容，请在对话中回复";
+    case "emptyMessage":
+      return "请先写点什么";
+    case "hubStarting":
+      return "Hub 正在启动，请稍后再试";
+    case "hubNotRunning":
+      return "Hub 没有运行：用 nypi hub up 启动。这个看板只显示已保存的内容";
+    case "hubStopping":
+      return "Hub 正在停止，消息没有发出";
+    case "placeRefused":
+      return "未发送：Hub 拒绝了这个位置";
+    case "attachmentsMissing":
+      return "未发送：附件不在 Vault 中，请重新上传";
+    case "attachmentsRefused":
+      return "未发送：附件没有通过检查";
+    case "failed":
+      return "看板处理时出错，可能什么都没有改变";
+    case "notAModelSetting":
+      return "这不是模型设置";
+    case "needsModel":
+      return `${SLOT[outcome.slot].title} 必须指定模型`;
+    case "unknownModel":
+      return `NyPi 不认识模型 ${outcome.model}`;
+    case "notAThinkingSetting":
+      return "这不是思考强度设置";
+    case "unknownThinking":
+      return `没有 ${outcome.level} 这一思考强度`;
+    case "unknownRunner":
+      return `Principal 没有 ${outcome.runner} 这种运行方式`;
+    case "runnerUnavailable":
+      return RUNNER_PROBLEM[outcome.problem](outcome.agent);
+    case "settingsUnreadable":
+      return "设置文件无法读取，没有作任何改动";
+    case "notSaved":
+      return "没能保存";
+    case "promptRefused":
+      return "提示词没有保存";
+    case "joinFailed":
+      return "未能答复这个加入请求";
+    case "tooLarge":
+      return `文件超过 ${formatBytes(outcome.limit)}`;
+    case "incomplete":
+      return "文件没有完整上传";
+    case "emptyFile":
+      return "文件为空";
+    case "fileRefused":
+      return "Vault 不接受这个文件";
+    case "notKept":
+      return "看板未能保存该文件";
+  }
+}

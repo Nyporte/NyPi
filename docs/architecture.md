@@ -689,7 +689,8 @@ interrupted) is done once, by the conversation's pump (§4.8).
   are saved to the global settings file. Not ported: extension UI requests, since NyPi loads no extensions (D4).
 - **The board's page** watches and acts in a browser (§4.10), and in **NyPi.app** on a Mac (decision D103: the page in
   a window, a menu-bar item with what waits, native notifications whose buttons answer an approval or a join request
-  through the board's actions, and a click that opens the page on that item); **Telegram** is a channel, not an
+  through the board's actions, and a click that opens the page on that item; its words are the page's, in Chinese,
+  decision D158); **Telegram** is a channel, not an
   interface (§4.8).
 
 **What runs a runtime of its own**: `--json` and `--mode` other than `text`, `nypi rpc`, and a task resumed by name
@@ -2781,10 +2782,19 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   tables are keyed by the union (`Record<Union, string>`, or a `switch` over it), so a tag with no word fails
   `npm run typecheck`; no view keeps a table of its own, and nothing parses a sentence back into a fact. What a
   task's note says beside its standing is cut once, in Rust (`status::note_text`; `ledger::own_brief` for a brief
-  without the agent's standing first paragraph). Two kinds of text stay the service's own, in English, drawn as
-  technical lines and never joined into a Chinese sentence: free diagnostics (an alert's message, an approval's
-  reason, a read error, a prompt's description) and, until they carry their parts too, the sentences the board
-  still composes (a span's label, a raw event's line, an activation's topic, an action's answer).
+  without the agent's standing first paragraph). The board composes no sentence (decision D158): what a span is
+  (`SpanLabel`: a turn by its origin, an activation by its priority and topic, a model call by its number and the
+  tools it asked for, a tool by its name and summary, a review by the tasks it sent back, a retry by its attempt and
+  wait, and the rest by their parts), what an activation is about (`Topic`, worked out from the trigger the
+  activation was written with, which the read model keeps: the user's words, a task to review again or not, a batch,
+  material, a schedule's words, a Global Duty Review by why it came; an activation whose trigger does not read keeps
+  its stored topic as words), what a raw event's row and a task story's note say happened (`ActivityWhat`,
+  `NoteWhat`), where a memory came from (`Provenance`), and what came of an action or an upload (`ActionResult`: `ok`,
+  an `Outcome` by its code with its parts, and a `detail`). Names, ids, commands, paths, and what somebody wrote are
+  carried as they are, scrubbed with everything else; a trace's search (`?q=`) matches them and none of the page's
+  words. Free diagnostics stay the service's own, in English, drawn as technical lines and never joined into a
+  Chinese sentence: an alert's message, an approval's reason, a read error, a prompt's description, and an
+  outcome's `detail` (the error NyPi met), which the page and NyPi.app show on a line under the outcome's words.
 - **Three planes in every home** (decision D152, `planes.rs`). The page draws a home one way: the Principal's card
   heads Live Flight and the Active Pool whenever the home screen has come, and no view says that chat is off, since
   nothing turns it off. The one fact it is sent of this is `ChatCard.hasModel`: a hub runs, or the settings name a
@@ -2972,7 +2982,9 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   NyPi.app's own requests name neither); the Content-Security-Policy
   allows only the page's own script and module; Markdown is shown with raw HTML as text. The page's own files carry an
   `ETag` and `Cache-Control: private, no-cache`, and a browser that has a file gets `304 Not Modified` (decision D99);
-  the API, locked pages, and admission pages stay `no-store`. A file under `/assets/` that the page does not have is
+  the API, locked pages, and admission pages stay `no-store`. The page's manifest is behind the lock like every file
+  of the page, and the page's link asks for it with its cookie (`crossorigin="use-credentials"`: a browser fetches a
+  manifest without credentials otherwise, which the board answered 401; decision D158). A file under `/assets/` that the page does not have is
   `404`, never the page; `board.token` is written owner-only and set back to `0o600` if it is found readable by
   others; a browser session is never made from a random source that failed (`503`) (decision D132). An admitted browser is sent back to where it was going,
   query and all, and so is one that followed the token link, but only to a path of the board's own (`own_target`:
@@ -3005,7 +3017,10 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   settings: Rust reads and writes each back unchanged and requires every tag of each enum to appear; its mirror
   `src/api/golden.ts` (`satisfies` the generated types) makes `tsc` check it; vitest runs it through the page's own
   code; and `scripts/check-macos-contract.sh` runs NyPi.app's Foundation-only reading and writing
-  (`apps/macos/BoardWire.swift`) against it. An inbox item carries its key (`key`, from `InboxItem::key`, read back
+  (`apps/macos/BoardWire.swift`) against it, and fails when any other Swift file of the app but `Home.swift` (the
+  files of the app's own home, `app.json` and the notices handed to it) names a JSON reader or writer (decision
+  D158). What NyPi.app says is in Chinese, in one place, `apps/macos/Words.swift`, with the page's words for the same
+  thing (an action's outcome as `outcomeWords` says it, its `detail` on a line of its own). An inbox item carries its key (`key`, from `InboxItem::key`, read back
   without it), so the page acknowledges and NyPi.app notifies by the one key; an alert names its record `record`.
   NyPi.app's menu-bar count is the inbox's length too (decision D146), and it posts no banner for a decision: the
   turn that asked it is one of Lucia's own replies, which has its banner already. The

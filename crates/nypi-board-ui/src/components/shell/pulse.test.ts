@@ -4,7 +4,7 @@ import type { ActivationCard, Now, PlaneLive, Process } from "@/api/types";
 import { pulseOf } from "./pulse";
 
 function card(id: string): ActivationCard {
-  return { id, priority: "P1 Event", kind: "taskSettled", topic: "t" } as ActivationCard;
+  return { id, priority: "P1 Event", kind: "taskSettled", topic: { kind: "said", text: "t" } } as ActivationCard;
 }
 
 function process(id: string, kind: string, task = true): Process {

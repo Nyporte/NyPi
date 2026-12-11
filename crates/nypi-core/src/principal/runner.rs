@@ -199,7 +199,6 @@ impl Activation {
     /// What the board shows of its run on `model`.
     fn flight(&self, model: String) -> crate::flight::FlightMeta {
         let mut flight = crate::flight::FlightMeta::new(crate::flight::Plane::Principal, self.id.clone());
-        flight.origin = format!("{} · {}", self.priority.label(), self.topic);
         flight.origin_kind = crate::flight::FlightOrigin::Activation;
         flight.model = model;
         flight.activation_id = Some(self.id.clone());

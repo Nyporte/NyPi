@@ -46,8 +46,19 @@ pub struct MemoryItem {
     pub created: String,
     pub last_recalled: Option<String>,
     pub recalls: u32,
-    /// Where it came from, in a few words (the session, the task).
-    pub source: String,
+    /// Where it came from (decision D158): the page says it in words.
+    pub source: Provenance,
+}
+
+/// Where a memory came from: who wrote it, and the task and session it was written in.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Provenance {
+    /// Empty when it does not say.
+    pub by: String,
+    pub task: Option<String>,
+    pub session: Option<String>,
 }
 
 /// `/api/brain/portrait`.

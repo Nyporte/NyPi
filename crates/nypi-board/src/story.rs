@@ -7,11 +7,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nypi_board_proto::{PinnedNote, StoryStep, TaskDetail, TaskRef, Tone};
+use nypi_board_proto::{NoteWhat, PinnedNote, StoryStep, TaskDetail, TaskRef, Tone};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Ledger, Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::ms_of;
-use nypi_core::read_model::story::{self, Step, Story};
+use nypi_core::read_model::story::{self, Noted, Step, Story};
 use nypi_core::read_model::{Inputs, ReadCache, activations};
 use nypi_vault::secrets::SecretScrubber;
 use nypi_vault::vault::Vault;
@@ -159,20 +159,40 @@ fn step(step: Step) -> StoryStep {
             duration_ms: tool.duration_ms,
             device: tool.arguments["device"].as_str().filter(|device| !device.is_empty()).map(str::to_string),
         },
-        Step::Note { at, tone, title, detail } => {
+        Step::Note { at, tone, what, detail } => {
             let tone = match tone {
                 story::Tone::Plain => Tone::Plain,
                 story::Tone::Good => Tone::Good,
                 story::Tone::Warning => Tone::Warning,
                 story::Tone::Bad => Tone::Bad,
             };
-            StoryStep::Note { at, tone, title, detail }
+            StoryStep::Note { at, tone, what: note_what(what), detail }
         }
         Step::Steer { at, text } => StoryStep::Steer { at, text },
         // As the run's record says it; a status this version does not know is the catch-all.
         Step::Ended { at, status, text, answer } => {
             StoryStep::Ended { at, status: nypi_board_proto::read_tag(&status), text, answer }
         }
+    }
+}
+
+/// What a note is of, on the wire (decision D158).
+fn note_what(noted: Noted) -> NoteWhat {
+    match noted {
+        Noted::StoppedOnBoard => NoteWhat::StoppedOnBoard,
+        Noted::Steered { from } => NoteWhat::Steered { from },
+        Noted::FollowUp { from } => NoteWhat::FollowUp { from },
+        Noted::MemoriesAttached => NoteWhat::MemoriesAttached,
+        Noted::Alert { level } => NoteWhat::Alert { level: nypi_board_proto::read_tag(&level) },
+        Noted::ApprovalAsked { tool } => NoteWhat::ApprovalAsked { tool },
+        Noted::ApprovalAnswered { approved } => NoteWhat::ApprovalAnswered { approved },
+        Noted::Retry { attempt, max_attempts, delay_ms } => NoteWhat::Retry { attempt, max_attempts, delay_ms },
+        Noted::CameThrough { attempts } => NoteWhat::CameThrough { attempts },
+        Noted::GaveUp { attempts } => NoteWhat::GaveUp { attempts },
+        Noted::Compacted { tokens_before } => NoteWhat::Compacted { tokens_before },
+        Noted::ModelChanged => NoteWhat::ModelChanged,
+        Noted::Resumed { attempt } => NoteWhat::Resumed { attempt },
+        Noted::Recovered => NoteWhat::Recovered,
     }
 }
 
@@ -473,14 +493,15 @@ mod tests {
             .iter()
             .map(|step| match step {
                 StoryStep::Tool { call_id, output, .. } => format!("{call_id}={}", output.as_deref().unwrap_or("-")),
-                StoryStep::Note { title, .. } => title.clone(),
+                StoryStep::Note { what: NoteWhat::ApprovalAsked { tool }, .. } => format!("asked {tool}"),
+                StoryStep::Note { what: NoteWhat::ApprovalAnswered { approved }, .. } => format!("approved {approved}"),
                 StoryStep::Prompt { .. } => "prompt".into(),
                 other => format!("{other:?}"),
             })
             .collect();
         assert_eq!(
             shown,
-            ["prompt", "c1=pushed", "Asked you to approve bash", "Approved", "c2=one commit"],
+            ["prompt", "c1=pushed", "asked bash", "approved true", "c2=one commit"],
             "{:#?}",
             detail.steps
         );

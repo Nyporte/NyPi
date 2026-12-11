@@ -60,7 +60,7 @@ describe("uploadAttachment", () => {
   });
 
   it("sends again, once, with a new CSRF value after a 403", async () => {
-    board([json(403, { ok: false, message: "Reload the board and try again." }), json(200, stored)]);
+    board([json(403, { ok: false, outcome: { code: "staleCsrf" }, detail: "" }), json(200, stored)]);
     const result = await uploadAttachment(new Blob(["x"]), "shot.png");
     expect(result.ok).toBe(true);
     expect(calls.map((c) => c.url)).toEqual(["/api/attachments?name=shot.png", "/api/hello", "/api/attachments?name=shot.png"]);
@@ -68,19 +68,19 @@ describe("uploadAttachment", () => {
   });
 
   it("gives up after a second 403", async () => {
-    board([json(403, { ok: false }), json(403, { ok: false })]);
+    board([json(403, { ok: false, outcome: { code: "staleCsrf" }, detail: "" }), json(403, { ok: false, outcome: { code: "staleCsrf" }, detail: "" })]);
     const result = await uploadAttachment(new Blob(["x"]), "shot.png");
-    expect(result).toEqual({ ok: false, aborted: false, message: "看板拒绝了上传，请刷新页面后重试" });
+    expect(result).toEqual({ ok: false, aborted: false, message: "请重新载入看板后再试" });
     expect(uploads()).toHaveLength(2);
   });
 
-  it("says a file too large or empty in the page's words, and does not send it again", async () => {
-    board([json(413, { ok: false, message: "Too large: files up to 20 MB are taken." })]);
+  it("says what came of a refused file in the page's words, NyPi's own beside them, and does not send it again", async () => {
+    board([json(413, { ok: false, outcome: { code: "tooLarge", limit: 20 * 1024 * 1024 }, detail: "" })]);
     expect(await uploadAttachment(new Blob(["x"]), "big.mov")).toEqual({ ok: false, aborted: false, message: "文件超过 20 MB" });
-    board([json(400, { ok: false, message: "The file is empty." })]);
+    board([json(400, { ok: false, outcome: { code: "emptyFile" }, detail: "" })]);
     expect(await uploadAttachment(new Blob(["x"]), "empty.txt")).toEqual({ ok: false, aborted: false, message: "文件为空" });
-    board([json(400, { ok: false, message: "an attachment needs a file name" })]);
-    expect(await uploadAttachment(new Blob(["x"]), ".")).toMatchObject({ ok: false, message: "文件未被接受：an attachment needs a file name" });
+    board([json(400, { ok: false, outcome: { code: "fileRefused" }, detail: "an attachment needs a file name" })]);
+    expect(await uploadAttachment(new Blob(["x"]), ".")).toEqual({ ok: false, aborted: false, message: "Vault 不接受这个文件", detail: "an attachment needs a file name" });
     expect(uploads()).toHaveLength(3);
   });
 
@@ -105,7 +105,9 @@ describe("uploadAttachment", () => {
 
   it("names every status it may meet", () => {
     expect(uploadRefusal(401)).toBe("看板已锁定，请重新登录后再附加");
-    expect(uploadRefusal(500, "The file could not be kept.")).toBe("看板未能保存该文件");
-    expect(uploadRefusal(502, "Bad Gateway")).toBe("上传失败：502 Bad Gateway");
+    expect(uploadRefusal(500, { code: "notKept" })).toBe("看板未能保存该文件");
+    expect(uploadRefusal(400, { code: "emptyFile" })).toBe("文件为空");
+    expect(uploadRefusal(413, { code: "tooLarge", limit: 20 * 1024 * 1024 })).toBe("文件超过 20 MB");
+    expect(uploadRefusal(502)).toBe("上传失败：HTTP 502");
   });
 });

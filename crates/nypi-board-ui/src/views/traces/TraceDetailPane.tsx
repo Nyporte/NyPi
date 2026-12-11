@@ -10,7 +10,7 @@ import { cost, duration, pct, stamp, tokens } from "@/lib/format";
 import { pageParams, useBackLink, withoutKeys } from "@/lib/routes";
 import { useWide, useWidth } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
-import { PLANE, TRACE_BEGUN } from "@/lib/words";
+import { PLANE, TRACE_BEGUN, spanWords } from "@/lib/words";
 import { SpanDetail } from "@/components/detail/SpanDetail";
 import { ErrorNote, PlaneDot, Skeleton, StatusTag } from "@/components/ui";
 import { Waterfall } from "@/components/waterfall/Waterfall";
@@ -62,7 +62,7 @@ export function TraceDetailPane({ id }: { id: string }) {
             </Link>
           )}
         </div>
-        <h2 className="h-pane mt-2.5">{s.title}</h2>
+        <h2 className="h-pane mt-2.5">{spanWords(s.title)}</h2>
         <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-ink-2">
           {s.planes.map((p, i) => (
             <span key={p} className="inline-flex items-center gap-1.5">

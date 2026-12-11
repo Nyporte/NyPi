@@ -114,7 +114,7 @@ export function useAttachments(initial: readonly KeptAttachment[]) {
         patch(key, { state: "ready", attachment: a, name: a.name, mimeType: a.mimeType, bytes: a.bytes, file: undefined, error: undefined });
       } else {
         patch(key, { state: "failed", error: result.message });
-        toast(false, `「${name}」${result.message}`);
+        toast(false, `「${name}」${result.message}`, result.detail);
       }
     },
     [patch, toast],

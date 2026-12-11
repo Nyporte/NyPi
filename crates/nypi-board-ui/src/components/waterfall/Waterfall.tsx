@@ -8,6 +8,7 @@ import { ChevronRight, CircleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { TraceSpan } from "@/api/types";
 import { cacheHit, clock, cost, duration, pct, tokens } from "@/lib/format";
+import { spanWords } from "@/lib/words";
 import { axisSpan, barFor, ticks, visibleSpans } from "@/lib/waterfall";
 import { PLANE_COLOR, PlaneDot } from "../ui";
 
@@ -133,7 +134,7 @@ export function Waterfall({ spans, totalMs, selected, onSelect, labelWidth = 300
                   <span className="w-5 shrink-0" />
                 )}
                 <PlaneDot plane={s.plane} className="h-[6px] w-[6px]" />
-                <span className={clsx("truncate", s.depth === 0 ? "font-medium text-ink" : "text-ink-2", on && "text-ink")}>{s.label}</span>
+                <span className={clsx("truncate", s.depth === 0 ? "font-medium text-ink" : "text-ink-2", on && "text-ink")}>{spanWords(s.label)}</span>
                 {shut && <span className="num shrink-0 text-2xs text-ink-3">+{under}</span>}
                 {s.isError && <CircleAlert className="h-3 w-3 shrink-0 text-err" />}
               </span>
@@ -218,7 +219,7 @@ function Tooltip({ tip }: { tip: Tip }) {
   const top = Math.max(8, Math.min(tip.y + 14, window.innerHeight - 180));
   return (
     <div role="tooltip" className="pointer-events-none fixed z-50 w-[240px] rounded-md border bg-raised p-3 shadow-float" style={{ left, top }}>
-      <p className="truncate text-xs font-medium text-ink">{s.label}</p>
+      <p className="truncate text-xs font-medium text-ink">{spanWords(s.label)}</p>
       <dl className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-2xs">
         <dt className="text-ink-3">开始</dt>
         <dd className="text-right text-ink">

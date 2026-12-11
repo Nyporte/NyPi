@@ -3,7 +3,7 @@
 // running `nypi` command says, the wait for the board, and what a node shows (it serves no board).
 // The page is loaded once through the token link, which the board turns into its HttpOnly cookie
 // and a redirect, so the token never stays in the page's address. Links that leave the board open
-// in the default browser.
+// in the default browser. The native views' words are in Words.swift.
 //
 // The window is one surface: the title bar is transparent over the page (which keeps its top strip
 // free of controls in the app, `body.in-app`), the traffic lights sit at a unified toolbar's inset,
@@ -250,7 +250,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         web.pageZoom = min(3, max(0.5, web.pageZoom * factor))
     }
 
-    /// Put the cursor in the page's message box, for New Message.
+    /// Put the cursor in the page's message box, for the menu's 新消息.
     func focusComposer() {
         window.makeFirstResponder(web)
         web.evaluateJavaScript("(document.querySelector('textarea') || document.querySelector('input[type=text]'))?.focus()")
@@ -350,8 +350,8 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: Words.ok)
+        alert.addButton(withTitle: Words.cancel)
         alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
     }
 
@@ -456,18 +456,18 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func showSetup() {
         let entry = NSTextField()
-        entry.placeholderString = "Entry, if the hub is not on this network (nypi.example.com:443)"
+        entry.placeholderString = Words.entryPlaceholder
         let code = NSTextField()
-        code.placeholderString = "Invite code (optional)"
+        code.placeholderString = Words.codePlaceholder
         for field in [entry, code] {
             field.controlSize = .large
             field.bezelStyle = .roundedBezel
             field.widthAnchor.constraint(equalToConstant: measure).isActive = true
         }
         let join = NSStackView(views: [
-            label("Join a hub", size: 13, weight: .semibold),
+            label(Words.joinHub, size: 13, weight: .semibold),
             entry, code,
-            button("Join") { [weak self] in
+            button(Words.join) { [weak self] in
                 self?.actions?.joinHub(entry: entry.stringValue.trimmingCharacters(in: .whitespaces),
                                        code: code.stringValue.trimmingCharacters(in: .whitespaces))
             },
@@ -479,12 +479,11 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         join.isHidden = true
         present([
             icon(),
-            title("Welcome to NyPi"),
-            label("Lucia keeps one conversation and all her work on one machine, the hub. Other machines join it "
-                  + "as nodes and carry out its calls there.", secondary: true),
+            title(Words.welcome),
+            label(Words.welcomeAbout, secondary: true),
             row([
-                button("Use this Mac as your Hub", primary: true) { [weak self] in self?.actions?.useAsHub() },
-                button("Join an existing Hub") { join.isHidden.toggle() },
+                button(Words.useAsHub, primary: true) { [weak self] in self?.actions?.useAsHub() },
+                button(Words.joinExisting) { join.isHidden.toggle() },
             ]),
             join,
         ])
@@ -525,21 +524,18 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     func showStopped(_ which: String) {
         present([
             icon(),
-            title("NyPi is stopped on this Mac"),
-            label("The \(which) and its data are kept; nothing runs until it is started again.", secondary: true),
-            button("Start the \(which)", primary: true) { [weak self] in self?.actions?.startServices() },
+            title(Words.stoppedTitle),
+            label(Words.stoppedAbout(which), secondary: true),
+            button(Words.start(which), primary: true) { [weak self] in self?.actions?.startServices() },
         ])
     }
 
     func showNode(name: String, trust: String) {
-        let can = trust == "exec-only"
-            ? "It carries out the hub's calls here; it cannot talk to the hub."
-            : "It carries out the hub's calls here. Talk to Lucia on the hub's board, or with nypi in a terminal."
         present([
             icon(),
-            title("This Mac is a node of your hub"),
-            label("\(name.isEmpty ? "This Mac" : name) (\(trust.isEmpty ? "personal" : trust)). \(can)", secondary: true),
-            label("This Mac's own notices still reach you here as notifications.", size: 12, secondary: true),
+            title(Words.nodeTitle),
+            label(Words.nodeAbout(name, trust: trust), secondary: true),
+            label(Words.nodeNotices, size: 12, secondary: true),
         ])
     }
 }

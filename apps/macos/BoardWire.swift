@@ -1,9 +1,22 @@
 // What NyPi.app reads and writes of the board's wire types (crates/nypi-board-proto, decision
-// D123): the actions a notification's buttons send, the parts of the live stream the app follows,
-// the inbox items it counts and posts banners for, and the conversation's turns. Foundation only, so that
-// scripts/check-macos-contract.sh compiles it with a check against the golden contract fixture
-// (crates/nypi-board-proto/contract/golden.json) that the Rust types and the page are held to.
+// D123): the CSRF value `/api/hello` answers, the actions a notification's buttons send and what
+// the board answers them (decision D158), the events of the live stream and the parts of them the
+// app follows, the inbox items it counts and posts banners for, and the conversation's turns. The
+// board's JSON is read and written here and nowhere else in the app (scripts/check-macos-contract.sh
+// holds it); Foundation only, so that the same script compiles it with a check against the golden
+// contract fixture (crates/nypi-board-proto/contract/golden.json) that the Rust types and the page
+// are held to.
 import Foundation
+
+/// A JSON object from the board's bytes; nil for anything else.
+private func object(_ data: Data) -> [String: Any]? {
+    (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+/// The CSRF value an action must carry, as `/api/hello` answers it (`{"csrf": "…"}`).
+func helloCsrf(_ data: Data) -> String? {
+    object(data)?["csrf"] as? String
+}
 
 /// What the user answers from a notification. The JSON is exactly what the board's `Action` reads
 /// (`#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]`).
@@ -21,6 +34,41 @@ enum BoardAction {
         case .refuse(let code): return ["action": "refuse", "code": code]
         }
     }
+
+    /// The request's body.
+    var body: Data? { try? JSONSerialization.data(withJSONObject: json) }
+}
+
+/// What the board answered an action (`nypi_board_proto::ActionResult`, decision D158): whether
+/// it was done, the outcome's code (`Outcome`'s `code` tag, which `Words.answer` words), the
+/// board's own words for why, and the name and trust an `admitted` or `turnedAway` outcome names.
+/// An outcome the app does not know still reads, by its code.
+struct ActionAnswer {
+    let ok: Bool
+    let code: String
+    let detail: String
+    let name: String
+    let execOnly: Bool
+
+    init?(_ result: [String: Any]) {
+        guard let ok = result["ok"] as? Bool, let outcome = result["outcome"] as? [String: Any],
+              let code = outcome["code"] as? String else { return nil }
+        self.ok = ok
+        self.code = code
+        detail = result["detail"] as? String ?? ""
+        name = outcome["name"] as? String ?? ""
+        execOnly = outcome["execOnly"] as? Bool ?? false
+    }
+
+    init?(data: Data) {
+        guard let result = object(data) else { return nil }
+        self.init(result)
+    }
+}
+
+/// One event of the live stream: the JSON object of its `data:` lines, joined; nil when it is not one.
+func liveEventObject(_ text: String) -> [String: Any]? {
+    object(Data(text.utf8))
 }
 
 /// The live stream's events the app follows, by the name the stream gives them (the `event` tag of

@@ -107,7 +107,7 @@ async fn a_chat_turn_is_a_flight_with_its_turn_id() {
         }
     }
     let flight = began.expect("the flight began");
-    assert_eq!((flight.meta.origin.as_str(), flight.meta.model.as_str()), ("the user", "faux-1"));
+    assert_eq!(flight.meta.model, "faux-1");
     assert_eq!(flight.meta.origin_kind, FlightOrigin::UserSay);
     let turn = flight.meta.turn_id.clone().expect("a turn id before the turn");
     assert_eq!(flight.meta.trace_id.as_deref(), Some(turn.as_str()), "the user's turn begins its own trace");

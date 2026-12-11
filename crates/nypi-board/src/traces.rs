@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
-    ApprovalDecision, ChatTurn, OriginKind, Plane, PlaneLive, SpanKind, SpanPayload, Step, ToolStatus, TraceDetail,
-    TraceList, TraceOrigin, TraceSpan, TraceStatus, TraceSummary, TurnOrigin, known_tag, read_tag,
+    ApprovalDecision, Busy, ChatTurn, OriginKind, Plane, PlaneLive, SpanKind, SpanLabel, SpanPayload, Step, ToolStatus,
+    TraceDetail, TraceList, TraceOrigin, TraceSpan, TraceStatus, TraceSummary, TurnOrigin, known_tag, read_tag,
 };
 use nypi_core::config::Paths;
 use nypi_core::ledger::{self, Standing, TaskRecord, TaskState};
@@ -246,6 +246,44 @@ fn one_line(text: &str, limit: usize) -> String {
     clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), limit)
 }
 
+/// A tool call's span, named by the tool and its arguments in brief.
+fn tool_label(name: &str, summary: &str) -> SpanLabel {
+    SpanLabel::Tool { name: name.to_string(), summary: one_line(summary, 80) }
+}
+
+/// The words of a label that `?q=` finds it by: what somebody wrote, and the names and ids in it.
+/// The words the page puts around them are the page's, in the page's language, and are not here.
+fn searchable(label: &SpanLabel) -> String {
+    let topic = |topic: &nypi_board_proto::Topic| -> Vec<String> {
+        use nypi_board_proto::Topic;
+        match topic {
+            Topic::Said { text } => vec![text.clone()],
+            Topic::Review { task, name, .. } => vec![task.clone(), name.clone()],
+            Topic::ReviewBatch { tasks, goal } => tasks.iter().cloned().chain(goal.clone()).collect(),
+            Topic::Material { note } => vec![note.clone()],
+            Topic::Schedule { text } => vec![text.clone()],
+            Topic::GlobalReview { .. } => Vec::new(),
+        }
+    };
+    let words: Vec<String> = match label {
+        SpanLabel::Said { text } => vec![text.clone()],
+        SpanLabel::Activation { topic: about, .. } => topic(about),
+        SpanLabel::Model { tools, .. } => tools.clone(),
+        SpanLabel::Tool { name, summary } => vec![name.clone(), summary.clone()],
+        SpanLabel::Review { sent_back } => sent_back.clone(),
+        SpanLabel::ReviewedWith { activation } => vec![activation.clone()],
+        SpanLabel::Approval { tool } => vec![tool.clone()],
+        SpanLabel::Delivery { headline } => vec![headline.clone()],
+        SpanLabel::Turn { .. }
+        | SpanLabel::Briefing { .. }
+        | SpanLabel::Evidence { .. }
+        | SpanLabel::Retry { .. }
+        | SpanLabel::GaveUp { .. }
+        | SpanLabel::Compaction { .. } => Vec::new(),
+    };
+    words.join(" ").to_lowercase()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Building the traces.
 
@@ -426,7 +464,7 @@ impl<'s, 'p> Built<'s, 'p> {
         depth: u32,
         plane: Plane,
         kind: SpanKind,
-        label: String,
+        label: SpanLabel,
     ) -> TraceSpan {
         TraceSpan {
             id,
@@ -498,7 +536,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 depth + 1,
                 Plane::Chat,
                 SpanKind::Turn,
-                one_line(&live.origin, 120),
+                SpanLabel::Turn { origin: TurnOrigin::PrincipalStimulus, live: true },
             );
             span.status = TraceStatus::Running;
             span.model = live.model.clone();
@@ -535,10 +573,9 @@ impl<'s, 'p> Built<'s, 'p> {
         let turn = &self.store.turns[index];
         let (start, end) = (turn_start(turn), turn_end(turn));
         let label = match (&turn.user_text, &turn.stimulus) {
-            (Some(text), _) => one_line(text, 120),
-            (None, Some(stimulus)) => one_line(&stimulus.headline, 120),
-            _ if turn.origin == "chatLookup" => "Chat lookup".to_string(),
-            _ => "Chat turn".to_string(),
+            (Some(text), _) => SpanLabel::Said { text: one_line(text, 120) },
+            (None, Some(stimulus)) => SpanLabel::Said { text: one_line(&stimulus.headline, 120) },
+            _ => SpanLabel::Turn { origin: read_tag(&turn.origin), live: false },
         };
         let id = format!("turn:{}", turn.turn_id);
         let mut span = self.span(id.clone(), parent, depth, Plane::Chat, SpanKind::Turn, label);
@@ -569,12 +606,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let mut steps = Vec::new();
         let mut cursor = start;
         for (n, call) in turn.tool_calls.iter().enumerate() {
-            let summary = nypi_core::flight::argument_summary(&call.arguments);
-            let label = if summary.is_empty() {
-                call.name.clone()
-            } else {
-                format!("{}: {}", call.name, one_line(&summary, 80))
-            };
+            let label = tool_label(&call.name, &nypi_core::flight::argument_summary(&call.arguments));
             let mut tool = self.span(format!("{id}/tool{n}"), Some(&id), depth + 1, Plane::Chat, SpanKind::Tool, label);
             tool.is_error = call.is_error || call.timed_out;
             tool.status = if tool.is_error { TraceStatus::Error } else { TraceStatus::Ok };
@@ -598,7 +630,8 @@ impl<'s, 'p> Built<'s, 'p> {
 
     /// The step under way of a running activation or task, open from `from` to now: the tools
     /// its live flight shows running that have no result yet, or else the model call it waits
-    /// on (`model_label`, with whether the flight thinks or writes, when there is one).
+    /// on (`call`, its number in an activation, with whether the flight thinks or writes, when
+    /// there is one).
     #[allow(clippy::too_many_arguments)]
     fn in_flight(
         &self,
@@ -608,7 +641,7 @@ impl<'s, 'p> Built<'s, 'p> {
         live: Option<&PlaneLive>,
         done: &HashSet<&str>,
         from: i64,
-        model_label: &str,
+        call: Option<u32>,
     ) -> Vec<Draft> {
         let now = self.store.now.max(from);
         let tools: Vec<Draft> = live
@@ -616,11 +649,7 @@ impl<'s, 'p> Built<'s, 'p> {
             .flat_map(|live| live.tools.iter())
             .filter(|tool| tool.status == ToolStatus::Running && !done.contains(tool.call_id.as_str()))
             .map(|tool| {
-                let label = if tool.summary.is_empty() {
-                    tool.name.clone()
-                } else {
-                    format!("{}: {}", tool.name, one_line(&tool.summary, 80))
-                };
+                let label = tool_label(&tool.name, &tool.summary);
                 let mut span =
                     self.span(format!("{id}/tool:{}", tool.call_id), Some(id), depth, plane, SpanKind::Tool, label);
                 span.status = TraceStatus::Running;
@@ -632,12 +661,12 @@ impl<'s, 'p> Built<'s, 'p> {
         if !tools.is_empty() {
             return tools;
         }
-        // A span's label is the board's own line of English still; the step it names is a fact.
-        let label = match live.map(|live| &live.step) {
-            Some(Step::Thinking { .. }) => format!("{model_label} · Thinking"),
-            Some(Step::Writing { .. }) => format!("{model_label} · Writing"),
-            _ => model_label.to_string(),
+        let busy = match live.map(|live| &live.step) {
+            Some(Step::Thinking { .. }) => Some(Busy::Thinking),
+            Some(Step::Writing { .. }) => Some(Busy::Writing),
+            _ => None,
         };
+        let label = SpanLabel::Model { call, tools: Vec::new(), now: busy };
         let mut span = self.span(format!("{id}/now"), Some(id), depth, plane, SpanKind::Model, label);
         span.status = TraceStatus::Running;
         span.at = rfc(from);
@@ -648,8 +677,8 @@ impl<'s, 'p> Built<'s, 'p> {
     fn act_span(&self, act: &Act, parent: Option<&str>, depth: u32) -> (Draft, Vec<Draft>) {
         let running = self.act_running(act);
         let end = act.finished.unwrap_or(if running { self.store.now } else { act.last });
-        let short = act.priority.split_whitespace().next().unwrap_or_default();
-        let label = if short.is_empty() { act.topic.clone() } else { format!("{short} {}", one_line(&act.topic, 120)) };
+        let topic = super::planes::topic_of(act.trigger.as_ref(), &one_line(&act.topic, 120));
+        let label = SpanLabel::Activation { priority: read_tag(&act.priority), topic: topic.clone() };
         let id = format!("act:{}", act.id);
         let mut span = self.span(id.clone(), parent, depth, Plane::Principal, SpanKind::Activation, label);
         span.at = rfc(act.created);
@@ -671,7 +700,7 @@ impl<'s, 'p> Built<'s, 'p> {
             span.detail = SpanPayload::Principal {
                 priority: read_tag(&act.priority),
                 trigger_kind: read_tag(&act.kind),
-                topic: act.topic.clone(),
+                topic,
                 trigger: detail.trigger.clone(),
                 summary: detail.row.summary.clone(),
                 disposition: detail.row.disposition.clone(),
@@ -690,7 +719,7 @@ impl<'s, 'p> Built<'s, 'p> {
                         depth + 1,
                         Plane::Principal,
                         SpanKind::Briefing,
-                        format!("Briefing pack · {} items", pack.items.len()),
+                        SpanLabel::Briefing { items: pack.items.len() as u32 },
                     );
                     briefing.at = rfc(at - pack.took_ms as i64);
                     if let Some(view) = detail.as_ref().and_then(|detail| detail.briefing.clone()) {
@@ -713,12 +742,9 @@ impl<'s, 'p> Built<'s, 'p> {
                 } => {
                     turns += 1;
                     let at = ms_of(at).unwrap_or(act.created);
-                    let calls: Vec<&str> = tool_calls.iter().filter_map(|call| call["name"].as_str()).collect();
-                    let label = if calls.is_empty() {
-                        format!("Model call {turns}")
-                    } else {
-                        format!("Model call {turns} → {}", calls.join(", "))
-                    };
+                    let tools =
+                        tool_calls.iter().filter_map(|call| call["name"].as_str().map(str::to_string)).collect();
+                    let label = SpanLabel::Model { call: Some(turns), tools, now: None };
                     let mut call = self.span(
                         format!("{id}/m{turns}"),
                         Some(&id),
@@ -753,9 +779,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 ActivationEvent::ToolResult { at, tool, call_id, arguments, output, duration_ms, is_error, task } => {
                     let at = ms_of(at).unwrap_or(act.created);
                     let start = at - *duration_ms as i64;
-                    let summary = nypi_core::flight::argument_summary(arguments);
-                    let label =
-                        if summary.is_empty() { tool.clone() } else { format!("{tool}: {}", one_line(&summary, 80)) };
+                    let label = tool_label(tool, &nypi_core::flight::argument_summary(arguments));
                     let mut span = self.span(
                         format!("{id}/tool:{call_id}"),
                         Some(&id),
@@ -803,24 +827,12 @@ impl<'s, 'p> Built<'s, 'p> {
                     _ => None,
                 })
                 .collect();
-            steps.extend(self.in_flight(
-                &id,
-                depth + 1,
-                Plane::Principal,
-                live,
-                &done,
-                from,
-                &format!("Model call {}", turns + 1),
-            ));
+            steps.extend(self.in_flight(&id, depth + 1, Plane::Principal, live, &done, from, Some(turns + 1)));
         }
         if act.is_review() && act.finished.is_some() {
             let sent_back = act.sent_back();
             let accepted = sent_back.is_empty();
-            let label = if accepted {
-                "Review: accepted".to_string()
-            } else {
-                format!("Review: sent back {}", sent_back.join(", "))
-            };
+            let label = SpanLabel::Review { sent_back };
             let mut review =
                 self.span(format!("{id}/review"), Some(&id), depth + 1, Plane::Principal, SpanKind::Review, label);
             let at = act.finished.unwrap_or(act.last);
@@ -843,7 +855,8 @@ impl<'s, 'p> Built<'s, 'p> {
         let running = status == TraceStatus::Running;
         let end = if running { self.store.now } else { ms_of(&task.heartbeat_at).unwrap_or(start).max(start) };
         let id = format!("task:{}", task.id.0);
-        let mut span = self.span(id.clone(), parent, depth, Plane::Worker, SpanKind::Task, task.title());
+        let mut span =
+            self.span(id.clone(), parent, depth, Plane::Worker, SpanKind::Task, SpanLabel::Said { text: task.title() });
         span.at = rfc(start);
         span.status = status;
         span.is_error = status == TraceStatus::Error;
@@ -871,12 +884,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let mut steps = Vec::new();
         for &index in &work.tools {
             let tool = &self.audit.tools[index];
-            let summary = nypi_core::flight::argument_summary(&tool.arguments);
-            let label = if summary.is_empty() {
-                tool.name.clone()
-            } else {
-                format!("{}: {}", tool.name, one_line(&summary, 80))
-            };
+            let label = tool_label(&tool.name, &nypi_core::flight::argument_summary(&tool.arguments));
             let mut call = self.span(
                 format!("{id}/tool:{}", tool.call_id),
                 Some(&id),
@@ -917,7 +925,7 @@ impl<'s, 'p> Built<'s, 'p> {
         // A running task between tool calls is waiting on its model: a row for that, open to now.
         if running && !steps.iter().any(|draft| draft.span.status == TraceStatus::Running) {
             let from = steps.iter().map(|draft| draft.end).max().unwrap_or(start).min(self.store.now);
-            steps.extend(self.in_flight(&id, depth + 1, Plane::Worker, None, &HashSet::new(), from, "Model call"));
+            steps.extend(self.in_flight(&id, depth + 1, Plane::Worker, None, &HashSet::new(), from, None));
         }
         for &index in &work.harness {
             steps.extend(self.harness_span(&self.audit.harness[index], &format!("{id}/h{index}"), &id, depth + 1));
@@ -934,7 +942,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 depth + 1,
                 Plane::Principal,
                 SpanKind::Review,
-                format!("Reviewed with other tasks in {review}"),
+                SpanLabel::ReviewedWith { activation: review.clone() },
             );
             span.at = rfc(at);
             span.ref_id = Some(review.clone());
@@ -957,14 +965,13 @@ impl<'s, 'p> Built<'s, 'p> {
             if unchecked {
                 self.unchecked.borrow_mut().insert(task.id.0.clone(), true);
             }
-            let label = if unchecked { "Evidence: a change nothing checked" } else { "Evidence" };
             let mut evidence = self.span(
                 format!("{id}/evidence"),
                 Some(&id),
                 depth + 1,
                 Plane::Worker,
                 SpanKind::Evidence,
-                label.into(),
+                SpanLabel::Evidence { unchecked },
             );
             evidence.at = rfc(end);
             evidence.is_error = false;
@@ -993,7 +1000,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let (kind, label, end, mut is_error, status, detail) = match &note.note {
             Note::Retry { attempt, max_attempts, delay_ms, error } => (
                 SpanKind::Retry,
-                format!("Retry {attempt}/{max_attempts} in {:.0} s", *delay_ms as f64 / 1000.0),
+                SpanLabel::Retry { attempt: *attempt, max_attempts: *max_attempts, delay_ms: *delay_ms },
                 note.at + *delay_ms as i64,
                 false,
                 TraceStatus::Ok,
@@ -1007,7 +1014,7 @@ impl<'s, 'p> Built<'s, 'p> {
             Note::RetryEnd { success: true, .. } => return None,
             Note::RetryEnd { attempt, error, .. } => (
                 SpanKind::Retry,
-                format!("Gave up after {attempt} retries"),
+                SpanLabel::GaveUp { attempts: *attempt },
                 note.at,
                 true,
                 TraceStatus::Error,
@@ -1015,14 +1022,11 @@ impl<'s, 'p> Built<'s, 'p> {
             ),
             Note::Compaction { reason, tokens_before } => (
                 SpanKind::Compaction,
-                format!("Compacted about {tokens_before} tokens"),
+                SpanLabel::Compaction { tokens_before: *tokens_before },
                 note.at,
                 false,
                 TraceStatus::Ok,
-                SpanPayload::Compaction {
-                    reason: reason.clone(),
-                    detail: format!("about {tokens_before} tokens before"),
-                },
+                SpanPayload::Compaction { reason: reason.clone(), tokens_before: *tokens_before },
             ),
             Note::Approval { tool, summary, decided } => {
                 let (end, decision, said, status) = match decided {
@@ -1032,7 +1036,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 };
                 (
                     SpanKind::Approval,
-                    format!("Approval: {tool}"),
+                    SpanLabel::Approval { tool: tool.clone() },
                     end,
                     false,
                     status,
@@ -1069,7 +1073,7 @@ impl<'s, 'p> Built<'s, 'p> {
             depth,
             Plane::Principal,
             SpanKind::Delivery,
-            format!("Delivered direct: {}", one_line(&stimulus.headline, 100)),
+            SpanLabel::Delivery { headline: one_line(&stimulus.headline, 100) },
         );
         span.at = rfc(at);
         span.ref_id = Some(turn.turn_id.clone());
@@ -1099,7 +1103,7 @@ impl<'s, 'p> Built<'s, 'p> {
         let mut waiting = false;
         for draft in &drafts {
             let span = &draft.span;
-            text.push_str(&span.label.to_lowercase());
+            text.push_str(&searchable(&span.label));
             text.push('\n');
             if span.plane != Plane::Harness && !summary.planes.contains(&span.plane) {
                 summary.planes.push(span.plane);
@@ -1189,7 +1193,7 @@ impl<'s, 'p> Built<'s, 'p> {
             0,
             Plane::Chat,
             SpanKind::Turn,
-            "Chat turn in progress".into(),
+            SpanLabel::Turn { origin: TurnOrigin::UserSay, live: true },
         );
         span.status = TraceStatus::Running;
         span.model = live.model.clone();
@@ -1264,7 +1268,7 @@ mod tests {
         assert_eq!(parent("turn:c-1l").as_deref(), Some("turn:c-1"));
         assert_eq!(parent("act:a-p0").as_deref(), Some("turn:c-1l"));
         assert_eq!(parent("turn:c-2").as_deref(), Some("act:a-p1"));
-        assert_eq!(span(&detail, "turn:c-1l").label, "Chat lookup");
+        assert_eq!(span(&detail, "turn:c-1l").label, SpanLabel::Turn { origin: TurnOrigin::ChatLookup, live: false });
     }
 
     #[test]
@@ -1558,7 +1562,10 @@ mod tests {
         assert_eq!(span(&detail, "task:t-think").status, TraceStatus::Running);
         assert_eq!(span(&detail, "task:t-think/tool:w-1").status, TraceStatus::Ok);
         let now = span(&detail, "task:t-think/now");
-        assert_eq!((now.status, now.label.as_str()), (TraceStatus::Running, "Model call"));
+        assert_eq!(
+            (now.status, &now.label),
+            (TraceStatus::Running, &SpanLabel::Model { call: None, tools: Vec::new(), now: None })
+        );
         assert!(now.duration_ms >= 30_000, "{}", now.duration_ms);
     }
 
@@ -1666,7 +1673,6 @@ mod tests {
                 plane: Plane::Chat,
                 id: "p-chat".into(),
                 step: writing(),
-                origin: "the user".into(),
                 origin_kind: nypi_board_proto::OriginKind::UserSay,
                 started_at: home.ago(2),
                 ..Default::default()
@@ -1684,7 +1690,10 @@ mod tests {
         assert_eq!(span(&detail, "task:t-run/tool:w-run").status, TraceStatus::Running);
         // The activation's step under way is a row of its own, open from its last step to now.
         let now = span(&detail, "act:a-run/now");
-        assert_eq!((now.status, now.label.as_str()), (TraceStatus::Running, "Model call 1 · Thinking"));
+        assert_eq!(
+            (now.status, &now.label),
+            (TraceStatus::Running, &SpanLabel::Model { call: Some(1), tools: Vec::new(), now: Some(Busy::Thinking) })
+        );
         assert_eq!(now.parent_id.as_deref(), Some("act:a-run"));
         let tool = span(&detail, "act:a-run/tool:call-start_task-50");
         assert_eq!(now.start_ms, tool.start_ms + tool.duration_ms, "it starts where the last step ended");
@@ -1742,7 +1751,6 @@ mod tests {
             plane: Plane::Chat,
             id: "p-s".into(),
             step: writing(),
-            origin: "Telling the user what the Principal found".into(),
             origin_kind: nypi_board_proto::OriginKind::PrincipalStimulus,
             activation_id: Some("a-s".into()),
             turn_id: Some("c-s".into()),
@@ -1817,8 +1825,8 @@ mod tests {
         assert!(!second.spans.iter().any(|span| span.kind == SpanKind::Activation));
         let review = second.spans.iter().find(|span| span.kind == SpanKind::Review).expect("where it was reviewed");
         assert_eq!(
-            (review.ref_id.as_deref(), review.label.as_str()),
-            (Some("a-batch"), "Reviewed with other tasks in a-batch")
+            (review.ref_id.as_deref(), &review.label),
+            (Some("a-batch"), &SpanLabel::ReviewedWith { activation: "a-batch".into() })
         );
         assert!(matches!(&review.detail, SpanPayload::Review { accepted: true, .. }), "{:?}", review.detail);
         let list = list(&reads, &home.paths, &query(""), &[]);

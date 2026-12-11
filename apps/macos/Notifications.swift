@@ -1,8 +1,9 @@
 // NyPi.app's notifications (decision D103), from three sources: what waits on the user in the
 // board's live stream (an approval, a machine or browser asking to join, a task that asks a
 // question), Lucia's proactive replies in the conversation, and the desktop notices `nypi` hands
-// the app in `run/app-notices/`. An approval's banner approves or denies, and a join request's
-// admits or refuses, from the banner itself; clicking a banner opens the window at the item.
+// the app in `run/app-notices/` (read in Home.swift). An approval's banner approves or denies, and
+// a join request's admits or refuses, from the banner itself, with the page's words for each
+// answer (Words.swift); clicking a banner opens the window at the item.
 // The menu's count is the inbox's own (decision D146): every item of it, as the page's badge
 // counts them. A decision Lucia asked for in the conversation is counted there and has no banner
 // of its own, since the reply that asked it is one of her proactive replies and has one.
@@ -12,6 +13,8 @@ import UserNotifications
 enum Category {
     static let approval = "NYPI_APPROVAL"
     static let join = "NYPI_JOIN_REQUEST"
+    /// A browser asks to join: it is let in or refused, as the page's card offers.
+    static let joinBrowser = "NYPI_JOIN_BROWSER"
 }
 
 enum ActionID {
@@ -37,7 +40,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// `/?turn=<id>`, `/`).
     var open: (String) -> Void = { _ in }
     /// Send a notification's answer to the board.
-    var send: (BoardAction, @escaping (Bool, String) -> Void) -> Void = { _, done in done(false, "No board.") }
+    var send: (BoardAction, @escaping (Bool, String) -> Void) -> Void = { _, done in done(false, Words.noBoard) }
 
     private let center: UNUserNotificationCenter?
     private let defaults = UserDefaults.standard
@@ -65,19 +68,26 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let approval = UNNotificationCategory(
             identifier: Category.approval,
             actions: [
-                UNNotificationAction(identifier: ActionID.approve, title: "Approve", options: []),
-                UNNotificationAction(identifier: ActionID.deny, title: "Deny", options: [.destructive]),
+                UNNotificationAction(identifier: ActionID.approve, title: Words.approve, options: []),
+                UNNotificationAction(identifier: ActionID.deny, title: Words.deny, options: [.destructive]),
             ],
             intentIdentifiers: [], options: [])
         let join = UNNotificationCategory(
             identifier: Category.join,
             actions: [
-                UNNotificationAction(identifier: ActionID.admitPersonal, title: "Admit (Personal)", options: []),
-                UNNotificationAction(identifier: ActionID.admitExec, title: "Admit (Exec-Only)", options: []),
-                UNNotificationAction(identifier: ActionID.refuse, title: "Refuse", options: [.destructive]),
+                UNNotificationAction(identifier: ActionID.admitPersonal, title: Words.admitPersonal, options: []),
+                UNNotificationAction(identifier: ActionID.admitExec, title: Words.admitExecOnly, options: []),
+                UNNotificationAction(identifier: ActionID.refuse, title: Words.refuse, options: [.destructive]),
             ],
             intentIdentifiers: [], options: [])
-        center.setNotificationCategories([approval, join])
+        let joinBrowser = UNNotificationCategory(
+            identifier: Category.joinBrowser,
+            actions: [
+                UNNotificationAction(identifier: ActionID.admitPersonal, title: Words.admitBrowser, options: []),
+                UNNotificationAction(identifier: ActionID.refuse, title: Words.refuse, options: [.destructive]),
+            ],
+            intentIdentifiers: [], options: [])
+        center.setNotificationCategories([approval, join, joinBrowser])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -184,33 +194,26 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private func postApproval(id: String, tool: String, summary: String, reason: String, task: String?, key: String) {
         var info: [String: Any] = ["kind": "approval", "id": id, "path": "/?approval=\(queryPart(id))"]
         if let task { info["task"] = task }
-        post(key: key, title: "Approve \(tool.isEmpty ? "A tool" : tool)?",
+        post(key: key, title: Words.approveTitle(tool),
              body: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n"), info: info, category: Category.approval)
     }
 
     private func postJoin(code: String, name: String, asker: String, from: String, key: String) {
-        let who = asker == "browser" ? "A browser" : (name.isEmpty ? "A machine" : name)
-        let shown = code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code
-        let body = "Code \(shown)" + (from.isEmpty ? "" : " — from \(from)") + ". Admit it only if its screen shows this code."
-        post(key: key, title: "\(who) asks to join", body: body,
-             info: ["kind": "join", "code": code, "path": "/?join=\(queryPart(code))"], category: Category.join)
+        let browser = asker == "browser"
+        post(key: key, title: Words.joinTitle(browser: browser, name: name), body: Words.joinBody(code: code, from: from),
+             info: ["kind": "join", "code": code, "path": "/?join=\(queryPart(code))"],
+             category: browser ? Category.joinBrowser : Category.join)
     }
 
     // MARK: Notices `nypi` handed over
 
-    /// Show and remove the notices in `run/app-notices/`; ones older than a day are only removed.
-    func drain(_ folder: URL) {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            defer { try? FileManager.default.removeItem(at: file) }
-            guard let data = try? Data(contentsOf: file),
-                  let notice = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let text = notice["text"] as? String else { continue }
-            if let at = notice["at"] as? String, let when = parseDate(at), Date().timeIntervalSince(when) > 86_400 {
-                continue
-            }
-            post(key: "notice:\(file.deletingPathExtension().lastPathComponent)",
-                 title: notice["title"] as? String ?? "NyPi", body: text, info: ["path": "/", "handed": true])
+    /// Show the notices `nypi` handed over (`NyPiHome.takeNotices`, which removes them); ones
+    /// older than a day are not shown.
+    func show(_ notices: [HandedNotice]) {
+        for notice in notices {
+            if let at = notice.at, let when = parseDate(at), Date().timeIntervalSince(when) > 86_400 { continue }
+            post(key: "notice:\(notice.name)", title: notice.title ?? "NyPi", body: notice.text,
+                 info: ["path": "/", "handed": true])
         }
     }
 
@@ -265,7 +268,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 self.answering -= 1
                 // Said only when it did not work: the banner going is the answer otherwise.
                 if !ok {
-                    self.post(key: "answer:\(UUID().uuidString)", title: "That answer did not go through",
+                    self.post(key: "answer:\(UUID().uuidString)", title: Words.answerFailed,
                               body: message, info: ["path": info["path"] as? String ?? "/", "handed": true])
                 }
                 completionHandler()

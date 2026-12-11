@@ -7,6 +7,7 @@ import { ArrowUpRight, Pause, Play } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { ActivationStep } from "@/api/types";
 import { clock, cost, duration, tokens } from "@/lib/format";
+import { topicWords } from "@/lib/words";
 import { Markdown } from "../Markdown";
 import { StimulusCard } from "./ChatTurnDetail";
 import { Thinking, ToolRow } from "./parts";
@@ -111,7 +112,7 @@ export const ActivationSteps = memo(function ActivationSteps({ steps }: { steps:
             return (
               <Rail key={i} tone="bg-accent" at={step.at} last={last}>
                 <p className="text-sm text-ink-2">
-                  并入 <Link className="link" to={`/activation/${encodeURIComponent(step.activation)}`}>{step.activation}</Link>：{step.topic}
+                  并入 <Link className="link" to={`/activation/${encodeURIComponent(step.activation)}`}>{step.activation}</Link>：{topicWords(step.topic)}
                 </p>
               </Rail>
             );
