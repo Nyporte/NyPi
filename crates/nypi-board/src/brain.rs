@@ -249,8 +249,7 @@ pub fn review(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTi
     let cost_today = passes.iter().filter(|pass| is_today(&pass.at)).map(|pass| pass.cost).sum();
     passes.reverse();
     passes.truncate(PASSES_SHOWN);
-    let oldest = passes.iter().filter_map(|pass| ms_of(&pass.at)).min().unwrap_or(now.timestamp_millis());
-    let roots = Roots::open(reads, paths, oldest);
+    let roots = Roots::open(reads, paths);
     let lines = nypi_core::principal::activation_index(paths);
     let idle: Vec<(i64, &str)> = lines
         .iter()
@@ -415,7 +414,7 @@ pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Schedu
             started.insert(schedule.to_string(), line.id.clone());
         }
     }
-    let roots = Roots::open(reads, paths, floor);
+    let roots = Roots::open(reads, paths);
     let schedules = all
         .into_iter()
         .map(|schedule| {

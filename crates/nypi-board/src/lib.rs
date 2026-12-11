@@ -46,20 +46,30 @@ use hub::{Change, Hub};
 
 /// How long changes gather before the home screen is sent again.
 const SETTLE: Duration = Duration::from_millis(200);
-/// How often the home screen is read again when nothing said it changed.
-const LOOK: Duration = Duration::from_secs(2);
 /// Inbox items the owner took out, remembered across restarts.
 const ACKNOWLEDGED_KEPT: usize = 500;
-/// How often a live stream, and the trace feed, look at the planes' logs themselves (decision
-/// D122). Inside the hub, what its planes write reaches them at once by its hint; the look is for
-/// what another process wrote (`nypi tasks`, a terminal of its own). On its own, with no hub,
-/// it is the only way the board hears of a change.
+/// How often a live stream, the trace feed, and the home screen look at what they show themselves
+/// (decisions D122, D157). Inside the hub, what its planes and stores write reaches them at once by
+/// its hint; the look is for what another process wrote (`nypi tasks`, a terminal of its own, a
+/// settings file edited by hand) and for what only time changes (a join request expiring). On its
+/// own, with no hub, it is the only way the board hears of a change.
 const LOOK_HOSTED: Duration = Duration::from_secs(30);
 const LOOK_ALONE: Duration = Duration::from_secs(5);
 /// The board's own threads inside the hub (decision D127): its server and streams, and its reads
 /// of the stores, which wait on files.
 const BOARD_THREADS: usize = 2;
 const BOARD_READERS: usize = 4;
+
+/// A file as it stood when the board looked, or None while there is none.
+type Stamp = Option<nypi_core::read_model::FileStamp>;
+
+/// The stamps of `files`: the one way the board sees that a log changed without reading it, the
+/// trace feed and every live stream alike (decision D157). A stamp is the read model's own
+/// (`FileStamp`): a file's length, its time, and which file it is, so a log written whole and
+/// renamed into place at the same length within the clock's tick shows changed too.
+fn stamps(files: &[std::path::PathBuf]) -> Vec<Stamp> {
+    files.iter().map(|file| nypi_core::read_model::FileStamp::of(file)).collect()
+}
 
 /// What the program running the board knows and the board does not (decision D122): the page's
 /// files, embedded into the program at build time (`nypi-cli/build.rs`, from
@@ -211,10 +221,10 @@ impl Board {
         (kept.clone(), error)
     }
 
-    /// The home screen as it is now. It is made again every `LOOK` while a stream follows it, so
-    /// it reads only what a client draws (decision D147).
+    /// The home screen as it is now. It is made again at every hint and every look while a stream
+    /// follows it, so it reads only what a client draws (decision D147).
     fn compute_now(&self) -> Now {
-        let tasks = Ledger::new(self.paths.ledger()).load();
+        let tasks = Ledger::new(self.paths.ledger()).snapshot();
         let now = chrono::Utc::now();
         // The day's alerts as the board's `ReadCache` keeps them: each was taken from the audit
         // log as its line was read, so a look that finds nothing appended reads none of it again.
@@ -630,12 +640,29 @@ async fn start(
 }
 
 /// Send the home screen again when something on it changed, a moment after the change so a
-/// burst of events costs one update. Nothing is read while no stream follows it (decision D132):
-/// an idle hub with no board open looks at no file; the first reader reads it (`now_current`).
+/// burst of events costs one update. What NyPi writes in this process that the home screen shows
+/// says so (decision D157): the runtimes' reports and the planes' hints (`Change`), among them the
+/// ledger, an alert, the goals, a vault note, and the register of devices; the devices folder's own
+/// signal (a join request asked or answered, a machine admitted or removed); and the settings'.
+/// What another process wrote (`nypi tasks`, a settings file edited by hand) is found by the look
+/// every `board.look`, the streams' own. Nothing is read while no stream follows it (decision
+/// D132): an idle hub with no board open looks at no file; the first reader reads it
+/// (`now_current`).
 async fn publish_now(board: Arc<Board>) {
     let mut changes = board.hub.subscribe();
+    let devices = nypi_mesh::pairing::Devices::of(&board.paths);
+    let settings = nypi_core::shared::settings_changed(&board.paths.home);
+    let settings_change = || {
+        let mut changed = Box::pin(settings.notified());
+        changed.as_mut().enable();
+        changed
+    };
+    // Each signal is listened for again before the home screen is read, so one given while it is
+    // read wakes the next round: the two signals keep nothing for a listener that came later.
+    let mut devices_changed = devices.next_change();
+    let mut settings_changed = settings_change();
     loop {
-        let wait = tokio::time::sleep(LOOK);
+        let wait = tokio::time::sleep(board.look);
         tokio::pin!(wait);
         loop {
             tokio::select! {
@@ -645,9 +672,13 @@ async fn publish_now(board: Arc<Board>) {
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                _ = &mut devices_changed => break,
+                _ = &mut settings_changed => break,
                 _ = &mut wait => break,
             }
         }
+        devices_changed = devices.next_change();
+        settings_changed = settings_change();
         if board.now.receiver_count() == 0 {
             continue;
         }

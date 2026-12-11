@@ -58,6 +58,12 @@ pub fn vault_tools(store: &Arc<VaultStore>, protected: &Arc<Protected>, cwd: &Pa
 pub const VAULT_TOOLS: [&str; 6] =
     ["vault_search", "vault_read", "vault_write", "vault_list", "vault_attach", "vault_archive"];
 
+/// Tell the board of this process that a note changed: a goal's card on its home screen shows
+/// whether its `plan.md` is there (decision D157).
+fn noted(store: &VaultStore) {
+    crate::board_link::committed(store.vault().root(), crate::board_link::CommittedLog::VaultNote, Vec::new());
+}
+
 fn refused(error: VaultError) -> ToolOutput {
     ToolOutput::error(error.to_string())
 }
@@ -204,8 +210,11 @@ impl Tool for VaultTool {
                 }
                 let mode = if args["mode"] == "append" { WriteMode::Append } else { WriteMode::Replace };
                 match store.write(&path, content, mode) {
-                    Ok(written) => ToolOutput::text(format!("Wrote {written} ({} bytes).", content.len()))
-                        .with_details(json!({ "path": written })),
+                    Ok(written) => {
+                        noted(store);
+                        ToolOutput::text(format!("Wrote {written} ({} bytes).", content.len()))
+                            .with_details(json!({ "path": written }))
+                    }
                     Err(error) => refused(error),
                 }
             }
@@ -264,7 +273,10 @@ impl Tool for VaultTool {
                 };
                 let month = text_of(&args, "month").unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
                 match store.archive(&workspace, &month) {
-                    Ok(archived) => ToolOutput::text(format!("Archived to {archived}.")),
+                    Ok(archived) => {
+                        noted(store);
+                        ToolOutput::text(format!("Archived to {archived}."))
+                    }
                     Err(error) => refused(error),
                 }
             }

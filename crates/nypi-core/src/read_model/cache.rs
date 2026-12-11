@@ -8,9 +8,14 @@
 //! - An audit file is read again only from where it was left, a line still being written waits,
 //!   and a file that is not the one read before (shrunk, or replaced by another, even a longer
 //!   one) is read whole again: its place is a `jsonl::Position`, the logs' own check (D115, D126).
-//! - The alerts among an audit file's records are taken out as its lines are read and kept beside
-//!   them, so the inbox, which asks at every look, reads only what was appended and looks through
-//!   no record twice (D147).
+//! - Each audit file is read once for everything kept of it (D157): as its lines are read, each
+//!   is parsed once, and its record as far as a scan reads it, the alert it raised (D147), and the
+//!   model call it logged are kept side by side, so the inbox, the cost index, and the scans read
+//!   only what was appended and never the same bytes twice.
+//! - A scan of the audit files is kept too, as its records come in (`audit::Scanner`, D157): a
+//!   look takes in only the records appended to the newest file since the last, and cuts its
+//!   window from what is kept. It starts again only when a file it took in is not the one it was
+//!   (replaced, cut short, or gone), an older file grew, or the files of its window changed.
 //! - A window seeks to its start by marks taken from the raw lines as they are read, a mark every
 //!   `MARK_EVERY` lines counted across appends, each with the newest time before it, so lines
 //!   written out of order are never skipped (D120).
@@ -40,14 +45,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use super::audit::{self, AlertNote, AuditScan, LoggedCall};
+use super::audit::{self, AlertNote, AuditScan, LoggedCall, Scanner};
 
 /// A mark every this many lines of an audit file.
 const MARK_EVERY: usize = 256;
 /// A file no reader asked for in this long is let go.
 const IDLE: Duration = Duration::from_secs(2 * 3600);
-/// Audit files kept at most, of each kind (records, marks, model calls): a quarter of a year.
+/// Audit files kept at most, of each kind (what is read of them, and their marks): a quarter of a
+/// year.
 const MOST_FILES: usize = 96;
+/// Scans kept at most, one for each set of audit files a window reached.
+const MOST_SCANS: usize = 8;
 /// Views kept at most, across every kind and home.
 const MOST_VIEWS: usize = 64;
 /// What the values read from whole files may weigh together, as their readers said.
@@ -62,9 +70,10 @@ const SWEEP: Duration = Duration::from_secs(60);
 /// What the read model keeps between reads. Cheap to make; share it behind an `Arc`.
 #[derive(Default)]
 pub struct ReadCache {
-    records: Mutex<HashMap<PathBuf, KeptRecords>>,
+    audit: Mutex<HashMap<PathBuf, KeptAudit>>,
+    /// The scans kept, by the audit files they took in, oldest first.
+    scans: Mutex<HashMap<Vec<PathBuf>, KeptScan>>,
     marks: Mutex<HashMap<PathBuf, Marks>>,
-    calls: Mutex<HashMap<PathBuf, Appended<LoggedCall>>>,
     files: Mutex<KeptFiles>,
     views: Mutex<HashMap<ViewKey, ViewEntry>>,
     /// When `files` and `views` were last looked through for what is idle or gone.
@@ -75,8 +84,10 @@ pub struct ReadCache {
 /// What a cache has done and holds, for tests and for a look at what it costs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
-    /// Bytes of audit files read for the kept records and the model calls: each append once.
+    /// Bytes of audit files read for what is kept of them: each append once.
     pub audit_bytes_read: u64,
+    /// Audit records taken into a kept scan: each once, unless the scan had to start again.
+    pub audit_records_scanned: u64,
     pub views_built: u64,
     pub views_shared: u64,
     /// Whole files parsed (`file`), and values of them shared instead.
@@ -93,6 +104,7 @@ pub struct CacheStats {
 #[derive(Default)]
 struct Counters {
     audit_bytes_read: AtomicU64,
+    audit_records_scanned: AtomicU64,
     views_built: AtomicU64,
     views_shared: AtomicU64,
     files_parsed: AtomicU64,
@@ -105,21 +117,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One audit file read so far, as some kind of item made of its lines.
-struct Appended<T> {
-    /// Where the reading stopped, up to the last whole line.
-    position: crate::jsonl::Position,
-    /// The items, in the chunks they were read in: new lines add a chunk rather than copy what a
-    /// reader still holds.
-    chunks: Vec<Arc<Vec<T>>>,
-    used: Instant,
+/// Items made of an audit file's lines, in the chunks they were read in: new lines add a chunk
+/// rather than copy what a reader still holds.
+struct Chunks<T>(Vec<Arc<Vec<T>>>);
+
+impl<T> Default for Chunks<T> {
+    fn default() -> Self {
+        Chunks(Vec::new())
+    }
 }
 
-impl<T> Appended<T> {
-    fn new() -> Self {
-        Appended { position: Default::default(), chunks: Vec::new(), used: Instant::now() }
-    }
-
+impl<T> Chunks<T> {
     /// Take in the items of the lines just appended. A log is read a few lines at a time, many
     /// times a minute: they join the chunk before them until it holds `CHUNK` (decision D135),
     /// unless a reader holds that chunk, whose items are then left where they are.
@@ -127,23 +135,64 @@ impl<T> Appended<T> {
         if fresh.is_empty() {
             return;
         }
-        self.chunks.push(Arc::new(fresh));
-        while let [.., before, last] = &mut self.chunks[..] {
+        self.0.push(Arc::new(fresh));
+        while let [.., before, last] = &mut self.0[..] {
             if before.len() + last.len() > CHUNK {
                 break;
             }
             let (Some(joined), Some(tail)) = (Arc::get_mut(before), Arc::get_mut(last)) else { break };
             joined.append(tail);
-            self.chunks.pop();
+            self.0.pop();
         }
     }
 }
 
-/// One audit file's records as far as it was read, each as a scan reads it, and the alerts among
-/// them in the log's order.
-struct KeptRecords {
-    read: Appended<Value>,
+/// One audit file as far as it was read (decision D157): each line parsed once, and what every
+/// reader of the file wants kept from it side by side: the record as far as a scan reads it, the
+/// alerts among them in the log's order, and the model calls the cost index counts.
+struct KeptAudit {
+    /// Where the reading stopped, up to the last whole line.
+    position: crate::jsonl::Position,
+    /// Counted up whenever what was kept is void (the file replaced, cut short, or gone): a kept
+    /// scan that took in this file's records before starts again.
+    generation: u64,
+    records: Chunks<Value>,
     alerts: Vec<AlertNote>,
+    calls: Chunks<LoggedCall>,
+    used: Instant,
+}
+
+impl KeptAudit {
+    fn new() -> Self {
+        KeptAudit {
+            position: Default::default(),
+            generation: 0,
+            records: Chunks::default(),
+            alerts: Vec::new(),
+            calls: Chunks::default(),
+            used: Instant::now(),
+        }
+    }
+
+    /// What was kept is void.
+    fn restart(&mut self) {
+        if self.records.0.is_empty() && self.alerts.is_empty() && self.calls.0.is_empty() {
+            return;
+        }
+        (self.records, self.alerts, self.calls) = (Chunks::default(), Vec::new(), Chunks::default());
+        self.generation += 1;
+    }
+}
+
+/// One audit file as a scan takes it in: its path, its generation, and its records.
+type ScanInput = (PathBuf, u64, Vec<Arc<Vec<Value>>>);
+
+/// A scan of some audit files kept as their records came in: which state of each file it took in
+/// (its generation) and how many of its records.
+struct KeptScan {
+    taken: Vec<(u64, usize)>,
+    scanner: Scanner,
+    used: Instant,
 }
 
 /// How many audit files, one a day, a window from `since` to `now` (ms) may reach into: its whole
@@ -347,11 +396,12 @@ impl ReadCache {
         };
         CacheStats {
             audit_bytes_read: count(&self.counters.audit_bytes_read),
+            audit_records_scanned: count(&self.counters.audit_records_scanned),
             views_built: count(&self.counters.views_built),
             views_shared: count(&self.counters.views_shared),
             files_parsed: count(&self.counters.files_parsed),
             files_shared: count(&self.counters.files_shared),
-            audit_files: lock(&self.records).len(),
+            audit_files: lock(&self.audit).len(),
             views: lock(&self.views).len(),
             files,
             file_bytes,
@@ -384,35 +434,37 @@ impl ReadCache {
     }
 
     /// Bring what is kept of the last `days` audit files up to date, and hand each to `each`,
-    /// oldest file first. A file read before is read again only from where it was left.
-    fn kept_records(&self, dir: &Path, days: usize, mut each: impl FnMut(&KeptRecords)) {
+    /// oldest file first. A file read before is read again only from where it was left, and each
+    /// line is parsed once, for everything kept of it.
+    fn kept_audit(&self, dir: &Path, days: usize, mut each: impl FnMut(&Path, &KeptAudit)) {
         let mut files = crate::audit_log::audit_files(dir, days);
         files.reverse();
         // Held while reading: a request that comes meanwhile waits for this read rather than
         // parsing the same lines again.
-        let mut kept = lock(&self.records);
-        evict(&mut kept, |file| file.read.used);
+        let mut kept = lock(&self.audit);
+        evict(&mut kept, |file| file.used);
         for file in files {
-            let entry =
-                kept.entry(file.clone()).or_insert_with(|| KeptRecords { read: Appended::new(), alerts: Vec::new() });
-            let appended = entry.read.position.advance(&file);
+            let entry = kept.entry(file.clone()).or_insert_with(KeptAudit::new);
+            let appended = entry.position.advance(&file);
             if appended.as_ref().is_none_or(|appended| appended.restarted) {
-                entry.read.chunks.clear();
-                entry.alerts.clear();
+                entry.restart();
             }
             if let Some(bytes) = appended.map(|appended| appended.lines).filter(|bytes| !bytes.is_empty()) {
                 self.counters.audit_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                let fresh: Vec<Value> = bytes
-                    .split(|byte| *byte == b'\n')
-                    .filter(|line| !line.is_empty())
-                    .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                    .filter_map(audit::slim)
-                    .collect();
-                entry.alerts.extend(fresh.iter().filter_map(audit::alert_of));
-                entry.read.take_in(fresh);
+                let (mut records, mut calls) = (Vec::new(), Vec::new());
+                for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+                    let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+                    calls.extend(audit::logged_call(&record));
+                    if let Some(slim) = audit::slim(record) {
+                        entry.alerts.extend(audit::alert_of(&slim));
+                        records.push(slim);
+                    }
+                }
+                entry.records.take_in(records);
+                entry.calls.take_in(calls);
             }
-            entry.read.used = Instant::now();
-            each(entry);
+            entry.used = Instant::now();
+            each(&file, entry);
         }
     }
 
@@ -420,15 +472,53 @@ impl ReadCache {
     /// in, each kept only as far as a scan reads it (`audit::slim`).
     pub fn audit_records(&self, dir: &Path, days: usize) -> Vec<Arc<Vec<Value>>> {
         let mut out = Vec::new();
-        self.kept_records(dir, days, |file| out.extend(file.read.chunks.iter().cloned()));
+        self.kept_audit(dir, days, |_, file| out.extend(file.records.0.iter().cloned()));
         out
     }
 
-    /// The workers' model and tool calls since `since` (ms), and what the harness did around
-    /// every plane's, from the kept records of the days back to it.
+    /// The workers' model and tool calls since `since` (ms), and what the harness did around every
+    /// plane's, from the kept records of the days back to it, through a scan kept for those files:
+    /// only the records appended since the last look are taken in (decision D157).
     pub fn audit_scan(&self, dir: &Path, now: i64, since: i64) -> AuditScan {
-        let files = self.audit_records(dir, files_of_window(now, since));
-        audit::scan(files.iter().flat_map(|file| file.iter()), since)
+        let mut files: Vec<ScanInput> = Vec::new();
+        self.kept_audit(dir, files_of_window(now, since), |path, file| {
+            files.push((path.to_path_buf(), file.generation, file.records.0.clone()));
+        });
+        let held = |chunks: &[Arc<Vec<Value>>]| chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
+        let mut scans = lock(&self.scans);
+        scans.retain(|_, scan| scan.used.elapsed() < IDLE);
+        let key: Vec<PathBuf> = files.iter().map(|(path, _, _)| path.clone()).collect();
+        let kept = scans.entry(key).or_insert_with(|| KeptScan {
+            taken: Vec::new(),
+            scanner: Scanner::default(),
+            used: Instant::now(),
+        });
+        // It goes on from where it was only while every file is the one it took in and only the
+        // newest grew: a record appended to an older file belongs before what came after it.
+        let last = files.len().saturating_sub(1);
+        let goes_on = kept.taken.len() == files.len()
+            && kept.taken.iter().zip(&files).enumerate().all(|(n, ((generation, took), (_, now, chunks)))| {
+                generation == now && (n == last || *took >= held(chunks))
+            });
+        if !goes_on {
+            kept.scanner = Scanner::default();
+            kept.taken = files.iter().map(|(_, generation, _)| (*generation, 0)).collect();
+        }
+        for ((_, _, chunks), (_, took)) in files.iter().zip(kept.taken.iter_mut()) {
+            let fresh: Vec<&Value> = chunks.iter().flat_map(|chunk| chunk.iter()).skip(*took).collect();
+            self.counters.audit_records_scanned.fetch_add(fresh.len() as u64, Ordering::Relaxed);
+            *took += fresh.len();
+            fresh.into_iter().for_each(|record| kept.scanner.take(record));
+        }
+        kept.used = Instant::now();
+        let scan = kept.scanner.since(since);
+        while scans.len() > MOST_SCANS {
+            let Some(oldest) = scans.iter().min_by_key(|(_, scan)| scan.used).map(|(key, _)| key.clone()) else {
+                break;
+            };
+            scans.remove(&oldest);
+        }
+        scan
     }
 
     /// The alerts recorded since `since` (ms), oldest first, as the inbox shows them. They were
@@ -436,52 +526,18 @@ impl ReadCache {
     /// looks through no record, and an alert appended since the last look is in this one.
     pub fn alerts(&self, dir: &Path, now: i64, since: i64) -> Vec<AlertNote> {
         let mut out = Vec::new();
-        self.kept_records(dir, files_of_window(now, since), |file| {
+        self.kept_audit(dir, files_of_window(now, since), |_, file| {
             out.extend(file.alerts.iter().filter(|alert| alert.at >= since).cloned());
         });
         out
     }
 
-    /// Every model call the audit files of the last `days` hold, oldest file first, read once for
-    /// each append: the week's cost and every plane's spending are counted from these.
+    /// Every model call the audit files of the last `days` hold, oldest file first, taken from
+    /// each line as it was read for everything else: the week's cost and every plane's spending
+    /// are counted from these.
     pub fn logged_calls(&self, dir: &Path, days: usize) -> Vec<Arc<Vec<LoggedCall>>> {
-        let mut files = crate::audit_log::audit_files(dir, days);
-        files.reverse();
         let mut out = Vec::new();
-        for file in files {
-            let position = {
-                let mut kept = lock(&self.calls);
-                evict(&mut kept, |file| file.used);
-                let entry = kept.entry(file.clone()).or_insert_with(Appended::new);
-                entry.used = Instant::now();
-                entry.position.clone()
-            };
-            // Read outside the lock: a past day's file is tens of megabytes, and the board's
-            // snapshot should not wait for it behind another reader.
-            let mut moved = position.clone();
-            let fresh = moved.advance(&file).map(|appended| {
-                let calls: Vec<LoggedCall> =
-                    String::from_utf8_lossy(&appended.lines).lines().filter_map(audit::logged_call).collect();
-                (appended.restarted, appended.lines.len() as u64, calls)
-            });
-            let mut kept = lock(&self.calls);
-            let entry = kept.entry(file.clone()).or_insert_with(Appended::new);
-            // Another reader took the same lines in meanwhile: theirs stand.
-            if entry.position == position {
-                entry.position = moved;
-                match fresh {
-                    None => entry.chunks.clear(),
-                    Some((restarted, read, calls)) => {
-                        if restarted {
-                            entry.chunks.clear();
-                        }
-                        self.counters.audit_bytes_read.fetch_add(read, Ordering::Relaxed);
-                        entry.take_in(calls);
-                    }
-                }
-            }
-            out.extend(entry.chunks.iter().cloned());
-        }
+        self.kept_audit(dir, days, |_, file| out.extend(file.calls.0.iter().cloned()));
         out
     }
 
@@ -849,6 +905,241 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(&next).unwrap();
         assert!(cache.alerts(dir.path(), now, day).is_empty(), "a log that is gone has no alerts");
+    }
+
+    /// Lines of every kind a scan, the inbox, and the cost index read, at second `s` of a day.
+    struct Lines {
+        day: &'static str,
+    }
+
+    impl Lines {
+        fn at(&self, s: u32) -> String {
+            format!("{}T10:{:02}:{:02}+00:00", self.day, s / 60, s % 60)
+        }
+
+        fn ms(&self, s: u32) -> i64 {
+            audit::ms_of(&self.at(s)).unwrap()
+        }
+
+        fn line(&self, s: u32, source: &str, payload: Value) -> String {
+            format!(
+                "{}\n",
+                json!({ "payload": payload, "seq": s, "session": "s1", "source": source, "ts": self.at(s) })
+            )
+        }
+
+        fn call(&self, s: u32, id: &str) -> String {
+            self.line(
+                s,
+                "agent",
+                json!({ "type": "message_end", "message": { "role": "assistant",
+                "content": [ { "type": "toolCall", "id": id, "name": "bash", "arguments": { "command": "ls" } } ],
+                "usage": { "input": 5 }, "stopReason": "toolUse", "timestamp": 1 } }),
+            )
+        }
+
+        fn result(&self, s: u32, id: &str, text: &str) -> String {
+            self.line(
+                s,
+                "agent",
+                json!({ "type": "message_end", "message": { "role": "toolResult", "toolCallId": id,
+                "content": [ { "type": "text", "text": text } ], "isError": false } }),
+            )
+        }
+
+        fn finished(&self, s: u32, id: &str, ms: u64) -> String {
+            self.line(
+                s,
+                "pulse",
+                json!({ "id": format!("p-{s}"), "causation": null,
+                "payload": { "kind": "toolFinished", "callId": id, "durationMs": ms } }),
+            )
+        }
+
+        /// Everything else a scan counts or keeps, and a chat call the cost index counts.
+        fn others(&self, s: u32) -> String {
+            [
+                self.line(s, "approval", json!({ "stage": "guardian", "autoApproved": s.is_multiple_of(2) })),
+                self.line(s, "fabric", json!({ "result": { "isError": s.is_multiple_of(3) } })),
+                self.line(s, "alert", json!({ "level": "error", "message": format!("alert {s}"), "at": self.at(s) })),
+                self.line(
+                    s,
+                    "harness",
+                    json!({ "retry": { "type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
+                    "delayMs": 10, "errorMessage": "busy" } }),
+                ),
+                self.line(
+                    s,
+                    "approval",
+                    json!({ "request": { "callId": format!("q{s}"), "tool": "bash", "summary": "ls" } }),
+                ),
+                self.line(
+                    s,
+                    "approval",
+                    json!({ "decision": { "callId": format!("q{s}"), "approved": true, "note": "" } }),
+                ),
+                self.line(
+                    s,
+                    "chat",
+                    json!({ "type": "message_end", "message": { "role": "assistant", "content": [],
+                    "usage": { "input": 3 }, "stopReason": "stop", "timestamp": 1 } }),
+                ),
+            ]
+            .concat()
+        }
+
+        /// A tool call with its result and its pulse, and the others, at `s` and the seconds after.
+        fn work(&self, s: u32, id: &str) -> String {
+            [
+                self.call(s, id),
+                self.result(s + 1, id, &format!("out {id}")),
+                self.finished(s + 2, id, 700),
+                self.others(s + 3),
+            ]
+            .concat()
+        }
+    }
+
+    /// What a scan holds, as text to compare: every call, tool, note, pulse, and count.
+    fn told(scan: &AuditScan) -> String {
+        let calls: Vec<_> = scan.calls.iter().map(|call| (call.at, call.usage.input_tokens)).collect();
+        let tools: Vec<_> = scan
+            .tools
+            .iter()
+            .map(|tool| (tool.at, tool.call_id.clone(), tool.duration_ms, tool.output.clone(), tool.ended))
+            .collect();
+        let notes: Vec<_> = scan
+            .harness
+            .iter()
+            .map(|note| {
+                let decided = match &note.note {
+                    audit::Note::Approval { decided, .. } => decided.as_ref().map(|(at, yes, _)| (*at, *yes)),
+                    _ => None,
+                };
+                (note.at, note.plane, decided)
+            })
+            .collect();
+        let counts = (
+            scan.guardian_auto_approved,
+            scan.guardian_escalated,
+            scan.fabric_calls,
+            scan.fabric_errors,
+            scan.alert_errors,
+        );
+        format!("{calls:?} {tools:?} {notes:?} {:?} {counts:?}", scan.pulses)
+    }
+
+    /// Decision D157: each audit byte is read once for every reader (the scans, the inbox, the
+    /// cost index), a look at a log nothing was appended to reads no byte and takes in no record,
+    /// and an append is read and taken into the kept scan alone, which still gives, for any
+    /// window, what a scan from nothing gives.
+    #[test]
+    fn every_reader_shares_one_read_and_a_kept_scan_takes_in_only_what_was_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let lines = Lines { day: "2026-11-25" };
+        let file = dir.path().join("2026-11-25.jsonl");
+        let first: String = (0..10).map(|n| lines.work(n * 10, &format!("w{n}"))).collect();
+        std::fs::write(&file, &first).unwrap();
+        let now = lines.ms(600);
+        let windows = [lines.ms(0) - 86_400_000, lines.ms(35), lines.ms(81), now];
+        let fresh = |since: i64| told(&ReadCache::new().audit_scan(dir.path(), now, since));
+
+        for since in windows {
+            assert_eq!(told(&cache.audit_scan(dir.path(), now, since)), fresh(since), "from {since}");
+        }
+        let calls: usize = cache.logged_calls(dir.path(), 2).iter().map(|chunk| chunk.len()).sum();
+        assert_eq!(calls, 20, "a worker's and chat's call of each piece of work, from the same read");
+        assert_eq!(cache.alerts(dir.path(), now, windows[0]).len(), 10);
+        let records: usize = cache.audit_records(dir.path(), 2).iter().map(|chunk| chunk.len()).sum();
+        let stats = cache.stats();
+        assert_eq!(stats.audit_bytes_read, first.len() as u64, "every byte read once, for every reader");
+        assert_eq!(stats.audit_records_scanned, records as u64, "every record taken in once, for every window");
+
+        for since in windows {
+            cache.audit_scan(dir.path(), now, since);
+            cache.logged_calls(dir.path(), 2);
+            cache.alerts(dir.path(), now, since);
+        }
+        assert_eq!(cache.stats(), stats, "nothing appended: nothing read, nothing taken in");
+
+        // A result whose call is already taken in, and more work: only these are read and taken in.
+        let appended = [lines.call(200, "late"), lines.result(201, "w9", "again"), lines.work(210, "w10")].concat();
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(appended.as_bytes()).unwrap();
+        for since in windows {
+            assert_eq!(told(&cache.audit_scan(dir.path(), now, since)), fresh(since), "from {since}, after the append");
+        }
+        let now_records: usize = cache.audit_records(dir.path(), 2).iter().map(|chunk| chunk.len()).sum();
+        let after = cache.stats();
+        assert_eq!(after.audit_bytes_read - stats.audit_bytes_read, appended.len() as u64);
+        assert_eq!(after.audit_records_scanned - stats.audit_records_scanned, (now_records - records) as u64);
+        let late = cache.audit_scan(dir.path(), now, windows[0]);
+        assert_eq!(late.tools.iter().find(|tool| tool.call_id == "late").and_then(|tool| tool.duration_ms), None);
+    }
+
+    /// A kept scan starts again whenever what it took in is no longer what the files hold: a file
+    /// replaced by another or cut short, an older file grown, the next day's file begun (the files
+    /// of a window turn over), and a file gone. Each time it gives what a scan from nothing gives.
+    #[test]
+    fn a_kept_scan_starts_again_when_a_file_is_not_the_one_it_took_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let (one, two) = (Lines { day: "2026-11-25" }, Lines { day: "2026-11-26" });
+        let (first, second) = (dir.path().join("2026-11-25.jsonl"), dir.path().join("2026-11-26.jsonl"));
+        let now = two.ms(900);
+        let since = one.ms(0) - 86_400_000;
+        let same = |what: &str| {
+            let kept = told(&cache.audit_scan(dir.path(), now, since));
+            assert_eq!(kept, told(&ReadCache::new().audit_scan(dir.path(), now, since)), "{what}");
+            kept
+        };
+        let taken = || cache.stats().audit_records_scanned;
+        std::fs::write(&first, (0..4).map(|n| one.work(n * 10, &format!("a{n}"))).collect::<String>()).unwrap();
+        let whole = same("read first");
+        assert!(whole.contains("\"a3\""));
+
+        // Replaced by another log, longer, of other calls.
+        let draft = dir.path().join("draft");
+        std::fs::write(&draft, (0..6).map(|n| one.work(n * 10, &format!("b{n}"))).collect::<String>()).unwrap();
+        std::fs::rename(&draft, &first).unwrap();
+        let before = taken();
+        let replaced = same("replaced");
+        assert!(replaced.contains("\"b5\"") && !replaced.contains("\"a0\""), "nothing of the old file: {replaced}");
+        // Nine records a scan reads of each piece of work: chat's own call is its turn log's.
+        assert_eq!(taken() - before, 6 * 9, "every record of the new file, once");
+
+        // Cut short, then written again in place.
+        std::fs::write(&first, one.work(0, "c0")).unwrap();
+        let cut = same("cut short");
+        assert!(cut.contains("\"c0\"") && !cut.contains("\"b0\""), "{cut}");
+
+        // The next day's file begins: the window's files are others, read in their order.
+        std::fs::write(&second, two.work(0, "d0")).unwrap();
+        let both = same("a new day");
+        assert!(both.find("\"c0\"") < both.find("\"d0\""), "oldest file first: {both}");
+        let before = taken();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&second)
+            .unwrap()
+            .write_all(two.work(10, "d1").as_bytes())
+            .unwrap();
+        same("the newest file grew");
+        assert_eq!(taken() - before, 9, "only what the newest file was appended");
+
+        // A late writer appends to the older file: its records come before the newer file's.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first)
+            .unwrap()
+            .write_all(one.work(500, "c1").as_bytes())
+            .unwrap();
+        let grown = same("an older file grew");
+        assert!(grown.find("\"c1\"") < grown.find("\"d0\""), "{grown}");
+
+        std::fs::remove_file(&second).unwrap();
+        let gone = same("a file gone");
+        assert!(!gone.contains("\"d0\""), "{gone}");
     }
 
     fn built(cache: &ReadCache, home: &Path, file: &Path, salt: &str, builds: &Cell<u32>) -> String {

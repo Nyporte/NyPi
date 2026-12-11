@@ -88,7 +88,7 @@ Notable module folders:
 | `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `mcp_call.rs` (how an agent names a call of an MCP tool, eagerly or through agy's lazy `call_mcp_tool`, for the lockdown, the fabric, and the Inspector; decision D140), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
 | `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history, the line a harness note opens with, and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it), `state.rs` (what chat is doing, one state behind one lock, decision D129) |
 | `nypi-core/src/principal/` | The Principal (§4.2.3): `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `acp.rs` (its turns in a coding agent: the warm program, a session for each activation, the MCP bridge to its tools; decision D137), `lockdown.rs` (which of an agent's calls may run), `fallback.rs` (what each activation runs on, the cooldown, the handover to NyPi's own loop), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
-| `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `activations.rs` (the Principal's activations as the board and the economics read them, decision D135), `traces.rs` (the causal graph across the planes), `story.rs` (a worker's task as steps, decision D135), `pulses.rs` (the chain behind a pulse) |
+| `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader: each audit file read once for every reader, the kept scans, the views), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes, kept as records come in, `Scanner`, decision D157), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `activations.rs` (the Principal's activations as the board and the economics read them, decision D135), `traces.rs` (the causal graph across the planes), `story.rs` (a worker's task as steps, decision D135), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`, the six `vault_*` tools in `vault.rs`, `asset_manage` in `assets.rs`) |
 | `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes, and a text replaced with the version before it kept), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs`; and beneath every process (decision D130) `home.rs` (`Paths`, `real_path`, `lexical_path`), `process_status.rs` (the run files, `process_alive`), `round_lock.rs` |
 | `nypi-ai/src/providers/` | One adapter per wire, each keeping only what its wire says differently; `common.rs` is what they share (reading an event stream, failing a reply, safe tool ids, the temperature rule; decision D126) |
@@ -99,7 +99,7 @@ Notable module folders:
 | `nypi-node/src/` | The node (§4.9): `lib.rs`, `link.rs`, `journal.rs`, `frame.rs` (what it says, kept to a line), `lines.rs` (the one bounded line reader, decision D134), `accept.rs` (taking connections past a passing error), `harness.rs`, `fabric_mcp.rs`, `identity.rs` |
 | `nypi-mesh/src/` | The mesh (§4.9, decision D130): `instance.rs` (what this machine is), `pairing.rs` (the register of peers, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `epoch.rs` (proof of the hub's epoch, decision D133), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`), `state.rs` and `standby.rs` (the hub's state, copied and moved), `owner_socket.rs` (the owner-only sockets in `run/`), `settings.rs` (`MeshSettings`); `nypi-hub/src/mesh.rs` hands it what it uses of the settings |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
-| `nypi-board/src/` | The board service (decision D122): `lib.rs` (the service, `Host`; `host` and `Hosted`, the board inside the hub on a runtime of its own, decision D127; `run`, the board on its own with no hub), `hub.rs` (the live picture, from the desk's reports), `web.rs` (the API and the live stream), `feed.rs` (the traces that changed), `planes.rs` (chat, the Principal, the vault), `records.rs` (the inbox, the task tree, devices, raw events), `story.rs` (a task's page), `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `settings.rs`, `failure.rs` (why a read gave nothing, as its status), `public.rs` (browsers through the entry); `fixture.rs` is the tests' |
+| `nypi-board/src/` | The board service (decision D122): `lib.rs` (the service, `Host`; `host` and `Hosted`, the board inside the hub on a runtime of its own, decision D127; `run`, the board on its own with no hub; the home screen and what wakes it; `stamps`, the board's one look at a file's state, decision D157), `hub.rs` (the live picture, from the desk's reports), `web.rs` (the API and the live stream), `feed.rs` (the traces that changed), `planes.rs` (chat, the Principal, the vault), `records.rs` (the inbox, the task tree, devices, raw events), `story.rs` (a task's page), `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `settings.rs`, `failure.rs` (why a read gave nothing, as its status), `public.rs` (browsers through the entry); `fixture.rs` is the tests' |
 | `nypi-core/src/` (board) | `board_link.rs` (the home's `Desk` and each runtime's `BoardLink`, `PlaneReporter`, `RunControl`, `committed`; decision D127), `flight.rs` (`FlightTracker`, the one reading of what a turn, an activation, or a task's run wrote, with its `FlightMeta`) |
 | `nypi-cli/src/` | The program (decision D136): `main.rs` (the process starts and ends), `cli.rs` (what it takes), `dispatch.rs` (where a run goes: the home's one hub, one this terminal holds, or a runtime of its own), `admin.rs` (the hub's commands, here and for a personal machine), `supervisor.rs` (the services it keeps, as one `Managed` each) with `supervisor/service_manager.rs` (the LaunchAgent, the systemd unit, the links), `conversation.rs` and `client.rs` (the terminals' side of a thread) |
 | `nypi-cli/src/tui/` | The full-screen interface: `app.rs` (state from records), `view.rs` (drawing), `input.rs` |
@@ -429,7 +429,8 @@ and commands that are the user's alone (`nypi trust`, `nypi supervisor`, `nypi h
 `nypi devices`, `nypi send`, `nypi attach`, `nypi secrets`, `nypi pair`, `nypi update`), whatever path
 `nypi` is run by and whatever global flags come before the subcommand (`~/.nypi/bin/nypi --mode text update`,
 decision D99). A block is an error result the model reads
-and an `Alert` the user sees (principle A3).
+and an `Alert` the user sees (principle A3). An alert is recorded in the audit log, then delivered to the front end,
+and the board of the process is told (`CommittedLog::Alert`, decision D157), so its inbox shows it at once.
 
 The guard and the policy read a command one way (decision D134, `inspector/shell.rs`): `shell::read` splits it as a
 shell would (quotes, newlines, pipelines, subshells, `$(...)`, backticks, here-documents, wrappers such as `sudo` and
@@ -1921,6 +1922,8 @@ Lucia is the General Manager of the user's affairs, not only a doer (principle B
 
 **The task ledger** (decision D22, `ledger.rs`). `~/.nypi/tasks/ledger.jsonl` is an append-only event log; each line
 is synced before the step it announces, and a task's state is the fold of its events. Only the harness writes it.
+Its fold is a snapshot its readers share (`Ledger::snapshot`, decision D157): the board and the read model read it
+many times a minute, and it is copied only when an event arrives while one of them still holds the last one.
 
 - States: `Planned`, `Running`, `BlockedOnUser`, `Done`, `Failed`, `Cancelled`, `Stalled`, `Waiting`.
 - Every run of a runtime is a task: `created` (goal, full prompt, owner, origin, session, working folder and device,
@@ -2011,7 +2014,9 @@ where it is tracked, steered, and reviewed.
 The user's short-, medium-, and long-term goals live in `~/.nypi/goals.md` (decision D26, `goals.rs`): Markdown the
 user edits freely, one checkbox line per goal under `## Short` / `## Medium` / `## Long` (or 短期 / 中期 / 长期),
 with optional ` · next: … · due: YYYY-MM-DD · dir: … · vault: 10-projects/<slug>` fields and a hidden
-`<!-- g-xxxxxx -->` id (a goal written by hand gets a stable id from its text).
+`<!-- g-xxxxxx -->` id (a goal written by hand gets a stable id from its text). A change through `GoalsFile` tells
+the board of its process (decision D157), whose home screen shows the goals with the tasks that serve them, and so
+does a vault note written or archived through the vault's tools, which a goal's `plan.md` is.
 
 - Open goals (up to 25) are the worker's `<goals>` section, with the rule to relate work to them.
 - The agent changes them only through the `goals` tool (`list`, `add`, `update`, `done`, `reopen`), which edits single
@@ -2374,7 +2379,7 @@ which are the hub's.
   over a device's current link in `routing.rs`, ACP sessions in `acp.rs`). One link per machine name; each node is pinged every 20 s and a
   link silent for 65 s is dropped; a node that says hello under a name already connected is let in at once when the old
   link does not answer a ping within 3 s. It writes `~/.nypi/devices.json` (what each machine last reported, connected
-  or last seen). The hub's own node is in its process, on `run/nodes.sock`, which carries the node protocol only.
+  or last seen), and each write tells the board of its process (decision D157). The hub's own node is in its process, on `run/nodes.sock`, which carries the node protocol only.
 - **Two instances** (decision D93, `nypi-mesh/src/instance.rs`). A machine is the hub or a node of one, as
   `~/.nypi/instance.json` says: `mode`, `name`, `instanceId` (made once), `epoch` (the hub's term it knows of),
   `hubFingerprint` (the hub key it trusts), `trust`, the hub's `direct` addresses last heard, and `down` when its
@@ -2437,7 +2442,7 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   (`pairing.rs`) take turns in the process on one lock per folder and between processes on a record lock tried for
   three seconds, never written without it (decision D128); the hub runs them off its workers. Each write wakes what
   waits on it in the process (`pairing::Devices`): a machine waiting for the user's answer, the telling of a
-  browser's request, the closing of an unpaired machine's links. Only what another process wrote is looked for, and
+  browser's request, the closing of an unpaired machine's links, and the board's home screen (decision D157). Only what another process wrote is looked for, and
   slowly (every 2 s for an answer, 30 s for a browser's request, 60 s for the register).
 - **The hub's direct addresses** (decision D94, `direct.rs`). The hub listens on `hub.listen` (default `0.0.0.0:7681`
   and `[::]:7681`, the IPv6 one IPv6-only) with the same pinned TLS. Every ten seconds it works out its direct
@@ -2607,18 +2612,25 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   serialized and no socket. Watching never slows a run: a report the board has no room for is dropped and counted,
   except one it cannot do without (a runtime joining or leaving, an approval, a flight's end), which waits its turn
   off the run's path. A process with no board in it has no link and spends nothing on one.
-- **Hints of what was written** (decision D122). When a plane writes a record the board shows (a chat turn, an
-  activation's step, its index line, `principal/status.json`, a decision, a ledger event), the writer calls
-  `board_link::committed`, which hands the home's `Desk` a `Report::Committed { log, ids }` (the activation or the
-  tasks); a full queue drops it, and nothing waits. The record is on disk already; the hint only says to read it now.
+- **Hints of what was written** (decisions D122, D157). When a plane writes a record the board shows (a chat turn, an
+  activation's step, its index line, `principal/status.json`, a decision, a ledger event), or NyPi writes in the
+  process a store the home screen shows (an alert raised, by `Trail::alert`; a goal added or changed, by `goals.md`'s
+  writer; a vault note written or archived through the vault's tools, a goal's `plan.md` among them; the register of
+  devices, by the hub's `Nodes`), the writer calls `board_link::committed`, which hands the home's `Desk` a
+  `Report::Committed { log, ids }` (`CommittedLog` names which; `ids` the activation or the tasks, empty for the
+  stores); a full queue drops it, and nothing waits. The record is on disk already; the hint only says to read it now.
   The board turns it into a change for its streams and its trace feed. A live stream reads the logs it shows
   (`chat=1`, `activation=<id>`) at once when a hint names them, a task's story when a ledger hint names its task, and
-  the home snapshot is computed
-  again; besides, each stream looks at the files' stamps itself, every 30 s inside the hub (`LOOK_HOSTED`: what
-  another process wrote, such as `nypi tasks`, or a hint that was dropped) and every 5 s on its own (`LOOK_ALONE`),
-  where nothing hints. The home snapshot is read on its timer only while
-  a stream follows it; `/api/now` and a stream's first view read it fresh when nobody did (decision D132). A live
-  stream ends as soon as the board stops or its reader goes, letting its viewer go at once.
+  the home snapshot is computed again, as it is on the devices folder's own signal (`pairing::Devices`: a join request
+  asked or answered, a machine or browser admitted or removed, nypi-mesh's, which knows nothing of the board) and on
+  the settings' (`shared::settings_changed`, which `save_global` gives). Besides, each stream and the home snapshot
+  look at what they show themselves, every 30 s inside the hub (`LOOK_HOSTED`: what another process wrote, such as
+  `nypi tasks` or a settings file edited by hand, a hint that was dropped, and what only time changes, such as a join
+  request expiring) and every 5 s on its own (`LOOK_ALONE`), where nothing hints; the home snapshot was read every
+  2 s before decision D157, since join requests, the register, goals, and plans said nothing. A file's state is looked
+  at one way (`stamps`, the read model's `FileStamp`: its length, its time, and which file it is). The home snapshot
+  is read only while a stream follows it; `/api/now` and a stream's first view read it fresh when nobody did
+  (decision D132). A live stream ends as soon as the board stops or its reader goes, letting its viewer go at once.
 - **The traces that changed** (decision D122, `feed.rs`). A stream with `traces=1` gets `traces` events: the
   summaries that changed since it last said, each whole as `/api/traces` lists it, and `removed` for a trace gone
   though not old (chat's turn in flight that became its record, or one whose flight ended with no record at all,
@@ -2744,15 +2756,16 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   250 ms.
 - **Only what is read** (decision D147). A field, a type, or an endpoint of the board's API is there for a reader,
   the page or NyPi.app, and goes with its last one: before one is added or kept, both clients are searched for who
-  reads it. The home screen (`Now`) is held to this most strictly, since it is made again every two seconds while a
-  stream follows it. It carries what waits (the inbox), the runtimes that report, the tree of tasks and the goals
+  reads it. The home screen (`Now`) is held to this most strictly, since it is made again at every hint and every look
+  while a stream follows it. It carries what waits (the inbox), the runtimes that report, the tree of tasks and the goals
   they serve, the devices, and the two planes (whether chat is in use; the Principal's stack, queue, decisions, and
   cost today; each one's flight in brief), and nothing that only one view shows: the Vault view opens the note
   changed last from the list it reads itself (`/api/vault`, of each folder the 200 notes changed last), and Health
   reads the day's spend (`/api/telemetry`). A look costs what
   changed: the day's alerts are kept by the board's `ReadCache` as the audit log's lines are read (§4.12), so a look
   at a log nothing was appended to reads none of it and goes over none of its records, and an alert written since is
-  in the very next look. The page
+  in the very next look; the ledger is read as the snapshot its readers share (`Ledger::snapshot`, §4.5), never
+  copied. The page
   ships inside the binary that serves it, so it holds no branch for a board of another version.
 - **Facts on the wire, words on the page** (decision D148). What the board says of a state is a typed fact of
   `nypi-board-proto`, which `ts-rs` renders as a union: the plane (`Plane`), a flight's or a process's step
@@ -2818,8 +2831,10 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   their own. A trace's spans carry
   their time on one clock and their tokens and cost; what is in flight is laid over them. Prompts are not kept for
   this: a span shows what the logs hold. The list and telemetry read the audit log through the board's `ReadCache`
-  (decisions D115, D121): each file trimmed to what a scan reads, kept in the board's memory, and read again only from
-  where it was left; the Live view asks once for the window back to its oldest turn and follows the stream's changed
+  (decisions D115, D121, D157): each file trimmed to what a scan reads, kept in the board's memory, and read again
+  only from where it was left, and the scan of it kept too, taking in only the records appended since the last look,
+  with the traces' links (the turns, the activation index, the ledger, the journal) kept while those logs stand, so a
+  read after a hint that changed none of them indexes nothing again; the Live view asks once for the window back to its oldest turn and follows the stream's changed
   traces after that (decision D122). What needs whole records reads only its window through `ReadCache::load_window` (decision D117), which
   tells a line's time and cause from its raw text (the log's keys are sorted: `cause` first, `ts` last) and parses
   only the lines its reader keeps: a task's story the lines that name it, with those of its own pulses' chain for what
@@ -3066,7 +3081,11 @@ the only record (decision D107); the read model writes nothing and keeps no trac
   hangs in another trace says where it was reviewed. Logs written before D121 carry no `trace_id` and no delivery
   marker: among them alone, a direct task's answer is still matched to its journal line by time and headline, and
   nothing newer is ever matched that way. An audit record is of the task it names (decision D135); one written before
-  names none, and is placed by the chain of its task's pulses, then by its session within a minute of the task. The board draws the graph as spans; `inspect_system` (`view: traces`) and
+  names none, and is placed by the chain of its task's pulses, then by its session within a minute of the task. What
+  links (`Links`: the turns and the activations their signals became, the activation index, the ledger's snapshot, the
+  journal, and the direct deliveries among them, those before D121 matched over every such line whatever window is
+  asked) is a view of the reader's `ReadCache`, kept while those four logs stand (decision D157); `Store::open` adds
+  only what is read afresh for each answer, the Principal's status and which activations a process holds. The board draws the graph as spans; `inspect_system` (`view: traces`) and
   `nypi trace <c-…|a-…|t-…>` describe it in text.
 - **A task's story** (`story.rs`, decision D135). Every round and resume of a task, as steps: what it was asked, the
   models' words, the tools with their results, the notes of the harness. `Scope` says which records are of it: those
@@ -3087,11 +3106,14 @@ the only record (decision D107); the read model writes nothing and keeps no trac
 - **`ReadCache`** (`cache.rs`). What is kept between reads belongs to whoever reads, never to the process: the board
   holds one, the hub's conversation holds one for chat's lookups and the Principal's reviews (`ChatOptions::reads`,
   `observe::Sources::reads`, `PrincipalParts::reads`), and a command or a test makes its own; dropping it lets go of
-  everything it kept. It keeps each audit file's records as far as a scan reads them, read again only from where it
-  was left, and beside them the alerts among them, taken out as each line is read, so the board's inbox, which asks
-  at every look, reads only what was appended (decision D147); window marks by which a window seeks to its start
-  (decision D120); each file's model calls, read once per
-  append; what is made of one whole file (a session's steps, whether a task left a change unchecked, an activation),
+  everything it kept. It reads each audit file once for every reader, from where it was left, each line parsed once
+  (decision D157), and keeps of it side by side the records as far as a scan reads them, the alerts among them, so
+  the board's inbox, which asks at every look, reads only what was appended (decision D147), and the model calls the
+  cost index counts; a scan of the files a window reaches (`audit::Scanner`, at most eight sets of files), taking in
+  only the records appended to the newest file since the last look and cutting the window from what it holds when
+  asked, and starting again when a file it took in is not the one it was (replaced, cut short, or gone), an older
+  file grew, or the window's files turned over (decision D157); window marks by which a window seeks to its start
+  (decision D120); what is made of one whole file (a session's steps, whether a task left a change unchecked, an activation),
   once per state of that file, within 48 MB of what is kept rather than of what was read, so a list of hundreds of
   finished tasks parses none of them again (decision D135); and views a caller builds once per
   state of the files it read (stamped before reading, so a file changed during a build shows changed at the next
@@ -3099,7 +3121,7 @@ the only record (decision D107); the read model writes nothing and keeps no trac
   (`FileStamp`), so one written whole and renamed into place at the same length is seen to be another. A session is
   read line by line, and one past 256 MB is said to be unread. Files gone from disk or unasked for
   two hours are let go (looked for at most once a minute), each kind keeps at most 96 files or 64 views (least recently used first), and builds and
-  parses run outside its locks, except the audit records', which a second reader waits for rather than parse the same
+  parses run outside its locks, except the audit files' and the kept scans', which a second reader waits for rather than parse the same
   lines again.
 
 ## 5. Decisions

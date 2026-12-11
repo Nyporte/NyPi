@@ -70,9 +70,11 @@ impl Trail {
         self.audit.record(source, payload);
     }
 
-    /// Raise an alert: recorded, then delivered to the front end.
+    /// Raise an alert: recorded, then delivered to the front end, and the board of this process
+    /// told that its inbox has one more (decision D157).
     fn alert(&self, alert: Alert) {
         self.record("alert", serde_json::to_value(&alert).unwrap_or(Value::Null));
+        crate::board_link::committed(self.audit.dir(), crate::board_link::CommittedLog::Alert, Vec::new());
         self.alerts.raise(alert);
     }
 }
@@ -1153,5 +1155,30 @@ mod tests {
         ] {
             assert_eq!(probe.ask(tool, kind, arguments.clone(), &[]).await, Went::Reviewer, "{tool} {arguments}");
         }
+    }
+
+    /// Decision D157: an alert raised tells the board of the process that its inbox has one more,
+    /// once its record is written, so the home screen needs no timer to show it.
+    #[tokio::test]
+    async fn an_alert_raised_wakes_the_board_of_its_home() {
+        use crate::board_link::{CommittedLog, Desk, Report};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (desk, mut reports) = Desk::open(home.path()).unwrap();
+        let (alerts, mut raised) = mpsc::unbounded_channel();
+        let inspector = Inspector::new(
+            &paths,
+            "s",
+            &ApprovalSettings::default(),
+            alerts,
+            guard_in(home.path(), home.path(), false),
+        );
+        inspector.alert(Alert::new(AlertLevel::Error, "The disk is nearly full"));
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await.expect("a hint within 10 s");
+        assert!(matches!(report, Some(Report::Committed { log: CommittedLog::Alert, .. })), "{report:?}");
+        assert!(raised.recv().await.is_some(), "the front end is told too");
+        let written = crate::read_model::ReadCache::new().alerts(&paths.audit(), i64::MAX / 2, 0);
+        assert_eq!(written.len(), 1, "its record was there before the hint");
+        drop(desk);
     }
 }

@@ -18,8 +18,8 @@ use nypi_board_proto::{Plane, TraceSummary};
 use nypi_core::config::Paths;
 use tokio::sync::{Notify, broadcast};
 
-use super::Board;
 use super::hub::{Change, FlightChange};
+use super::{Board, Stamp};
 
 /// How long changes gather before the traces are read: a model call writes its activation's step,
 /// the ledger, and a decision within moments of each other.
@@ -99,14 +99,6 @@ fn moved(change: &Change, ids: &mut HashSet<String>) -> bool {
     }
 }
 
-/// A file's length and time of change.
-type Stamp = Option<(u64, std::time::SystemTime)>;
-
-fn stamp(path: &std::path::Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
-}
-
 /// What the traces are read from, as stamps: the planes' logs, and the newest audit file, which
 /// every model call and tool call of any plane grows.
 fn stamps(paths: &Paths) -> Vec<Stamp> {
@@ -118,7 +110,7 @@ fn stamps(paths: &Paths) -> Vec<Stamp> {
         paths.ledger(),
     ];
     files.extend(nypi_core::audit_log::audit_files(&paths.audit(), 1));
-    files.iter().map(|file| stamp(file)).collect()
+    super::stamps(&files)
 }
 
 /// What changed between the traces read before (`known`) and now (`fresh`), and `fresh` kept as

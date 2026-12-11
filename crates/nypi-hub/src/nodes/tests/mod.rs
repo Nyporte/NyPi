@@ -127,6 +127,46 @@ async fn a_node_registers_over_a_socket_answers_calls_and_is_kept_in_the_registe
     serving.abort();
 }
 
+/// Decision D157: every write of the register tells the board of the hub's home, after the
+/// register is on disk: the hub's own start, a device coming on its link, and its going away.
+#[tokio::test]
+async fn the_register_tells_the_board_whenever_it_is_written() {
+    use nypi_core::board_link::{CommittedLog, Desk, Report};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (_desk, mut reports) = Desk::open(home.path()).unwrap();
+    let mut written = async || loop {
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await.expect("a hint within 10 s");
+        match report {
+            Some(Report::Committed { log: CommittedLog::Devices, ids }) => {
+                return read_register(&paths).len() + ids.len();
+            }
+            Some(_) => continue,
+            None => panic!("the desk closed"),
+        }
+    };
+    let socket = home.path().join("n.sock");
+    let nodes = Nodes::open_with(&paths, Duration::from_millis(300));
+    assert_eq!(written().await, 0, "the hub's start writes the register");
+    let serving = tokio::spawn(nodes.clone().serve(UnixListener::bind(&socket).unwrap()));
+    let device = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let at = socket.clone();
+    device.spawn(async move {
+        let (read, write) = dial(&at).await.unwrap().into_split();
+        nypi_node::link::serve(laptop(), read, write).await
+    });
+    assert_eq!(written().await, 1, "a device on its link is in the register by the hint");
+    assert!(read_register(&paths)["laptop"].connected);
+    device.shutdown_background();
+    loop {
+        written().await;
+        if !read_register(&paths)["laptop"].connected {
+            break;
+        }
+    }
+    serving.abort();
+}
+
 /// A device whose old link died without a word (a dropped SSH tunnel) is let back in at
 /// once on its new link, not after the old one has been silent for a minute.
 #[tokio::test]

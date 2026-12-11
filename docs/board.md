@@ -363,9 +363,12 @@ steering queue, context usage, a retry wait) is published directly in process (d
   process are resumed or cancelled through the ledger, as `nypi tasks` does.
 
 **Only what is read (decision D147).** A field, a type, or an endpoint is there for a reader, the page or NyPi.app,
-and goes with its last one. The home screen (`/api/now`, and the stream's `now` event) is made again every two
-seconds while a stream follows it, so it carries only what is drawn from it: the inbox, the runtimes that report,
-the tree of tasks and the goals they serve, the devices, and the two planes in brief. What one view shows, that view
+and goes with its last one. The home screen (`/api/now`, and the stream's `now` event) is made again whenever what
+it shows was written (decision D157: a runtime's report, a join request or its answer, the register of machines, a
+goal or a project's plan, an alert, the settings) and, for what another process wrote, every 30 seconds inside the
+hub or every five on its own, so it carries only what is drawn from it: the inbox, the runtimes that report, the
+tree of tasks and the goals they serve, the devices, and the two planes in brief. Each audit file is read once,
+the ledger is a shared snapshot, and the traces' links are kept until a file they come from changes. What one view shows, that view
 reads where it is shown (the Vault its list, Health its telemetry).
 
 **Facts, not sentences (decision D148).** What the API and the stream say of a state is a tag of a typed set, with

@@ -2209,3 +2209,189 @@ async fn a_turns_attachments_are_shown_with_it() {
         }]
     );
 }
+
+/// Decision D157: the board's reads of logs that did not change read and parse none of them
+/// again (the audit log's bytes, its records into the kept scan, the links of the traces), and
+/// whatever changed is followed: an append is taken in alone, a log replaced or cut short, and
+/// the next day's audit file, each read as a board with nothing kept reads them.
+#[test]
+fn unchanged_logs_are_read_once_and_every_change_is_followed() {
+    use nypi_core::read_model::{CacheStats, ReadCache};
+
+    use super::fixture::{Home, chain};
+
+    let home = Home::new();
+    chain(&home, "plain words");
+    let board = Board::new(home.paths.clone(), test_host(), TOKEN.into(), None);
+    let ask = traces::TraceQuery { hours: 168, limit: usize::MAX, ..Default::default() };
+    // Every read of the board's that goes over the audit log, the ledger, and the traces' links.
+    let read = || {
+        let listed = traces::list(&board.reads, &board.paths, &ask, &[]).traces;
+        let now = board.compute_now();
+        let spent = telemetry::build(&board.reads, &board.paths, 7, 0, chrono::Utc::now());
+        (listed, now.graph, spent.tools)
+    };
+    let fresh = || {
+        let reads = ReadCache::new();
+        (
+            traces::list(&reads, &board.paths, &ask, &[]).traces,
+            telemetry::build(&reads, &board.paths, 7, 0, chrono::Utc::now()).tools,
+        )
+    };
+    let same_as_fresh = |what: &str| {
+        let (listed, _, tools) = read();
+        assert_eq!((listed, tools), fresh(), "{what}: the kept reads read as a board with nothing kept");
+    };
+    let costs = |stats: CacheStats| (stats.audit_bytes_read, stats.audit_records_scanned, stats.views_built);
+
+    let (first, graph, _) = read();
+    assert!(first.iter().any(|trace| trace.id == "c-1"), "{first:?}");
+    assert_eq!(graph.len(), 2, "{graph:?}");
+    same_as_fresh("first");
+    let quiet = board.reads.stats();
+    for _ in 0..3 {
+        assert_eq!(read().0, first);
+    }
+    let after = board.reads.stats();
+    assert_eq!(costs(after), costs(quiet), "a look at unchanged logs read, took in, or built nothing");
+    assert!(after.views_shared > quiet.views_shared, "the traces' links were shared");
+
+    // A worker's call appended: only its line is read and only its record taken in, and the links
+    // are not built again, since none of their logs changed.
+    let call = home.assistant(100, "p-1", "s1", super::fixture::usage(7, 0, 0, 1, 0.001), &[("w9", "bash", json!({}))]);
+    home.audit(std::slice::from_ref(&call));
+    same_as_fresh("an append");
+    let appended = board.reads.stats();
+    assert_eq!(appended.audit_bytes_read - after.audit_bytes_read, call.to_string().len() as u64 + 1);
+    assert_eq!(appended.audit_records_scanned - after.audit_records_scanned, 1);
+
+    // A turn of chat: its trace is there, the links built again for it.
+    home.turn(json!({ "turnId": "c-3", "at": home.ago(50), "origin": "userSay", "userText": "Hello",
+        "replyText": "Hi.", "traceId": "c-3", "tokens": 3, "cost": 0.0, "model": "faux/chat-1", "durationMs": 100 }));
+    assert!(read().0.iter().any(|trace| trace.id == "c-3"));
+    assert!(board.reads.stats().views_built > appended.views_built);
+    same_as_fresh("a turn appended");
+
+    // The ledger replaced by another, as a restored copy is: the child task is gone from it.
+    let ledger = std::fs::read_to_string(home.paths.ledger()).unwrap();
+    let kept: String =
+        ledger.lines().filter(|line| !line.contains("\"t-2\"")).map(|line| format!("{line}\n")).collect();
+    let draft = home.paths.ledger().with_extension("draft");
+    std::fs::write(&draft, kept).unwrap();
+    std::fs::rename(&draft, home.paths.ledger()).unwrap();
+    assert_eq!(board.compute_now().graph.len(), 1, "the home screen reads the replaced ledger");
+    same_as_fresh("the ledger replaced");
+
+    // The audit file cut short and written again in place, then the next day's begun.
+    let today = home.paths.audit().join(format!("{}.jsonl", home.now.format("%Y-%m-%d")));
+    let lines = std::fs::read_to_string(&today).unwrap();
+    std::fs::write(&today, lines.lines().take(2).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    same_as_fresh("the audit file cut short");
+    let tomorrow =
+        home.paths.audit().join(format!("{}.jsonl", (home.now + chrono::Duration::days(1)).format("%Y-%m-%d")));
+    let late = home.assistant(10, "p-1", "s1", super::fixture::usage(1, 0, 0, 1, 0.0), &[("w10", "bash", json!({}))]);
+    std::fs::write(&tomorrow, format!("{late}\n")).unwrap();
+    same_as_fresh("the next day's audit file");
+    let before = board.reads.stats();
+    read();
+    assert_eq!(costs(board.reads.stats()), costs(before), "and quiet again after");
+}
+
+/// Decision D157: with the look an hour away, the home screen follows what is written in the
+/// hub's process at once: a join request asked and answered and a machine admitted and removed
+/// (the devices folder's own signal), the register of devices, a goal and its plan, an alert,
+/// and the settings.
+#[tokio::test]
+async fn the_home_screen_wakes_on_what_is_written_with_no_look_due() {
+    use nypi_core::goals::{Change, GoalsFile, Term};
+    use nypi_core::ledger::{Ledger, LedgerEvent, TaskId};
+    use nypi_mesh::pairing::{self, JoinAnswer, NewRequest, PeerKind, Trust};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (board, _client) = hosted_board(home.path(), Duration::from_secs(3600)).await;
+    let mut now = board.now.subscribe();
+    async fn shows(now: &mut watch::Receiver<Arc<Now>>, what: &str, ready: impl Fn(&Now) -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if ready(&now.borrow_and_update()) {
+                    return;
+                }
+                now.changed().await.unwrap();
+            }
+        });
+        assert!(waited.await.is_ok(), "the home screen never showed {what}, and no look was due");
+    }
+    let joining = |now: &Now| now.inbox.iter().any(|item| matches!(item, InboxItem::Join { .. }));
+    let device = |now: &Now, name: &str| now.devices.iter().any(|card| card.name == name);
+
+    let request = pairing::open_request(
+        &paths,
+        NewRequest {
+            kind: PeerKind::Machine,
+            name: "laptop".into(),
+            system: "linux x86_64".into(),
+            from: "192.168.1.31:51000".into(),
+            code: "112233".into(),
+            key: "cd".into(),
+            instance_id: "i".into(),
+        },
+    )
+    .unwrap();
+    shows(&mut now, "a join request", joining).await;
+    pairing::answer(&paths, &request.code, JoinAnswer::Admit { trust: Trust::Personal }).unwrap();
+    shows(&mut now, "the request answered", |now| !joining(now)).await;
+    let peer = pairing::Peer { name: "laptop".into(), trust: Trust::Personal, ..Default::default() };
+    pairing::Peers::open(&paths).add(&request.key, peer).unwrap();
+    shows(&mut now, "the machine admitted", |now| device(now, "laptop")).await;
+    pairing::Peers::open(&paths).remove("laptop").unwrap();
+    shows(&mut now, "the machine removed", |now| !device(now, "laptop")).await;
+
+    let register = json!({ "phone": { "report": { "identity": { "name": "phone", "kind": "android",
+        "system": "android 15" }, "tools": [] }, "connected": false, "since": "2026-12-01T10:00:00+00:00" } });
+    nypi_vault::atomic::write(&paths.devices(), register.to_string().as_bytes()).unwrap();
+    nypi_core::board_link::committed(&paths.devices(), CommittedLog::Devices, Vec::new());
+    shows(&mut now, "the register's device", |now| device(now, "phone")).await;
+
+    let goals = GoalsFile::new(paths.goals());
+    let change = Change { vault: Some("10-projects/garden".into()), ..Default::default() };
+    let goal = goals.add(Term::Short, "Plant the garden", &change, "test").unwrap();
+    let task = TaskId("t-1".into());
+    Ledger::new(paths.ledger())
+        .append_all(&[
+            serde_json::from_value(json!({ "event": "created", "task": "t-1", "at": nypi_core::ledger::now(),
+                "goal": "Dig the beds", "prompt": "Dig the beds", "owner": "lucia", "origin": "principal",
+                "parent": null, "sessionId": "s", "sessionPath": null, "cwd": "/", "pid": 0, "pulse": null }))
+            .unwrap(),
+            LedgerEvent::Campaign {
+                task: task.clone(),
+                at: nypi_core::ledger::now(),
+                goal: Some(goal.clone()),
+                activation: None,
+                trace_id: None,
+                review_policy: Default::default(),
+            },
+        ])
+        .unwrap();
+    let card = |now: &Now| now.campaigns.iter().find_map(|group| group.goal.clone());
+    shows(&mut now, "the goal's card", |now| card(now).is_some_and(|card| !card.done && card.plan.is_none())).await;
+    goals.update(&goal, &Change { done: Some(true), ..Default::default() }, "test").unwrap();
+    shows(&mut now, "the goal done", |now| card(now).is_some_and(|card| card.done)).await;
+    let plan = paths.vault().join("10-projects/garden/plan.md");
+    std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+    std::fs::write(&plan, "# Plan\n").unwrap();
+    nypi_core::board_link::committed(&paths.vault(), CommittedLog::VaultNote, Vec::new());
+    shows(&mut now, "the goal's plan", |now| card(now).is_some_and(|card| card.plan.is_some())).await;
+
+    let audit = paths.audit().join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d")));
+    let alert = json!({ "payload": { "level": "error", "message": "The disk is nearly full" }, "seq": 1,
+        "session": "s", "source": "alert", "ts": chrono::Utc::now().to_rfc3339() });
+    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    std::fs::write(&audit, format!("{alert}\n")).unwrap();
+    nypi_core::board_link::committed(&audit, CommittedLog::Alert, Vec::new());
+    shows(&mut now, "the alert", |now| now.inbox.iter().any(|item| matches!(item, InboxItem::Alert { .. }))).await;
+
+    assert!(!board.now.borrow().planes.chat.has_model, "no model chosen yet");
+    nypi_core::config::Settings::save_global(&paths, &["defaultModel"], json!("faux/faux-1")).unwrap();
+    shows(&mut now, "the model chosen", |now| now.planes.chat.has_model).await;
+}

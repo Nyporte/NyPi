@@ -76,6 +76,11 @@ pub(super) struct AuditWriter {
 }
 
 impl AuditWriter {
+    /// The folder of the audit files.
+    pub(super) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub(super) fn new(
         dir: PathBuf,
         session_id: &str,

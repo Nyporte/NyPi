@@ -508,7 +508,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             }
             None => answer(
                 &board,
-                read_planes(&board, |paths| planes::vault_view(paths, &Ledger::new(paths.ledger()).load())).await,
+                read_planes(&board, |paths| planes::vault_view(paths, &Ledger::new(paths.ledger()).snapshot())).await,
             ),
         },
         (&Method::GET, _) if path.starts_with("/api/activation/") => {
@@ -592,7 +592,7 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
     let (paths, reads) = (board.paths.clone(), board.reads.clone());
     let rows = tokio::task::spawn_blocking(move || {
         let oldest = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
-        let tasks = Ledger::new(paths.ledger()).load();
+        let tasks = Ledger::new(paths.ledger()).snapshot();
         // Only the sources the rows are made from are parsed: the model calls and tool results
         // that are most of the log's bytes are passed over by their raw `source` (D120).
         let all = reads.load_window(&paths.audit(), (hours / 24 + 2) as usize, &oldest, |line| {
@@ -1017,15 +1017,9 @@ fn utf8_name(name: &str) -> String {
         .collect()
 }
 
-/// A file's length and time of change, to see that it grew without reading it.
-fn fingerprint(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
-}
-
-/// The stamps of `files`, looked at off the async threads.
-async fn fingerprints(files: Arc<Vec<std::path::PathBuf>>) -> Vec<Option<(u64, std::time::SystemTime)>> {
-    tokio::task::spawn_blocking(move || files.iter().map(|file| fingerprint(file)).collect()).await.unwrap_or_default()
+/// The stamps of `files` (`super::stamps`), looked at off the async threads.
+async fn fingerprints(files: Arc<Vec<std::path::PathBuf>>) -> Vec<super::Stamp> {
+    tokio::task::spawn_blocking(move || super::stamps(&files)).await.unwrap_or_default()
 }
 
 /// One server-sent event, scrubbed whole (`Board::scrub`); None when it cannot be written as JSON,
@@ -1214,7 +1208,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         // None until the first look, which always sends what the stream shows: a home with no
         // `chat/turns.jsonl` yet has the same fingerprint as "not looked at" (None), and a page
         // never sent chat's empty view waits on it for good.
-        let mut seen: Option<Vec<Option<(u64, std::time::SystemTime)>>> = None;
+        let mut seen: Option<Vec<super::Stamp>> = None;
         // The turns this stream sent, to send only what changed after (decision D127); None until
         // the whole conversation went out, and again after the stream fell behind.
         let mut sent_turns: Option<HashMap<String, ChatTurn>> = None;
@@ -1225,7 +1219,12 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 ask.activation.as_ref().is_some_and(|id| ids.contains(id))
             }
             CommittedLog::PrincipalStatus => ask.activation.is_some(),
-            CommittedLog::Decision | CommittedLog::Ledger => false,
+            CommittedLog::Decision
+            | CommittedLog::Ledger
+            | CommittedLog::Alert
+            | CommittedLog::Goals
+            | CommittedLog::VaultNote
+            | CommittedLog::Devices => false,
         };
         let soon = |due: Option<tokio::time::Instant>| {
             let at = tokio::time::Instant::now() + HINT_SETTLE;

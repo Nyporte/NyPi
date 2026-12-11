@@ -105,7 +105,7 @@ impl TraceQuery {
 pub fn list(reads: &ReadCache, paths: &Paths, ask: &TraceQuery, live: &[PlaneLive]) -> TraceList {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(ask.hours.clamp(1, 24 * 90)) * 3_600_000;
-    let store = Store::open(reads, paths, now, cutoff);
+    let store = Store::open(reads, paths, now);
     let audit = reads.audit_scan(&paths.audit(), now, cutoff);
     let unread = nypi_vault::secrets::SecretScrubber::default();
     let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
@@ -143,7 +143,7 @@ pub fn summaries_of(
 ) -> Vec<TraceSummary> {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(hours.clamp(1, 24 * 90)) * 3_600_000;
-    let store = Store::open(reads, paths, now, cutoff);
+    let store = Store::open(reads, paths, now);
     let audit = reads.audit_scan(&paths.audit(), now, cutoff);
     let unread = nypi_vault::secrets::SecretScrubber::default();
     let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
@@ -179,7 +179,7 @@ pub fn detail(
 ) -> Option<TraceDetail> {
     let now = Utc::now().timestamp_millis();
     let floor = now - DETAIL_DAYS * 86_400_000;
-    let store = Store::open(reads, paths, now, floor);
+    let store = Store::open(reads, paths, now);
     // Read from before the trace the thing named is in began, so every task of it is whole; the
     // audit log once, for the spans and for every task's story.
     let root = store.node_of(id).map(|node| store.root_of(&node));
@@ -200,9 +200,10 @@ pub fn detail(
 
 /// Put each turn's trace on it, for the conversation's trace cards.
 pub fn attach(reads: &ReadCache, paths: &Paths, turns: &mut [ChatTurn]) {
-    let Some(earliest) = turns.iter().filter_map(|turn| ms_of(&turn.at)).min() else { return };
-    let now = Utc::now().timestamp_millis();
-    let store = Store::open(reads, paths, now, earliest - 86_400_000);
+    if turns.is_empty() {
+        return;
+    }
+    let store = Store::open(reads, paths, Utc::now().timestamp_millis());
     for turn in turns.iter_mut() {
         turn.trace_id = store.trace_of(&turn.turn_id);
     }
@@ -212,8 +213,8 @@ pub fn attach(reads: &ReadCache, paths: &Paths, turns: &mut [ChatTurn]) {
 pub(super) struct Roots<'p>(Store<'p>);
 
 impl<'p> Roots<'p> {
-    pub(super) fn open(reads: &'p ReadCache, paths: &'p Paths, from: i64) -> Roots<'p> {
-        Roots(Store::open(reads, paths, Utc::now().timestamp_millis(), from))
+    pub(super) fn open(reads: &'p ReadCache, paths: &'p Paths) -> Roots<'p> {
+        Roots(Store::open(reads, paths, Utc::now().timestamp_millis()))
     }
 
     pub(super) fn of_task(&self, id: &str) -> Option<String> {

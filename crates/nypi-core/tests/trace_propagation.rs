@@ -259,7 +259,7 @@ async fn a_users_request_carries_its_trace_through_a_review_and_back() {
 
     let now = chrono::Utc::now().timestamp_millis();
     let reads = ReadCache::new();
-    let store = Store::open(&reads, &run.paths, now, now - 3_600_000);
+    let store = Store::open(&reads, &run.paths, now);
     for id in [trace, lookup.turn_id.as_str(), user_activation, &run.task.id.0, review, told.turn_id.as_str()] {
         assert_eq!(store.trace_of(id).as_deref(), Some(trace), "{id}");
     }
@@ -306,7 +306,7 @@ async fn a_direct_delivery_is_linked_to_its_task_by_ids() {
 
     let now = chrono::Utc::now().timestamp_millis();
     let reads = ReadCache::new();
-    let store = Store::open(&reads, &run.paths, now, now - 3_600_000);
+    let store = Store::open(&reads, &run.paths, now);
     let index = store.turn_index[&told.turn_id];
     let linked = &store.delivered[&index];
     assert_eq!((linked.task.as_str(), linked.line), (run.task.id.0.as_str(), Some(line)));

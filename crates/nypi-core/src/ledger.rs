@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -368,15 +369,16 @@ pub struct Ledger {
     tasks: crate::jsonl::Folded<Tasks>,
 }
 
-/// Every task, by id, as the ledger's events leave them.
+/// Every task, by id, as the ledger's events leave them: a snapshot its readers share (decision
+/// D157), copied only when an event arrives while someone still holds the last one.
 #[derive(Default)]
-pub struct Tasks(BTreeMap<TaskId, TaskRecord>);
+pub struct Tasks(Arc<BTreeMap<TaskId, TaskRecord>>);
 
 impl crate::jsonl::LogFold for Tasks {
     /// Unreadable lines (a crash mid-write) are skipped.
     fn apply(&mut self, line: &str, _: u64) {
         if let Ok(event) = serde_json::from_str::<LedgerEvent>(line) {
-            apply(&mut self.0, event);
+            apply(Arc::make_mut(&mut self.0), event);
         }
     }
 }
@@ -586,6 +588,13 @@ impl Ledger {
     /// Every task, by id, as a copy to keep.
     pub fn load(&self) -> BTreeMap<TaskId, TaskRecord> {
         self.read(|tasks| tasks.clone())
+    }
+
+    /// Every task, by id, as the log stands now, shared rather than copied (decision D157): what
+    /// the read model and the board read many times a minute. Only what was appended since the
+    /// last read is folded, and a log replaced or cut short is folded again from its start.
+    pub fn snapshot(&self) -> Arc<BTreeMap<TaskId, TaskRecord>> {
+        self.tasks.read(|tasks| tasks.0.clone())
     }
 
     pub fn get(&self, id: &TaskId) -> Option<TaskRecord> {
@@ -1172,5 +1181,41 @@ mod tests {
         assert_eq!(ledger.get(&ids[8]).unwrap().state, TaskState::Planned);
         eprintln!("16,400 events: first read {first:?}, each later read {later:?}");
         assert!(later * 20 < first, "a later read does not read the file again: {later:?} against {first:?}");
+    }
+
+    /// A snapshot is shared by every reader while the log stands, a reader that holds one keeps
+    /// what it read while events arrive, and a log replaced by another or cut short is folded again
+    /// from its start (decision D157).
+    #[test]
+    fn a_snapshot_is_shared_until_the_log_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks/ledger.jsonl");
+        let ledger = Ledger::new(path.clone());
+        let first = created(&ledger, std::process::id());
+        let (one, two) = (ledger.snapshot(), Ledger::new(path.clone()).snapshot());
+        assert!(Arc::ptr_eq(&one, &two), "an unchanged log is one snapshot, never a copy");
+
+        let second = created(&ledger, std::process::id());
+        let three = ledger.snapshot();
+        assert_eq!((one.len(), three.len()), (1, 2), "what was read stays as it was read");
+        assert!(three.contains_key(&first) && three.contains_key(&second));
+
+        // Another log written whole and renamed into place, as a restored copy is.
+        let draft = dir.path().join("draft");
+        let only = |id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "event": "created", "task": id, "at": now(), "goal": "g", "prompt": "g",
+                    "owner": "lucia", "origin": "cli", "parent": null, "sessionId": "s", "sessionPath": null,
+                    "cwd": "/", "pid": 1, "pulse": null })
+            )
+        };
+        std::fs::write(&draft, only("t-restored")).unwrap();
+        std::fs::rename(&draft, &path).unwrap();
+        let restored = ledger.snapshot();
+        assert_eq!(restored.keys().map(|id| id.0.as_str()).collect::<Vec<_>>(), ["t-restored"]);
+
+        std::fs::write(&path, "").unwrap();
+        assert!(ledger.snapshot().is_empty(), "a log cut short is read again from its start");
     }
 }

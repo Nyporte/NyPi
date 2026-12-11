@@ -237,7 +237,7 @@ pub fn build(reads: &ReadCache, paths: &Paths, days: u32, dropped: u64, now: Dat
         .then(|| pct(reliability.retries_recovered.min(reliability.retries), reliability.retries));
 
     // Tasks that finished, and those that changed a file nothing checked afterwards.
-    for task in Ledger::new(paths.ledger()).load().values() {
+    for task in Ledger::new(paths.ledger()).snapshot().values() {
         let Some(day) = window.of_text(&task.heartbeat_at) else { continue };
         match task.state {
             TaskState::Done => {

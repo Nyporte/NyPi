@@ -260,6 +260,8 @@ impl GoalsFile {
             text.push('\n');
             anyhow::Ok((Some(text), out))
         })?;
+        // The board of this process shows the goals on its home screen (decision D157).
+        crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Goals, Vec::new());
         Ok(out)
     }
 

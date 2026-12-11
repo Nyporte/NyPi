@@ -1,9 +1,10 @@
 //! The audit log as the read model reads it (decisions D115, D117, D121): records told apart by
 //! their raw text before any is parsed, each kept only as far as a scan reads it (`slim`), and
 //! one scan of the workers' model and tool calls and of what the harness did around every
-//! plane's (`scan`), shared by traces, telemetry, and `inspect_system`. The alerts
-//! are not a scan's: the inbox asks for them at every look, so each is taken from its record once,
-//! as the record is read (`alert_of`, decision D147).
+//! plane's (`scan`), shared by traces, telemetry, and `inspect_system`, kept as the records come
+//! in (`Scanner`, decision D157). The alerts and the model calls the cost index counts are not a
+//! scan's: each is taken from its record once, as the record is read (`alert_of`, `logged_call`,
+//! decisions D147 and D157).
 
 use std::collections::HashMap;
 
@@ -165,13 +166,10 @@ pub struct LoggedCall {
     pub latency_ms: Option<u64>,
 }
 
-/// A line's model call, when it is one: decided from the raw text first, so the tool results and
-/// file bodies that are most of the log are never parsed for it.
-pub(super) fn logged_call(line: &str) -> Option<LoggedCall> {
-    if !(line.contains("\"message_end\"") && line.contains("\"assistant\"")) {
-        return None;
-    }
-    let record: Value = serde_json::from_str(line).ok()?;
+/// A record's model call, when it is one: what the cost index keeps of a `message_end` of an
+/// assistant message, of any plane. Taken from the record as its line is read for everything else
+/// (`ReadCache`, decision D157), so no line is parsed twice.
+pub(super) fn logged_call(record: &Value) -> Option<LoggedCall> {
     let payload = &record["payload"];
     let message = &payload["message"];
     if payload["type"] != "message_end" || message["role"] != "assistant" {
@@ -224,6 +222,7 @@ impl Origin {
 }
 
 /// One model call of a worker's, from its `message_end`.
+#[derive(Clone)]
 pub struct ModelCall {
     pub at: i64,
     pub origin: Origin,
@@ -235,6 +234,7 @@ pub struct ModelCall {
 }
 
 /// One tool call of a worker's: asked in a model call, finished by its result.
+#[derive(Clone)]
 pub struct ToolUse {
     pub at: i64,
     pub origin: Origin,
@@ -248,6 +248,7 @@ pub struct ToolUse {
     pub timed_out: bool,
 }
 
+#[derive(Clone)]
 pub enum Note {
     Retry { attempt: u32, max_attempts: u32, delay_ms: u64, error: String },
     RetryEnd { attempt: u32, success: bool, error: String },
@@ -256,6 +257,7 @@ pub enum Note {
 }
 
 /// Something the harness did: a retry, a compaction, an approval asked.
+#[derive(Clone)]
 pub struct HarnessNote {
     pub at: i64,
     pub origin: Origin,
@@ -316,12 +318,36 @@ pub fn text_of(content: &Value) -> String {
 /// The workers' model and tool calls since `since`, and what the harness did around every
 /// plane's. Chat's own agent events (source `chat`) are left out: its turn log has them.
 pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> AuditScan {
-    let mut audit = AuditScan::default();
-    let mut tool_at: HashMap<String, usize> = HashMap::new();
-    let mut approval_at: HashMap<String, usize> = HashMap::new();
-    let mut durations: HashMap<String, u64> = HashMap::new();
-    for record in records {
-        let Some(at) = record["ts"].as_str().and_then(ms_of) else { continue };
+    let mut scanner = Scanner::default();
+    records.into_iter().for_each(|record| scanner.take(record));
+    scanner.since(since)
+}
+
+/// A scan kept as its records come in (decision D157): everything the records hold, whatever
+/// their time, so the records appended since are taken in alone, and a window is cut from it when
+/// it is asked for (`since`). What a scan from `since` would have found is what the cut keeps: a
+/// tool's result and an approval's answer come after what they answer, so one whose call or
+/// question is before `since` is dropped with it either way.
+#[derive(Default)]
+pub struct Scanner {
+    all: AuditScan,
+    tool_at: HashMap<String, usize>,
+    approval_at: HashMap<String, usize>,
+    /// A finished tool call's length, from its pulse, by its call's id.
+    durations: HashMap<String, u64>,
+    /// When the approval reviewer decided, and whether it let the call run.
+    guardian: Vec<(i64, bool)>,
+    /// When the fabric finished a call, and whether it failed.
+    fabric: Vec<(i64, bool)>,
+    /// When an alert at the error level was recorded.
+    alert_errors: Vec<i64>,
+}
+
+impl Scanner {
+    /// Take in the next record of the log.
+    pub fn take(&mut self, record: &Value) {
+        let Some(at) = record["ts"].as_str().and_then(ms_of) else { return };
+        let audit = &mut self.all;
         let payload = &record["payload"];
         let source = record["source"].as_str().unwrap_or_default();
         if source == "pulse" {
@@ -332,27 +358,19 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             if inner["kind"] == "toolFinished"
                 && let (Some(call), Some(ms)) = (inner["callId"].as_str(), inner["durationMs"].as_u64())
             {
-                durations.insert(call.to_string(), ms);
+                self.durations.insert(call.to_string(), ms);
             }
-            continue;
-        }
-        if at < since {
-            continue;
+            return;
         }
         let origin = Origin::of(record);
         if source == "approval" && payload["stage"] == "guardian" {
-            if payload["autoApproved"] == true {
-                audit.guardian_auto_approved += 1;
-            } else {
-                audit.guardian_escalated += 1;
-            }
+            self.guardian.push((at, payload["autoApproved"] == true));
         }
         if source == "fabric" && payload["result"].is_object() {
-            audit.fabric_calls += 1;
-            audit.fabric_errors += u32::from(payload["result"]["isError"] == true);
+            self.fabric.push((at, payload["result"]["isError"] == true));
         }
         match source {
-            "alert" => audit.alert_errors += u32::from(payload["level"] == "error"),
+            "alert" if payload["level"] == "error" => self.alert_errors.push(at),
             "agent" if payload["type"] == "message_end" => {
                 let message = &payload["message"];
                 match message["role"].as_str().unwrap_or_default() {
@@ -373,7 +391,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                                 continue;
                             }
                             let call_id = block["id"].as_str().unwrap_or_default().to_string();
-                            tool_at.insert(call_id.clone(), audit.tools.len());
+                            self.tool_at.insert(call_id.clone(), audit.tools.len());
                             audit.tools.push(ToolUse {
                                 at,
                                 origin: origin.clone(),
@@ -390,7 +408,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                     }
                     "toolResult" => {
                         let call = message["toolCallId"].as_str().unwrap_or_default();
-                        if let Some(&index) = tool_at.get(call) {
+                        if let Some(&index) = self.tool_at.get(call) {
                             let tool = &mut audit.tools[index];
                             let output = text_of(&message["content"]);
                             tool.timed_out = output.to_lowercase().contains("timed out");
@@ -417,7 +435,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                         success: retry["success"] == true,
                         error: error.to_string(),
                     },
-                    _ => continue,
+                    _ => return,
                 };
                 let plane = match source {
                     "chat" => "chat",
@@ -443,7 +461,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             "approval" => {
                 if let Some(request) = payload.get("request").filter(|request| request.is_object()) {
                     let call = request["callId"].as_str().unwrap_or_default().to_string();
-                    approval_at.insert(call, audit.harness.len());
+                    self.approval_at.insert(call, audit.harness.len());
                     audit.harness.push(HarnessNote {
                         at,
                         origin,
@@ -457,7 +475,7 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
                     });
                 } else if let Some(decision) = payload.get("decision").filter(|decision| decision.is_object()) {
                     let call = decision["callId"].as_str().unwrap_or_default();
-                    if let Some(&index) = approval_at.get(call)
+                    if let Some(&index) = self.approval_at.get(call)
                         && let Note::Approval { decided, .. } = &mut audit.harness[index].note
                     {
                         let note = decision["note"].as_str().unwrap_or_default().to_string();
@@ -468,13 +486,38 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             _ => {}
         }
     }
-    for tool in &mut audit.tools {
-        tool.duration_ms = durations
-            .get(&tool.call_id)
-            .copied()
-            .or(tool.ended.map(|ended| ended.saturating_sub(tool.at).max(0) as u64));
+
+    /// What a scan of the same records from `since` (ms) finds. Every pulse is kept: a chain of
+    /// pulses reaches back before any window.
+    pub fn since(&self, since: i64) -> AuditScan {
+        let all = &self.all;
+        let count = |events: &[(i64, bool)], which: bool| {
+            events.iter().filter(|(at, what)| *at >= since && *what == which).count() as u32
+        };
+        AuditScan {
+            calls: all.calls.iter().filter(|call| call.at >= since).cloned().collect(),
+            tools: all
+                .tools
+                .iter()
+                .filter(|tool| tool.at >= since)
+                .map(|tool| ToolUse {
+                    duration_ms: self
+                        .durations
+                        .get(&tool.call_id)
+                        .copied()
+                        .or(tool.ended.map(|ended| ended.saturating_sub(tool.at).max(0) as u64)),
+                    ..tool.clone()
+                })
+                .collect(),
+            harness: all.harness.iter().filter(|note| note.at >= since).cloned().collect(),
+            pulses: all.pulses.clone(),
+            guardian_auto_approved: count(&self.guardian, true),
+            guardian_escalated: count(&self.guardian, false),
+            fabric_calls: self.fabric.iter().filter(|(at, _)| *at >= since).count() as u32,
+            fabric_errors: count(&self.fabric, true),
+            alert_errors: self.alert_errors.iter().filter(|at| **at >= since).count() as u32,
+        }
     }
-    audit
 }
 
 /// The alert a kept record holds, as the inbox shows it; None for every other record, and for an
@@ -508,7 +551,7 @@ mod tests {
     use super::*;
 
     /// A window's lines are told by their raw time, cause, and source, and a model call is found
-    /// in a line without parsing the others.
+    /// in its record.
     #[test]
     fn lines_are_told_apart_by_their_raw_text() {
         let line = |value: Value| serde_json::to_string(&value).unwrap();
@@ -521,10 +564,10 @@ mod tests {
         let call = line(json!({ "payload": { "type": "message_end", "message": { "role": "assistant",
             "provider": "faux", "model": "m", "usage": { "input": 5, "cacheRead": 15, "cost": { "total": 0.5 } },
             "stopReason": "stop", "timestamp": 1_795_600_800_500i64 } }, "source": "agent", "ts": "2026-11-25T10:00:01+00:00" }));
-        let found = logged_call(&call).unwrap();
+        let found = logged_call(&parse(&call).unwrap()).unwrap();
         assert_eq!((found.model.as_str(), found.usage.cache_read_tokens, found.usage.cost), ("faux/m", 15, 0.5));
         assert_eq!(found.latency_ms, Some(500));
-        assert!(logged_call(&caused).is_none());
+        assert!(logged_call(&parse(&caused).unwrap()).is_none());
     }
 
     /// A result stamped before its call (another process's clock behind) has no length rather

@@ -116,7 +116,7 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
     let turns = nypi_core::chat::turns(paths);
     let from = turns.len().saturating_sub(limit);
     inputs.read(paths.ledger());
-    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).load();
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).snapshot();
     // Read only: a board with no vault yet does not make one.
     inputs.read(paths.vault().join(".index.jsonl"));
     let vault = Vault::open_existing(&paths.vault()).ok();

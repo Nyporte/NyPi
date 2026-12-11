@@ -281,8 +281,14 @@ before changing what a rule protects. Code is named only where a change must go 
   is opened with `passive=1` (NyPi.app's menu-bar stream always; the page's while it is hidden).
 - **The board sends only what is read** (D147). A field, a type, or an endpoint comes with its reader (the page or
   NyPi.app; search both) and goes with its last one: never add one for a reader that may come. The home screen (`Now`)
-  is made again every two seconds: it holds only what is drawn from it, what one view shows is read by that view, and
-  a look never goes over the day's records again. Write no branch for a board of another version.
+  is made again at every hint and every look: it holds only what is drawn from it, what one view shows is read by that
+  view, and a look never goes over the day's records again. Write no branch for a board of another version.
+- **The board hears of what is written, and reads it once** (D157). What NyPi writes in the hub's process that the
+  home screen shows tells the board: `board_link::committed` with its `CommittedLog`, or the devices folder's or the
+  settings' own signal. A new such store comes with its hint, never with a shorter look. The board looks at a file's
+  state only through `stamps` (`FileStamp`), reads the ledger as `Ledger::snapshot`, and reads the audit log and the
+  traces' links only through its `ReadCache`: never a copy of the ledger, a second reader of an audit file, or a stamp
+  of its own.
 - **The wire carries facts, the page carries words** (D148). A state is a typed set in `nypi-board-proto`: send no
   label, title, or sentence for something enumerable, and parse none on the page. A new state is a variant with its
   tag in `contract/golden.json` and its word in the page's one vocabulary, `src/lib/words.ts`, keyed by the wire's

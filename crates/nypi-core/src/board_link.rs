@@ -68,7 +68,8 @@ pub enum FlightReport {
     },
 }
 
-/// The logs a plane writes that the board shows (decision D122).
+/// The logs a plane writes that the board shows (decision D122), and the stores the home screen
+/// shows that NyPi writes in the process (decision D157).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommittedLog {
     /// `chat/turns.jsonl`: a turn of chat's ended.
@@ -83,6 +84,16 @@ pub enum CommittedLog {
     Decision,
     /// `tasks/ledger.jsonl`: a task began or changed.
     Ledger,
+    /// `audit/<day>.jsonl`: an alert was raised (decision D157), which the inbox shows.
+    Alert,
+    /// `goals.md`: a goal was added, changed, or closed (decision D157).
+    Goals,
+    /// A note of the vault was written or archived through its tools, a goal's `plan.md` among
+    /// them (decision D157).
+    VaultNote,
+    /// `devices/devices.json`: the register of devices the hub heard from, a device on or off its
+    /// link (decision D157).
+    Devices,
 }
 
 /// Who a reporting runtime is.
@@ -702,5 +713,50 @@ mod tests {
         drop(desk);
         drop(reports);
         assert!(Desk::of(home.path()).is_none());
+    }
+
+    /// The next hint of what was written, past the reports that are no hint.
+    async fn next_hint(reports: &mut mpsc::Receiver<Report>) -> (CommittedLog, Vec<String>) {
+        loop {
+            match next(reports).await {
+                Some(Report::Committed { log, ids }) => return (log, ids),
+                Some(_) => continue,
+                None => panic!("the desk closed before a hint"),
+            }
+        }
+    }
+
+    /// Decision D157: a goal added or changed, and a note written or archived through the vault's
+    /// tools (a goal's `plan.md` among them), tell the board of their home, after the write.
+    #[tokio::test]
+    async fn goals_and_vault_notes_hint_the_board_of_their_home() {
+        use nypi_agent::ToolContext;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let (_desk, mut reports) = Desk::open(home.path()).unwrap();
+
+        let goals = crate::goals::GoalsFile::new(paths.goals());
+        let change = crate::goals::Change { vault: Some("10-projects/garden".into()), ..Default::default() };
+        let id = goals.add(crate::goals::Term::Short, "Plant the garden", &change, "test").unwrap();
+        assert_eq!(next_hint(&mut reports).await, (CommittedLog::Goals, Vec::new()));
+        let done = crate::goals::Change { done: Some(true), ..Default::default() };
+        goals.update(&id, &done, "test").unwrap();
+        assert_eq!(next_hint(&mut reports).await.0, CommittedLog::Goals);
+
+        let store = nypi_vault::store::VaultStore::open(&paths.vault(), None).unwrap();
+        let protected = Arc::new(crate::protected::Protected::new(&paths, &[]));
+        let tools = crate::tools::vault::vault_tools(&store, &protected, home.path());
+        let write = tools.iter().find(|tool| tool.definition().name == "vault_write").unwrap();
+        let (sink, _events) = mpsc::unbounded_channel();
+        let context = ToolContext::new("c1".into(), "vault_write".into(), Default::default(), sink);
+        let plan = serde_json::json!({ "path": "10-projects/garden/plan.md", "content": "# Plan\n" });
+        let output = write.execute(plan, context.clone()).await.unwrap();
+        assert!(!output.is_error, "{output:?}");
+        assert!(paths.vault().join("10-projects/garden/plan.md").is_file(), "written before the hint");
+        assert_eq!(next_hint(&mut reports).await, (CommittedLog::VaultNote, Vec::new()));
+        // A note refused is no change: nothing is said.
+        let refused = serde_json::json!({ "path": "../outside.md", "content": "x" });
+        assert!(write.execute(refused, context).await.unwrap().is_error);
+        assert!(reports.try_recv().is_err(), "a refused write says nothing");
     }
 }

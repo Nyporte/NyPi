@@ -53,7 +53,7 @@ pub fn kept(
     secrets: &SecretScrubber,
     known: Option<&Known>,
 ) -> Option<TaskDetail> {
-    let tasks = Ledger::new(paths.ledger()).load();
+    let tasks = Ledger::new(paths.ledger()).snapshot();
     let task = tasks.get(&TaskId(id.to_string()))?;
     // How a task stands is in part whether its process lives, which no file says; a child's shows
     // in its parent's story.
@@ -84,7 +84,7 @@ fn build(
     inputs: &mut Inputs,
 ) -> Option<TaskDetail> {
     inputs.read(paths.ledger());
-    let tasks = Ledger::new(paths.ledger()).load();
+    let tasks = Ledger::new(paths.ledger()).snapshot();
     let task = tasks.get(&TaskId(id.to_string()))?;
     let story = match known.filter(|known| known.whole(task)) {
         Some(known) => {

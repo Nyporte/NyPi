@@ -221,8 +221,14 @@ impl Nodes {
         let written = serde_json::to_vec_pretty(&*known)
             .map_err(std::io::Error::other)
             .and_then(|bytes| nypi_vault::atomic::write(&self.paths.devices(), &bytes));
-        if let Err(error) = written {
-            log(&format!("the register of devices was not written: {error}"));
+        match written {
+            // The board of this process shows the devices on its home screen (decision D157).
+            Ok(()) => nypi_core::board_link::committed(
+                &self.paths.devices(),
+                nypi_core::board_link::CommittedLog::Devices,
+                Vec::new(),
+            ),
+            Err(error) => log(&format!("the register of devices was not written: {error}")),
         }
     }
 

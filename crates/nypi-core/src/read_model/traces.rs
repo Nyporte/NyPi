@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use super::activations::{self, Act};
 use super::audit::{AuditScan, Origin, ms_of};
-use super::cache::ReadCache;
+use super::cache::{Inputs, ReadCache};
 use super::usage::Usage;
 use crate::chat::TurnRecord;
 use crate::config::Paths;
@@ -81,29 +81,48 @@ pub struct Delivery {
     pub line: Option<usize>,
 }
 
-/// Everything the planes keep that links, read once per answer.
-pub struct Store<'p> {
-    pub paths: &'p Paths,
-    reads: &'p ReadCache,
-    pub now: i64,
-    pub turns: std::sync::Arc<Vec<TurnRecord>>,
+/// What links, as the planes' logs stand: the turns and the activations that their signals
+/// became, the activation index, the ledger, the decision journal, and the direct deliveries
+/// among them. Kept in the reader's `ReadCache` as a view of those four logs (decision D157), so
+/// a look at logs nothing was appended to indexes none of it again; any of them appended to,
+/// replaced, or cut short, and it is made again from what they hold.
+pub struct Links {
+    pub turns: Arc<Vec<TurnRecord>>,
     pub turn_index: HashMap<String, usize>,
     /// The turn whose signal became each activation.
     pub signalled: HashMap<String, usize>,
     /// A user's activation that joined one already running, and that one (decision D84).
     pub joined: HashMap<String, String>,
-    pub lines: std::sync::Arc<Vec<ActivationLine>>,
-    pub tasks: BTreeMap<TaskId, TaskRecord>,
+    pub lines: Arc<Vec<ActivationLine>>,
+    /// The ledger's shared snapshot: read, never copied.
+    pub tasks: Arc<BTreeMap<TaskId, TaskRecord>>,
     /// The journal's shared snapshot: read, never copied.
-    pub decisions: std::sync::Arc<Vec<Decision>>,
+    pub decisions: Arc<Vec<Decision>>,
     /// Stimulus turns that carried a `direct` task's answer.
     pub delivered: HashMap<usize, Delivery>,
+}
+
+/// Everything the planes keep that links, for one answer: the links as kept, and what is read
+/// afresh each time (the Principal's status and which of its activations a process holds).
+pub struct Store<'p> {
+    pub paths: &'p Paths,
+    reads: &'p ReadCache,
+    pub now: i64,
+    links: Arc<Links>,
     /// The stories asked for so far: one answer sees one state of each.
     acts: RefCell<HashMap<String, Option<Arc<Act>>>>,
     /// The activations whose process says they run now.
     pub alive: HashSet<String>,
     /// The activation the Principal is on now (not set aside or waiting).
     pub active: Option<String>,
+}
+
+impl std::ops::Deref for Store<'_> {
+    type Target = Links;
+
+    fn deref(&self) -> &Links {
+        &self.links
+    }
 }
 
 pub fn turn_end(turn: &TurnRecord) -> i64 {
@@ -114,9 +133,10 @@ pub fn turn_start(turn: &TurnRecord) -> i64 {
     turn_end(turn) - turn.duration_ms as i64
 }
 
-impl<'p> Store<'p> {
-    /// Everything that links; direct deliveries of logs before D121 matched from `from` on.
-    pub fn open(reads: &'p ReadCache, paths: &'p Paths, now: i64, from: i64) -> Store<'p> {
+impl Links {
+    /// The links of `paths`' logs as they stand, each log recorded in `inputs` before it is read.
+    fn read(paths: &Paths, inputs: &mut Inputs) -> Links {
+        inputs.read(paths.chat_turns());
         let turns = crate::chat::turns(paths);
         let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
         let mut signalled = HashMap::new();
@@ -125,34 +145,22 @@ impl<'p> Store<'p> {
                 signalled.entry(signal.activation_id.clone()).or_insert(index);
             }
         }
+        inputs.read(paths.activations_index());
         let lines = principal::activation_index(paths);
         let joined = lines
             .iter()
             .filter(|line| line.state == "joined" && line.kind == "userSignal" && !line.summary.is_empty())
             .map(|line| (line.id.clone(), line.summary.clone()))
             .collect();
-        let saved = principal::saved_status(paths);
-        let active = saved.as_ref().and_then(|saved| saved.status.active.as_ref().map(|view| view.id.clone()));
-        let alive = saved.map(|saved| activations::held(&saved.status)).unwrap_or_default();
-        let mut store = Store {
-            paths,
-            reads,
-            now,
-            turns,
-            turn_index,
-            signalled,
-            joined,
-            lines,
-            tasks: Ledger::new(paths.ledger()).load(),
-            decisions: DecisionJournal::new(paths).snapshot(),
-            delivered: HashMap::new(),
-            acts: RefCell::default(),
-            alive,
-            active,
-        };
-        store.link_deliveries();
-        store.match_legacy_deliveries(from);
-        store
+        inputs.read(paths.ledger());
+        let tasks = Ledger::new(paths.ledger()).snapshot();
+        inputs.read(paths.decisions());
+        let decisions = DecisionJournal::new(paths).snapshot();
+        let mut links =
+            Links { turns, turn_index, signalled, joined, lines, tasks, decisions, delivered: HashMap::new() };
+        links.link_deliveries();
+        links.match_legacy_deliveries();
+        links
     }
 
     /// Each `direct` task's answer marked as such (decision D121): its task by the stimulus's own
@@ -174,13 +182,15 @@ impl<'p> Store<'p> {
     /// Each `direct` task's answer of a log before D121, which said neither its trace nor that it
     /// was a delivery: the stimulus turn for the activation above the task, about its headline,
     /// logged next after its journal line. Only records without a `trace_id` are matched, so a
-    /// newer stimulus is never taken for an older delivery.
-    fn match_legacy_deliveries(&mut self, from: i64) {
+    /// newer stimulus is never taken for an older delivery. Every such line is matched, whatever
+    /// window is asked for: no line written since D121 is one, so they are a closed set, and the
+    /// links are kept for every window alike (decision D157).
+    fn match_legacy_deliveries(&mut self) {
         for (line, decision) in self.decisions.iter().enumerate() {
             if decision.disposition != "delivered_direct" || decision.trace_id.is_some() {
                 continue;
             }
-            let Some(at) = ms_of(&decision.at).filter(|at| *at >= from - LEGACY_DELIVERY_SLACK_MS) else { continue };
+            let Some(at) = ms_of(&decision.at) else { continue };
             let Some(task) = decision.tasks_touched.first() else { continue };
             let activation = self
                 .tasks
@@ -207,6 +217,20 @@ impl<'p> Store<'p> {
                 self.delivered.insert(turn, Delivery { task: task.clone(), line: Some(line) });
             }
         }
+    }
+}
+
+impl<'p> Store<'p> {
+    /// Everything that links: the links as `reads` keeps them for `paths`' logs as they stand,
+    /// and the Principal's status read now.
+    pub fn open(reads: &'p ReadCache, paths: &'p Paths, now: i64) -> Store<'p> {
+        let links = reads
+            .view(&paths.home, "trace-links", "", |inputs| Some(Arc::new(Links::read(paths, inputs))))
+            .unwrap_or_else(|| Arc::new(Links::read(paths, &mut Inputs::default())));
+        let saved = principal::saved_status(paths);
+        let active = saved.as_ref().and_then(|saved| saved.status.active.as_ref().map(|view| view.id.clone()));
+        let alive = saved.map(|saved| activations::held(&saved.status)).unwrap_or_default();
+        Store { paths, reads, now, links, acts: RefCell::default(), alive, active }
     }
 
     pub fn act(&self, id: &str) -> Option<Arc<Act>> {
@@ -715,7 +739,7 @@ pub fn describe(
     let now = chrono::Utc::now().timestamp_millis();
     match id {
         Some(id) => {
-            let store = Store::open(reads, paths, now, now - 30 * 86_400_000);
+            let store = Store::open(reads, paths, now);
             let node = store.node_of(id).ok_or_else(|| format!("No chat turn, activation, or task {id} is logged."))?;
             let root = store.root_of(&node);
             let from = store.start(&root).min(since);
@@ -723,7 +747,7 @@ pub fn describe(
             Ok(Outline::new(&store, &graph, reads, from).trace(&root, true))
         }
         None => {
-            let store = Store::open(reads, paths, now, since);
+            let store = Store::open(reads, paths, now);
             let graph = Graph::new(&store, since);
             let outline = Outline::new(&store, &graph, reads, since);
             let mut roots: Vec<&Node> = graph.roots.iter().collect();
@@ -845,7 +869,7 @@ mod tests {
 
         let now = home.now.timestamp_millis();
         let reads = ReadCache::new();
-        let store = Store::open(&reads, &home.paths, now, now - 3_600_000);
+        let store = Store::open(&reads, &home.paths, now);
         let turn = |id: &str| store.turn_index[id];
         assert_eq!(store.delivered[&turn("c-2")], Delivery { task: "t-1".into(), line: Some(0) }, "matched as before");
         assert_eq!(store.trace_of("c-2").as_deref(), Some("c-1"));
