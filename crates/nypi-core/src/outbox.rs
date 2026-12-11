@@ -27,8 +27,8 @@ const RETRY_DAYS: i64 = 3;
 const FAILURE_CHARS: usize = 200;
 /// An outbox smaller than this is never rewritten.
 const COMPACT_ABOVE_BYTES: u64 = 1024 * 1024;
-/// A notice the user heard of is kept this long after the last thing that happened to it: past the
-/// weeks the scorecard is asked for.
+/// A notice the user heard of is kept this long after the last thing that happened to it, for
+/// `nypi notices --all` and the board's Outbox to show.
 const KEEP_DAYS: i64 = 180;
 
 /// One outbox line. A notice's state is the fold of its events in file order.

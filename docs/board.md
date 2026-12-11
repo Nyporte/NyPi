@@ -1,8 +1,8 @@
 # NyPi Board: product design
 
-Status: **accepted** as decision D56; phase 1 is built (it supersedes the read-only viewer of decision D55), the
-System screen of decision D65, and the mission control of decision D107 (§2), which replaced D102's workspace (itself
-in place of the six screens of D86). Serves principles A1
+Status: **accepted** as decision D56; phase 1 is built (it supersedes the read-only viewer of decision D55), and the
+mission control of decision D107 (§2), which replaced D102's workspace (itself in place of the six screens of D86).
+The System screen of decision D65 was retired by decision D151. Serves principles A1
 (observability), A2 (comprehensibility), A3 (alertability), A4 (traceability), A5 (priority response), and B6 (the
 action chain never breaks silently).
 
@@ -229,8 +229,8 @@ keeps the last numbers in view, dimmed, until its own arrive); the day's spend l
   where it failed, and how many tries it took (`?tab=outbox`).
 - **Devices & Nodes:** each computer or browser linked to the hub, here or away and since when, its NyPi version, how
   it is linked, and what it can do; join requests on top.
-- **System Map:** the whole program as a map (decision D65), each module's state read live and the connections work
-  goes over moving; on a phone the same modules as a list.
+
+The System Map that was a sixth tab is gone (decision D151); `/system` and `?tab=system` open Health on its first.
 
 ### 2.6a Settings (`/settings`)
 
@@ -280,8 +280,8 @@ instead of showing as it came, and no view keeps words of its own. A tag in a lo
 set holds any more reads as the set's catch-all (*其他*, *未知*). Two kinds of text remain the service's own,
 English, and are drawn as technical lines, never joined into a Chinese sentence: free diagnostics (an alert's
 message, an approval's reason, a read error, a prompt's description), and, until they carry their parts too, the
-sentences the board still composes (a span's label, a raw event's line, an activation's topic, an action's answer,
-the System map's names and statuses).
+sentences the board still composes (a span's label, a raw event's line, an activation's topic, an action's
+answer).
 
 **The names.** A few of the system's own names stay as they are, the same in the code, the docs, and the page:
 *Chat*, *Principal*, *Worker* (the task pool), *Harness*, *P0* / *P1* / *P2* (an activation's priority: for the
@@ -340,14 +340,6 @@ that ended asking the user, stalled, or lost its process is not listed (its note
 review, and the Principal decides what becomes of it); without a chat model those tasks are listed instead, since
 nobody else would ask. The inbox's length is the one count the page's badges and NyPi.app's menu show.
 
-**What the program is made of** (the System screen) is written out in the board service
-(`crates/nypi-board/src/topology.rs`): the modules, their regions, and their connections. That structure lives
-in the code, so it is kept honest by a test, not by discovery: every module names a source file that must exist,
-and every connection must join two modules (decision D147: a new file of the core crate is no longer held to a
-list). The state of each module is read fresh from the runtimes that report, the supervisor's and the hub's
-heartbeats, the settings, the stores, the conversation's turns, and the last day of the audit log; how many things
-wait on the user it takes from the inbox, and of approvals it says only that one waits.
-
 **What only exists inside a running process** (the current step, the reply being generated, a pending approval, the
 steering queue, context usage, a retry wait) is published directly in process (decision D127):
 
@@ -368,7 +360,7 @@ steering queue, context usage, a retry wait) is published directly in process (d
 and goes with its last one. The home screen (`/api/now`, and the stream's `now` event) is made again every two
 seconds while a stream follows it, so it carries only what is drawn from it: the inbox, the runtimes that report,
 the tree of tasks and the goals they serve, the devices, and the two planes in brief. What one view shows, that view
-reads where it is shown (the Vault its list, Health its telemetry, the System map its own counts).
+reads where it is shown (the Vault its list, Health its telemetry).
 
 **Facts, not sentences (decision D148).** What the API and the stream say of a state is a tag of a typed set, with
 its parts beside it where it has any (§2.8). The tags are the ones the planes' logs and the page's addresses
@@ -381,8 +373,8 @@ older story's reply is read for it in one place, in core).
 
 **The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`,
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
-verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks), `/api/topology`
-(the System map), `/api/activity`, `/api/settings` (every model setting by its slot, with the slot it falls back to
+verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks),
+`/api/activity`, `/api/settings` (every model setting by its slot, with the slot it falls back to
 and from when a change holds, the models there are, who runs the Principal, and every prompt; decisions D106, D137,
 D148, changed by the `setModel`, `setThinking`,
 `setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a `chat` event

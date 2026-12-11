@@ -139,8 +139,6 @@ pub const ADMIN_COMMANDS: &[&str] = &[
     "specialists",
     "reflections",
     "review",
-    "rate",
-    "scorecard",
     "notices",
     "trace",
     "eval",

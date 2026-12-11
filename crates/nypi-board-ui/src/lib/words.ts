@@ -12,11 +12,9 @@ import type {
   ApprovalDecision,
   BriefingKind,
   CommandWhen,
-  EdgeKind,
   GoalTerm,
   InboxItem,
   ModelSlot,
-  NodeState,
   OutboxStatus,
   Plane,
   ReviewOutcome,
@@ -214,10 +212,6 @@ export const GOAL_TERM: Record<GoalTerm, string> = { short: "本周", medium: "�
 
 /** How a specialist runs. */
 export const SPECIALIST_KIND: Record<SpecialistKind, string> = { native: "内置", external: "外部程序（已停用）" };
-
-/** The System map: how a module is, and what goes over a connection. */
-export const NODE_STATE: Record<NodeState, string> = { active: "工作中", ready: "就绪", absent: "未运行", off: "已关闭", down: "故障" };
-export const EDGE_KIND: Record<EdgeKind, string> = { message: "消息", work: "工作", watch: "观察", record: "记录", notice: "通知" };
 
 // Schedules.
 

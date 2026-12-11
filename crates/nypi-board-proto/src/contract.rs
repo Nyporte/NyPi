@@ -40,14 +40,14 @@ macro_rules! wire_types {
 
 wire_types! {
     // What the API answers and the live stream carries.
-    Now, TaskDetail, LiveEvent, ActivityRow, Topology, ChatView, ActivationDetail, VaultView,
-    VaultNoteText, TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, ReviewView, AssetsView,
-    SchedulesView, Telemetry, SettingsView, ActionResult,
+    Now, TaskDetail, LiveEvent, ActivityRow, ChatView, ActivationDetail, VaultView, VaultNoteText,
+    TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, ReviewView, AssetsView, SchedulesView,
+    Telemetry, SettingsView, ActionResult,
     // What the page and NyPi.app send.
     Action,
     // What the fixture also holds on its own.
-    InboxItem, Step, StoryStep, Tone, OriginKind, NodeState, EdgeKind, ReviewStanding, TraceSummary, ChatTurn,
-    TurnAttachment, ActivationStep, SpanPayload, PlaneLive, ToolLive,
+    InboxItem, Step, StoryStep, Tone, OriginKind, ReviewStanding, TraceSummary, ChatTurn, TurnAttachment,
+    ActivationStep, SpanPayload, PlaneLive, ToolLive,
     // The facts the page has words for (decision D148): every tag of each is in the fixture.
     Plane, ToolStatus, TaskStanding, RunEnd, TurnOrigin, ActivationPriority, ActivationKind, ActivationState,
     TraceOrigin, TraceStatus, SpanKind, OutboxStatus, ScheduleTrigger, ScheduleAction, Weekday, CommandWhen,

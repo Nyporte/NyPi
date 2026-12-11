@@ -26,8 +26,6 @@ pub const HELP: &str = "Commands:
   /session               show session info
   /sessions              list recent sessions here
   /export [file.html]    write this session as a static HTML page
-  /rate <verdict> [note] say how the latest result was: g good, f fixed (you had to push or
-                         correct), w wrong, s silent (it stopped without telling you)
   !command               run a shell command; its output goes to the model with your next message
   !!command              run a shell command without showing its output to the model
   /skills                list skills
@@ -136,7 +134,6 @@ pub async fn run_command(
             Ok(path) => format!("Exported to {}", path.display()),
             Err(e) => format!("Not exported: {e:#}"),
         },
-        "/rate" => crate::rating::in_session(&runtime.paths, &runtime.session_id(), arg),
         "/skills" => {
             if runtime.skills.is_empty() {
                 "No skills found.".into()
@@ -334,13 +331,12 @@ mod tests {
         assert!(users[0].starts_with("Ran `echo shown; exit 4`"));
     }
 
+    /// Decision D151: `/rate` is gone with the scorecard. A hand that still types it is told so,
+    /// and the words never reach the model as a prompt.
     #[tokio::test]
-    async fn rate_records_the_users_verdict_on_the_run_that_just_ended() {
-        use nypi_ai::providers::faux::FauxResponse;
-        use nypi_core::ledger::Verdict;
-
+    async fn a_retired_command_is_answered_and_never_sent_to_the_model() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let faux = FauxProvider::new(vec![FauxResponse::text("Booked for 10:00.\n\nDone: the room is booked.")]);
+        let faux = FauxProvider::new(vec![]);
         let mut runtime = Runtime::new(RuntimeOptions {
             cwd: work.path().to_path_buf(),
             paths: Some(Paths { home: home.path().to_path_buf() }),
@@ -351,18 +347,11 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(
-            run_command(&mut runtime, "/rate g", None).await.0.starts_with("Nothing in this session has finished yet")
-        );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = runtime.prompt("book the room", &tx).await.unwrap().task.unwrap();
-
         let (text, result) = run_command(&mut runtime, "/rate w it booked the wrong day", None).await;
-        assert_eq!(text, format!("Rated {task} wrong: book the room"));
+        assert_eq!(text, "Unknown command: /rate. Type /help.");
         assert!(matches!(result, CommandResult::Handled));
-        let rating = runtime.ledger().get(&task).unwrap().rating.unwrap();
-        assert_eq!((rating.verdict, rating.note.as_str()), (Verdict::Wrong, "it booked the wrong day"));
-        assert_eq!(faux.requests().len(), 1, "a verdict is the user's; the model is not asked");
-        assert!(HELP.contains("/rate <verdict>"));
+        assert!(faux.requests().is_empty() && runtime.agent.messages.is_empty(), "the model is not asked");
+        assert!(!runtime.paths.ledger().exists(), "and nothing is written to the ledger");
+        assert!(!HELP.contains("/rate"));
     }
 }

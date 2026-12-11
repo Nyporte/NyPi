@@ -15,7 +15,7 @@
 //! (decision D67, part 6). `Folded` keeps the fold in memory and, on each read, takes in only
 //! what was appended to the file since the last one. It follows the file, not this process's
 //! own writes, so it stays right when another process appends too (a terminal with a session of
-//! its own, `nypi rate`), and it starts over when the file is not the one it was reading
+//! its own), and it starts over when the file is not the one it was reading
 //! (`Position`, which the read model's caches use too). How a line folds is the
 //! state type's own (`LogFold`), so two handles on one log can never fold it two ways.
 //!

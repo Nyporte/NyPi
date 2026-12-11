@@ -6,9 +6,23 @@
 cargo build --release
 ```
 
-The binary is `target/release/nypi`. It is a single file with no runtime dependencies.
+The binary is `target/release/nypi`. It is a single file with no runtime dependencies. The board's page is built
+into it: run `scripts/build-board.sh` first (Node.js 20 or later), or the board serves its API and says how to build
+the page.
 
-To check formatting, lints and tests before every commit, enable the repository's hook once per clone:
+Every check a change is held to is one script (decision D151):
+
+```bash
+scripts/check.sh              # all of them, in order: hygiene, page, macos, rust
+scripts/check.sh rust         # only the steps named
+CARGO_INCREMENTAL=0 scripts/check.sh   # the same, without cargo's incremental files (less disk)
+```
+
+`hygiene` looks for anything personal or secret in the tree, `page` type-checks, tests, and builds the board's page,
+`macos` checks and compiles NyPi.app (on a Mac with swiftc; skipped elsewhere), and `rust` runs `cargo fmt --check`,
+clippy with warnings denied, and the workspace's tests. The page is built before cargo runs, so do not start the
+script while another cargo build or test of the same checkout is running. To run the steps that fit what is staged
+before every commit, enable the repository's hook once per clone; CI runs the same script.
 
 ```bash
 git config core.hooksPath scripts/githooks
@@ -363,8 +377,6 @@ It lists each channel and whether the test notice went out, and names channels t
 | `nypi --no-session` | do not persist |
 | `nypi sessions` | list sessions for this directory |
 | `nypi tasks` | list open tasks from the task ledger (`--all` includes finished ones; see below) |
-| `nypi rate` | say how each finished task went, one key each; `nypi rate <id> <verdict> [note]` rates one (see Scorecard) |
-| `nypi scorecard` | the week against your bars, from NyPi's own records and your verdicts (`--weeks N`, `--json`) |
 | `nypi send "task"` | give the always-on hub a message and print the result; `--no-wait` returns at once (see Always on) |
 | `nypi attach` | talk with the hub: watch, steer, approve, stop; leaving does not stop her |
 | `nypi watchdog` | check the ledger once now (stalled, interrupted, and hopeless tasks) |
@@ -376,8 +388,7 @@ It lists each channel and whether the test notice went out, and names channels t
 
 ### Interactive commands
 
-`/model`, `/models`, `/thinking`, `/new`, `/compact`, `/session`, `/sessions`, `/export [file.html]`,
-`/rate <verdict> [note]`, `/skills`,
+`/model`, `/models`, `/thinking`, `/new`, `/compact`, `/session`, `/sessions`, `/export [file.html]`, `/skills`,
 `/skill:<name> [args]`,
 `/prompts`, `/mcp:<server>:<prompt> [args]`, `/reload`, `/quit`. `!command` runs a shell command in the working
 directory and shows its output to the model with your next message; `!!command` keeps the output from the model.
@@ -766,59 +777,12 @@ anything. `--chat-model` and `--principal-model` pick those models; otherwise yo
 `principal.model` are used, then the worker's. With `--three-planes` every review, report, and disposition rule is on.
 `--suite worker|planes|all` picks the scenarios (default: `worker`, or `all` with `--three-planes`).
 
-### Scorecard
+### Verdicts and the scorecard (retired)
 
-Whether NyPi is doing its job well is measured from two things: the records it already keeps, and your verdict on
-each result. A verdict is one of four words:
-
-| Verdict | Key | Meaning |
-|---|---|---|
-| `good` | `g` | it did what you asked |
-| `fixed` | `f` | it got there, but only after you pushed or corrected it |
-| `wrong` | `w` | what it reported was not true or not usable |
-| `silent` | `s` | it stopped or went quiet without telling you |
-
-```bash
-nypi rate
-```
-
-goes through the tasks of the last 14 days (`--days N`) that have no verdict, oldest first, and takes one key for
-each: a verdict's key, Enter to skip, `q` to stop. `nypi rate <id> <verdict> [note]` rates one task, and a later
-verdict replaces an earlier one. Inside a session, `/rate g` (or `/rate w it booked the wrong day`) rates the
-latest result; after a run long enough to be reported (`notify.afterSeconds`), the terminal reminds you. Only you
-rate: the agent's tools cannot run `nypi rate` or write the ledger.
-
-```bash
-nypi scorecard
-```
-
-shows the current week, Monday to Monday, and the three weeks before it (`--weeks N`; `--json` for the numbers):
-
-```
-NyPi scorecard · week of 9 Nov (so far)
-
-  Silent stops              1         bar 0             MISSED · stopped with nobody told: t-cut
-  Right without help        3 of 5    bar at least 80%  MISSED · 60%
-  Done that was wrong       1 of 5    bar at most 5%    MISSED · 20%
-  Useful self-started work  0 of 0    bar at least 50%  not judged · 0 rated, 5 needed to judge
-```
-
-- **Silent stops** counts tasks you rated `silent`, tasks whose process has been gone for over 30 minutes with
-  nothing picking them up, and notices that reached no channel and no front end within an hour. The bar is zero.
-- **Right without help**: of the tasks you asked for and rated, those rated `good` that you never sent a message
-  into while they ran.
-- **Done that was wrong**: of the rated tasks that reported Done, those rated `wrong`.
-- **Useful self-started work**: of the rated tasks NyPi started itself (a review or a schedule that ran as a task of
-  its own), those rated `good`.
-
-The three shares count rated tasks only, so unrated work never passes for success, and a share with too few
-verdicts is shown as not judged. Below the bars come the facts that need no verdict: how many tasks you gave it and
-on how many days, how they ended, how many it recovered after an interruption, how many notices reached you, and
-how many finished tasks still have no verdict. The bars are yours to set:
-
-```json
-{ "scorecard": { "rightWithoutHelp": 0.8, "falseDone": 0.05, "usefulSelfStarted": 0.5, "minRated": 5 } }
-```
+`nypi rate`, `/rate`, and `nypi scorecard` are gone (decision D151). The verdicts already in your ledger stay in the
+file and change nothing, and a `scorecard` section in `settings.json` is ignored and left as it is. `nypi rate` or
+`nypi scorecard` typed now is read as a message to Lucia, like any other words after `nypi`, and `/rate` in a
+session answers that there is no such command.
 
 ### Specialists
 
@@ -1416,10 +1380,9 @@ out of DNS. Only the hub whose key it was given can register there, and it passe
 reading them.
 
 **The hub's commands from a node.** On a personal node, `nypi tasks`, `goals`, `memory`, `portrait`, `schedule`,
-`specialists`, `reflections`, `review`, `rate`, `scorecard`, `notices`, `trace`, `eval --list`, `devices`, and `secrets`
+`specialists`, `reflections`, `review`, `notices`, `trace`, `eval --list`, `devices`, and `secrets`
 act on the hub's stores: they run on the hub and print here, with the hub's exit code. `nypi secrets set shop/key`
-asks for the value here, unseen, and the hub stores it; it is never printed or logged. `nypi rate` asks here, one
-task at a time. What would start a run (`goals review`, `specialists run`, `schedule tick`, `review run`, `tasks resume`,
+asks for the value here, unseen, and the hub stores it; it is never printed or logged. What would start a run (`goals review`, `specialists run`, `schedule tick`, `review run`, `tasks resume`,
 a benchmark run) runs on the hub only; `status`, `node`, `relay`, `hub here`, `models`, `trust`, and `eval` are about
 the machine they run on. A run's flags (`--no-session`, `--all`, `--model`, a prompt, …) are refused on these
 commands, wherever they are written on the line. On an exec-only machine the hub's commands are refused.
@@ -1621,11 +1584,7 @@ shown in full. The day's spend is under 健康 (Health), not there.
   limit to set them against, and each with why it ran and what came of it), and Assets (secrets only as `cred://`
   handles).
 - **健康 (Health)**: cost and Cache Hit by plane and model, tool health, reliability, the Outbox (notices waiting to
-  reach you and how each went), your devices and requests to join, and the System map: every module in its region, the
-  connections between them, and what each is doing now. Blue is working, a green dot is ready, a hollow dot is not
-  open, dashed is off, red needs attention; a line that moves has work going over it. Point at a module to light what
-  it is connected to; select it to read what it is for, its numbers, and where it lives in the code. The chips show
-  one kind of connection at a time. Below the map the same modules are a list, for a phone.
+  reach you and how each went), and your devices and requests to join.
 - **设置 (Settings)**: the model and thinking level of each part of Lucia, one card each (Chat, Principal, and
   Worker by their own names; a part with no model of its own says whose it uses, 与 Worker 相同), who runs the
   Principal, the Global Duty Review's one switch (自主推进: 关闭 or 开启), the specialists she can hand work to (read

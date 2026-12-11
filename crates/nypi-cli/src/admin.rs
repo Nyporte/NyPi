@@ -13,7 +13,7 @@ use crate::cli::{
     ScheduleCommand, SecretsCommand, SpecialistsCommand, TasksCommand,
 };
 use crate::{
-    client, eval, goals, machine, memory, notify, portrait, rate, reflections, review, scheduler, scorecard, secrets,
+    client, eval, goals, machine, memory, notify, portrait, reflections, review, scheduler, secrets,
     settings_with_keys, specialists, tasks, trace, update,
 };
 
@@ -61,7 +61,7 @@ pub(crate) async fn route_hub_command(cli: &Cli, cwd: &std::path::Path) -> Optio
         },
         None => None,
     };
-    Some(client::hub_command_here(&paths, cli_rate_walk(cli), argv, input).await)
+    Some(client::hub_command_here(&paths, argv, input).await)
 }
 
 /// The value of a carried `secrets set`, read on this machine (decision D96).
@@ -70,14 +70,6 @@ fn read_secret_here(name: &str) -> anyhow::Result<String> {
     let value = secrets::read_value(&handle)?;
     anyhow::ensure!(!value.is_empty(), "nothing was given; {handle} is unchanged");
     Ok(value)
-}
-
-/// The days a `nypi rate` walk-through covers, when that is what `cli` asks for.
-fn cli_rate_walk(cli: &Cli) -> Option<i64> {
-    match &cli.command {
-        Some(Command::Rate { task: None, days, .. }) => Some(*days),
-        _ => None,
-    }
 }
 
 /// The words after `nypi`, as typed. A carried command has no flag before its name (`run_flags`),
@@ -110,11 +102,7 @@ pub(crate) fn hub_use(cli: &Cli) -> HubUse {
     use HubUse::{Carried, HereOnly, None as Not};
     let Some(command) = &cli.command else { return Not };
     match command {
-        Command::Trace { id: _, days: _ }
-        | Command::Rate { task: _, verdict: _, note: _, days: _ }
-        | Command::Scorecard { weeks: _, as_json: _ }
-        | Command::Reflections { limit: _ }
-        | Command::Notices { all: _ } => Carried,
+        Command::Trace { id: _, days: _ } | Command::Reflections { limit: _ } | Command::Notices { all: _ } => Carried,
         Command::Memory {
             action:
                 None
@@ -338,25 +326,6 @@ async fn hub_command(
         }
         Some(Command::Tasks { action: Some(TasksCommand::Cancel { id }), .. }) => {
             return tasks::cancel(paths, id);
-        }
-        Some(Command::Rate { task, verdict, note, days }) => {
-            let paths = paths.clone();
-            return match (task, verdict) {
-                (None, _) => rate::review(&paths, *days),
-                (Some(task), Some(verdict)) => rate::rate(&paths, task, verdict, &note.join(" ")),
-                (Some(task), None) => {
-                    nypi_hub::errln!(
-                        "Say how it was: nypi rate {task} <verdict> [note]   ({})",
-                        nypi_core::ledger::Verdict::choices()
-                    );
-                    Ok(1)
-                }
-            };
-        }
-        Some(Command::Scorecard { weeks, as_json }) => {
-            let paths = paths.clone();
-            let settings = nypi_core::config::Settings::load(&paths, cwd)?;
-            return scorecard::run(&paths, &settings, *weeks, *as_json);
         }
         Some(Command::Memory { action }) => {
             let paths = paths.clone();

@@ -299,6 +299,26 @@ fn judged(words: &[&str], input: bool) -> Result<(), String> {
     crate::admin::carried(&cli, input)
 }
 
+/// Decision D151: `rate` and `scorecard` name no command any more. Typed on this machine they are
+/// words for Lucia, as any words after `nypi` are (docs/usage.md says so); with one of their old
+/// flags they are no command line at all.
+#[test]
+fn a_retired_command_is_words_like_any_others() {
+    use clap::Parser as _;
+    for words in [&["rate", "t-1", "good"][..], &["scorecard"], &["hello", "there"]] {
+        let cli = crate::cli::Cli::try_parse_from(std::iter::once("nypi").chain(words.iter().copied())).unwrap();
+        assert!(cli.command.is_none(), "nypi {} names a command", words.join(" "));
+        assert_eq!(cli.prompt, words, "the words are the prompt");
+    }
+    for words in [&["scorecard", "--weeks", "2"][..], &["rate", "--days", "7"]] {
+        assert!(
+            crate::cli::Cli::try_parse_from(std::iter::once("nypi").chain(words.iter().copied())).is_err(),
+            "nypi {} parsed",
+            words.join(" ")
+        );
+    }
+}
+
 /// Decision D96: what the hub runs for another machine is judged on the parsed command, so a
 /// run's flag put anywhere (before the command, between its words, after them) cannot carry a
 /// subcommand that starts a run, works on the hub's own machine, or reads the hub's stdin.
@@ -335,7 +355,11 @@ fn a_flag_anywhere_carries_nothing_the_allowlist_leaves_out() {
         (&["schedule", "add", "--at", "2026-12-01 09:00", "--notify", "hi", "--on", "laptop"], false),
         (&["tasks", "--at", "/tmp"], false),
         (&["--unattended", "goals"], false),
-        (&["rate", "t-1", "good", "-m", "faux/faux-1"], false),
+        (&["notices", "--all", "-m", "faux/faux-1"], false),
+        // Retired with the scorecard (decision D151): no command of the hub's now.
+        (&["rate", "t-1", "good"], false),
+        (&["rate", "--days", "7"], false),
+        (&["scorecard", "--json"], false),
         (&["hub", "here"], false),
         (&["status"], false),
         (&["send", "hello"], false),
@@ -369,9 +393,6 @@ fn a_flag_anywhere_carries_nothing_the_allowlist_leaves_out() {
         (&["specialists"], false),
         (&["specialists", "new", "x", "--from", "codex"], false),
         (&["reflections", "--limit", "3"], false),
-        (&["rate", "t-1", "good", "fine", "work"], false),
-        (&["rate", "--days", "7"], false),
-        (&["scorecard", "--json"], false),
         (&["notices", "--all"], false),
         (&["trace"], false),
         (&["eval", "--list"], false),
@@ -403,6 +424,9 @@ async fn the_hubs_runner_refuses_a_smuggled_command_before_it_runs() {
         "specialists --no-session run x do it",
         "goals --no-tui review",
         "tasks --all resume t-1",
+        // As a node whose program is older than decision D151 still sends them.
+        "rate t-1 good",
+        "scorecard --weeks 2",
     ] {
         let context = nypi_hub::protocol::AdminContext::default();
         let (said, code) = runner(paths.clone(), words(line), None, context).await;
@@ -414,9 +438,9 @@ async fn the_hubs_runner_refuses_a_smuggled_command_before_it_runs() {
 
     // What is allowed still runs, and its errors come back in its text.
     let context = nypi_hub::protocol::AdminContext::default();
-    let (said, code) = runner(paths.clone(), words("rate t-1"), None, context).await;
+    let (said, code) = runner(paths.clone(), words("tasks show t-1"), None, context).await;
     assert_eq!(code, 1, "{said}");
-    assert!(said.contains("Say how it was"), "the error is kept: {said}");
+    assert!(said.contains("No task t-1 in the ledger"), "the error is kept: {said}");
     let hidden = Some(nypi_hub::protocol::Hidden(SECRET.into()));
     let context = nypi_hub::protocol::AdminContext::default();
     let (said, code) = runner(paths.clone(), words("secrets set shop/key"), hidden, context).await;

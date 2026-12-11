@@ -169,18 +169,18 @@ fn agent_problem(tasks: &TaskSettings, name: &str) -> Option<RunnerProblem> {
     }
 }
 
-/// A problem in the board's own English, for an action's answer and the System map; the Settings
-/// page has its own words for the fact (decision D148).
-pub fn problem_words(problem: RunnerProblem, agent: &str) -> String {
+/// A problem in the board's own English, for an action's answer; the Settings page has its own
+/// words for the fact (decision D148).
+fn problem_words(problem: RunnerProblem, agent: &str) -> String {
     match problem {
         RunnerProblem::NotSetUp => format!("No coding agent named {agent} is set up (tasks.acpAgents)."),
         RunnerProblem::Off => format!("The coding agent {agent} is turned off."),
     }
 }
 
-/// Who runs the Principal as the settings say (decision D137), for the Settings page, the System
-/// map, and the Principal's card alike.
-pub fn principal(settings: &Settings) -> PrincipalSetting {
+/// Who runs the Principal as the settings say (decision D137), for the Settings page and the
+/// Principal's card alike.
+fn principal(settings: &Settings) -> PrincipalSetting {
     let (principal, tasks) = (&settings.principal, &settings.tasks);
     let choice = |runner: WorkerRunner| {
         let would = nypi_core::config::PrincipalSettings { runner, ..principal.clone() };

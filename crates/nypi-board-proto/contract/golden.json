@@ -473,20 +473,6 @@
     "activation",
     "task"
   ],
-  "NodeState": [
-    "active",
-    "ready",
-    "absent",
-    "off",
-    "down"
-  ],
-  "EdgeKind": [
-    "message",
-    "work",
-    "watch",
-    "record",
-    "notice"
-  ],
   "ReviewStanding": [
     "off",
     "running",

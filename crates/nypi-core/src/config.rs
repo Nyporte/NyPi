@@ -121,8 +121,6 @@ pub struct Settings {
     pub global_review: crate::global_review::GlobalReviewSettings,
     /// The observer of working runs, which steers one that goes wrong (decision D78); off by default.
     pub thinking: crate::thinking::ThinkingSettings,
-    /// The bars `nypi scorecard` judges a week against (decision D63).
-    pub scorecard: ScorecardSettings,
     /// The hub: whether the supervisor keeps it running, where it works, and how machines reach
     /// it directly (decisions D64, D80, D94, D100).
     pub hub: HubSettings,
@@ -154,28 +152,6 @@ pub struct VaultSettings {
 impl Default for VaultSettings {
     fn default() -> Self {
         VaultSettings { archive_after_days: 7 }
-    }
-}
-
-/// The bars the week is judged against. Silent stops have no setting: the bar is zero
-/// (principle B6).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ScorecardSettings {
-    /// Of the tasks you asked for and rated: the least share that must be good without you
-    /// stepping in.
-    pub right_without_help: f64,
-    /// Of the rated tasks that reported Done: the largest share that may be wrong.
-    pub false_done: f64,
-    /// Of the rated work NyPi started itself: the least share that must be good.
-    pub useful_self_started: f64,
-    /// Verdicts a share needs behind it before it is judged at all.
-    pub min_rated: u32,
-}
-
-impl Default for ScorecardSettings {
-    fn default() -> Self {
-        ScorecardSettings { right_without_help: 0.8, false_done: 0.05, useful_self_started: 0.5, min_rated: 5 }
     }
 }
 
@@ -675,7 +651,6 @@ impl Default for Settings {
             portrait: Default::default(),
             global_review: Default::default(),
             thinking: Default::default(),
-            scorecard: Default::default(),
             hub: Default::default(),
             relay: Default::default(),
             update: Default::default(),

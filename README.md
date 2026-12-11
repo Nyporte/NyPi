@@ -108,13 +108,13 @@ crates/nypi-node        what carries out calls on a device (nypi-node-proto: its
 crates/nypi-eval        the offline benchmark
 crates/nypi-board-ui    the board's page (React + TypeScript, built with Vite)
 docs/                   the design documents (normative)
-scripts/                the installer, the board's build, the model catalog generator, git hooks
+scripts/                the installer, the board's build, the checks (check.sh), the model catalog generator, git hooks
 ```
 
 Read [docs/principles.md](docs/principles.md) for how NyPi behaves, [docs/architecture.md](docs/architecture.md) for
-what exists and why, [docs/usage.md](docs/usage.md) for setup and commands, [docs/devices.md](docs/devices.md) for the
-hub, nodes, and relay, and [docs/roadmap.md](docs/roadmap.md) for what is done and what is open. Security:
-[SECURITY.md](SECURITY.md).
+what exists, [docs/decisions.md](docs/decisions.md) for why, [docs/usage.md](docs/usage.md) for setup and commands,
+[docs/devices.md](docs/devices.md) for the hub, nodes, and relay, and [docs/roadmap.md](docs/roadmap.md) for what is
+done and what is open. Security: [SECURITY.md](SECURITY.md).
 
 ## Credit and license
 

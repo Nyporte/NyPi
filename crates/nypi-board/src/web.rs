@@ -492,7 +492,6 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             json(&board, StatusCode::OK, &now)
         }
         (&Method::GET, "/api/activity") => activity(&board, &query).await,
-        (&Method::GET, "/api/topology") => topology(&board).await,
         (&Method::GET, "/api/chat") => {
             // As many as the page follows, whatever was asked: the conversation may be years long.
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
@@ -677,15 +676,6 @@ async fn read_planes<T: Send + 'static>(
     read: impl FnOnce(&Paths) -> Result<T, ReadError> + Send + 'static,
 ) -> Result<T, ReadError> {
     off_thread(board, |board| read(&board.paths)).await?
-}
-
-/// The program as a map, with every module's state as of now.
-async fn topology(board: &Arc<Board>) -> Response<Body> {
-    let map = off_thread(board, |board| {
-        super::topology::gather(board, chrono::Utc::now()).map(|inputs| super::topology::build(&inputs))
-    })
-    .await;
-    answer(board, map.map_err(ReadError::from).and_then(|map| map))
 }
 
 /// A task's story, with the connected process that runs it now.

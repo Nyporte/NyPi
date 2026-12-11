@@ -7,6 +7,7 @@ import { useSearchParams } from "react-router-dom";
 import type { Plane } from "@/api/types";
 import { useBoard } from "@/store";
 import { duration } from "@/lib/format";
+import { tabOf } from "@/lib/routes";
 import { useNowTick } from "@/lib/useApi";
 import { PLANE, STATUS, type Status } from "@/lib/words";
 
@@ -106,8 +107,7 @@ export interface TabDef {
 /** The current `?tab=`, falling back to the first. */
 export function useTab(tabs: TabDef[]): [string, (id: string) => void] {
   const [params, setParams] = useSearchParams();
-  const asked = params.get("tab");
-  const current = tabs.some((t) => t.id === asked) ? asked! : tabs[0].id;
+  const current = tabOf(params.get("tab"), tabs.map((t) => t.id));
   const choose = (id: string) => {
     const next = new URLSearchParams();
     if (id !== tabs[0].id) next.set("tab", id);

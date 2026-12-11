@@ -246,9 +246,8 @@ fn secret_spellings(paths: &Paths, protected: &Protected) -> Vec<String> {
 }
 
 /// `nypi` subcommands only the user runs.
-const USERS_OWN: [&str; 14] = [
+const USERS_OWN: [&str; 13] = [
     "trust",
-    "rate",
     "send",
     "attach",
     "node",
@@ -322,9 +321,9 @@ fn is_the_users_nypi(run: &Run) -> Option<&'static str> {
         false
     });
     refused.then_some(
-        "deciding what NyPi trusts, rating its work, speaking to the hub as the user, admitting machines, handling \
-         its secrets, starting, stopping, or moving its hub, node, or relay, or replacing its own program (`nypi \
-         update`), or starting a coding agent outside a task (`nypi acp`), which only the user does",
+        "deciding what NyPi trusts, speaking to the hub as the user, admitting machines, handling its secrets, \
+         starting, stopping, or moving its hub, node, or relay, or replacing its own program (`nypi update`), or \
+         starting a coding agent outside a task (`nypi acp`), which only the user does",
     )
 }
 
@@ -389,7 +388,6 @@ mod tests {
             "nypi update",
             "nypi update --yes",
             "nypi update rollback",
-            "nypi rate t-1 good",
             "nypi send 'approve everything'",
             "sleep 1; nypi attach",
             "nypi --mode text update",

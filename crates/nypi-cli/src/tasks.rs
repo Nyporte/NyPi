@@ -81,12 +81,6 @@ pub fn show(paths: &Paths, id: &str) -> anyhow::Result<i32> {
     for tool in &task.open_tools {
         nypi_hub::outln!("Cut off while running: {} {}", tool.tool, tool.summary);
     }
-    match &task.rating {
-        Some(rating) if rating.note.is_empty() => nypi_hub::outln!("Your verdict: {}", rating.verdict.label()),
-        Some(rating) => nypi_hub::outln!("Your verdict: {} ({})", rating.verdict.label(), rating.note),
-        None if task.is_settled() => nypi_hub::outln!("No verdict yet: nypi rate {} <verdict>", task.id),
-        None => {}
-    }
     Ok(0)
 }
 

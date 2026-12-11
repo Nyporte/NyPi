@@ -1,7 +1,7 @@
 //! The read model (decision D121): the one way NyPi reads back what its planes keep, shared by
-//! everything that reports on them. Lucia's own `inspect_system` (`observe.rs`), the board, the
-//! scorecard, and `nypi trace` all read through it, so a trace, a cost, or a cache hit rate is
-//! made one way and reads the same everywhere.
+//! everything that reports on them. Lucia's own `inspect_system` (`observe.rs`), the board, and
+//! `nypi trace` all read through it, so a trace, a cost, or a cache hit rate is made one way and
+//! reads the same everywhere.
 //!
 //! - `activations`: the Principal's activations, the story and the summary of each, and what their
 //!   model calls spent.

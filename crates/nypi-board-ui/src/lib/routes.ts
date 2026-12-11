@@ -62,7 +62,8 @@ export function legacyRedirect(pathname: string, search: string): string | null 
     case "/devices":
       return "/health?tab=devices";
     case "/system":
-      return "/health?tab=system";
+      // The System Map's own address, then its tab; the map is gone (decision D151), Health is not.
+      return "/health";
     case "/brain": {
       // The Global Duty Review's tab was named for its pass log (`dmn`) before decision D149.
       if (q.get("tab") !== "dmn") return null;
@@ -179,13 +180,19 @@ function remember(key: string, search: string) {
   }
 }
 
+/** The tab an address asks for, among those a view has: the first when it names none, and when it
+ * names one the view does not have (a tab since removed, as Health's `?tab=system`; a mistyped
+ * one), so an old link opens the view and never an empty page. */
+export function tabOf(asked: string | null, ids: readonly string[]): string {
+  return asked !== null && ids.includes(asked) ? asked : ids[0];
+}
+
 /** The current `?tab=` among `ids` (the first when none), like `useTab`, but each tab keeps the
  * rest of its address (`?path=` in the Vault, `?goal=` in Goals) for this browser tab's session,
  * so coming back to it opens where it was left. */
 export function useRememberedTab(view: string, ids: string[]): [string, (id: string) => void] {
   const [params, setParams] = useSearchParams();
-  const asked = params.get("tab");
-  const current = asked && ids.includes(asked) ? asked : ids[0];
+  const current = tabOf(params.get("tab"), ids);
   const search = pageParams(params).toString();
   useEffect(() => remember(`${view}:${current}`, search), [view, current, search]);
   const choose = (id: string) => {

@@ -37,12 +37,6 @@ pub fn write(text: &str, line: bool, error: bool) {
     }
 }
 
-/// Whether this command runs for a node: nothing it prints reaches a terminal, and it must not
-/// ask one anything.
-pub fn capturing() -> bool {
-    CAPTURE.try_with(|_| ()).is_ok()
-}
-
 /// Run `command`, keeping what it prints: its result and its text.
 pub async fn capture<F: Future>(command: F) -> (F::Output, String) {
     let buffer = Arc::new(Mutex::new(Vec::new()));
@@ -88,6 +82,5 @@ mod tests {
         })
         .await;
         assert_eq!(text, "one 1\ntwo and an error\n");
-        assert!(!super::capturing());
     }
 }

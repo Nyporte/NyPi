@@ -294,16 +294,9 @@ export type DeviceCard = {
   harnesses: Array<HarnessBadge>,
 };
 
-export type EdgeKind = "message" | "work" | "watch" | "record" | "notice";
-
 export type EvidenceQuote = {
   at: string,
   quote: string,
-};
-
-export type Fact = {
-  label: string,
-  value: string,
 };
 
 /** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. The day's count is a count and no more: no limit stands beside it (decision D146). */
@@ -446,9 +439,6 @@ export type ModelSetting = {
 
 /** A part of Lucia that runs on a model (`SlotId` in nypi-core). */
 export type ModelSlot = "chat" | "lookup" | "principal" | "work" | "reflection" | "portrait" | "observer" | "guardian";
-
-/** How a module is right now. */
-export type NodeState = "active" | "ready" | "absent" | "off" | "down";
 
 /** The home screen: what waits on the user, and what runs. It is made again every two seconds while a stream follows it, so it holds only what the page or NyPi.app reads (decision D147). */
 export type Now = {
@@ -982,47 +972,6 @@ export type ToolMetrics = {
 
 /** How a tool call of a flight stands. */
 export type ToolStatus = "running" | "ok" | "failed";
-
-/** A connection: `from` acts on `to`. */
-export type TopoEdge = {
-  from: string,
-  to: string,
-  label: string,
-  kind: EdgeKind,
-  /** Something is going over it at this moment. */
-  active: boolean,
-};
-
-/** A region of the map: modules that belong together. */
-export type TopoGroup = {
-  id: string,
-  title: string,
-  note: string,
-};
-
-export type TopoNode = {
-  id: string,
-  group: string,
-  name: string,
-  /** One sentence: what it is for. */
-  role: string,
-  /** Where it lives in the code, relative to the repository. */
-  source: string,
-  state: NodeState,
-  /** What it is doing or holds right now, in a few words. */
-  status: string,
-  /** More of the same, for the detail panel. */
-  facts: Array<Fact>,
-  /** A screen of the board that shows more (a task, a filtered activity list). */
-  link: string | null,
-};
-
-/** The whole program as a map (decision D65): every module, how they connect, and what each one is doing now. The service says what exists and its state; the page decides where to draw it. */
-export type Topology = {
-  groups: Array<TopoGroup>,
-  nodes: Array<TopoNode>,
-  edges: Array<TopoEdge>,
-};
 
 /** `/api/trace/:id`: the summary and every span, the tree flattened in pre-order (a span comes right before its children). */
 export type TraceDetail = {

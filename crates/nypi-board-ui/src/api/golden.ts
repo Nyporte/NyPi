@@ -436,13 +436,6 @@ export const golden = {
     "succeeds",
     "changes"
   ] satisfies wire.CommandWhen[],
-  EdgeKind: [
-    "message",
-    "work",
-    "watch",
-    "record",
-    "notice"
-  ] satisfies wire.EdgeKind[],
   GoalTerm: [
     "short",
     "medium",
@@ -952,13 +945,6 @@ export const golden = {
     "observer",
     "guardian"
   ] satisfies wire.ModelSlot[],
-  NodeState: [
-    "active",
-    "ready",
-    "absent",
-    "off",
-    "down"
-  ] satisfies wire.NodeState[],
   Now: [
     {
       "campaigns": [

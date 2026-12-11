@@ -203,29 +203,6 @@ pub(crate) enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Say how a task's result was: good, fixed (you had to push or correct), wrong, or silent
-    /// (it stopped without telling you). With nothing named, go through the tasks without a
-    /// verdict, one key each.
-    Rate {
-        /// The task (nypi tasks --all lists them).
-        task: Option<String>,
-        /// good, fixed, wrong, or silent (or g, f, w, s).
-        verdict: Option<String>,
-        /// Why, in a few words.
-        note: Vec<String>,
-        /// With nothing named: how many days back to go.
-        #[arg(long, default_value_t = crate::rate::REVIEW_DAYS)]
-        days: i64,
-    },
-    /// How NyPi served you this week, against your bars, from its own records and your verdicts.
-    Scorecard {
-        /// How many weeks to show, this one included.
-        #[arg(long, default_value_t = 4)]
-        weeks: u32,
-        /// Print the numbers as JSON.
-        #[arg(long = "json")]
-        as_json: bool,
-    },
     /// Check the task ledger once: flag stalled tasks, resume interrupted ones, fail hopeless ones.
     Watchdog,
     /// Give the hub a message and print the result. While she is working, it steers her.

@@ -130,6 +130,7 @@ High autonomy is sustainable only when bounded by mechanisms the agent cannot al
   ledger.
 - **Evidence-backed claims.** Answers cite harness-assigned tool references (`[tN]`), checked against the session
   before they are shown.
-- **Measured, not self-reported.** A `Done` is a claim. Capability and regressions are measured by two independent
-  signals: an adversarial benchmark of real recovery and exploration (`nypi eval`, through the three planes too), and
-  the user's own verdicts over time, aggregated in the scorecard.
+- **Measured, not self-reported.** A `Done` is a claim. Capability and regressions are measured by an adversarial
+  benchmark of real recovery and exploration (`nypi eval`, through the three planes too), whose checks read the
+  files and the requests, never the agent's word. (The user's own verdicts, aggregated in a weekly scorecard, were
+  a second signal until decision D151 retired them.)

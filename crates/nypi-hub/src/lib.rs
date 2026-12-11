@@ -26,7 +26,6 @@ pub mod nodes;
 pub mod notify;
 pub mod output;
 pub mod protocol;
-pub mod rating;
 pub mod records;
 pub mod rpc;
 pub mod scheduler;

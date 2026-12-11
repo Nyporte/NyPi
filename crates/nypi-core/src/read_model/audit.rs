@@ -1,7 +1,7 @@
 //! The audit log as the read model reads it (decisions D115, D117, D121): records told apart by
 //! their raw text before any is parsed, each kept only as far as a scan reads it (`slim`), and
 //! one scan of the workers' model and tool calls and of what the harness did around every
-//! plane's (`scan`), shared by traces, telemetry, the System map, and `inspect_system`. The alerts
+//! plane's (`scan`), shared by traces, telemetry, and `inspect_system`. The alerts
 //! are not a scan's: the inbox asks for them at every look, so each is taken from its record once,
 //! as the record is read (`alert_of`, decision D147).
 
@@ -69,9 +69,8 @@ pub(super) fn slim(record: Value) -> Option<Value> {
         "pulse" => {
             let inner = &payload["payload"];
             let alert = &inner["alert"];
-            json!({ "id": payload["id"], "causation": payload["causation"], "module": payload["source"]["module"],
+            json!({ "id": payload["id"], "causation": payload["causation"],
                     "payload": { "kind": inner["kind"], "callId": inner["callId"], "durationMs": inner["durationMs"],
-                                 "isError": inner["isError"], "status": inner["status"]["kind"],
                                  "alert": alert.is_object().then(|| json!({ "level": alert["level"], "message": alert["message"], "at": alert["at"] })) } })
         }
         "agent" if payload["type"] == "message_end" => {
@@ -281,22 +280,6 @@ pub struct AuditScan {
     pub fabric_errors: u32,
     /// Alerts raised at the error level.
     pub alert_errors: u32,
-    /// The pulses since `since`, in brief: what the day's counts read (decision D127).
-    pub pulse_notes: Vec<PulseNote>,
-    /// The records since `since` a scan read.
-    pub records: u32,
-}
-
-/// A pulse in brief.
-pub struct PulseNote {
-    pub at: i64,
-    /// The module that published it.
-    pub module: String,
-    pub kind: String,
-    /// A settled run's status kind (`done`, `blocked`, `failed`, ...).
-    pub settled: Option<String>,
-    /// A finished tool call that failed.
-    pub is_error: bool,
 }
 
 /// An alert, however it was recorded (an `alert` record, or a pulse of kind `alert`).
@@ -351,22 +334,11 @@ pub fn scan<'a>(records: impl IntoIterator<Item = &'a Value>, since: i64) -> Aud
             {
                 durations.insert(call.to_string(), ms);
             }
-            if at >= since {
-                audit.records += 1;
-                audit.pulse_notes.push(PulseNote {
-                    at,
-                    module: payload["module"].as_str().unwrap_or_default().to_string(),
-                    kind: inner["kind"].as_str().unwrap_or_default().to_string(),
-                    settled: inner["status"].as_str().map(str::to_string),
-                    is_error: inner["isError"] == true,
-                });
-            }
             continue;
         }
         if at < since {
             continue;
         }
-        audit.records += 1;
         let origin = Origin::of(record);
         if source == "approval" && payload["stage"] == "guardian" {
             if payload["autoApproved"] == true {
@@ -567,6 +539,53 @@ mod tests {
         let scanned = scan([&call, &result], 0);
         assert_eq!(scanned.tools.len(), 1);
         assert_eq!(scanned.tools[0].duration_ms, Some(0));
+    }
+
+    /// A pulse is kept as far as something reads it and no further: its id and cause for the
+    /// causal graph, a finished tool call's duration, and an alert for the inbox. What only the
+    /// System map's day counts read (the publishing module, a settled run's status, a failed
+    /// call) went with the map (decision D151).
+    #[test]
+    fn a_pulse_is_kept_only_as_far_as_it_is_read() {
+        let pulse = |seq: u64, id: &str, cause: Option<&str>, inner: Value| {
+            json!({ "ts": "2026-11-25T10:00:02+00:00", "session": "s", "seq": seq, "source": "pulse", "cause": cause,
+                "payload": { "id": id, "causation": cause, "source": { "module": "runtime", "channel": "cli" },
+                    "payload": inner } })
+        };
+        let call = json!({ "ts": "2026-11-25T10:00:01+00:00", "source": "agent", "payload": { "type": "message_end",
+            "message": { "role": "assistant", "content": [ { "type": "toolCall", "id": "c1", "name": "bash",
+                "arguments": {} } ], "stopReason": "toolUse", "timestamp": 1 } } });
+        let finished = pulse(
+            2,
+            "p-2",
+            Some("p-1"),
+            json!({ "kind": "toolFinished", "callId": "c1", "durationMs": 1200,
+            "isError": true, "tool": "bash" }),
+        );
+        let settled = pulse(3, "p-3", Some("p-1"), json!({ "kind": "runSettled", "status": { "kind": "done" } }));
+        let alert = pulse(
+            4,
+            "p-4",
+            None,
+            json!({ "kind": "alert", "alert": { "level": "Error", "message": "disk full",
+            "at": "2026-11-25T10:00:02+00:00" } }),
+        );
+        let kept: Vec<Value> = [call, finished, settled, alert].into_iter().filter_map(slim).collect();
+        assert_eq!(kept.len(), 4);
+
+        let scanned = scan(&kept, 0);
+        let pulses: Vec<(&str, Option<&str>)> =
+            scanned.pulses.iter().map(|(id, cause)| (id.as_str(), cause.as_deref())).collect();
+        assert_eq!(pulses, [("p-2", Some("p-1")), ("p-3", Some("p-1")), ("p-4", None)]);
+        assert_eq!(scanned.tools[0].duration_ms, Some(1200), "the call's own length, from its pulse");
+        let raised: Vec<AlertNote> = kept.iter().filter_map(alert_of).collect();
+        assert_eq!((raised.len(), raised[0].level.as_str(), raised[0].message.as_str()), (1, "error", "disk full"));
+        for record in &kept[1..] {
+            let text = record.to_string();
+            for unread in ["module", "isError", "status", "channel"] {
+                assert!(!text.contains(unread), "{unread} is read by nothing: {text}");
+            }
+        }
     }
 
     /// A run's own record is told by the task it names beside its source, never by one its payload

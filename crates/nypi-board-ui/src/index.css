@@ -805,13 +805,3 @@ html[data-hidden] *::after {
   color: rgb(var(--worker-ink));
 }
 
-/* Work going over a connection of the System Map. */
-.map-flow {
-  animation: map-flow 1.2s linear infinite;
-}
-@keyframes map-flow {
-  to {
-    stroke-dashoffset: -18;
-  }
-}
-

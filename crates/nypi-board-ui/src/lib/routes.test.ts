@@ -1,6 +1,6 @@
 // Old addresses keep working: each goes where it lives now.
 import { describe, expect, it } from "vitest";
-import { isBoardPath, legacyRedirect, linkKind, pageParams, traceListQuery, withParam, withoutKeys } from "./routes";
+import { isBoardPath, legacyRedirect, linkKind, pageParams, tabOf, traceListQuery, withParam, withoutKeys } from "./routes";
 
 describe("legacyRedirect", () => {
   it.each([
@@ -12,7 +12,7 @@ describe("legacyRedirect", () => {
     ["/principal", "", "/traces"],
     ["/activity", "?view=plans", "/traces"],
     ["/devices", "", "/health?tab=devices"],
-    ["/system", "", "/health?tab=system"],
+    ["/system", "", "/health"],
     ["/chat/", "", "/"],
     ["/chat", "?turn=c-1", "/?turn=c-1"],
     ["/chat", "?approval=a-1", "/?approval=a-1"],
@@ -53,6 +53,19 @@ describe("addresses that keep a list's filters", () => {
     const q = traceListQuery(new URLSearchParams("anomaly=error&origin=user&q=%20tests%20&tab=raw"), 200);
     expect(q).toBe("hours=168&limit=200&anomaly=error&origin=user&q=tests");
     expect(traceListQuery(new URLSearchParams("hours=24"), 400)).toBe("hours=24&limit=400");
+  });
+});
+
+describe("tabOf", () => {
+  const health = ["economics", "tools", "reliability", "outbox", "devices"];
+  it("opens the tab an address names, and the first when it names none", () => {
+    expect(tabOf("devices", health)).toBe("devices");
+    expect(tabOf(null, health)).toBe("economics");
+  });
+  it("opens the first for a tab the view no longer has, as the System Map's", () => {
+    expect(tabOf("system", health)).toBe("economics");
+    expect(tabOf("", health)).toBe("economics");
+    expect(tabOf("Devices", health)).toBe("economics");
   });
 });
 

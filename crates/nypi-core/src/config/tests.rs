@@ -680,6 +680,33 @@ mod project_settings_tests {
         }
     }
 
+    /// The scorecard went with `nypi rate` (decision D151), and its bars with it. A settings file
+    /// that still names them, in any shape, loads as it did; the section is no setting now, is
+    /// never called a folder's, and stays in the file through a later change of another key.
+    #[test]
+    fn a_settings_file_that_names_the_scorecards_bars_still_loads() {
+        let bars = json!({ "rightWithoutHelp": 0.9, "falseDone": 0.01, "usefulSelfStarted": 0.6, "minRated": 8 });
+        for scorecard in [bars.clone(), json!({}), json!(null), json!("weekly"), json!([0.8, 0.05])] {
+            let file = json!({ "agentName": "Lucia", "scorecard": scorecard, "defaultThinking": "low" });
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths { home: home.path().to_path_buf() };
+            std::fs::write(paths.settings(), file.to_string()).unwrap();
+            let settings = Settings::load(&paths, &paths.home).unwrap_or_else(|error| panic!("{file}: {error:#}"));
+            assert_eq!((settings.agent_name.as_str(), settings.default_thinking.as_str()), ("Lucia", "low"), "{file}");
+            assert!(serde_json::to_value(&settings).unwrap().get("scorecard").is_none(), "no setting of that name");
+
+            Settings::save_global(&paths, &["defaultThinking"], json!("high")).unwrap();
+            let kept: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
+            assert_eq!(kept["scorecard"], file["scorecard"], "the user's file keeps what it said");
+            assert_eq!(Settings::load(&paths, &paths.home).unwrap().default_thinking, "high");
+        }
+        // A trusted folder that names it sets nothing by it, as before.
+        assert!(!PROJECT_SETTINGS.iter().any(|name| name.starts_with("scorecard")));
+        let (_home, work, paths) = folder(json!({ "scorecard": bars.clone() }), json!({ "scorecard": bars }), true);
+        let settings = Settings::load(&paths, work.path()).unwrap();
+        assert_eq!(settings.ignored_project, ["scorecard"]);
+    }
+
     /// The switch is read again when the file changes (decision D145): what the board's toggle
     /// writes (`update_global_section`) is what the next reader of `LiveSettings` sees, with no
     /// restart, and so is a change made by hand. The rest of the file stays as it was.

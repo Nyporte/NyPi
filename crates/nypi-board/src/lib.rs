@@ -23,7 +23,6 @@ mod records;
 mod settings;
 mod story;
 mod telemetry;
-mod topology;
 mod traces;
 mod web;
 
@@ -64,21 +63,17 @@ const BOARD_READERS: usize = 4;
 
 /// What the program running the board knows and the board does not (decision D122): the page's
 /// files, embedded into the program at build time (`nypi-cli/build.rs`, from
-/// `crates/nypi-cli/assets/board/`), and whether the supervisor that keeps NyPi's services running
-/// is installed and alive, for the System screen. The hub's own heartbeat the board reads from
-/// `nypi-hub`, which it depends on.
+/// `crates/nypi-cli/assets/board/`).
 #[derive(Clone, Copy)]
 pub struct Host {
     /// The page's files by name (`index.html`, `board.js`, `board.js.gz`, ...).
     pub assets: &'static [(&'static str, &'static [u8])],
-    pub supervisor_installed: fn() -> bool,
-    pub supervisor_alive: fn(&Paths, chrono::DateTime<chrono::Utc>) -> bool,
 }
 
 impl Host {
-    /// No page and no supervisor: the API alone, as a test or a bare program serves it.
+    /// No page: the API alone, as a test or a bare program serves it.
     pub fn bare() -> Host {
-        Host { assets: &[], supervisor_installed: || false, supervisor_alive: |_, _| false }
+        Host { assets: &[] }
     }
 
     /// Whether the page was built into the program.

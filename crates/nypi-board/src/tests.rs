@@ -21,7 +21,7 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 static PAGE: &[(&str, &[u8])] = &[("index.html", b"<!doctype html><title>NyPi board</title>")];
 
 fn test_host() -> Host {
-    Host { assets: PAGE, ..Host::bare() }
+    Host { assets: PAGE }
 }
 
 struct Client {
@@ -225,46 +225,13 @@ async fn the_owner_answers_an_approval_and_stops_a_run_from_the_board() {
     client.now_until("the process to leave", |now| now.processes.is_empty()).await;
 }
 
-#[tokio::test]
-async fn the_system_map_is_served_and_follows_what_is_linked() {
-    use nypi_board_proto::{NodeState, Topology};
-
-    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let client = start_board(home.path()).await;
-    let locked = client.http.get(format!("{}/api/topology", client.address)).send().await.unwrap();
-    assert_eq!(locked.status(), 401, "the map says what runs here: it needs the token like everything else");
-
-    let state = |map: &Topology, id: &str| {
-        let node = map.nodes.iter().find(|node| node.id == id).unwrap();
-        (node.state, node.status.clone())
-    };
-    let quiet: Topology = client.json("/api/topology").await;
-    assert_eq!((quiet.groups.len(), quiet.nodes.len(), quiet.edges.len()), (5, 41, 69));
-    assert_eq!(state(&quiet, "board"), (NodeState::Ready, "0 runtimes reporting".into()));
-    assert_eq!(state(&quiet, "terminal"), (NodeState::Absent, "not open".into()));
-    assert_eq!(state(&quiet, "hub").0, NodeState::Absent);
-    assert_eq!(state(&quiet, "ledger"), (NodeState::Ready, "0 tasks, 0 open".into()));
-
-    // A runtime links; then it says it is the daemon, and the map follows the new name.
-    let mut runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
-    client.now_until("the process", |now| now.processes.len() == 1).await;
-    let linked: Topology = client.json("/api/topology").await;
-    assert_eq!(state(&linked, "board"), (NodeState::Ready, "1 runtime reporting".into()));
-    assert_eq!(state(&linked, "terminal"), (NodeState::Ready, "1 open, idle".into()));
-    assert_eq!(state(&linked, "watchdog").0, NodeState::Ready, "a long-lived process is checking");
-    runtime.set_channel("hub");
-    client.now_until("the renamed front end", |now| now.processes[0].front_end == "hub").await;
-    let renamed: Topology = client.json("/api/topology").await;
-    assert_eq!(state(&renamed, "terminal"), (NodeState::Absent, "not open".into()));
-}
-
 /// The three planes on the board (decision D86): a conversation with chat, the Principal, and
 /// a worker on scripted models leaves its logs, and every new endpoint shows them step by step,
 /// linked to each other, with no secret in any answer.
 #[tokio::test]
 async fn the_planes_are_shown_step_by_step_and_linked() {
     use nypi_board_proto::{
-        ActivationDetail, ActivationKind, ActivationState, ActivationStep, ChatView, GoalGroup, Topology, TurnOrigin,
+        ActivationDetail, ActivationKind, ActivationState, ActivationStep, ChatView, GoalGroup, TurnOrigin,
         VaultNoteText, VaultView,
     };
     use nypi_core::chat::{self, ChatOptions, ModuleEvent};
@@ -468,16 +435,9 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let outside = client.get("/api/vault?path=../settings.json").send().await.unwrap();
     assert_eq!(outside.status(), 400, "only notes of the vault");
 
-    // The system map has the planes on it, and counts chat's day from its turns.
-    let map: Topology = serde_json::from_str(&fetch("/api/topology").await).unwrap();
-    for id in ["chat", "principal", "worker", "thinking", "journal", "webhook", "devices", "inspector"] {
-        assert!(map.nodes.iter().any(|node| node.id == id), "{id} is on the map");
-    }
-    let chat = map.nodes.iter().find(|node| node.id == "chat").unwrap();
-    let signals = chat.facts.iter().find(|fact| fact.label == "Signals today").unwrap();
-    assert_eq!(signals.value, "1", "{:?}", chat.facts);
-    // What no client reads is not served (decision D147).
-    for gone in ["/api/principal", "/api/system"] {
+    // What no client reads is not served (decision D147), the System map among it since
+    // decision D151.
+    for gone in ["/api/principal", "/api/system", "/api/topology"] {
         assert_eq!(client.get(gone).send().await.unwrap().status(), 404, "{gone}");
     }
 
@@ -1760,7 +1720,7 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
 
     let broken = r#"{ "envFiles": [], "chat": { "model": "faux/faux-1" "#;
     std::fs::write(paths.settings(), broken).unwrap();
-    for path in ["/api/settings", "/api/chat", "/api/brain/summary", "/api/brain/self", "/api/topology"] {
+    for path in ["/api/settings", "/api/chat", "/api/brain/summary", "/api/brain/self"] {
         let response = client.get(path).send().await.unwrap();
         assert_eq!(response.status(), 500, "{path}");
         let body: Value = response.json().await.unwrap();
@@ -2050,23 +2010,6 @@ async fn an_entry_connection_ends_with_the_hosted_board() {
     HostedBoard::stop(&*hosted);
     let ended = tokio::time::timeout(wait, async { while browser.read(&mut buffer).await.is_ok_and(|n| n > 0) {} });
     assert!(ended.await.is_ok(), "ended with the board, not at the head's timeout");
-}
-
-/// Decision D135: the System map reads the settings and the specialists of the home it was given.
-#[tokio::test]
-async fn the_system_map_reads_the_boards_own_home() {
-    let home = tempfile::tempdir().unwrap();
-    let paths = Paths { home: home.path().to_path_buf() };
-    std::fs::write(paths.settings(), r#"{ "chat": { "model": "faux/of-this-home" } }"#).unwrap();
-    let specialist = home.path().join("specialists/cartographer");
-    std::fs::create_dir_all(&specialist).unwrap();
-    std::fs::write(specialist.join("profile.json"), r#"{ "description": "Draws maps." }"#).unwrap();
-    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
-    let inputs = topology::gather(&board, chrono::Utc::now()).unwrap();
-    assert_eq!(inputs.settings.chat.model.as_deref(), Some("faux/of-this-home"));
-    assert_eq!(inputs.specialists, ["cartographer"]);
-    std::fs::write(paths.settings(), "{").unwrap();
-    assert!(topology::gather(&board, chrono::Utc::now()).is_err(), "never a map of the defaults");
 }
 
 /// The first bytes of a PNG, enough for its type to be read.

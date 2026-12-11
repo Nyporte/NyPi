@@ -147,8 +147,7 @@ tool, and on a node, which serves no board, it shows the node's state and the no
   A schedule set at a device's folder keeps that focus when it fires and wakes the Principal (decision D85), so
   the task it starts for it works at that device again.
 - **The board shows where each step ran (decision D86).** Chat's turns name the device and folder the user was at,
-  a task's calls made on another device carry that device's name, and the System map shows chat's reads reaching
-  the devices.
+  and a task's calls made on another device carry that device's name.
 - **What a link may carry is decided in one place** (`daemon/remote.rs`), by the trust the machine was admitted with
   and the purpose the link names: a `node` link is read as the node protocol and nothing else, so nothing a node sends
   can be a task or an approval's answer; a `talk` link reaches the conversation, for a personal machine only.

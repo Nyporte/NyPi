@@ -3,9 +3,8 @@
 //! durable harness, intent is written and synced before its effect: a task before its run, a
 //! tool call before it executes. A process that dies mid-task leaves the task `Running` under
 //! its pid; the next process that opens the same session finds it, counts the lost attempt, and
-//! resumes it, until `RESTART_LIMIT` lost attempts end it as failed. The user's own verdict on a
-//! task's result (decision D63) is a ledger event too. Only the harness writes the ledger; the
-//! Inspector guard keeps the agent's tools away from it.
+//! resumes it, until `RESTART_LIMIT` lost attempts end it as failed. Only the harness writes the
+//! ledger; the Inspector guard keeps the agent's tools away from it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,58 +80,6 @@ impl TaskState {
             StatusKind::Continuing => TaskState::Running,
         }
     }
-}
-
-/// The user's judgement of a task's result (decision D63). Only the user gives one: it is what
-/// the scorecard measures NyPi against, so the agent never rates itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Verdict {
-    /// It did what was asked.
-    Good,
-    /// It got there only after the user pushed or corrected it.
-    Fixed,
-    /// What it reported was not true or not usable.
-    Wrong,
-    /// It stopped or went quiet without telling the user.
-    Silent,
-}
-
-impl Verdict {
-    pub const ALL: [Verdict; 4] = [Verdict::Good, Verdict::Fixed, Verdict::Wrong, Verdict::Silent];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Verdict::Good => "good",
-            Verdict::Fixed => "fixed",
-            Verdict::Wrong => "wrong",
-            Verdict::Silent => "silent",
-        }
-    }
-
-    /// The single key that gives this verdict.
-    pub fn key(self) -> char {
-        self.label().chars().next().unwrap_or('?')
-    }
-
-    /// A verdict from its name or its key, in any case.
-    pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim().to_lowercase();
-        Verdict::ALL.into_iter().find(|v| text == v.label() || text == v.key().to_string())
-    }
-
-    /// The verdicts as a line of choices: `g good · f fixed · w wrong · s silent`.
-    pub fn choices() -> String {
-        Verdict::ALL.map(|v| format!("{} {}", v.key(), v.label())).join(" · ")
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Rating {
-    pub verdict: Verdict,
-    pub note: String,
-    pub at: String,
 }
 
 /// Set in the environment of what a task starts (an ACP agent, decision D109): a NyPi run started
@@ -250,12 +197,13 @@ pub enum LedgerEvent {
         call_id: String,
         is_error: bool,
     },
-    /// The user judged the result. A later verdict replaces an earlier one.
+    /// The user's verdict on the result, as `nypi rate` wrote it before decision D151 retired
+    /// it with the scorecard. Nothing writes one now and nothing reads what it says (its
+    /// `verdict` and `note` stay in the file): the line is named here so an older ledger folds as
+    /// it did, the task it is of unchanged.
     Rated {
         task: TaskId,
         at: String,
-        verdict: Verdict,
-        note: String,
     },
 }
 
@@ -317,8 +265,6 @@ pub struct TaskRecord {
     /// back (decision D135), so the interruptions of one round never end another. `attempt()`
     /// is the number to judge by and to show.
     pub attempts: u32,
-    /// Times a new process took it over, over all its rounds.
-    pub resumes: u32,
     /// Tool calls that started and never finished.
     pub open_tools: Vec<OpenTool>,
     /// When the watchdog last started a process to resume it.
@@ -328,8 +274,6 @@ pub struct TaskRecord {
     pub dispatches: u32,
     /// The schedules a waiting task counts on to bring the agent back.
     pub wake: Vec<String>,
-    /// What the user thought of the result, once they said.
-    pub rating: Option<Rating>,
     /// The task's workspace in the vault, when it has one (decision D78).
     pub workspace: Option<String>,
     /// The goal (`g-…`) the task serves, when it serves one (decision D85).
@@ -392,11 +336,6 @@ impl TaskRecord {
     /// Not finished, and its process is gone: the task was cut off.
     pub fn is_interrupted(&self) -> bool {
         self.standing(process_alive) == Standing::Interrupted
-    }
-
-    /// The run is over, with a result the user can judge: finished, or waiting for them.
-    pub fn is_settled(&self) -> bool {
-        self.state.is_terminal() || self.state == TaskState::BlockedOnUser
     }
 }
 
@@ -653,11 +592,6 @@ impl Ledger {
         self.read(|tasks| tasks.get(id).cloned())
     }
 
-    /// Record the user's verdict on a task. Notes are kept short; the session has the detail.
-    pub fn rate(&self, task: &TaskId, verdict: Verdict, note: &str) -> std::io::Result<()> {
-        self.append(&LedgerEvent::Rated { task: task.clone(), at: now(), verdict, note: excerpt(note) })
-    }
-
     /// Interrupted tasks of one session, oldest first.
     pub fn interrupted(&self, session_id: &str) -> Vec<TaskRecord> {
         self.read(|tasks| {
@@ -711,12 +645,10 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 note: String::new(),
                 pid,
                 attempts: 1,
-                resumes: 0,
                 open_tools: Vec::new(),
                 dispatched_at: None,
                 dispatches: 0,
                 wake: Vec::new(),
-                rating: None,
                 workspace: None,
                 goal_id: None,
                 spawned_by_activation: None,
@@ -750,7 +682,6 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.heartbeat_at = at;
             record.pid = pid;
             record.attempts += 1;
-            record.resumes += 1;
             record.dispatches = 0;
             // Their process is gone; the resume answered them as interrupted.
             record.open_tools.clear();
@@ -793,8 +724,8 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.open_tools.retain(|t| t.call_id != call_id);
             recover(record);
         }
-        // Not a sign of life: the heartbeat stays where the work left it.
-        LedgerEvent::Rated { at, verdict, note, .. } => record.rating = Some(Rating { verdict, note, at }),
+        // An older ledger's line (decision D151). Not a sign of life: the task stays as it was.
+        LedgerEvent::Rated { .. } => {}
     }
 }
 
@@ -825,12 +756,10 @@ pub(crate) mod testing {
             note: String::new(),
             pid: 0,
             attempts: 1,
-            resumes: 0,
             open_tools: Vec::new(),
             dispatched_at: None,
             dispatches: 0,
             wake: Vec::new(),
-            rating: None,
             workspace: None,
             goal_id: None,
             spawned_by_activation: None,
@@ -872,7 +801,7 @@ mod tests {
         }
         ledger.append(&LedgerEvent::Dispatched { task: id.clone(), at: now() }).unwrap();
         let spent = ledger.get(&id).unwrap();
-        assert_eq!((spent.attempt(), spent.resumes, spent.dispatches), (RESTART_LIMIT, 4, 1));
+        assert_eq!((spent.attempt(), spent.dispatches), (RESTART_LIMIT, 1));
         assert_eq!(spent.pulse, pulse("p-1"), "a resume keeps the pulse that began the task");
 
         let reopened = |pulse| LedgerEvent::Reopened {
@@ -885,7 +814,7 @@ mod tests {
         };
         ledger.append(&reopened(pulse("p-6"))).unwrap();
         let again = ledger.get(&id).unwrap();
-        assert_eq!((again.attempts, again.attempt(), again.resumes), (0, 1, 4));
+        assert_eq!((again.attempts, again.attempt()), (0, 1));
         assert_eq!((again.dispatches, &again.dispatched_at, again.round), (0, &None, 1));
         assert_eq!((&again.pulse, again.review_policy), (&pulse("p-6"), ReviewPolicy::Direct));
         // The same pulse, or none, adds nothing.
@@ -916,7 +845,7 @@ mod tests {
         }
         let task = &tasks[&TaskId("t-1".into())];
         assert_eq!((task.pulses.len(), task.review_policy), (1, ReviewPolicy::Immediate));
-        assert_eq!((task.round, task.attempts, task.resumes), (1, 0, 1));
+        assert_eq!((task.round, task.attempts), (1, 0));
     }
 
     /// A task's name is one line: its first sentence, cut at a word, CJK counting double.
@@ -1129,42 +1058,52 @@ mod tests {
         assert!(written.get("on").is_none(), "{written}");
     }
 
+    /// Decision D151: `nypi rate` is gone, and the verdicts it wrote are still in the ledgers of
+    /// the homes that used it. Such a line reads, whatever it says, and changes nothing: the
+    /// task's state and its heartbeat stay where the work left them, the lines after it fold as
+    /// before, and a verdict on a task the ledger does not know makes no task.
     #[test]
-    fn a_rating_is_the_users_last_word_and_not_a_sign_of_life() {
+    fn a_ledger_that_holds_verdicts_folds_as_it_did() {
         let dir = tempfile::tempdir().unwrap();
-        let ledger = Ledger::new(dir.path().join("tasks/ledger.jsonl"));
+        let path = dir.path().join("tasks/ledger.jsonl");
+        let ledger = Ledger::new(path.clone());
         let task = created(&ledger, std::process::id());
         let done = LedgerEvent::State { task: task.clone(), at: now(), state: TaskState::Done, note: "Done: x".into() };
         ledger.append(&done).unwrap();
         let before = ledger.get(&task).unwrap();
-        assert!(before.is_settled() && before.rating.is_none());
+        assert_eq!(before.state, TaskState::Done);
 
-        ledger.rate(&task, Verdict::Good, "").unwrap();
-        ledger.rate(&task, Verdict::Wrong, "the file was never written").unwrap();
-        let after = ledger.get(&task).unwrap();
-        let rating = after.rating.unwrap();
-        assert_eq!((rating.verdict, rating.note.as_str()), (Verdict::Wrong, "the file was never written"));
-        assert_eq!((after.state, &after.heartbeat_at), (TaskState::Done, &before.heartbeat_at));
-        ledger.rate(&TaskId("t-nobody".into()), Verdict::Good, "").unwrap();
-        assert_eq!(ledger.load().len(), 1, "a verdict on an unknown task makes no task");
-
-        for (text, verdict) in
-            [("g", Verdict::Good), ("Fixed", Verdict::Fixed), (" W ", Verdict::Wrong), ("silent", Verdict::Silent)]
-        {
-            assert_eq!(Verdict::parse(text), Some(verdict));
+        // As `nypi rate` wrote them, with a verdict nobody defined then or since among them.
+        let rated = |task: &str, verdict: &str, note: &str| {
+            let at = "2026-11-10T10:00:00+00:00";
+            format!(
+                "{}\n",
+                serde_json::json!({ "event": "rated", "task": task, "at": at, "verdict": verdict, "note": note })
+            )
+        };
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for line in [
+            rated(&task.0, "good", ""),
+            rated(&task.0, "wrong", "the file was never written"),
+            rated(&task.0, "superb", ""),
+            rated("t-nobody", "good", ""),
+        ] {
+            std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
         }
-        assert_eq!(Verdict::parse("great"), None);
-        assert_eq!(Verdict::choices(), "g good · f fixed · w wrong · s silent");
-        assert!(
-            serde_json::to_string(&LedgerEvent::Rated {
-                task,
-                at: now(),
-                verdict: Verdict::Fixed,
-                note: String::new()
-            })
-            .unwrap()
-            .contains(r#""event":"rated""#)
+        let titled = LedgerEvent::Titled { task: task.clone(), at: now(), title: "Book the room".into() };
+        ledger.append(&titled).unwrap();
+
+        // Read by a ledger that never saw the file, as a process started after the update does.
+        let after = Ledger::new(path.clone()).load();
+        assert_eq!(after.len(), 1, "a verdict on an unknown task makes no task");
+        let after = &after[&task];
+        assert_eq!(
+            (after.state, &after.heartbeat_at, &after.note),
+            (TaskState::Done, &before.heartbeat_at, &before.note)
         );
+        assert_eq!(after.title.as_deref(), Some("Book the room"), "the lines after a verdict still fold");
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains(r#""verdict":"wrong""#) && kept.contains("the file was never written"), "{kept}");
     }
 
     #[test]

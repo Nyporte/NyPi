@@ -10,10 +10,8 @@ import {
   APPLIES_FROM,
   APPROVAL_DECISION,
   BRIEFING_KIND,
-  EDGE_KIND,
   GOAL_TERM,
   NEED_KIND,
-  NODE_STATE,
   PLANE,
   PRIORITY,
   REVIEW_OUTCOME,
@@ -63,8 +61,6 @@ describe("the words for the wire's tags", () => {
     worded(golden.ActivityKind, ACTIVITY_KIND);
     worded(golden.GoalTerm, GOAL_TERM);
     worded(golden.SpecialistKind, SPECIALIST_KIND);
-    worded(golden.NodeState, NODE_STATE);
-    worded(golden.EdgeKind, EDGE_KIND);
     worded(golden.ScheduleAction, SCHEDULE_ACTION);
     worded(golden.AppliesFrom, APPLIES_FROM);
     worded(golden.ReviewWhy, REVIEW_WHY);

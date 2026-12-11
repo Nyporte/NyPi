@@ -11,10 +11,9 @@
 //! Both conversations read the hub's typed records through one `Conversation` (decision D128).
 
 use std::io::BufRead;
-use std::time::Duration;
 
 use nypi_agent::AgentEvent;
-use nypi_core::config::{Paths, Settings};
+use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel, call_summary};
 use nypi_core::runtime::RuntimeEvent;
 use nypi_hub::link::MAX_RECORD;
@@ -352,11 +351,6 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
     for (color, line) in open_lines(&link, paths, "the terminal") {
         println!("{}", renderer.paint(color, &line));
     }
-    // A run long enough to be reported is work worth a verdict (decision D63).
-    let cwd = link.hello.cwd.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
-    let worth_rating = Settings::load(paths, &cwd)
-        .map(|settings| Duration::from_secs(settings.notify.after_seconds))
-        .unwrap_or(Duration::from_secs(120));
     // With the chat module in front, chat's replies are drawn as she writes them and the
     // worker's task as compact lines and a report.
     let local = link.is_local();
@@ -385,7 +379,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     break 1;
                 };
                 let observed = conversation.observe(&record);
-                if draw(&mut renderer, &record, &observed, &conversation, worth_rating) && conversation.ready() {
+                if draw(&mut renderer, &record, &observed, &conversation) && conversation.ready() {
                     prompt(&renderer);
                 }
             }
@@ -432,7 +426,6 @@ fn draw(
     record: &HubRecord,
     observed: &crate::conversation::Observed,
     conversation: &Conversation,
-    worth_rating: Duration,
 ) -> bool {
     // A task of the pool: its start and its end are said; what several do on the way would only
     // interleave. True at its end, as below.
@@ -538,9 +531,6 @@ fn draw(
             if let Some(note) = settled_note(settled) {
                 renderer.note("33", &note);
             }
-            if elapsed >= worth_rating && settled.task.is_some() {
-                renderer.note("2", &format!("[{}]", crate::rate::hint()));
-            }
             true
         }
         FromHub::Response(response) if !response.success => {
@@ -594,55 +584,11 @@ fn draw(
 
 /// One of the hub's commands from this personal machine (decision D96): carried to the hub on a
 /// talk link, run there, its text printed here and its exit code the hub's. `input` is the value
-/// of a `secrets set`, read here unseen by the caller and sent over the link; a `rate`
-/// walk-through asks here and sends each verdict.
-pub async fn hub_command_here(
-    paths: &Paths,
-    rate_walk: Option<i64>,
-    argv: Vec<String>,
-    input: Option<String>,
-) -> anyhow::Result<i32> {
-    use std::io::IsTerminal;
-    let reach = nypi_mesh::reach::Reach::local();
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if let Some(days) = rate_walk.filter(|_| interactive) {
-        return rate_walk_here(paths, &reach, days).await;
-    }
-    let (text, code) = admin(paths, &reach, argv, input).await?;
+/// of a `secrets set`, read here unseen by the caller and sent over the link.
+pub async fn hub_command_here(paths: &Paths, argv: Vec<String>, input: Option<String>) -> anyhow::Result<i32> {
+    let (text, code) = admin(paths, &nypi_mesh::reach::Reach::local(), argv, input).await?;
     print!("{text}");
     Ok(code)
-}
-
-/// `nypi rate` on a personal node: the hub lists what has no verdict, this machine asks, and each
-/// answer goes to the hub as `nypi rate <task> <verdict> [note]`.
-async fn rate_walk_here(paths: &Paths, reach: &nypi_mesh::reach::Reach, days: i64) -> anyhow::Result<i32> {
-    let argv = vec!["rate".to_string(), "--days".to_string(), days.to_string()];
-    let (text, code) = admin(paths, reach, argv, None).await?;
-    let tasks: Vec<&str> = text.lines().filter(|line| line.starts_with("t-")).collect();
-    if tasks.is_empty() {
-        print!("{text}");
-        return Ok(code);
-    }
-    println!("{} task(s) have no verdict. Type a verdict and a note, or Enter to skip.", tasks.len());
-    let mut rated = 0;
-    for line in tasks {
-        let id = line.split_whitespace().next().unwrap_or_default().to_string();
-        println!("\n{line}");
-        print!("Verdict ({}): ", nypi_core::ledger::Verdict::choices());
-        std::io::Write::flush(&mut std::io::stdout())?;
-        let mut answer = String::new();
-        std::io::stdin().lock().read_line(&mut answer)?;
-        let words: Vec<String> = answer.split_whitespace().map(str::to_string).collect();
-        if words.is_empty() {
-            continue;
-        }
-        let argv = ["rate".to_string(), id].into_iter().chain(words).collect();
-        let (said, code) = admin(paths, reach, argv, None).await?;
-        print!("{said}");
-        rated += usize::from(code == 0);
-    }
-    println!("\nRated {rated}. The week so far: nypi scorecard");
-    Ok(0)
 }
 
 /// One of the hub's commands typed on the hub that needs its daemon (`update --node`, `--all`):
@@ -846,7 +792,7 @@ mod tests {
     }
 
     async fn next_of(link: &mut Link, kind: &str) -> serde_json::Value {
-        let wait = tokio::time::timeout(Duration::from_secs(20), async {
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let record = link.next().await.unwrap().expect("the thread closed");
                 let record = serde_json::to_value(&record).unwrap();
