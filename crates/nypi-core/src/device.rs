@@ -211,6 +211,8 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
             cwd: folder.to_path_buf(),
             task: task.as_ref(),
             own_keys: &own_keys,
+            approval: settings.approval.mode,
+            sandbox_mode: settings.sandbox.mode,
         })?;
         crate::acp::spawn(&launch)
     }

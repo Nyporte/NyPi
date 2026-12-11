@@ -510,6 +510,17 @@ export const golden = {
     "succeeds",
     "changes"
   ] satisfies wire.CommandWhen[],
+  EvidenceAction: [
+    "command",
+    "write",
+    "edit",
+    "delete",
+    "move",
+    "read",
+    "search",
+    "request",
+    "other"
+  ] satisfies wire.EvidenceAction[],
   GoalTerm: [
     "short",
     "medium",
@@ -1817,7 +1828,36 @@ export const golden = {
     },
     {
       "kind": "evidence",
-      "manifest": "t1 bash rm -rf build/",
+      "manifest": {
+        "checkedAfter": null,
+        "entries": [
+          {
+            "action": "command",
+            "call": "cd /work && rm -rf build/",
+            "device": null,
+            "durationMs": 268,
+            "headline": "rm -rf build/",
+            "ok": true,
+            "output": "",
+            "reference": "t1",
+            "tool": "bash"
+          },
+          {
+            "action": "read",
+            "call": "{\n  \"path\": \"build/\"\n}",
+            "device": "laptop",
+            "durationMs": null,
+            "headline": "build/",
+            "ok": false,
+            "output": "No such file or directory",
+            "reference": "t2",
+            "tool": "nypi_read"
+          }
+        ],
+        "fileChanges": 0,
+        "lastChange": null,
+        "runSteps": 2
+      },
       "report": "Removed build/.",
       "uncheckedChange": false,
       "unknownRefs": [],

@@ -163,7 +163,7 @@ stitches them from the planes' logs (§3).
   the model, the briefing pack, each model call, tool call, approval, retry, compaction, review, and delivery. A span
   opens in the inspector below: a chat turn's thoughts, tool calls, and reply; an activation's trigger (as JSON),
   steps, and disposition; the Briefing Pack's items; a task's brief, plan, and story; the worker's report beside the
-  Evidence Manifest (the verified and unknown `[tN]` references, and a warning when it changed a file with nothing
+  核验记录 (the evidence manifest: the verified and unknown `[tN]` references, and a warning when it changed a file with nothing
   checking it); a tool call's arguments and output. `?span=` opens the page on one span.
 - **Raw Events:** the audit's own record, newest first: tasks with how they ended, alerts, approvals, schedules that
   fired, reflections, reviews, and what the user did on the board.
@@ -185,11 +185,11 @@ stitches them from the planes' logs (§3).
   code, whole, and how often it is checked); then what firing does (*提醒你*, or *交给 Lucia*), *单次* for one that
   does not fire again, when it next fires, its goal, and the activation and trace it last started.
 - **A task** opens on how it stands and what it is for, then the report with its references checked against the
-  Evidence Manifest, the goal's plan, its brief, and its findings; *Step by step* is the whole story as a timeline
+  核验记录, the goal's plan, its brief, and its findings; *Step by step* is the whole story as a timeline
   (open while it runs), with each step's input, output, and device, the observer's nudges, the Principal's review,
   and how it ended. While it runs, its one run card sits right under the header (its step, output, Context, and
   *Steer*, *Interrupt Tool*, and *Stop*), the one place to act on it; the report is drawn as Markdown throughout (lists,
-  tables, links) with its `[tN]` marks lit against the Evidence Manifest.
+  tables, links) with its `[tN]` marks lit against the 核验记录.
 - **An activation** (`/activation/:id`) shows its priority and trigger, the Briefing Pack it was given, its
   thoughts, each step with its model, time, and tokens, where it was suspended and resumed, and its disposition. A
   Global Duty Review's pack holds the review's own material, each thing once (decision D149): the tasks not at work
@@ -299,7 +299,7 @@ detail (the error NyPi met), shown in a toast or a banner on a line under the ou
 
 **The names.** A few of the system's own names stay as they are, the same in the code, the docs, and the page:
 *Chat*, *Principal*, *Worker* (the task pool), *Harness*, *P0* / *P1* / *P2* (an activation's priority: for the
-user, on events, for a Global Duty Review), *Trace*, *Span*, *Briefing Pack*, *Evidence Manifest*, *Cache Hit* (cache
+user, on events, for a Global Duty Review), *Trace*, *Span*, *Briefing Pack*, *Cache Hit* (cache
 reads over every prompt token, cache writes included; decision D121), *Context*, *Token*, *Vault*, *Memory*, and
 *Portrait*. Everything else on the page is concise Chinese (decision D138), one word for one thing wherever it is
 said:
@@ -315,6 +315,8 @@ said:
 - how a task stands: 待开始, 运行中, 等待中, 受阻, 已完成, 失败, 已取消, 停滞, 已中断;
 - a step: 等待模型, 思考中, 撰写中, 调用 `<tool>`, 重试 2/3, 压缩 Context, 等你允许 `<tool>`;
 - what began a trace: 你, 定时任务, Webhook, 全局履职复盘, 直接启动;
+- a task's evidence (decision D159): 核验记录 (系统独立采集) beside the worker's 执行报告 (由任务撰写); a cited step by
+  what it did (命令, 写入, 编辑, 删除, 移动, 读取, 搜索, 请求, 其他), `✓ 268ms` or `✗ 失败`, and the filters 全部, 改动, 异常;
 - Settings' cards: Chat, Chat 查询, Principal, Worker, 反思, Portrait, 任务观察, 审批审核员 (§2.6a);
 - the actions, which speak plainly to the person pressing them: 允许, 拒绝, 允许访问, 作为我的电脑接纳, 仅执行任务,
   忽略, 引导, 中断工具, 停止; and what came of one: 已允许, 已拒绝, 正在停止, 引导已发送, 已接纳 `<name>`, 已不在等待,
@@ -468,6 +470,6 @@ works in temporary homes of its own and never shows on the board.
 - Replying to a blocked task: the Principal decides what a task asks, or asks the user as a decision in the
   conversation (decisions D146, D152); the board has no card for the task's own question. Resume and cancel are
   still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
-- The Evidence tab: a task's page shows its Evidence Manifest beside its report (decision D87), and the raw events are
+- The Evidence tab: a task's page shows its 核验记录 beside its 执行报告 (decision D87), and the raw events are
   under Traces (`/traces?tab=raw`). The story keeps tool output up to 20,000 characters.
 - Notices link to the board: NyPi.app's notifications and the notices open their card by its deep link (§2.7).

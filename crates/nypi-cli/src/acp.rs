@@ -84,6 +84,8 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
         cwd: folder.clone(),
         task: None,
         own_keys: &own_keys,
+        approval: settings.approval.mode,
+        sandbox_mode: settings.sandbox.mode,
     })
     .map_err(|error| anyhow::anyhow!(error))?;
     println!("Checking {name} ({}){}", profile.binary, if full { ", with a refused write" } else { "" });

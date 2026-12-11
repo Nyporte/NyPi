@@ -1,7 +1,7 @@
 // Safe Markdown (no raw HTML): code blocks with their language and Copy, links inside the board
 // routed in place, `[[wikilinks]]` leading into Brain › Vault, and, where the reader gives `onCite`,
 // a worker's `[tN]` citations as marks that open the cited tool call, or, where it gives `cite`,
-// marks it draws itself (report.md beside its Evidence Manifest).
+// marks it draws itself (a task's 执行报告 beside its 核验记录).
 import clsx from "clsx";
 import { createContext, memo, useContext, useMemo, type ComponentType, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";

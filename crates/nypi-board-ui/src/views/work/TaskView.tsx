@@ -1,5 +1,5 @@
-// A task (`/task/:id`): how it stands and what it is for, the citations it makes, report.md beside
-// the Evidence Manifest, the goal's plan, its brief and findings, and the whole story step by step.
+// A task (`/task/:id`): how it stands and what it is for, the citations it makes, its 执行报告 beside
+// its 核验记录, the goal's plan, its brief and findings, and the whole story step by step.
 // While it runs, its own stream keeps it current and its run card, right under the header, is the one
 // place to steer, interrupt, or stop it. Each task is its own page (keyed by id): another task opens
 // blank and at the top, never on this one's end.

@@ -55,6 +55,8 @@ wire_types! {
     ReviewWhy, ReviewOutcome,
     // The facts the page words in place of the service's sentences (decision D158).
     SpanLabel, Busy, Topic, ActivityWhat, AlertLevel, NoteWhat, Outcome,
+    // What a cited step did, as the evidence manifest shows it (decision D159).
+    EvidenceAction,
 }
 
 /// The constants the page uses as the board does.

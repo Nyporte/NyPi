@@ -302,7 +302,7 @@ pub struct TaskDetail {
     #[serde(default)]
     pub report: Option<String>,
     #[serde(default)]
-    pub manifest: Option<String>,
+    pub manifest: Option<EvidenceManifest>,
     /// The references the report cites that resolve to a call of the task (`t3`), and those
     /// that match none.
     #[serde(default)]
@@ -312,6 +312,62 @@ pub struct TaskDetail {
     /// The task changed a file and reported Done with nothing checking it afterwards.
     #[serde(default)]
     pub unchecked_change: bool,
+}
+
+/// The evidence manifest as a person reads it (decisions D87, D159): each step the report cites,
+/// what it did, its call in a line and whole, and what came back, each cut in Rust. The Principal
+/// reads the same facts as text; nothing here is parsed from that text.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceManifest {
+    /// The cited steps, in the order first cited.
+    pub entries: Vec<EvidenceEntry>,
+    /// Tool results of the task's latest run, and how many of them changed files.
+    pub run_steps: u32,
+    pub file_changes: u32,
+    /// The reference of the latest run's last change to a file, and of the check that ran after
+    /// it, if any.
+    pub last_change: Option<String>,
+    pub checked_after: Option<String>,
+}
+
+/// One cited step of a task, as the evidence manifest shows it.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceEntry {
+    /// `t3`.
+    pub reference: String,
+    pub action: EvidenceAction,
+    /// The tool as it was called (`bash`, `nypi_read`, a coding agent's title), and the device it
+    /// ran on when it was not this computer.
+    pub tool: String,
+    pub device: Option<String>,
+    /// The call in a line, a command without the setup before it.
+    pub headline: String,
+    /// What the call was given, whole as far as it is shown, and what came back.
+    pub call: String,
+    pub output: String,
+    pub ok: bool,
+    pub duration_ms: Option<u64>,
+}
+
+/// What a step did, by its tool or the kind a coding agent gave its call.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EvidenceAction {
+    Command,
+    Write,
+    Edit,
+    Delete,
+    Move,
+    Read,
+    Search,
+    Request,
+    #[default]
+    Other,
 }
 
 /// One step of a task's story.

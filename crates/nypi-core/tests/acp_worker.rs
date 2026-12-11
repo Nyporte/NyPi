@@ -417,7 +417,7 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     let log = agent.log.lock().unwrap();
     assert_eq!(log.sessions, 1, "no second session: the agent keeps what it learned");
     assert!(log.prompts[1].contains("Review of your report"), "{}", log.prompts[1]);
-    assert!(log.prompts[0].contains("Never read, write, or delete anything inside NyPi's home"), "the envelope");
+    assert!(log.prompts[0].contains("never touch `~/.nypi`, any `.nypi` folder, or the `nypi` binary"), "the envelope");
     drop(log);
     answering.abort();
 }
@@ -832,13 +832,16 @@ fn an_agent_starts_sandboxed_without_nypis_keys_or_flags_that_skip_questions() {
         cwd: home.path().to_path_buf(),
         task: Some(&TaskId("t-1".into())),
         own_keys: &own,
+        // A sandbox asked for that this system lacks, with approvals on (decision D159).
+        approval: nypi_core::inspector::ApprovalMode::Risky,
+        sandbox_mode: nypi_core::sandbox::SandboxMode::Auto,
     })
     .unwrap();
     let args: Vec<String> = launch.args.iter().map(|a| a.to_string_lossy().to_string()).collect();
     assert_eq!(
         args,
         ["acp", "--stdio", "--sandbox", "--verbose"],
-        "agy's sandbox where NyPi has none; never a skip flag"
+        "agy's sandbox where NyPi has none; no skip flag while approvals are on"
     );
     assert!(launch.env_clear.contains(&"ANTHROPIC_API_KEY".to_string()));
     assert!(!launch.env.iter().any(|(name, _)| name == "ANTHROPIC_API_KEY"), "NyPi's keys stay out");
@@ -852,6 +855,8 @@ fn an_agent_starts_sandboxed_without_nypis_keys_or_flags_that_skip_questions() {
         cwd: home.path().to_path_buf(),
         task: None,
         own_keys: &own,
+        approval: nypi_core::inspector::ApprovalMode::Risky,
+        sandbox_mode: nypi_core::sandbox::SandboxMode::Off,
     });
     assert!(refused.unwrap_err().contains("was not found"));
 }

@@ -458,7 +458,7 @@ she hands the work over.
   The Global Duty Review), it sets that aside, with what it has done so far, handles yours, and goes back to it
   knowing what it decided for you.
 - While a task runs, keep talking: corrections go into the running task, and "stop" cancels it. A separate request
-  starts a task of its own beside it, up to `tasks.maxConcurrent` (4) at once; its lines are marked with its task.
+  starts a task of its own beside it, up to `tasks.maxConcurrent` (32) at once; its lines are marked with its task.
   `/task` shows what is running; `/abort` or Ctrl-C stops all of it, what the Principal started too.
 - **You hear a checked result, not a raw report.** The Principal gives a task as a brief: what to do, what counts
   as done, and where to stop. When the task settles, it reads the report against that brief first. If it holds,
@@ -533,7 +533,8 @@ Nothing you hand it is dropped in silence: whatever it handles ends with a task,
 schedules, a word to you, or a stated reason why none is needed (`noted_only`, `already_handled`,
 `waiting_on_running_task`, in the decision's `disposition`). If it stops with none of these, it is asked once to
 finish (`{ "principal": { "enforceDisposition": "off" } }` stops that). A task it starts with `batch_unless_failed`
-waits up to `tasks.batchHoldSeconds` (60) for the other tasks of its goal before it is reviewed.
+waits up to `tasks.batchHoldSeconds` (900, fifteen minutes) for the other tasks of its goal before it is reviewed;
+when the last of them settles, or one ends Blocked or Failed, they are reviewed together at once.
 
 What it does is kept: `~/.nypi/stores/decisions.jsonl` (one line per thing it handled, what it decided),
 `~/.nypi/principal/activations/<id>.jsonl` (every step of each), and `~/.nypi/chat/turns.jsonl` (every chat turn:
@@ -677,6 +678,8 @@ runs on NyPi's own worker; so does everything when the agent cannot start or sig
       "agent": null,
       "agentFlag": "--agent",
       "extraArgs": [],
+      "skipPermissions": false,
+      "skipPermissionsFlag": "--dangerously-skip-permissions",
       "passEnv": [],
       "fallbackToNative": true,
       "startupTimeoutSeconds": 30,
@@ -699,7 +702,12 @@ runs on NyPi's own worker; so does everything when the agent cannot start or sig
 
 `defaultRunner` is `native` (NyPi's own worker) or an agent's name. Any agent under `acpAgents` can be chosen by name.
 `passEnv` lets environment variables through that look like secrets (NyPi's own API keys never pass). A flag that
-approves everything (`--dangerously-skip-permissions`, `--yolo`) is never passed. `model` and `thinking` set each
+approves everything (`--dangerously-skip-permissions`, `--yolo`) is taken out of `args` and `extraArgs`, unless a
+task's agent may skip its questions: when your `approval.mode` is `off`, or you set the agent's `skipPermissions`,
+a task's agent is started with `skipPermissionsFlag` and keeps such flags, so it never stops to ask; NyPi's sandbox,
+its guard, and the Fabric still apply. The Principal's agent and `nypi acp check` never skip a question. `sandboxFlag`
+is passed only when your `sandbox` is `auto` and this system has no sandbox of its own; with `sandbox` `off` the
+agent runs without one too. `model` and `thinking` set each
 task's session: `model` as the agent names it (`gemini-4-neon`, or a whole id such as `gemini-4-neon-xhigh`, whose
 level then stands), `thinking` from `low` to `max`, the nearest the agent offers; without them the agent chooses
 (agy starts at `gemini-4-neon-high`). What the agent does not offer is a warning, and the task runs on what it chose.

@@ -27,6 +27,11 @@ pub const REPORT_CHARS: usize = 6000;
 const MAX_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 /// The worker's report, in its workspace.
 pub const REPORT_FILE: &str = "report.md";
+/// A step's line on the board, at most (decision D159).
+pub const HEADLINE_CHARS: usize = 160;
+/// What a step was given and what came back, at most, as the board opens a step.
+pub const CALL_CHARS: usize = 4000;
+pub const OUTPUT_CHARS: usize = 2000;
 /// Tools that change files.
 const FILE_CHANGES: [&str; 2] = ["write", "edit"];
 /// Tools that look at what is there. `bash` is both: it changes files and it runs the checks.
@@ -110,6 +115,102 @@ impl Step {
             None => tool.to_string(),
         };
         if summary.is_empty() { tool } else { format!("{tool} {summary}") }
+    }
+
+    /// What the step did, by NyPi's tool, the fabric tool a coding agent called, or the kind ACP
+    /// gave its call (decision D159): the board shows it as a word, never by its tool's name.
+    pub fn action(&self) -> Action {
+        let named = self.fabric.as_deref().map(|tool| tool.trim_start_matches(crate::fabric::PREFIX));
+        let by_tool = |tool: &str| match tool {
+            "bash" | "on_device" => Some(Action::Command),
+            "write" => Some(Action::Write),
+            "edit" => Some(Action::Edit),
+            "read" | "vault_read" => Some(Action::Read),
+            "grep" | "find" | "ls" | "vault_search" | "devices" => Some(Action::Search),
+            "http_request" | "web_fetch" | "web_search" => Some(Action::Request),
+            _ => None,
+        };
+        let by_kind = |kind: &str| match kind {
+            "execute" => Some(Action::Command),
+            "edit" => Some(Action::Edit),
+            "delete" => Some(Action::Delete),
+            "move" => Some(Action::Move),
+            "read" => Some(Action::Read),
+            "search" => Some(Action::Search),
+            "fetch" => Some(Action::Request),
+            _ => None,
+        };
+        named
+            .and_then(by_tool)
+            .or_else(|| self.kind.as_deref().and_then(by_kind))
+            .or_else(|| by_tool(&self.tool))
+            .unwrap_or(Action::Other)
+    }
+
+    /// The command a step ran, when it ran one: NyPi's `bash`, a fabric command, or a coding
+    /// agent's `execute` (its `command` a string or the program and its arguments).
+    fn command(&self) -> Option<String> {
+        match &self.arguments["command"] {
+            Value::String(command) => Some(command.clone()),
+            Value::Array(parts) => {
+                let mut words: Vec<String> =
+                    parts.iter().map(|part| part.as_str().map_or_else(|| part.to_string(), str::to_string)).collect();
+                if let Some(Value::Array(rest)) = self.arguments.get("args") {
+                    words
+                        .extend(rest.iter().map(|part| part.as_str().map_or_else(|| part.to_string(), str::to_string)));
+                }
+                Some(words.join(" "))
+            }
+            _ => None,
+        }
+    }
+
+    /// The step in a line a person scans (decision D159): a command without the setup around it
+    /// (`export PATH=… &&`, `cd … &&`, `set -e;`), anything else as its call reads, cut to
+    /// `HEADLINE_CHARS`.
+    pub fn headline(&self) -> String {
+        let text = match (self.action(), self.command()) {
+            (Action::Command, Some(command)) => without_setup(&command),
+            _ => {
+                let call = self.call();
+                let tool = self.call_tool();
+                call.strip_prefix(tool.as_str()).map(str::trim_start).unwrap_or(&call).to_string()
+            }
+        };
+        let text = if text.trim().is_empty() { self.call() } else { text };
+        one_line(&text, HEADLINE_CHARS)
+    }
+
+    /// The call as `call` opens it: the tool, and the device it ran on.
+    fn call_tool(&self) -> String {
+        let tool = self.fabric.as_deref().unwrap_or(&self.tool);
+        match &self.device {
+            Some(device) => format!("{tool} [{device}]"),
+            None => tool.to_string(),
+        }
+    }
+
+    /// What the step was given, whole, for a person to read: the command as it was written, else
+    /// the arguments laid out, cut to `CALL_CHARS` (decision D159).
+    pub fn call_text(&self) -> String {
+        let text = self.command().unwrap_or_else(|| {
+            let mut arguments = self.arguments.clone();
+            if let Some(map) = arguments.as_object_mut() {
+                map.remove("device");
+                map.remove("toolSummary");
+            }
+            match &arguments {
+                Value::Null => String::new(),
+                Value::Object(map) if map.is_empty() => String::new(),
+                _ => serde_json::to_string_pretty(&arguments).unwrap_or_default(),
+            }
+        });
+        cut(&text, CALL_CHARS)
+    }
+
+    /// What came back, its lines kept, cut to `OUTPUT_CHARS` (decision D159).
+    pub fn output_text(&self) -> String {
+        cut(self.output.trim_end(), OUTPUT_CHARS)
     }
 
     fn status(&self) -> String {
@@ -281,11 +382,46 @@ pub struct Manifest {
     pub unknown: Vec<String>,
     /// Calls of the latest run that changed files (`write`, `edit`) or ran commands (`bash`).
     pub changes: Vec<String>,
+    /// How many calls of the latest run changed files.
+    pub file_changes: usize,
     /// The latest run's last change to a file, and the check that ran after it, if any.
-    pub last_change: Option<String>,
-    pub checked_after: Option<String>,
+    pub last_change: Option<Mark>,
+    pub checked_after: Option<Mark>,
     /// Tool results of the latest run.
     pub run_steps: usize,
+}
+
+/// A step the manifest points at: its reference and its call in a line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub reference: String,
+    pub call: String,
+}
+
+impl Mark {
+    fn of(step: &Step) -> Mark {
+        Mark { reference: step.reference.clone(), call: one_line(&step.call(), 100) }
+    }
+}
+
+impl std::fmt::Display for Mark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.reference, self.call)
+    }
+}
+
+/// What a step did, as the board words it (decision D159).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Command,
+    Write,
+    Edit,
+    Delete,
+    Move,
+    Read,
+    Search,
+    Request,
+    Other,
 }
 
 impl Manifest {
@@ -357,16 +493,16 @@ pub fn manifest(steps: &TaskSteps, cited_in: &str) -> Manifest {
         if changes_files(step) || runs_commands(step) {
             manifest.changes.push(format!("[{}] {}", step.reference, one_line(&step.call(), 100)));
         }
+        if changes_files(step) {
+            manifest.file_changes += 1;
+        }
         if changes_files(step) && !step.is_error {
             last_change_at = Some(index);
-            manifest.last_change = Some(format!("[{}] {}", step.reference, one_line(&step.call(), 100)));
+            manifest.last_change = Some(Mark::of(step));
         }
     }
     if let Some(at) = last_change_at {
-        manifest.checked_after = run[at + 1..]
-            .iter()
-            .find(|step| checks(step))
-            .map(|step| format!("[{}] {}", step.reference, one_line(&step.call(), 100)));
+        manifest.checked_after = run[at + 1..].iter().find(|step| checks(step)).map(|step| Mark::of(step));
     }
     manifest
 }
@@ -456,6 +592,57 @@ fn one_line(text: &str, chars: usize) -> String {
     excerpt(text, chars)
 }
 
+/// `text` cut to `chars` characters, its lines kept, with a mark where it was cut.
+fn cut(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(chars).collect::<String>())
+    }
+}
+
+/// A command without the setup a worker puts before the work (decision D159): leading
+/// `export`, `cd`, `set`, `source`, `unset`, and `ulimit` steps joined by `&&` or `;`. What is
+/// left is the command as written; a command that is only setup stays whole.
+fn without_setup(command: &str) -> String {
+    let mut rest = command.trim();
+    while let Some((head, tail)) = first_step(rest) {
+        let word = head.split_whitespace().next().unwrap_or_default();
+        let setup = matches!(word, "export" | "cd" | "set" | "source" | "." | "unset" | "ulimit" | "pushd")
+            || (word.contains('=') && head.split_whitespace().count() == 1);
+        if !setup || tail.trim().is_empty() {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    rest.to_string()
+}
+
+/// The first step of a shell line and what follows its `&&` or `;`, outside quotes; None when the
+/// line is one step.
+fn first_step(line: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) if c == b'\\' => i += 1,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'\\' => i += 1,
+                b';' | b'\n' => return Some((&line[..i], &line[i + 1..])),
+                b'&' if bytes.get(i + 1) == Some(&b'&') => return Some((&line[..i], &line[i + 2..])),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +709,62 @@ mod tests {
         let full = inspect(&steps(checked).steps, &["t3".into(), "[t7]".into()]);
         assert!(full.contains("## [t3] bash · ok") && full.contains("test result: ok"), "{full}");
         assert!(full.contains("## [t7]\nNo step"), "{full}");
+    }
+
+    fn step(tool: &str, arguments: Value) -> Step {
+        Step {
+            reference: "t1".into(),
+            tool: tool.into(),
+            arguments,
+            is_error: false,
+            duration_ms: Some(268),
+            kind: None,
+            fabric: None,
+            device: None,
+            output: "line one\nline two\n".into(),
+            position: 0,
+        }
+    }
+
+    /// A step reads as what it did and a line a person scans (decision D159): a command without
+    /// the setup before it, quotes respected, one that is only setup whole; a coding agent's call
+    /// by its ACP kind, a fabric call by the tool the hub carried out.
+    #[test]
+    fn a_step_reads_as_its_action_and_a_clean_line() {
+        let bash = |command: &str| step("bash", json!({ "command": command }));
+        let line = |command: &str| bash(command).headline();
+        assert_eq!(
+            line(r#"export PATH="$HOME/.cargo/bin:$PATH" && cd /work/nypi && cargo test -p a"#),
+            "cargo test -p a"
+        );
+        assert_eq!(line("set -e; cd /w; RUST_LOG=debug cargo run"), "RUST_LOG=debug cargo run");
+        assert_eq!(line("echo 'a && b'; ls"), "echo 'a && b'; ls");
+        assert_eq!(line("cd /work"), "cd /work", "only setup stays whole");
+        assert_eq!(line("FOO=1 && make"), "make");
+        assert_eq!(bash("cd /w && make").call_text(), "cd /w && make", "the call is whole");
+        assert_eq!(bash("x").action(), Action::Command);
+        assert!(line(&format!("cd /w && {}", "y".repeat(400))).chars().count() <= HEADLINE_CHARS + 1);
+
+        let read = step("read", json!({ "path": "src/lib.rs" }));
+        assert_eq!((read.action(), read.headline()), (Action::Read, "src/lib.rs".to_string()));
+        assert_eq!(read.call_text(), "{\n  \"path\": \"src/lib.rs\"\n}");
+        assert_eq!(read.output_text(), "line one\nline two", "lines are kept");
+
+        let mut agent = step("Run tests", json!({ "command": ["cargo", "test"] }));
+        agent.kind = Some("execute".into());
+        assert_eq!((agent.action(), agent.headline()), (Action::Command, "cargo test".to_string()));
+        agent.kind = Some("delete".into());
+        agent.arguments = json!({ "path": "old.rs" });
+        assert_eq!(agent.action(), Action::Delete);
+        agent.kind = Some("think".into());
+        assert_eq!(agent.action(), Action::Other);
+
+        let mut fabric = step("mcp", json!({ "path": "notes.md", "device": "laptop" }));
+        fabric.fabric = Some("nypi_write".into());
+        fabric.device = Some("laptop".into());
+        assert_eq!((fabric.action(), fabric.headline()), (Action::Write, "notes.md".to_string()));
+        assert!(!fabric.call_text().contains("laptop"), "the device is the step's, not its arguments'");
+        assert_eq!(step("web_fetch", json!({ "url": "https://example.com" })).action(), Action::Request);
     }
 
     /// A session is read line by line for its steps: the latest run by its prompt, each text as

@@ -1358,7 +1358,36 @@
     {
       "kind": "evidence",
       "report": "Removed build/.",
-      "manifest": "t1 bash rm -rf build/",
+      "manifest": {
+        "entries": [
+          {
+            "reference": "t1",
+            "action": "command",
+            "tool": "bash",
+            "device": null,
+            "headline": "rm -rf build/",
+            "call": "cd /work && rm -rf build/",
+            "output": "",
+            "ok": true,
+            "durationMs": 268
+          },
+          {
+            "reference": "t2",
+            "action": "read",
+            "tool": "nypi_read",
+            "device": "laptop",
+            "headline": "build/",
+            "call": "{\n  \"path\": \"build/\"\n}",
+            "output": "No such file or directory",
+            "ok": false,
+            "durationMs": null
+          }
+        ],
+        "runSteps": 2,
+        "fileChanges": 0,
+        "lastChange": null,
+        "checkedAfter": null
+      },
       "verifiedRefs": [
         "t1"
       ],
@@ -1812,5 +1841,6 @@
     { "code": "emptyFile" },
     { "code": "fileRefused" },
     { "code": "notKept" }
-  ]
+  ],
+  "EvidenceAction": ["command", "write", "edit", "delete", "move", "read", "search", "request", "other"]
 }

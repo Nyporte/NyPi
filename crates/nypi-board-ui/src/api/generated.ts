@@ -316,6 +316,38 @@ export type DeviceCard = {
   harnesses: Array<HarnessBadge>,
 };
 
+/** What a step did, by its tool or the kind a coding agent gave its call. */
+export type EvidenceAction = "command" | "write" | "edit" | "delete" | "move" | "read" | "search" | "request" | "other";
+
+/** One cited step of a task, as the evidence manifest shows it. */
+export type EvidenceEntry = {
+  /** `t3`. */
+  reference: string,
+  action: EvidenceAction,
+  /** The tool as it was called (`bash`, `nypi_read`, a coding agent's title), and the device it ran on when it was not this computer. */
+  tool: string,
+  device: string | null,
+  /** The call in a line, a command without the setup before it. */
+  headline: string,
+  /** What the call was given, whole as far as it is shown, and what came back. */
+  call: string,
+  output: string,
+  ok: boolean,
+  durationMs: number | null,
+};
+
+/** The evidence manifest as a person reads it (decisions D87, D159): each step the report cites, what it did, its call in a line and whole, and what came back, each cut in Rust. The Principal reads the same facts as text; nothing here is parsed from that text. */
+export type EvidenceManifest = {
+  /** The cited steps, in the order first cited. */
+  entries: Array<EvidenceEntry>,
+  /** Tool results of the task's latest run, and how many of them changed files. */
+  runSteps: number,
+  fileChanges: number,
+  /** The reference of the latest run's last change to a file, and of the check that ran after it, if any. */
+  lastChange: string | null,
+  checkedAfter: string | null,
+};
+
 export type EvidenceQuote = {
   at: string,
   quote: string,
@@ -904,7 +936,7 @@ export type SpanPayload =
   | { "kind": "principal", priority: ActivationPriority, triggerKind: ActivationKind, topic: Topic, /** What woke it, as indented JSON. */ trigger: string, summary: string, disposition: string, steps: Array<ActivationStep>, }
   | { "kind": "briefing", tookMs: number, items: Array<BriefingItemView>, }
   | { "kind": "worker", taskId: string, goal: string, state: TaskStanding, prompt: string, place: string, brief: string | null, findings: string | null, plan: PinnedNote | null, rounds: number, steps: Array<StoryStep>, }
-  | { "kind": "evidence", report: string | null, manifest: string | null, verifiedRefs: Array<string>, unknownRefs: Array<string>, uncheckedChange: boolean, }
+  | { "kind": "evidence", report: string | null, manifest: EvidenceManifest | null, verifiedRefs: Array<string>, unknownRefs: Array<string>, uncheckedChange: boolean, }
   | { "kind": "tool", name: string, arguments: string, output: string, isError: boolean, timedOut: boolean, device: string | null, }
   | { "kind": "review", accepted: boolean, summary: string, }
   | { "kind": "delivery", headline: string, mustConvey: Array<string>, }
@@ -994,7 +1026,7 @@ export type TaskDetail = {
   rounds: number,
   /** The worker's `report.md` and the evidence manifest the harness drew from the task's session, as the Principal reviews them (decision D87). */
   report: string | null,
-  manifest: string | null,
+  manifest: EvidenceManifest | null,
   /** The references the report cites that resolve to a call of the task (`t3`), and those that match none. */
   verifiedRefs: Array<string>,
   unknownRefs: Array<string>,

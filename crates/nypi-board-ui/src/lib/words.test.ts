@@ -12,6 +12,7 @@ import {
   APPLIES_FROM,
   APPROVAL_DECISION,
   BRIEFING_KIND,
+  EVIDENCE_ACTION,
   GOAL_TERM,
   NEED_KIND,
   PLANE,
@@ -75,6 +76,7 @@ describe("the words for the wire's tags", () => {
     worded(golden.ReviewOutcome, REVIEW_OUTCOME);
     worded(golden.AlertLevel, ALERT_LEVEL);
     worded(golden.Busy, BUSY);
+    worded(golden.EvidenceAction, EVIDENCE_ACTION);
     for (const slot of golden.ModelSlot) {
       expect(SLOT[slot].title, slot).toMatch(/\S/);
       expect(SLOT[slot].about, slot).toMatch(/。$/);
@@ -269,7 +271,7 @@ describe("what a span, an activation, and an event are, in words", () => {
       "bash：cargo build",
       "审核：退回 t1",
       "与其他任务一起审核（a-9）",
-      "Evidence Manifest：有改动未经检查",
+      "核验记录：有改动未经检查",
       "重试 2/3 · 4 秒后",
       "重试 3 次后放弃",
       "压缩 Context · 约 120k token",

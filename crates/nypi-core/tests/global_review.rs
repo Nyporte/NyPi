@@ -132,7 +132,7 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_follow
         opened(first)
     );
     // What it opens with is the radar and its pack; the message itself carries no state.
-    assert!(opened(first).contains("your duties.]\n\nLook over your duties"), "{}", opened(first));
+    assert!(opened(first).contains("your duties.]\n\nStep back as the General Manager"), "{}", opened(first));
     assert!(opening(first).contains("### reviews · the reviews before this one"), "{}", opening(first));
     let pass_kept = PassLog::new(paths.dmn_passes()).load().pop().unwrap();
     assert_eq!(pass_kept.kind, PassKind::GlobalReview);
@@ -622,7 +622,7 @@ async fn a_review_opens_with_each_thing_once() {
     assert!(
         message.starts_with(
             "[Global Duty Review (work has been quiet for ten minutes). There is no message to answer: this is your \
-             own look at your duties.]\n\nLook over your duties"
+             own executive reflection on your duties.]\n\nStep back as the General Manager"
         ),
         "{message}"
     );

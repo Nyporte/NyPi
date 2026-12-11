@@ -327,8 +327,9 @@ impl Notifier {
 }
 
 async fn desktop(home: &Path, title: &str, text: &str) -> anyhow::Result<()> {
-    // The desktop channel is on by default; tests must not pop notices on the developer's screen.
-    if cfg!(test) {
+    // The desktop channel is on by default; tests must not pop notices on the developer's screen,
+    // nor start NyPi.app, whichever crate's tests deliver one.
+    if under_test() {
         return Ok(());
     }
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(DESKTOP_CHARS).collect();
@@ -360,6 +361,26 @@ async fn desktop(home: &Path, title: &str, text: &str) -> anyhow::Result<()> {
         anyhow::bail!("desktop notifications are not supported on this system");
     };
     run(&argv, None).await
+}
+
+/// Whether this process is a test binary (decision D159): this crate's own (`cfg!(test)`), or
+/// one cargo built for another crate's tests, unit or integration, which reach this code as a
+/// dependency compiled without `cfg(test)`. A `nypi` that was installed or started with
+/// `cargo run` is neither.
+fn under_test() -> bool {
+    static UNDER_TEST: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::current_exe().is_ok_and(|exe| built_for_tests(&exe)));
+    cfg!(test) || *UNDER_TEST
+}
+
+/// Whether `exe` is where cargo puts a test binary: `deps/<crate>-<16 hex digits>`, beside the
+/// programs it builds, which carry no hash.
+fn built_for_tests(exe: &Path) -> bool {
+    let in_deps = exe.parent().and_then(Path::file_name).is_some_and(|dir| dir == "deps");
+    let hashed = exe.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-')).is_some_and(
+        |(name, hash)| !name.is_empty() && hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+    );
+    in_deps && hashed
 }
 
 /// Where a desktop notice goes on macOS (decision D103).
@@ -783,6 +804,27 @@ impl Progress {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Decision D159: a test binary cargo built is told by where it lies, so another crate's tests
+    /// (`nypi-cli`'s, which deliver an update's notices) pop no notice either, while the program
+    /// itself, built or installed, still shows them.
+    #[test]
+    fn a_test_binary_shows_no_desktop_notice_and_the_program_does() {
+        assert!(built_for_tests(&std::env::current_exe().unwrap()), "this very test is one");
+        assert!(under_test());
+        assert!(built_for_tests(Path::new("/work/target/debug/deps/nypi_cli-0123456789abcdef")));
+        assert!(built_for_tests(Path::new("/work/target/release/deps/update_flow-fedcba9876543210.exe")));
+        for program in [
+            "/work/target/debug/nypi",
+            "/work/target/debug/deps/nypi",
+            "/work/target/debug/deps/nypi-cli",
+            "/work/target/debug/deps/nypi-0123",
+            "/opt/nypi/bin/nypi",
+            "/Applications/NyPi.app/Contents/MacOS/nypi",
+        ] {
+            assert!(!built_for_tests(Path::new(program)), "{program} is a program");
+        }
+    }
 
     #[test]
     fn reports_a_stall_once_per_quiet_period() {

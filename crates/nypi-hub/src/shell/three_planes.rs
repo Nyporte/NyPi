@@ -838,9 +838,9 @@ mod tests {
         let decided = next_of(&mut records, "activation_finished").await;
         assert_eq!((decided["priority"].as_str(), decided["triggerKind"].as_str()), (Some("P2 Idle"), Some("idle")));
         let first = opened(0);
-        let head = "[Global Duty Review (asked for by hand). There is no message to answer: this is your own look at \
-                    your duties.]";
-        assert!(first.starts_with(&format!("{head}\n\nLook over your duties")), "{first}");
+        let head = "[Global Duty Review (asked for by hand). There is no message to answer: this is your own executive \
+                    reflection on your duties.]";
+        assert!(first.starts_with(&format!("{head}\n\nStep back as the General Manager")), "{first}");
         assert!(!first.contains("Open goals:") && !first.contains("Recent tasks:"), "{first}");
         let log = PassLog::new(paths.dmn_passes());
         let passes = log.load();
@@ -854,7 +854,10 @@ mod tests {
         commands.send(review("g2", "goals", "Review the goals first.")).unwrap();
         next_of(&mut records, "activation_finished").await;
         let second = opened(1);
-        assert!(second.starts_with(&format!("{head}\nReview the goals first.\n\nLook over your duties")), "{second}");
+        assert!(
+            second.starts_with(&format!("{head}\nReview the goals first.\n\nStep back as the General Manager")),
+            "{second}"
+        );
         assert_eq!(log.load().len(), 2);
         assert_eq!(principal.requests().len(), 2);
         drop(commands);

@@ -320,7 +320,7 @@ pub enum SpanPayload {
     /// (decision D87).
     Evidence {
         report: Option<String>,
-        manifest: Option<String>,
+        manifest: Option<crate::EvidenceManifest>,
         verified_refs: Vec<String>,
         unknown_refs: Vec<String>,
         unchecked_change: bool,

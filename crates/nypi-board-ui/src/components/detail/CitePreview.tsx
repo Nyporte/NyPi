@@ -1,17 +1,17 @@
 // A `[tN]` a chat reply cites, opened in the drawer: the tool call of the task the reply came from
-// (the task the Principal's activation touched, else one chat looked up), with the Evidence
-// Manifest's line for it and the reply's other citations a click away.
+// (the task the Principal's activation touched, else one chat looked up), with its line of the
+// task's 核验记录 and the reply's other citations a click away.
 import clsx from "clsx";
 import { ArrowUpRight, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { get } from "@/api/client";
 import type { ActivationDetail, ChatTurn, TaskDetail } from "@/api/types";
-import { clock } from "@/lib/format";
+import { clock, duration } from "@/lib/format";
 import { citedRefs, citedStep, pickCitedTask, taskIdsIn } from "@/lib/refs";
+import { EVIDENCE, EVIDENCE_ACTION } from "@/lib/words";
 import { useBoard } from "@/store";
 import { ErrorNote, Skeleton } from "../ui";
-import { parseManifest } from "./Evidence";
 import { ToolRow } from "./parts";
 
 type Found = { state: "loading" } | { state: "none"; activation: string | null } | { state: "found"; tasks: TaskDetail[] } | { state: "error"; error: string };
@@ -52,7 +52,7 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
 
   const task = found.state === "found" ? pickCitedTask(found.tasks, refId) : null;
   const step = task ? citedStep(task.steps, refId) : null;
-  const entry = useMemo(() => (task?.manifest ? parseManifest(task.manifest).lines.find((l) => l.ref === refId) ?? null : null), [task?.manifest, refId]);
+  const entry = task?.manifest?.entries.find((e) => e.reference === refId) ?? null;
   const verified = !!task?.verifiedRefs?.includes(refId);
   const unknown = !!task?.unknownRefs?.includes(refId);
 
@@ -116,10 +116,20 @@ export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) 
               <div className={clsx("rounded-md border px-3.5 py-2.5", unknown ? "border-warn/25 bg-warn/[0.07]" : "bg-raised")}>
                 <p className={clsx("inline-flex items-center gap-1.5 text-2xs font-medium", unknown ? "text-warn" : "text-ok")}>
                   {unknown ? <TriangleAlert className="h-3 w-3" /> : <ShieldCheck className="h-3 w-3" />}
-                  {unknown ? "未对应任何工具调用" : "Evidence Manifest"}
+                  {unknown ? "未对应任何工具调用" : EVIDENCE}
                 </p>
-                {entry && <p className="mt-1 break-words font-mono text-xs leading-[1.55] text-ink-2">{entry.text}</p>}
-                {entry && entry.quote.length > 0 && <p className="mt-1 line-clamp-4 border-l-2 pl-2.5 text-sm text-ink-3 [overflow-wrap:anywhere]">{entry.quote.join(" ")}</p>}
+                {entry && (
+                  <div className="mt-1.5 flex min-w-0 items-start gap-1.5">
+                    <span className="h-5 shrink-0 rounded-sm bg-ink/[0.05] px-1.5 text-2xs leading-5 text-ink-2">{EVIDENCE_ACTION[entry.action]}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-xs leading-5 text-ink-2" title={entry.headline}>
+                      {entry.headline}
+                    </span>
+                    <span className={clsx("num h-5 shrink-0 whitespace-nowrap text-2xs leading-5", entry.ok ? "text-ok" : "text-warn")}>
+                      {entry.ok ? `✓${entry.durationMs !== null ? ` ${duration(entry.durationMs)}` : ""}` : "✗ 失败"}
+                    </span>
+                  </div>
+                )}
+                {entry?.output && <p className="mt-1.5 line-clamp-4 whitespace-pre-wrap border-l-2 pl-2.5 font-mono text-2xs text-ink-3 [overflow-wrap:anywhere]">{entry.output}</p>}
               </div>
             )}
 

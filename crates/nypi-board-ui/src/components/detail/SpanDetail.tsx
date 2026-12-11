@@ -1,12 +1,12 @@
 // The span inspector (spec §4.3): what one step of a trace was, by plane. Chat shows its turn;
 // the Principal its trigger, Briefing Pack, and steps; a Worker its overview, brief, findings,
-// plan, and steps; Evidence puts report.md beside the Evidence Manifest.
+// plan, and steps; evidence puts the task's 执行报告 beside its 核验记录.
 import { ArrowUpRight } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { TraceSpan } from "@/api/types";
 import { cost, duration, stamp, tokens } from "@/lib/format";
-import { ACTIVATION_KIND, APPROVAL, APPROVAL_DECISION, PRIORITY, SPAN_KIND, spanWords } from "@/lib/words";
+import { ACTIVATION_KIND, APPROVAL, APPROVAL_DECISION, EVIDENCE, PRIORITY, REPORT, SPAN_KIND, spanWords } from "@/lib/words";
 import { Markdown } from "../Markdown";
 import { CodeBlock, PlaneTag, StatusTag } from "../ui";
 import { ActivationSteps } from "./ActivationSteps";
@@ -125,7 +125,7 @@ export function SpanDetail({ span }: { span: TraceSpan }) {
           </Block>
         )}
         {d.kind === "evidence" && (
-          <Block title="report.md 与 Evidence Manifest">
+          <Block title={`${REPORT}与${EVIDENCE}`}>
             <Evidence report={d.report} manifest={d.manifest} verifiedRefs={d.verifiedRefs} unknownRefs={d.unknownRefs} uncheckedChange={d.uncheckedChange} />
           </Block>
         )}

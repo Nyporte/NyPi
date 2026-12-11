@@ -413,11 +413,9 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     assert_eq!(task.rounds, 0);
     // And what the Principal reviewed it by: no report.md, the manifest of its session (D87).
     assert!(task.report.is_none());
-    let manifest = task.manifest.as_deref().expect("the manifest");
-    assert!(
-        manifest.starts_with("## Harness Evidence Manifest") && manifest.contains("cites no tool result"),
-        "{manifest}"
-    );
+    // Typed for the page (D159): the report cites nothing, so no step is listed.
+    let manifest = task.manifest.as_ref().expect("the manifest");
+    assert!(manifest.entries.is_empty(), "{manifest:?}");
     assert!(task.verified_refs.is_empty() && !task.unchecked_change);
 
     // Now: the planes, and the task under its goal.

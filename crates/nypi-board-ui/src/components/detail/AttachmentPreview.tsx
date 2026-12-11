@@ -1,5 +1,5 @@
-// A chip beneath a reply, opened in the drawer (decision D114): a task's report beside its Evidence
-// Manifest with its raw tool steps a click away, a vault note as written, what chat looked up, or
+// A chip beneath a reply, opened in the drawer (decision D114): a task's report beside its 核验记录
+// with its raw tool steps a click away, a vault note as written, what chat looked up, or
 // a file the Principal named.
 import clsx from "clsx";
 import { ArrowUpRight, ChevronDown } from "lucide-react";

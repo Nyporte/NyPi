@@ -898,7 +898,10 @@ mod tests {
         let handed = envelope.replace("{{brief}}", "Topic: Fix the importer\n\nThe rows repeat.");
         assert!(handed.starts_with(AGENT_OPENING), "the envelope opens as `AGENT_OPENING` says");
         let own = own_brief(&handed);
-        assert!(own.starts_with("Topic: Fix the importer\n\nThe rows repeat.\n\nHow to work:"), "{own}");
+        assert!(
+            own.starts_with("Topic: Fix the importer\n\nThe rows repeat.\n\nOperating facts and boundaries:"),
+            "{own}"
+        );
         assert_eq!(own_brief("Count the files.\n\nDone when: listed\n"), "Count the files.\n\nDone when: listed");
         let alone = "You are carrying out a task for the user, and that is all.";
         assert_eq!(own_brief(alone), alone, "a paragraph with nothing after it is the brief");

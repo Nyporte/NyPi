@@ -52,6 +52,9 @@ Chairman's line. A worker reports Blocked only for what the user alone can do, a
 can be undone (a dirty checkout, a refactor under way, a stale temporary worktree, a build error) or reports the facts
 as Done. The Principal treats a worker's Blocked, conflict, or question as a claim to check, asks the user only at a
 decision that is the Chairman's, and lands verified work itself; everything else it decides itself, without a word.
+Since decision D159 the Principal's charter states this as its governance and leaves how to land a change to the
+workers, and a task's coding agent on a device whose user turned approvals off runs without stopping on its own
+questions, inside NyPi's sandbox and guard as before.
 
 ### B2. Specialization: delegate to masters
 
@@ -76,6 +79,9 @@ self-prompt. Every run is a ledger task and adds to the specialist's experience 
 work to them with the `delegate` tool, as child tasks of her own, and reviews their reports before reporting; since
 decision D129 the Principal may also start a task on a specialist. Coding agents such as agy carry tasks over ACP
 (decisions D109 to D111), inside NyPi's sandbox and gate; agent CLIs are no longer run as specialists (decision D129).
+Since decision D159 the Principal is told as a fact that a coding agent's compute is not rationed where real,
+verified output justifies it, and that it runs subagents and workflows of its own: the Principal commands and
+verifies, the agent decides how many hands the work needs.
 
 ### B3. Method before execution
 
@@ -96,7 +102,9 @@ run, and advances a goal by finishing, checking, and landing real work (decision
 it back: no day's limit, and no rest after a review that found nothing to do. When the listed items are done or wait
 on the user, she goes on to the work that would put the user furthest ahead (a close audit with tested fixes
 landed, harder practice for what they are preparing for, a playbook, a draft proposal for the next stage), since the
-user never stops having goals to move. `nypi goals review` asks for a review now that takes the goals first.
+user never stops having goals to move. `nypi goals review` asks for a review now that takes the goals first. Since
+decision D159 the pool runs up to 32 tasks at once by default, and a task that finishes early waits up to fifteen
+minutes for the others of its goal, so a campaign on many fronts is reviewed as a whole.
 
 ### B5. Context is all you need
 

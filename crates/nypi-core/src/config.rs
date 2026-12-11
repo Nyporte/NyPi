@@ -437,10 +437,10 @@ impl Default for FabricSettings {
 impl Default for TaskSettings {
     fn default() -> Self {
         TaskSettings {
-            max_concurrent: 4,
+            max_concurrent: 32,
             max_review_rounds: 2,
             require_report: ReviewMode::Off,
-            batch_hold_seconds: 60,
+            batch_hold_seconds: 900,
             default_runner: WorkerRunner::Acp("agy".into()),
             agy: AcpAgentSettings::agy(),
             acp_agents: Default::default(),
@@ -530,15 +530,23 @@ pub struct AcpAgentSettings {
     /// What makes it speak ACP on stdin and stdout (`["acp", "--stdio"]` for agy).
     pub args: Vec<String>,
     /// Run it sandboxed: inside NyPi's own tool sandbox where the system has one, and with
-    /// `sandboxFlag` where it does not (an agent's own sandbox cannot apply inside NyPi's).
+    /// `sandboxFlag` where it does not (an agent's own sandbox cannot apply inside NyPi's). With
+    /// NyPi's `sandbox` set `off`, neither (decision D159).
     pub sandbox: bool,
     pub sandbox_flag: Option<String>,
     /// Which of the agent's own profiles to use, given with `agentFlag`.
     pub agent: Option<String>,
     pub agent_flag: Option<String>,
     /// More flags. A flag that approves everything without asking (`--dangerously-skip-permissions`,
-    /// `--yolo`) is always taken out.
+    /// `--yolo`) is taken out unless a task's agent may skip its questions (`skipPermissions`), and
+    /// always from the Principal's (decision D159).
     pub extra_args: Vec<String>,
+    /// A task's agent runs without asking permission for its own calls, as it would with NyPi's
+    /// approvals off (`approval.mode` `off` has the same effect): `skipPermissionsFlag` is
+    /// passed, and the flags above are kept. Never the Principal's (decision D137), and NyPi's
+    /// sandbox, guard, and Fabric are unchanged (decision D159).
+    pub skip_permissions: bool,
+    pub skip_permissions_flag: Option<String>,
     /// Environment variables passed through even though they look like secrets. NyPi's own
     /// provider keys are never passed.
     pub pass_env: Vec<String>,
@@ -570,6 +578,8 @@ impl Default for AcpAgentSettings {
             agent: None,
             agent_flag: None,
             extra_args: Vec::new(),
+            skip_permissions: false,
+            skip_permissions_flag: None,
             pass_env: Vec::new(),
             fallback_to_native: true,
             startup_timeout_seconds: 30,
@@ -588,6 +598,7 @@ impl AcpAgentSettings {
             args: vec!["acp".into(), "--stdio".into()],
             sandbox_flag: Some("--sandbox".into()),
             agent_flag: Some("--agent".into()),
+            skip_permissions_flag: Some("--dangerously-skip-permissions".into()),
             // Streamable HTTP works on agy 1.5.13, with no relay process.
             mcp_transport: nypi_node::proto::FabricTransport::Http,
             ..AcpAgentSettings::default()

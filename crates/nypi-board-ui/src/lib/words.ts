@@ -17,6 +17,7 @@ import type {
   BriefingKind,
   Busy,
   CommandWhen,
+  EvidenceAction,
   GoalTerm,
   InboxItem,
   ModelSlot,
@@ -153,6 +154,26 @@ export const TRACE_BEGUN: Record<TraceOrigin, string> = {
   direct: TRACE_ORIGIN.direct,
 };
 
+/** The evidence the harness draws from a task's session, and the worker's own report beside it
+ * (decision D159): the page says what each is for, never the file or the program behind it. */
+export const EVIDENCE = "核验记录";
+export const EVIDENCE_SOURCE = "系统独立采集";
+export const REPORT = "执行报告";
+export const REPORT_SOURCE = "由任务撰写";
+
+/** What a cited step did. */
+export const EVIDENCE_ACTION: Record<EvidenceAction, string> = {
+  command: "命令",
+  write: "写入",
+  edit: "编辑",
+  delete: "删除",
+  move: "移动",
+  read: "读取",
+  search: "搜索",
+  request: "请求",
+  other: "其他",
+};
+
 /** What one span of a trace is. */
 export const SPAN_KIND: Record<SpanKind, string> = {
   turn: "对话轮次",
@@ -162,7 +183,7 @@ export const SPAN_KIND: Record<SpanKind, string> = {
   tool: "工具调用",
   review: "审核",
   delivery: "直接交付",
-  evidence: "Evidence Manifest",
+  evidence: EVIDENCE,
   retry: "重试",
   compaction: "压缩 Context",
   approval: APPROVAL,
@@ -375,7 +396,7 @@ export function spanWords(label: SpanLabel): string {
     case "reviewedWith":
       return `与其他任务一起审核（${label.activation}）`;
     case "evidence":
-      return label.unchecked ? "Evidence Manifest：有改动未经检查" : "Evidence Manifest";
+      return label.unchecked ? `${EVIDENCE}：有改动未经检查` : EVIDENCE;
     case "retry":
       return `重试 ${label.attempt}/${label.maxAttempts} · ${wait(label.delayMs)}后`;
     case "gaveUp":

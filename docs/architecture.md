@@ -1172,8 +1172,8 @@ way; everything below holds for both.
   the user's message (`reply`): it reaches chat like anything typed, and nothing else records the pick. Finished
   work, local commits and merges included, is told as an update with no `choices` and no `ask_user`, since either
   makes the turn an `InboxItem::Decision` (§4.10); the tool's description and its `choices` and `ask_user` parameters
-  say so, `principal.md`'s rule 1 forbids housekeeping choices (keep the draft, export a patch, delete the worktree,
-  merge now or later), and `chat`'s rule 5 and `chat-stimulus` have chat tell an update as news, never as a question.
+  say so, `principal.md`'s `<governance>` forbids padding an update with housekeeping options (keep the draft,
+  export a patch, delete the worktree, merge now or later), and `chat`'s rule 5 and `chat-stimulus` have chat tell an update as news, never as a question.
   The prompts and `prompt_book`'s and `tools.rs`'s tests hold this; no code filters a stimulus's choices (decision
   D78).
 - **What runs on what** (decision D144, `runtime::RunsOn`). A runtime sets what each run is carried out on when its
@@ -1234,7 +1234,7 @@ way; everything below holds for both.
   it is, with candour about what stays open. `chat.review` is `auto` (reviews unless the chat model is a scripted
   test model), `always`, or `off` (reports shown verbatim).
 - **A worker's question is the Principal's to decide, and only the Chairman's decisions reach the user** (decisions
-  D146, D154; `principal.md`'s working method 10, `principal-review-task`, `principal-review-verdict`,
+  D146, D154, D159; `principal.md`'s `<governance>`, `principal-review-task`, `principal-review-verdict`,
   `principal-review-batch`). The user is the Chairman and Lucia the General Manager of their affairs (principle B2).
   A report that ends `Blocked`, or tells of a conflict, a question, or a task that no longer applies, is a claim to
   check and never a message to pass on. The Principal asks first whether it truly needs the Chairman, and only these
@@ -1255,7 +1255,7 @@ way; everything below holds for both.
   its `report.md` (else its answer) scrubbed and cut at 6,000 characters, and handed to chat as a `result` stimulus at
   once, with `Reviewed { accepted, said }` and a `taskDelivered` line in the decision journal, and no activation; one
   that settles Blocked or Failed wakes the Principal as `immediate` does. The Principal chooses it for quick lookups
-  and single steps whose answer needs no synthesis. `principal.md` calls this the fast lane (decision D144): what the
+  and single steps whose answer needs no synthesis. `start_task`'s description calls this the fast lane (decision D144): what the
   user asks for now that one worker run can carry out, check, and answer for (a lookup, a diagnosis, an explanation, a
   small self-contained change) is one task with `workspace: false`, `review_policy: "direct"`, and `done: true`, with
   the check it must pass in `done_when` when it changes something. Only a lookup (lean, with no `done_when`) is held
@@ -1264,7 +1264,9 @@ way; everything below holds for both.
   out, it is `direct` for a task with `workspace: false`, no `done_when`, and no goal, and `immediate` otherwise
   (decision D113). A
   Done settlement of the latter waits while a task for the same goal, or started by the same activation, still works,
-  until those settle or `tasks.batchHoldSeconds` (60) pass; a Blocked or Failed one is never held. Whether a
+  until those settle or `tasks.batchHoldSeconds` (900, fifteen minutes, so a long front is not reviewed in pieces;
+  decision D159) pass; a Blocked or Failed one is never held. A settlement that is reviewed now (the last sibling's,
+  or one that ended Blocked or Failed) takes the Done siblings held for it along at once, as one review. Whether a
   settlement is Done is its kind, kept typed beside its words (`Settled::status_kind`, decision D150); a story
   written before has the words alone and is read by their first one. Whenever a review
   is taken from the queue, the settlements waiting there that go with it come along as one `taskSettledBatch`
@@ -1278,12 +1280,17 @@ way; everything below holds for both.
   that fails is never taken as accepted: the task stays in the pool and the same settlement is reviewed again after a
   short hold (`review_attempts`); when that fails too, the task is released and chat gets an update with the task's
   status, the start of its reply, and the error, so the user is told either way.
-- **Working method** (decision D89). Beside its rules, `principal.md` has a `<working_method>`: check before
-  asking (two or three readings checked with quick read-only tasks in parallel, then one word with a recommendation);
-  inspect an unfamiliar system before planning changes; run independent work in parallel; pass known notes,
-  playbooks, entities, and `cred://` handles into briefs; move freely on reversible work and stop before what is the
-  user's alone; work around ordinary snags; write lessons down; and decide what is the Principal's to decide, never
-  handing a worker's question to the user unexamined (decision D146, above).
+- **The charter** (decisions D89, D159). `principal.md` says what the Principal is and leaves the tactics to the
+  workers: `<ethos>` (initiative over waiting, method before execution at a master's standard, every word of the
+  user's as a signal, long horizons with work entrusted to specialists, and context passed on so the chain never
+  breaks), `<governance>` (the Chairman's four matters and routine operations decided, verified, and landed without
+  asking; updates without a quiz, above), `<resources>` (facts, not rules: the pool and the coding agent each task
+  runs on by default, whose compute is not rationed where verified output justifies it and which runs subagents and
+  workflows of its own; the native worker and specialists; the evidence manifest; the stores), `<duty_review>`
+  (§4.2.6), `<operating_protocol>` (chat is the only way to the user, every device action is a task, each
+  activation ends disposed of), and the shape of a project's `plan.md`. How to probe an unfamiliar system, run work
+  in parallel, or land a change in a worktree is the workers' (`worker-rules`, the coding agent's envelope), not the
+  charter's.
 - **Logs** (all through the secret store's `LiveScrubber`, §4.4). `principal/activations/<id>.jsonl`: the story
   (`created`, `started`, `briefed`, `assistantTurn` with thinking and tool calls, `toolResult`, `joined`,
   `suspended` with its step count and journal number, `resumed` with the delta, `nudged`, `stimulatedChat`,
@@ -1304,7 +1311,8 @@ way; everything below holds for both.
 
 #### 4.2.4 The task pool and its workers
 
-The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (4) at once,
+The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (32, decision
+D159) at once,
 counting what the conversation's own worker runs (`worker.rs`: the whole `Runtime` in a Tokio task of its own, which
 runs what the pool did not start: a schedule's prompt, a resume). Every task runs in a runtime of its own beside the
 conversation (`Runtime::beside`: the same place, model, and settings, a new session, decision D104), so it does not
@@ -1436,7 +1444,8 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   cleaned environment, NyPi's own provider keys taken out, `passEnv` let through, and `NYPI_PARENT_TASK` set: an
   agent may run commands it judges safe without asking (agy does, even outside its own sandbox), so the kernel is what
   keeps it from `Protected`. An agent's own sandbox cannot apply inside NyPi's (a nested `sandbox-exec` is refused),
-  so its `sandboxFlag` is passed only where NyPi has none. Its questions take the gate above, NyPi's own policy and
+  so its `sandboxFlag` is passed only where the device's `sandbox` is `auto` and the system has none; a sandbox the
+  user turned `off` is off for the agent too (decision D159). Its questions take the gate above, NyPi's own policy and
   `approval.mode` included (decision D140): a routine local action NyPi's rules read runs without a question, as a
   worker's would; an approval is always `allow_once`, never "always". An agent on another device is judged at that device: its requests and the calls it ran
   unasked are checked against that device's home and folder (`ExternalApprovalRequest.target`,
@@ -1445,8 +1454,17 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   judged by its arguments as last reported, since an agent may stream them after the call began (kept in the result's
   `acpArguments`; decision D134). A run that is dropped leaves nothing under way: the questions and fabric calls are
   withdrawn, the open calls cancelled, and the agent's session let go. A flag that skips every question
-  (`--dangerously-skip-permissions`, `--yolo`) is never passed.
-- **The brief** reaches the agent as `worker-agy-envelope` (the brief, how to work, how to report with a status line).
+  (`--dangerously-skip-permissions`, `--yolo`) is taken out of the agent's flags, except for a task's agent on a
+  device whose user turned `approval.mode` `off` or set the agent's `skipPermissions` (decision D159): then its
+  `skipPermissionsFlag` (`--dangerously-skip-permissions` for agy) is passed and its own flags are kept, so it never
+  stalls on a question; NyPi's sandbox, the guard's refusal of a call it ran unasked, and the Fabric's gate are
+  unchanged. The Principal's agent and `nypi acp check` start with no task and never skip a question (decision
+  D137), whatever the settings say (`LaunchInputs::skips_questions`).
+- **The brief** reaches the agent as `worker-agy-envelope` (the brief, then the facts and limits it works under: its
+  compute is not rationed where it buys verified output, from one focused run to subagents or workflows of its own;
+  nobody reads its questions, so it works around snags and stops only at what the user alone can do; the user's
+  uncommitted work and NyPi's own folders are not touched; every change is checked; and how to report with a status
+  line; decision D159).
   The agent cannot write the vault: NyPi keeps the workspace's `brief.md` and `findings.md` and, when the task settles,
   writes the agent's scrubbed final reply as its `report.md`. The evidence manifest classifies the agent's calls by
   their ACP kind (`edit`, `delete`, `move` change files; `execute` runs commands; `read`, `search` look), whatever the
@@ -1522,25 +1540,23 @@ Autopilot beside it, and one switch, `globalReview.enabled`, on unless the user 
 alone: nothing else runs one, and every conversation has a Principal (decision D152), so a home with one model
 reviews like any other.
 
-- **Five duties, in this order** (`principal.md`'s rule 8, `principal-idle`). The user never stops having
-  goals to move, so a review never ends because a list ran out: what is not in order is acted on, and where a duty is
+- **Five duties, in this order** (`principal.md`'s `<duty_review>`, `principal-idle`; decision D159). The user never
+  stops having goals to move, so a review never ends because a list ran out or an item waits on the Chairman: what is not in order is acted on, and where a duty is
   in order the review goes on to the next and does more there (principles B1, B4, B6). (1) The tasks at work
   (`task_status`; one that hangs on a command is steered with `interrupt_current_tool`, one off course steered back
   or cancelled early). (2) Commitments and chains: what was promised and not done, and what finished work left open,
   read from the recent decisions, tasks, and memories, with `plan.md` and `goals.md` brought back in line. (3) The
   goals, advanced by finished, checked, and landed work (§4.6); a milestone whose decision already waits on the user is not asked about again,
   and the review takes another milestone, another goal, or the next duty instead. (4) Deeper work, when the listed
-  `[ ]` items are done or wait on the user: from the user's open goals, `<portrait>`, the codebases and the research
-  or preparation workspaces they are active in, and the vault, the reversible piece of work that would help them
-  most, carried through like any other (a close audit of performance, structure, or edge cases with the fixes
-  tested on a patch branch and landed; harder practice for what they are preparing for; a hard-won way of working written into
-  `20-playbooks/` and lasting facts into `30-entities/`; a draft proposal, backed by evidence, for the next stage of
-  what they work toward), something new each time, with the vault's inbox filed too (principle A8). (5) Quiet: the
+  items are done or wait on the Chairman: from the user's open goals, `<portrait>`, the workspaces they are active
+  in, and the vault, high-value reversible work shipped and lasting knowledge compounded (`20-playbooks/`,
+  `30-entities/`, `00-inbox/`), fresh value rather than checks of ground that did not change (principle A8). Which
+  work that is, the prompts leave to the Principal's judgment rather than a list of examples. (5) Signal discipline: the
   work goes on in the background without check-ins, and the user is told, through `stimulate_chat`, only of a
   result worth knowing (an update with no `choices` and no `ask_user`), a real risk, or a decision that is the
-  Chairman's (§4.2.3), never that a review took place. A review answers `NOTHING` only in the rare case where the tasks already running are the most valuable
-  work there is, as many as can run at once, and every duty is truly on course; a goal that waits on the user, or a
-  plan with no open `[ ]` item, is not that case and sends it on to the fourth duty. That is the prompts' rule: no
+  Chairman's (§4.2.3), never that a review took place. A review answers `NOTHING` only when the running tasks
+  already fill the capacity with the most valuable work and every duty is on course; a goal that waits on the user,
+  or a plan with no open `[ ]` item, is not that case and sends it on to the fourth duty. That is the prompts' rule: no
   code counts reviews that did nothing or turns one away (decision D78).
 - **Two clocks** (`global_review::Clocks`), kept by the Principal's runner and given every instant they use, so they
   are tested without waiting. They count the time the process was awake (`tokio::time::Instant`), so a laptop's sleep
@@ -2050,8 +2066,9 @@ carry it:
 
 **Landed work** (decisions D144, D154). Work is finished, checked, and put in place, never left at a read-only audit
 or at a draft that waits for permission, and work nobody asked for just now (Global Duty Reviews, schedules) advances
-a milestone only that way: `principal.md`'s working method 7, `principal-idle`, `goal-review`, and
-`principal-review-verdict` say how. In a git repository the worker makes the change in a branch of its own
+a milestone only that way: `worker-rules`, `goal-review`, and `principal-review-verdict` say how, and `principal.md`
+and `principal-idle` that routine work is landed without disturbing the user's uncommitted work or pushing
+(decision D159). In a git repository the worker makes the change in a branch of its own
 (`nypi/<short-name>`) in a separate git worktree beside the user's checkout whenever that checkout is dirty, another
 task works in the repository, or the change is more than small, runs the full build, lint, and tests, and then lands
 it: when the checked-out working tree is clean, a local commit and merge into the checked-out branch and the removal
@@ -2330,7 +2347,9 @@ connections end with the channel. The channels are the daemon's: a hub a termina
   `run/app-notices/`, or to the installed app started with `--notify`, and delivered only once the app took the file;
   one not taken in 4 s (8 s for an app just started) is taken back and said by `osascript`, as where there is no app,
   since `run/app.json` says which process the app is and not that it still answers (decision D136);
-  `notify-send` on Linux; the default, so
+  `notify-send` on Linux; never from a test binary, which shows nothing and starts no app: this crate's own tests by
+  `cfg!(test)`, any other crate's, unit or integration, by where cargo put it (`deps/<crate>-<hash>`, decision
+  D159); the default, so
   being told does not depend on configuration; `[]` turns it off), `webhook` (POST as `slack`, `discord`, `text` for
   ntfy, or `json`; `${NAME}` in the URL and headers resolves through the private lookup, and the URL is never printed),
   and `command` (an argv template with `{title}` and `{text}`, no shell, for example sendmail). `nypi notify test`
@@ -2663,8 +2682,8 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   whole before it keeps or sends it.
 - **What it shows** (decision D107, superseding D102's screens; the views are in [board.md](board.md) §2): one page
   for NyPi.app, a browser, and a phone that shows the three planes as they are, by their names (Chat, Principal,
-  Worker, P0/P1/P2, Briefing Pack, Evidence Manifest, Cache Hit, Context, Steer, Interrupt Tool, Vault, Memory,
-  Portrait), in one sans-serif family (Inter beside the system's CJK sans) with every other word in concise
+  Worker, P0/P1/P2, Briefing Pack, Cache Hit, Context, Steer, Interrupt Tool, Vault, Memory, Portrait; the
+  evidence manifest is 核验记录 and a worker's `report.md` 执行报告, decision D159), in one sans-serif family (Inter beside the system's CJK sans) with every other word in concise
   Chinese (decision D138); the Global Duty Review is 全局履职复盘 there (decision D145). A *Plane Pulse Strip* runs along the top, quiet while nothing happens: a capsule appears
   only for the Principal while it works or holds work, the Workers while they run, and what waits for the user (the
   day's spend is on Health), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): the
@@ -2680,10 +2699,15 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   asks (decision D138). *Traces* (`/traces`, `/trace/:id`): every causal trace with filters for what went wrong, a
   waterfall of its spans on one clock (a running activation or task shows its step under way, a running tool or
   the model call it waits on, as a row open to now), and an inspector for each span (a turn's lookups, an activation's Briefing
-  Pack and steps, a worker's `report.md` beside its Evidence Manifest), with the raw events beside them. *Work*
+  Pack and steps, a worker's 执行报告 beside its 核验记录), with the raw events beside them. *Work*
   (`/work`, `/task/:id`): the running pool, goals and their campaigns, and every schedule; a running task's page
   has one run card, right under its header, as the one place to steer or stop it, and its `report.md` is drawn as
-  Markdown with its `[tN]` citations lit against the Evidence Manifest. *Brain* (`/brain`): the Vault, Memory, the
+  Markdown with its `[tN]` citations lit against the 核验记录. The 核验记录 is sent typed (`EvidenceManifest`,
+  decision D159): each cited step with what it did (`EvidenceAction`: command, write, edit, delete, move, read,
+  search, request, other), its call in a line (a command without the `export`, `cd`, and `set` before it), the call
+  and what came back whole as far as shown, all cut and scrubbed in Rust; the page draws each as a line that opens in
+  place, under a strip that counts the steps, the file changes, and what failed or matched nothing, with filters on a
+  long list. The Principal still reads the same manifest as text (`Manifest::render`). *Brain* (`/brain`): the Vault, Memory, the
   Portrait, Self and Reflections, the Global Duty Review's passes, and Assets. *Health* (`/health`): cost and cache by plane and
   model, tool health, reliability, the Outbox's deliveries, and devices. *Settings*
   (`/settings`): the models, who runs the Principal, the Global Duty Review's one switch, the Specialists (read only), and the prompts. Deep links (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/notes?path=`) open one thing,

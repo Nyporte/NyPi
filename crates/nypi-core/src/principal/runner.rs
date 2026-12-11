@@ -399,7 +399,28 @@ impl Runner {
             self.publish(None);
             return;
         }
+        // A settlement reviewed now (the last of its siblings, or one that ended Blocked or
+        // Failed) takes the Done siblings held for it along, as one review, rather than leaving
+        // them to their hold (decision D159).
+        let lead = match &activation.trigger {
+            Trigger::TaskSettled(settled) => Some(settled.clone()),
+            _ => None,
+        };
         self.insert(activation);
+        if let Some(lead) = lead {
+            let mut at = 0;
+            while at < self.held.len() {
+                let held = &self.held[at];
+                let goes = matches!(held.why, HoldReason::Siblings)
+                    && held.activation.trigger.settled_tasks().iter().any(|other| lead.goes_with(other));
+                if goes {
+                    let held = self.held.remove(at);
+                    self.insert(held.activation);
+                } else {
+                    at += 1;
+                }
+            }
+        }
     }
 
     /// A `direct` task that settled Done (decision D105): let go of it, and hand its answer

@@ -99,7 +99,7 @@ mod tests {
         assert!(
             said.starts_with(
                 "[Global Duty Review (work has been quiet for ten minutes). There is no message to answer: this is \
-                 your own look at your duties.]\n\nLook over your duties"
+                 your own executive reflection on your duties.]\n\nStep back as the General Manager"
             ),
             "{said}"
         );
@@ -107,10 +107,13 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let by_hand = trigger(&paths, handed(Kind::Review, &goals_first));
         let said = opening(&by_hand);
-        let head = "[Global Duty Review (asked for by hand). There is no message to answer: this is your own look at \
-                    your duties.]\nThe user asked for this review now and wants the goals taken first.";
+        let head = "[Global Duty Review (asked for by hand). There is no message to answer: this is your own executive \
+                    reflection on your duties.]\nThe user asked for this review now and wants the goals taken first.";
         assert!(said.starts_with(head), "{said}");
-        assert!(said.contains("Then go on with the rest of your duties.\n\nLook over your duties"), "{said}");
+        assert!(
+            said.contains("Then go on with the rest of your duties.\n\nStep back as the General Manager"),
+            "{said}"
+        );
 
         assert_eq!(serde_json::to_value(&by_clock).unwrap(), serde_json::json!({ "kind": "idle", "why": "quiet" }));
         let read = |story: serde_json::Value| serde_json::from_value::<Trigger>(story).unwrap();

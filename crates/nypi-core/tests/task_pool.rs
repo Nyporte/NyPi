@@ -617,6 +617,82 @@ async fn sibling_tasks_for_one_goal_are_reviewed_in_one_pass() {
     assert!(ids.iter().all(|id| id.as_str().is_some_and(|id| id.starts_with("t-"))), "{ids:?}");
 }
 
+/// A sibling that fails is reviewed at once and takes the Done held for it along (decision
+/// D159): with the default hold of fifteen minutes, the pricing that settled Done is reviewed
+/// with the shipping that failed, while the third sibling still works, not when the hold runs out.
+#[tokio::test]
+async fn a_failed_sibling_takes_the_held_done_along_at_once() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let settings = json!({ "chat": { "model": "faux/faux-1", "review": "always" }, "sandbox": "off" });
+    std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
+    std::fs::write(home.path().join("goals.md"), "## Short term\n- [ ] Launch the shop <!-- g-5a0b01 -->\n").unwrap();
+    let (shipping, photos) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let worker_model = FauxProvider::answering({
+        let (shipping, photos) = (shipping.clone(), photos.clone());
+        move |ctx| {
+            let said = seen(ctx);
+            let (hold, end) = if said.contains("Topic: price the products") {
+                return Some(FauxResponse::text("Priced.\n\nDone: the prices are set."));
+            } else if said.contains("Topic: set up shipping") {
+                (shipping.clone(), "The carrier refused the account.\n\nFailed: no carrier.")
+            } else {
+                (photos.clone(), "Shot.\n\nDone: the photos are taken.")
+            };
+            Some(FauxResponse {
+                steps: vec![FauxStep::Hold(hold), FauxStep::Text(end.into())],
+                stop_reason: StopReason::Stop,
+                error: None,
+            })
+        }
+    });
+    let batch = |topic: &str| json!({ "topic": topic, "goal": "g-5a0b01", "review_policy": "batch_unless_failed" });
+    let principal_model = FauxProvider::answering(move |ctx| {
+        let opened = first_said(ctx);
+        Some(if opened.starts_with("[2 tasks settled that go together") || opened.starts_with("[A task settled") {
+            if after_a_tool(ctx) {
+                FauxResponse::text("Reviewed.")
+            } else {
+                FauxResponse::tool_call(
+                    "p9",
+                    "conclude_activation",
+                    json!({ "disposition": "noted_only", "reason": "reviewed" }),
+                )
+            }
+        } else {
+            match tool_results(ctx) {
+                0 => FauxResponse::tool_call("p1", "start_task", batch("set up shipping")),
+                1 => FauxResponse::tool_call("p2", "start_task", batch("take the photos")),
+                2 => FauxResponse::tool_call("p3", "start_task", batch("price the products")),
+                _ => FauxResponse::text("Started all three."),
+            }
+        })
+    });
+    let runtime = runtime(home.path(), work.path(), &worker_model);
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
+    chat.say("Get the shop ready.");
+    // The pricing settles Done while both siblings work: it is held.
+    loop {
+        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), .. }) = next(&mut events).await {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!principal_model.requests().iter().any(|ctx| first_said(ctx).contains("settled")), "the Done is held");
+    // Shipping fails: its review takes the pricing along, while the photos still work.
+    shipping.notify_one();
+    let mut reviewed = Vec::new();
+    while reviewed.len() < 2 {
+        if let ModuleEvent::Reviewed { task, .. } = next(&mut events).await {
+            reviewed.push(task);
+        }
+    }
+    let paths = Paths { home: home.path().to_path_buf() };
+    let decisions = nypi_core::principal::DecisionJournal::new(&paths).load();
+    let review = decisions.iter().find(|d| d.trigger_kind == "taskSettledBatch").expect("one review of both");
+    assert_eq!(review.tasks_touched.len(), 2, "{review:?}");
+    photos.notify_one();
+}
+
 /// A batch waits past its hold while a sibling is still getting on (decision D104): with a
 /// one-second hold, a Done whose sibling for the same goal works on for longer is still
 /// reviewed with it, once, rather than alone when the hold runs out.

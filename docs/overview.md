@@ -106,16 +106,27 @@ flowchart LR
   简报包、对话记录（D88）。
 - **Worker**：任务池里的执行者，持有设备与网络工具；可以是 NyPi 自己的循环（含原生专家 specialist），也可以是经 ACP
   接入的编码代理（D109、D110），后者只能通过任务的 Fabric MCP 服务访问用户的其他设备、只读金库与 `cred://` 请求。
+  任务池默认最多同时运行 32 个任务，同一目标下先完成的任务最多等 900 秒再一起验收；最后一个兄弟任务结束、或有任务
+  以 Blocked/Failed 结束时，被扣住的任务立即一起验收（D159）。设备上的用户把 `approval.mode` 设为 `off` 或给该代理设
+  `skipPermissions` 时，任务的编码代理带 `skipPermissionsFlag`（agy 为 `--dangerously-skip-permissions`）启动，不再因
+  自己的权限询问停下；Principal 的代理与 `nypi acp check` 永远不跳过询问（D137）。用户关闭沙盒时，也不再给 agy 加
+  `--sandbox`。
   任务池里的专家与 `delegate` 委派出的专家用同一个模板（`Beside` + `with_profile`，D156）共享设置、模型表与 Hub 的
   迁移标志；没有自带模型时，用创建那一刻设置里的工作模型。任务与 Principal 的 ACP 会话用同一次 `initialize` 握手。
 - **验收看卷宗**（D87）：Principal 依据 worker 的 `report.md` 与宿主从会话中提取、worker 无法改写的证据清单
-  （Evidence Manifest）验收；没验证就打回重做，不打扰用户。
+  （evidence manifest）验收；没验证就打回重做，不打扰用户。看板把它叫作“核验记录”，与“执行报告”并列（D159）。
 - **仪式由模型决定，安全由代码保证**（D105）：工作区、完成标准、报告与验收按任务分量选择，快速查询可以直达；不设
   “失败 N 次就如何”之类的计数规则（D78）。
 - **全局履职复盘**（Global Duty Review，D145、D146、D149）：唯一会主动开始无人要求的工作的机制，是 Principal 的 `P2`
   激活，Lucia 逐项检查五项职责（在办任务、承诺、目标、服务目标的深入工作、保持安静）。只由两个写死的时钟（无任务运行
   时每十分钟；有任务运行时距上次复盘一小时）和一个开关 `globalReview.enabled` 决定，不设次数、预算或休息。命令行为
   `nypi review`。
+- **总经理章程**（D159）：`principal.md` 只写 Principal 是谁、凭什么做事，不写战术手册：`<ethos>`（主动进取、
+  先方法后执行、用户每句话都是信号、长期主义与专业分工、给足上下文）、`<governance>`（董事长的四类事项，其余日常运营
+  自行决定、验证并落地，汇报不出题）、`<resources>`（以事实陈述资源：任务池、默认的编码代理 `agy` 的算力与 token 在
+  能换来真实、经验证的产出时不设上限，并可自带子代理与多代理工作流；原生 worker 与专家；证据清单；各类存储）、
+  `<duty_review>`（五项职责）与 `<operating_protocol>`。怎样探查、并行、在 worktree 里落地，由 worker 的提示词负责。
+  `principal-idle` 与 `worker-agy-envelope` 同此口径；`prompt_book` 的测试守的是这些不变量，而不是原句。
 - **Principal 自己决断，只把董事长级决定交给用户**（D146、D154）：worker 的阻塞、冲突与疑问由 Principal 自行决定；只有
   花钱或商业承诺、凭证/两步验证/证明身份/法律签署、以用户名义且不可撤销的对外操作（推送到远端或共享仓库、给他人发邮件
   或消息、公开发布）或永久删除无备份的不可替代文件、以及由用户本人判断的重大方向选择，才交给用户。
@@ -184,7 +195,9 @@ D108）；各平面每一轮开始时读取当前的模型与思考级别（D126
 二进制里，内容安全策略只允许它自己的脚本、样式与字体。线上只传事实，文字在页面的词表里（D148）；看板不再拼写任何句子
 （D158）：Span 的标签、激活的主题（由激活的触发推出）、原始事件、任务故事里的记录、Memory 的来源、操作与上传的结果都以
 类型和参数上线，由 `words.ts` 说成中文，名字、ID、命令、路径与用户或模型写的内容原样保留；结果附带的错误细节保持英文，
-单独一行显示。NyPi.app 的全部文案是中文，集中在 `Words.swift`，与页面用词一致；它只在 `BoardWire.swift` 里解析看板的
+单独一行显示。任务的核验记录以类型上线（`EvidenceManifest`，D159）：每条被引用的步骤带动作类型、一行摘要（去掉命令前
+的 `export`、`cd` 等准备步骤）、完整调用与输出摘录，裁剪与脱敏都在 Rust 里完成；页面把每步画成可展开的一行，上方是
+计数条，条目多时可按“全部 / 改动 / 异常”筛选。NyPi.app 的全部文案是中文，集中在 `Words.swift`，与页面用词一致；它只在 `BoardWire.swift` 里解析看板的
 JSON（自己家目录的文件在 `Home.swift`），契约检查会拒绝其他文件出现 JSON 解析。页面的 manifest 以
 `crossorigin="use-credentials"` 请求，带上看板的 Cookie，不再 401，锁与内容安全策略不变。只发送有人读取的内容（D147）。首页在被写到的东西变了时立即重算（D157：运行时的汇报、设备加入请求及其答复、机器登记表、目标与项目计划、
 警报、设置），另有一个平静的兜底间隔（Hub 内 30 秒，独立运行 5 秒）照顾其他进程的写入；每个审计文件只读一遍、增量扫描，
@@ -216,7 +229,8 @@ scripts/check.sh --staged     # 按暂存的文件选择步骤（pre-commit 钩�
   类型检查、测试与生产构建）、`macos`（NyPi.app 的契约检查与编译）、`rust`（`cargo fmt --check`、带 `-D warnings` 的
   clippy、全工作区测试）。磁盘紧张时用 `CARGO_INCREMENTAL=0 scripts/check.sh`。
 - 页面在任何 cargo 步骤之前构建（`nypi` 编译时内嵌页面文件），cargo 构建或测试运行期间不要构建页面。
-- 测试只用 `faux` 模型或本地模拟服务器，不联网、不花钱。
+- 测试只用 `faux` 模型或本地模拟服务器，不联网、不花钱；任何 crate 的测试二进制都不会弹桌面通知或启动 NyPi.app（D159，
+  按 cargo 放测试二进制的位置 `deps/<crate>-<hash>` 识别）。
 - 改动看板的线上类型后：`NYPI_BLESS_CONTRACT=1 cargo test -p nypi-board-proto`，补全 `contract/golden.json`，再修
   `npm run typecheck` 报出的问题。
 - 常用命令：`nypi`（对话）、`nypi --tui`、`nypi hub`、`nypi node`、`nypi status`、`nypi board`、`nypi tasks`、

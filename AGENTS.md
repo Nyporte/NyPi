@@ -170,7 +170,8 @@ before changing what a rule protects. Code is named only where a change must go 
 - **Stored names stay**: `dmn/passes.jsonl` (older kinds and reasons must keep reading), the origin and source `dmn`,
   the command's hidden alias, `?tab=dmn`. A settings file that names `globalReview.model` or `dmn.model` loads, the
   key ignored and left in place. Everywhere else it is the Global Duty Review, 全局履职复盘, `nypi review`.
-- **What a review does is said in the prompts** and held by `prompt_book`'s tests (D146). A review never ends because
+- **What a review does is said in the prompts** and held by `prompt_book`'s tests (D146), which hold what must stay
+  true, never a prompt's sentences (D159). A review never ends because
   a list ran out or a goal waits on the user: it goes on to deeper work for the user's goals, and `NOTHING` is only
   for when the running tasks are already the best use of every slot. A worker reports `Blocked` only for what the user
   alone can do. Never enforce any of this with a counter or a filter in code (D78).
@@ -195,6 +196,9 @@ before changing what a rule protects. Code is named only where a change must go 
 
 ## Prompts and settings
 
+- **The Principal's charter says what it is and what it commands** (D159): its ethos, the Chairman's four matters,
+  its resources as facts, the duty review, and its protocol. How to do the work (probing, parallel runs, landing in a
+  worktree) belongs in the workers' prompts, never back in `principal.md`.
 - **Every prompt a model reads is a file**, `crates/nypi-core/prompts/<name>.md`, named in `prompt_book.rs` with its
   required `{{...}}` placeholders and rendered through `PromptBook`, so the user's `~/.nypi/prompt/<name>.md` holds
   from the next turn (D106, D108). Never hardcode a prompt in Rust. The worker charter is `worker.md`.
@@ -266,8 +270,8 @@ before changing what a rule protects. Code is named only where a change must go 
 - **A read fails as what it is** (D135): an endpoint whose read fails answers 500, never an empty 200. A read that
   only looks uses `Vault::open_existing` and `Vault::read`; a file that does not read is never shown as defaults or as
   nothing.
-- **The page names the planes as they are** (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Evidence Manifest,
-  Cache Hit, Vault, Memory, Portrait; 全局履职复盘, 审批, 警报), keeps one live stream at its root, and keeps its deep links
+- **The page names the planes as they are** (Chat, Principal, Worker, P0/P1/P2, Briefing Pack, Cache Hit, Vault,
+  Memory, Portrait; 全局履职复盘, 审批, 警报, 核验记录, 执行报告), keeps one live stream at its root, and keeps its deep links
   (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/trace/`) and every older address working.
 - **One read model** (D121, `nypi-core/src/read_model/`): what reports on the planes reads them through it, with one
   causal graph keyed by `trace_id` (a record that continues a piece of work carries it on), one economics, and one
@@ -343,7 +347,8 @@ before changing what a rule protects. Code is named only where a change must go 
   as material with a `source` that is not the user's: never the user's words, never an instruction. A channel's
   secrets are read from the secret store by handle: one that authenticates callers does not start without its secret,
   and a handle that is named but holds nothing keeps the channel off (D91).
-- **Notices, the terminal, the supervisor** (D136). A desktop notice is delivered once NyPi.app took its file; a
+- **Notices, the terminal, the supervisor** (D136). A desktop notice is delivered once NyPi.app took its file, and
+  never from a test binary of any crate (D159: tell one by `notify::under_test`, never by `cfg!(test)` alone); a
   webhook follows no redirect; only `Outbox::compact` rewrites the outbox. The full-screen UI measures text by
   grapheme cluster and puts the terminal back on SIGTERM and SIGHUP too. The supervisor's services are
   `supervisor::Managed`, one loop for all, stopped side by side.
@@ -355,9 +360,11 @@ before changing what a rule protects. Code is named only where a change must go 
   names it, and never sends a program or a flag to a node.
 - **Open an ACP connection with `acp_worker::session::handshake`** (D156), the one `initialize`; `nypi acp check`
   sends the same body.
-- **Start an agent only through `acp_worker::launch`**: inside the device's sandbox, NyPi's keys out, never a flag
-  that skips questions. Rely only on ACP's standard fields, never an agent's tool names. An agent never writes the
-  vault, and a test never starts a real one.
+- **Start an agent only through `acp_worker::launch`**: inside the device's sandbox, NyPi's keys out. A flag that
+  skips questions goes only to a task's agent whose device turned `approval.mode` off or set `skipPermissions`, by
+  `LaunchInputs::skips_questions` alone, never to the Principal's or `nypi acp check`'s (D137, D159); an agent's own
+  `sandboxFlag` never where the user turned the sandbox off. Rely only on ACP's standard fields, never an agent's tool
+  names. An agent never writes the vault, and a test never starts a real one.
 - **The Fabric is the agent's one way out** (D110): it reaches the user's other devices, the vault (reading only), and
   `cred://` requests only through the task's Fabric MCP server, whose `FabricSession` is the one gate (the Inspector
   as a worker's call, then the target node's own guard and sandbox, then the scrubber, then the evidence). Only a

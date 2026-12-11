@@ -1,14 +1,29 @@
-// report.md as Evidence draws it: whole Markdown however its citations sit (in a list, a table, a
-// link's sentence, beside emphasis), each `[tN]` outside code a mark colored by how it was matched.
-// Drawn to text, so no browser is needed.
+// A task's 执行报告 (report.md) as Evidence draws it: whole Markdown however its citations sit (in a
+// list, a table, a link's sentence, beside emphasis), each `[tN]` outside code a mark colored by how
+// it was matched; and its 核验记录 drawn from the typed manifest, one closed line per step (decision
+// D159). Drawn to text, so no browser is needed.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { Markdown } from "../Markdown";
+import type { EvidenceManifest } from "@/api/types";
 import { Evidence } from "./Evidence";
 
-const draw = (report: string, verifiedRefs: string[] = [], unknownRefs: string[] = [], manifest = "") =>
+const draw = (report: string, verifiedRefs: string[] = [], unknownRefs: string[] = [], manifest: EvidenceManifest | null = null) =>
   renderToStaticMarkup(createElement(Evidence, { report, manifest, verifiedRefs, unknownRefs, uncheckedChange: false }));
+
+const step = (reference: string, over: Partial<EvidenceManifest["entries"][number]> = {}): EvidenceManifest["entries"][number] => ({
+  reference,
+  action: "command",
+  tool: "bash",
+  device: null,
+  headline: "cargo test -p nypi-core",
+  call: 'export PATH="$HOME/.cargo/bin:$PATH" && cd /work && cargo test -p nypi-core',
+  output: "test result: ok. 12 passed",
+  ok: true,
+  durationMs: 268,
+  ...over,
+});
 
 /** The marks drawn for `[tN]`: each one's text and whether it is verified, unknown, or neither. */
 const marks = (html: string) =>
@@ -17,7 +32,7 @@ const marks = (html: string) =>
     cls.includes("bg-warn/15") ? "unknown" : cls.includes("bg-ok/10") ? "verified" : "plain",
   ]);
 
-describe("report.md beside the Evidence Manifest", () => {
+describe("the 执行报告 beside the 核验记录", () => {
   it("keeps a cited list a list, with its emphasis, code, and links", () => {
     const html = draw(
       "Done:\n\n- *Built* the crate [t1]\n- ran `cargo test` [t2]\n1. see [the docs](https://example.com/docs) [t3]\n\n> quoted [t1]",
@@ -57,14 +72,51 @@ describe("report.md beside the Evidence Manifest", () => {
     expect(marks(html)).toEqual([["t6", "plain"]]);
   });
 
-  it("draws the manifest's citations with the same marks", () => {
-    const html = draw("ok [t1]", ["t1"], [], "# Evidence\n- [t1] bash: cargo test\n- [t7] matches no tool result");
+  it("draws the manifest's citations with the same marks, a line each, closed", () => {
+    const manifest: EvidenceManifest = {
+      entries: [step("t1"), step("t2", { action: "edit", tool: "edit", headline: "src/lib.rs (1 edit(s))", ok: false, durationMs: null })],
+      runSteps: 5,
+      fileChanges: 1,
+      lastChange: "t2",
+      checkedAfter: null,
+    };
+    const html = draw("ok [t1]", ["t1", "t2"], ["t7"], manifest);
     expect(marks(html)).toEqual([
       ["t1", "verified"],
+      ["t2", "verified"],
       ["t1", "verified"],
-      ["t7", "plain"],
+      ["t2", "verified"],
+      ["t7", "unknown"],
     ]);
+    expect(html).toContain("核验记录");
+    expect(html).toContain("系统独立采集");
+    expect(html).toContain("执行报告");
+    expect(html).toContain("命令");
+    expect(html).toContain("编辑");
+    expect(html).toContain("cargo test -p nypi-core");
+    expect(html).toContain("✓ 268ms");
+    expect(html).toContain("✗ 失败");
+    expect(html).toContain("之后没有任何校验");
+    expect(html).toContain("无对应的工具调用");
+    // Closed: the call as written and what came back wait for a click.
+    expect(html).not.toContain("export PATH");
+    expect(html).not.toContain("test result: ok");
+    expect(html).toContain('aria-expanded="false"');
+    for (const english of ["Evidence Manifest", "Harness", "report.md", "Drawn by the harness"]) expect(html).not.toContain(english);
     expect(html).not.toContain("#cite-");
+  });
+
+  it("offers filters only when the list is long, and says when nothing was cited", () => {
+    const few: EvidenceManifest = { entries: [step("t1")], runSteps: 1, fileChanges: 0, lastChange: null, checkedAfter: null };
+    expect(draw("", ["t1"], [], few)).not.toContain("筛选核验记录");
+    const many = { ...few, entries: Array.from({ length: 8 }, (_, i) => step(`t${i + 1}`)) };
+    const html = draw("", [], [], many);
+    expect(html).toContain("筛选核验记录");
+    expect(html).toContain("全部");
+    expect(html).toContain("改动");
+    expect(html).toContain("异常");
+    expect(draw("", [], [], { ...few, entries: [] })).toContain("执行报告没有引用任何工具调用");
+    expect(draw("", [], [], null)).toContain("此任务没有核验记录");
   });
 });
 

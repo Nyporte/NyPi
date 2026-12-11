@@ -7,8 +7,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nypi_board_proto::{NoteWhat, PinnedNote, StoryStep, TaskDetail, TaskRef, Tone};
+use nypi_board_proto::{
+    EvidenceAction, EvidenceEntry, EvidenceManifest, NoteWhat, PinnedNote, StoryStep, TaskDetail, TaskRef, Tone,
+};
 use nypi_core::config::Paths;
+use nypi_core::evidence::{Action, Manifest};
 use nypi_core::ledger::{self, Ledger, Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::ms_of;
 use nypi_core::read_model::story::{self, Noted, Step, Story};
@@ -18,6 +21,44 @@ use nypi_vault::vault::Vault;
 use serde_json::Value;
 
 use super::records::standing;
+
+/// The manifest as a person reads it (decision D159): each cited step typed, its texts scrubbed
+/// and cut as the core cuts them; the Principal's text of the same manifest is not sent.
+fn evidence(manifest: &Manifest, scrubber: &SecretScrubber) -> EvidenceManifest {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let entries = manifest
+        .cited
+        .iter()
+        .map(|step| EvidenceEntry {
+            reference: step.reference.clone(),
+            action: match step.action() {
+                Action::Command => EvidenceAction::Command,
+                Action::Write => EvidenceAction::Write,
+                Action::Edit => EvidenceAction::Edit,
+                Action::Delete => EvidenceAction::Delete,
+                Action::Move => EvidenceAction::Move,
+                Action::Read => EvidenceAction::Read,
+                Action::Search => EvidenceAction::Search,
+                Action::Request => EvidenceAction::Request,
+                Action::Other => EvidenceAction::Other,
+            },
+            tool: step.fabric.clone().unwrap_or_else(|| step.tool.clone()),
+            device: step.device.clone(),
+            headline: scrubber.scrub(&step.headline()),
+            call: scrubber.scrub(&step.call_text()),
+            output: scrubber.scrub(&step.output_text()),
+            ok: !step.is_error,
+            duration_ms: step.duration_ms,
+        })
+        .collect();
+    EvidenceManifest {
+        entries,
+        run_steps: count(manifest.run_steps),
+        file_changes: count(manifest.file_changes),
+        last_change: manifest.last_change.as_ref().map(|mark| mark.reference.clone()),
+        checked_after: manifest.checked_after.as_ref().map(|mark| mark.reference.clone()),
+    }
+}
 
 /// Audit records another view has read already, from `from` on: a trace's detail reads them once
 /// for its spans and every task's story.
@@ -271,7 +312,7 @@ fn beside(
         detail.verified_refs = manifest.cited.iter().map(|step| step.reference.clone()).collect();
         detail.unknown_refs = manifest.unknown.clone();
         detail.unchecked_change = done && manifest.unchecked_change();
-        detail.manifest = Some(scrubber.scrub(&manifest.render(done)));
+        detail.manifest = Some(evidence(&manifest, scrubber));
     }
     inputs.read(paths.decisions());
     for (decision, sent_back) in activations::reviews(reads, paths, &task.id.0) {

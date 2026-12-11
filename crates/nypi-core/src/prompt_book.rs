@@ -848,10 +848,11 @@ mod tests {
         text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
     }
 
-    /// Decision D146: a Global Duty Review goes down five duties and has no way out through "the
-    /// goals wait on the user". When the listed items are done or wait, it goes on to deeper work,
-    /// and `NOTHING` is the rare case, in the Principal's charter and its review's opening alike
-    /// (the two places a review is described since decision D149).
+    /// Decisions D146 and D159: a Global Duty Review goes down five duties and has no way out
+    /// through "a list ran out" or "it waits on the Chairman": when the listed items are done or
+    /// wait, it goes on to deeper work, and `NOTHING` is only for when the running tasks already
+    /// fill every slot with the best work. Said in the Principal's charter and its review's
+    /// opening alike, the two places a review is described (decision D149).
     #[test]
     fn a_review_goes_down_five_duties_and_does_not_end_because_a_list_ran_out() {
         let text = |name: &str| info(name).unwrap().builtin_text();
@@ -866,33 +867,23 @@ mod tests {
                 assert!(!prompt.contains(way_out), "{name} still says {way_out:?}");
             }
             for kept in [
-                "never ends because a list ran out",
-                "Deeper work. When the listed `[ ]` items are done or wait on the user, do not stop",
-                "tested on a patch branch",
-                "tougher interview drills",
+                "never ends just because a list ran out or one item awaits the Chairman",
+                "1. Running work",
+                "2. Commitments and chains",
+                "3. Active goals",
+                "4. Deeper horizon: when listed items are done or awaiting the Chairman",
+                "5. Signal discipline: never send empty status check-ins",
+                "without re-asking",
                 "`20-playbooks/`",
                 "`30-entities/`",
-                "a draft proposal, backed by evidence, for the next stage",
-                "Choose something new each time",
-                "only in the rare case",
-                "is not that case",
+                "`task_status`",
+                "Reply",
+                "exact `NOTHING` only when running tasks already saturate capacity with the highest-value work",
             ] {
                 assert!(prompt.contains(kept), "{name} does not say {kept:?}");
             }
-            assert!(prompt.contains("check-in"), "{name} keeps the review quiet");
         }
-        // The Principal's two say when `NOTHING` is right, and that is all.
-        for name in ["principal", "principal-idle"] {
-            let prompt = text(name);
-            assert!(
-                prompt.contains(
-                    "Reply with exact `NOTHING` only in the rare case where the tasks already running are the most \
-                     valuable work there is, as many as can run at once, and every duty above is truly on course."
-                ),
-                "{name}"
-            );
-            assert!(prompt.contains("`task_status`") && prompt.contains("`interrupt_current_tool: true`"), "{name}");
-        }
+        assert!(text("principal-idle").contains("`interrupt_current_tool: true`"));
         assert!(
             text("principal")
                 .contains("It comes every ten minutes while no task runs, once an hour while tasks are running")
@@ -904,48 +895,55 @@ mod tests {
         assert!(goals_first.trim_end().ends_with("Then go on with the rest of your duties."));
     }
 
-    /// Decisions D146 and D154: what a worker reports as blocked is decided by the Principal unless
-    /// it is a decision that is the Chairman's (money, credentials or identity, an outside action
-    /// in the user's name that cannot be undone or the loss of irreplaceable files, a choice of
-    /// direction), and a worker does not report local trouble as Blocked in the first place. In
-    /// plain words: a prompt names no "gate".
+    /// Decisions D146, D154, and D159: only four matters are the Chairman's (money and commercial
+    /// commitments; credentials, identity, and legal signing; an outside action in the user's name
+    /// that cannot be undone or the loss of what cannot be replaced; a choice of direction with
+    /// real stakes). The Principal decides everything else, a worker's Blocked or question
+    /// included, and a worker does not report local trouble as Blocked. Each prompt that draws the
+    /// line names all four, in its own words.
     #[test]
     fn only_the_chairmans_decisions_reach_the_user() {
         let text = |name: &str| info(name).unwrap().builtin_text();
-        let boundaries = [
-            "spending money",
-            "commercial commitment",
-            "credentials or two-factor codes",
-            "proving identity",
-            "in the user's name that cannot be undone",
-            "irreplaceable files",
-            "where the user's own judgment is the point",
+        // Each boundary as any of these prompts may say it, in any case: every word of one of its
+        // phrasings.
+        let boundaries: [(&str, &[&[&str]]); 4] = [
+            ("money", &[&["money", "commercial commitment"], &["money"]]),
+            ("credentials and identity", &[&["credentials", "identity"]]),
+            (
+                "an outside action that cannot be undone",
+                &[&["in the user's name that cannot be undone"], &["irreversible outward actions"]],
+            ),
+            ("direction", &[&["direction", "judgment is the point"], &["high-stakes", "direction"]]),
         ];
-        for name in ["principal", "principal-review-verdict", "principal-review-batch", "principal-idle"] {
-            let prompt = text(name);
-            for boundary in boundaries {
-                assert!(prompt.contains(boundary), "{name} does not name {boundary:?}");
+        for name in
+            ["principal", "principal-idle", "worker-agy-envelope", "principal-review-verdict", "principal-review-batch"]
+        {
+            let prompt = text(name).to_lowercase();
+            for (boundary, phrasings) in boundaries {
+                assert!(
+                    phrasings.iter().any(|words| words.iter().all(|word| prompt.contains(word))),
+                    "{name} does not name the Chairman's {boundary}"
+                );
             }
-        }
-        for name in ["principal", "principal-review-verdict", "principal-review-batch"] {
-            let prompt = text(name);
-            assert!(prompt.contains("routine operations"), "{name}");
-            assert!(prompt.contains("Blocked"), "{name}");
-            assert!(!prompt.contains("cannot be tried in a draft first"), "{name} still keeps the old fourth case");
         }
         let charter = text("principal");
         for decided in [
-            "never hand a worker's question to the user unexamined",
-            "a claim to check, not a message to forward",
-            "Everything else is routine operations, and you decide it yourself, at once, and the user is not asked",
-            "committing and merging verified work locally",
-            "leaving a finished branch parked while the user's checkout is dirty",
-            "has made out of date",
-            "removing a temporary worktree or branch of {{agent_name}}'s own;",
-            "choosing between ordinary engineering approaches",
-            "do not call `stimulate_chat` with a question or `choices` for it",
+            "Only four matters belong to the Chairman",
+            "Capital and commercial commitments",
+            "Credentials, identity, and legal signing",
+            "Irreversible outward actions or irreplaceable loss",
+            "High-stakes direction",
+            "never pass a worker's question to the user unexamined",
+            "treat it as a claim to verify, never a message to forward",
+            "Everything else is routine operations: decide it yourself at once, verify it, and put it cleanly in \
+             place without disturbing the user's own work in progress or asking permission",
+            "complete all preparation and verification up to that line first, then ask once",
         ] {
             assert!(charter.contains(decided), "the charter does not say {decided:?}");
+        }
+        for name in ["principal-review-verdict", "principal-review-batch"] {
+            let prompt = text(name);
+            assert!(prompt.contains("routine operations") && prompt.contains("Blocked"), "{name}");
         }
         let verdict = text("principal-review-verdict");
         assert!(verdict.contains("never pass it on as it stands"), "{verdict}");
@@ -953,33 +951,30 @@ mod tests {
             verdict.contains("Do not call stimulate_chat with a question or `choices` for any of these"),
             "{verdict}"
         );
-        assert!(
-            !verdict.contains("or Blocked at something only the user can do, with the options laid out"),
-            "a Blocked report is no longer settled as it stands"
-        );
         assert!(text("principal-review-task").contains("not a message to pass on"));
 
-        // The worker's side: one rule to a line, and local trouble is not Blocked.
+        // The workers' side: local trouble is not Blocked, and a coding agent stops only at the
+        // user's line, after the rest.
         let rules = text("worker-rules");
         let rule =
             rules.lines().find(|rule| rule.starts_with("Do not report Blocked for local trouble")).expect("the rule");
-        for named in [
-            "uncommitted changes in the user's checkout",
-            "a refactor under way that makes your task out of date",
-            "a stale temporary worktree or branch",
-            "an ordinary tool or build error",
-            "remove any temporary worktree or branch you made yourself that holds no changes",
-            "report what you found as Done with the facts",
-            "Blocked is only for what the user alone can do",
-        ] {
-            assert!(rule.contains(named), "the worker's rule does not say {named:?}");
-        }
+        assert!(rule.contains("Blocked is only for what the user alone can do"), "{rule}");
         assert_eq!(rules.lines().filter(|rule| rule.contains("Blocked")).count(), 1, "one rule, on one line");
+        let envelope = text("worker-agy-envelope");
+        for said in [
+            "Route around technical errors and local snags yourself",
+            "stop only at what the user alone can authorize or supply",
+            "after finishing every independent part that can move",
+            "`Blocked: <what only the user can do>`",
+        ] {
+            assert!(envelope.contains(said), "the envelope does not say {said:?}");
+        }
 
         // Plain words (AGENTS.md): none of these prompts names a gate, a parrot, or leverage tiers.
         for name in [
             "principal",
             "principal-idle",
+            "worker-agy-envelope",
             "idle-notes",
             "goal-review",
             "worker-rules",
@@ -989,7 +984,7 @@ mod tests {
         ] {
             let said = words(text(name));
             for jargon in
-                ["gate", "gates", "parrot", "parroting", "tier", "tiers", "orthogonal", "escalate", "escalated"]
+                ["gate", "gates", "parrot", "parroting", "tier", "tiers", "orthogonal", "escalate", "escalated", "fan"]
             {
                 assert!(!said.contains(jargon), "{name} says {jargon:?}");
             }
@@ -997,10 +992,11 @@ mod tests {
         }
     }
 
-    /// Decision D154: the user is the Chairman and {{agent_name}} the General Manager. Routine
-    /// operations are landed, not offered: a verified change is committed and merged locally (or
-    /// parked while the user's checkout is dirty), and finished work is reported as an update with
-    /// no `choices` and no `ask_user`, so it never waits on the user as a decision.
+    /// Decisions D154 and D159: the user is the Chairman and {{agent_name}} the General Manager.
+    /// Routine operations are landed, not offered, and finished work is reported as an update with
+    /// no `choices` and no `ask_user`, so it never waits on the user as a decision. What the
+    /// Principal commands is said as fact: a coding agent's compute is not rationed, and it may
+    /// run its own subagents and workflows.
     #[test]
     fn the_general_manager_lands_routine_work_and_reports_it_without_a_quiz() {
         let text = |name: &str| info(name).unwrap().builtin_text();
@@ -1016,7 +1012,14 @@ mod tests {
         assert!(text("principal-idle").contains("the General Manager of the user's affairs"));
 
         // What was a question is now landed: no draft or branch is offered as merge-or-drop.
-        for name in ["principal", "principal-idle", "goal-review", "principal-review-verdict", "worker-rules"] {
+        for name in [
+            "principal",
+            "principal-idle",
+            "worker-agy-envelope",
+            "goal-review",
+            "principal-review-verdict",
+            "worker-rules",
+        ] {
             let prompt = text(name);
             for gone in [
                 "with `choices` to merge it or throw it away",
@@ -1032,25 +1035,19 @@ mod tests {
         }
         let charter = text("principal");
         for said in [
-            "Routine operations are yours to decide, check, and put in place without asking the user",
-            "committing and merging verified changes locally",
-            "cleaning up temporary worktrees and branches",
-            "never overwrite, reset, or stash uncommitted changes in the user's checkout",
-            "when the checked-out working tree is clean, it commits, merges the branch into the checked-out branch locally",
-            "it commits on its branch and leaves it parked",
-            "Never push",
-            "updates the file in place once the new version is checked",
-            "only for a risky or subjective rewrite",
+            "Give rich executive updates, never housekeeping quizzes",
+            "the outcome, decisive proof, current state, and the next move",
             "Such an update has no `choices` and no `ask_user`",
-            "Never pad it with housekeeping or decorative choices",
+            "never pads updates with housekeeping options",
             "Only when a decision is truly the Chairman's",
+            "`recommended: true`",
+            "(no `choices`, no `ask_user`)",
         ] {
             assert!(charter.contains(said), "the charter does not say {said:?}");
         }
         let idle = text("principal-idle");
-        assert!(idle.contains("as a short update with no `choices` and no `ask_user`"), "{idle}");
-        assert!(idle.contains("Only those get `choices` or `ask_user`"), "{idle}");
-        assert!(idle.contains("never housekeeping"), "{idle}");
+        assert!(idle.contains("no `choices` and no `ask_user`"), "{idle}");
+        assert!(idle.contains("without disturbing uncommitted user work or pushing externally"), "{idle}");
         let verdict = text("principal-review-verdict");
         assert!(verdict.contains("finished work is put in place, not offered"), "{verdict}");
         assert!(verdict.contains("with no `choices` and no `ask_user`"), "{verdict}");
@@ -1061,14 +1058,32 @@ mod tests {
         assert!(text("chat").contains("do not turn it into a question or end with an offer of what to do next"));
         assert!(text("chat-stimulus").contains("without a question or an offer of what to do next"));
 
+        // What the Principal commands, as fact: a coding agent's compute is not rationed.
+        for said in [
+            "treat `agy` compute and token capacity as uncapped whenever real, verified output justifies it",
+            "native subagent spawning and multi-agent workflow orchestration",
+            "`runner: \"native\"`",
+            "`inspect_task_evidence`",
+        ] {
+            assert!(charter.contains(said), "the charter does not say {said:?}");
+        }
+        let envelope = text("worker-agy-envelope");
+        for said in [
+            "Compute and token capacity are uncapped whenever they buy real, verified output",
+            "large-scale parallel subagents or workflows",
+            "Protect the user's uncommitted work in progress",
+            "never touch `~/.nypi`, any `.nypi` folder, or the `nypi` binary",
+            "cite what ran and passed",
+        ] {
+            assert!(envelope.contains(said), "the envelope does not say {said:?}");
+        }
+
         // The worker lands only what the brief asks and its checks pass, and never pushes.
         let rules = text("worker-rules");
         let rule = rules.lines().find(|rule| rule.starts_with("Never push")).expect("the rule");
         for named in [
             "reset, stash, or overwrite the uncommitted changes in it",
-            "work in a separate git worktree on a branch of your own (nypi/<short-name>)",
             "only after its checks pass",
-            "merge into the checked-out branch locally when its working tree is clean",
             "leave it parked",
         ] {
             assert!(rule.contains(named), "the worker's rule does not say {named:?}");
